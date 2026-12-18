@@ -15,7 +15,7 @@ use crate::{
             resolve_tool_path, suggested_shell_timeout_secs, user_home_dir,
         },
         provider::{
-            HttpTransport, StreamDelta, is_loopback_base_url, stream_model_turn_with_cache_key,
+            HttpTransport, StreamDelta, is_allowed_http_base_url, stream_model_turn_with_cache_key,
         },
         shell::run_controlled_shell,
         store::{AgentStore, new_id, now_ms},
@@ -186,11 +186,12 @@ fn execute_run_inner(
     });
 
     // Build initial model history (existing session messages if persisted, else fresh).
-    let context_budget = if is_loopback_base_url(&req.provider.base_url) {
-        LOCAL_CONTEXT_BUDGET_BYTES
-    } else {
-        REMOTE_CONTEXT_BUDGET_BYTES
-    };
+    let context_budget =
+        if is_allowed_http_base_url(&req.provider.base_url, req.provider.local_http_policy()) {
+            LOCAL_CONTEXT_BUDGET_BYTES
+        } else {
+            REMOTE_CONTEXT_BUDGET_BYTES
+        };
     let mut history: LiveHistory = if let Some(sid) = session_id.as_deref() {
         if let Some(detail) = deps.store.get_session(sid)? {
             build_live_history(&detail.messages, context_budget)
@@ -2284,9 +2285,10 @@ pub fn validate_request_basics(req: &RunRequest) -> Result<()> {
         .chars()
         .next()
         .context("prompt must not be empty")?;
-    let _ = crate::agent::provider::normalize_provider_endpoint(
+    let _ = crate::agent::provider::normalize_provider_endpoint_with_policy(
         &req.provider.base_url,
         req.provider.api_format,
+        req.provider.local_http_policy(),
     )?;
     if req.provider.model.trim().is_empty() {
         anyhow::bail!("provider model must not be empty");

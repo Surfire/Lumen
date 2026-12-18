@@ -152,6 +152,8 @@ struct Request {
     include_scope: Option<bool>,
     openai_url: Option<String>,
     openai_model: Option<String>,
+    #[serde(default)]
+    allow_lan_http: bool,
     path: Option<String>,
     snippet: Option<String>,
     max_chars: Option<usize>,
@@ -166,6 +168,8 @@ struct RpcRequest {
     path: Option<PathBuf>,
     openai_url: Option<String>,
     openai_model: Option<String>,
+    #[serde(default)]
+    allow_lan_http: bool,
     url: Option<String>,
     query: Option<String>,
     scope_dir: Option<PathBuf>,
@@ -179,6 +183,8 @@ struct SemanticConfigRequest {
     gemma_home: Option<String>,
     openai_url: Option<String>,
     openai_model: Option<String>,
+    #[serde(default)]
+    allow_lan_http: bool,
     projector: Option<String>,
 }
 
@@ -304,9 +310,12 @@ fn error_reply(id: Option<u64>, error: &str) -> CString {
 fn parse_local_openai(
     url: Option<String>,
     model: Option<String>,
+    allow_lan_http: bool,
 ) -> Result<Option<LocalOpenAiConfig>> {
     match (url, model) {
-        (Some(url), Some(model)) => Ok(Some(LocalOpenAiConfig { url, model })),
+        (Some(url), Some(model)) => Ok(Some(
+            LocalOpenAiConfig::new(url, model).with_allow_lan_http(allow_lan_http),
+        )),
         (None, None) => Ok(None),
         _ => bail!("openai_url and openai_model must be specified together"),
     }
@@ -361,7 +370,7 @@ unsafe fn request(
             }
             Operation::Status => {
                 let include_scope = q.include_scope.unwrap_or(false);
-                let openai = parse_local_openai(q.openai_url, q.openai_model)?;
+                let openai = parse_local_openai(q.openai_url, q.openai_model, q.allow_lan_http)?;
                 let status = handle.with_aux_session(|session| match openai.as_ref() {
                     Some(cfg) => crate::diagnose::read_snapshot(&session.conn, |snapshot| {
                         let report = crate::status_with_local_openai(snapshot, cfg)?;
@@ -757,16 +766,26 @@ pub unsafe extern "C" fn lumen_rpc_json(
             "diagnose" => {
                 let db = require_nonempty_path(db, "empty database path")?;
                 let path = q.path.context("diagnose requires path")?;
-                let diagnosis = match parse_local_openai(q.openai_url, q.openai_model)? {
-                    Some(config) => crate::diagnose_local_openai(db, &path, &config)?,
-                    None => crate::diagnose(db, &path),
-                };
+                let diagnosis =
+                    match parse_local_openai(q.openai_url, q.openai_model, q.allow_lan_http)? {
+                        Some(config) => crate::diagnose_local_openai(db, &path, &config)?,
+                        None => crate::diagnose(db, &path),
+                    };
                 serde_json::to_value(diagnosis)?
             }
             "openai_models" => {
                 let url = q.url.context("openai_models requires url")?;
-                let models = crate::local_openai::list_models_for_url(&url)?;
+                let policy = crate::LocalHttpPolicy::from_allow_lan(q.allow_lan_http);
+                let models = crate::local_openai::list_models_for_url_with_policy(&url, policy)?;
                 serde_json::json!({ "url": url, "models": models })
+            }
+            "validate_local_http" => {
+                let url = q.url.context("validate_local_http requires url")?;
+                let policy = crate::LocalHttpPolicy::from_allow_lan(q.allow_lan_http);
+                match crate::local_openai::validate_local_http_url_syntax(&url, policy) {
+                    Ok(()) => serde_json::json!({ "valid": true }),
+                    Err(err) => serde_json::json!({ "valid": false, "error": err.to_string() }),
+                }
             }
             "volumes" => {
                 let db = require_nonempty_path(db, "empty database path")?;
@@ -828,7 +847,7 @@ pub unsafe extern "C" fn lumen_semantic_open_json(
             }
             None => None,
         };
-        let openai = parse_local_openai(cfg.openai_url, cfg.openai_model)?;
+        let openai = parse_local_openai(cfg.openai_url, cfg.openai_model, cfg.allow_lan_http)?;
         if let Some(ref openai) = openai {
             ensure!(
                 !openai.url.trim().is_empty() && !openai.model.trim().is_empty(),
@@ -2481,6 +2500,7 @@ mod tests {
         let cfg = LocalOpenAiConfig {
             url: server.url.clone(),
             model: "bge-m3".into(),
+            allow_lan_http: false,
         };
         let batch = crate::embed_local_openai_batch(&db, &cfg, 16).unwrap();
         assert_eq!(batch.new_embeddings, 1);
@@ -2752,6 +2772,7 @@ mod tests {
         let cfg = LocalOpenAiConfig {
             url: server.url.clone(),
             model: "bge-m3".into(),
+            allow_lan_http: false,
         };
         assert_eq!(
             crate::embed_local_openai_batch(&db, &cfg, 16)
@@ -3005,6 +3026,7 @@ mod tests {
         let openai = LocalOpenAiConfig {
             url: server.url.clone(),
             model: "bge-m3".into(),
+            allow_lan_http: false,
         };
         crate::embed_local_openai_batch(&db, &openai, 16).unwrap();
 
@@ -3314,5 +3336,84 @@ mod tests {
         assert!(!text.contains("secret_tok_12345"));
         assert!(text.contains("<HOME>/Library/Lumen"));
         assert!(text.contains("Bearer <REDACTED>"));
+    }
+
+    #[test]
+    fn lumen_rpc_validate_local_http_and_lan_opt_in_work_without_db() {
+        unsafe {
+            // Loopback allowed by default (allow_lan_http omitted).
+            let ok_loopback = reply(lumen_rpc_json(
+                ptr::null(),
+                cjson(&json!({
+                    "id": 101,
+                    "op": "validate_local_http",
+                    "url": "http://127.0.0.1:11434/v1"
+                }))
+                .as_ptr(),
+            ));
+            assert_eq!(ok_loopback, json!({"id": 101, "result": {"valid": true}}));
+
+            // Private LAN rejected by default.
+            let deny_lan_default = reply(lumen_rpc_json(
+                ptr::null(),
+                cjson(&json!({
+                    "id": 102,
+                    "op": "validate_local_http",
+                    "url": "http://192.168.1.100:11434/v1"
+                }))
+                .as_ptr(),
+            ));
+            assert_eq!(deny_lan_default["id"], json!(102));
+            assert_eq!(deny_lan_default["result"]["valid"], json!(false));
+            assert!(deny_lan_default["result"]["error"].as_str().is_some());
+
+            // Private LAN + .local mDNS accepted immediately (no DNS hang) when allow_lan_http = true.
+            for allowed in [
+                "http://192.168.1.100:11434/v1",
+                "http://10.0.0.5:8000/v1",
+                "http://[fd12:3456::1]:11434/v1",
+                "http://mac-studio.local:11434/v1",
+            ] {
+                let ok_lan = reply(lumen_rpc_json(
+                    ptr::null(),
+                    cjson(&json!({
+                        "id": 103,
+                        "op": "validate_local_http",
+                        "url": allowed,
+                        "allow_lan_http": true
+                    }))
+                    .as_ptr(),
+                ));
+                assert_eq!(
+                    ok_lan,
+                    json!({"id": 103, "result": {"valid": true}}),
+                    "expected valid LAN URL: {allowed}"
+                );
+            }
+
+            // Public IP & IMDS always rejected even when allow_lan_http = true.
+            for forbidden in [
+                "http://169.254.169.254/latest/meta-data",
+                "http://8.8.8.8:8000/v1",
+                "http://example.com/v1",
+                "http://[fe80::1]:8000/v1",
+            ] {
+                let denied = reply(lumen_rpc_json(
+                    ptr::null(),
+                    cjson(&json!({
+                        "id": 104,
+                        "op": "validate_local_http",
+                        "url": forbidden,
+                        "allow_lan_http": true
+                    }))
+                    .as_ptr(),
+                ));
+                assert_eq!(
+                    denied["result"]["valid"],
+                    json!(false),
+                    "expected forbidden URL rejected: {forbidden}"
+                );
+            }
+        }
     }
 }

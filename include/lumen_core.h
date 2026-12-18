@@ -26,9 +26,9 @@ LumenSessionHandle *lumen_session_open_lane(const char *database_path, const cha
 /* One NUL-terminated UTF-8 JSON request (no line framing). Use the lumen serve
  * name/text search, cached-hit validation, status, or excerpt fields; op may be omitted,
  * otherwise it must match the function. Status accepts optional include_scope,
- * openai_url, and openai_model (when both openai_* fields are set, status includes
- * local_openai coverage and scope if include_scope is true). Replies carry id and
- * hits/valid/status/context, or error (with id if decoded). Free every reply with
+ * openai_url, openai_model, and allow_lan_http (default false; when both openai_* fields
+ * are set, status includes local_openai coverage and scope if include_scope is true). Replies
+ * carry id and hits/valid/status/context, or error (with id if decoded). Free every reply with
  * lumen_string_free. */
 char *lumen_session_search_json(LumenSessionHandle *handle, const char *request_json);
 char *lumen_session_validate_json(LumenSessionHandle *handle, const char *request_json);
@@ -192,11 +192,12 @@ char *lumen_preview_sanitize_html_json(const char *request_json);
 
 /* Stateless read-only JSON RPC. database_path must be nonempty NUL-terminated UTF-8 for
  * "content_preview", "diagnose", "volumes", and "image_status", and may be NULL for
- * "openai_models".
+ * "openai_models" and "validate_local_http".
  * Supported requests:
  *   - {"id":u64,"op":"content_preview","roots":[str],"filter"?:ContentFilter}
- *   - {"id":u64,"op":"diagnose","path":str,"openai_url"?:str,"openai_model"?:str}
- *   - {"id":u64,"op":"openai_models","url":str}
+ *   - {"id":u64,"op":"diagnose","path":str,"openai_url"?:str,"openai_model"?:str,"allow_lan_http"?:bool}
+ *   - {"id":u64,"op":"openai_models","url":str,"allow_lan_http"?:bool}
+ *   - {"id":u64,"op":"validate_local_http","url":str,"allow_lan_http"?:bool}
  *   - {"id":u64,"op":"volumes"}
  *   - {"id":u64,"op":"image_status"}
  *   - {"id":u64,"op":"migrate_import","path":str}
@@ -207,7 +208,7 @@ char *lumen_rpc_json(const char *database_path, const char *request_json);
 
 /* Open a stateful semantic/image search handle lazily without starting child runtimes.
  * database_path must be nonempty NUL-terminated UTF-8. config_json is NUL-terminated
- * UTF-8 JSON: {"gemma_home"?:str,"openai_url"?:str,"openai_model"?:str,"projector"?:str}.
+ * UTF-8 JSON: {"gemma_home"?:str,"openai_url"?:str,"openai_model"?:str,"allow_lan_http"?:bool,"projector"?:str}.
  * When projector is set, the handle opens ImageSearchSession lazily on first search;
  * otherwise it opens GemmaSearchSession (local OpenAI when openai_url + openai_model are
  * set, or built-in Gemma). Returns NULL on invalid pointers/JSON/config.

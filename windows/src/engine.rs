@@ -1327,6 +1327,7 @@ impl EngineHandle {
                     let cfg = LocalOpenAiConfig {
                         url: embed_cfg.local_openai_url.trim().to_string(),
                         model: trimmed_model.to_string(),
+                        allow_lan_http: false,
                     };
                     let _ = self.run_local_openai_embed_stage(&cfg, &heavy_stop, notifier);
                 }
@@ -2611,6 +2612,7 @@ impl EngineHandle {
         let cfg = LocalOpenAiConfig {
             url: local_url.trim().to_string(),
             model: trimmed_model.to_string(),
+            allow_lan_http: false,
         };
         let mut guard = self.local_openai_session.try_lock().ok()?;
         let (cached_cfg, session) = guard.as_mut()?;
@@ -2743,6 +2745,7 @@ impl EngineHandle {
         let cfg = LocalOpenAiConfig {
             url: local_url.trim().to_string(),
             model: trimmed_model.to_string(),
+            allow_lan_http: false,
         };
         let mut guard = self
             .local_openai_session
@@ -2813,6 +2816,7 @@ impl EngineHandle {
         let cfg = LocalOpenAiConfig {
             url: local_url.trim().to_string(),
             model: trimmed_model.to_string(),
+            allow_lan_http: false,
         };
         let notifier = self.current_notifier();
 
@@ -2907,6 +2911,7 @@ impl EngineHandle {
             Some(LocalOpenAiConfig {
                 url: embed_cfg.local_openai_url.trim().to_string(),
                 model: embed_cfg.local_openai_model.trim().to_string(),
+                allow_lan_http: false,
             })
         } else {
             None
@@ -3302,6 +3307,7 @@ pub fn test_local_openai_embedding(url: &str, model: &str) -> std::result::Resul
     let cfg = LocalOpenAiConfig {
         url: url.trim().to_string(),
         model: trimmed_model.to_string(),
+        allow_lan_http: false,
     };
     let worker = LocalOpenAiWorker::new(&cfg).map_err(|e| format!("{e:#}"))?;
     let (_model_id, dims) = worker.probe().map_err(|e| format!("{e:#}"))?;

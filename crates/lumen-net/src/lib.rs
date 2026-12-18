@@ -7,9 +7,12 @@ pub mod sse;
 pub mod transport;
 
 pub use endpoint::{
-    MAX_API_KEY_BYTES, MAX_MODEL_ID_BYTES, MAX_URL_BYTES, ParsedLoopback, ProviderApiFormat,
-    is_loopback_base_url, normalize_models_endpoint, normalize_provider_endpoint,
-    parse_loopback_http, validate_api_key, validate_model_id,
+    LocalHttpPolicy, MAX_API_KEY_BYTES, MAX_MODEL_ID_BYTES, MAX_URL_BYTES, ParsedLoopback,
+    ProviderApiFormat, is_allowed_http_base_url, is_allowed_local_http_host,
+    is_local_or_private_lan_ip, is_loopback_base_url, is_private_lan_ip, is_valid_mdns_local_host,
+    normalize_models_endpoint, normalize_models_endpoint_with_policy, normalize_provider_endpoint,
+    normalize_provider_endpoint_with_policy, parse_local_http_with_policy, parse_loopback_http,
+    validate_api_key, validate_local_http_syntax, validate_model_id,
 };
 pub use loopback::{LoopbackHttpPool, ResponseLimits};
 pub use sse::{

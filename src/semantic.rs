@@ -5017,6 +5017,7 @@ mod tests {
         let config = LocalOpenAiConfig {
             url: format!("http://127.0.0.1:{port}/v1"),
             model: "bge-m3".into(),
+            allow_lan_http: false,
         };
         let model_id = "openai-local:bge-m3@16";
 
@@ -5238,6 +5239,7 @@ mod tests {
         let config = LocalOpenAiConfig {
             url: format!("http://127.0.0.1:{port}/v1"),
             model: "embed-upgrade".into(),
+            allow_lan_http: false,
         };
 
         // 1. Embed at 16d and verify status/search.
@@ -5313,6 +5315,7 @@ mod tests {
         let localhost_config = LocalOpenAiConfig {
             url: format!("http://localhost:{port}/v1"),
             model: "embed-upgrade".into(),
+            allow_lan_http: false,
         };
         {
             let conn = crate::open_read(&database).unwrap();
@@ -5365,6 +5368,7 @@ mod tests {
                 &LocalOpenAiConfig {
                     url: sock_url,
                     model: "embed-upgrade".into(),
+                    allow_lan_http: false,
                 },
             )
             .unwrap();
@@ -5377,6 +5381,7 @@ mod tests {
             let invalid_cfg = LocalOpenAiConfig {
                 url: "https://api.openai.com/v1".into(),
                 model: "never-indexed".into(),
+                allow_lan_http: false,
             };
             let degraded = crate::status_with_local_openai(&conn, &invalid_cfg).unwrap();
             assert_eq!(degraded["documents"], 2);

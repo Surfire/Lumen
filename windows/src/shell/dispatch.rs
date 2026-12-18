@@ -1466,6 +1466,7 @@ impl HostCore {
             model,
             api_key,
             api_format: crate::settings::parse_provider_api_format(&cfg.api_format),
+            allow_lan_http: false,
         })
     }
 

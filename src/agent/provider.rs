@@ -1,8 +1,9 @@
 //! Unified LLM streaming provider adapter (OpenAI Chat Completions + Anthropic Messages)
 //! over a minimal pluggable `HttpTransport`.
 //!
-//! - Loopback (`http://127.0.0.1`, `http://localhost`, `http://[::1]`) is handled directly
-//!   by pure-std Rust TCP streaming (zero extra crates).
+//! - Loopback (`http://127.0.0.1`, `http://localhost`, `http://[::1]`) and opted-in private
+//!   LAN `http://` endpoints are handled directly by `lumen_net::LoopbackHttpPool` (pure-std
+//!   HTTP/1.1 keep-alive with redirect refusal and resolved-IP policy guard).
 //! - Remote `https://` is delegated to the native OS transport callback (`URLSession` on macOS,
 //!   `WinHTTP` on Windows) so system proxies, PAC scripts, and enterprise root CAs work natively.
 
@@ -14,16 +15,14 @@ use crate::agent::{
     },
 };
 use anyhow::{Context, Result, bail, ensure};
+use lumen_net::{LocalHttpPolicy, LoopbackHttpPool, ResponseLimits, sanitize_error_body};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    io::{Read, Write},
-    net::{SocketAddr, TcpStream, ToSocketAddrs},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
 };
 
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -36,6 +35,7 @@ pub struct HttpStreamRequest {
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub timeout_secs: u64,
+    pub local_http_policy: LocalHttpPolicy,
 }
 
 #[derive(Clone, Debug)]
@@ -54,15 +54,26 @@ pub trait HttpTransport: Send + Sync {
     ) -> Result<HttpStreamOutcome>;
 }
 
-/// Routes loopback `http://` to built-in pure-std TCP streaming and remote `https://`
+/// Routes local/LAN `http://` to `lumen_net::LoopbackHttpPool` (enforcing per-request
+/// [`LocalHttpPolicy`], redirect refusal, and resolved-IP validation) and remote `https://`
 /// to an optional native host transport (`URLSession` / `WinHTTP`).
 pub struct HybridHttpTransport {
+    local_pool: LoopbackHttpPool,
     remote: Option<Arc<dyn HttpTransport>>,
 }
 
 impl HybridHttpTransport {
     pub fn new(remote: Option<Arc<dyn HttpTransport>>) -> Self {
-        Self { remote }
+        let limits = ResponseLimits {
+            label: "local provider",
+            max_body: MAX_RESPONSE_BYTES,
+            reject_redirects: true,
+            ..ResponseLimits::default()
+        };
+        Self {
+            local_pool: LoopbackHttpPool::new(8, limits),
+            remote,
+        }
     }
 }
 
@@ -75,7 +86,20 @@ impl HttpTransport for HybridHttpTransport {
     ) -> Result<HttpStreamOutcome> {
         let lower = req.url.trim().to_ascii_lowercase();
         if lower.starts_with("http://") {
-            return loopback_post_stream(req, cancel, on_chunk);
+            let mut net_req =
+                lumen_net::HttpStreamRequest::post(&req.url, req.headers.clone(), req.body.clone());
+            net_req.timeout_secs = req.timeout_secs.max(5);
+            net_req.max_response_bytes = MAX_RESPONSE_BYTES;
+            let outcome = self.local_pool.post_stream_with_policy(
+                &net_req,
+                req.local_http_policy,
+                cancel,
+                on_chunk,
+            )?;
+            return Ok(HttpStreamOutcome {
+                status: outcome.status,
+                content_type: outcome.content_type,
+            });
         }
         if lower.starts_with("https://") {
             let Some(remote) = &self.remote else {
@@ -83,7 +107,7 @@ impl HttpTransport for HybridHttpTransport {
             };
             return remote.post_stream(req, cancel, on_chunk);
         }
-        bail!("unsupported provider URL scheme; use https:// or loopback http://");
+        bail!("unsupported provider URL scheme; use https:// or local http://");
     }
 }
 
@@ -109,99 +133,38 @@ pub enum StreamDelta<'a> {
     Thinking(&'a str),
 }
 
-pub fn is_loopback_base_url(raw: &str) -> bool {
-    let lower = raw.trim().to_ascii_lowercase();
-    if let Some(rest) = lower.strip_prefix("http://") {
-        let authority = rest.split('/').next().unwrap_or("");
-        let host = if let Some(after) = authority.strip_prefix('[') {
-            after.split(']').next().unwrap_or("")
-        } else {
-            authority.split(':').next().unwrap_or("")
-        };
-        return matches!(host, "127.0.0.1" | "localhost" | "::1");
+fn to_net_api_format(api_format: ProviderApiFormat) -> lumen_net::ProviderApiFormat {
+    match api_format {
+        ProviderApiFormat::OpenAiChat => lumen_net::ProviderApiFormat::OpenAiChat,
+        ProviderApiFormat::AnthropicMessages => lumen_net::ProviderApiFormat::AnthropicMessages,
     }
-    false
+}
+
+pub fn is_loopback_base_url(raw: &str) -> bool {
+    lumen_net::is_loopback_base_url(raw)
+}
+
+pub fn is_allowed_http_base_url(raw: &str, policy: LocalHttpPolicy) -> bool {
+    lumen_net::is_allowed_http_base_url(raw, policy)
+}
+
+pub fn normalize_provider_endpoint_with_policy(
+    base_url: &str,
+    api_format: ProviderApiFormat,
+    policy: LocalHttpPolicy,
+) -> Result<String> {
+    lumen_net::normalize_provider_endpoint_with_policy(
+        base_url,
+        to_net_api_format(api_format),
+        policy,
+    )
 }
 
 pub fn normalize_provider_endpoint(
     base_url: &str,
     api_format: ProviderApiFormat,
 ) -> Result<String> {
-    let trimmed = base_url.trim();
-    ensure!(!trimmed.is_empty(), "provider base URL must not be empty");
-    ensure!(
-        !trimmed
-            .bytes()
-            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace()),
-        "provider base URL contains invalid characters"
-    );
-    ensure!(
-        !trimmed.contains('?') && !trimmed.contains('#'),
-        "provider base URL must not contain query or fragment"
-    );
-    let lower = trimmed.to_ascii_lowercase();
-    let is_https = lower.starts_with("https://");
-    let is_loopback = is_loopback_base_url(trimmed);
-    ensure!(
-        is_https || is_loopback,
-        "provider URL must use https:// or loopback http:// (127.0.0.1 / localhost / [::1])"
-    );
-
-    let without_trailing = trimmed.trim_end_matches('/');
-    let has_versioned = has_versioned_api_path(without_trailing);
-    match api_format {
-        ProviderApiFormat::OpenAiChat => {
-            if without_trailing.ends_with("/chat/completions") {
-                Ok(without_trailing.to_owned())
-            } else if has_versioned || without_trailing.ends_with("/openai") {
-                Ok(format!("{without_trailing}/chat/completions"))
-            } else {
-                Ok(format!("{without_trailing}/v1/chat/completions"))
-            }
-        }
-        ProviderApiFormat::AnthropicMessages => {
-            if without_trailing.ends_with("/messages") {
-                Ok(without_trailing.to_owned())
-            } else if has_versioned {
-                Ok(format!("{without_trailing}/messages"))
-            } else {
-                Ok(format!("{without_trailing}/v1/messages"))
-            }
-        }
-    }
-}
-
-/// Returns true if the URL's path (excluding scheme and authority) contains a versioned API
-/// segment such as `/v1`, `/api/v3`, `/api/paas/v4`, `/v1beta`, `/v1beta/openai`.
-fn has_versioned_api_path(url_no_trailing: &str) -> bool {
-    let Some((_, after_scheme)) = url_no_trailing.split_once("://") else {
-        return false;
-    };
-    let Some((_, path)) = after_scheme.split_once('/') else {
-        return false;
-    };
-    path.split('/').any(is_version_segment)
-}
-
-fn is_version_segment(seg: &str) -> bool {
-    let lower = seg.to_ascii_lowercase();
-    let Some(rest) = lower.strip_prefix('v') else {
-        return false;
-    };
-    let digit_count = rest.bytes().take_while(u8::is_ascii_digit).count();
-    if digit_count == 0 {
-        return false;
-    }
-    let suffix = &rest[digit_count..];
-    if suffix.is_empty() {
-        return true;
-    }
-    for tag in ["alpha", "beta", "rc"] {
-        if let Some(after) = suffix.strip_prefix(tag) {
-            return after.bytes().all(|b| b.is_ascii_digit());
-        }
-    }
-    false
+    normalize_provider_endpoint_with_policy(base_url, api_format, LocalHttpPolicy::LoopbackOnly)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -242,7 +205,11 @@ pub fn stream_model_turn_with_cache_key(
 ) -> Result<ModelTurnResult> {
     let model = provider.model.trim();
     ensure!(!model.is_empty(), "provider model must not be empty");
-    let url = normalize_provider_endpoint(&provider.base_url, provider.api_format)?;
+    let url = normalize_provider_endpoint_with_policy(
+        &provider.base_url,
+        provider.api_format,
+        provider.local_http_policy(),
+    )?;
 
     match provider.api_format {
         ProviderApiFormat::OpenAiChat => stream_openai_turn(
@@ -413,29 +380,30 @@ fn stream_openai_turn(
         payload["tools"] = Value::Array(tool_defs);
         payload["tool_choice"] = Value::String("auto".to_owned());
     }
+    let is_local_http = is_allowed_http_base_url(&provider.base_url, provider.local_http_policy());
     match thinking_level {
         ThinkingLevel::Auto => {}
         ThinkingLevel::Off => {
             payload["reasoning_effort"] = Value::String("none".to_owned());
-            if is_loopback_base_url(&provider.base_url) {
+            if is_local_http {
                 payload["chat_template_kwargs"] = json!({ "enable_thinking": false });
             }
         }
         ThinkingLevel::Low => {
             payload["reasoning_effort"] = Value::String("low".to_owned());
-            if is_loopback_base_url(&provider.base_url) {
+            if is_local_http {
                 payload["chat_template_kwargs"] = json!({ "enable_thinking": true });
             }
         }
         ThinkingLevel::Medium => {
             payload["reasoning_effort"] = Value::String("medium".to_owned());
-            if is_loopback_base_url(&provider.base_url) {
+            if is_local_http {
                 payload["chat_template_kwargs"] = json!({ "enable_thinking": true });
             }
         }
         ThinkingLevel::High => {
             payload["reasoning_effort"] = Value::String("high".to_owned());
-            if is_loopback_base_url(&provider.base_url) {
+            if is_local_http {
                 payload["chat_template_kwargs"] = json!({ "enable_thinking": true });
             }
         }
@@ -462,6 +430,7 @@ fn stream_openai_turn(
         headers,
         body: serde_json::to_vec(&payload)?,
         timeout_secs: DEFAULT_REQUEST_TIMEOUT_SECS,
+        local_http_policy: provider.local_http_policy(),
     };
 
     let mut sse = SseParser::new();
@@ -945,6 +914,7 @@ fn stream_anthropic_turn(
         headers,
         body: serde_json::to_vec(&payload)?,
         timeout_secs: DEFAULT_REQUEST_TIMEOUT_SECS,
+        local_http_policy: provider.local_http_policy(),
     };
 
     let mut sse = SseParser::new();
@@ -1609,395 +1579,4 @@ impl SseParser {
         }
         None
     }
-}
-
-// ---------------------------------------------------------------------------
-// Pure-std streaming loopback HTTP/1.1 client (no external crates)
-// ---------------------------------------------------------------------------
-
-struct ParsedLoopback {
-    host_header: String,
-    addrs: Vec<SocketAddr>,
-    path: String,
-}
-
-fn parse_loopback_http(url: &str) -> Result<ParsedLoopback> {
-    let rest = url
-        .trim()
-        .strip_prefix("http://")
-        .or_else(|| url.trim().strip_prefix("HTTP://"))
-        .context("expected http:// loopback URL")?;
-    let (authority, path_raw) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
-    };
-    ensure!(
-        !authority.contains('@') && !authority.is_empty(),
-        "invalid loopback authority"
-    );
-    let (display_host, resolve_host, port) = if let Some(after) = authority.strip_prefix('[') {
-        let close = after.find(']').context("unclosed IPv6 bracket")?;
-        let inner = &after[..close];
-        ensure!(inner == "::1", "only [::1] IPv6 loopback is permitted");
-        let port = parse_port(&after[close + 1..])?;
-        ("[::1]".to_owned(), "::1", port)
-    } else {
-        let (h, tail) = match authority.find(':') {
-            Some(c) => (&authority[..c], &authority[c..]),
-            None => (authority, ""),
-        };
-        let port = parse_port(tail)?;
-        if h == "127.0.0.1" {
-            ("127.0.0.1".to_owned(), "127.0.0.1", port)
-        } else if h.eq_ignore_ascii_case("localhost") {
-            ("localhost".to_owned(), "localhost", port)
-        } else {
-            bail!("non-loopback HTTP host '{h}' rejected");
-        }
-    };
-
-    let mut addrs = Vec::new();
-    for addr in (resolve_host, port).to_socket_addrs()? {
-        ensure!(addr.ip().is_loopback(), "host resolved outside loopback");
-        if !addrs.contains(&addr) {
-            addrs.push(addr);
-        }
-    }
-    ensure!(!addrs.is_empty(), "failed to resolve loopback address");
-    let host_header = if port == 80 {
-        display_host
-    } else {
-        format!("{display_host}:{port}")
-    };
-    Ok(ParsedLoopback {
-        host_header,
-        addrs,
-        path: path_raw.to_owned(),
-    })
-}
-
-fn parse_port(tail: &str) -> Result<u16> {
-    if tail.is_empty() {
-        return Ok(80);
-    }
-    let port_str = tail.strip_prefix(':').context("invalid port syntax")?;
-    let port: u16 = port_str.parse().context("invalid port number")?;
-    ensure!(port != 0, "port must not be zero");
-    Ok(port)
-}
-
-fn loopback_post_stream(
-    req: &HttpStreamRequest,
-    cancel: &AtomicBool,
-    on_chunk: &mut dyn FnMut(&[u8]) -> Result<bool>,
-) -> Result<HttpStreamOutcome> {
-    let parsed = parse_loopback_http(&req.url)?;
-    let deadline = Instant::now() + Duration::from_secs(req.timeout_secs.max(5));
-
-    let mut last_err = None;
-    let mut stream_opt = None;
-    for addr in &parsed.addrs {
-        match TcpStream::connect_timeout(addr, Duration::from_secs(5)) {
-            Ok(s) => {
-                stream_opt = Some(s);
-                break;
-            }
-            Err(err) => last_err = Some(err),
-        }
-    }
-    let mut stream = stream_opt.ok_or_else(|| {
-        last_err
-            .map(anyhow::Error::from)
-            .unwrap_or_else(|| anyhow::anyhow!("failed to connect to loopback provider"))
-    })?;
-    stream.set_read_timeout(Some(Duration::from_millis(200)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(15)))?;
-
-    let mut wire = Vec::with_capacity(512 + req.body.len());
-    write!(
-        wire,
-        "POST {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Length: {}\r\n",
-        parsed.path,
-        parsed.host_header,
-        req.body.len()
-    )?;
-    for (k, v) in &req.headers {
-        ensure!(
-            !k.bytes().any(|b| b == b'\r' || b == b'\n')
-                && !v.bytes().any(|b| b == b'\r' || b == b'\n'),
-            "header contains newline"
-        );
-        write!(wire, "{k}: {v}\r\n")?;
-    }
-    wire.extend_from_slice(b"\r\n");
-    wire.extend_from_slice(&req.body);
-    stream.write_all(&wire)?;
-    stream.flush()?;
-
-    // Read response headers.
-    let mut header_buf = Vec::new();
-    let mut tmp = [0u8; 4096];
-    let header_end;
-    loop {
-        if cancel.load(Ordering::Acquire) {
-            return Ok(HttpStreamOutcome {
-                status: 0,
-                content_type: None,
-            });
-        }
-        ensure!(Instant::now() < deadline, "loopback provider timed out");
-        match stream.read(&mut tmp) {
-            Ok(0) => bail!("unexpected EOF reading response headers"),
-            Ok(n) => {
-                header_buf.extend_from_slice(&tmp[..n]);
-                if let Some(pos) = find_header_end(&header_buf) {
-                    header_end = pos;
-                    break;
-                }
-                ensure!(header_buf.len() <= 64 * 1024, "response headers too large");
-            }
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                continue;
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err.into()),
-        }
-    }
-
-    let head_str =
-        std::str::from_utf8(&header_buf[..header_end]).context("non-UTF8 HTTP response headers")?;
-    let mut lines = head_str.split("\r\n");
-    let status_line = lines.next().context("missing HTTP status line")?;
-    let status: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .context("invalid HTTP status code")?;
-    if (300..400).contains(&status) {
-        bail!("provider redirected request (HTTP {status}); configure final URL directly");
-    }
-
-    let mut chunked = false;
-    let mut content_length: Option<usize> = None;
-    let mut content_type: Option<String> = None;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim();
-            if key == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
-                chunked = true;
-            } else if key == "content-length" {
-                content_length = val.parse().ok();
-            } else if key == "content-type" {
-                content_type = Some(val.to_owned());
-            }
-        }
-    }
-
-    let leftover = &header_buf[header_end + 4..];
-    if chunked {
-        stream_chunked_body(&mut stream, leftover, deadline, cancel, on_chunk)?;
-    } else if let Some(mut remaining) = content_length {
-        if !leftover.is_empty() {
-            let take = leftover.len().min(remaining);
-            remaining -= take;
-            if !on_chunk(&leftover[..take])? {
-                return Ok(HttpStreamOutcome {
-                    status,
-                    content_type,
-                });
-            }
-        }
-        while remaining > 0 {
-            if cancel.load(Ordering::Acquire) {
-                break;
-            }
-            ensure!(Instant::now() < deadline, "loopback stream timed out");
-            match stream.read(&mut tmp) {
-                Ok(0) => break,
-                Ok(n) => {
-                    let take = n.min(remaining);
-                    remaining -= take;
-                    if !on_chunk(&tmp[..take])? {
-                        break;
-                    }
-                }
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    continue;
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(err) => return Err(err.into()),
-            }
-        }
-    } else {
-        if !leftover.is_empty() && !on_chunk(leftover)? {
-            return Ok(HttpStreamOutcome {
-                status,
-                content_type,
-            });
-        }
-        loop {
-            if cancel.load(Ordering::Acquire) {
-                break;
-            }
-            ensure!(Instant::now() < deadline, "loopback stream timed out");
-            match stream.read(&mut tmp) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if !on_chunk(&tmp[..n])? {
-                        break;
-                    }
-                }
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    continue;
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(err) => return Err(err.into()),
-            }
-        }
-    }
-
-    Ok(HttpStreamOutcome {
-        status,
-        content_type,
-    })
-}
-
-fn stream_chunked_body(
-    stream: &mut TcpStream,
-    initial: &[u8],
-    deadline: Instant,
-    cancel: &AtomicBool,
-    on_chunk: &mut dyn FnMut(&[u8]) -> Result<bool>,
-) -> Result<()> {
-    let mut buf = initial.to_vec();
-    let mut tmp = [0u8; 4096];
-
-    loop {
-        // Ensure we have a chunk-size line terminated by CRLF.
-        let line_end = loop {
-            if let Some(pos) = find_crlf(&buf) {
-                break pos;
-            }
-            if cancel.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            ensure!(Instant::now() < deadline, "chunked stream timed out");
-            match stream.read(&mut tmp) {
-                Ok(0) => return Ok(()),
-                Ok(n) => buf.extend_from_slice(&tmp[..n]),
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    continue;
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(err) => return Err(err.into()),
-            }
-        };
-
-        let size_line = std::str::from_utf8(&buf[..line_end])
-            .context("invalid chunked size line")?
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim();
-        let mut chunk_remaining =
-            usize::from_str_radix(size_line, 16).context("invalid hex chunk size")?;
-        buf.drain(..line_end + 2);
-        if chunk_remaining == 0 {
-            return Ok(());
-        }
-
-        // Stream chunk payload immediately as bytes arrive.
-        while chunk_remaining > 0 {
-            if !buf.is_empty() {
-                let take = buf.len().min(chunk_remaining);
-                let slice: Vec<u8> = buf.drain(..take).collect();
-                chunk_remaining -= take;
-                if !on_chunk(&slice)? {
-                    return Ok(());
-                }
-                continue;
-            }
-            if cancel.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            ensure!(Instant::now() < deadline, "chunked body timed out");
-            match stream.read(&mut tmp) {
-                Ok(0) => bail!("unexpected EOF inside HTTP chunk"),
-                Ok(n) => buf.extend_from_slice(&tmp[..n]),
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    continue;
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(err) => return Err(err.into()),
-            }
-        }
-
-        // Consume trailing CRLF after chunk payload.
-        while buf.len() < 2 {
-            if cancel.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            match stream.read(&mut tmp) {
-                Ok(0) => return Ok(()),
-                Ok(n) => buf.extend_from_slice(&tmp[..n]),
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    continue;
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(err) => return Err(err.into()),
-            }
-        }
-        if buf.starts_with(b"\r\n") {
-            buf.drain(..2);
-        }
-    }
-}
-
-fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n")
-}
-
-fn find_crlf(buf: &[u8]) -> Option<usize> {
-    buf.windows(2).position(|w| w == b"\r\n")
-}
-
-fn sanitize_error_body(raw: &[u8]) -> String {
-    let text = String::from_utf8_lossy(raw);
-    let compact: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut out: String = compact.chars().take(240).collect();
-    if out.is_empty() {
-        out = "provider rejected request".to_owned();
-    }
-    out
 }

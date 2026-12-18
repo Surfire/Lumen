@@ -62,7 +62,12 @@ pub use image_search::{
 };
 pub use index::{backfill_cjk_bigrams_batch, scan, scan_with_progress};
 pub use local_openai::{
-    LocalOpenAiConfig, LocalOpenAiWorker, ValidatedEndpoint, validate_loopback_url,
+    LocalOpenAiConfig, LocalOpenAiWorker, ValidatedEndpoint, validate_local_http_url,
+    validate_local_http_url_syntax, validate_loopback_url,
+};
+pub use lumen_net::{
+    LocalHttpPolicy, is_allowed_http_base_url, is_allowed_local_http_host,
+    is_local_or_private_lan_ip, is_private_lan_ip,
 };
 pub use model::{Model, ModelBackend};
 pub use name_fast::NameIndexStats;

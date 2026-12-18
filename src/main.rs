@@ -346,19 +346,22 @@ impl ScopeArgs {
 
 #[derive(Args, Clone, Debug, Default)]
 struct OpenAiArgs {
-    /// Loopback OpenAI-compatible embedding endpoint URL (http://127.0.0.1..., localhost, [::1], or unix://).
+    /// Local OpenAI-compatible embedding endpoint URL (loopback http://, unix://, or private LAN http:// with --allow-lan-http).
     #[arg(long, value_name = "URL", requires = "openai_model")]
     openai_url: Option<String>,
     /// Embedding model name served by the local OpenAI-compatible endpoint.
     #[arg(long, value_name = "MODEL", requires = "openai_url")]
     openai_model: Option<String>,
+    /// Opt in to private LAN HTTP endpoints (RFC1918, IPv6 ULA, .local mDNS) for self-hosted local OpenAI servers.
+    #[arg(long)]
+    allow_lan_http: bool,
 }
 
 impl OpenAiArgs {
     fn config(self) -> Option<LocalOpenAiConfig> {
-        self.openai_url
-            .zip(self.openai_model)
-            .map(|(url, model)| LocalOpenAiConfig { url, model })
+        self.openai_url.zip(self.openai_model).map(|(url, model)| {
+            LocalOpenAiConfig::new(url, model).with_allow_lan_http(self.allow_lan_http)
+        })
     }
 }
 
@@ -376,12 +379,15 @@ struct SemanticArgs {
     /// Language profile (defaults to en for a helper).
     #[arg(long, requires = "helper")]
     language: Option<String>,
-    /// Loopback OpenAI-compatible embedding endpoint URL (http://127.0.0.1..., localhost, [::1], or unix://).
+    /// Local OpenAI-compatible embedding endpoint URL (loopback http://, unix://, or private LAN http:// with --allow-lan-http).
     #[arg(long, value_name = "URL", requires = "openai_model", conflicts_with_all = ["gemma", "helper", "language"])]
     openai_url: Option<String>,
     /// Embedding model name served by the local OpenAI-compatible endpoint.
     #[arg(long, value_name = "MODEL", requires = "openai_url", conflicts_with_all = ["gemma", "helper", "language"])]
     openai_model: Option<String>,
+    /// Opt in to private LAN HTTP endpoints (RFC1918, IPv6 ULA, .local mDNS) for self-hosted local OpenAI servers.
+    #[arg(long)]
+    allow_lan_http: bool,
 }
 
 enum ConfiguredModel {
@@ -393,10 +399,9 @@ enum ConfiguredModel {
 impl SemanticArgs {
     fn configure(self) -> Result<Option<ConfiguredModel>> {
         if let Some((url, model)) = self.openai_url.zip(self.openai_model) {
-            return Ok(Some(ConfiguredModel::LocalOpenAi(LocalOpenAiConfig {
-                url,
-                model,
-            })));
+            return Ok(Some(ConfiguredModel::LocalOpenAi(
+                LocalOpenAiConfig::new(url, model).with_allow_lan_http(self.allow_lan_http),
+            )));
         }
         if self.gemma {
             return Ok(Some(ConfiguredModel::Gemma(GemmaModel::installed(
@@ -567,10 +572,13 @@ enum Action {
         #[arg(long)]
         verify: bool,
     },
-    /// List models advertised by a strict loopback OpenAI-compatible local server.
+    /// List models advertised by a local (or opted-in private LAN) OpenAI-compatible server.
     OpenaiModels {
         #[arg(long, value_name = "URL")]
         url: String,
+        /// Opt in to private LAN HTTP endpoints (RFC1918, IPv6 ULA, .local mDNS).
+        #[arg(long)]
+        allow_lan_http: bool,
     },
     /// Check whether Gemma has indexed the opted-in document scope and is ready for the launcher.
     GemmaStatus {
@@ -1057,8 +1065,12 @@ fn main() -> Result<()> {
                 println!("{}", gemma_status(inspection, verify, None));
             }
         }
-        Action::OpenaiModels { url } => {
-            let models = lumen::local_openai::list_models_for_url(&url)?;
+        Action::OpenaiModels {
+            url,
+            allow_lan_http,
+        } => {
+            let policy = lumen::LocalHttpPolicy::from_allow_lan(allow_lan_http);
+            let models = lumen::local_openai::list_models_for_url_with_policy(&url, policy)?;
             println!(
                 "{}",
                 serde_json::to_string(&json!({"url": url, "models": models}))?
@@ -1385,6 +1397,31 @@ mod tests {
                 "--url",
                 "http://127.0.0.1:8000/v1",
             ],
+            vec![
+                "lumen",
+                "openai-models",
+                "--url",
+                "http://192.168.1.100:11434/v1",
+                "--allow-lan-http",
+            ],
+            vec![
+                "lumen",
+                "model-status",
+                "--openai-url",
+                "http://192.168.1.100:11434/v1",
+                "--openai-model",
+                "bge-m3",
+                "--allow-lan-http",
+            ],
+            vec![
+                "lumen",
+                "embed",
+                "--openai-url",
+                "http://192.168.1.100:11434/v1",
+                "--openai-model",
+                "bge-m3",
+                "--allow-lan-http",
+            ],
         ] {
             assert!(
                 Cli::try_parse_from(&args).is_ok(),
@@ -1445,6 +1482,7 @@ mod tests {
             &LocalOpenAiConfig {
                 url: "https://api.openai.com/v1".into(),
                 model: "text-embedding-3-small".into(),
+                allow_lan_http: false,
             },
             true,
         );
@@ -1511,6 +1549,7 @@ mod tests {
         let cfg = LocalOpenAiConfig {
             url: format!("http://127.0.0.1:{port}/v1"),
             model: "bge-m3".into(),
+            allow_lan_http: false,
         };
         let unchecked = local_openai_status(&cfg, false);
         assert_eq!(unchecked["available"], true);

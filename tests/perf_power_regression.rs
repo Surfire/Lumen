@@ -181,6 +181,7 @@ fn o1_semantic_coverage_tracks_vectors_skipped_and_availability_transitions() {
     let cfg = LocalOpenAiConfig {
         url: server.url.clone(),
         model: "perf-test-embed".into(),
+        allow_lan_http: false,
     };
     let model_id = "openai-local:perf-test-embed@16";
 
@@ -373,6 +374,7 @@ fn semantic_budget_decouples_code_and_structured_data_while_keeping_fts5_lexical
     let cfg = LocalOpenAiConfig {
         url: server.url.clone(),
         model: "decouple-embed".into(),
+        allow_lan_http: false,
     };
     let model_id = "openai-local:decouple-embed@16";
     let batch = embed_local_openai_batch(&db, &cfg, 32).unwrap();

@@ -28,6 +28,16 @@ pub struct AgentProviderConfig {
     pub api_key: Option<String>,
     #[serde(default)]
     pub api_format: ProviderApiFormat,
+    /// Opt-in flag permitting plaintext `http://` endpoints on private LANs
+    /// (RFC 1918 IPv4, IPv6 ULA `fc00::/7`, or `.local` mDNS resolving strictly to local/LAN IPs).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_lan_http: bool,
+}
+
+impl AgentProviderConfig {
+    pub const fn local_http_policy(&self) -> lumen_net::LocalHttpPolicy {
+        lumen_net::LocalHttpPolicy::from_allow_lan(self.allow_lan_http)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

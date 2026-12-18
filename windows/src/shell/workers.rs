@@ -795,6 +795,7 @@ impl ShellRuntime {
                         api_format: crate::settings::parse_provider_api_format(
                             &provider.api_format,
                         ),
+                        allow_lan_http: false,
                     },
                     context: lumen::agent::types::ContextAttachment {
                         scope_dir,

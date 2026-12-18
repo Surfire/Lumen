@@ -1168,3 +1168,220 @@ test("settings.js shows battery-paused banner, posts set_allow_heavy_on_battery 
   assert.equal(settings.dom.indexBatteryBanner.hidden, true);
   assert.equal(settings.dom.indexBatteryOverrideBadge.hidden, true);
 });
+
+test("settings.js renders opt-in LAN HTTP toggle, dispatches set_allow_lan_http, and enforces LAN/public URL rules (#93)", () => {
+  const { settings, postedMessages, sendHost } = bootRealSettingsApp();
+  settings.setActiveTab("ai", false);
+  postedMessages.length = 0;
+
+  sendHost({
+    type: "settings_snapshot",
+    ...makeBaseSnapshot({
+      locale: "en",
+      allow_lan_http: false,
+      embedding_backend: "local_openai",
+      local_openai_url: "http://127.0.0.1:11434/v1",
+      local_openai_model: "nomic-embed-text",
+    }),
+  });
+
+  // 1. Toggle renders with readable fallback text (never raw i18n keys) and defaults unchecked.
+  assert.ok(settings.dom.allowLanHttpToggle, "#allow-lan-http-toggle must be bound");
+  assert.equal(settings.dom.allowLanHttpToggle.checked, false);
+  assert.ok(
+    settings.dom.allowLanHttpTitle.textContent.length > 0 &&
+      settings.dom.allowLanHttpTitle.textContent !== "settings.network.allow_lan_http_title",
+    "LAN HTTP title must render human-readable text"
+  );
+  assert.ok(
+    settings.dom.allowLanHttpDesc.textContent.length > 0 &&
+      settings.dom.allowLanHttpDesc.textContent !== "settings.network.allow_lan_http_desc",
+    "LAN HTTP description must render human-readable text"
+  );
+
+  // 2. While allow_lan_http == false, RFC 1918 / ULA / .local HTTP is blocked in UI validation.
+  assert.equal(
+    settings.validateEndpointUrlClient("http://127.0.0.1:11434/v1", false, { allowHttps: false }).ok,
+    true
+  );
+  assert.equal(
+    settings.validateEndpointUrlClient("http://192.168.1.50:11434/v1", false, { allowHttps: false }).ok,
+    false
+  );
+  assert.equal(
+    settings.validateEndpointUrlClient("http://[fd12:3456::1]:11434/v1", false, { allowHttps: true }).ok,
+    false
+  );
+  assert.equal(
+    settings.validateEndpointUrlClient("http://ollama.local:11434/v1", false, { allowHttps: true }).ok,
+    false
+  );
+
+  settings.dom.aiNameInput.value = "LAN Ollama";
+  settings.dom.aiBaseurlInput.value = "http://192.168.1.50:11434/v1";
+  settings.dom.aiModelInput.value = "qwen3";
+  settings.dom.aiProviderForm.dispatchEvent({ type: "submit", bubbles: true });
+  assert.equal(
+    postedMessages.some((m) => m.type === "save_ai_provider"),
+    false,
+    "LAN HTTP AI provider submit must be blocked while allow_lan_http is false"
+  );
+
+  // 3. Toggling allow_lan_http dispatches set_allow_lan_http { enabled: true } and unlocks private LAN HTTP.
+  settings.dom.allowLanHttpToggle.checked = true;
+  settings.dom.allowLanHttpToggle.dispatchEvent({ type: "change", bubbles: true });
+  assert.deepEqual(postedMessages.at(-1), {
+    type: "set_allow_lan_http",
+    enabled: true,
+  });
+
+  for (const allowedLan of [
+    "http://10.0.0.8:8000/v1",
+    "http://172.16.4.2:11434/v1",
+    "http://172.31.255.1:11434/v1",
+    "http://192.168.1.50:11434/v1",
+    "http://[fc00::1]:11434/v1",
+    "http://[fd12:3456::1]:11434/v1",
+    "http://ollama.local:11434/v1",
+  ]) {
+    assert.equal(
+      settings.validateEndpointUrlClient(allowedLan, true, { allowHttps: false }).ok,
+      true,
+      `Expected ${allowedLan} accepted when allow_lan_http=true`
+    );
+  }
+
+  // Public IPs, 169.254.*, 0.0.0.0, CGNAT, and public domains over http:// remain rejected even when enabled.
+  for (const rejectedHttp of [
+    "http://8.8.8.8:8000/v1",
+    "http://169.254.169.254/v1",
+    "http://0.0.0.0:11434/v1",
+    "http://100.64.0.1:11434/v1",
+    "http://172.32.0.1:11434/v1",
+    "http://[fe80::1]:11434/v1",
+    "http://example.com/v1",
+    "http://api.openai.com/v1",
+  ]) {
+    const res = settings.validateEndpointUrlClient(rejectedHttp, true, { allowHttps: true });
+    assert.equal(res.ok, false, `Expected ${rejectedHttp} rejected even when allow_lan_http=true`);
+    assert.ok(res.error && res.error.length > 0, `Expected clear hint for ${rejectedHttp}`);
+  }
+
+  // Submitting RFC 1918 AI provider and Local OpenAI embedding now succeeds and posts to host.
+  postedMessages.length = 0;
+  settings.dom.aiProviderForm.dispatchEvent({ type: "submit", bubbles: true });
+  assert.equal(postedMessages.at(-1).type, "save_ai_provider");
+  assert.equal(postedMessages.at(-1).base_url, "http://192.168.1.50:11434/v1");
+
+  settings.dom.embeddingBackendSelect.value = "local_openai";
+  settings.dom.localOpenAiUrlInput.value = "http://ollama.local:11434/v1";
+  settings.dom.localOpenAiModelInput.value = "nomic-embed-text";
+  settings.dom.localOpenAiSaveBtn.click();
+  assert.equal(postedMessages.at(-1).type, "set_embedding_config");
+  assert.equal(postedMessages.at(-1).local_openai_url, "http://ollama.local:11434/v1");
+});
+
+test("settings.js renders Double-Tap hotkey chips, dispatches double_tap set_hotkey, and records direct Ctrl double-tap (#94)", () => {
+  const { settings, document, postedMessages, sendHost } = bootRealSettingsApp();
+  settings.setActiveTab("general", false);
+  postedMessages.length = 0;
+
+  sendHost({
+    type: "settings_snapshot",
+    ...makeBaseSnapshot({
+      locale: "en",
+      hotkey_modifiers: 0x0001,
+      hotkey_vk: 0x20,
+      hotkey_double_tap: null,
+      hotkey_status: { active: true, shortcut: "Alt+Space", conflict: null },
+    }),
+  });
+
+  // 1. Selector renders readable labels and highlights "Standard shortcut" by default.
+  assert.ok(settings.dom.hotkeyDoubleTapChips, "#hotkey-double-tap-chips must be bound");
+  assert.ok(
+    settings.dom.hotkeyDoubleTapLabel.textContent.length > 0 &&
+      settings.dom.hotkeyDoubleTapLabel.textContent !== "settings.hotkey.double_tap_label"
+  );
+  const chips = settings.dom.hotkeyDoubleTapChips.querySelectorAll(".seg-btn");
+  assert.equal(chips.length, 5);
+  for (const chip of chips) {
+    assert.ok(
+      chip.textContent.length > 0 && !chip.textContent.startsWith("settings.hotkey."),
+      `Chip must not render raw i18n key: ${chip.textContent}`
+    );
+  }
+  const noneChip = chips.find((b) => (b.dataset.doubleTap || "") === "");
+  const ctrlChip = chips.find((b) => b.dataset.doubleTap === "Double+Ctrl");
+  const winChip = chips.find((b) => b.dataset.doubleTap === "Double+Win");
+  assert.equal(noneChip.classList.contains("is-active"), true);
+  assert.equal(ctrlChip.classList.contains("is-active"), false);
+
+  // 2. Clicking Double-Ctrl chip dispatches set_hotkey { double_tap: "Double+Ctrl" }.
+  ctrlChip.click();
+  assert.deepEqual(postedMessages.at(-1), {
+    type: "set_hotkey",
+    modifiers: 0,
+    vk: 0,
+    double_tap: "Double+Ctrl",
+  });
+
+  // 3. Snapshot update reflects Double+Ctrl active state and updates keycaps + cheat badge.
+  sendHost({
+    type: "settings_snapshot",
+    ...makeBaseSnapshot({
+      locale: "en",
+      hotkey_modifiers: 0,
+      hotkey_vk: 0,
+      hotkey_double_tap: "Double+Ctrl",
+      hotkey_status: { active: true, shortcut: "Double+Ctrl", conflict: null },
+    }),
+  });
+  assert.equal(ctrlChip.classList.contains("is-active"), true);
+  assert.equal(noneChip.classList.contains("is-active"), false);
+  assert.equal(settings.dom.cheatGlobalHotkey.textContent, "Double+Ctrl");
+
+  // Clicking Double-Win dispatches Double+Win.
+  winChip.click();
+  assert.deepEqual(postedMessages.at(-1), {
+    type: "set_hotkey",
+    modifiers: 0,
+    vk: 0,
+    double_tap: "Double+Win",
+  });
+
+  // Clicking Standard shortcut restores standard shortcut (Alt+Space).
+  noneChip.click();
+  assert.deepEqual(postedMessages.at(-1), {
+    type: "set_hotkey",
+    modifiers: 0x0001,
+    vk: 0x20,
+  });
+
+  // 4. Direct double-tap Ctrl while recording binds Double+Ctrl without breaking Ctrl+Space combos.
+  postedMessages.length = 0;
+  settings.dom.hotkeyRecordBtn.click();
+  assert.deepEqual(postedMessages.at(-1), { type: "set_hotkey_recording", active: true });
+
+  document.dispatchEvent({ type: "keydown", code: "ControlLeft", key: "Control", ctrlKey: true, bubbles: true });
+  document.dispatchEvent({ type: "keyup", code: "ControlLeft", key: "Control", ctrlKey: false, bubbles: true });
+  document.dispatchEvent({ type: "keydown", code: "ControlLeft", key: "Control", ctrlKey: true, bubbles: true });
+  document.dispatchEvent({ type: "keyup", code: "ControlLeft", key: "Control", ctrlKey: false, bubbles: true });
+  assert.deepEqual(postedMessages.at(-1), {
+    type: "set_hotkey",
+    modifiers: 0,
+    vk: 0,
+    double_tap: "Double+Ctrl",
+  });
+
+  // Standard Ctrl+Space during recording still binds Ctrl+Space.
+  postedMessages.length = 0;
+  settings.dom.hotkeyRecordBtn.click();
+  document.dispatchEvent({ type: "keydown", code: "ControlLeft", key: "Control", ctrlKey: true, bubbles: true });
+  document.dispatchEvent({ type: "keydown", code: "Space", key: " ", ctrlKey: true, bubbles: true });
+  assert.deepEqual(postedMessages.at(-1), {
+    type: "set_hotkey",
+    modifiers: 0x0002,
+    vk: 0x20,
+  });
+});

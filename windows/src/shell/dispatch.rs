@@ -145,17 +145,44 @@ impl HostCore {
                 }));
                 effects
             }
-            UiToHost::SetHotKey { modifiers, vk } => {
-                let clean_mods = modifiers & 0x000F;
-                let candidate = HotKeyConfig {
-                    modifiers: clean_mods,
-                    vk,
+            UiToHost::SetHotKey {
+                modifiers,
+                vk,
+                double_tap,
+            } => {
+                let candidate = if let Some(raw_dt) = double_tap
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let Some(modifier) =
+                        lumen_domain::double_tap::DoubleTapModifier::parse_canonical(raw_dt)
+                            .or_else(|| {
+                                lumen_domain::double_tap::DoubleTapModifier::parse_modifier_name(
+                                    raw_dt,
+                                )
+                            })
+                    else {
+                        let msg = if self.is_zh() {
+                            "双击快捷键无效，请选择 Double+Ctrl / Double+Alt / Double+Shift / Double+Win"
+                        } else {
+                            "Invalid double-tap shortcut: choose Double+Ctrl, Double+Alt, Double+Shift, or Double+Win"
+                        };
+                        let mut effects = self.finish_hotkey_recording_effects();
+                        effects.push(toast_error(msg));
+                        effects.push(self.settings_snapshot_effect());
+                        return effects;
+                    };
+                    HotKeyConfig::from_double_tap(modifier)
+                } else {
+                    let clean_mods = modifiers & 0x000F;
+                    HotKeyConfig::new(clean_mods, vk)
                 };
                 if !candidate.is_valid() {
                     let msg = if self.is_zh() {
-                        "快捷键无效，请使用组合键、单按 Win / RWin 键或功能键"
+                        "快捷键无效，请使用组合键、双击修饰键、单按 Win / RWin 键或功能键"
                     } else {
-                        "Invalid shortcut: use a modifier combo, standalone Win / RWin key, or F-key"
+                        "Invalid shortcut: use a modifier combo, double-tap modifier, standalone Win / RWin key, or F-key"
                     };
                     let mut effects = self.finish_hotkey_recording_effects();
                     effects.push(toast_error(msg));
@@ -239,11 +266,11 @@ impl HostCore {
                     effects.push(self.settings_snapshot_effect());
                     return effects;
                 };
-                if candidate.is_standalone_win_key() {
+                if candidate.is_standalone_win_key() || candidate.is_double_tap() {
                     let msg = if self.is_zh() {
-                        "单按 Win / RWin 键仅支持主启动器，请为剪贴板历史使用组合键或功能键"
+                        "单按 Win / RWin 键及双击修饰键仅支持主启动器，请为剪贴板历史使用组合键或功能键"
                     } else {
-                        "Standalone Win / RWin tap is reserved for the main launcher hotkey. Use a modifier combo or F-key for Clipboard History."
+                        "Standalone Win / RWin tap and double-tap modifiers are reserved for the main launcher hotkey. Use a modifier combo or F-key for Clipboard History."
                     };
                     let mut effects = self.finish_hotkey_recording_effects();
                     effects.push(toast_error(msg));
@@ -944,6 +971,17 @@ impl HostCore {
                     HostEffect::TestLocalOpenAiEmbedding { url, model },
                 ]
             }
+            UiToHost::SetAllowLanHttp { enabled } => {
+                if self.settings.allow_lan_http != enabled {
+                    self.settings_mut().allow_lan_http = enabled;
+                    self.local_openai_test_result = None;
+                    self.sync_engine_embedding_config();
+                    self.refresh_gemma_cache();
+                }
+                let mut effects = self.persist_settings();
+                effects.push(self.settings_snapshot_effect());
+                effects
+            }
             UiToHost::ImportOfflineGemmaFile => {
                 if self.gemma_downloading {
                     return vec![toast_info(self.t(
@@ -1466,7 +1504,7 @@ impl HostCore {
             model,
             api_key,
             api_format: crate::settings::parse_provider_api_format(&cfg.api_format),
-            allow_lan_http: false,
+            allow_lan_http: self.settings.allow_lan_http,
         })
     }
 

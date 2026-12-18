@@ -151,6 +151,7 @@ fn host_core_handles_all_ui_to_host_transitions() {
     let hotkey_effects = core.handle_ui_message(UiToHost::SetHotKey {
         modifiers: 0x0006,
         vk: 0x20,
+        double_tap: None,
     });
     assert!(hotkey_effects.iter().any(|e| matches!(
         e,
@@ -784,6 +785,7 @@ fn windows_uat_regressions_cover_hotkey_quick_switch_shell_filter_and_context_l1
     let invalid = core.handle_ui_message(UiToHost::SetHotKey {
         modifiers: 0,
         vk: b'K' as u32,
+        double_tap: None,
     });
     assert!(invalid.iter().any(|e| matches!(
         e,
@@ -798,6 +800,7 @@ fn windows_uat_regressions_cover_hotkey_quick_switch_shell_filter_and_context_l1
     let valid = core.handle_ui_message(UiToHost::SetHotKey {
         modifiers: 0x0002,
         vk: 0x20,
+        double_tap: None,
     });
     let snap_pos = valid
         .iter()
@@ -842,6 +845,7 @@ fn windows_uat_regressions_cover_hotkey_quick_switch_shell_filter_and_context_l1
     let bare_win = core.handle_ui_message(UiToHost::SetHotKey {
         modifiers: 0,
         vk: crate::hotkey::VK_LWIN,
+        double_tap: None,
     });
     assert!(
         bare_win.iter().any(|e| matches!(
@@ -866,6 +870,7 @@ fn windows_uat_regressions_cover_hotkey_quick_switch_shell_filter_and_context_l1
     let bare_rwin = core.handle_ui_message(UiToHost::SetHotKey {
         modifiers: 0,
         vk: crate::hotkey::VK_RWIN,
+        double_tap: None,
     });
     assert!(
         bare_rwin.iter().any(|e| matches!(
@@ -881,6 +886,7 @@ fn windows_uat_regressions_cover_hotkey_quick_switch_shell_filter_and_context_l1
     let invalid_mod_win = core.handle_ui_message(UiToHost::SetHotKey {
         modifiers: 0x0002,
         vk: crate::hotkey::VK_LWIN,
+        double_tap: None,
     });
     assert!(
         invalid_mod_win.iter().any(|e| matches!(
@@ -1164,10 +1170,7 @@ fn wave_a_regressions_zero_hydration_selection_ai_updates_and_layout() {
     );
 
     // 8. Hotkey rollback restores prior hotkey & emits error toast.
-    let prev_hk = HotKeyConfig {
-        modifiers: 0x0002,
-        vk: 0x20,
-    };
+    let prev_hk = HotKeyConfig::new(0x0002, 0x20);
     let rollback = core.handle_hotkey_rebind_failed(
         prev_hk,
         HotKeyStatus {
@@ -4974,6 +4977,7 @@ fn custom_panel_keybindings_rebind_swap_global_conflict_and_dynamic_menus() {
     let global_conflict = core.handle_ui_message(UiToHost::SetHotKey {
         modifiers: crate::hotkey::MOD_CONTROL,
         vk: b'P' as u32,
+        double_tap: None,
     });
     assert!(global_conflict.iter().any(|e| matches!(
         e,
@@ -5370,6 +5374,7 @@ fn clipboard_hotkey_mutual_conflict_validation_and_toggle_ux() {
     let main_conflict = core.handle_ui_message(UiToHost::SetHotKey {
         modifiers: crate::hotkey::MOD_CONTROL | crate::hotkey::MOD_SHIFT,
         vk: b'V' as u32,
+        double_tap: None,
     });
     assert!(main_conflict.iter().any(|e| matches!(
         e,
@@ -5564,16 +5569,19 @@ fn rejected_hotkey_rebind_resumes_recording_and_reset_all_guards_clipboard_hotke
         UiToHost::SetHotKey {
             modifiers: 0,
             vk: b'A' as u32,
+            double_tap: None,
         },
         // Mutual conflict with clipboard hotkey (Ctrl+Shift+V)
         UiToHost::SetHotKey {
             modifiers: crate::hotkey::MOD_CONTROL | crate::hotkey::MOD_SHIFT,
             vk: b'V' as u32,
+            double_tap: None,
         },
         // Panel conflict (Ctrl+Y default inline preview)
         UiToHost::SetHotKey {
             modifiers: crate::hotkey::MOD_CONTROL,
             vk: b'Y' as u32,
+            double_tap: None,
         },
     ] {
         let _ = core.handle_ui_message(UiToHost::SetHotKeyRecording { active: true });
@@ -5659,4 +5667,178 @@ fn rejected_hotkey_rebind_resumes_recording_and_reset_all_guards_clipboard_hotke
         })
     )));
     assert!(core.settings().keybindings.is_empty());
+}
+
+#[test]
+fn issue_93_allow_lan_http_host_core_plumbing_and_validation() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+    core.set_settings_window_visible(true);
+
+    // 1. Safe default: allow_lan_http == false, RFC 1918 AI provider is rejected.
+    assert!(!core.settings().allow_lan_http);
+    assert!(!core.settings_snapshot().allow_lan_http);
+
+    let rejected_lan = core.handle_ui_message(UiToHost::SaveAiProvider {
+        id: None,
+        name: "LAN Ollama".to_string(),
+        base_url: "http://192.168.1.50:11434/v1".to_string(),
+        model: "qwen3".to_string(),
+        api_format: Some("openai_chat".to_string()),
+        api_key: None,
+        clear_api_key: false,
+        set_active: true,
+    });
+    assert!(
+        rejected_lan.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::Toast { is_error: true, .. })
+        )),
+        "RFC 1918 HTTP provider must be rejected while allow_lan_http is false"
+    );
+    assert!(core.settings().ai_providers.is_empty());
+
+    // 2. Opt in via SetAllowLanHttp { enabled: true } -> persisted, snapshot updated, RFC 1918 accepted.
+    let enable_eff = core.handle_ui_message(UiToHost::SetAllowLanHttp { enabled: true });
+    assert!(core.settings().allow_lan_http);
+    assert!(enable_eff.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s)) if s.allow_lan_http
+    )));
+
+    let saved_lan = core.handle_ui_message(UiToHost::SaveAiProvider {
+        id: None,
+        name: "LAN Ollama".to_string(),
+        base_url: "http://192.168.1.50:11434/v1".to_string(),
+        model: "qwen3".to_string(),
+        api_format: Some("openai_chat".to_string()),
+        api_key: None,
+        clear_api_key: false,
+        set_active: true,
+    });
+    assert!(
+        saved_lan.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::Toast {
+                is_error: false,
+                ..
+            })
+        )),
+        "RFC 1918 HTTP provider must be accepted when allow_lan_http is true"
+    );
+    let agent_provider = core
+        .active_agent_provider()
+        .expect("active agent provider present");
+    assert_eq!(agent_provider.base_url, "http://192.168.1.50:11434/v1");
+    assert!(
+        agent_provider.allow_lan_http,
+        "AgentProviderConfig.allow_lan_http must reflect settings.allow_lan_http"
+    );
+
+    // 3. Public IP / metadata HTTP remain strictly rejected even when allow_lan_http is true.
+    for bad_url in [
+        "http://8.8.8.8:8000/v1",
+        "http://169.254.169.254/v1",
+        "http://0.0.0.0:11434/v1",
+        "http://example.com/v1",
+    ] {
+        let rej = core.handle_ui_message(UiToHost::SaveAiProvider {
+            id: None,
+            name: "Bad".to_string(),
+            base_url: bad_url.to_string(),
+            model: "qwen3".to_string(),
+            api_format: Some("openai_chat".to_string()),
+            api_key: None,
+            clear_api_key: false,
+            set_active: false,
+        });
+        assert!(
+            rej.iter().any(|e| matches!(
+                e,
+                HostEffect::SendToUi(HostToUi::Toast { is_error: true, .. })
+            )),
+            "must reject {bad_url} even when allow_lan_http is true"
+        );
+    }
+
+    // 4. Disabling allow_lan_http updates AgentProviderConfig immediately.
+    let _ = core.handle_ui_message(UiToHost::SetAllowLanHttp { enabled: false });
+    assert!(!core.settings().allow_lan_http);
+    assert!(!core.active_agent_provider().unwrap().allow_lan_http);
+}
+
+#[test]
+fn issue_94_double_tap_hotkey_dispatch_rebind_and_clipboard_guard() {
+    use lumen_domain::double_tap::DoubleTapModifier;
+
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+    core.set_settings_window_visible(true);
+
+    // 1. Bind all 4 double-tap modifiers via SetHotKey { double_tap: Some(...) }.
+    for (spec, expected_mod) in [
+        ("Double+Ctrl", DoubleTapModifier::Control),
+        ("Double+Alt", DoubleTapModifier::Alt),
+        ("Double+Shift", DoubleTapModifier::Shift),
+        ("Double+Win", DoubleTapModifier::Super),
+    ] {
+        let effs = core.handle_ui_message(UiToHost::SetHotKey {
+            modifiers: 0,
+            vk: 0,
+            double_tap: Some(spec.to_string()),
+        });
+        assert!(
+            effs.iter().any(|e| matches!(
+                e,
+                HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
+                    if s.hotkey_double_tap.as_deref() == Some(spec)
+                        && s.hotkey_status.as_ref().is_some_and(|st| st.shortcut == spec)
+            )),
+            "SetHotKey({spec}) must push SettingsSnapshot with hotkey_double_tap"
+        );
+        assert!(
+            effs.iter().any(|e| matches!(
+                e,
+                HostEffect::RebindHotKey(cfg)
+                    if cfg == &HotKeyConfig::from_double_tap(expected_mod) && cfg.is_double_tap()
+            )),
+            "SetHotKey({spec}) must emit RebindHotKey with double-tap config"
+        );
+    }
+
+    // 2. Invalid double-tap token is rejected without emitting RebindHotKey.
+    let bad = core.handle_ui_message(UiToHost::SetHotKey {
+        modifiers: 0,
+        vk: 0,
+        double_tap: Some("Double+Space".to_string()),
+    });
+    assert!(bad.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::Toast { is_error: true, .. })
+    )));
+    assert!(!bad.iter().any(|e| matches!(e, HostEffect::RebindHotKey(_))));
+
+    // 3. Double-tap modifier is rejected for Clipboard History global hotkey.
+    let bad_clip = core.handle_ui_message(UiToHost::SetClipboardHotKey {
+        shortcut: Some("Double+Ctrl".to_string()),
+    });
+    assert!(bad_clip.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::Toast { is_error: true, .. })
+    )));
+    assert!(core.clipboard_hotkey_config().is_none());
+
+    // 4. Switching back to standard Alt+Space clears hotkey_double_tap cleanly.
+    let back = core.handle_ui_message(UiToHost::SetHotKey {
+        modifiers: crate::hotkey::MOD_ALT,
+        vk: 0x20,
+        double_tap: None,
+    });
+    assert!(back.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
+            if s.hotkey_double_tap.is_none()
+                && s.hotkey_status.as_ref().is_some_and(|st| st.shortcut == "Alt+Space")
+    )));
+    assert_eq!(core.hotkey_config(), HotKeyConfig::default());
 }

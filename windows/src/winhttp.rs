@@ -160,6 +160,16 @@ pub fn is_loopback_host(host: &str) -> bool {
     false
 }
 
+/// Returns `true` when `host` targets loopback, an RFC 1918 / IPv6 ULA private LAN address,
+/// or a valid `.local` mDNS hostname — targets that must always bypass system HTTP proxies.
+pub fn is_local_or_private_lan_host(host: &str) -> bool {
+    is_loopback_host(host)
+        || lumen_net::is_allowed_local_http_host(
+            host.trim(),
+            lumen_net::LocalHttpPolicy::LoopbackAndPrivateLan,
+        )
+}
+
 fn clean_http_proxy_endpoint(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -277,7 +287,7 @@ pub fn parse_env_proxy(
     host: &str,
     env_lookup: impl Fn(&str) -> Option<String>,
 ) -> Option<String> {
-    if is_loopback_host(host) {
+    if is_local_or_private_lan_host(host) {
         return None;
     }
     for np_key in ["NO_PROXY", "no_proxy"] {
@@ -314,7 +324,7 @@ pub fn build_proxy_attempts(
     ie: Option<&IeProxySnapshot>,
     env_proxy: Option<&str>,
 ) -> Vec<ProxyStrategy> {
-    if is_loopback_host(host) {
+    if is_local_or_private_lan_host(host) {
         return vec![ProxyStrategy::DirectNoProxy];
     }
     let mut attempts = Vec::new();
@@ -606,7 +616,7 @@ fn read_ie_proxy_config() -> Option<IeProxySnapshot> {
 
 #[cfg(windows)]
 fn resolve_proxy_attempts(req: &WinHttpRequest<'_>) -> Vec<ProxyStrategy> {
-    if is_loopback_host(req.host) {
+    if is_local_or_private_lan_host(req.host) {
         return vec![ProxyStrategy::DirectNoProxy];
     }
     let ie = read_ie_proxy_config();
@@ -1593,5 +1603,59 @@ mod tests {
         assert_eq!(direct_meta.status, 200);
         assert_eq!(direct_body, br#"{"ok":true,"fallback":"direct"}"#);
         let _ = direct_thread.join();
+    }
+
+    #[test]
+    fn private_lan_and_mdns_hosts_always_bypass_winhttp_proxy() {
+        let ie = IeProxySnapshot {
+            auto_detect: true,
+            auto_config_url: Some("http://pac.example.com/proxy.pac".to_string()),
+            proxy: Some("http=127.0.0.1:7890;https=127.0.0.1:7890".to_string()),
+            proxy_bypass: None,
+        };
+        let env = |k: &str| match k {
+            "HTTP_PROXY" | "HTTPS_PROXY" => Some("http://127.0.0.1:7890".to_string()),
+            _ => None,
+        };
+
+        for host in [
+            "127.0.0.1",
+            "localhost",
+            "[::1]",
+            "10.0.0.8",
+            "172.16.4.2",
+            "192.168.1.50",
+            "[fd12:3456::1]",
+            "ollama.local",
+        ] {
+            assert!(
+                is_local_or_private_lan_host(host),
+                "expected local/LAN: {host}"
+            );
+            assert_eq!(parse_env_proxy(false, host, env), None, "env proxy {host}");
+            assert_eq!(
+                parse_env_proxy(true, host, env),
+                None,
+                "env https proxy {host}"
+            );
+            assert_eq!(
+                build_proxy_attempts(host, false, Some(&ie), Some("127.0.0.1:7890")),
+                vec![ProxyStrategy::DirectNoProxy],
+                "build_proxy_attempts must bypass proxy for {host}"
+            );
+        }
+
+        // Public hosts and link-local metadata must NOT be classified as private LAN bypass.
+        for host in ["api.openai.com", "8.8.8.8", "169.254.169.254", "0.0.0.0"] {
+            assert!(
+                !is_local_or_private_lan_host(host),
+                "must NOT bypass proxy for {host}"
+            );
+            assert_eq!(
+                parse_env_proxy(true, host, env).as_deref(),
+                Some("127.0.0.1:7890"),
+                "public host {host} should still honor proxy"
+            );
+        }
     }
 }

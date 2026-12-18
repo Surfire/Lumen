@@ -7,8 +7,9 @@ use crate::protocol::{
 };
 use anyhow::Result;
 use lumen::{
-    DiagnoseReason, GemmaSearchSession, Hit, LocalOpenAiConfig, LocalOpenAiWorker, Mode, ScanPhase,
-    ScanProgressReporter, ScanStats, Scope, SearchSession, SemanticSearchSession, WatchStop,
+    DiagnoseReason, GemmaSearchSession, Hit, LocalHttpPolicy, LocalOpenAiConfig, LocalOpenAiWorker,
+    Mode, ScanPhase, ScanProgressReporter, ScanStats, Scope, SearchSession, SemanticSearchSession,
+    WatchStop,
 };
 use serde::Deserialize;
 use std::fs;
@@ -91,6 +92,7 @@ pub struct EmbeddingRuntimeConfig {
     pub backend: String,
     pub local_openai_url: String,
     pub local_openai_model: String,
+    pub allow_lan_http: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -200,6 +202,15 @@ impl EngineHandle {
         test_local_openai_embedding(url, model)
     }
 
+    /// Validates a local/LAN Local OpenAI endpoint under `policy` and probes its embedding vector dimensions.
+    pub fn test_local_openai_embedding_with_policy(
+        url: &str,
+        model: &str,
+        policy: LocalHttpPolicy,
+    ) -> std::result::Result<usize, String> {
+        test_local_openai_embedding_with_policy(url, model, policy)
+    }
+
     pub fn open(db_path: &Path) -> Result<Self> {
         let session = if db_path.exists() {
             Some(SearchSession::open(db_path)?)
@@ -263,9 +274,18 @@ impl EngineHandle {
                 .trim_end_matches('/')
                 .to_string(),
             local_openai_model: cfg.local_openai_model.trim().to_string(),
+            allow_lan_http: cfg.allow_lan_http,
         };
         if let Ok(mut guard) = self.embedding_config.lock() {
             *guard = normalized.clone();
+        }
+        if let Ok(mut session_guard) = self.local_openai_session.lock()
+            && let Some((cached_cfg, _)) = session_guard.as_ref()
+            && (cached_cfg.allow_lan_http != normalized.allow_lan_http
+                || cached_cfg.url != normalized.local_openai_url
+                || cached_cfg.model != normalized.local_openai_model)
+        {
+            *session_guard = None;
         }
         if let Ok(mut st) = self.state.lock() {
             st.semantic_error = None;
@@ -1233,8 +1253,13 @@ impl EngineHandle {
                     == "local_openai"
                 {
                     let trimmed_model = embed_cfg.local_openai_model.trim();
+                    let policy = LocalHttpPolicy::from_allow_lan(embed_cfg.allow_lan_http);
                     if trimmed_model.is_empty()
-                        || lumen::validate_loopback_url(&embed_cfg.local_openai_url).is_err()
+                        || lumen::validate_local_http_url_syntax(
+                            &embed_cfg.local_openai_url,
+                            policy,
+                        )
+                        .is_err()
                     {
                         false
                     } else {
@@ -1321,14 +1346,13 @@ impl EngineHandle {
         if wants_semantic {
             if crate::settings::normalize_embedding_backend(&embed_cfg.backend) == "local_openai" {
                 let trimmed_model = embed_cfg.local_openai_model.trim();
+                let policy = LocalHttpPolicy::from_allow_lan(embed_cfg.allow_lan_http);
                 if !trimmed_model.is_empty()
-                    && lumen::validate_loopback_url(&embed_cfg.local_openai_url).is_ok()
+                    && lumen::validate_local_http_url(&embed_cfg.local_openai_url, policy).is_ok()
                 {
-                    let cfg = LocalOpenAiConfig {
-                        url: embed_cfg.local_openai_url.trim().to_string(),
-                        model: trimmed_model.to_string(),
-                        allow_lan_http: false,
-                    };
+                    let cfg =
+                        LocalOpenAiConfig::new(embed_cfg.local_openai_url.trim(), trimmed_model)
+                            .with_allow_lan_http(embed_cfg.allow_lan_http);
                     let _ = self.run_local_openai_embed_stage(&cfg, &heavy_stop, notifier);
                 }
             } else if let Ok(model) =
@@ -2474,9 +2498,10 @@ impl EngineHandle {
         let embed_cfg = self.current_embedding_config();
         let semantic_chunks =
             if crate::settings::normalize_embedding_backend(&embed_cfg.backend) == "local_openai" {
-                self.local_openai_coverage_count(
+                self.local_openai_coverage_count_with_policy(
                     &embed_cfg.local_openai_url,
                     &embed_cfg.local_openai_model,
+                    LocalHttpPolicy::from_allow_lan(embed_cfg.allow_lan_http),
                 )
             } else {
                 lumen::open_read(&self.db_path)
@@ -2596,6 +2621,26 @@ impl EngineHandle {
         local_url: &str,
         local_model: &str,
     ) -> Option<Vec<Hit>> {
+        self.try_search_semantic_cached_with_config_and_policy(
+            query,
+            limit,
+            backend,
+            local_url,
+            local_model,
+            LocalHttpPolicy::LoopbackOnly,
+        )
+    }
+
+    /// Runs cached semantic search under an explicit [`LocalHttpPolicy`] (zero DNS/blocking I/O).
+    pub fn try_search_semantic_cached_with_config_and_policy(
+        &self,
+        query: &str,
+        limit: usize,
+        backend: &str,
+        local_url: &str,
+        local_model: &str,
+        policy: LocalHttpPolicy,
+    ) -> Option<Vec<Hit>> {
         if crate::settings::normalize_embedding_backend(backend) != "local_openai" {
             return self.try_search_semantic_cached(query, limit);
         }
@@ -2605,15 +2650,12 @@ impl EngineHandle {
             || trimmed.is_empty()
             || trimmed_model.is_empty()
             || !lumen::query_allows_semantic(trimmed)
-            || lumen::validate_loopback_url(local_url).is_err()
+            || lumen::validate_local_http_url_syntax(local_url, policy).is_err()
         {
             return None;
         }
-        let cfg = LocalOpenAiConfig {
-            url: local_url.trim().to_string(),
-            model: trimmed_model.to_string(),
-            allow_lan_http: false,
-        };
+        let cfg = LocalOpenAiConfig::new(local_url.trim(), trimmed_model)
+            .with_allow_lan_http(policy.allows_private_lan());
         let mut guard = self.local_openai_session.try_lock().ok()?;
         let (cached_cfg, session) = guard.as_mut()?;
         if *cached_cfg != cfg {
@@ -2725,6 +2767,26 @@ impl EngineHandle {
         local_url: &str,
         local_model: &str,
     ) -> Result<Vec<Hit>> {
+        self.search_semantic_with_config_and_policy(
+            query,
+            limit,
+            backend,
+            local_url,
+            local_model,
+            LocalHttpPolicy::LoopbackOnly,
+        )
+    }
+
+    /// Lazily opens and queries either built-in Gemma or Local OpenAI semantic search under `policy`.
+    pub fn search_semantic_with_config_and_policy(
+        &self,
+        query: &str,
+        limit: usize,
+        backend: &str,
+        local_url: &str,
+        local_model: &str,
+        policy: LocalHttpPolicy,
+    ) -> Result<Vec<Hit>> {
         if crate::settings::normalize_embedding_backend(backend) != "local_openai" {
             return self.search_semantic(query, limit);
         }
@@ -2732,21 +2794,19 @@ impl EngineHandle {
         if trimmed.is_empty() || !lumen::query_allows_semantic(trimmed) {
             return Ok(Vec::new());
         }
-        lumen::validate_loopback_url(local_url)?;
+        lumen::validate_local_http_url(local_url, policy)?;
         let trimmed_model = local_model.trim();
         anyhow::ensure!(
             !trimmed_model.is_empty(),
             "local OpenAI embedding model must not be empty"
         );
-        if !self.db_path.exists() || self.local_openai_coverage_count(local_url, trimmed_model) == 0
+        if !self.db_path.exists()
+            || self.local_openai_coverage_count_with_policy(local_url, trimmed_model, policy) == 0
         {
             return Ok(Vec::new());
         }
-        let cfg = LocalOpenAiConfig {
-            url: local_url.trim().to_string(),
-            model: trimmed_model.to_string(),
-            allow_lan_http: false,
-        };
+        let cfg = LocalOpenAiConfig::new(local_url.trim(), trimmed_model)
+            .with_allow_lan_http(policy.allows_private_lan());
         let mut guard = self
             .local_openai_session
             .lock()
@@ -2768,12 +2828,22 @@ impl EngineHandle {
 
     /// Reads stored Local OpenAI text chunk coverage from SQLite without probing the network.
     pub fn local_openai_coverage_count(&self, url: &str, model: &str) -> u64 {
+        self.local_openai_coverage_count_with_policy(url, model, LocalHttpPolicy::LoopbackOnly)
+    }
+
+    /// Reads stored Local OpenAI text chunk coverage from SQLite under `policy` without network I/O.
+    pub fn local_openai_coverage_count_with_policy(
+        &self,
+        url: &str,
+        model: &str,
+        policy: LocalHttpPolicy,
+    ) -> u64 {
         if !self.db_path.exists() {
             return 0;
         }
         let trimmed_model = model.trim();
         if trimmed_model.is_empty()
-            || lumen::validate_loopback_url(url).is_err()
+            || lumen::validate_local_http_url_syntax(url, policy).is_err()
             || lumen::local_openai::sanitize_model_name(trimmed_model).is_empty()
         {
             return 0;
@@ -2799,6 +2869,22 @@ impl EngineHandle {
         local_url: &str,
         local_model: &str,
     ) -> Result<(usize, usize)> {
+        self.run_embedding_index_now_with_policy(
+            backend,
+            local_url,
+            local_model,
+            LocalHttpPolicy::LoopbackOnly,
+        )
+    }
+
+    /// Drains pending content extraction and text/image embeddings under `policy`.
+    pub fn run_embedding_index_now_with_policy(
+        &self,
+        backend: &str,
+        local_url: &str,
+        local_model: &str,
+        policy: LocalHttpPolicy,
+    ) -> Result<(usize, usize)> {
         if crate::settings::normalize_embedding_backend(backend) != "local_openai" {
             return self.run_gemma_index_now();
         }
@@ -2806,18 +2892,15 @@ impl EngineHandle {
             self.db_path.exists(),
             "Index database has not been created yet"
         );
-        lumen::validate_loopback_url(local_url)?;
+        lumen::validate_local_http_url(local_url, policy)?;
         let trimmed_model = local_model.trim();
         anyhow::ensure!(
             !trimmed_model.is_empty(),
             "Local OpenAI embedding model must not be empty"
         );
         self.stop_content_drain();
-        let cfg = LocalOpenAiConfig {
-            url: local_url.trim().to_string(),
-            model: trimmed_model.to_string(),
-            allow_lan_http: false,
-        };
+        let cfg = LocalOpenAiConfig::new(local_url.trim(), trimmed_model)
+            .with_allow_lan_http(policy.allows_private_lan());
         let notifier = self.current_notifier();
 
         let saved_scope = self.saved_scope();
@@ -2903,16 +2986,19 @@ impl EngineHandle {
         indexing_paused: bool,
         embed_cfg: &EmbeddingRuntimeConfig,
     ) -> IndexStatusView {
+        let policy = LocalHttpPolicy::from_allow_lan(embed_cfg.allow_lan_http);
         let local_openai_cfg = if crate::settings::normalize_embedding_backend(&embed_cfg.backend)
             == "local_openai"
             && !embed_cfg.local_openai_model.trim().is_empty()
-            && lumen::validate_loopback_url(&embed_cfg.local_openai_url).is_ok()
+            && lumen::validate_local_http_url_syntax(&embed_cfg.local_openai_url, policy).is_ok()
         {
-            Some(LocalOpenAiConfig {
-                url: embed_cfg.local_openai_url.trim().to_string(),
-                model: embed_cfg.local_openai_model.trim().to_string(),
-                allow_lan_http: false,
-            })
+            Some(
+                LocalOpenAiConfig::new(
+                    embed_cfg.local_openai_url.trim(),
+                    embed_cfg.local_openai_model.trim(),
+                )
+                .with_allow_lan_http(embed_cfg.allow_lan_http),
+            )
         } else {
             None
         };
@@ -3299,16 +3385,22 @@ fn diagnose_reason_code(reason: DiagnoseReason) -> String {
 
 /// Strictly validates a loopback Local OpenAI URL and model name, connects, and probes embedding dimensions.
 pub fn test_local_openai_embedding(url: &str, model: &str) -> std::result::Result<usize, String> {
+    test_local_openai_embedding_with_policy(url, model, LocalHttpPolicy::LoopbackOnly)
+}
+
+/// Validates a Local OpenAI URL and model name under `policy`, connects, and probes embedding dimensions.
+pub fn test_local_openai_embedding_with_policy(
+    url: &str,
+    model: &str,
+    policy: LocalHttpPolicy,
+) -> std::result::Result<usize, String> {
     let trimmed_model = model.trim();
     if trimmed_model.is_empty() {
         return Err("Local OpenAI embedding model must not be empty".to_string());
     }
-    lumen::validate_loopback_url(url).map_err(|e| format!("{e:#}"))?;
-    let cfg = LocalOpenAiConfig {
-        url: url.trim().to_string(),
-        model: trimmed_model.to_string(),
-        allow_lan_http: false,
-    };
+    lumen::validate_local_http_url(url, policy).map_err(|e| format!("{e:#}"))?;
+    let cfg = LocalOpenAiConfig::new(url.trim(), trimmed_model)
+        .with_allow_lan_http(policy.allows_private_lan());
     let worker = LocalOpenAiWorker::new(&cfg).map_err(|e| format!("{e:#}"))?;
     let (_model_id, dims) = worker.probe().map_err(|e| format!("{e:#}"))?;
     Ok(dims)
@@ -4224,6 +4316,7 @@ mod tests {
             backend: "local_openai".to_string(),
             local_openai_url: url.clone(),
             local_openai_model: model.to_string(),
+            allow_lan_http: false,
         });
         assert_eq!(engine.gemma_coverage_counts().0, 2);
         let status = engine.refresh_cached_status();
@@ -4610,6 +4703,7 @@ mod tests {
             backend: "local_openai".to_string(),
             local_openai_url: url.clone(),
             local_openai_model: model.to_string(),
+            allow_lan_http: false,
         });
 
         // Wait until baseline seed is indexed & idle.
@@ -5009,6 +5103,7 @@ mod tests {
             backend: "local_openai".to_string(),
             local_openai_url: url.clone(),
             local_openai_model: model.to_string(),
+            allow_lan_http: false,
         });
 
         // Wait deterministically until the drain worker is inside `run_local_openai_embed_stage`.
@@ -5155,6 +5250,7 @@ mod tests {
             backend: "local_openai".to_string(),
             local_openai_url: url.clone(),
             local_openai_model: model.to_string(),
+            allow_lan_http: false,
         });
 
         entered_rx
@@ -5361,6 +5457,7 @@ mod tests {
             backend: "local_openai".to_string(),
             local_openai_url: url.clone(),
             local_openai_model: model.to_string(),
+            allow_lan_http: false,
         });
         let seed_deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < seed_deadline {
@@ -5598,6 +5695,7 @@ mod tests {
             backend: "local_openai".to_string(),
             local_openai_url: url.clone(),
             local_openai_model: model.to_string(),
+            allow_lan_http: false,
         });
 
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -5702,6 +5800,7 @@ mod tests {
             backend: "local_openai".to_string(),
             local_openai_url: url.clone(),
             local_openai_model: model.to_string(),
+            allow_lan_http: false,
         });
 
         // 1. On battery without override: heavy work is deferred and status reports battery_paused.
@@ -5877,6 +5976,7 @@ mod tests {
             backend: "local_openai".to_string(),
             local_openai_url: url.clone(),
             local_openai_model: model.to_string(),
+            allow_lan_http: false,
         });
 
         entered_rx
@@ -5940,5 +6040,67 @@ mod tests {
             embedded_chunks < 71,
             "semantic stage must abort remaining batches after unplugging AC, got {embedded_chunks}"
         );
+    }
+
+    #[test]
+    fn local_openai_embedding_policy_gates_lan_and_always_rejects_public_http() {
+        let model = "nomic-embed-text";
+
+        // Default LoopbackOnly rejects private LAN HTTP endpoints before connecting.
+        let lan_loopback_err = test_local_openai_embedding_with_policy(
+            "http://192.168.1.50:11434/v1",
+            model,
+            LocalHttpPolicy::LoopbackOnly,
+        )
+        .expect_err("LoopbackOnly must reject RFC 1918 HTTP");
+        assert!(
+            lan_loopback_err.to_ascii_lowercase().contains("rejected")
+                || lan_loopback_err.to_ascii_lowercase().contains("loopback"),
+            "unexpected error: {lan_loopback_err}"
+        );
+
+        // Even with LoopbackAndPrivateLan, public IPs, metadata/link-local, 0.0.0.0, public domains,
+        // and https:// are strictly rejected for local OpenAI embeddings.
+        for bad_url in [
+            "http://8.8.8.8:11434/v1",
+            "http://169.254.169.254/v1",
+            "http://0.0.0.0:11434/v1",
+            "http://example.com/v1",
+            "https://api.openai.com/v1",
+        ] {
+            let err = test_local_openai_embedding_with_policy(
+                bad_url,
+                model,
+                LocalHttpPolicy::LoopbackAndPrivateLan,
+            )
+            .expect_err(&format!("must reject {bad_url}"));
+            assert!(
+                !err.to_ascii_lowercase().contains("connect"),
+                "{bad_url} must be rejected at policy validation before TCP connect, got: {err}"
+            );
+        }
+
+        // Syntax/policy validation for LAN endpoints accepts RFC1918, ULA, and .local when enabled.
+        for lan_url in [
+            "http://192.168.1.50:11434/v1",
+            "http://10.0.0.8:8000/v1",
+            "http://172.20.1.5:11434/v1",
+            "http://[fd12:3456::1]:11434/v1",
+            "http://ollama.local:11434/v1",
+        ] {
+            assert!(
+                lumen::validate_local_http_url_syntax(lan_url, LocalHttpPolicy::LoopbackOnly)
+                    .is_err(),
+                "{lan_url} must fail under LoopbackOnly"
+            );
+            assert!(
+                lumen::validate_local_http_url_syntax(
+                    lan_url,
+                    LocalHttpPolicy::LoopbackAndPrivateLan
+                )
+                .is_ok(),
+                "{lan_url} must pass syntax validation under LoopbackAndPrivateLan"
+            );
+        }
     }
 }

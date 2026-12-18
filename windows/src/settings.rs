@@ -288,6 +288,8 @@ pub struct WinSettings {
     pub local_openai_url: String,
     #[serde(default)]
     pub local_openai_model: String,
+    #[serde(default)]
+    pub allow_lan_http: bool,
     #[serde(default = "default_gemma_mirror")]
     pub gemma_mirror: String,
     #[serde(default = "default_true")]
@@ -341,6 +343,7 @@ impl Default for WinSettings {
             embedding_backend: default_embedding_backend(),
             local_openai_url: default_local_openai_url(),
             local_openai_model: String::new(),
+            allow_lan_http: false,
             gemma_mirror: default_gemma_mirror(),
             auto_check_updates: true,
             update_channel: UpdateChannel::Stable,
@@ -479,7 +482,10 @@ impl WinSettings {
         self.pinned_apps = cleaned_apps;
 
         if let Some(clip_hk) = self.clipboard_hotkey
-            && (!clip_hk.is_valid() || clip_hk.is_standalone_win_key() || clip_hk == self.hotkey)
+            && (!clip_hk.is_valid()
+                || clip_hk.is_standalone_win_key()
+                || clip_hk.is_double_tap()
+                || clip_hk == self.hotkey)
         {
             self.clipboard_hotkey = None;
         }
@@ -1932,6 +1938,43 @@ mod tests {
         assert_eq!(
             unbound_panel_ok.clipboard_hotkey,
             HotKeyConfig::parse("Ctrl+Y")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn allow_lan_http_and_double_tap_hotkey_defaults_and_roundtrip() {
+        let dir =
+            std::env::temp_dir().join(format!("lumen-win-lan-dt-settings-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Default and legacy JSON without `allow_lan_http` default safely to false.
+        assert!(!WinSettings::default().allow_lan_http);
+        let legacy_path = dir.join("legacy.json");
+        fs::write(&legacy_path, r#"{"hotkey":{"modifiers":1,"vk":32}}"#).unwrap();
+        let legacy = WinSettings::load(&legacy_path).expect("load legacy settings");
+        assert!(!legacy.allow_lan_http);
+        assert_eq!(legacy.hotkey, HotKeyConfig::default());
+
+        // 2. Opt-in `allow_lan_http = true` and `Double+Ctrl` hotkey persist & reload cleanly.
+        let path = dir.join("lan-dt.json");
+        let dt_hk = HotKeyConfig::parse("Double+Ctrl").expect("parse Double+Ctrl");
+        let settings = WinSettings {
+            allow_lan_http: true,
+            hotkey: dt_hk,
+            clipboard_hotkey: HotKeyConfig::parse("Double+Alt"),
+            ..WinSettings::default()
+        };
+        settings.save(&path).expect("save settings");
+        let loaded = WinSettings::load(&path).expect("reload settings");
+        assert!(loaded.allow_lan_http);
+        assert_eq!(loaded.hotkey, dt_hk);
+        assert_eq!(loaded.hotkey.format_shortcut(), "Double+Ctrl");
+        assert_eq!(
+            loaded.clipboard_hotkey, None,
+            "double-tap must be stripped from clipboard_hotkey during normalize()"
         );
 
         let _ = fs::remove_dir_all(&dir);

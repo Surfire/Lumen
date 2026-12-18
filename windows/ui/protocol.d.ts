@@ -199,7 +199,7 @@ export type UiToHost =
   | { type: "set_default_file_action"; action: DefaultFileAction }
   | { type: "set_folder_alias"; alias: string; path: string }
   | { type: "remove_folder_alias"; alias: string }
-  | { type: "set_hotkey"; modifiers: number; vk: number }
+  | { type: "set_hotkey"; modifiers?: number; vk?: number; double_tap?: string | null }
   | { type: "set_clipboard_hotkey"; shortcut?: string | null }
   | { type: "set_hotkey_recording"; active: boolean }
   | { type: "set_panel_keybinding_recording"; active: boolean }
@@ -280,6 +280,7 @@ export type UiToHost =
       gemma_mirror: string;
     }
   | { type: "test_local_openai_embedding"; url: string; model: string }
+  | { type: "set_allow_lan_http"; enabled: boolean }
   | { type: "import_offline_gemma_file" }
   | { type: "set_auto_check_updates"; enabled: boolean }
   | { type: "set_update_channel"; channel: UpdateChannel }

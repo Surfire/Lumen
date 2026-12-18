@@ -83,8 +83,12 @@ pub enum UiToHost {
     },
     #[serde(rename = "set_hotkey")]
     SetHotKey {
+        #[serde(default)]
         modifiers: u32,
+        #[serde(default)]
         vk: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        double_tap: Option<String>,
     },
     #[serde(rename = "set_clipboard_hotkey")]
     SetClipboardHotKey {
@@ -309,6 +313,9 @@ pub enum UiToHost {
     TestLocalOpenAiEmbedding {
         url: String,
         model: String,
+    },
+    SetAllowLanHttp {
+        enabled: bool,
     },
     ImportOfflineGemmaFile,
     SetAutoCheckUpdates {
@@ -1130,6 +1137,8 @@ pub struct SettingsSnapshot {
     pub hotkey_modifiers: u32,
     pub hotkey_vk: u32,
     #[serde(default)]
+    pub hotkey_double_tap: Option<String>,
+    #[serde(default)]
     pub hotkey_recording: bool,
     pub folder_aliases: BTreeMap<String, String>,
     pub quick_switch_folders: Vec<QuickSwitchFolder>,
@@ -1175,6 +1184,8 @@ pub struct SettingsSnapshot {
     #[serde(default)]
     pub local_openai_model: String,
     #[serde(default)]
+    pub allow_lan_http: bool,
+    #[serde(default)]
     pub gemma_mirror: String,
     #[serde(default)]
     pub local_openai_test_result: Option<String>,
@@ -1213,6 +1224,7 @@ impl Default for SettingsSnapshot {
             clipboard_hotkey_status: None,
             hotkey_modifiers: 0,
             hotkey_vk: 0,
+            hotkey_double_tap: None,
             hotkey_recording: false,
             folder_aliases: BTreeMap::new(),
             quick_switch_folders: Vec::new(),
@@ -1248,6 +1260,7 @@ impl Default for SettingsSnapshot {
             embedding_backend: String::new(),
             local_openai_url: String::new(),
             local_openai_model: String::new(),
+            allow_lan_http: false,
             gemma_mirror: String::new(),
             local_openai_test_result: None,
             auto_check_updates: false,
@@ -1443,7 +1456,14 @@ mod tests {
             UiToHost::SetHotKey {
                 modifiers: 0x0001,
                 vk: 0x20,
+                double_tap: None,
             },
+            UiToHost::SetHotKey {
+                modifiers: 0,
+                vk: 0,
+                double_tap: Some("Double+Ctrl".to_string()),
+            },
+            UiToHost::SetAllowLanHttp { enabled: true },
             UiToHost::SetHotKeyRecording { active: true },
             UiToHost::ImeComposition { active: true },
             UiToHost::PreviewSheetSelect { index: 1 },
@@ -1812,6 +1832,7 @@ mod tests {
             }),
             hotkey_modifiers: 0x0001,
             hotkey_vk: 0x20,
+            hotkey_double_tap: None,
             hotkey_recording: false,
             folder_aliases: BTreeMap::from([(
                 "docs".to_string(),
@@ -1942,6 +1963,7 @@ mod tests {
             embedding_backend: "gemma".to_string(),
             local_openai_url: "http://127.0.0.1:11434/v1".to_string(),
             local_openai_model: "nomic-embed-text".to_string(),
+            allow_lan_http: false,
             gemma_mirror: "huggingface".to_string(),
             local_openai_test_result: Some("Connected (768 dims)".to_string()),
             auto_check_updates: true,
@@ -2161,11 +2183,24 @@ mod tests {
             decoded,
             UiToHost::SetHotKey {
                 modifiers: 1,
-                vk: 32
+                vk: 32,
+                double_tap: None,
             }
         );
         let encoded = serde_json::to_string(&decoded).expect("encode SetHotKey");
         assert!(encoded.contains(r#""type":"set_hotkey""#), "{encoded}");
+
+        let decoded_dt: UiToHost =
+            serde_json::from_str(r#"{"type":"set_hotkey","double_tap":"Double+Ctrl"}"#)
+                .expect("decode double_tap set_hotkey");
+        assert_eq!(
+            decoded_dt,
+            UiToHost::SetHotKey {
+                modifiers: 0,
+                vk: 0,
+                double_tap: Some("Double+Ctrl".to_string()),
+            }
+        );
     }
 
     #[test]
@@ -2483,6 +2518,7 @@ mod tests {
                 UiToHost::OpenGemmaDir => "open_gemma_dir",
                 UiToHost::SetEmbeddingConfig { .. } => "set_embedding_config",
                 UiToHost::TestLocalOpenAiEmbedding { .. } => "test_local_openai_embedding",
+                UiToHost::SetAllowLanHttp { .. } => "set_allow_lan_http",
                 UiToHost::ImportOfflineGemmaFile => "import_offline_gemma_file",
                 UiToHost::SetAutoCheckUpdates { .. } => "set_auto_check_updates",
                 UiToHost::SetUpdateChannel { .. } => "set_update_channel",
@@ -2553,7 +2589,9 @@ mod tests {
             UiToHost::SetHotKey {
                 modifiers: 1,
                 vk: 0x20,
+                double_tap: None,
             },
+            UiToHost::SetAllowLanHttp { enabled: true },
             UiToHost::SetClipboardHotKey {
                 shortcut: Some("Ctrl+Shift+V".to_string()),
             },
@@ -2699,6 +2737,7 @@ mod tests {
             "open_gemma_dir",
             "set_embedding_config",
             "test_local_openai_embedding",
+            "set_allow_lan_http",
             "import_offline_gemma_file",
             "set_auto_check_updates",
             "set_update_channel",

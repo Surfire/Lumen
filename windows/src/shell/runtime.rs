@@ -3749,7 +3749,11 @@ fn handle_main_message(
                 let effects = runtime
                     .core
                     .borrow_mut()
-                    .handle_ui_message(UiToHost::SetHotKey { modifiers: 0, vk });
+                    .handle_ui_message(UiToHost::SetHotKey {
+                        modifiers: 0,
+                        vk,
+                        double_tap: None,
+                    });
                 runtime.execute_effects(effects);
             } else {
                 let effects = runtime

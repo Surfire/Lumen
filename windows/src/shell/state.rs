@@ -815,6 +815,7 @@ impl HostCore {
             backend: self.settings.embedding_backend.clone(),
             local_openai_url: self.settings.local_openai_url.clone(),
             local_openai_model: self.settings.local_openai_model.clone(),
+            allow_lan_http: self.settings.allow_lan_http,
         });
     }
 
@@ -1493,6 +1494,11 @@ impl HostCore {
                 .map(HotKeyStatusView::from),
             hotkey_modifiers: self.settings.hotkey.modifiers,
             hotkey_vk: self.settings.hotkey.vk,
+            hotkey_double_tap: self
+                .settings
+                .hotkey
+                .double_tap
+                .map(|m| m.canonical_windows().to_string()),
             hotkey_recording: self.hotkey_recording,
             folder_aliases: self
                 .settings
@@ -1537,6 +1543,7 @@ impl HostCore {
             embedding_backend: self.settings.embedding_backend.clone(),
             local_openai_url: self.settings.local_openai_url.clone(),
             local_openai_model: self.settings.local_openai_model.clone(),
+            allow_lan_http: self.settings.allow_lan_http,
             gemma_mirror: self.settings.gemma_mirror.clone(),
             local_openai_test_result: self.local_openai_test_result.clone(),
             auto_check_updates: self.settings.auto_check_updates,

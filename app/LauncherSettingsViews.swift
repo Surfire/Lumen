@@ -923,14 +923,17 @@ struct LauncherSettings: View {
                 wellKicker(model.t("剪贴板历史快捷键", "Clipboard History Shortcut"))
                 HStack(spacing: 6) {
                     if let key = model.clipboardHotKey {
-                        ShortcutKeycaps(label: key.label)
+                        ShortcutKeycaps(label: key.label).fixedSize()
                     } else {
                         Text(model.t("未设置", "Off"))
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(SettingsTheme.textSecondary)
                     }
                     Spacer(minLength: 4)
-                    ShortcutControl(model: model, record: recordClipboardShortcut, onRecordingChanged: onShortcutRecordingChanged)
+                    ShortcutControl(model: model, record: recordClipboardShortcut, onRecordingChanged: onShortcutRecordingChanged).fixedSize()
                     Button(model.t("停用", "Disable"), action: disableClipboardShortcut)
                         .buttonStyle(LumenSecondaryButtonStyle())
+                        .fixedSize()
                         .disabled(model.clipboardHotKey == nil && model.clipboardShortcutIssue == nil)
                 }
                 if let issue = model.clipboardShortcutIssue {

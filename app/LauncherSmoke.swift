@@ -5532,6 +5532,17 @@ final class LauncherSmoke {
                   NSApp.mainMenu?.items.first?.submenu?.items.contains(where: {
                       $0.action == #selector(AppDelegate.showSettings) && $0.keyEquivalent == ","
                   }) == true, "the initial page or the app menu Settings shortcut is missing")
+        func recorderFrames(in view: NSView) -> [NSRect] {
+            if view is HotKeyRecorder { return [view.convert(view.bounds, to: nil)] }
+            return view.subviews.flatMap { recorderFrames(in: $0) }
+        }
+        try await until("global and clipboard shortcut recorders should match in size and alignment") {
+            guard let content = settings.contentView else { return false }
+            content.layoutSubtreeIfNeeded()
+            let frames = recorderFrames(in: content)
+            return frames.count == 2 && frames[0].width > 0 && frames[0].size == frames[1].size &&
+                abs(frames[0].minX - frames[1].minX) < 1
+        }
         app.recordShortcut(settingsKey)
         guard case .app? = model.hotKeyIssue else { throw Failure("launcher shortcut could override Settings") }
         app.disableShortcut()

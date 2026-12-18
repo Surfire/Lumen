@@ -1076,6 +1076,10 @@ impl HostCore {
                 }
                 effects
             }
+            UiToHost::SetAllowHeavyOnBattery { allow } => {
+                self.engine.set_allow_heavy_on_battery(allow);
+                vec![self.state_update_effect(), self.settings_snapshot_effect()]
+            }
             UiToHost::RestartWatcher => {
                 self.engine.restart_watcher();
                 vec![

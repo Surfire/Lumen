@@ -160,6 +160,10 @@
     indexTotalPill: document.getElementById("index-total-pill"),
     indexStatusMsg: document.getElementById("index-status-msg"),
     indexPipelineProgress: document.getElementById("index-pipeline-progress"),
+    indexBatteryOverrideBadge: document.getElementById("index-battery-override-badge"),
+    indexBatteryBanner: document.getElementById("index-battery-banner"),
+    indexBatteryBannerText: document.getElementById("index-battery-banner-text"),
+    indexBatteryContinueBtn: document.getElementById("index-battery-continue-btn"),
     indexPauseResumeBtn: document.getElementById("index-pause-resume-btn"),
     pipelineScanRow: document.getElementById("pipeline-scan-row"),
     pipelineScanLabel: document.getElementById("pipeline-scan-label"),
@@ -508,8 +512,12 @@
     return isZh() ? zhText : enText;
   }
 
-  function tKey(key, vars) {
-    return window.LumenI18n ? window.LumenI18n.tKey(key, vars) : key;
+  function tKey(key, vars, fallback) {
+    const val = window.LumenI18n ? window.LumenI18n.tKey(key, vars) : key;
+    if (fallback && val === key) {
+      return fallback;
+    }
+    return val;
   }
 
   function isImeActive(e) {
@@ -1630,8 +1638,50 @@
         imgCov &&
         (imgCov.vectors > 0 || imgCov.vector_limit > 0 || imgCov.running || imgCov.pending || imgCov.limited)
       );
-      const showPipeline = showScan || showContent || showSemantic || showImage || Boolean(idx.indexing) || isPaused;
+      const batteryPaused = Boolean(idx.battery_paused) && !isPaused;
+      const allowHeavyOnBattery = Boolean(idx.allow_heavy_on_battery) && !isPaused;
+      const showBatteryOverrideBadge = !batteryPaused && allowHeavyOnBattery;
+      const showPipeline =
+        showScan ||
+        showContent ||
+        showSemantic ||
+        showImage ||
+        Boolean(idx.indexing) ||
+        isPaused ||
+        batteryPaused ||
+        showBatteryOverrideBadge;
       dom.indexPipelineProgress.hidden = !showPipeline;
+
+      if (dom.indexBatteryBanner) {
+        dom.indexBatteryBanner.hidden = !batteryPaused;
+        if (batteryPaused) {
+          if (dom.indexBatteryBannerText) {
+            dom.indexBatteryBannerText.textContent = tKey(
+              "settings.battery.paused_notice",
+              null,
+              "Semantic & image indexing paused on battery to save power."
+            );
+          }
+          if (dom.indexBatteryContinueBtn) {
+            dom.indexBatteryContinueBtn.textContent = tKey(
+              "settings.battery.continue_button",
+              null,
+              "Continue on Battery"
+            );
+          }
+        }
+      }
+
+      if (dom.indexBatteryOverrideBadge) {
+        dom.indexBatteryOverrideBadge.hidden = !showBatteryOverrideBadge;
+        if (showBatteryOverrideBadge) {
+          dom.indexBatteryOverrideBadge.textContent = tKey(
+            "settings.battery.continuing_notice",
+            null,
+            "Continuing on battery (resets on AC)"
+          );
+        }
+      }
 
       if (dom.pipelineScanRow) {
         dom.pipelineScanRow.hidden = !showScan;
@@ -3801,6 +3851,12 @@
     dom.indexReindexBtn.addEventListener("click", () => {
       postToHost({ type: "trigger_reindex" });
     });
+
+    if (dom.indexBatteryContinueBtn) {
+      dom.indexBatteryContinueBtn.addEventListener("click", () => {
+        postToHost({ type: "set_allow_heavy_on_battery", allow: true });
+      });
+    }
 
     if (dom.indexPauseResumeBtn) {
       dom.indexPauseResumeBtn.addEventListener("click", () => {

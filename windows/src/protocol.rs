@@ -327,6 +327,9 @@ pub enum UiToHost {
     SetIndexingPaused {
         paused: bool,
     },
+    SetAllowHeavyOnBattery {
+        allow: bool,
+    },
     RestartWatcher,
     RequestContentScopePreview {
         scope: IndexScopeView,
@@ -774,6 +777,8 @@ pub struct IndexStatusView {
     pub watcher_state: String,
     pub watcher_error: Option<String>,
     pub indexing_paused: bool,
+    pub battery_paused: bool,
+    pub allow_heavy_on_battery: bool,
     pub scan_progress: Option<ScanProgressView>,
     pub content_coverage: Option<ContentCoverageView>,
     pub semantic_coverage: Option<SemanticCoverageView>,
@@ -2265,6 +2270,7 @@ mod tests {
         let ui_msgs = vec![
             UiToHost::SetExplorerQuicklookEnabled { enabled: false },
             UiToHost::SetIndexingPaused { paused: true },
+            UiToHost::SetAllowHeavyOnBattery { allow: true },
             UiToHost::RestartWatcher,
             UiToHost::RequestContentScopePreview {
                 scope: IndexScopeView {
@@ -2486,6 +2492,7 @@ mod tests {
                 UiToHost::LaunchVerifiedUpdate => "launch_verified_update",
                 UiToHost::SetExplorerQuicklookEnabled { .. } => "set_explorer_quicklook_enabled",
                 UiToHost::SetIndexingPaused { .. } => "set_indexing_paused",
+                UiToHost::SetAllowHeavyOnBattery { .. } => "set_allow_heavy_on_battery",
                 UiToHost::RestartWatcher => "restart_watcher",
                 UiToHost::RequestContentScopePreview { .. } => "request_content_scope_preview",
                 UiToHost::SubmitScriptArgument { .. } => "submit_script_argument",

@@ -107,6 +107,8 @@ export interface IndexStatusView {
   total_items: number;
   message: string | null;
   indexing_paused?: boolean;
+  battery_paused?: boolean;
+  allow_heavy_on_battery?: boolean;
   content_coverage?: Record<string, unknown> | null;
   semantic_coverage?: Record<string, unknown> | null;
   image_coverage?: Record<string, unknown> | null;
@@ -287,6 +289,7 @@ export type UiToHost =
   | { type: "launch_verified_update" }
   | { type: "set_explorer_quicklook_enabled"; enabled: boolean }
   | { type: "set_indexing_paused"; paused: boolean }
+  | { type: "set_allow_heavy_on_battery"; allow: boolean }
   | { type: "restart_watcher" }
   | { type: "request_content_scope_preview"; scope: IndexScopeView }
   | { type: "submit_script_argument"; script_id: string; argument: string }

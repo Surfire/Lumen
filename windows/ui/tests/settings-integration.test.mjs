@@ -1069,3 +1069,102 @@ test("settings.js renders Advanced Filename Exclusions, updates rule badge, and 
   assert.deepEqual(applied.scope.filename_deny_extensions, ["meta", "byte"]);
   assert.deepEqual(applied.scope.filename_deny_folders, ["generated-cache", "Temp"]);
 });
+
+test("settings.js shows battery-paused banner, posts set_allow_heavy_on_battery on click, and updates continuing badge", () => {
+  const { settings, postedMessages, sendHost } = bootRealSettingsApp();
+  settings.setActiveTab("index", false);
+  postedMessages.length = 0;
+
+  // 1. On battery with heavy work deferred: banner + Continue on Battery button visible.
+  sendHost({
+    type: "settings_snapshot",
+    ...makeBaseSnapshot({
+      locale: "en",
+      index_status: {
+        ready: true,
+        indexing: false,
+        total_items: 240,
+        indexing_paused: false,
+        battery_paused: true,
+        allow_heavy_on_battery: false,
+        semantic_coverage: {
+          documents_enabled: true,
+          embedded_chunks: 12,
+          chunk_limit: 500,
+          pending: true,
+          limited: false,
+          running: false,
+          paused: false,
+          backend_label: "EmbeddingGemma 2",
+        },
+      },
+    }),
+  });
+
+  assert.equal(settings.dom.indexPipelineProgress.hidden, false);
+  assert.equal(settings.dom.indexBatteryBanner.hidden, false);
+  assert.ok(
+    settings.dom.indexBatteryBannerText.textContent.length > 0 &&
+      settings.dom.indexBatteryBannerText.textContent !== "settings.battery.paused_notice",
+    "Battery paused notice must render human-readable text or fallback"
+  );
+  assert.ok(
+    settings.dom.indexBatteryContinueBtn.textContent.length > 0 &&
+      settings.dom.indexBatteryContinueBtn.textContent !== "settings.battery.continue_button",
+    "Continue on Battery button must render human-readable text or fallback"
+  );
+  assert.equal(settings.dom.indexBatteryOverrideBadge.hidden, true);
+
+  // 2. Clicking Continue on Battery dispatches set_allow_heavy_on_battery { allow: true }.
+  settings.dom.indexBatteryContinueBtn.click();
+  assert.deepEqual(postedMessages.at(-1), {
+    type: "set_allow_heavy_on_battery",
+    allow: true,
+  });
+
+  // 3. Live index_status_update transitions from paused banner to continuing badge.
+  sendHost({
+    type: "index_status_update",
+    index_status: {
+      ready: true,
+      indexing: false,
+      total_items: 240,
+      indexing_paused: false,
+      battery_paused: false,
+      allow_heavy_on_battery: true,
+      semantic_coverage: {
+        documents_enabled: true,
+        embedded_chunks: 24,
+        chunk_limit: 500,
+        pending: true,
+        limited: false,
+        running: true,
+        paused: false,
+        backend_label: "EmbeddingGemma 2",
+      },
+    },
+  });
+
+  assert.equal(settings.dom.indexBatteryBanner.hidden, true);
+  assert.equal(settings.dom.indexBatteryOverrideBadge.hidden, false);
+  assert.ok(
+    settings.dom.indexBatteryOverrideBadge.textContent.length > 0 &&
+      settings.dom.indexBatteryOverrideBadge.textContent !== "settings.battery.continuing_notice",
+    "Continuing on battery badge must render human-readable text or fallback"
+  );
+
+  // 4. Returning to AC power hides both banner and badge.
+  sendHost({
+    type: "index_status_update",
+    index_status: {
+      ready: true,
+      indexing: false,
+      total_items: 240,
+      indexing_paused: false,
+      battery_paused: false,
+      allow_heavy_on_battery: false,
+    },
+  });
+  assert.equal(settings.dom.indexBatteryBanner.hidden, true);
+  assert.equal(settings.dom.indexBatteryOverrideBadge.hidden, true);
+});

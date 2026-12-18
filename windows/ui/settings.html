@@ -369,7 +369,16 @@
               <div id="index-pipeline-progress" class="well pipeline-well" hidden>
                 <div class="row-between">
                   <span class="well-kicker" data-i18n-zh="实时索引管线" data-i18n-en="LIVE INDEXING PIPELINE">实时索引管线</span>
-                  <button id="index-pause-resume-btn" class="btn btn-secondary btn-sm" type="button" data-i18n-zh="暂停索引" data-i18n-en="Pause Indexing">暂停索引</button>
+                  <div class="btn-row">
+                    <span id="index-battery-override-badge" class="badge badge-warn" hidden></span>
+                    <button id="index-pause-resume-btn" class="btn btn-secondary btn-sm" type="button" data-i18n-zh="暂停索引" data-i18n-en="Pause Indexing">暂停索引</button>
+                  </div>
+                </div>
+                <div id="index-battery-banner" class="advice-banner advice-banner--warn" role="status" hidden>
+                  <div class="row-between">
+                    <span id="index-battery-banner-text"></span>
+                    <button id="index-battery-continue-btn" class="btn btn-secondary btn-sm" type="button"></button>
+                  </div>
                 </div>
                 <div id="pipeline-scan-row" class="pipeline-row" hidden>
                   <div class="row-between">

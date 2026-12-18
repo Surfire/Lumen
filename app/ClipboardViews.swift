@@ -13,8 +13,6 @@ struct ClipboardHistoryView: View {
     let select: (Int64) -> Void
     let copy: () -> Void
     let openSettings: () -> Void
-    /// Optional hook for opening a full-size preview of an image or file clip.
-    var onOpenPreview: ((ClipboardItem) -> Void)? = nil
     /// Opens Snippet settings (optionally prefilled with a clip's text).
     var onOpenSnippets: ((String?) -> Void)? = nil
 
@@ -87,14 +85,11 @@ struct ClipboardHistoryView: View {
                                     }
                                 }
                             }
-                            Button(t("粘贴", "Paste"), action: copy).controlSize(.small)
                         }
                         .padding(12)
                         .frame(width: 330)
                     } else if let item = selection.first {
-                        ClipboardItemPreview(item: item, clipboard: clipboard, chinese: chinese, copy: copy,
-                                             onOpenPreview: onOpenPreview,
-                                             onSaveAsSnippet: { onOpenSnippets?($0) })
+                        ClipboardItemPreview(item: item, clipboard: clipboard, chinese: chinese)
                             .id(item.id)
                             .frame(width: 330)
                     }
@@ -214,9 +209,6 @@ private struct ClipboardItemPreview: View {
     let item: ClipboardItem
     let clipboard: ClipboardManager
     let chinese: Bool
-    let copy: () -> Void
-    var onOpenPreview: ((ClipboardItem) -> Void)? = nil
-    var onSaveAsSnippet: ((String) -> Void)? = nil
     @State private var thumbnail: NSImage?
     @State private var loadingThumbnail = true
     @State private var imageCaption: String?
@@ -271,21 +263,6 @@ private struct ClipboardItemPreview: View {
                     }
                 }
             }
-            HStack(spacing: 6) {
-                Button(t("粘贴", "Paste"), action: copy)
-                if let text = item.text, let onSaveAsSnippet {
-                    Button(t("存为短语…", "Save as Snippet…")) {
-                        onSaveAsSnippet(text)
-                    }
-                    .accessibilityIdentifier("clipboard-save-as-snippet")
-                }
-                if item.text == nil, let onOpenPreview {
-                    Button(t("预览", "Preview")) { onOpenPreview(item) }
-                }
-                Button(item.pinned ? t("取消固定", "Unpin") : t("固定", "Pin")) { clipboard.togglePin(id: item.id) }
-                Button(t("删除", "Delete"), role: .destructive) { clipboard.remove(id: item.id) }
-            }
-            .controlSize(.small)
         }
         .padding(12)
     }
@@ -397,6 +374,9 @@ struct ClipboardSettingsView: View {
                         .fixedSize(horizontal: false, vertical: true)
 
                     LumenSettingsHairline()
+
+                    Toggle(t("删除记录前确认", "Confirm before deleting clips"), isOn: $clipboard.confirmDeletion)
+                        .toggleStyle(.switch)
 
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 2) {

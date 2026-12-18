@@ -15,9 +15,9 @@ struct SearchWindow: View {
     @ObservedObject var windowManagement: WindowManagement
     @ObservedObject var inlinePreview: LauncherInlinePreview
     @ObservedObject var imageSearch: LauncherImageSearch
-    let clipboard: ClipboardManager
+    @ObservedObject var clipboard: ClipboardManager
     let selectClipboard: (Int64) -> Void
-    let previewClipboard: (ClipboardItem) -> Void
+    let deleteClipboard: () -> Void
     let activateCommand: () -> Void
     let activateExecution: () -> Void
     let copyOutput: () -> Void
@@ -137,7 +137,7 @@ struct SearchWindow: View {
             case (.clipboard, _):
                 ClipboardHistoryView(commands: commands, clipboard: clipboard, chinese: model.zh,
                                      select: selectClipboard, copy: activateCommand, openSettings: showSettings,
-                                     onOpenPreview: previewClipboard, onOpenSnippets: openSnippets)
+                                     onOpenSnippets: openSnippets)
             case (.window, _):
                 windowRowsView
             case (.commandCard, .inlinePreview):
@@ -197,6 +197,28 @@ struct SearchWindow: View {
                     .frame(height: WindowAccessibilityBanner.launcherHeight)
             }
             footer(for: state)
+        }
+        .disabled(!clipboard.pendingDeletion.isEmpty)
+        .overlay {
+            if !clipboard.pendingDeletion.isEmpty {
+                let count = clipboard.pendingDeletion.count
+                ZStack {
+                    Color.black.opacity(0.25)
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text(model.t("删除选中的 \(count) 条记录？", "Delete \(count) selected clip(s)?")).font(.headline)
+                        Toggle(model.t("下次不再提示", "Don’t ask again"), isOn: $clipboard.skipNextConfirmation)
+                            .toggleStyle(.checkbox)
+                        HStack {
+                            Spacer()
+                            Button(model.t("取消", "Cancel")) { clipboard.finishDeletion(confirm: false) }
+                            Button(model.t("删除", "Delete")) { clipboard.finishDeletion(confirm: true) }
+                                .buttonStyle(.borderedProminent).tint(.red)
+                        }
+                    }
+                    .padding(20).frame(width: 310)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+                }
+            }
         }
         .overlay(alignment: .top) {
             Rectangle()
@@ -340,6 +362,11 @@ struct SearchWindow: View {
                 }
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
+                Button(action: deleteClipboard) {
+                    keyHint("⌫", model.t("删除", "Delete"))
+                }
+                .buttonStyle(.borderless)
+                .disabled(commands.selectedClipIDs.isEmpty)
                 Button(action: toggleContextActions) {
                     keyHint(model.keybindings.label(for: .toggleContextMenu) ?? "", model.t("操作", "Actions"))
                 }

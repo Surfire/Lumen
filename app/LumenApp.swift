@@ -262,6 +262,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         panel.onNavigate = { [weak self] nav in self?.handleListNavigation(nav) ?? false }
         panel.onLeftArrow = { [weak self] in self?.handleContextMenuLeftArrow() ?? false }
         panel.onSettings = { [weak self] in self?.showSearchSettings() }
+        panel.onClipboardDeleteKey = { [weak self] event in
+            guard let self else { return false }
+            if !self.clipboard.pendingDeletion.isEmpty {
+                if !event.isARepeat {
+                    switch Int(event.keyCode) {
+                    case kVK_Return, kVK_ANSI_KeypadEnter: self.clipboard.finishDeletion(confirm: true)
+                    case kVK_Escape: self.clipboard.finishDeletion(confirm: false)
+                    case kVK_Space: self.clipboard.skipNextConfirmation.toggle()
+                    default: break
+                    }
+                }
+                return true
+            }
+            guard event.modifierFlags.isDisjoint(with: [.command, .control, .option, .shift]),
+                  event.keyCode == kVK_Delete || event.keyCode == kVK_ForwardDelete,
+                  self.commands.isClipboardCommand, !self.contextActions.isOpen,
+                  self.panel.browsing || self.searchText.isEmpty else { return false }
+            if !event.isARepeat { self.deleteSelectedClips() }
+            return true
+        }
         panel.onPasteAndReturn = { [weak self] repeatKey in
             guard let self, self.commands.isClipboardCommand, !self.contextActions.isOpen,
                   let id = self.commands.clipboardSelection else { return false }
@@ -377,9 +397,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                                                extend: flags.contains(.shift))
                 self?.focusSearch()
             },
-            previewClipboard: { [weak self] item in
-                self?.previewClipboardItem(item)
-            },
+            deleteClipboard: { [weak self] in self?.deleteSelectedClips() },
             activateCommand: { [weak self] in self?.activateCommand() },
             activateExecution: { [weak self] in self?.activateExecution() },
             copyOutput: { [weak self] in self?.copyCommandOutput() },
@@ -1191,6 +1209,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
 
     private func dismissPanel(forPaste: Bool) {
         guard searchPresented else { return }
+        if !clipboard.pendingDeletion.isEmpty { clipboard.finishDeletion(confirm: false) }
         geometryController.flushPendingSaveIfNeeded(for: panel, isPresented: searchPresented)
         searchPresentationGeneration &+= 1
         let dismissGeneration = searchPresentationGeneration
@@ -1853,6 +1872,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         up.postToPid(pid)
     }
 
+    private func deleteSelectedClips() {
+        closeLocalPreview()
+        clipboard.requestDeletion(commands.selectedClipIDs)
+    }
+
     private func showClipboardActions() {
         guard let clip = commands.selectedClipboardItem else { return }
         var items: [ContextActions.Item] = [
@@ -1862,7 +1886,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             .init(id: "pin-clip", title: clip.pinned ? model.t("取消固定", "Unpin") : model.t("固定", "Pin"),
                   symbol: clip.pinned ? "pin.slash" : "pin") { [weak self] in self?.clipboard.togglePin(id: clip.id) },
             .init(id: "delete-clip", title: model.t("删除", "Delete"), symbol: "trash") { [weak self] in
-                self?.clipboard.remove(id: clip.id)
+                self?.deleteSelectedClips()
             }
         ]
         if let text = clip.text {
@@ -4103,6 +4127,7 @@ final class SearchPanel: NSPanel {
     var isSearchFieldClick: ((NSPoint) -> Bool)?
     var isHeaderResetClick: ((NSPoint) -> Bool)?
     var onResetPosition: (() -> Void)?
+    var onClipboardDeleteKey: ((NSEvent) -> Bool)?
     var onSpace: (() -> Bool)?
     var onCancel: (() -> Void)?
     var onFileAction: ((FileAction) -> Void)?
@@ -4126,6 +4151,7 @@ final class SearchPanel: NSPanel {
     private func handleCommand(_ event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
         guard event.type == .keyDown, (firstResponder as? NSTextView)?.hasMarkedText() != true else { return false }
+        if onClipboardDeleteKey?(event) == true { return true }
         if (modifiers == [.command] || modifiers == [.control]),
            (event.keyCode == kVK_Return || event.keyCode == kVK_ANSI_KeypadEnter),
            onPasteAndReturn?(event.isARepeat) == true { return true }

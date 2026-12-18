@@ -824,8 +824,13 @@ final class ClipboardStore: @unchecked Sendable {
         }
     }
 
-    func remove(id: Int64) throws {
-        try lock.withLock { try updateLocked(id, "DELETE FROM clips WHERE id = ?") }
+    func remove(ids: Set<Int64>) throws {
+        try lock.withLock {
+            guard let db = try databaseLocked() else { return }
+            try transaction(db) {
+                for id in ids { try updateLocked(id, "DELETE FROM clips WHERE id = ?") }
+            }
+        }
     }
 
     func clearUnpinned() throws {

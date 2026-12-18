@@ -71,6 +71,12 @@ final class ClipboardManager: ObservableObject {
     }
 
     @Published private(set) var enabled: Bool
+    private static let skipDeleteKey = "clipboard.skipDeleteConfirmation"
+    @Published var confirmDeletion: Bool {
+        didSet { defaults.set(!confirmDeletion, forKey: Self.skipDeleteKey) }
+    }
+    @Published private(set) var pendingDeletion: Set<Int64> = []
+    @Published var skipNextConfirmation = false
     @Published private(set) var limit: Int
     @Published private(set) var items: [ClipboardItem] = []
     @Published private(set) var failed = false
@@ -102,6 +108,7 @@ final class ClipboardManager: ObservableObject {
          isConsoleSessionActive: @escaping () -> Bool = ClipboardManager.isOnConsole) {
         self.isConsoleSessionActive = isConsoleSessionActive
         self.defaults = defaults
+        confirmDeletion = !defaults.bool(forKey: Self.skipDeleteKey)
         self.pasteboard = pasteboard
         self.automaticPolling = automaticPolling
         self.sessionCenter = sessionCenter
@@ -231,28 +238,26 @@ final class ClipboardManager: ObservableObject {
         }
     }
 
-    func remove(id: Int64) {
+    func requestDeletion(_ ids: Set<Int64>) {
+        guard !ids.isEmpty else { return }
+        skipNextConfirmation = false
+        pendingDeletion = ids
+        if !confirmDeletion { finishDeletion(confirm: true) }
+    }
+
+    func finishDeletion(confirm: Bool) {
+        let ids = pendingDeletion
+        pendingDeletion = []
+        guard confirm, !ids.isEmpty else { return }
+        if skipNextConfirmation { confirmDeletion = false }
         let store = self.store
-        let expectedGeneration = self.clearGeneration
-        let needsFullLoad = !self.loaded || self.failed
-        performStoreWork({ () throws -> [ClipboardItem]? in
-            try store.remove(id: id)
-            return needsFullLoad ? try store.items() : nil
-        }) { manager, result in
-            guard manager.clearGeneration == expectedGeneration else { return }
+        let generation = clearGeneration
+        performStoreWork({ try store.remove(ids: ids) }) { manager, result in
+            guard manager.clearGeneration == generation else { return }
             switch result {
-            case .success(let records):
-                if let records {
-                    if manager.items != records { manager.items = records }
-                    manager.loaded = true
-                } else {
-                    if manager.items.contains(where: { $0.id == id }) {
-                        manager.items.removeAll { $0.id == id }
-                    }
-                    manager.loaded = true
-                }
-                manager.evictThumbnails(ids: [id])
-                if manager.failed { manager.failed = false }
+            case .success:
+                manager.items.removeAll { ids.contains($0.id) }
+                manager.evictThumbnails(ids: ids)
             case .failure:
                 manager.failed = true
             }

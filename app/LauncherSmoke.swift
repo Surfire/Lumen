@@ -1304,6 +1304,16 @@ final class LauncherSmoke {
         try key(kVK_DownArrow, "\u{f701}", in: app)
         try key(kVK_DownArrow, "\u{f701}", in: app)
         try key(kVK_Return, "\r", in: app)
+        try check(history.pendingDeletion == [clip.id] && history.items.contains { $0.id == clip.id },
+                  "context Delete bypassed confirmation")
+        try key(kVK_Escape, "\u{1b}", in: app, throughPanel: true)
+        try check(history.pendingDeletion.isEmpty && history.items.contains { $0.id == clip.id }, "Escape deleted a clip")
+        app.panel.browsing = true
+        try key(kVK_Delete, "\u{7f}", in: app, throughPanel: true)
+        try check(history.pendingDeletion == [clip.id], "Delete key did not target the selected clip")
+        try key(kVK_Space, " ", in: app, throughPanel: true)
+        try key(kVK_Return, "\r", in: app, throughPanel: true)
+        try check(!history.confirmDeletion && app.searchPresented, "Return pasted or lost the suppression preference")
         try await until("Delete did not remove the selected image from clipboard rows") {
             !app.commands.clipboardRows.contains { $0.id == clip.id }
         }
@@ -1396,6 +1406,12 @@ final class LauncherSmoke {
         try key(kVK_Space, " ", in: app, throughPanel: true)
         try check(app.localPreview == nil && app.searchPresented,
                   "second Space did not close clipboard image preview while preserving search")
+        app.commands.chooseClipboard(fileClip.id, toggle: true)
+        try key(kVK_Delete, "\u{7f}", in: app, throughPanel: true)
+        try await until("suppressed confirmation did not delete the multi-selection") {
+            history.pendingDeletion.isEmpty && !history.items.contains { $0.id == fileClip.id || $0.id == jpegClip.id }
+        }
+        history.confirmDeletion = true
         history.clearAll()
         try await until("clearing rich clipboard fixtures finished") {
             history.items.isEmpty && app.commands.clipboardRows.isEmpty
@@ -11279,7 +11295,7 @@ final class LauncherSmoke {
                 self.pasteIntoPreviousAppCount == pasteCountBeforeCopyOnly
         }
 
-        // ClipboardHistoryView (管理短语… / 存为短语…) + cb Cmd+K save-as-snippet -> Settings .snippets prefill & Light/Dark render.
+        // ClipboardHistoryView (管理短语… / 删除) + cb Cmd+K save-as-snippet -> Settings .snippets prefill & Light/Dark render.
         let clipTextForSnippet = "Meeting follow-up for {{date}}"
         try writeClipboardText(clipTextForSnippet)
         clipMgr.poll()
@@ -11300,8 +11316,9 @@ final class LauncherSmoke {
         app.panel.appearance = nil
         let cbTexts = recognizedStrings(in: cbLight).joined(separator: " ")
         try check((cbTexts.contains("管理短语") || cbTexts.contains("Manage Snippets")) &&
-                  (cbTexts.contains("存为短语") || cbTexts.contains("Save as Snippet")),
-                  "ClipboardHistoryView did not render 管理短语… and 存为短语… buttons (recognized: \(cbTexts))")
+                  (cbTexts.contains("删除") || cbTexts.contains("Delete")) &&
+                  !cbTexts.contains("存为短语") && !cbTexts.contains("Save as Snippet"),
+                  "ClipboardHistoryView did not move actions out of the preview (recognized: \(cbTexts))")
 
         try key(kVK_ANSI_K, "k", in: app, throughPanel: true, flags: [.command])
         guard let saveSnippetIdx = app.contextActions.items.firstIndex(where: { $0.id == "save-as-snippet" }) else {

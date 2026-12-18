@@ -1306,3 +1306,20 @@ test("Shift navigation selects a clipboard range and Enter pastes it in order", 
     assert.deepEqual(postedMessages.at(-1), { type: "paste_clips", ids: ["a", "b"], results_gen: 10, reopen: ctrlKey });
   }
 });
+
+test("clipboard detail shows selected text and image in visible order, then returns to one row", () => {
+  const { app, pressKey, sendHost } = bootApp();
+  const results = ["a", "b", "c"].map(id => ({ ...makeFileRow(id, id, id), kind: "clipboard_item" }));
+  const uri = "data:image/png;base64,AAAA";
+  sendHost(baseStateUpdate({ panel_mode: "clipboard", results, selected_index: 0,
+    clipboard_items: [{ id: "a", text: "first" }, { id: "b", kind: "image", image_data_uri: uri }, { id: "c", text: "last" }],
+    force_query_sync: true, results_gen: 10 }));
+  pressKey("ArrowDown", { shiftKey: true });
+  pressKey("ArrowDown", { shiftKey: true });
+  const body = app.dom.clipboardDetailText;
+  assert.equal(body.children[0].textContent, "first");
+  assert.equal(body.children[1].src, uri);
+  assert.equal(body.children[2].textContent, "last");
+  pressKey("ArrowDown");
+  assert.equal(body.textContent, "first");
+});

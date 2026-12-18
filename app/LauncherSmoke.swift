@@ -1257,6 +1257,17 @@ final class LauncherSmoke {
             app.panel.contentView?.layoutSubtreeIfNeeded()
             return preview(app.panel.contentView)?.string == invoice
         }
+        app.commands.chooseClipboard(recent.id, toggle: true)
+        try await until("preview did not show both selected texts in display order") {
+            app.panel.contentView?.layoutSubtreeIfNeeded()
+            return preview(app.panel.contentView)?.string == "recent text\n" + invoice
+        }
+        app.commands.chooseClipboard(recent.id, toggle: true)
+        try await until("preview followed the deselected row instead of the remaining selection") {
+            app.panel.contentView?.layoutSubtreeIfNeeded()
+            return preview(app.panel.contentView)?.string == invoice
+        }
+        app.commands.chooseClipboard(pinned.id)
         try check(app.panel.firstResponder === editorBefore, "clipboard navigation stole field focus")
         try key(kVK_Return, "\r", in: app)
         try check(!app.searchPresented && board.string(forType: .string) == invoice &&

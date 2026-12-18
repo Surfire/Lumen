@@ -622,9 +622,9 @@
     }
   }
 
-  function findSelectedClipboardItem() {
+  function findSelectedClipboardItem(index = state.selectedIndex) {
     if (state.panelMode !== "clipboard" || state.results.length === 0) return null;
-    const row = state.results[state.selectedIndex];
+    const row = state.results[index];
     if (!row) return null;
     const items = state.clipboardItems || [];
     const rawId = String(row.id || "");
@@ -637,8 +637,8 @@
           (row.path && it.id === row.path))
     );
     if (byId) return byId;
-    if (row.kind === "clipboard_item" && items[state.selectedIndex]) {
-      return items[state.selectedIndex];
+    if (row.kind === "clipboard_item" && items[index]) {
+      return items[index];
     }
     return null;
   }
@@ -3396,7 +3396,12 @@
 
   function renderClipboardDetailPane() {
     if (!dom.clipboardDetailPane) return;
-    const item = isClipboardSplitOpen() ? findSelectedClipboardItem() : null;
+    const selection = isClipboardSplitOpen()
+      ? clipSelection
+        ? state.results.flatMap((row, index) => clipSelection.has(row.id) ? [findSelectedClipboardItem(index)] : []).filter(Boolean)
+        : [findSelectedClipboardItem()]
+      : [];
+    const item = selection[0];
     dom.clipboardDetailPane.hidden = !item;
     if (dom.resultsPane) {
       dom.resultsPane.classList.toggle("is-clipboard-split", Boolean(item));
@@ -3427,6 +3432,34 @@
     dom.clipboardDetailImageWrap.hidden = true;
     dom.clipboardDetailFiles.hidden = true;
     dom.clipboardDetailFiles.textContent = "";
+
+    const multiple = selection.length > 1;
+    for (const button of [dom.clipboardSaveSnippetBtn, dom.clipboardPinBtn, dom.clipboardDeleteBtn]) {
+      button.hidden = multiple;
+    }
+    if (multiple) {
+      dom.clipboardDetailSource.textContent = t(`已选 ${selection.length} 项`, `${selection.length} selected`);
+      dom.clipboardDetailTime.textContent = "";
+      dom.clipboardDetailAlias.hidden = dom.clipboardDetailPinned.hidden = true;
+      dom.clipboardPreviewBtn.hidden = true;
+      dom.clipboardCopyBtn.textContent = t("粘贴", "Paste");
+      const body = dom.clipboardDetailText;
+      body.hidden = false;
+      body.replaceChildren();
+      for (const clip of selection) {
+        const uri = sanitizeIconUri(clip.image_data_uri);
+        const node = document.createElement(uri ? "img" : "div");
+        if (uri) {
+          node.className = "clipboard-detail-image";
+          node.src = uri;
+          node.alt = clip.preview || t("图片", "Image");
+        } else {
+          node.textContent = clip.text || clip.paths?.join("\n") || clip.preview || "";
+        }
+        body.appendChild(node);
+      }
+      return;
+    }
 
     const imgUri = sanitizeIconUri(item.image_data_uri);
     const paths = Array.isArray(item.paths) ? item.paths.filter(Boolean) : [];
@@ -4949,7 +4982,12 @@
 
   if (dom.clipboardCopyBtn) {
     dom.clipboardCopyBtn.addEventListener("click", () => {
-      const item = findSelectedClipboardItem();
+      const ids = state.results.filter(row => clipSelection?.has(row.id)).map(row => row.id);
+      if (ids.length > 1) {
+        if (!hasPendingQueryAck()) postToHost({ type: "paste_clips", ids, results_gen: state.resultsGen, reopen: false });
+        return;
+      }
+      const item = ids.length ? findSelectedClipboardItem(state.results.findIndex(row => row.id === ids[0])) : findSelectedClipboardItem();
       if (!item) return;
       postToHost({ type: "clipboard_action", action: "copy", id: item.id });
     });

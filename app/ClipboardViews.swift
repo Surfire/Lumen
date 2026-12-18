@@ -65,7 +65,33 @@ struct ClipboardHistoryView: View {
                 HStack(spacing: 0) {
                     rows.frame(maxWidth: .infinity)
                     Divider()
-                    if let item = commands.selectedClipboardItem {
+                    let selection = commands.selectedClips
+                    if selection.count > 1 {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(t("已选 \(selection.count) 项", "\(selection.count) selected")).font(.headline)
+                            if selection.allSatisfy({ $0.text != nil }) {
+                                LauncherScrollableText(text: selection.compactMap(\.text).joined(separator: "\n"),
+                                                       label: t("剪贴板预览", "Clipboard Preview"),
+                                                       identifier: "clipboard-text-preview")
+                                    .frame(maxHeight: .infinity)
+                            } else {
+                                ScrollView {
+                                    LazyVStack(alignment: .leading, spacing: 8) {
+                                        ForEach(selection) { clip in
+                                            if let text = clip.text ?? clip.filePath {
+                                                Text(verbatim: text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                                            } else {
+                                                ClipboardSelectionImage(clipboard: clipboard, id: clip.id)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Button(t("粘贴", "Paste"), action: copy).controlSize(.small)
+                        }
+                        .padding(12)
+                        .frame(width: 330)
+                    } else if let item = selection.first {
                         ClipboardItemPreview(item: item, clipboard: clipboard, chinese: chinese, copy: copy,
                                              onOpenPreview: onOpenPreview,
                                              onSaveAsSnippet: { onOpenSnippets?($0) })
@@ -148,6 +174,24 @@ struct ClipboardHistoryView: View {
     }
 
     private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en, chinese: chinese) }
+}
+
+@MainActor
+private struct ClipboardSelectionImage: View {
+    let clipboard: ClipboardManager
+    let id: Int64
+    @State private var thumbnail: NSImage?
+
+    var body: some View {
+        Group {
+            if let thumbnail {
+                Image(nsImage: thumbnail).resizable().scaledToFit()
+            } else {
+                Image(systemName: "photo")
+            }
+        }
+        .task(id: id) { thumbnail = await clipboard.loadThumbnail(id: id) }
+    }
 }
 
 private struct ClipboardAliasBadge: View {

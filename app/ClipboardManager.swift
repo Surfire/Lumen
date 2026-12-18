@@ -354,6 +354,9 @@ final class ClipboardManager: ObservableObject {
         if clips.allSatisfy({ $0.text != nil }) {
             return Self.writeInternalString(clips.compactMap(\.text).joined(separator: "\n"), to: pasteboard)
         }
+        if clips.contains(where: \.isImage), clips.contains(where: { $0.text != nil }) {
+            return copyRichSelection(clips)
+        }
         // Preserve native file references and images for apps supporting multiple pasteboard items.
         var payload: [NSPasteboardItem] = []
         let store = self.store
@@ -372,6 +375,39 @@ final class ClipboardManager: ObservableObject {
         }
         pasteboard.clearContents()
         return pasteboard.writeObjects(payload)
+    }
+
+    // A receiver may choose only one pasteboard item. Offer the entire selection in each format.
+    private func copyRichSelection(_ clips: [ClipboardItem]) -> Bool {
+        let rich = NSMutableAttributedString()
+        var html = "<meta charset='utf-8'><div style='white-space:pre-wrap'>"
+        var plain: [String] = []
+        let store = self.store
+        for (index, clip) in clips.enumerated() {
+            if index > 0 {
+                rich.append(NSAttributedString(string: "\n"))
+                html += "<br>"
+            }
+            if let text = clip.text ?? clip.filePath {
+                plain.append(text)
+                rich.append(NSAttributedString(string: text))
+                html += text.replacingOccurrences(of: "&", with: "&amp;")
+                    .replacingOccurrences(of: "<", with: "&lt;")
+                    .replacingOccurrences(of: ">", with: "&gt;")
+            } else {
+                guard let png = try? storeQueue.sync(execute: { try store.image(id: clip.id) }) else { return false }
+                let file = FileWrapper(regularFileWithContents: png)
+                file.preferredFilename = "image-\(index).png"
+                rich.append(NSAttributedString(attachment: NSTextAttachment(fileWrapper: file)))
+                html += "<img src='data:image/png;base64,\(png.base64EncodedString())'>"
+            }
+        }
+        let item = NSPasteboardItem()
+        guard let data = rich.rtfd(from: NSRange(location: 0, length: rich.length), documentAttributes: [:]),
+              item.setData(data, forType: .rtfd),
+              item.setString(html + "</div>", forType: .html),
+              item.setString(plain.joined(separator: "\n"), forType: .string) else { return false }
+        return Self.writeInternalItem(item, to: pasteboard)
     }
 
     @discardableResult func copy(id: Int64) -> Bool {

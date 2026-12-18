@@ -1221,6 +1221,19 @@ final class LauncherSmoke {
         await history.poll()?.value
         try check(history.items.map(\.id).first == clip.id && history.items.count == 3,
                   "consecutive identical image was not deduplicated")
+        guard let recent = history.items.first(where: { $0.text == "recent text" }),
+              history.copySelection([recent, clip, pinned]) else { throw Failure("mixed copy failed") }
+        let receiver = NSTextView()
+        receiver.isRichText = true
+        receiver.importsGraphics = true
+        try check(receiver.readSelection(from: board) &&
+                  receiver.string == "recent text\n\u{fffc}\n" + invoice &&
+                  receiver.textStorage?.attribute(.attachment, at: 12, effectiveRange: nil) is NSTextAttachment,
+                  "rich paste lost text, image or display order")
+        try check(board.string(forType: .string) == "recent text\n" + invoice &&
+                  board.string(forType: .html)?.contains(png.base64EncodedString()) == true &&
+                  board.types?.contains(ClipboardManager.internalType) == true,
+                  "mixed selection lost plain text, embedded HTML image or internal marker")
         try type("cb INVOICE", into: app)
         try check(app.commands.clipboardRows.map(\.id) == [pinned.id] && app.model.query.isEmpty,
                   "clipboard substring filter failed or ran a file search")

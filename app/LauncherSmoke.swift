@@ -1070,6 +1070,7 @@ final class LauncherSmoke {
     }
 
     private func verifyClipboardHistory(_ app: AppDelegate) async throws {
+        try verifyClipboardCleanup()
         try verifyClipboardStorageLinks()
         try verifyClipboardDeduplication()
         try verifyInactiveClipboardStartup()
@@ -1467,6 +1468,30 @@ final class LauncherSmoke {
                   "inactive startup captured a change before the session became active")
         try write("active after launch")
         try check(history.items.map(\.text) == ["active after launch"], "capture did not resume on session activation")
+    }
+
+    private func verifyClipboardCleanup() throws {
+        let dir = clipboardFixtureRoot.appendingPathComponent("cleanup/Clipboard")
+        let store = ClipboardStore(directory: dir)
+        let now = Date.now
+        let old = now.addingTimeInterval(-60 * 86400)
+        let file = dir.deletingLastPathComponent().appendingPathComponent("keep.txt")
+        guard let text = try store.upsertText("old", capturedAt: old, bundleID: nil, appName: nil)?.item,
+              let pin = try store.upsertText("pin", capturedAt: old, bundleID: nil, appName: nil)?.item,
+              let pasted = try store.upsertText("pasted", capturedAt: old, bundleID: nil, appName: nil)?.item,
+              let fresh = try store.upsertText("fresh", capturedAt: now, bundleID: nil, appName: nil)?.item,
+              let path = try store.upsertFile(file.path, capturedAt: old, bundleID: nil, appName: nil)?.item
+        else { throw Failure("could not seed cleanup history") }
+        try "keep".write(to: file, atomically: true, encoding: .utf8)
+        try store.togglePin(id: pin.id)
+        try store.notePasted(ids: [pasted.id, path.id], at: now.addingTimeInterval(-10 * 86400))
+        let reopened = ClipboardStore(directory: dir)
+        try check(try reopened.clean(age: .month, kind: .text, now: now) == [text.id], "month/type or pin mismatch")
+        try check(try reopened.clean(age: .days15, kind: .all, now: now).isEmpty, "lost last paste time on restart")
+        try check(try reopened.clean(age: .week, kind: .file, now: now) == [path.id] &&
+                  FileManager.default.fileExists(atPath: file.path), "file cleanup changed the original or missed its record")
+        try check(try reopened.clean(age: .all, kind: .all) == [fresh.id, pasted.id] &&
+                  reopened.items().map(\.id) == [pin.id], "clear matching did not preserve exactly the pin")
     }
 
     private func verifyClipboardDeduplication() throws {

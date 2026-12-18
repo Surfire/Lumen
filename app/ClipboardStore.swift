@@ -630,6 +630,58 @@ final class ClipboardStore: @unchecked Sendable {
         ] as CFDictionary) != nil
     }
 
+    enum Age: Sendable {
+        case week, days15, month, all
+
+        func cutoff(at now: Date, calendar: Calendar = .current) -> Date? {
+            switch self {
+            case .week: return calendar.date(byAdding: .day, value: -7, to: now)
+            case .days15: return calendar.date(byAdding: .day, value: -15, to: now)
+            case .month: return calendar.date(byAdding: .month, value: -1, to: now)
+            case .all: return nil
+            }
+        }
+    }
+
+    enum Kind: Sendable { case image, text, file, all }
+
+    func notePasted(ids: Set<Int64>, at date: Date) throws {
+        try lock.withLock {
+            guard let db = try databaseLocked() else { return }
+            try transaction(db) {
+                try statement(db, "UPDATE clips SET last_pasted = ?1 WHERE id = ?2") { row in
+                    try requireOK(sqlite3_bind_double(row, 1, date.timeIntervalSince1970))
+                    for id in ids {
+                        try requireOK(sqlite3_bind_int64(row, 2, id))
+                        _ = try next(row)
+                        try requireOK(sqlite3_reset(row))
+                    }
+                }
+            }
+        }
+    }
+
+    func clean(age: Age, kind: Kind, now: Date = .now) throws -> Set<Int64> {
+        try lock.withLock {
+            guard let db = try databaseLocked() else { return [] }
+            var sql = "DELETE FROM clips WHERE pinned = 0"
+            switch kind {
+            case .image: sql += " AND image IS NOT NULL"
+            case .text: sql += " AND text IS NOT NULL"
+            case .file: sql += " AND file_path IS NOT NULL"
+            case .all: break
+            }
+            let cutoff = age.cutoff(at: now)
+            if age != .all { sql += " AND COALESCE(last_pasted, captured) < ?1" }
+            return try statement(db, sql + " RETURNING id") { row in
+                if let cutoff { try requireOK(sqlite3_bind_double(row, 1, cutoff.timeIntervalSince1970)) }
+                var removed = Set<Int64>()
+                while try next(row) { removed.insert(sqlite3_column_int64(row, 0)) }
+                return removed
+            }
+        }
+    }
+
     func noteUsed(id: Int64) throws {
         try lock.withLock {
             try updateLocked(id, "UPDATE clips SET recency = (SELECT MAX(recency) + 1 FROM clips) WHERE id = ?")
@@ -950,6 +1002,7 @@ final class ClipboardStore: @unchecked Sendable {
                 """)
             try addFilePathColumnIfNeeded(db)
             try addAliasColumnIfNeeded(db)
+            try addColumnIfNeeded(db, named: "last_pasted", definition: "REAL")
             connection = db
             return db
         } catch {

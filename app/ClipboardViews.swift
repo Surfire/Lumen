@@ -354,6 +354,9 @@ private struct ClipboardItemPreview: View {
 
 @MainActor
 struct ClipboardSettingsView: View {
+    @State private var age = ClipboardStore.Age.week
+    @State private var kind = ClipboardStore.Kind.all
+    @State private var confirmingCleanup = false
     @ObservedObject var clipboard: ClipboardManager
     let chinese: Bool
 
@@ -400,9 +403,34 @@ struct ClipboardSettingsView: View {
                 }
             }
 
-            HStack {
-                ClipboardClearButton(clipboard: clipboard, chinese: chinese, styled: true)
-                Spacer()
+            LumenSettingsWell(padding: 12) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(t("手动清理", "Manual Cleanup")).font(.headline)
+                    Text(t("按上次粘贴时间清理，未粘贴过的按记录时间计算。保留固定项目，不删除原文件。",
+                           "Uses the last paste time, or capture time if never pasted. Keeps pinned clips and original files."))
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    HStack {
+                        Picker(t("时间", "Age"), selection: $age) {
+                            Text(t("7 天以前", "Older than 7 days")).tag(ClipboardStore.Age.week)
+                            Text(t("15 天以前", "Older than 15 days")).tag(ClipboardStore.Age.days15)
+                            Text(t("1 个月以前", "Older than 1 month")).tag(ClipboardStore.Age.month)
+                            Text(t("全部", "All")).tag(ClipboardStore.Age.all)
+                        }
+                        Picker(t("类型", "Type"), selection: $kind) {
+                            Text(t("图片", "Images")).tag(ClipboardStore.Kind.image)
+                            Text(t("文本", "Text")).tag(ClipboardStore.Kind.text)
+                            Text(t("文件", "Files")).tag(ClipboardStore.Kind.file)
+                            Text(t("全部", "All")).tag(ClipboardStore.Kind.all)
+                        }
+                        Button(t("清理…", "Clean Up…")) { confirmingCleanup = true }
+                            .buttonStyle(LumenSecondaryButtonStyle())
+                            .disabled(!clipboard.items.contains { !$0.pinned })
+                            .confirmationDialog(t("清理符合条件的未固定记录？", "Remove matching unpinned clips?"),
+                                                isPresented: $confirmingCleanup, titleVisibility: .visible) {
+                                Button(t("清理", "Clean Up"), role: .destructive) { clipboard.clean(age: age, kind: kind) }
+                            }
+                    }
+                }
             }
 
             if clipboard.failed {

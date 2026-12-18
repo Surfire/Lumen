@@ -250,12 +250,32 @@ final class ClipboardManager: ObservableObject {
         pendingDeletion = []
         guard confirm, !ids.isEmpty else { return }
         if skipNextConfirmation { confirmDeletion = false }
+        removeMatching { store in
+            try store.remove(ids: ids)
+            return ids
+        }
+    }
+
+    func notePasted(_ ids: Set<Int64>) {
+        guard !ids.isEmpty else { return }
+        let store = self.store
+        let date = Date.now
+        performStoreWork({ try store.notePasted(ids: ids, at: date) }) { manager, result in
+            if case .failure = result { manager.failed = true }
+        }
+    }
+
+    func clean(age: ClipboardStore.Age, kind: ClipboardStore.Kind) {
+        removeMatching { try $0.clean(age: age, kind: kind) }
+    }
+
+    private func removeMatching(_ work: @escaping @Sendable (ClipboardStore) throws -> Set<Int64>) {
         let store = self.store
         let generation = clearGeneration
-        performStoreWork({ try store.remove(ids: ids) }) { manager, result in
+        performStoreWork({ try work(store) }) { manager, result in
             guard manager.clearGeneration == generation else { return }
             switch result {
-            case .success:
+            case .success(let ids):
                 manager.items.removeAll { ids.contains($0.id) }
                 manager.evictThumbnails(ids: ids)
             case .failure:

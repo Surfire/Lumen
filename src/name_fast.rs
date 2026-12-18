@@ -928,8 +928,10 @@ mod tests {
         };
         assert_eq!(pragma(&writer, "wal_autocheckpoint")?, 1000);
         assert_eq!(pragma(&writer, "journal_size_limit")?, 67_108_864);
+        let (expected_read_cache, _expected_read_mmap) =
+            crate::read_sqlite_pragmas_for(crate::memory_tier());
         assert_eq!(pragma(&writer, "cache_size")?, -16_000);
-        assert_eq!(pragma(&reader, "cache_size")?, -8_000);
+        assert_eq!(pragma(&reader, "cache_size")?, expected_read_cache);
 
         let generations = |conn: &Connection| -> Result<(i64, i64, i64, i64)> {
             Ok((

@@ -357,7 +357,7 @@ fn rag_hybrid_rrf_surfaces_semantic_hits_without_keyword_overlap_and_preserves_e
     .unwrap();
     let writer = Connection::open(&db).unwrap();
     writer
-        .execute_batch("DELETE FROM item; DELETE FROM document; DELETE FROM content_fts; DELETE FROM semantic_chunk;")
+        .execute_batch("INSERT INTO name_fts(name_fts) VALUES('delete-all'); INSERT INTO content_fts(content_fts) VALUES('delete-all'); DELETE FROM item; DELETE FROM document; DELETE FROM semantic_chunk;")
         .unwrap();
     let insert_doc = |id: i64,
                       path: &PathBuf,
@@ -383,7 +383,7 @@ fn rag_hybrid_rrf_surfaces_semantic_hits_without_keyword_overlap_and_preserves_e
                 .unwrap();
             writer
                 .execute(
-                    "INSERT INTO content_fts(rowid,body) VALUES(?1,?2)",
+                    "INSERT INTO content_fts(rowid,normalized) VALUES(?1,?2)",
                     params![id, lower],
                 )
                 .unwrap();

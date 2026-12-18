@@ -644,7 +644,7 @@ pub(super) fn restrict_scope(conn: &mut Connection, coverage: &Coverage) -> Resu
         .optional()?;
     // Seed newly eligible resident provider rows even when reopening an
     // unchanged scope saved by an older engine.
-    const NAME_POLICY: &str = "scope_policy_v6";
+    const NAME_POLICY: &str = "scope_policy_v7";
     const CONTENT_POLICY: &str = "cloud_content_policy_v1";
     let (names_reconciled, content_reconciled) = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM info WHERE key=?1), EXISTS(SELECT 1 FROM info WHERE key=?2)",
@@ -667,16 +667,36 @@ pub(super) fn restrict_scope(conn: &mut Connection, coverage: &Coverage) -> Resu
                 && !special_content_roots_changed(scope, &coverage.scope)
         });
     if !same_names {
-        let mut items = tx.prepare("SELECT id,path,kind FROM item")?;
+        let mut items = tx.prepare("SELECT id,path,kind,availability FROM item ORDER BY path")?;
         let mut rows = items.query([])?;
         let mut exclude = tx.prepare("INSERT INTO stale VALUES(?)")?;
+        let mut cachedir_excluded: HashSet<PathBuf> = HashSet::new();
         while let Some(row) = rows.next()? {
             let path = Path::new(row.get_ref(1)?.as_str()?);
             let directory = row.get_ref(2)?.as_str()? == "directory";
-            if coverage
-                .scope
-                .filename_filter
-                .excludes(path, directory, &coverage.scope.roots)
+            let availability = row.get_ref(3)?.as_str()?;
+            let in_cachedir_ancestor = !cachedir_excluded.is_empty()
+                && path
+                    .ancestors()
+                    .skip(1)
+                    .any(|ancestor| cachedir_excluded.contains(ancestor));
+            let is_cachedir = if in_cachedir_ancestor {
+                true
+            } else if directory
+                && availability != "placeholder"
+                && !coverage.scope.roots.iter().any(|root| root == path)
+                && crate::filter_policy::is_cachedir_tag_dir(path)
+            {
+                cachedir_excluded.insert(path.to_path_buf());
+                true
+            } else {
+                false
+            };
+            if is_cachedir
+                || coverage
+                    .scope
+                    .filename_filter
+                    .excludes(path, directory, &coverage.scope.roots)
                 || !coverage.contains(path)
             {
                 exclude.execute([row.get::<_, i64>(0)?])?;
@@ -685,7 +705,13 @@ pub(super) fn restrict_scope(conn: &mut Connection, coverage: &Coverage) -> Resu
     }
     let purged = purge(&tx)?;
     if !coverage.scope.documents {
-        tx.execute_batch("DELETE FROM content_fts; DELETE FROM content_cjk_bigram; DELETE FROM document; DELETE FROM document_state; DELETE FROM embedding; DELETE FROM content_job;")?;
+        tx.execute_batch(
+            "INSERT INTO content_fts(content_fts) VALUES('delete-all');
+             DELETE FROM content_cjk_bigram;
+             DELETE FROM document;
+             DELETE FROM document_state;
+             DELETE FROM content_job;",
+        )?;
     } else if coverage.scope.content_roots.is_some()
         || prior.is_some_and(|scope| scope.content_roots.is_some() || scope.image_ocr)
     {
@@ -1267,11 +1293,11 @@ fn purge(tx: &Transaction<'_>) -> Result<usize> {
         "DELETE FROM stale WHERE id IN (SELECT id FROM unverified) OR id IN (SELECT id FROM observed);
          INSERT INTO name_fts(name_fts, rowid, name, full, initials, searchable_path)
            SELECT 'delete', id, name, full, initials, searchable_path FROM item WHERE id IN (SELECT id FROM stale);
-         DELETE FROM content_fts WHERE rowid IN (SELECT id FROM stale);
+         INSERT INTO content_fts(content_fts, rowid, normalized)
+           SELECT 'delete', id, normalized FROM document WHERE id IN (SELECT id FROM stale);
          DELETE FROM content_cjk_bigram WHERE doc_id IN (SELECT id FROM stale);
          DELETE FROM document WHERE id IN (SELECT id FROM stale);
-         DELETE FROM document_state WHERE id IN (SELECT id FROM stale);
-         DELETE FROM embedding WHERE id IN (SELECT id FROM stale);",
+         DELETE FROM document_state WHERE id IN (SELECT id FROM stale);",
     )?;
     Ok(tx.execute("DELETE FROM item WHERE id IN (SELECT id FROM stale)", [])?)
 }
@@ -1665,13 +1691,31 @@ fn check_ancestors(
     stats: &mut ScanStats,
     pending: &mut Vec<Pending>,
 ) -> Option<bool> {
+    let deepest_root = (!is_root)
+        .then(|| {
+            coverage
+                .scope
+                .roots
+                .iter()
+                .filter(|root| target.starts_with(root))
+                .max_by_key(|root| root.as_os_str().len())
+                .map(PathBuf::as_path)
+        })
+        .flatten();
     let mut parents: Vec<_> = target.ancestors().skip(1).collect();
     while let Some(parent) = parents.pop() {
         match fs::symlink_metadata(parent) {
             Ok(meta)
                 if meta.is_dir()
                     && !platform::is_disallowed_reparse_entry(parent, &meta)
-                    && platform::availability(parent, &meta) != "placeholder" => {}
+                    && platform::availability(parent, &meta) != "placeholder" =>
+            {
+                if deepest_root.is_some_and(|root| parent != root && parent.starts_with(root))
+                    && crate::filter_policy::is_cachedir_tag_dir(parent)
+                {
+                    return Some(false);
+                }
+            }
             Ok(_) => return Some(false),
             Err(error) => {
                 if !confirmed_absent(&error) {
@@ -1814,6 +1858,11 @@ fn visit_entry(
         .scope
         .filename_filter
         .excludes(&path, directory, &coverage.scope.roots)
+        || (directory
+            && !is_root
+            && !is_symlink
+            && availability != "placeholder"
+            && crate::filter_policy::is_cachedir_tag_dir(&path))
     {
         stats.skipped += 1;
         out.subtree = path == target;
@@ -3114,21 +3163,26 @@ pub fn backfill_cjk_bigrams_batch(conn: &Connection, batch_size: usize) -> Resul
 }
 
 pub(super) fn remove_document(conn: &Connection, id: i64) -> Result<bool> {
-    let changed = conn
-        .prepare_cached("DELETE FROM document WHERE id=?")?
-        .execute([id])?
-        != 0;
-    if changed {
-        conn.prepare_cached("DELETE FROM content_fts WHERE rowid=?")?
-            .execute([id])?;
-        conn.prepare_cached("DELETE FROM content_cjk_bigram WHERE doc_id=?")?
-            .execute([id])?;
-        conn.prepare_cached("DELETE FROM document_state WHERE id=?")?
-            .execute([id])?;
-        conn.prepare_cached("DELETE FROM embedding WHERE id=?")?
-            .execute([id])?;
-    }
-    Ok(changed)
+    let old_normalized: Option<String> = conn
+        .prepare_cached("SELECT normalized FROM document WHERE id=?")?
+        .query_row([id], |r| r.get(0))
+        .optional()?;
+    let Some(old_normalized) = old_normalized else {
+        return Ok(false);
+    };
+    // External-content FTS5 requires deleting the indexed entry BEFORE removing
+    // the backing row from `document`.
+    conn.prepare_cached(
+        "INSERT INTO content_fts(content_fts, rowid, normalized) VALUES('delete', ?, ?)",
+    )?
+    .execute(params![id, old_normalized])?;
+    conn.prepare_cached("DELETE FROM document WHERE id=?")?
+        .execute([id])?;
+    conn.prepare_cached("DELETE FROM content_cjk_bigram WHERE doc_id=?")?
+        .execute([id])?;
+    conn.prepare_cached("DELETE FROM document_state WHERE id=?")?
+        .execute([id])?;
+    Ok(true)
 }
 
 pub(super) fn save_document_with_normalized(
@@ -3141,7 +3195,7 @@ pub(super) fn save_document_with_normalized(
     remove_document(tx, id)?;
     tx.prepare_cached("INSERT INTO document VALUES(?,?,?)")?
         .execute(params![id, text.body, normalized])?;
-    tx.prepare_cached("INSERT INTO content_fts(rowid,body) VALUES(?,?)")?
+    tx.prepare_cached("INSERT INTO content_fts(rowid,normalized) VALUES(?,?)")?
         .execute(params![id, normalized])?;
     write_cjk_bigrams(tx, id, normalized)?;
     store_document_state(tx, id, stamp, &text.pages)?;
@@ -3375,7 +3429,17 @@ impl DocumentKind {
             Ok(text)
         };
         let body = match self {
-            Self::Text => String::from_utf8(read(MAX_DOCUMENT)?)?,
+            Self::Text => {
+                let limit = crate::filter_policy::max_text_document_bytes(path);
+                let bytes = read(limit)?;
+                if crate::filter_policy::is_minified_text_blob(path, &bytes) {
+                    return Ok(crate::content::Extracted {
+                        body: String::new(),
+                        pages: Vec::new(),
+                    });
+                }
+                String::from_utf8(bytes)?
+            }
             Self::Docx => stream(docx::MAX_ARCHIVE, |f| docx::text_from_reader(f))?,
             Self::Xlsx => stream(docx::MAX_ARCHIVE, |f| docx::xlsx_text_from_reader(f))?,
             Self::Pptx => stream(docx::MAX_PPTX_ARCHIVE, |f| docx::pptx_text_from_reader(f))?,

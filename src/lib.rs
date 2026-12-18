@@ -5,6 +5,7 @@ mod diagnose;
 mod docx;
 mod external;
 mod ffi;
+mod filter_policy;
 #[cfg(test)]
 mod formal_proofs;
 mod gemma;
@@ -43,6 +44,14 @@ pub use diagnose::{
     validate_hit,
 };
 pub use external::{VolumeStatus, forget_volume, index_volume, volumes};
+#[allow(unused_imports)]
+pub(crate) use filter_policy::is_venv_dir_name;
+pub(crate) use filter_policy::{
+    CODE_EXTENSIONS, ContentCategory, PROSE_EXTENSIONS, backup_or_archive_segment,
+    content_noise_dir, development_noise, development_noise_name, is_python_venv_dir,
+    transient_noise_file,
+};
+pub use filter_policy::{ContentFilter, FilenameFilter, MAX_CODE_DOCUMENT};
 pub use gemma::{
     GemmaBackend, GemmaInstallStatus, GemmaModel, ID as GEMMA_MODEL_ID,
     last_runtime_stderr_excerpt as gemma_last_runtime_stderr_excerpt,
@@ -92,8 +101,8 @@ use std::{
 use unicode_normalization::UnicodeNormalization;
 
 pub const MAX_DOCUMENT: u64 = 2 * 1024 * 1024;
-const SCHEMA_VERSION: i64 = 5;
-const LEGACY_SCHEMA_VERSIONS: std::ops::RangeInclusive<i64> = 1..=4;
+const SCHEMA_VERSION: i64 = 6;
+const LEGACY_SCHEMA_VERSIONS: std::ops::RangeInclusive<i64> = 1..=5;
 const DATABASE_APPLICATION_ID: i64 = 0x4c554d4e; // LUMN
 
 /// Convert `text` into `(full, initials)` lowercase ASCII pinyin search keys.
@@ -251,292 +260,6 @@ pub struct Scope {
     /// Opt-in exclusions from the index itself, independent of content selection.
     #[serde(default, skip_serializing_if = "FilenameFilter::is_empty")]
     pub filename_filter: FilenameFilter,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct FilenameFilter {
-    /// File extensions, with or without the leading dot.
-    pub deny_extensions: Vec<String>,
-    /// Bare directory names, matched as whole components at any depth.
-    pub deny_folders: Vec<String>,
-}
-
-impl FilenameFilter {
-    /// Returns `true` when no custom filename extension or folder exclusions are configured.
-    pub fn is_empty(&self) -> bool {
-        self.deny_extensions.is_empty() && self.deny_folders.is_empty()
-    }
-
-    /// Canonicalizes extensions (trim, strip leading `.`/`*`, ASCII lowercase, dedup)
-    /// and bare folder names (trim, strip trailing slashes, drop empty, case-insensitive dedup).
-    pub fn normalized(&self) -> Self {
-        let mut deny_extensions = Vec::with_capacity(self.deny_extensions.len());
-        for raw in &self.deny_extensions {
-            let ext = raw
-                .trim()
-                .trim_start_matches(['.', '*'])
-                .trim()
-                .to_ascii_lowercase();
-            if !ext.is_empty() && !deny_extensions.iter().any(|e| e == &ext) {
-                deny_extensions.push(ext);
-            }
-        }
-        let mut deny_folders = Vec::with_capacity(self.deny_folders.len());
-        for raw in &self.deny_folders {
-            let folder = raw.trim().trim_end_matches(['/', '\\']).trim();
-            if !folder.is_empty()
-                && !deny_folders
-                    .iter()
-                    .any(|existing: &String| existing.eq_ignore_ascii_case(folder))
-            {
-                deny_folders.push(folder.to_string());
-            }
-        }
-        Self {
-            deny_extensions,
-            deny_folders,
-        }
-    }
-
-    /// Returns `true` when `path` should be excluded from the entire filename & content catalog.
-    ///
-    /// Extension matching applies only to files; directory-name matching is evaluated strictly
-    /// below the deepest matching scan root in `roots` (matching `ContentFilter::excludes`) so a
-    /// scan root or user home directory whose own name matches a denied folder is never wiped.
-    pub(crate) fn excludes(&self, path: &Path, directory: bool, roots: &[PathBuf]) -> bool {
-        if !directory
-            && !self.deny_extensions.is_empty()
-            && let Some(ext) = path.extension().and_then(|s| s.to_str())
-            && !ext.is_empty()
-            && listed(&self.deny_extensions, ext)
-        {
-            return true;
-        }
-        self.excludes_folder(path, directory, roots)
-    }
-
-    /// Checks only directory-name exclusions below the deepest matching scan root in `roots`.
-    pub(crate) fn excludes_folder(&self, path: &Path, directory: bool, roots: &[PathBuf]) -> bool {
-        // Watch events can arrive for a child without visiting its parents.
-        if self.deny_folders.is_empty() {
-            return false;
-        }
-        let relative = roots
-            .iter()
-            .filter(|root| path.starts_with(root))
-            .max_by_key(|root| root.as_os_str().len())
-            .and_then(|root| path.strip_prefix(root).ok())
-            .unwrap_or(path);
-        let folder = if directory {
-            Some(relative)
-        } else {
-            relative.parent()
-        };
-        folder.is_some_and(|dir| {
-            dir.components().any(|part| {
-                self.deny_folders.iter().any(|name| {
-                    let denied = name.trim().trim_end_matches(['/', '\\']).trim();
-                    !denied.is_empty() && part.as_os_str().eq_ignore_ascii_case(denied)
-                })
-            })
-        })
-    }
-}
-
-/// Content-only selection rules. Every field is optional in JSON.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ContentFilter {
-    pub enable_pdf: bool,
-    pub enable_docx: bool,
-    pub enable_text: bool,
-    pub enable_images: bool,
-    pub enable_code: bool,
-    pub allow_extensions: Vec<String>,
-    pub deny_extensions: Vec<String>,
-    /// Absolute folder paths (prefix match) or bare folder names (matched
-    /// case-insensitively against any directory below a content root).
-    pub deny_folders: Vec<String>,
-}
-
-impl Default for ContentFilter {
-    fn default() -> Self {
-        Self {
-            enable_pdf: true,
-            enable_docx: true,
-            enable_text: true,
-            enable_images: true,
-            enable_code: false,
-            allow_extensions: Vec::new(),
-            deny_extensions: Vec::new(),
-            deny_folders: Vec::new(),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ContentCategory {
-    Pdf,
-    Docx,
-    Text,
-    Image,
-    Code,
-}
-
-/// Generated, dependency, cache and build output directories. Their files keep
-/// their names in the filename index but their content is never extracted.
-const CONTENT_NOISE_DIRS: &[&str] = &[
-    "node_modules",
-    "dist",
-    "build",
-    "out",
-    ".next",
-    ".nuxt",
-    "coverage",
-    "vendor",
-    "site-packages",
-    "__pycache__",
-    ".venv",
-    "venv",
-    // Build `target` dirs are already dropped from names by the marker-checked
-    // development_noise; a user folder named "Target" keeps its content.
-    "logs",
-    "tmp",
-    "temp",
-    ".cache",
-    "pods",
-    "deriveddata",
-    "paddleocr",
-    "ocr_output",
-    "cmakefiles",
-    "bower_components",
-    "wandb",
-    "checkpoints",
-    "comfyui",
-    "huggingface",
-    "modelscope",
-    ".ollama",
-    ".omlx",
-];
-const CONTENT_NOISE_NAMES: &[&str] = &[
-    "package-lock.json",
-    "yarn.lock",
-    "pnpm-lock.yaml",
-    "cargo.lock",
-    "poetry.lock",
-];
-const CONTENT_NOISE_SUFFIXES: &[&str] = &[
-    ".lock",
-    ".min.js",
-    ".min.css",
-    ".map",
-    ".ocr.txt",
-    ".dom.txt",
-    ".transcript.md",
-    ".summary.md",
-    ".response.md",
-];
-pub(crate) const PROSE_EXTENSIONS: &[&str] = &["txt", "md", "markdown", "log", "csv", "tsv"];
-pub(crate) const CODE_EXTENSIONS: &[&str] = &[
-    "rs", "swift", "ts", "tsx", "js", "jsx", "py", "go", "java", "c", "cpp", "h", "hpp", "m", "mm",
-    "rb", "php", "kt", "lua", "dart", "vue", "svelte", "sh", "zsh", "bash", "sql", "json", "yaml",
-    "yml", "toml", "xml", "html", "htm", "css", "scss",
-];
-
-fn listed(list: &[String], extension: &str) -> bool {
-    list.iter().any(|item| {
-        item.trim()
-            .trim_start_matches('.')
-            .eq_ignore_ascii_case(extension)
-    })
-}
-
-pub(crate) fn content_noise_dir(name: &str) -> bool {
-    CONTENT_NOISE_DIRS
-        .iter()
-        .any(|noise| name.eq_ignore_ascii_case(noise))
-}
-
-impl ContentFilter {
-    pub fn is_default(&self) -> bool {
-        *self == Self::default()
-    }
-
-    /// The category this filter enables for `path`, from its name alone.
-    pub(crate) fn category(&self, path: &Path) -> Option<ContentCategory> {
-        let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-        let category = match extension.as_str() {
-            "pdf" => ContentCategory::Pdf,
-            "docx" | "xlsx" | "pptx" | "doc" | "xls" | "ppt" | "rtf" => ContentCategory::Docx,
-            "srt" | "vtt" => ContentCategory::Text,
-            ext if PROSE_EXTENSIONS.contains(&ext) => ContentCategory::Text,
-            ext if CODE_EXTENSIONS.contains(&ext) => ContentCategory::Code,
-            _ if image_decode::supported_path(path) => ContentCategory::Image,
-            _ => return None,
-        };
-        if listed(&self.allow_extensions, &extension) {
-            return Some(category);
-        }
-        match category {
-            ContentCategory::Pdf => self.enable_pdf,
-            ContentCategory::Docx => self.enable_docx,
-            ContentCategory::Text => self.enable_text,
-            ContentCategory::Image => self.enable_images,
-            ContentCategory::Code => self.enable_code,
-        }
-        .then_some(category)
-    }
-
-    /// Noise folders/files and explicit denials, judged below the deepest
-    /// matching root so a content root may itself live under e.g. `tmp`.
-    /// Pure path inspection: never touches the filesystem.
-    pub(crate) fn excludes(&self, path: &Path, roots: &[PathBuf]) -> bool {
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            return true;
-        };
-        let lower = name.to_ascii_lowercase();
-        if CONTENT_NOISE_NAMES.contains(&lower.as_str())
-            || CONTENT_NOISE_SUFFIXES
-                .iter()
-                .any(|suffix| lower.ends_with(suffix))
-        {
-            return true;
-        }
-        if let Some(extension) = path.extension().and_then(|ext| ext.to_str())
-            && listed(&self.deny_extensions, extension)
-        {
-            return true;
-        }
-        let relative = roots
-            .iter()
-            .filter(|root| path.starts_with(root))
-            .max_by_key(|root| root.as_os_str().len())
-            .and_then(|root| path.strip_prefix(root).ok())
-            .unwrap_or(path);
-        let folders: Vec<&str> = relative
-            .parent()
-            .into_iter()
-            .flat_map(Path::components)
-            .filter_map(|part| part.as_os_str().to_str())
-            .collect();
-        folders.iter().any(|folder| content_noise_dir(folder))
-            || self.deny_folders.iter().any(|denied| {
-                #[cfg(windows)]
-                let denied = denied.trim().trim_end_matches(['/', '\\']);
-                #[cfg(not(windows))]
-                let denied = denied.trim().trim_end_matches('/');
-                if denied.is_empty() {
-                    false
-                } else if Path::new(denied).is_absolute() || denied.starts_with('/') {
-                    path.starts_with(denied)
-                } else {
-                    folders
-                        .iter()
-                        .any(|folder| folder.eq_ignore_ascii_case(denied))
-                }
-            })
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -743,113 +466,6 @@ impl Scope {
             |path| self.is_traversal_ancestor(path),
         )
     }
-}
-
-fn is_build_target_dir(parent: &Path, target_dir: &Path) -> bool {
-    ["Cargo.toml", "pom.xml", "build.sbt"]
-        .iter()
-        .any(|marker| fs::symlink_metadata(parent.join(marker)).is_ok())
-        || fs::symlink_metadata(target_dir.join("CACHEDIR.TAG")).is_ok()
-}
-
-pub(crate) fn is_python_venv_dir(dir: &Path) -> bool {
-    fs::symlink_metadata(dir.join("pyvenv.cfg")).is_ok()
-}
-
-pub(crate) fn is_venv_dir_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    if lower == "venv"
-        || lower.starts_with("venv-")
-        || lower.starts_with("venv_")
-        || lower.ends_with("-venv")
-        || lower.ends_with("_venv")
-    {
-        return true;
-    }
-    lower.strip_prefix("venv").is_some_and(|rest| {
-        !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-    })
-}
-
-pub(crate) fn development_noise_name(name: &str) -> bool {
-    [
-        "node_modules",
-        "DerivedData",
-        "__pycache__",
-        "Pods",
-        "bower_components",
-        "CMakeFiles",
-        "site-packages",
-        "dist-packages",
-    ]
-    .iter()
-    .any(|noise| name.eq_ignore_ascii_case(noise))
-        || is_venv_dir_name(name)
-}
-
-/// High-frequency transient sidecars, database journals, heartbeat files and
-/// Office lock files that churn FSEvents without representing user documents.
-pub(crate) fn transient_noise_file(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    if name.starts_with("~$") {
-        return true;
-    }
-    let lower = name.to_ascii_lowercase();
-    [
-        "-wal",
-        "-shm",
-        "-journal",
-        ".heartbeat",
-        ".part",
-        ".crdownload",
-    ]
-    .iter()
-    .any(|suffix| lower.ends_with(suffix))
-}
-
-/// Backup, retention, staging, and explicit archive folders stay searchable
-/// by name but rank behind live user files in the in-memory index.
-pub(crate) fn backup_or_archive_segment(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "backups" | "backup" | "retention" | "staging" | "archive" | "archives"
-    ) || name.contains("作废归档")
-        || name.contains("旧版归档")
-}
-
-fn development_noise(path: &Path, roots: &[PathBuf]) -> bool {
-    let (base, relative) = roots
-        .iter()
-        .filter_map(|root| {
-            path.strip_prefix(root)
-                .ok()
-                .map(|tail| (Some(root.as_path()), tail))
-        })
-        .max_by_key(|(root, _)| root.map_or(0, |r| r.as_os_str().len()))
-        .unwrap_or((None, path));
-    for (depth, part) in relative.components().enumerate() {
-        if let Some(name) = part.as_os_str().to_str() {
-            // Hidden directories (including .venv, .gradle, .cargo, etc.)
-            // are already excluded by sensitive_path.
-            if development_noise_name(name) {
-                return true;
-            }
-            if name.eq_ignore_ascii_case("target") {
-                let mut parent = base.map(Path::to_path_buf).unwrap_or_default();
-                for prefix in relative.components().take(depth) {
-                    parent.push(prefix.as_os_str());
-                }
-                let target_dir = parent.join(part.as_os_str());
-                if is_build_target_dir(&parent, &target_dir) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
 }
 
 fn norm(text: &str) -> String {
@@ -1138,20 +754,33 @@ fn migrate_catalog(conn: &mut Connection) -> Result<()> {
           content='item', content_rowid='id', tokenize='trigram');
         CREATE TABLE IF NOT EXISTS document(id INTEGER PRIMARY KEY, body TEXT NOT NULL,
           normalized TEXT NOT NULL);
-        CREATE VIRTUAL TABLE IF NOT EXISTS content_fts USING fts5(body, tokenize='trigram');
+        CREATE VIRTUAL TABLE IF NOT EXISTS content_fts USING fts5(normalized,
+          content='document', content_rowid='id', tokenize='trigram');
         CREATE TABLE IF NOT EXISTS embedding(id INTEGER PRIMARY KEY, vector BLOB NOT NULL);
         CREATE TABLE IF NOT EXISTS info(key TEXT PRIMARY KEY, value TEXT NOT NULL);
     ",
         )?;
-    } else if prior_version < 5 {
-        // Convert legacy standalone name_fts into an external-content FTS5 table
-        // backed by `item`, eliminating the duplicate `name_fts_content` copy.
-        tx.execute_batch(
-            "DROP TABLE IF EXISTS name_fts;
-             CREATE VIRTUAL TABLE name_fts USING fts5(name,full,initials,searchable_path,
-               content='item', content_rowid='id', tokenize='trigram');
-             INSERT INTO name_fts(name_fts) VALUES('rebuild');",
-        )?;
+    } else {
+        if prior_version < 5 {
+            // Convert legacy standalone name_fts into an external-content FTS5 table
+            // backed by `item`, eliminating the duplicate `name_fts_content` copy.
+            tx.execute_batch(
+                "DROP TABLE IF EXISTS name_fts;
+                 CREATE VIRTUAL TABLE name_fts USING fts5(name,full,initials,searchable_path,
+                   content='item', content_rowid='id', tokenize='trigram');
+                 INSERT INTO name_fts(name_fts) VALUES('rebuild');",
+            )?;
+        }
+        if prior_version < 6 {
+            // Convert legacy standalone content_fts into an external-content FTS5 table
+            // backed by `document(normalized)`, eliminating the duplicate `content_fts_content` copy.
+            tx.execute_batch(
+                "DROP TABLE IF EXISTS content_fts;
+                 CREATE VIRTUAL TABLE content_fts USING fts5(normalized,
+                   content='document', content_rowid='id', tokenize='trigram');
+                 INSERT INTO content_fts(content_fts) VALUES('rebuild');",
+            )?;
+        }
     }
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS document_state(id INTEGER PRIMARY KEY, stamp TEXT NOT NULL);",
@@ -1159,6 +788,7 @@ fn migrate_catalog(conn: &mut Connection) -> Result<()> {
     if !semantic::installed(&tx)? {
         tx.execute_batch(semantic::SCHEMA)?;
     }
+    tx.execute_batch("DROP INDEX IF EXISTS semantic_pending;")?;
     tx.execute_batch(semantic::SKIP_SCHEMA)?;
     tx.execute_batch(semantic::VERSIONED_SCHEMA)?;
     tx.execute_batch(content::SCHEMA)?;
@@ -1183,6 +813,14 @@ fn migrate_catalog(conn: &mut Connection) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn read_sqlite_pragmas_for(tier: MemoryTier) -> (i64, i64) {
+    match tier {
+        MemoryTier::Low => (-8_000, 67_108_864),
+        MemoryTier::Balanced => (-32_000, 268_435_456),
+        MemoryTier::High => (-64_000, 536_870_912),
+    }
+}
+
 pub fn open_read(path: &Path) -> Result<Connection> {
     let path = absolute(path)?;
     if !fs::symlink_metadata(&path)?.is_file() {
@@ -1190,8 +828,9 @@ pub fn open_read(path: &Path) -> Result<Connection> {
     }
     let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     connection.busy_timeout(Duration::from_secs(3))?;
-    connection.pragma_update(None, "cache_size", -8_000)?;
-    let _ = connection.pragma_update(None, "mmap_size", 67_108_864_i64);
+    let (cache_size, mmap_size) = read_sqlite_pragmas_for(memory_tier());
+    connection.pragma_update(None, "cache_size", cache_size)?;
+    let _ = connection.pragma_update(None, "mmap_size", mmap_size);
     let (application, version) = catalog_schema(&connection)?;
     if application != DATABASE_APPLICATION_ID
         || (version != SCHEMA_VERSION && !LEGACY_SCHEMA_VERSIONS.contains(&version))
@@ -1509,6 +1148,27 @@ pub fn search_with_backend(
 }
 
 #[derive(Clone, PartialEq, Eq)]
+struct CatalogStatusKey {
+    name_gen: String,
+    scan: String,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ContentStatusKey {
+    doc_gen: String,
+    name_gen: String,
+    scope: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ImagesStatusKey {
+    img_gen: String,
+    image_skip_count: i64,
+    name_gen: String,
+    scope: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
 struct SemanticStatusKey {
     vec_gen: String,
     scope: Option<String>,
@@ -1518,16 +1178,36 @@ struct SemanticStatusKey {
 
 #[derive(Clone, PartialEq, Eq)]
 struct StatusStamp {
-    name_gen: String,
-    doc_gen: String,
-    img_gen: String,
-    scan: String,
-    image_skip_count: i64,
+    catalog: CatalogStatusKey,
+    content: ContentStatusKey,
+    images: ImagesStatusKey,
     semantic: SemanticStatusKey,
 }
 
 #[derive(Clone)]
-struct CachedSemanticSection {
+struct CachedCatalogShard {
+    key: CatalogStatusKey,
+    scan_report: serde_json::Value,
+    items: i64,
+    unverified: i64,
+}
+
+#[derive(Clone)]
+struct CachedContentShard {
+    key: ContentStatusKey,
+    documents: i64,
+    content: serde_json::Value,
+}
+
+#[derive(Clone)]
+struct CachedImagesShard {
+    key: ImagesStatusKey,
+    images: serde_json::Value,
+}
+
+#[derive(Clone)]
+struct CachedSemanticShard {
+    key: SemanticStatusKey,
     embeddings: serde_json::Value,
     embedded_chunks: serde_json::Value,
     embedding_chunk_limit: serde_json::Value,
@@ -1535,11 +1215,24 @@ struct CachedSemanticSection {
     gemma: serde_json::Value,
 }
 
-#[derive(Clone)]
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct StatusShardRecomputeCounts {
+    catalog: usize,
+    content: usize,
+    images: usize,
+    semantic: usize,
+}
+
+#[derive(Clone, Default)]
 struct CachedStatus {
-    stamp: StatusStamp,
-    base_report: serde_json::Value,
-    semantic: CachedSemanticSection,
+    catalog: Option<CachedCatalogShard>,
+    content: Option<CachedContentShard>,
+    images: Option<CachedImagesShard>,
+    semantic: Option<CachedSemanticShard>,
+    base_report: Option<serde_json::Value>,
+    #[cfg(test)]
+    recompute_counts: StatusShardRecomputeCounts,
 }
 
 fn read_status_stamp(conn: &Connection) -> Result<Option<StatusStamp>> {
@@ -1596,11 +1289,21 @@ fn read_status_stamp(conn: &Connection) -> Result<Option<StatusStamp>> {
         0
     };
     Ok(Some(StatusStamp {
-        name_gen,
-        doc_gen,
-        img_gen,
-        scan,
-        image_skip_count,
+        catalog: CatalogStatusKey {
+            name_gen: name_gen.clone(),
+            scan,
+        },
+        content: ContentStatusKey {
+            doc_gen,
+            name_gen: name_gen.clone(),
+            scope: scope.clone(),
+        },
+        images: ImagesStatusKey {
+            img_gen,
+            image_skip_count,
+            name_gen,
+            scope: scope.clone(),
+        },
         semantic: SemanticStatusKey {
             vec_gen,
             scope,
@@ -1726,28 +1429,97 @@ impl SearchSession {
             let Some(stamp) = read_status_stamp(snapshot)? else {
                 return status_with_scope(snapshot, include_scope);
             };
-            let cached = self
+            let prev = self
                 .status_cache
                 .lock()
                 .ok()
-                .and_then(|guard| guard.clone());
-            if let Some(ref hit) = cached
-                && hit.stamp == stamp
+                .and_then(|guard| guard.clone())
+                .unwrap_or_default();
+            let catalog_hit = prev
+                .catalog
+                .as_ref()
+                .is_some_and(|shard| shard.key == stamp.catalog);
+            let content_hit = prev
+                .content
+                .as_ref()
+                .is_some_and(|shard| shard.key == stamp.content);
+            let images_hit = prev
+                .images
+                .as_ref()
+                .is_some_and(|shard| shard.key == stamp.images);
+            let semantic_hit = prev
+                .semantic
+                .as_ref()
+                .is_some_and(|shard| shard.key == stamp.semantic);
+            if catalog_hit
+                && content_hit
+                && images_hit
+                && semantic_hit
+                && let Some(base_report) = prev.base_report
             {
-                return attach_scope(snapshot, hit.base_report.clone(), include_scope);
+                return attach_scope(snapshot, base_report, include_scope);
             }
-            let reusable_semantic = cached
-                .and_then(|hit| (hit.stamp.semantic == stamp.semantic).then_some(hit.semantic));
-            let (base_report, semantic) = status_with_cached_semantic(snapshot, reusable_semantic)?;
+            #[cfg(test)]
+            let mut recompute_counts = prev.recompute_counts;
+            let catalog = if catalog_hit {
+                prev.catalog.expect("catalog shard checked")
+            } else {
+                #[cfg(test)]
+                {
+                    recompute_counts.catalog += 1;
+                }
+                compute_catalog_shard(snapshot, stamp.catalog)?
+            };
+            let content = if content_hit {
+                prev.content.expect("content shard checked")
+            } else {
+                #[cfg(test)]
+                {
+                    recompute_counts.content += 1;
+                }
+                compute_content_shard(snapshot, stamp.content)?
+            };
+            let images = if images_hit {
+                prev.images.expect("images shard checked")
+            } else {
+                #[cfg(test)]
+                {
+                    recompute_counts.images += 1;
+                }
+                compute_images_shard(snapshot, stamp.images)?
+            };
+            let semantic = if semantic_hit {
+                prev.semantic.expect("semantic shard checked")
+            } else {
+                #[cfg(test)]
+                {
+                    recompute_counts.semantic += 1;
+                }
+                compute_semantic_shard(snapshot, stamp.semantic)?
+            };
+            let base_report = assemble_status_report(&catalog, &content, &images, &semantic);
             if let Ok(mut guard) = self.status_cache.lock() {
                 *guard = Some(CachedStatus {
-                    stamp,
-                    base_report: base_report.clone(),
-                    semantic,
+                    catalog: Some(catalog),
+                    content: Some(content),
+                    images: Some(images),
+                    semantic: Some(semantic),
+                    base_report: Some(base_report.clone()),
+                    #[cfg(test)]
+                    recompute_counts,
                 });
             }
             attach_scope(snapshot, base_report, include_scope)
         })
+    }
+
+    #[cfg(test)]
+    fn status_shard_recompute_counts(&self) -> StatusShardRecomputeCounts {
+        self.status_cache
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|cache| cache.recompute_counts))
+            .unwrap_or_default()
     }
 
     /// Return a paragraph-aligned window around a matched snippet or query in a scoped document.
@@ -2198,57 +1970,120 @@ pub fn saved_index_scope(conn: &Connection) -> Result<Option<Scope>> {
         }))
 }
 
-fn status_with_cached_semantic(
-    conn: &Connection,
-    reusable_semantic: Option<CachedSemanticSection>,
-) -> Result<(serde_json::Value, CachedSemanticSection)> {
-    let text: String =
-        conn.query_row("SELECT value FROM info WHERE key='scan'", [], |r| r.get(0))?;
-    let mut data: serde_json::Value = serde_json::from_str(&text)?;
-    let (items, documents, unverified) = conn.query_row(
+fn compute_catalog_shard(conn: &Connection, key: CatalogStatusKey) -> Result<CachedCatalogShard> {
+    let scan_report: serde_json::Value = serde_json::from_str(&key.scan)?;
+    let (items, unverified) = conn.query_row(
         "SELECT
              (SELECT count(*) FROM item WHERE availability<>'unverified'),
-             (SELECT count(*) FROM document d CROSS JOIN item i ON i.id=d.id WHERE i.availability<>'unverified'),
              (SELECT count(*) FROM item WHERE availability='unverified')",
         [],
-        |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?,
-            ))
-        },
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
     )?;
-    data["items"] = items.into();
-    data["documents"] = documents.into();
-    data["content"] = serde_json::to_value(content::coverage(conn)?)?;
-    data["content"]["image_ocr"] = saved_index_scope(conn)?
+    Ok(CachedCatalogShard {
+        key,
+        scan_report,
+        items,
+        unverified,
+    })
+}
+
+fn compute_content_shard(conn: &Connection, key: ContentStatusKey) -> Result<CachedContentShard> {
+    let documents: i64 = conn.query_row(
+        "SELECT count(*) FROM document d CROSS JOIN item i ON i.id=d.id WHERE i.availability<>'unverified'",
+        [],
+        |r| r.get(0),
+    )?;
+    let mut content = serde_json::to_value(content::coverage(conn)?)?;
+    content["image_ocr"] = saved_index_scope(conn)?
         .is_some_and(|scope| scope.image_ocr)
         .into();
-    data["images"] = serde_json::to_value(image_search::coverage(conn)?)?;
-    let semantic = if let Some(cached) = reusable_semantic {
-        data["embeddings"] = cached.embeddings.clone();
-        data["embedded_chunks"] = cached.embedded_chunks.clone();
-        data["embedding_chunk_limit"] = cached.embedding_chunk_limit.clone();
-        data["memory_tier"] = cached.memory_tier.clone();
-        data["gemma"] = cached.gemma.clone();
-        cached
-    } else {
-        semantic::add_status(conn, &mut data)?;
-        CachedSemanticSection {
-            embeddings: data["embeddings"].clone(),
-            embedded_chunks: data["embedded_chunks"].clone(),
-            embedding_chunk_limit: data["embedding_chunk_limit"].clone(),
-            memory_tier: data["memory_tier"].clone(),
-            gemma: data["gemma"].clone(),
-        }
-    };
-    data["unverified"] = unverified.into();
-    Ok((data, semantic))
+    Ok(CachedContentShard {
+        key,
+        documents,
+        content,
+    })
+}
+
+fn compute_images_shard(conn: &Connection, key: ImagesStatusKey) -> Result<CachedImagesShard> {
+    let images = serde_json::to_value(image_search::coverage(conn)?)?;
+    Ok(CachedImagesShard { key, images })
+}
+
+fn compute_semantic_shard(
+    conn: &Connection,
+    key: SemanticStatusKey,
+) -> Result<CachedSemanticShard> {
+    let mut scratch = serde_json::json!({});
+    semantic::add_status(conn, &mut scratch)?;
+    Ok(CachedSemanticShard {
+        key,
+        embeddings: scratch["embeddings"].take(),
+        embedded_chunks: scratch["embedded_chunks"].take(),
+        embedding_chunk_limit: scratch["embedding_chunk_limit"].take(),
+        memory_tier: scratch["memory_tier"].take(),
+        gemma: scratch["gemma"].take(),
+    })
+}
+
+fn assemble_status_report(
+    catalog: &CachedCatalogShard,
+    content: &CachedContentShard,
+    images: &CachedImagesShard,
+    semantic: &CachedSemanticShard,
+) -> serde_json::Value {
+    let mut data = catalog.scan_report.clone();
+    data["items"] = catalog.items.into();
+    data["documents"] = content.documents.into();
+    data["content"] = content.content.clone();
+    data["images"] = images.images.clone();
+    data["embeddings"] = semantic.embeddings.clone();
+    data["embedded_chunks"] = semantic.embedded_chunks.clone();
+    data["embedding_chunk_limit"] = semantic.embedding_chunk_limit.clone();
+    data["memory_tier"] = semantic.memory_tier.clone();
+    data["gemma"] = semantic.gemma.clone();
+    data["unverified"] = catalog.unverified.into();
+    data
 }
 
 pub fn status(conn: &Connection) -> Result<serde_json::Value> {
-    Ok(status_with_cached_semantic(conn, None)?.0)
+    let scan: String =
+        conn.query_row("SELECT value FROM info WHERE key='scan'", [], |r| r.get(0))?;
+    let catalog = compute_catalog_shard(
+        conn,
+        CatalogStatusKey {
+            name_gen: String::new(),
+            scan,
+        },
+    )?;
+    let content = compute_content_shard(
+        conn,
+        ContentStatusKey {
+            doc_gen: String::new(),
+            name_gen: String::new(),
+            scope: None,
+        },
+    )?;
+    let images = compute_images_shard(
+        conn,
+        ImagesStatusKey {
+            img_gen: String::new(),
+            image_skip_count: 0,
+            name_gen: String::new(),
+            scope: None,
+        },
+    )?;
+    let semantic = compute_semantic_shard(
+        conn,
+        SemanticStatusKey {
+            vec_gen: String::new(),
+            scope: None,
+            gemma_pending_model: None,
+            has_unprepared_doc: false,
+        },
+    )?;
+    Ok(assemble_status_report(
+        &catalog, &content, &images, &semantic,
+    ))
 }
 
 pub fn status_with_scope(conn: &Connection, include_scope: bool) -> Result<serde_json::Value> {
@@ -3639,6 +3474,141 @@ mod scope_tests {
         let s3 = session.status(true).unwrap();
         assert_eq!(s3["unverified"], 1);
         assert_eq!(s3, status_with_scope(&reader, true).unwrap());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sharded_status_cache_isolates_vec_doc_img_and_catalog_invalidations() {
+        let root = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-status-4shard-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let docs = root.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        fs::write(docs.join("alpha.txt"), "alpha body text for shard testing").unwrap();
+        let db = root.join("index.sqlite");
+        let scope = Scope {
+            roots: vec![docs.clone()],
+            documents: true,
+            content_roots: Some(vec![docs.clone()]),
+            ..Scope::default()
+        };
+        scan(&db, &scope).unwrap();
+        index_content(&db, 10).unwrap();
+
+        let reader = open_read(&db).unwrap();
+        let session = SearchSession::open(&db).unwrap();
+
+        // 1. Cold call populates all 4 shards once.
+        let s1 = session.status(false).unwrap();
+        assert_eq!(s1, status(&reader).unwrap());
+        assert_eq!(
+            session.status_shard_recompute_counts(),
+            StatusShardRecomputeCounts {
+                catalog: 1,
+                content: 1,
+                images: 1,
+                semantic: 1,
+            }
+        );
+
+        // 2. Repeated call hits full cache (0 recomputations).
+        let s2 = session.status(true).unwrap();
+        assert_eq!(s2, status_with_scope(&reader, true).unwrap());
+        assert_eq!(
+            session.status_shard_recompute_counts(),
+            StatusShardRecomputeCounts {
+                catalog: 1,
+                content: 1,
+                images: 1,
+                semantic: 1,
+            }
+        );
+
+        // 3. Mutate ONLY `vec_generation` (simulating embedding progress):
+        //    catalog, content, and images MUST all hit cache; ONLY semantic recomputes!
+        let writer = Connection::open(&db).unwrap();
+        let doc_id: i64 = writer
+            .query_row("SELECT id FROM document LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        writer
+            .execute(
+                "INSERT INTO semantic_chunk(document_id, start_byte, end_byte) VALUES(?1, 0, 10)",
+                [doc_id],
+            )
+            .unwrap();
+        let s3 = session.status(false).unwrap();
+        assert_eq!(s3, status(&reader).unwrap());
+        assert_eq!(
+            session.status_shard_recompute_counts(),
+            StatusShardRecomputeCounts {
+                catalog: 1,
+                content: 1,
+                images: 1,
+                semantic: 2,
+            }
+        );
+
+        // 4. Mutate ONLY `image_skip` (or `img_generation`):
+        //    catalog, content, and semantic MUST all hit cache; ONLY images recomputes!
+        writer
+            .execute(
+                "INSERT INTO image_skip(id, model, stamp) VALUES(?1, 'siglip', '1:2:3:4:5')",
+                [doc_id],
+            )
+            .unwrap();
+        let s4 = session.status(false).unwrap();
+        assert_eq!(s4, status(&reader).unwrap());
+        assert_eq!(
+            session.status_shard_recompute_counts(),
+            StatusShardRecomputeCounts {
+                catalog: 1,
+                content: 1,
+                images: 2,
+                semantic: 2,
+            }
+        );
+
+        // 5. Mutate ONLY `content_job` (`doc_generation` only):
+        //    catalog, images, and semantic MUST all hit cache; ONLY content recomputes!
+        writer
+            .execute(
+                "UPDATE content_job SET stamp=NULL WHERE item_id=?1",
+                [doc_id],
+            )
+            .unwrap();
+        let s5 = session.status(false).unwrap();
+        assert_eq!(s5, status(&reader).unwrap());
+        assert_eq!(s5["content"]["pending"], 1);
+        assert_eq!(
+            session.status_shard_recompute_counts(),
+            StatusShardRecomputeCounts {
+                catalog: 1,
+                content: 2,
+                images: 2,
+                semantic: 2,
+            }
+        );
+
+        // 6. Verify memory-tier SQLite PRAGMA scaling helper and live open_read.
+        assert_eq!(
+            read_sqlite_pragmas_for(MemoryTier::Low),
+            (-8_000, 67_108_864)
+        );
+        assert_eq!(
+            read_sqlite_pragmas_for(MemoryTier::Balanced),
+            (-32_000, 268_435_456)
+        );
+        assert_eq!(
+            read_sqlite_pragmas_for(MemoryTier::High),
+            (-64_000, 536_870_912)
+        );
+        let (expected_cache, _expected_mmap) = read_sqlite_pragmas_for(memory_tier());
+        let actual_cache: i64 = reader
+            .pragma_query_value(None, "cache_size", |r| r.get(0))
+            .unwrap();
+        assert_eq!(actual_cache, expected_cache);
 
         let _ = fs::remove_dir_all(&root);
     }

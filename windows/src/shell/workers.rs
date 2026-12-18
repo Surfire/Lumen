@@ -18,9 +18,9 @@ use crate::search::{
     plan_lane2_query, score_for_hit,
 };
 use crate::security::ensure_private_dir;
-use crate::translation::{list_models, test_provider};
+use crate::translation::{list_models_with_policy, test_provider_with_policy};
 use crate::updater::{check_for_updates_for_channel, download_verified_installer};
-use lumen::Mode;
+use lumen::{LocalHttpPolicy, Mode};
 use std::collections::HashSet;
 use std::sync::mpsc::Sender;
 
@@ -499,14 +499,19 @@ impl ShellRuntime {
                         let backend = job.settings.embedding_backend.as_str();
                         let local_url = job.settings.local_openai_url.as_str();
                         let local_model = job.settings.local_openai_model.as_str();
+                        let local_http_policy =
+                            LocalHttpPolicy::from_allow_lan(job.settings.allow_lan_http);
                         let mut handled_semantic = false;
-                        if let Some(sem_hits) = engine.try_search_semantic_cached_with_config(
-                            &plan.engine_query,
-                            24,
-                            backend,
-                            local_url,
-                            local_model,
-                        ) {
+                        if let Some(sem_hits) = engine
+                            .try_search_semantic_cached_with_config_and_policy(
+                                &plan.engine_query,
+                                24,
+                                backend,
+                                local_url,
+                                local_model,
+                                local_http_policy,
+                            )
+                        {
                             handled_semantic = true;
                             if !is_stale(job.generation) {
                                 Self::emit_semantic_hits(
@@ -556,12 +561,13 @@ impl ShellRuntime {
                             if abort_semantic {
                                 continue;
                             }
-                            if let Ok(sem_hits) = engine.search_semantic_with_config(
+                            if let Ok(sem_hits) = engine.search_semantic_with_config_and_policy(
                                 &plan.engine_query,
                                 24,
                                 backend,
                                 local_url,
                                 local_model,
+                                local_http_policy,
                             ) && !is_stale(job.generation)
                             {
                                 Self::emit_semantic_hits(
@@ -746,6 +752,8 @@ impl ShellRuntime {
         );
         let hwnd_raw = self.hwnd.get();
         let tx = self.ai_tx.clone();
+        let allow_lan_http = self.core.borrow().settings().allow_lan_http;
+        let local_http_policy = LocalHttpPolicy::from_allow_lan(allow_lan_http);
 
         if !is_translation {
             let (rt_res, locale, scope_dir) = {
@@ -795,6 +803,7 @@ impl ShellRuntime {
                         api_format: crate::settings::parse_provider_api_format(
                             &provider.api_format,
                         ),
+                        allow_lan_http,
                     },
                     context: lumen::agent::types::ContextAttachment {
                         scope_dir,
@@ -961,13 +970,14 @@ impl ShellRuntime {
         let _ = std::thread::Builder::new()
             .name("lumen-win-ai".to_string())
             .spawn(move || {
-                let res = stream_prompt_grounded(
+                let res = stream_prompt_grounded_with_policy(
                     &mode,
                     &text,
                     &target_lang,
                     grounded_context.as_deref(),
                     &provider,
                     api_key.as_deref(),
+                    local_http_policy,
                     &cancel,
                     |mut state| {
                         state.can_replace = can_replace && state.status == "done";
@@ -1058,10 +1068,11 @@ impl ShellRuntime {
     pub(super) fn spawn_fetch_ai_models(&self, base_url: String, api_key: Option<String>) {
         let hwnd_raw = self.hwnd.get();
         let tx = self.aux_tx.clone();
+        let policy = LocalHttpPolicy::from_allow_lan(self.core.borrow().settings().allow_lan_http);
         let _ = std::thread::Builder::new()
             .name("lumen-win-ai-models".to_string())
             .spawn(move || {
-                let event = match list_models(&base_url, api_key.as_deref()) {
+                let event = match list_models_with_policy(&base_url, api_key.as_deref(), policy) {
                     Ok(models) => AuxHostEvent::AiModels {
                         models,
                         error: None,
@@ -1085,11 +1096,13 @@ impl ShellRuntime {
     ) {
         let hwnd_raw = self.hwnd.get();
         let tx = self.aux_tx.clone();
+        let policy = LocalHttpPolicy::from_allow_lan(self.core.borrow().settings().allow_lan_http);
         let _ = std::thread::Builder::new()
             .name("lumen-win-ai-test".to_string())
             .spawn(move || {
                 let result =
-                    test_provider(&base_url, &model, api_key.as_deref()).map_err(|e| e.to_string());
+                    test_provider_with_policy(&base_url, &model, api_key.as_deref(), policy)
+                        .map_err(|e| e.to_string());
                 let _ = tx.send(AuxHostEvent::AiProviderTest { name, result });
                 post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
             });
@@ -1428,7 +1441,7 @@ impl ShellRuntime {
     pub(super) fn spawn_gemma_index(&self) {
         let hwnd_raw = self.hwnd.get();
         let tx = self.aux_tx.clone();
-        let (engine, backend, local_url, local_model) = {
+        let (engine, backend, local_url, local_model, allow_lan_http) = {
             let core = self.core.borrow();
             let s = core.settings();
             (
@@ -1436,13 +1449,15 @@ impl ShellRuntime {
                 s.embedding_backend.clone(),
                 s.local_openai_url.clone(),
                 s.local_openai_model.clone(),
+                s.allow_lan_http,
             )
         };
+        let policy = LocalHttpPolicy::from_allow_lan(allow_lan_http);
         let _ = std::thread::Builder::new()
             .name("lumen-win-gemma-idx".to_string())
             .spawn(move || {
                 let result = engine
-                    .run_embedding_index_now(&backend, &local_url, &local_model)
+                    .run_embedding_index_now_with_policy(&backend, &local_url, &local_model, policy)
                     .map_err(|e| e.to_string());
                 let _ = tx.send(AuxHostEvent::GemmaIndexFinished { result });
                 post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
@@ -1452,10 +1467,12 @@ impl ShellRuntime {
     pub(super) fn spawn_test_local_openai_embedding(&self, url: String, model: String) {
         let hwnd_raw = self.hwnd.get();
         let tx = self.aux_tx.clone();
+        let policy = LocalHttpPolicy::from_allow_lan(self.core.borrow().settings().allow_lan_http);
         let _ = std::thread::Builder::new()
             .name("lumen-win-embed-test".to_string())
             .spawn(move || {
-                let result = EngineHandle::test_local_openai_embedding(&url, &model);
+                let result =
+                    EngineHandle::test_local_openai_embedding_with_policy(&url, &model, policy);
                 let _ = tx.send(AuxHostEvent::LocalOpenAiEmbeddingTested { result });
                 post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
             });

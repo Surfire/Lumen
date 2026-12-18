@@ -1,7 +1,11 @@
-//! Strict loopback OpenAI-compatible local text embedding client (pure std).
+//! Local (strict loopback or opt-in private LAN) OpenAI-compatible text embedding client (pure std).
 use crate::{model::Unencodable, semantic::http_pool};
 use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
+use lumen_net::{
+    LocalHttpPolicy, is_local_or_private_lan_ip, parse_local_http_with_policy,
+    validate_local_http_syntax,
+};
+use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use std::{
     ffi::CString,
@@ -19,7 +23,7 @@ use std::{
 use std::{
     fmt,
     io::{self, Read, Write},
-    net::{SocketAddr, TcpStream, ToSocketAddrs},
+    net::{SocketAddr, TcpStream},
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -42,10 +46,33 @@ pub(crate) const PASSAGE_BATCH: usize = 16;
 const PASSAGE_BATCH_BYTES: usize = 24_000;
 pub(crate) const PARALLEL_SLOTS: usize = 2;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalOpenAiConfig {
     pub url: String,
     pub model: String,
+    /// Opt-in flag allowing plaintext `http://` endpoints on private LANs
+    /// (RFC 1918 IPv4, IPv6 ULA `fc00::/7`, or `.local` mDNS resolving strictly to local/LAN IPs).
+    #[serde(default)]
+    pub allow_lan_http: bool,
+}
+
+impl LocalOpenAiConfig {
+    pub fn new(url: impl Into<String>, model: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            model: model.into(),
+            allow_lan_http: false,
+        }
+    }
+
+    pub fn with_allow_lan_http(mut self, allow: bool) -> Self {
+        self.allow_lan_http = allow;
+        self
+    }
+
+    pub const fn local_http_policy(&self) -> LocalHttpPolicy {
+        LocalHttpPolicy::from_allow_lan(self.allow_lan_http)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -92,7 +119,9 @@ impl ValidatedEndpoint {
     }
 }
 
-pub fn validate_loopback_url(raw: &str) -> Result<ValidatedEndpoint> {
+/// Validates a local OpenAI endpoint URL (`http://` or `unix://`) syntactically against
+/// `policy` without performing DNS/mDNS resolution (suitable for instant UI validation).
+pub fn validate_local_http_url_syntax(raw: &str, policy: LocalHttpPolicy) -> Result<()> {
     let raw = raw.trim();
     ensure!(
         !raw.is_empty(),
@@ -112,19 +141,62 @@ pub fn validate_loopback_url(raw: &str) -> Result<ValidatedEndpoint> {
         let scheme = &raw[..scheme_end];
         let rest = &raw[scheme_end + 3..];
         if scheme.eq_ignore_ascii_case("https") {
-            bail!("https:// endpoints are rejected; only loopback http:// or unix:// is allowed");
+            bail!("https:// endpoints are rejected; only local http:// or unix:// is allowed");
+        }
+        if scheme.eq_ignore_ascii_case("unix") {
+            let _ = validate_unix_endpoint(rest)?;
+            return Ok(());
+        }
+        if scheme.eq_ignore_ascii_case("http") {
+            return validate_local_http_syntax(raw, policy);
+        }
+        bail!(
+            "unsupported endpoint scheme '{scheme}://'; only local http:// or unix:// is allowed"
+        );
+    }
+    bail!("local OpenAI endpoint URL must start with http:// or unix://");
+}
+
+/// Validates a local OpenAI endpoint URL (`http://` or `unix://`) against `policy`,
+/// resolving HTTP hostnames and enforcing that EVERY resolved IP satisfies
+/// [`is_local_or_private_lan_ip`].
+pub fn validate_local_http_url(raw: &str, policy: LocalHttpPolicy) -> Result<ValidatedEndpoint> {
+    let raw = raw.trim();
+    ensure!(
+        !raw.is_empty(),
+        "local OpenAI endpoint URL must not be empty"
+    );
+    ensure!(
+        !raw.bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'\\'),
+        "local OpenAI endpoint URL contains disallowed characters"
+    );
+    ensure!(
+        !raw.contains('?') && !raw.contains('#'),
+        "local OpenAI endpoint URL must not contain query or fragment components"
+    );
+
+    if let Some(scheme_end) = raw.find("://") {
+        let scheme = &raw[..scheme_end];
+        let rest = &raw[scheme_end + 3..];
+        if scheme.eq_ignore_ascii_case("https") {
+            bail!("https:// endpoints are rejected; only local http:// or unix:// is allowed");
         }
         if scheme.eq_ignore_ascii_case("unix") {
             return validate_unix_endpoint(rest);
         }
         if scheme.eq_ignore_ascii_case("http") {
-            return validate_http_loopback(rest);
+            return validate_http_with_policy(raw, policy);
         }
         bail!(
-            "unsupported endpoint scheme '{scheme}://'; only loopback http:// or unix:// is allowed"
+            "unsupported endpoint scheme '{scheme}://'; only local http:// or unix:// is allowed"
         );
     }
     bail!("local OpenAI endpoint URL must start with http:// or unix://");
+}
+
+pub fn validate_loopback_url(raw: &str) -> Result<ValidatedEndpoint> {
+    validate_local_http_url(raw, LocalHttpPolicy::LoopbackOnly)
 }
 
 #[cfg(unix)]
@@ -379,96 +451,15 @@ fn connect_unix_socket(socket_path: &Path) -> Result<UnixStream> {
     Ok(stream)
 }
 
-fn validate_http_loopback(rest: &str) -> Result<ValidatedEndpoint> {
-    let (authority, path_raw) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, ""),
-    };
-    ensure!(
-        !authority.is_empty(),
-        "local OpenAI endpoint URL is missing a host"
-    );
-    ensure!(
-        !authority.contains('@'),
-        "local OpenAI endpoint URL must not contain userinfo"
-    );
-
-    let (display_host, resolve_host, port) = if let Some(after_open) = authority.strip_prefix('[') {
-        let close = after_open
-            .find(']')
-            .context("unterminated IPv6 bracket in endpoint URL")?;
-        let inner = &after_open[..close];
-        let tail = &after_open[close + 1..];
-        ensure!(
-            inner == "::1",
-            "only loopback IPv6 host [::1] is allowed, got [{inner}]"
-        );
-        let port = parse_optional_port(tail)?;
-        ("[::1]".to_owned(), "::1", port)
-    } else {
-        ensure!(
-            !authority.contains('[') && !authority.contains(']'),
-            "malformed brackets in endpoint host"
-        );
-        let (host_part, tail) = match authority.find(':') {
-            Some(colon) => (&authority[..colon], &authority[colon..]),
-            None => (authority, ""),
-        };
-        let port = parse_optional_port(tail)?;
-        if host_part == "127.0.0.1" {
-            ("127.0.0.1".to_owned(), "127.0.0.1", port)
-        } else if host_part.eq_ignore_ascii_case("localhost") {
-            ("localhost".to_owned(), "localhost", port)
-        } else {
-            bail!(
-                "non-loopback host '{host_part}' is rejected; only 127.0.0.1, [::1], or localhost is allowed"
-            );
-        }
-    };
-
-    let mut addrs = Vec::new();
-    for addr in (resolve_host, port)
-        .to_socket_addrs()
-        .with_context(|| format!("resolve loopback host '{display_host}'"))?
-    {
-        ensure!(
-            addr.ip().is_loopback(),
-            "endpoint host '{display_host}' resolved to non-loopback address {}",
-            addr.ip()
-        );
-        if !addrs.contains(&addr) {
-            addrs.push(addr);
-        }
-    }
-    ensure!(
-        !addrs.is_empty(),
-        "endpoint host '{display_host}' resolved to no loopback addresses"
-    );
-
-    let base_path = normalize_base_path(path_raw)?;
+fn validate_http_with_policy(raw: &str, policy: LocalHttpPolicy) -> Result<ValidatedEndpoint> {
+    let parsed = parse_local_http_with_policy(raw, policy)?;
+    let host = parsed.display_host().to_owned();
+    let base_path = normalize_base_path(&parsed.path)?;
     Ok(ValidatedEndpoint::Http {
-        host: display_host,
-        addrs,
+        host,
+        addrs: parsed.addrs,
         base_path,
     })
-}
-
-fn parse_optional_port(tail: &str) -> Result<u16> {
-    if tail.is_empty() {
-        return Ok(80);
-    }
-    let port_str = tail
-        .strip_prefix(':')
-        .context("unexpected characters after endpoint host")?;
-    ensure!(
-        !port_str.is_empty() && port_str.bytes().all(|b| b.is_ascii_digit()),
-        "invalid port '{port_str}' in endpoint URL"
-    );
-    let port: u16 = port_str
-        .parse()
-        .with_context(|| format!("port out of range: '{port_str}'"))?;
-    ensure!(port != 0, "endpoint port must not be 0");
-    Ok(port)
 }
 
 fn normalize_base_path(raw: &str) -> Result<String> {
@@ -630,12 +621,17 @@ pub(crate) fn canonical_model_prefix(model: &str) -> String {
 }
 
 pub fn list_models_for_url(url: &str) -> Result<Vec<String>> {
-    let worker = LocalOpenAiWorker::from_url(url)?;
+    list_models_for_url_with_policy(url, LocalHttpPolicy::LoopbackOnly)
+}
+
+pub fn list_models_for_url_with_policy(url: &str, policy: LocalHttpPolicy) -> Result<Vec<String>> {
+    let worker = LocalOpenAiWorker::from_url_with_policy(url, policy)?;
     worker.list_models()
 }
 
 pub struct LocalOpenAiWorker {
-    endpoint: ValidatedEndpoint,
+    endpoint: Box<ValidatedEndpoint>,
+    policy: LocalHttpPolicy,
     model: String,
     api_key: Option<String>,
     pool: http_pool::HttpPool<EndpointStream>,
@@ -645,6 +641,7 @@ impl fmt::Debug for LocalOpenAiWorker {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LocalOpenAiWorker")
             .field("endpoint", &self.endpoint)
+            .field("policy", &self.policy)
             .field("model", &self.model)
             .field("has_api_key", &self.api_key.is_some())
             .finish()
@@ -653,10 +650,12 @@ impl fmt::Debug for LocalOpenAiWorker {
 
 impl LocalOpenAiWorker {
     pub fn new(config: &LocalOpenAiConfig) -> Result<Self> {
-        let endpoint = validate_loopback_url(&config.url)?;
+        let policy = config.local_http_policy();
+        let endpoint = validate_local_http_url(&config.url, policy)?;
         let api_key = read_api_key_from_env()?;
         Ok(Self {
-            endpoint,
+            endpoint: Box::new(endpoint),
+            policy,
             model: config.model.trim().to_owned(),
             api_key,
             pool: http_pool::HttpPool::new(PARALLEL_SLOTS),
@@ -664,10 +663,15 @@ impl LocalOpenAiWorker {
     }
 
     pub fn from_url(url: &str) -> Result<Self> {
-        let endpoint = validate_loopback_url(url)?;
+        Self::from_url_with_policy(url, LocalHttpPolicy::LoopbackOnly)
+    }
+
+    pub fn from_url_with_policy(url: &str, policy: LocalHttpPolicy) -> Result<Self> {
+        let endpoint = validate_local_http_url(url, policy)?;
         let api_key = read_api_key_from_env()?;
         Ok(Self {
-            endpoint,
+            endpoint: Box::new(endpoint),
+            policy,
             model: String::new(),
             api_key,
             pool: http_pool::HttpPool::new(PARALLEL_SLOTS),
@@ -893,7 +897,7 @@ impl LocalOpenAiWorker {
         }
         http_pool::send_request(
             &self.pool,
-            |dl| EndpointStream::connect(&self.endpoint, dl),
+            |dl| EndpointStream::connect(&self.endpoint, self.policy, dl),
             &request,
             deadline,
             &RESPONSE_LIMITS,
@@ -1000,14 +1004,18 @@ enum EndpointStream {
 }
 
 impl EndpointStream {
-    fn connect(endpoint: &ValidatedEndpoint, deadline: Instant) -> Result<Self> {
+    fn connect(
+        endpoint: &ValidatedEndpoint,
+        policy: LocalHttpPolicy,
+        deadline: Instant,
+    ) -> Result<Self> {
         match endpoint {
             ValidatedEndpoint::Http { host, addrs, .. } => {
                 let mut last_err = None;
                 for (idx, addr) in addrs.iter().enumerate() {
                     ensure!(
-                        addr.ip().is_loopback(),
-                        "refusing non-loopback connection target {}",
+                        is_local_or_private_lan_ip(addr.ip(), policy),
+                        "refusing HTTP connection target {} outside permitted policy",
                         addr.ip()
                     );
                     let timeout = connect_attempt_timeout(remaining(deadline)?, addrs.len() - idx);
@@ -1017,10 +1025,10 @@ impl EndpointStream {
                     }
                 }
                 Err(last_err.map_or_else(
-                    || anyhow::anyhow!("no loopback addresses available for {host}"),
+                    || anyhow::anyhow!("no local/LAN addresses available for {host}"),
                     |err| {
                         anyhow::Error::new(err)
-                            .context(format!("connect to loopback endpoint {host}"))
+                            .context(format!("connect to local HTTP endpoint {host}"))
                     },
                 ))
             }
@@ -1201,6 +1209,7 @@ mod tests {
             let missing_worker = LocalOpenAiWorker::new(&LocalOpenAiConfig {
                 url: missing_unix.into(),
                 model: "bge-m3".into(),
+                allow_lan_http: false,
             })
             .unwrap()
             .with_api_key(None);
@@ -1220,6 +1229,7 @@ mod tests {
                 LocalOpenAiWorker::new(&LocalOpenAiConfig {
                     url: missing_unix.into(),
                     model: "bge-m3".into(),
+                    allow_lan_http: false,
                 })
                 .is_err()
             );
@@ -1283,6 +1293,7 @@ mod tests {
         let config = LocalOpenAiConfig {
             url: format!("http://127.0.0.1:{port}/v1"),
             model: "bge-m3".into(),
+            allow_lan_http: false,
         };
         let worker = LocalOpenAiWorker::new(&config)
             .unwrap()
@@ -1339,6 +1350,7 @@ mod tests {
         let config = LocalOpenAiConfig {
             url: format!("http://127.0.0.1:{port}"),
             model: "local-embed".into(),
+            allow_lan_http: false,
         };
         let worker = LocalOpenAiWorker::new(&config).unwrap().with_api_key(None);
         let results = worker
@@ -1359,6 +1371,7 @@ mod tests {
         let config = LocalOpenAiConfig {
             url: format!("http://127.0.0.1:{port}/v1"),
             model: "test-model".into(),
+            allow_lan_http: false,
         };
         let worker = LocalOpenAiWorker::new(&config).unwrap().with_api_key(None);
         let err = worker.list_models().unwrap_err();
@@ -1395,6 +1408,7 @@ mod tests {
             let bad_worker = LocalOpenAiWorker::new(&LocalOpenAiConfig {
                 url: bad_url,
                 model: "unix-embed".into(),
+                allow_lan_http: false,
             })
             .unwrap()
             .with_api_key(None);
@@ -1443,6 +1457,7 @@ mod tests {
         let config = LocalOpenAiConfig {
             url,
             model: "unix-embed".into(),
+            allow_lan_http: false,
         };
         let worker = LocalOpenAiWorker::new(&config).unwrap().with_api_key(None);
         assert_eq!(worker.list_models().unwrap(), ["unix-embed"]);
@@ -1539,6 +1554,7 @@ mod tests {
         let worker = LocalOpenAiWorker::new(&LocalOpenAiConfig {
             url: format!("http://127.0.0.1:{port}/v1"),
             model: "slow-model".into(),
+            allow_lan_http: false,
         })
         .unwrap()
         .with_api_key(None);
@@ -1599,11 +1615,12 @@ mod tests {
         });
 
         let worker = LocalOpenAiWorker {
-            endpoint: ValidatedEndpoint::Http {
+            endpoint: Box::new(ValidatedEndpoint::Http {
                 host: "localhost".into(),
                 addrs: vec![dead_addr, live_addr],
                 base_path: String::new(),
-            },
+            }),
+            policy: LocalHttpPolicy::LoopbackOnly,
             model: "multi-addr".into(),
             api_key: None,
             pool: http_pool::HttpPool::new(PARALLEL_SLOTS),
@@ -1641,6 +1658,7 @@ mod tests {
             let worker = LocalOpenAiWorker::new(&LocalOpenAiConfig {
                 url: format!("http://127.0.0.1:{port}/{path}/v1"),
                 model: "bge-m3".into(),
+                allow_lan_http: false,
             })
             .unwrap()
             .with_api_key(None);
@@ -1656,6 +1674,7 @@ mod tests {
             let worker = LocalOpenAiWorker::new(&LocalOpenAiConfig {
                 url: format!("http://127.0.0.1:{port}/{path}/v1"),
                 model: "bge-m3".into(),
+                allow_lan_http: false,
             })
             .unwrap()
             .with_api_key(None);
@@ -1693,6 +1712,7 @@ mod tests {
         let worker = LocalOpenAiWorker::new(&LocalOpenAiConfig {
             url: format!("unix://{}", tmp_sock.display()),
             model: "tmp-embed".into(),
+            allow_lan_http: false,
         })
         .unwrap()
         .with_api_key(None);
@@ -1708,6 +1728,7 @@ mod tests {
         let unsafe_worker = LocalOpenAiWorker::new(&LocalOpenAiConfig {
             url: format!("unix://{}", unsafe_sock.display()),
             model: "unsafe".into(),
+            allow_lan_http: false,
         })
         .unwrap()
         .with_api_key(None);
@@ -1728,6 +1749,7 @@ mod tests {
         let link_worker = LocalOpenAiWorker::new(&LocalOpenAiConfig {
             url: format!("unix://{}", via_link_sock.display()),
             model: "linked".into(),
+            allow_lan_http: false,
         })
         .unwrap()
         .with_api_key(None);
@@ -1881,6 +1903,7 @@ mod tests {
         let worker = LocalOpenAiWorker::new(&LocalOpenAiConfig {
             url: format!("http://127.0.0.1:{port}/v1"),
             model: "ka-model".into(),
+            allow_lan_http: false,
         })
         .unwrap()
         .with_api_key(None);
@@ -1975,6 +1998,7 @@ mod tests {
         let worker = LocalOpenAiWorker::new(&LocalOpenAiConfig {
             url: format!("http://127.0.0.1:{port}/v1"),
             model: "close-model".into(),
+            allow_lan_http: false,
         })
         .unwrap()
         .with_api_key(None);
@@ -2045,6 +2069,7 @@ mod tests {
         let worker = LocalOpenAiWorker::new(&LocalOpenAiConfig {
             url: format!("http://127.0.0.1:{port}/v1"),
             model: "retry".into(),
+            allow_lan_http: false,
         })
         .unwrap()
         .with_api_key(None);
@@ -2083,6 +2108,7 @@ mod tests {
         let worker2 = LocalOpenAiWorker::new(&LocalOpenAiConfig {
             url: format!("http://127.0.0.1:{port2}/v1"),
             model: "post-status".into(),
+            allow_lan_http: false,
         })
         .unwrap()
         .with_api_key(None);
@@ -2106,6 +2132,7 @@ mod tests {
         let worker3 = LocalOpenAiWorker::new(&LocalOpenAiConfig {
             url: format!("http://127.0.0.1:{port3}/v1"),
             model: "fresh-drop".into(),
+            allow_lan_http: false,
         })
         .unwrap()
         .with_api_key(None);
@@ -2228,6 +2255,7 @@ mod tests {
         let worker = LocalOpenAiWorker::new(&LocalOpenAiConfig {
             url: format!("http://127.0.0.1:{port}/v1"),
             model: "dual-slot".into(),
+            allow_lan_http: false,
         })
         .unwrap()
         .with_api_key(None);
@@ -2324,6 +2352,7 @@ mod tests {
         let worker = LocalOpenAiWorker::new(&LocalOpenAiConfig {
             url: format!("http://127.0.0.1:{port}/v1"),
             model: "interim-1xx".into(),
+            allow_lan_http: false,
         })
         .unwrap()
         .with_api_key(None);
@@ -2351,5 +2380,80 @@ mod tests {
 
         drop(worker);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn validate_local_http_url_and_endpoint_connect_enforce_lan_policy() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+        // Private LAN accepted only under LoopbackAndPrivateLan.
+        for lan in [
+            "http://10.0.0.5:11434/v1",
+            "http://172.16.0.1:8000/v1",
+            "http://192.168.1.100:11434/v1",
+            "http://[fd12:3456::1]:11434/v1",
+            "http://[fc00::1]:8000",
+        ] {
+            assert!(validate_local_http_url(lan, LocalHttpPolicy::LoopbackOnly).is_err());
+            assert!(
+                validate_local_http_url(lan, LocalHttpPolicy::LoopbackAndPrivateLan).is_ok(),
+                "expected LAN URL accepted: {lan}"
+            );
+        }
+
+        // mDNS `.local` syntax validation succeeds without DNS hang only under LoopbackAndPrivateLan.
+        assert!(
+            validate_local_http_url_syntax(
+                "http://ollama.local:11434/v1",
+                LocalHttpPolicy::LoopbackOnly
+            )
+            .is_err()
+        );
+        assert!(
+            validate_local_http_url_syntax(
+                "http://ollama.local:11434/v1",
+                LocalHttpPolicy::LoopbackAndPrivateLan
+            )
+            .is_ok()
+        );
+
+        // Defense-in-depth: EndpointStream::connect rejects forbidden targets even if forged.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let forged_lan = ValidatedEndpoint::Http {
+            host: "192.168.1.100".into(),
+            addrs: vec![SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100)),
+                11434,
+            )],
+            base_path: "/v1".into(),
+        };
+        let err = EndpointStream::connect(&forged_lan, LocalHttpPolicy::LoopbackOnly, deadline)
+            .err()
+            .expect("LoopbackOnly must refuse LAN socket addr");
+        assert!(err.to_string().contains("outside permitted policy"));
+
+        for forbidden_ip in [
+            IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+            IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)),
+        ] {
+            let forged_bad = ValidatedEndpoint::Http {
+                host: forbidden_ip.to_string(),
+                addrs: vec![SocketAddr::new(forbidden_ip, 80)],
+                base_path: "/v1".into(),
+            };
+            let err = EndpointStream::connect(
+                &forged_bad,
+                LocalHttpPolicy::LoopbackAndPrivateLan,
+                deadline,
+            )
+            .err()
+            .expect("forbidden IP must be refused even under LoopbackAndPrivateLan");
+            assert!(
+                err.to_string().contains("outside permitted policy"),
+                "unexpected error for {forbidden_ip}: {err:#}"
+            );
+        }
     }
 }

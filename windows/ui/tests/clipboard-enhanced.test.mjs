@@ -1,0 +1,669 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "../../..");
+const UI_DIR = path.resolve(__dirname, "..");
+
+function createFakeClassList() {
+  const set = new Set();
+  return {
+    add(...names) {
+      for (const n of names) if (n) set.add(String(n));
+    },
+    remove(...names) {
+      for (const n of names) set.delete(String(n));
+    },
+    toggle(name, force) {
+      const key = String(name);
+      if (force === undefined) {
+        if (set.has(key)) {
+          set.delete(key);
+          return false;
+        }
+        set.add(key);
+        return true;
+      }
+      if (force) {
+        set.add(key);
+        return true;
+      }
+      set.delete(key);
+      return false;
+    },
+    contains(name) {
+      return set.has(String(name));
+    },
+    get _set() {
+      return set;
+    },
+    toString() {
+      return Array.from(set).join(" ");
+    },
+  };
+}
+
+function matchesSimple(el, selector) {
+  const parts = String(selector || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  for (const part of parts) {
+    if (part.startsWith(".")) {
+      if (el.classList.contains(part.slice(1))) return true;
+    } else if (part.startsWith("#")) {
+      if (el.id === part.slice(1)) return true;
+    } else if (part.startsWith("[") && part.endsWith("]")) {
+      const attr = part.slice(1, -1).trim();
+      if (el.hasAttribute(attr)) return true;
+    } else if (el.tagName === part.toUpperCase()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function createFakeNode(tagName, id = "") {
+  const listeners = new Map();
+  const attrs = new Map();
+  const style = {};
+  const node = {
+    nodeType: tagName === "#text" ? 3 : tagName === "#fragment" ? 11 : 1,
+    tagName: String(tagName || "DIV").toUpperCase(),
+    id,
+    dataset: {},
+    style,
+    hidden: false,
+    disabled: false,
+    checked: false,
+    open: false,
+    value: "",
+    title: "",
+    src: "",
+    href: "",
+    scrollTop: 0,
+    scrollHeight: 0,
+    clientHeight: 360,
+    offsetHeight: 44,
+    parentNode: null,
+    childNodes: [],
+    classList: createFakeClassList(),
+    _text: "",
+    get className() {
+      return this.classList.toString();
+    },
+    set className(val) {
+      this.classList._set.clear();
+      for (const part of String(val || "").split(/\s+/)) {
+        if (part) this.classList.add(part);
+      }
+    },
+    get firstChild() {
+      return this.childNodes[0] || null;
+    },
+    get lastChild() {
+      return this.childNodes[this.childNodes.length - 1] || null;
+    },
+    get children() {
+      return this.childNodes.filter((c) => c.nodeType === 1);
+    },
+    get textContent() {
+      if (this.childNodes.length === 0) return this._text;
+      return this.childNodes.map((c) => c.textContent).join("");
+    },
+    set textContent(val) {
+      for (const c of this.childNodes) c.parentNode = null;
+      this.childNodes = [];
+      this._text = String(val ?? "");
+    },
+    get innerHTML() {
+      return this.textContent;
+    },
+    set innerHTML(val) {
+      this.textContent = String(val ?? "");
+    },
+    appendChild(child) {
+      if (!child) return child;
+      if (child.nodeType === 11) {
+        const moved = child.childNodes.slice();
+        child.childNodes = [];
+        for (const c of moved) {
+          c.parentNode = this;
+          this.childNodes.push(c);
+        }
+        return child;
+      }
+      if (child.parentNode && typeof child.remove === "function") {
+        child.remove();
+      }
+      child.parentNode = this;
+      this.childNodes.push(child);
+      return child;
+    },
+    remove() {
+      if (!this.parentNode) return;
+      const idx = this.parentNode.childNodes.indexOf(this);
+      if (idx >= 0) this.parentNode.childNodes.splice(idx, 1);
+      this.parentNode = null;
+    },
+    setAttribute(k, v) {
+      const key = String(k);
+      const val = String(v);
+      attrs.set(key, val);
+      if (key === "class") this.className = val;
+      if (key === "id") this.id = val;
+    },
+    getAttribute(k) {
+      const key = String(k);
+      return attrs.has(key) ? attrs.get(key) : null;
+    },
+    removeAttribute(k) {
+      attrs.delete(String(k));
+    },
+    hasAttribute(k) {
+      return attrs.has(String(k));
+    },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = listeners.get(type);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    },
+    dispatchEvent(event) {
+      const ev = Object.assign(
+        {
+          preventDefault() {},
+          stopPropagation() {},
+          target: this,
+          currentTarget: this,
+        },
+        event || {}
+      );
+      const list = (listeners.get(ev.type) || []).slice();
+      for (const fn of list) fn.call(this, ev);
+      return true;
+    },
+    click() {
+      this.dispatchEvent({ type: "click" });
+    },
+    focus() {},
+    blur() {},
+    select() {},
+    scrollIntoView() {},
+    getBoundingClientRect() {
+      return { top: 0, left: 0, right: 640, bottom: 44, width: 640, height: 44 };
+    },
+    closest() {
+      return null;
+    },
+    querySelector(selector) {
+      return this.querySelectorAll(selector)[0] || null;
+    },
+    querySelectorAll(selector) {
+      const matches = [];
+      const visit = (cur) => {
+        for (const child of cur.childNodes) {
+          if (child.nodeType === 1) {
+            if (matchesSimple(child, selector)) matches.push(child);
+            visit(child);
+          }
+        }
+      };
+      visit(this);
+      return matches;
+    },
+  };
+  return node;
+}
+
+function createAppSandbox() {
+  const byId = new Map();
+  const postedMessages = [];
+  const docListeners = new Map();
+  const windowListeners = new Map();
+
+  const documentElement = createFakeNode("HTML");
+  const head = createFakeNode("HEAD");
+  const body = createFakeNode("BODY");
+  documentElement.appendChild(head);
+  documentElement.appendChild(body);
+
+  function ensureById(id) {
+    if (!byId.has(id)) {
+      const tag = id.includes("textarea")
+        ? "TEXTAREA"
+        : id.includes("sep") || id.includes("select")
+        ? "SELECT"
+        : id.includes("input") || id.includes("search")
+        ? "INPUT"
+        : id.includes("btn")
+        ? "BUTTON"
+        : "DIV";
+      const el = createFakeNode(tag, id);
+      if (id === "clipboard-merge-sep") {
+        for (const val of ["\n", "\n\n", " ", ", "]) {
+          const opt = createFakeNode("OPTION");
+          opt.value = val;
+          el.appendChild(opt);
+        }
+        el.value = "\n";
+      }
+      body.appendChild(el);
+      byId.set(id, el);
+    }
+    return byId.get(id);
+  }
+
+  const document = {
+    documentElement,
+    head,
+    body,
+    hidden: false,
+    activeElement: null,
+    getElementById: ensureById,
+    createElement: (tag) => createFakeNode(tag),
+    createElementNS: (_ns, tag) => createFakeNode(tag),
+    createTextNode(text) {
+      const n = createFakeNode("#text");
+      n._text = String(text ?? "");
+      return n;
+    },
+    createDocumentFragment: () => createFakeNode("#fragment"),
+    querySelector(sel) {
+      if (sel.startsWith("#")) {
+        const id = sel.slice(1).split(/\s+/)[0];
+        return ensureById(id);
+      }
+      return body.querySelector(sel);
+    },
+    querySelectorAll: (sel) => body.querySelectorAll(sel),
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = docListeners.get(type);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    },
+    dispatchDocEvent(type, ev) {
+      const list = (docListeners.get(type) || []).slice();
+      const payload = Object.assign({ type, preventDefault() {}, stopPropagation() {} }, ev || {});
+      for (const fn of list) fn.call(document, payload);
+    },
+  };
+
+  const locales = {
+    en: JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "locales/en.json"), "utf8")),
+    "zh-Hans": JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "locales/zh-Hans.json"), "utf8")),
+  };
+
+  const sandbox = {
+    console,
+    Math,
+    Date,
+    JSON,
+    Map,
+    Set,
+    WeakMap,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    RegExp,
+    Promise,
+    Error,
+    TypeError,
+    URL,
+    encodeURIComponent,
+    decodeURIComponent,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    document,
+    navigator: { language: "en-US", clipboard: { writeText: async () => {} } },
+    location: { hash: "", href: "https://lumen-local.invalid/" },
+    history: { replaceState() {} },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    requestAnimationFrame: (cb) => {
+      cb(Date.now());
+      return 1;
+    },
+    cancelAnimationFrame() {},
+    chrome: {
+      webview: {
+        postMessage(msg) {
+          postedMessages.push(JSON.parse(JSON.stringify(msg)));
+        },
+        addEventListener() {},
+      },
+    },
+    __LUMEN_LOCALES__: locales,
+    __LUMEN_TEST__: {},
+    addEventListener(type, fn) {
+      if (!windowListeners.has(type)) windowListeners.set(type, []);
+      windowListeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = windowListeners.get(type);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    },
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+
+  const ctx = vm.createContext(sandbox);
+  function runScript(relPath) {
+    const full = path.join(UI_DIR, relPath);
+    vm.runInContext(fs.readFileSync(full, "utf8"), ctx, { filename: full });
+  }
+
+  return { sandbox, document, postedMessages, runScript };
+}
+
+function makeClipboardStateUpdate(items, selectedIndex = 0, extra = {}) {
+  return Object.assign(
+    {
+      type: "state_update",
+      query: "clip ",
+      scope_stack: [],
+      results: items.map((it) => ({
+        id: it.id,
+        title: it.preview || it.text || it.kind,
+        subtitle: it.source_app || it.kind,
+        path: it.text || it.file_path || "",
+        kind: "clipboard_item",
+        availability: "local",
+        category_badge: it.kind === "image" ? "IMG" : it.kind === "files" ? "FILES" : "Clipboard",
+        icon_data_uri: it.image_data_uri || null,
+        symbol: it.kind === "image" ? "image" : it.kind === "files" ? "file" : "clipboard",
+        snippet: null,
+        has_preview: false,
+        highlight_ranges: [],
+      })),
+      selected_index: selectedIndex,
+      panel_mode: "clipboard",
+      overlay: { type: "none" },
+      file_dialog_banner: null,
+      quick_switch_folders: [],
+      hotkey_status: { active: true, shortcut: "Alt+Space", conflict: null },
+      default_file_action: "open",
+      dark_mode: false,
+      locale: "en-US",
+      index_status: { ready: true, indexing: false, total_items: 0, message: null },
+      clipboard_items: items,
+      force_query_sync: true,
+    },
+    extra
+  );
+}
+
+test("Clipboard inline edit: Save, Cancel, Escape does not hide launcher, non-text hides Edit", () => {
+  const { sandbox, document, postedMessages, runScript } = createAppSandbox();
+  runScript("i18n.js");
+  runScript("keybindings.js");
+  runScript("app.js");
+
+  const app = sandbox.window.__LUMEN_TEST__.app;
+  const items = [
+    { id: "clip-1", kind: "text", preview: "hello world", text: "hello world", pinned: false, captured_at: 1000 },
+    { id: "clip-img", kind: "image", preview: "Image", text: null, image_data_uri: "data:image/png;base64,iVBORw0KGgo=", pinned: false, captured_at: 900 },
+    { id: "clip-files", kind: "files", preview: "a.pdf", text: null, paths: ["C:\\cloud\\a.pdf"], pinned: false, captured_at: 800 },
+  ];
+
+  app.handleHostMessage(makeClipboardStateUpdate(items, 0));
+  postedMessages.length = 0;
+
+  // Text item shows Edit button.
+  assert.equal(app.dom.clipboardEditBtn.hidden, false);
+  assert.equal(app.dom.clipboardEditWrap.hidden, true);
+  assert.equal(app.dom.clipboardDetailText.hidden, false);
+
+  // Clicking Edit enters inline edit mode with textarea populated.
+  app.dom.clipboardEditBtn.click();
+  assert.equal(app.state.clipboardEditingId, "clip-1");
+  assert.equal(app.dom.clipboardEditWrap.hidden, false);
+  assert.equal(app.dom.clipboardDetailText.hidden, true);
+  assert.equal(app.dom.clipboardEditTextarea.value, "hello world");
+
+  // Pressing Escape cancels edit mode WITHOUT closing panel or clearing query!
+  document.dispatchDocEvent("keydown", { key: "Escape" });
+  assert.equal(app.state.clipboardEditingId, null);
+  assert.equal(app.dom.clipboardEditWrap.hidden, true);
+  assert.equal(app.dom.clipboardDetailText.hidden, false);
+  assert.equal(
+    postedMessages.some((m) => m.type === "close_panel"),
+    false,
+    "Escape while editing must NOT close launcher panel"
+  );
+  assert.equal(app.dom.searchInput.value, "clip ");
+
+  // Re-enter edit, modify text, press Ctrl+Enter -> sends clipboard_edit_text.
+  app.dom.clipboardEditBtn.click();
+  app.dom.clipboardEditTextarea.value = "updated text body";
+  app.dom.clipboardEditTextarea.dispatchEvent({ type: "keydown", key: "Enter", ctrlKey: true });
+  assert.equal(app.state.clipboardEditingId, null);
+  assert.deepEqual(postedMessages[postedMessages.length - 1], {
+    type: "clipboard_edit_text",
+    id: "clip-1",
+    text: "updated text body",
+  });
+
+  // Cancel button also cancels cleanly without IPC.
+  postedMessages.length = 0;
+  app.dom.clipboardEditBtn.click();
+  app.dom.clipboardEditTextarea.value = "discarded";
+  app.dom.clipboardEditCancelBtn.click();
+  assert.equal(app.state.clipboardEditingId, null);
+  assert.equal(postedMessages.length, 0);
+
+  // Non-text items (image & files) hide Edit button and refuse startClipboardEdit.
+  app.handleHostMessage(makeClipboardStateUpdate(items, 1));
+  assert.equal(app.dom.clipboardEditBtn.hidden, true);
+  app.startClipboardEdit(items[1]);
+  assert.equal(app.state.clipboardEditingId, null);
+
+  app.handleHostMessage(makeClipboardStateUpdate(items, 2));
+  assert.equal(app.dom.clipboardEditBtn.hidden, true);
+  app.startClipboardEdit(items[2]);
+  assert.equal(app.state.clipboardEditingId, null);
+});
+
+test("Clipboard multi-select merge preserves order, enforces >=2 text guard, and supports batch delete", () => {
+  const { sandbox, postedMessages, runScript } = createAppSandbox();
+  runScript("i18n.js");
+  runScript("keybindings.js");
+  runScript("app.js");
+
+  const app = sandbox.window.__LUMEN_TEST__.app;
+  const items = [
+    { id: "clip-1", kind: "text", preview: "First", text: "First", pinned: false, captured_at: 3000 },
+    { id: "clip-img", kind: "image", preview: "Image", text: null, pinned: false, captured_at: 2000 },
+    { id: "clip-3", kind: "text", preview: "Third", text: "Third", pinned: false, captured_at: 1000 },
+  ];
+
+  app.handleHostMessage(makeClipboardStateUpdate(items, 0));
+  postedMessages.length = 0;
+
+  assert.equal(app.dom.clipboardMultiBar.hidden, true);
+
+  // Enter multi-select mode.
+  app.dom.clipboardSelectModeBtn.click();
+  assert.equal(app.state.clipboardMultiSelect, true);
+  assert.equal(app.dom.clipboardMultiBar.hidden, false);
+  assert.equal(app.dom.clipboardMergeBtn.disabled, true);
+  assert.equal(app.dom.clipboardDeleteManyBtn.disabled, true);
+
+  // Select clip-3 first, then clip-img: only 1 text selected -> Merge MUST remain disabled!
+  app.toggleClipboardSelectedId("clip-3");
+  app.toggleClipboardSelectedId("clip-img");
+  assert.deepEqual(Array.from(app.state.clipboardSelectedIds), ["clip-3", "clip-img"]);
+  assert.equal(app.dom.clipboardMergeBtn.disabled, true);
+  assert.equal(app.dom.clipboardDeleteManyBtn.disabled, false);
+
+  // Select clip-1 -> now 2 text items selected in order [clip-3, clip-1].
+  app.toggleClipboardSelectedId("clip-1");
+  assert.equal(app.dom.clipboardMergeBtn.disabled, false);
+
+  // Change separator to blank line and click Merge & Copy.
+  app.dom.clipboardMergeSep.value = "\n\n";
+  app.dom.clipboardMergeSep.dispatchEvent({ type: "change" });
+  app.dom.clipboardMergeBtn.click();
+
+  assert.deepEqual(postedMessages[postedMessages.length - 1], {
+    type: "clipboard_merge",
+    ids: ["clip-3", "clip-1"],
+    separator: "\n\n",
+    copy_after: true,
+  });
+  assert.equal(app.state.clipboardMultiSelect, false);
+  assert.deepEqual(Array.from(app.state.clipboardSelectedIds), []);
+
+  // Batch delete flow.
+  postedMessages.length = 0;
+  app.dom.clipboardSelectModeBtn.click();
+  app.toggleClipboardSelectedId("clip-img");
+  app.toggleClipboardSelectedId("clip-1");
+  app.dom.clipboardDeleteManyBtn.click();
+  assert.deepEqual(postedMessages[postedMessages.length - 1], {
+    type: "clipboard_delete_many",
+    ids: ["clip-img", "clip-1"],
+  });
+  assert.equal(app.state.clipboardMultiSelect, false);
+
+  // Leaving clipboard mode (user types non-clip query) clears multi-select state cleanly.
+  app.dom.clipboardSelectModeBtn.click();
+  app.toggleClipboardSelectedId("clip-1");
+  app.dom.searchInput.value = "docs";
+  app.handleHostMessage(
+    makeClipboardStateUpdate([], 0, {
+      query: "docs",
+      panel_mode: "search",
+      results: [],
+      clipboard_items: [],
+      force_query_sync: false,
+    })
+  );
+  assert.equal(app.state.clipboardMultiSelect, false);
+  assert.deepEqual(Array.from(app.state.clipboardSelectedIds), []);
+
+  // Re-opening / hiding via host force_query_sync also clears edit & multi-select state cleanly.
+  app.handleHostMessage(makeClipboardStateUpdate(items, 0));
+  app.dom.clipboardEditBtn.click();
+  assert.equal(app.state.clipboardEditingId, "clip-1");
+  app.handleHostMessage(
+    makeClipboardStateUpdate([], 0, {
+      query: "",
+      panel_mode: "search",
+      results: [],
+      clipboard_items: [],
+      force_query_sync: true,
+    })
+  );
+  assert.equal(app.state.clipboardEditingId, null);
+  assert.equal(app.state.clipboardMultiSelect, false);
+});
+
+test("Settings UI clipboard hotkey renders status, records shortcut, cancels on Esc, and clears", () => {
+  const { sandbox, document, postedMessages, runScript } = createAppSandbox();
+  runScript("i18n.js");
+  runScript("keybindings.js");
+  runScript("settings.js");
+
+  // Trigger DOMContentLoaded to wire Settings events.
+  document.dispatchDocEvent("DOMContentLoaded", {});
+  const settings = sandbox.window.__LUMEN_TEST__.settings;
+  postedMessages.length = 0;
+
+  // 1. Default snapshot (unset) shows "Not set" and disables Clear button.
+  settings.handleHostMessage({
+    type: "settings_snapshot",
+    locale: "en-US",
+    theme_mode: "light",
+    dark_mode: false,
+    hotkey_status: { active: true, shortcut: "Alt+Space", conflict: null },
+    clipboard_hotkey_status: null,
+    clipboard_enabled: true,
+    clipboard_limit: 200,
+    clipboard_items: [],
+  });
+  assert.ok(settings.dom.clipboardHotkeyKeycaps.textContent.includes("Not set"));
+  assert.equal(settings.dom.clipboardHotkeyClearBtn.disabled, true);
+  assert.equal(settings.dom.clipboardHotkeyConflictBanner.hidden, true);
+
+  // 2. Click Record -> pauses global hotkeys; press Escape -> cancels cleanly.
+  settings.dom.clipboardHotkeyRecordBtn.click();
+  assert.equal(settings.dom.clipboardHotkeyKeycaps.classList.contains("is-recording"), true);
+  assert.deepEqual(postedMessages[postedMessages.length - 1], {
+    type: "set_panel_keybinding_recording",
+    active: true,
+  });
+
+  document.dispatchDocEvent("keydown", { key: "Escape", code: "Escape" });
+  assert.equal(settings.dom.clipboardHotkeyKeycaps.classList.contains("is-recording"), false);
+  assert.deepEqual(postedMessages[postedMessages.length - 1], {
+    type: "set_panel_keybinding_recording",
+    active: false,
+  });
+
+  // 3. Click Record and press Ctrl+Shift+V -> sends set_clipboard_hotkey.
+  postedMessages.length = 0;
+  settings.dom.clipboardHotkeyRecordBtn.click();
+  document.dispatchDocEvent("keydown", {
+    key: "V",
+    code: "KeyV",
+    ctrlKey: true,
+    shiftKey: true,
+    altKey: false,
+    metaKey: false,
+  });
+  assert.deepEqual(postedMessages[postedMessages.length - 1], {
+    type: "set_clipboard_hotkey",
+    shortcut: "Ctrl+Shift+V",
+  });
+
+  // 4. Snapshot with active shortcut & conflict renders kbd tokens and conflict banner, enables Clear.
+  settings.handleHostMessage({
+    type: "settings_snapshot",
+    locale: "en-US",
+    theme_mode: "light",
+    dark_mode: false,
+    hotkey_status: { active: true, shortcut: "Alt+Space", conflict: null },
+    clipboard_hotkey_status: {
+      active: false,
+      shortcut: "Ctrl+Shift+V",
+      conflict: "Ctrl+Shift+V is already registered by another application",
+    },
+    clipboard_enabled: true,
+    clipboard_limit: 200,
+    clipboard_items: [],
+  });
+  assert.equal(settings.dom.clipboardHotkeyKeycaps.textContent, "CtrlShiftV");
+  assert.equal(settings.dom.clipboardHotkeyClearBtn.disabled, false);
+  assert.equal(settings.dom.clipboardHotkeyConflictBanner.hidden, false);
+  assert.ok(
+    settings.dom.clipboardHotkeyConflictBanner.textContent.includes("already registered")
+  );
+
+  // 5. Clicking Clear sends set_clipboard_hotkey with null.
+  postedMessages.length = 0;
+  settings.dom.clipboardHotkeyClearBtn.click();
+  assert.deepEqual(postedMessages[postedMessages.length - 1], {
+    type: "set_clipboard_hotkey",
+    shortcut: null,
+  });
+});

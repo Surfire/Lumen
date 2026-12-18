@@ -301,9 +301,13 @@ struct AgentWorkspaceView: View {
 
     private func sessionRow(_ session: AgentSessionSummary) -> some View {
         let isSelected = store.activeSessionID == session.id
+        let isRunning = store.runningSessionIDs.contains(session.id)
+        let needsApproval = store.pendingApprovalSessionIDs.contains(session.id)
         let rowA11yLabel: String = {
             var parts: [String] = [session.title]
             if session.pinned { parts.append(tr("agent.pin")) }
+            if needsApproval { parts.append(tr("agent.policy_ask")) }
+            else if isRunning { parts.append(tr("agent.running_step")) }
             if let preview = session.preview, !preview.isEmpty { parts.append(preview) }
             return parts.joined(separator: ", ")
         }()
@@ -342,6 +346,20 @@ struct AgentWorkspaceView: View {
                                 .foregroundStyle(LumenTheme.textPrimary)
                                 .lineLimit(1)
                             Spacer(minLength: 4)
+                            if needsApproval {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(LumenTheme.amber)
+                                    .help(tr("agent.policy_ask"))
+                                    .accessibilityHidden(true)
+                            } else if isRunning {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .scaleEffect(0.75)
+                                    .frame(width: 12, height: 12)
+                                    .help(tr("agent.running_step"))
+                                    .accessibilityHidden(true)
+                            }
                         }
                         if let preview = session.preview, !preview.isEmpty {
                             Text(verbatim: preview)

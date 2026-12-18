@@ -7,8 +7,9 @@ use crate::protocol::{
 };
 use anyhow::Result;
 use lumen::{
-    DiagnoseReason, GemmaSearchSession, Hit, LocalOpenAiConfig, LocalOpenAiWorker, Mode, ScanPhase,
-    ScanProgressReporter, ScanStats, Scope, SearchSession, SemanticSearchSession, WatchStop,
+    DiagnoseReason, GemmaSearchSession, Hit, LocalHttpPolicy, LocalOpenAiConfig, LocalOpenAiWorker,
+    Mode, ScanPhase, ScanProgressReporter, ScanStats, Scope, SearchSession, SemanticSearchSession,
+    WatchStop,
 };
 use serde::Deserialize;
 use std::fs;
@@ -91,6 +92,7 @@ pub struct EmbeddingRuntimeConfig {
     pub backend: String,
     pub local_openai_url: String,
     pub local_openai_model: String,
+    pub allow_lan_http: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -171,6 +173,7 @@ pub struct EngineHandle {
     last_status_refresh: Arc<Mutex<Option<Instant>>>,
     reindexing: Arc<AtomicBool>,
     indexing_paused: Arc<AtomicBool>,
+    allow_heavy_on_battery: Arc<AtomicBool>,
     embedding_config: Arc<Mutex<EmbeddingRuntimeConfig>>,
     write_lock: Arc<Mutex<()>>,
     watch_ctrl_lock: Arc<Mutex<()>>,
@@ -182,6 +185,8 @@ pub struct EngineHandle {
     drain_cooldown_override: Arc<Mutex<Option<Duration>>>,
     #[cfg(test)]
     low_power_override: Arc<Mutex<Option<bool>>>,
+    #[cfg(test)]
+    on_battery_override: Arc<Mutex<Option<bool>>>,
 }
 
 impl EngineHandle {
@@ -195,6 +200,15 @@ impl EngineHandle {
         model: &str,
     ) -> std::result::Result<usize, String> {
         test_local_openai_embedding(url, model)
+    }
+
+    /// Validates a local/LAN Local OpenAI endpoint under `policy` and probes its embedding vector dimensions.
+    pub fn test_local_openai_embedding_with_policy(
+        url: &str,
+        model: &str,
+        policy: LocalHttpPolicy,
+    ) -> std::result::Result<usize, String> {
+        test_local_openai_embedding_with_policy(url, model, policy)
     }
 
     pub fn open(db_path: &Path) -> Result<Self> {
@@ -214,7 +228,7 @@ impl EngineHandle {
             false,
             &initial_embed_cfg,
         );
-        Ok(Self {
+        let handle = Self {
             db_path: db_path.to_path_buf(),
             session: Arc::new(Mutex::new(session)),
             slow_session: Arc::new(Mutex::new(None)),
@@ -230,6 +244,7 @@ impl EngineHandle {
             last_status_refresh: Arc::new(Mutex::new(None)),
             reindexing: Arc::new(AtomicBool::new(false)),
             indexing_paused: Arc::new(AtomicBool::new(false)),
+            allow_heavy_on_battery: Arc::new(AtomicBool::new(false)),
             embedding_config: Arc::new(Mutex::new(initial_embed_cfg)),
             write_lock: Arc::new(Mutex::new(())),
             watch_ctrl_lock: Arc::new(Mutex::new(())),
@@ -241,7 +256,11 @@ impl EngineHandle {
             drain_cooldown_override: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             low_power_override: Arc::new(Mutex::new(None)),
-        })
+            #[cfg(test)]
+            on_battery_override: Arc::new(Mutex::new(None)),
+        };
+        handle.sync_runtime_to_cached_status();
+        Ok(handle)
     }
 
     /// Updates the runtime semantic embedding configuration and triggers background indexing if enabled.
@@ -255,9 +274,18 @@ impl EngineHandle {
                 .trim_end_matches('/')
                 .to_string(),
             local_openai_model: cfg.local_openai_model.trim().to_string(),
+            allow_lan_http: cfg.allow_lan_http,
         };
         if let Ok(mut guard) = self.embedding_config.lock() {
             *guard = normalized.clone();
+        }
+        if let Ok(mut session_guard) = self.local_openai_session.lock()
+            && let Some((cached_cfg, _)) = session_guard.as_ref()
+            && (cached_cfg.allow_lan_http != normalized.allow_lan_http
+                || cached_cfg.url != normalized.local_openai_url
+                || cached_cfg.model != normalized.local_openai_model)
+        {
+            *session_guard = None;
         }
         if let Ok(mut st) = self.state.lock() {
             st.semantic_error = None;
@@ -347,26 +375,73 @@ impl EngineHandle {
         lumen::low_power_mode()
     }
 
+    fn is_on_battery_power(&self) -> bool {
+        #[cfg(test)]
+        {
+            if let Some(custom) = self.on_battery_override.lock().ok().and_then(|g| *g) {
+                return custom;
+            }
+        }
+        lumen::on_battery_power()
+    }
+
+    fn should_defer_heavy_work(&self) -> bool {
+        self.is_low_power_mode()
+            || (self.is_on_battery_power() && !self.allow_heavy_on_battery.load(Ordering::Acquire))
+    }
+
+    /// Single-session user override permitting heavy semantic/image indexing while on battery.
+    /// Automatically resets to `false` when AC power returns; OS Low Power Mode still preempts.
+    pub fn set_allow_heavy_on_battery(&self, allow: bool) {
+        self.allow_heavy_on_battery.store(allow, Ordering::Release);
+        if !allow
+            && self.should_defer_heavy_work()
+            && let Ok(st) = self.content_drain.state.lock()
+            && let Some(heavy_stop) = st.heavy_stop.as_ref()
+        {
+            heavy_stop.store(true, Ordering::Release);
+        }
+        self.sync_runtime_to_cached_status();
+        let notifier = self.current_notifier();
+        if let Some(ref notify) = notifier {
+            notify(EngineEvent::Updated);
+        }
+        if allow && !self.is_low_power_mode() {
+            self.maybe_start_background_index_pipeline(notifier, false);
+        }
+    }
+
     /// Responds to OS power/Battery Saver transitions (`WM_POWERBROADCAST`).
     pub fn handle_power_status_changed(&self) {
+        let on_battery = self.is_on_battery_power();
+        if !on_battery {
+            self.allow_heavy_on_battery.store(false, Ordering::Release);
+        }
         let low_power = self.is_low_power_mode();
         let _ = self.evict_idle_gemma_session_after(adaptive_gemma_idle_timeout_for(
             lumen::memory_tier(),
-            lumen::on_battery_power(),
+            on_battery,
             low_power,
         ));
-        if low_power {
+        self.sync_runtime_to_cached_status();
+        let notifier = self.current_notifier();
+        if self.should_defer_heavy_work() {
             // Preempt only heavy semantic/image stages without clearing `st.pending`
             // or blocking the caller thread, so any trailing `content_job` save stays
-            // queued and converges into FTS in low-power content-only mode.
+            // queued and converges into FTS in content-only mode.
             if let Ok(st) = self.content_drain.state.lock()
                 && let Some(heavy_stop) = st.heavy_stop.as_ref()
             {
                 heavy_stop.store(true, Ordering::Release);
             }
+            if let Some(ref notify) = notifier {
+                notify(EngineEvent::Updated);
+            }
             return;
         }
-        let notifier = self.current_notifier();
+        if let Some(ref notify) = notifier {
+            notify(EngineEvent::Updated);
+        }
         self.maybe_start_background_index_pipeline(notifier, false);
     }
 
@@ -937,7 +1012,7 @@ impl EngineHandle {
             let visible = self.settings_visible.load(Ordering::Acquire);
             let Some(min_gap) = background_status_refresh_interval(
                 visible,
-                lumen::on_battery_power(),
+                self.is_on_battery_power(),
                 self.is_low_power_mode(),
             ) else {
                 return false;
@@ -1027,7 +1102,7 @@ impl EngineHandle {
                 }
                 if self.reindexing.load(Ordering::Acquire)
                     || self.indexing_paused.load(Ordering::Acquire)
-                    || self.is_low_power_mode()
+                    || self.should_defer_heavy_work()
                 {
                     stop.store(true, Ordering::Release);
                 }
@@ -1075,7 +1150,7 @@ impl EngineHandle {
                 }
                 if self.reindexing.load(Ordering::Acquire)
                     || self.indexing_paused.load(Ordering::Acquire)
-                    || self.is_low_power_mode()
+                    || self.should_defer_heavy_work()
                 {
                     stop.store(true, Ordering::Release);
                 }
@@ -1120,7 +1195,7 @@ impl EngineHandle {
                 }
                 if self.reindexing.load(Ordering::Acquire)
                     || self.indexing_paused.load(Ordering::Acquire)
-                    || self.is_low_power_mode()
+                    || self.should_defer_heavy_work()
                 {
                     stop.store(true, Ordering::Release);
                 }
@@ -1137,7 +1212,7 @@ impl EngineHandle {
 
     fn content_drain_cooldown(&self) -> Duration {
         let low_power = self.is_low_power_mode();
-        let on_battery = lumen::on_battery_power();
+        let on_battery = self.is_on_battery_power();
         #[cfg(test)]
         {
             if let Some(custom) = self.drain_cooldown_override.lock().ok().and_then(|g| *g) {
@@ -1151,7 +1226,7 @@ impl EngineHandle {
         &self,
         has_docs: bool,
         has_image_scope: bool,
-        low_power: bool,
+        defer_heavy: bool,
     ) -> bool {
         let Ok(conn) = lumen::open_read(&self.db_path) else {
             return false;
@@ -1168,7 +1243,7 @@ impl EngineHandle {
                 return true;
             }
         }
-        if low_power {
+        if defer_heavy {
             return false;
         }
         let embed_cfg = self.current_embedding_config();
@@ -1178,8 +1253,13 @@ impl EngineHandle {
                     == "local_openai"
                 {
                     let trimmed_model = embed_cfg.local_openai_model.trim();
+                    let policy = LocalHttpPolicy::from_allow_lan(embed_cfg.allow_lan_http);
                     if trimmed_model.is_empty()
-                        || lumen::validate_loopback_url(&embed_cfg.local_openai_url).is_err()
+                        || lumen::validate_local_http_url_syntax(
+                            &embed_cfg.local_openai_url,
+                            policy,
+                        )
+                        .is_err()
                     {
                         false
                     } else {
@@ -1230,15 +1310,15 @@ impl EngineHandle {
         }
 
         let embed_cfg = self.current_embedding_config();
-        let wants_semantic =
-            embed_cfg.enabled && has_docs && !should_abort() && !self.is_low_power_mode();
-        let wants_image = has_image_scope && !should_abort() && !self.is_low_power_mode();
+        let defer_heavy = self.should_defer_heavy_work();
+        let wants_semantic = embed_cfg.enabled && has_docs && !should_abort() && !defer_heavy;
+        let wants_image = has_image_scope && !should_abort() && !defer_heavy;
         if !wants_semantic && !wants_image {
             return;
         }
 
-        // Dedicated per-pass stop flag for heavy (semantic/image) stages so Battery Saver
-        // preemption (`handle_power_status_changed` or mid-batch `is_low_power_mode()`)
+        // Dedicated per-pass stop flag for heavy (semantic/image) stages so battery/Low Power
+        // preemption (`handle_power_status_changed` or mid-batch `should_defer_heavy_work()`)
         // aborts heavy embedding immediately without setting `stop_worker` or discarding
         // a trailing `content_job` save queued in `st.pending`.
         let heavy_stop = Arc::new(AtomicBool::new(false));
@@ -1248,7 +1328,7 @@ impl EngineHandle {
                 .state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if should_abort() || self.is_low_power_mode() {
+            if should_abort() || self.should_defer_heavy_work() {
                 return;
             }
             st.heavy_stop = Some(Arc::clone(&heavy_stop));
@@ -1266,13 +1346,13 @@ impl EngineHandle {
         if wants_semantic {
             if crate::settings::normalize_embedding_backend(&embed_cfg.backend) == "local_openai" {
                 let trimmed_model = embed_cfg.local_openai_model.trim();
+                let policy = LocalHttpPolicy::from_allow_lan(embed_cfg.allow_lan_http);
                 if !trimmed_model.is_empty()
-                    && lumen::validate_loopback_url(&embed_cfg.local_openai_url).is_ok()
+                    && lumen::validate_local_http_url(&embed_cfg.local_openai_url, policy).is_ok()
                 {
-                    let cfg = LocalOpenAiConfig {
-                        url: embed_cfg.local_openai_url.trim().to_string(),
-                        model: trimmed_model.to_string(),
-                    };
+                    let cfg =
+                        LocalOpenAiConfig::new(embed_cfg.local_openai_url.trim(), trimmed_model)
+                            .with_allow_lan_http(embed_cfg.allow_lan_http);
                     let _ = self.run_local_openai_embed_stage(&cfg, &heavy_stop, notifier);
                 }
             } else if let Ok(model) =
@@ -1298,7 +1378,7 @@ impl EngineHandle {
         if wants_image
             && !should_abort()
             && !heavy_stop.load(Ordering::Acquire)
-            && !self.is_low_power_mode()
+            && !self.should_defer_heavy_work()
             && let Ok(model) = lumen::GemmaModel::installed(Some(&crate::paths::gemma_home()))
         {
             let st = model.install_status();
@@ -1342,7 +1422,11 @@ impl EngineHandle {
         }
 
         if throttle
-            && !self.has_pending_pipeline_work(has_docs, has_image_scope, self.is_low_power_mode())
+            && !self.has_pending_pipeline_work(
+                has_docs,
+                has_image_scope,
+                self.should_defer_heavy_work(),
+            )
         {
             return;
         }
@@ -1521,7 +1605,7 @@ impl EngineHandle {
                         if !handle.has_pending_pipeline_work(
                             has_docs,
                             has_image_scope,
-                            handle.is_low_power_mode(),
+                            handle.should_defer_heavy_work(),
                         ) {
                             continue;
                         }
@@ -1723,6 +1807,7 @@ impl EngineHandle {
         if std::thread::Builder::new()
             .name("lumen-win-reindex".to_string())
             .spawn(move || {
+                lumen::set_background_thread_priority();
                 let mut _reset = Some(reset);
                 let write_guard = handle.write_lock.lock().unwrap_or_else(|e| e.into_inner());
                 handle.pause_watcher();
@@ -1935,6 +2020,7 @@ impl EngineHandle {
         std::thread::Builder::new()
             .name("lumen-win-scope-reindex".to_string())
             .spawn(move || {
+                lumen::set_background_thread_priority();
                 let mut _reset = Some(reset);
                 let write_guard = handle.write_lock.lock().unwrap_or_else(|e| e.into_inner());
                 handle.pause_watcher();
@@ -2075,6 +2161,7 @@ impl EngineHandle {
         if std::thread::Builder::new()
             .name("lumen-win-volume-index".to_string())
             .spawn(move || {
+                lumen::set_background_thread_priority();
                 handle.set_runtime_state(
                     true,
                     Some(format!("Indexing volume {}...", root.display())),
@@ -2141,16 +2228,51 @@ impl EngineHandle {
         }
     }
 
+    fn compute_battery_status(
+        &self,
+        view: &IndexStatusView,
+        indexing_paused: bool,
+        embed_enabled: bool,
+    ) -> (bool, bool) {
+        let on_battery = self.is_on_battery_power();
+        let low_power = self.is_low_power_mode();
+        let allow_heavy = self.allow_heavy_on_battery.load(Ordering::Acquire);
+        let semantic_deferred = embed_enabled
+            && (view
+                .semantic_coverage
+                .as_ref()
+                .is_some_and(|s| s.pending && !s.limited)
+                || view
+                    .content_coverage
+                    .as_ref()
+                    .is_some_and(|c| c.pending > 0 || c.running));
+        let image_deferred = view
+            .image_coverage
+            .as_ref()
+            .is_some_and(|i| i.pending && !i.limited);
+        let battery_paused = on_battery
+            && !low_power
+            && !allow_heavy
+            && !indexing_paused
+            && (semantic_deferred || image_deferred);
+        (battery_paused, allow_heavy)
+    }
+
     fn sync_runtime_to_cached_status(&self) {
         let rt = match self.state.lock() {
             Ok(st) => st.clone(),
             Err(_) => return,
         };
         let paused = self.indexing_paused.load(Ordering::Acquire);
+        let embed_enabled = self.current_embedding_config().enabled;
         if let Ok(mut cached) = self.cached_status_view.lock()
             && let Some(ref mut view) = *cached
         {
             Self::merge_runtime_into_status(view, &rt, paused);
+            let (battery_paused, allow_heavy) =
+                self.compute_battery_status(view, paused, embed_enabled);
+            view.battery_paused = battery_paused;
+            view.allow_heavy_on_battery = allow_heavy;
         }
     }
 
@@ -2376,9 +2498,10 @@ impl EngineHandle {
         let embed_cfg = self.current_embedding_config();
         let semantic_chunks =
             if crate::settings::normalize_embedding_backend(&embed_cfg.backend) == "local_openai" {
-                self.local_openai_coverage_count(
+                self.local_openai_coverage_count_with_policy(
                     &embed_cfg.local_openai_url,
                     &embed_cfg.local_openai_model,
+                    LocalHttpPolicy::from_allow_lan(embed_cfg.allow_lan_http),
                 )
             } else {
                 lumen::open_read(&self.db_path)
@@ -2498,6 +2621,26 @@ impl EngineHandle {
         local_url: &str,
         local_model: &str,
     ) -> Option<Vec<Hit>> {
+        self.try_search_semantic_cached_with_config_and_policy(
+            query,
+            limit,
+            backend,
+            local_url,
+            local_model,
+            LocalHttpPolicy::LoopbackOnly,
+        )
+    }
+
+    /// Runs cached semantic search under an explicit [`LocalHttpPolicy`] (zero DNS/blocking I/O).
+    pub fn try_search_semantic_cached_with_config_and_policy(
+        &self,
+        query: &str,
+        limit: usize,
+        backend: &str,
+        local_url: &str,
+        local_model: &str,
+        policy: LocalHttpPolicy,
+    ) -> Option<Vec<Hit>> {
         if crate::settings::normalize_embedding_backend(backend) != "local_openai" {
             return self.try_search_semantic_cached(query, limit);
         }
@@ -2507,14 +2650,12 @@ impl EngineHandle {
             || trimmed.is_empty()
             || trimmed_model.is_empty()
             || !lumen::query_allows_semantic(trimmed)
-            || lumen::validate_loopback_url(local_url).is_err()
+            || lumen::validate_local_http_url_syntax(local_url, policy).is_err()
         {
             return None;
         }
-        let cfg = LocalOpenAiConfig {
-            url: local_url.trim().to_string(),
-            model: trimmed_model.to_string(),
-        };
+        let cfg = LocalOpenAiConfig::new(local_url.trim(), trimmed_model)
+            .with_allow_lan_http(policy.allows_private_lan());
         let mut guard = self.local_openai_session.try_lock().ok()?;
         let (cached_cfg, session) = guard.as_mut()?;
         if *cached_cfg != cfg {
@@ -2626,6 +2767,26 @@ impl EngineHandle {
         local_url: &str,
         local_model: &str,
     ) -> Result<Vec<Hit>> {
+        self.search_semantic_with_config_and_policy(
+            query,
+            limit,
+            backend,
+            local_url,
+            local_model,
+            LocalHttpPolicy::LoopbackOnly,
+        )
+    }
+
+    /// Lazily opens and queries either built-in Gemma or Local OpenAI semantic search under `policy`.
+    pub fn search_semantic_with_config_and_policy(
+        &self,
+        query: &str,
+        limit: usize,
+        backend: &str,
+        local_url: &str,
+        local_model: &str,
+        policy: LocalHttpPolicy,
+    ) -> Result<Vec<Hit>> {
         if crate::settings::normalize_embedding_backend(backend) != "local_openai" {
             return self.search_semantic(query, limit);
         }
@@ -2633,20 +2794,19 @@ impl EngineHandle {
         if trimmed.is_empty() || !lumen::query_allows_semantic(trimmed) {
             return Ok(Vec::new());
         }
-        lumen::validate_loopback_url(local_url)?;
+        lumen::validate_local_http_url(local_url, policy)?;
         let trimmed_model = local_model.trim();
         anyhow::ensure!(
             !trimmed_model.is_empty(),
             "local OpenAI embedding model must not be empty"
         );
-        if !self.db_path.exists() || self.local_openai_coverage_count(local_url, trimmed_model) == 0
+        if !self.db_path.exists()
+            || self.local_openai_coverage_count_with_policy(local_url, trimmed_model, policy) == 0
         {
             return Ok(Vec::new());
         }
-        let cfg = LocalOpenAiConfig {
-            url: local_url.trim().to_string(),
-            model: trimmed_model.to_string(),
-        };
+        let cfg = LocalOpenAiConfig::new(local_url.trim(), trimmed_model)
+            .with_allow_lan_http(policy.allows_private_lan());
         let mut guard = self
             .local_openai_session
             .lock()
@@ -2668,12 +2828,22 @@ impl EngineHandle {
 
     /// Reads stored Local OpenAI text chunk coverage from SQLite without probing the network.
     pub fn local_openai_coverage_count(&self, url: &str, model: &str) -> u64 {
+        self.local_openai_coverage_count_with_policy(url, model, LocalHttpPolicy::LoopbackOnly)
+    }
+
+    /// Reads stored Local OpenAI text chunk coverage from SQLite under `policy` without network I/O.
+    pub fn local_openai_coverage_count_with_policy(
+        &self,
+        url: &str,
+        model: &str,
+        policy: LocalHttpPolicy,
+    ) -> u64 {
         if !self.db_path.exists() {
             return 0;
         }
         let trimmed_model = model.trim();
         if trimmed_model.is_empty()
-            || lumen::validate_loopback_url(url).is_err()
+            || lumen::validate_local_http_url_syntax(url, policy).is_err()
             || lumen::local_openai::sanitize_model_name(trimmed_model).is_empty()
         {
             return 0;
@@ -2699,6 +2869,22 @@ impl EngineHandle {
         local_url: &str,
         local_model: &str,
     ) -> Result<(usize, usize)> {
+        self.run_embedding_index_now_with_policy(
+            backend,
+            local_url,
+            local_model,
+            LocalHttpPolicy::LoopbackOnly,
+        )
+    }
+
+    /// Drains pending content extraction and text/image embeddings under `policy`.
+    pub fn run_embedding_index_now_with_policy(
+        &self,
+        backend: &str,
+        local_url: &str,
+        local_model: &str,
+        policy: LocalHttpPolicy,
+    ) -> Result<(usize, usize)> {
         if crate::settings::normalize_embedding_backend(backend) != "local_openai" {
             return self.run_gemma_index_now();
         }
@@ -2706,17 +2892,15 @@ impl EngineHandle {
             self.db_path.exists(),
             "Index database has not been created yet"
         );
-        lumen::validate_loopback_url(local_url)?;
+        lumen::validate_local_http_url(local_url, policy)?;
         let trimmed_model = local_model.trim();
         anyhow::ensure!(
             !trimmed_model.is_empty(),
             "Local OpenAI embedding model must not be empty"
         );
         self.stop_content_drain();
-        let cfg = LocalOpenAiConfig {
-            url: local_url.trim().to_string(),
-            model: trimmed_model.to_string(),
-        };
+        let cfg = LocalOpenAiConfig::new(local_url.trim(), trimmed_model)
+            .with_allow_lan_http(policy.allows_private_lan());
         let notifier = self.current_notifier();
 
         let saved_scope = self.saved_scope();
@@ -2802,15 +2986,19 @@ impl EngineHandle {
         indexing_paused: bool,
         embed_cfg: &EmbeddingRuntimeConfig,
     ) -> IndexStatusView {
+        let policy = LocalHttpPolicy::from_allow_lan(embed_cfg.allow_lan_http);
         let local_openai_cfg = if crate::settings::normalize_embedding_backend(&embed_cfg.backend)
             == "local_openai"
             && !embed_cfg.local_openai_model.trim().is_empty()
-            && lumen::validate_loopback_url(&embed_cfg.local_openai_url).is_ok()
+            && lumen::validate_local_http_url_syntax(&embed_cfg.local_openai_url, policy).is_ok()
         {
-            Some(LocalOpenAiConfig {
-                url: embed_cfg.local_openai_url.trim().to_string(),
-                model: embed_cfg.local_openai_model.trim().to_string(),
-            })
+            Some(
+                LocalOpenAiConfig::new(
+                    embed_cfg.local_openai_url.trim(),
+                    embed_cfg.local_openai_model.trim(),
+                )
+                .with_allow_lan_http(embed_cfg.allow_lan_http),
+            )
         } else {
             None
         };
@@ -2925,6 +3113,8 @@ impl EngineHandle {
                     watcher_state: rt.watcher_state.clone(),
                     watcher_error: rt.watcher_error.clone(),
                     indexing_paused,
+                    battery_paused: false,
+                    allow_heavy_on_battery: false,
                     scan_progress: rt.scan_progress.clone(),
                     content_coverage,
                     semantic_coverage,
@@ -2970,7 +3160,7 @@ impl EngineHandle {
         let indexing_paused = self.indexing_paused.load(Ordering::Acquire);
         let embed_cfg = self.current_embedding_config();
 
-        let view = match self.session.lock() {
+        let mut view = match self.session.lock() {
             Ok(guard) => {
                 if let Some(session) = guard.as_ref() {
                     Self::build_status_from_session(
@@ -3023,6 +3213,11 @@ impl EngineHandle {
                 ..IndexStatusView::default()
             },
         };
+
+        let (battery_paused, allow_heavy) =
+            self.compute_battery_status(&view, indexing_paused, embed_cfg.enabled);
+        view.battery_paused = battery_paused;
+        view.allow_heavy_on_battery = allow_heavy;
 
         if let Ok(mut cached) = self.cached_status_view.lock() {
             *cached = Some(view.clone());
@@ -3190,15 +3385,22 @@ fn diagnose_reason_code(reason: DiagnoseReason) -> String {
 
 /// Strictly validates a loopback Local OpenAI URL and model name, connects, and probes embedding dimensions.
 pub fn test_local_openai_embedding(url: &str, model: &str) -> std::result::Result<usize, String> {
+    test_local_openai_embedding_with_policy(url, model, LocalHttpPolicy::LoopbackOnly)
+}
+
+/// Validates a Local OpenAI URL and model name under `policy`, connects, and probes embedding dimensions.
+pub fn test_local_openai_embedding_with_policy(
+    url: &str,
+    model: &str,
+    policy: LocalHttpPolicy,
+) -> std::result::Result<usize, String> {
     let trimmed_model = model.trim();
     if trimmed_model.is_empty() {
         return Err("Local OpenAI embedding model must not be empty".to_string());
     }
-    lumen::validate_loopback_url(url).map_err(|e| format!("{e:#}"))?;
-    let cfg = LocalOpenAiConfig {
-        url: url.trim().to_string(),
-        model: trimmed_model.to_string(),
-    };
+    lumen::validate_local_http_url(url, policy).map_err(|e| format!("{e:#}"))?;
+    let cfg = LocalOpenAiConfig::new(url.trim(), trimmed_model)
+        .with_allow_lan_http(policy.allows_private_lan());
     let worker = LocalOpenAiWorker::new(&cfg).map_err(|e| format!("{e:#}"))?;
     let (_model_id, dims) = worker.probe().map_err(|e| format!("{e:#}"))?;
     Ok(dims)
@@ -4114,6 +4316,7 @@ mod tests {
             backend: "local_openai".to_string(),
             local_openai_url: url.clone(),
             local_openai_model: model.to_string(),
+            allow_lan_http: false,
         });
         assert_eq!(engine.gemma_coverage_counts().0, 2);
         let status = engine.refresh_cached_status();
@@ -4490,6 +4693,8 @@ mod tests {
 
         let engine = EngineHandle::open(&db_path).unwrap();
         *engine.drain_cooldown_override.lock().unwrap() = Some(Duration::from_millis(250));
+        *engine.low_power_override.lock().unwrap() = Some(false);
+        *engine.on_battery_override.lock().unwrap() = Some(false);
         engine.set_settings_visible(false);
         let notifier: Arc<dyn Fn(EngineEvent) + Send + Sync> = Arc::new(|_| {});
         engine.record_notifier(&notifier);
@@ -4498,6 +4703,7 @@ mod tests {
             backend: "local_openai".to_string(),
             local_openai_url: url.clone(),
             local_openai_model: model.to_string(),
+            allow_lan_http: false,
         });
 
         // Wait until baseline seed is indexed & idle.
@@ -4888,6 +5094,7 @@ mod tests {
         let engine = EngineHandle::open(&db_path).unwrap();
         *engine.drain_cooldown_override.lock().unwrap() = Some(Duration::from_millis(50));
         *engine.low_power_override.lock().unwrap() = Some(false);
+        *engine.on_battery_override.lock().unwrap() = Some(false);
         engine.set_settings_visible(false);
         let notifier: Arc<dyn Fn(EngineEvent) + Send + Sync> = Arc::new(|_| {});
         engine.record_notifier(&notifier);
@@ -4896,6 +5103,7 @@ mod tests {
             backend: "local_openai".to_string(),
             local_openai_url: url.clone(),
             local_openai_model: model.to_string(),
+            allow_lan_http: false,
         });
 
         // Wait deterministically until the drain worker is inside `run_local_openai_embed_stage`.
@@ -5034,6 +5242,7 @@ mod tests {
         let engine = EngineHandle::open(&db_path).unwrap();
         *engine.drain_cooldown_override.lock().unwrap() = Some(Duration::from_millis(50));
         *engine.low_power_override.lock().unwrap() = Some(false);
+        *engine.on_battery_override.lock().unwrap() = Some(false);
         let notifier: Arc<dyn Fn(EngineEvent) + Send + Sync> = Arc::new(|_| {});
         engine.record_notifier(&notifier);
         engine.set_embedding_config(EmbeddingRuntimeConfig {
@@ -5041,6 +5250,7 @@ mod tests {
             backend: "local_openai".to_string(),
             local_openai_url: url.clone(),
             local_openai_model: model.to_string(),
+            allow_lan_http: false,
         });
 
         entered_rx
@@ -5223,6 +5433,8 @@ mod tests {
         let engine = EngineHandle::open(&db_path).unwrap();
         *engine.drain_cooldown_override.lock().unwrap() = Some(Duration::from_millis(1200));
         engine.set_settings_visible(false);
+        *engine.low_power_override.lock().unwrap() = Some(false);
+        *engine.on_battery_override.lock().unwrap() = Some(false);
 
         let (tx, rx) = std::sync::mpsc::channel();
         engine.ensure_background_watch(move |ev| {
@@ -5245,6 +5457,7 @@ mod tests {
             backend: "local_openai".to_string(),
             local_openai_url: url.clone(),
             local_openai_model: model.to_string(),
+            allow_lan_http: false,
         });
         let seed_deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < seed_deadline {
@@ -5436,5 +5649,458 @@ mod tests {
                 .iter()
                 .any(|h| h.name == "main.rs.meta")
         );
+    }
+
+    #[test]
+    fn battery_power_pauses_heavy_embed_while_keeping_content_drain_active() {
+        use std::io::Write as _;
+
+        let GatedLocalOpenAiServer {
+            url,
+            entered_rx,
+            release_tx,
+            stop_server,
+            handle: server,
+            ..
+        } = spawn_gated_local_openai_server();
+        let model = "nomic-embed-text";
+
+        let temp = make_temp_dir("battery-defers-heavy-keeps-content");
+        let docs = temp.0.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let note = docs.join("battery_note.txt");
+        {
+            let mut f = fs::File::create(&note).unwrap();
+            f.write_all(b"battery first content extraction beacon\n")
+                .unwrap();
+        }
+
+        let db_path = temp.0.join("index.sqlite");
+        let scope = Scope {
+            roots: vec![docs.clone()],
+            documents: true,
+            content_roots: Some(vec![docs.clone()]),
+            ..Scope::default()
+        };
+        lumen::scan(&db_path, &scope).unwrap();
+
+        let engine = EngineHandle::open(&db_path).unwrap();
+        *engine.drain_cooldown_override.lock().unwrap() = Some(Duration::from_millis(50));
+        *engine.on_battery_override.lock().unwrap() = Some(true);
+        *engine.low_power_override.lock().unwrap() = Some(false);
+        let notifier: Arc<dyn Fn(EngineEvent) + Send + Sync> = Arc::new(|_| {});
+        engine.record_notifier(&notifier);
+        engine.set_embedding_config(EmbeddingRuntimeConfig {
+            enabled: true,
+            backend: "local_openai".to_string(),
+            local_openai_url: url.clone(),
+            local_openai_model: model.to_string(),
+            allow_lan_http: false,
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut content_converged = false;
+        let mut returned_idle = false;
+        while Instant::now() < deadline {
+            let hits = engine
+                .search("battery first content extraction beacon", Mode::Text, 5)
+                .unwrap();
+            content_converged = hits.iter().any(|h| h.name == "battery_note.txt");
+            returned_idle = !engine.content_drain.state.lock().unwrap().active;
+            if content_converged && returned_idle {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let status = engine.refresh_cached_status();
+        let embedded_chunks = engine.local_openai_coverage_count(&url, model);
+        let server_called = entered_rx.try_recv().is_ok();
+        let _ = release_tx.send(());
+        stop_server.store(true, Ordering::Release);
+        let _ = server.join();
+        engine.stop_content_drain();
+
+        assert!(
+            content_converged,
+            "content extraction must remain active and converge into FTS on battery power"
+        );
+        assert!(
+            returned_idle,
+            "drain worker must return to idle after content-only pass on battery"
+        );
+        assert!(
+            !server_called && embedded_chunks == 0,
+            "heavy semantic embedding must be deferred on battery by default, got {embedded_chunks}"
+        );
+        assert!(
+            status.battery_paused,
+            "IndexStatusView.battery_paused must be true when on battery with pending heavy work"
+        );
+        assert!(
+            !status.allow_heavy_on_battery,
+            "allow_heavy_on_battery must default to false"
+        );
+    }
+
+    #[test]
+    fn battery_override_resumes_heavy_low_power_still_preempts_and_ac_auto_resets() {
+        use std::io::Write as _;
+
+        let GatedLocalOpenAiServer {
+            url,
+            entered_rx,
+            release_tx,
+            saw_v2_embed,
+            stop_server,
+            handle: server,
+        } = spawn_gated_local_openai_server();
+        let model = "nomic-embed-text";
+
+        let temp = make_temp_dir("battery-override-low-power-ac-reset");
+        let docs = temp.0.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let briefing = docs.join("briefing.txt");
+        let write_version = |path: &Path, body: &str, secs: u64| {
+            let mut f = fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(path)
+                .unwrap();
+            f.write_all(body.as_bytes()).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(secs))
+                .unwrap();
+        };
+        write_version(&briefing, "v1 battery override seed doc\n", 1_700_000_000);
+        let db_path = temp.0.join("index.sqlite");
+        let scope = Scope {
+            roots: vec![docs.clone()],
+            documents: true,
+            content_roots: Some(vec![docs.clone()]),
+            ..Scope::default()
+        };
+        lumen::scan(&db_path, &scope).unwrap();
+        lumen::ContentBatch::stream(&db_path, 64, &AtomicBool::new(false), |_| Ok(())).unwrap();
+
+        let engine = EngineHandle::open(&db_path).unwrap();
+        *engine.drain_cooldown_override.lock().unwrap() = Some(Duration::from_millis(50));
+        *engine.on_battery_override.lock().unwrap() = Some(true);
+        *engine.low_power_override.lock().unwrap() = Some(false);
+        let updated_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let updated_count_cb = Arc::clone(&updated_count);
+        let notifier: Arc<dyn Fn(EngineEvent) + Send + Sync> = Arc::new(move |ev| {
+            if ev == EngineEvent::Updated {
+                updated_count_cb.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        engine.record_notifier(&notifier);
+        engine.set_embedding_config(EmbeddingRuntimeConfig {
+            enabled: true,
+            backend: "local_openai".to_string(),
+            local_openai_url: url.clone(),
+            local_openai_model: model.to_string(),
+            allow_lan_http: false,
+        });
+
+        // 1. On battery without override: heavy work is deferred and status reports battery_paused.
+        assert!(engine.should_defer_heavy_work());
+        assert!(engine.status().battery_paused);
+        assert_eq!(engine.local_openai_coverage_count(&url, model), 0);
+
+        // 2. Single-session override resumes heavy semantic embedding on battery.
+        let before_events = updated_count.load(Ordering::Relaxed);
+        engine.set_allow_heavy_on_battery(true);
+        assert!(
+            updated_count.load(Ordering::Relaxed) > before_events,
+            "set_allow_heavy_on_battery must emit EngineEvent::Updated"
+        );
+        assert!(!engine.should_defer_heavy_work());
+        let st_override = engine.status();
+        assert!(st_override.allow_heavy_on_battery);
+        assert!(!st_override.battery_paused);
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("override on battery must resume Local OpenAI embedding stage");
+        let _ = release_tx.send(());
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if engine.local_openai_coverage_count(&url, model) >= 1
+                && !engine.content_drain.state.lock().unwrap().active
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            engine.local_openai_coverage_count(&url, model) >= 1,
+            "heavy embedding must complete on battery once allow_heavy_on_battery is true"
+        );
+
+        // 3. OS Low Power Mode STILL preempts heavy work even when allow_heavy_on_battery == true.
+        *engine.low_power_override.lock().unwrap() = Some(true);
+        engine.handle_power_status_changed();
+        assert!(
+            engine.should_defer_heavy_work(),
+            "low_power_mode must still defer heavy work even when allow_heavy_on_battery == true"
+        );
+        assert!(
+            !engine.status().battery_paused,
+            "battery_paused must be false under OS low_power_mode (cannot be overridden by battery button)"
+        );
+
+        write_version(
+            &briefing,
+            "v2 low power preempts override fts convergence beacon\n",
+            1_700_000_200,
+        );
+        lumen::scan(&db_path, &scope).unwrap();
+        engine.handle_watch_updated(&notifier);
+
+        let lp_deadline = Instant::now() + Duration::from_secs(10);
+        let mut v2_content_ready = false;
+        while Instant::now() < lp_deadline {
+            let hits = engine
+                .search(
+                    "low power preempts override fts convergence beacon",
+                    Mode::Text,
+                    5,
+                )
+                .unwrap();
+            v2_content_ready = hits.iter().any(|h| h.name == "briefing.txt");
+            if v2_content_ready && !engine.content_drain.state.lock().unwrap().active {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            v2_content_ready,
+            "v2 content extraction must still converge under low_power_mode"
+        );
+        assert!(
+            !saw_v2_embed.load(Ordering::Acquire),
+            "v2 must NOT be embedded while low_power_mode is active even with allow_heavy_on_battery == true"
+        );
+
+        // 4. Returning to AC power auto-resets allow_heavy_on_battery back to false and resumes embedding.
+        *engine.on_battery_override.lock().unwrap() = Some(false);
+        *engine.low_power_override.lock().unwrap() = Some(false);
+        engine.handle_power_status_changed();
+        assert!(
+            !engine.allow_heavy_on_battery.load(Ordering::Acquire),
+            "returning to AC power must auto-reset allow_heavy_on_battery back to false"
+        );
+        let st_ac = engine.status();
+        assert!(!st_ac.allow_heavy_on_battery);
+        assert!(!st_ac.battery_paused);
+
+        let ac_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < ac_deadline {
+            if saw_v2_embed.load(Ordering::Acquire)
+                && !engine.content_drain.state.lock().unwrap().active
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let v2_embedded_on_ac = saw_v2_embed.load(Ordering::Acquire);
+        stop_server.store(true, Ordering::Release);
+        let _ = server.join();
+        engine.stop_content_drain();
+
+        assert!(
+            v2_embedded_on_ac,
+            "returning to AC power must automatically resume pending semantic embedding"
+        );
+    }
+
+    #[test]
+    fn battery_transition_mid_embed_preempts_heavy_stage_and_preserves_content_drain() {
+        use std::io::Write as _;
+
+        let GatedLocalOpenAiServer {
+            url,
+            entered_rx,
+            release_tx,
+            saw_v2_embed,
+            stop_server,
+            handle: server,
+        } = spawn_gated_local_openai_server();
+        let model = "nomic-embed-text";
+
+        let temp = make_temp_dir("ac-to-battery-mid-embed");
+        let docs = temp.0.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let briefing = docs.join("briefing.txt");
+        let write_version = |path: &Path, body: &str, secs: u64| {
+            let mut f = fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(path)
+                .unwrap();
+            f.write_all(body.as_bytes()).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(secs))
+                .unwrap();
+        };
+        write_version(&briefing, "v1 baseline on ac power\n", 1_700_000_000);
+        for i in 0..70 {
+            write_version(
+                &docs.join(format!("doc_{i:02}.txt")),
+                &format!("ac to battery corpus paragraph {i}\n"),
+                1_700_000_000,
+            );
+        }
+
+        let db_path = temp.0.join("index.sqlite");
+        let scope = Scope {
+            roots: vec![docs.clone()],
+            documents: true,
+            content_roots: Some(vec![docs.clone()]),
+            ..Scope::default()
+        };
+        lumen::scan(&db_path, &scope).unwrap();
+        lumen::ContentBatch::stream(&db_path, 128, &AtomicBool::new(false), |_| Ok(())).unwrap();
+
+        let engine = EngineHandle::open(&db_path).unwrap();
+        *engine.drain_cooldown_override.lock().unwrap() = Some(Duration::from_millis(50));
+        *engine.low_power_override.lock().unwrap() = Some(false);
+        *engine.on_battery_override.lock().unwrap() = Some(false);
+        let notifier: Arc<dyn Fn(EngineEvent) + Send + Sync> = Arc::new(|_| {});
+        engine.record_notifier(&notifier);
+        engine.set_embedding_config(EmbeddingRuntimeConfig {
+            enabled: true,
+            backend: "local_openai".to_string(),
+            local_openai_url: url.clone(),
+            local_openai_model: model.to_string(),
+            allow_lan_http: false,
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("worker must enter Local OpenAI embedding batch on AC");
+
+        write_version(
+            &briefing,
+            "v2 unplugged battery fts convergence beacon\n",
+            1_700_000_200,
+        );
+        lumen::scan(&db_path, &scope).unwrap();
+        engine.handle_watch_updated(&notifier);
+
+        // Unplug AC while semantic embedding is mid-flight.
+        *engine.on_battery_override.lock().unwrap() = Some(true);
+        let started = Instant::now();
+        engine.handle_power_status_changed();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "handle_power_status_changed must preempt via heavy_stop without blocking"
+        );
+        assert!(
+            engine.content_drain.state.lock().unwrap().pending,
+            "unplugging AC must preserve pending content_job drain"
+        );
+
+        let _ = release_tx.send(());
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut content_converged = false;
+        let mut returned_idle = false;
+        while Instant::now() < deadline {
+            let v2_hits = engine
+                .search("unplugged battery fts convergence beacon", Mode::Text, 5)
+                .unwrap();
+            content_converged = v2_hits.iter().any(|h| h.name == "briefing.txt");
+            returned_idle = !engine.content_drain.state.lock().unwrap().active;
+            if content_converged && returned_idle {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let embedded_chunks = engine.local_openai_coverage_count(&url, model);
+        let embedded_v2 = saw_v2_embed.load(Ordering::Acquire);
+        stop_server.store(true, Ordering::Release);
+        let _ = server.join();
+        engine.stop_content_drain();
+
+        assert!(
+            content_converged,
+            "trailing content_job save must converge into FTS after unplugging AC"
+        );
+        assert!(returned_idle);
+        assert!(
+            !embedded_v2,
+            "trailing v2 doc must NOT be semantically embedded after unplugging AC"
+        );
+        assert!(
+            embedded_chunks < 71,
+            "semantic stage must abort remaining batches after unplugging AC, got {embedded_chunks}"
+        );
+    }
+
+    #[test]
+    fn local_openai_embedding_policy_gates_lan_and_always_rejects_public_http() {
+        let model = "nomic-embed-text";
+
+        // Default LoopbackOnly rejects private LAN HTTP endpoints before connecting.
+        let lan_loopback_err = test_local_openai_embedding_with_policy(
+            "http://192.168.1.50:11434/v1",
+            model,
+            LocalHttpPolicy::LoopbackOnly,
+        )
+        .expect_err("LoopbackOnly must reject RFC 1918 HTTP");
+        assert!(
+            lan_loopback_err.to_ascii_lowercase().contains("rejected")
+                || lan_loopback_err.to_ascii_lowercase().contains("loopback"),
+            "unexpected error: {lan_loopback_err}"
+        );
+
+        // Even with LoopbackAndPrivateLan, public IPs, metadata/link-local, 0.0.0.0, public domains,
+        // and https:// are strictly rejected for local OpenAI embeddings.
+        for bad_url in [
+            "http://8.8.8.8:11434/v1",
+            "http://169.254.169.254/v1",
+            "http://0.0.0.0:11434/v1",
+            "http://example.com/v1",
+            "https://api.openai.com/v1",
+        ] {
+            let err = test_local_openai_embedding_with_policy(
+                bad_url,
+                model,
+                LocalHttpPolicy::LoopbackAndPrivateLan,
+            )
+            .expect_err(&format!("must reject {bad_url}"));
+            assert!(
+                !err.to_ascii_lowercase().contains("connect"),
+                "{bad_url} must be rejected at policy validation before TCP connect, got: {err}"
+            );
+        }
+
+        // Syntax/policy validation for LAN endpoints accepts RFC1918, ULA, and .local when enabled.
+        for lan_url in [
+            "http://192.168.1.50:11434/v1",
+            "http://10.0.0.8:8000/v1",
+            "http://172.20.1.5:11434/v1",
+            "http://[fd12:3456::1]:11434/v1",
+            "http://ollama.local:11434/v1",
+        ] {
+            assert!(
+                lumen::validate_local_http_url_syntax(lan_url, LocalHttpPolicy::LoopbackOnly)
+                    .is_err(),
+                "{lan_url} must fail under LoopbackOnly"
+            );
+            assert!(
+                lumen::validate_local_http_url_syntax(
+                    lan_url,
+                    LocalHttpPolicy::LoopbackAndPrivateLan
+                )
+                .is_ok(),
+                "{lan_url} must pass syntax validation under LoopbackAndPrivateLan"
+            );
+        }
     }
 }

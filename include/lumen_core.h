@@ -26,9 +26,9 @@ LumenSessionHandle *lumen_session_open_lane(const char *database_path, const cha
 /* One NUL-terminated UTF-8 JSON request (no line framing). Use the lumen serve
  * name/text search, cached-hit validation, status, or excerpt fields; op may be omitted,
  * otherwise it must match the function. Status accepts optional include_scope,
- * openai_url, and openai_model (when both openai_* fields are set, status includes
- * local_openai coverage and scope if include_scope is true). Replies carry id and
- * hits/valid/status/context, or error (with id if decoded). Free every reply with
+ * openai_url, openai_model, and allow_lan_http (default false; when both openai_* fields
+ * are set, status includes local_openai coverage and scope if include_scope is true). Replies
+ * carry id and hits/valid/status/context, or error (with id if decoded). Free every reply with
  * lumen_string_free. */
 char *lumen_session_search_json(LumenSessionHandle *handle, const char *request_json);
 char *lumen_session_validate_json(LumenSessionHandle *handle, const char *request_json);
@@ -182,6 +182,50 @@ char *lumen_domain_update_verify_json(
  * or {"error":str}. Free every reply with lumen_string_free. */
 char *lumen_fuse_lexical_lanes_json(const char *request_json);
 
+/* Zero-allocation Double-Tap Modifier Hotkey state machine via lumen-domain::double_tap (#94).
+ * Flat 64-byte POD state matching #[repr(C)] lumen_domain::double_tap::DoubleTapState (align 8). */
+#define LUMEN_DT_MOD_CONTROL 1u
+#define LUMEN_DT_MOD_ALT 2u
+#define LUMEN_DT_MOD_SHIFT 3u
+#define LUMEN_DT_MOD_SUPER 4u
+
+#define LUMEN_DT_EVENT_TARGET_DOWN 1u
+#define LUMEN_DT_EVENT_TARGET_UP 2u
+#define LUMEN_DT_EVENT_INTERRUPT 3u
+
+#define LUMEN_DT_ACTION_NONE 0u
+#define LUMEN_DT_ACTION_TRIGGER 1u
+
+typedef struct LumenDoubleTapState {
+    uint8_t target;
+    uint8_t phase;
+    uint8_t has_triggered;
+    uint8_t _pad[5];
+    uint64_t first_down_ms;
+    uint64_t first_up_ms;
+    uint64_t second_down_ms;
+    uint64_t last_trigger_ms;
+    uint64_t max_hold_ms;
+    uint64_t max_interval_ms;
+    uint64_t cooldown_ms;
+} LumenDoubleTapState;
+
+/* Initialize *state for target_modifier (LUMEN_DT_MOD_*). Returns false on NULL or invalid modifier. */
+bool lumen_double_tap_init(LumenDoubleTapState *state, uint8_t target_modifier);
+
+/* Reset transient phase and timestamps while keeping target and timing configuration. NULL is a no-op. */
+void lumen_double_tap_reset(LumenDoubleTapState *state);
+
+/* Advance the double-tap state machine by one event (LUMEN_DT_EVENT_*).
+ * Returns LUMEN_DT_ACTION_TRIGGER (1) on a clean double-tap completion, else LUMEN_DT_ACTION_NONE (0).
+ * NULL pointers and invalid discriminants fail closed without panicking. */
+uint8_t lumen_double_tap_step(
+    LumenDoubleTapState *state,
+    uint8_t event_kind,
+    uint64_t now_ms,
+    bool other_modifier_or_mouse_down
+);
+
 /* Parse Markdown in linear O(N) time and render sanitized HTML via lumen-preview::markdown.
  * request_json: {"markdown":str,"image_map"?:{raw:mapped},"include_ast"?:bool}. */
 char *lumen_preview_markdown_html_json(const char *request_json);
@@ -192,11 +236,12 @@ char *lumen_preview_sanitize_html_json(const char *request_json);
 
 /* Stateless read-only JSON RPC. database_path must be nonempty NUL-terminated UTF-8 for
  * "content_preview", "diagnose", "volumes", and "image_status", and may be NULL for
- * "openai_models".
+ * "openai_models" and "validate_local_http".
  * Supported requests:
  *   - {"id":u64,"op":"content_preview","roots":[str],"filter"?:ContentFilter}
- *   - {"id":u64,"op":"diagnose","path":str,"openai_url"?:str,"openai_model"?:str}
- *   - {"id":u64,"op":"openai_models","url":str}
+ *   - {"id":u64,"op":"diagnose","path":str,"openai_url"?:str,"openai_model"?:str,"allow_lan_http"?:bool}
+ *   - {"id":u64,"op":"openai_models","url":str,"allow_lan_http"?:bool}
+ *   - {"id":u64,"op":"validate_local_http","url":str,"allow_lan_http"?:bool}
  *   - {"id":u64,"op":"volumes"}
  *   - {"id":u64,"op":"image_status"}
  *   - {"id":u64,"op":"migrate_import","path":str}
@@ -207,7 +252,7 @@ char *lumen_rpc_json(const char *database_path, const char *request_json);
 
 /* Open a stateful semantic/image search handle lazily without starting child runtimes.
  * database_path must be nonempty NUL-terminated UTF-8. config_json is NUL-terminated
- * UTF-8 JSON: {"gemma_home"?:str,"openai_url"?:str,"openai_model"?:str,"projector"?:str}.
+ * UTF-8 JSON: {"gemma_home"?:str,"openai_url"?:str,"openai_model"?:str,"allow_lan_http"?:bool,"projector"?:str}.
  * When projector is set, the handle opens ImageSearchSession lazily on first search;
  * otherwise it opens GemmaSearchSession (local OpenAI when openai_url + openai_model are
  * set, or built-in Gemma). Returns NULL on invalid pointers/JSON/config.

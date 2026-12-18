@@ -1170,5 +1170,19 @@
   "agent.process_thinking_and_tools": "Denk- & Ausführungsschritte · {count}",
   "agent.process_tools_only": "Ausführungsschritte · {count}",
   "agent.process_thinking_only": "Denkprozess",
-  "agent.backup_available": "Backup"
+  "agent.backup_available": "Backup",
+  "settings.battery.paused_notice": "KI-Indizierung im Akkubetrieb pausiert",
+  "settings.battery.continue_button": "Im Akkubetrieb fortsetzen",
+  "settings.battery.continuing_notice": "KI-Indizierung wird im Akkubetrieb fortgesetzt (Energiesparmodus)",
+  "settings.network.allow_lan_http_title": "LAN- / Privates-Netzwerk-HTTP erlauben",
+  "settings.network.allow_lan_http_desc": "Erlaubt unverschlüsseltes http:// für lokale KI- und Embedding-Server auf privaten LAN-IPs (RFC 1918, IPv6 ULA) oder *.local-mDNS-Hosts. Öffentliche IPs und Cloud-Metadaten bleiben blockiert.",
+  "settings.hotkey.double_tap_label": "Doppeltipp-Auslöser",
+  "settings.hotkey.double_tap_none": "Standard-Kurzbefehl",
+  "settings.hotkey.double_tap_ctrl": "Doppel-Strg",
+  "settings.hotkey.double_tap_alt": "Doppel-Alt",
+  "settings.hotkey.double_tap_option": "Doppel-Option",
+  "settings.hotkey.double_tap_shift": "Doppel-Umschalt",
+  "settings.hotkey.double_tap_cmd": "Doppel-Cmd",
+  "settings.hotkey.double_tap_win": "Doppel-Win",
+  "settings.hotkey.double_tap_accessibility_hint": "Erteilen Sie die Bedienungshilfen-Berechtigung, damit Lumen globale Kurzbefehle wie Ctrl+C / Cmd+C bei der Doppeltipp-Erkennung zuverlässig ausschließt."
 }

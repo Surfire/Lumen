@@ -241,6 +241,8 @@ pub struct WinSettings {
     pub folder_aliases: BTreeMap<String, PathBuf>,
     pub quick_switch_folders: Vec<QuickSwitchFolder>,
     pub hotkey: HotKeyConfig,
+    #[serde(default)]
+    pub clipboard_hotkey: Option<HotKeyConfig>,
     pub locale: Option<String>,
     #[serde(default = "default_theme_mode")]
     pub theme_mode: String,
@@ -286,6 +288,8 @@ pub struct WinSettings {
     pub local_openai_url: String,
     #[serde(default)]
     pub local_openai_model: String,
+    #[serde(default)]
+    pub allow_lan_http: bool,
     #[serde(default = "default_gemma_mirror")]
     pub gemma_mirror: String,
     #[serde(default = "default_true")]
@@ -315,6 +319,7 @@ impl Default for WinSettings {
             folder_aliases: BTreeMap::new(),
             quick_switch_folders: Vec::new(),
             hotkey: HotKeyConfig::default(),
+            clipboard_hotkey: None,
             locale: None,
             theme_mode: default_theme_mode(),
             clipboard_enabled: false,
@@ -338,6 +343,7 @@ impl Default for WinSettings {
             embedding_backend: default_embedding_backend(),
             local_openai_url: default_local_openai_url(),
             local_openai_model: String::new(),
+            allow_lan_http: false,
             gemma_mirror: default_gemma_mirror(),
             auto_check_updates: true,
             update_channel: UpdateChannel::Stable,
@@ -475,6 +481,14 @@ impl WinSettings {
         }
         self.pinned_apps = cleaned_apps;
 
+        if let Some(clip_hk) = self.clipboard_hotkey
+            && (!clip_hk.is_valid()
+                || clip_hk.is_standalone_win_key()
+                || clip_hk.is_double_tap()
+                || clip_hk == self.hotkey)
+        {
+            self.clipboard_hotkey = None;
+        }
         let global_chord = lumen_domain::keybindings::parse_global_hotkey_for_conflict(Some(
             &self.hotkey.format_shortcut(),
         ));
@@ -483,6 +497,26 @@ impl WinSettings {
             &self.keybindings,
             global_chord,
         );
+        if let Some(clip_hk) = self.clipboard_hotkey
+            && let Some(clip_chord) = lumen_domain::keybindings::parse_global_hotkey_for_conflict(
+                Some(&clip_hk.format_shortcut()),
+            )
+        {
+            self.keybindings = lumen_domain::keybindings::normalize_overrides(
+                lumen_domain::keybindings::Platform::Windows,
+                &self.keybindings,
+                Some(clip_chord),
+            );
+            if lumen_domain::keybindings::find_panel_conflict_for_global(
+                lumen_domain::keybindings::Platform::Windows,
+                &self.keybindings,
+                clip_chord,
+            )
+            .is_some()
+            {
+                self.clipboard_hotkey = None;
+            }
+        }
     }
 
     /// Resolves all customizable Windows panel keybindings against `lumen-domain::keybindings`.
@@ -1821,6 +1855,127 @@ mod tests {
         assert!(!portable_migrated.clipboard_enabled);
         assert!(portable_migrated.clipboard_default_migrated);
         assert!(portable_migrated.clipboard_migration_pending);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clipboard_hotkey_roundtrip_legacy_compat_and_normalization() {
+        let dir =
+            std::env::temp_dir().join(format!("lumen-win-clip-hk-settings-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Legacy JSON without `clipboard_hotkey` defaults cleanly to None.
+        let legacy_path = dir.join("legacy.json");
+        fs::write(&legacy_path, r#"{"theme_mode":"dark"}"#).unwrap();
+        let legacy = WinSettings::load(&legacy_path).expect("legacy load");
+        assert_eq!(legacy.clipboard_hotkey, None);
+
+        // 2. Roundtrip persistence with valid clipboard_hotkey.
+        let rt_path = dir.join("roundtrip.json");
+        let clip_hk = HotKeyConfig::parse("Ctrl+Shift+V").unwrap();
+        let settings = WinSettings {
+            clipboard_hotkey: Some(clip_hk),
+            ..WinSettings::default()
+        };
+        settings.save(&rt_path).expect("save settings");
+        let loaded = WinSettings::load(&rt_path).expect("reload settings");
+        assert_eq!(loaded.clipboard_hotkey, Some(clip_hk));
+
+        // 3. Normalization drops standalone Win or collision with main hotkey.
+        let mut collided = WinSettings {
+            clipboard_hotkey: Some(WinSettings::default().hotkey),
+            ..WinSettings::default()
+        };
+        collided.normalize();
+        assert_eq!(collided.clipboard_hotkey, None);
+
+        let mut bare_win = WinSettings {
+            clipboard_hotkey: HotKeyConfig::parse("Win"),
+            ..WinSettings::default()
+        };
+        bare_win.normalize();
+        assert_eq!(bare_win.clipboard_hotkey, None);
+
+        // 4. Normalization resolves panel keybinding collisions with clipboard_hotkey:
+        //    - custom panel override colliding with clipboard_hotkey is dropped, keeping clipboard_hotkey
+        let mut custom_panel_collision = WinSettings {
+            clipboard_hotkey: HotKeyConfig::parse("Ctrl+Shift+V"),
+            keybindings: BTreeMap::from([(
+                "panel.toggle_inline_preview".to_string(),
+                Some("Ctrl+Shift+V".to_string()),
+            )]),
+            ..WinSettings::default()
+        };
+        custom_panel_collision.normalize();
+        assert_eq!(
+            custom_panel_collision.clipboard_hotkey,
+            HotKeyConfig::parse("Ctrl+Shift+V")
+        );
+        assert!(
+            !custom_panel_collision
+                .keybindings
+                .contains_key("panel.toggle_inline_preview"),
+            "colliding custom panel override must be dropped"
+        );
+
+        //    - untouched default panel chord (Ctrl+Y) colliding with clipboard_hotkey drops clipboard_hotkey
+        let mut default_panel_collision = WinSettings {
+            clipboard_hotkey: HotKeyConfig::parse("Ctrl+Y"),
+            ..WinSettings::default()
+        };
+        default_panel_collision.normalize();
+        assert_eq!(default_panel_collision.clipboard_hotkey, None);
+
+        //    - clipboard_hotkey on Ctrl+Y is preserved when the panel action was explicitly unbound
+        let mut unbound_panel_ok = WinSettings {
+            clipboard_hotkey: HotKeyConfig::parse("Ctrl+Y"),
+            keybindings: BTreeMap::from([("panel.toggle_inline_preview".to_string(), None)]),
+            ..WinSettings::default()
+        };
+        unbound_panel_ok.normalize();
+        assert_eq!(
+            unbound_panel_ok.clipboard_hotkey,
+            HotKeyConfig::parse("Ctrl+Y")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn allow_lan_http_and_double_tap_hotkey_defaults_and_roundtrip() {
+        let dir =
+            std::env::temp_dir().join(format!("lumen-win-lan-dt-settings-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Default and legacy JSON without `allow_lan_http` default safely to false.
+        assert!(!WinSettings::default().allow_lan_http);
+        let legacy_path = dir.join("legacy.json");
+        fs::write(&legacy_path, r#"{"hotkey":{"modifiers":1,"vk":32}}"#).unwrap();
+        let legacy = WinSettings::load(&legacy_path).expect("load legacy settings");
+        assert!(!legacy.allow_lan_http);
+        assert_eq!(legacy.hotkey, HotKeyConfig::default());
+
+        // 2. Opt-in `allow_lan_http = true` and `Double+Ctrl` hotkey persist & reload cleanly.
+        let path = dir.join("lan-dt.json");
+        let dt_hk = HotKeyConfig::parse("Double+Ctrl").expect("parse Double+Ctrl");
+        let settings = WinSettings {
+            allow_lan_http: true,
+            hotkey: dt_hk,
+            clipboard_hotkey: HotKeyConfig::parse("Double+Alt"),
+            ..WinSettings::default()
+        };
+        settings.save(&path).expect("save settings");
+        let loaded = WinSettings::load(&path).expect("reload settings");
+        assert!(loaded.allow_lan_http);
+        assert_eq!(loaded.hotkey, dt_hk);
+        assert_eq!(loaded.hotkey.format_shortcut(), "Double+Ctrl");
+        assert_eq!(
+            loaded.clipboard_hotkey, None,
+            "double-tap must be stripped from clipboard_hotkey during normalize()"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

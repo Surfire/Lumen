@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import ServiceManagement
 import SwiftUI
 
@@ -230,7 +231,10 @@ struct LauncherSettings: View {
     let chooseImageProjector: () -> Void
     let chooseQuicklinkFolder: (@escaping (URL) -> Void) -> Void
     let recordShortcut: (NSEvent) -> Void
+    var selectDoubleTapShortcut: (DoubleTapModifier?) -> Void = { _ in }
     let disableShortcut: () -> Void
+    var recordClipboardShortcut: (NSEvent) -> Void = { _ in }
+    var clearClipboardShortcut: () -> Void = {}
     var onShortcutRecordingChanged: (Bool) -> Void = { _ in }
     let chooseDirectories: (ScopeFolders) -> Void
     let chooseDiagnosticFile: () -> Void
@@ -837,7 +841,14 @@ struct LauncherSettings: View {
         }
 
         LumenSettingsCard(title: model.t("剪贴板历史", "Clipboard History"), icon: "clipboard", helpID: "help.clipboard_privacy") {
-            ClipboardSettingsView(clipboard: clipboard, chinese: model.zh)
+            ClipboardSettingsView(
+                model: model,
+                clipboard: clipboard,
+                chinese: model.zh,
+                recordShortcut: recordClipboardShortcut,
+                clearShortcut: clearClipboardShortcut,
+                onShortcutRecordingChanged: onShortcutRecordingChanged
+            )
         }
         .settingsSearchAnchor("settings-sec-clipboard", highlighted: highlightedAnchorID)
         .onAppear { clipboard.loadHistory() }
@@ -918,8 +929,104 @@ struct LauncherSettings: View {
                         .fixedSize()
                         .disabled(model.hotKey == nil && model.hotKeyIssue == nil)
                 }
+
+                Divider().overlay(SettingsTheme.hairline)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(model.tr("settings.hotkey.double_tap_label"))
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(SettingsTheme.textTertiary)
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 5) {
+                            doubleTapStandardChip
+                            ForEach(DoubleTapModifier.allCases) { mod in
+                                doubleTapModifierChip(mod)
+                            }
+                        }
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack(spacing: 5) {
+                                doubleTapStandardChip
+                                doubleTapModifierChip(.control)
+                                doubleTapModifierChip(.option)
+                            }
+                            HStack(spacing: 5) {
+                                doubleTapModifierChip(.shift)
+                                doubleTapModifierChip(.command)
+                            }
+                        }
+                    }
+                }
+
+                if model.hotKey?.doubleTap != nil, !(windowManagement.isTrusted ?? AXIsProcessTrusted()) {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.shield")
+                            .font(.system(size: 12))
+                            .foregroundStyle(SettingsTheme.amber)
+                            .padding(.top, 1)
+                            .accessibilityHidden(true)
+                        Text(model.tr("settings.hotkey.double_tap_accessibility_hint"))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(SettingsTheme.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 6)
+                        Button(model.t("辅助功能设置…", "Accessibility…")) {
+                            windowManagement.openAccessibilitySettings()
+                        }
+                        .buttonStyle(LumenSecondaryButtonStyle())
+                        .fixedSize()
+                        .accessibilityIdentifier("settings.shortcut.double-tap.accessibility")
+                    }
+                    .padding(.top, 2)
+                }
             }
         }
+    }
+
+    private var doubleTapStandardChip: some View {
+        doubleTapOptionChip(
+            title: model.tr("settings.hotkey.double_tap_none"),
+            selected: model.hotKey?.doubleTap == nil,
+            identifier: "settings.shortcut.double-tap.none"
+        ) {
+            selectDoubleTapShortcut(nil)
+        }
+    }
+
+    private func doubleTapModifierChip(_ mod: DoubleTapModifier) -> some View {
+        doubleTapOptionChip(
+            title: model.tr(mod.titleKey),
+            selected: model.hotKey?.doubleTap == mod,
+            identifier: "settings.shortcut.double-tap.\(mod.rawValue)"
+        ) {
+            selectDoubleTapShortcut(mod)
+        }
+    }
+
+    private func doubleTapOptionChip(
+        title: String,
+        selected: Bool,
+        identifier: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 11, weight: selected ? .semibold : .medium))
+                .foregroundStyle(selected ? SettingsTheme.amber : SettingsTheme.textSecondary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(
+                    Capsule().fill(selected ? SettingsTheme.amber.opacity(0.14) : SettingsTheme.cardBackground)
+                )
+                .overlay(
+                    Capsule().strokeBorder(selected ? SettingsTheme.amber.opacity(0.35) : SettingsTheme.wellBorder, lineWidth: 0.75)
+                        .allowsHitTesting(false)
+                )
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityIdentifier(identifier)
     }
 
     // MARK: - Index & Scope
@@ -1239,8 +1346,23 @@ struct LauncherSettings: View {
                         .font(.system(size: 12.5))
                 }
                 if indexStatus.powerDeferred && (embeddingResumable || imagePending) {
-                    note(model.t("低电量模式或机身偏热时已暂缓后台语义与图像索引，恢复供电或降温后将自动继续。",
-                                 "Background semantic and image indexing is paused during Low Power Mode or high thermal load and will resume automatically."))
+                    if indexStatus.isPausedForBatteryOnly {
+                        HStack(alignment: .center, spacing: 10) {
+                            note(model.tr("settings.battery.paused_notice"))
+                            Spacer(minLength: 8)
+                            Button(model.tr("settings.battery.continue_button")) {
+                                model.setAllowHeavyWorkOnBattery(true)
+                            }
+                            .buttonStyle(LumenSecondaryButtonStyle())
+                            .accessibilityIdentifier("settings.battery.continue")
+                        }
+                    } else {
+                        note(model.t("低电量模式或机身偏热时已暂缓后台语义与图像索引，恢复供电或降温后将自动继续。",
+                                     "Background semantic and image indexing is paused during Low Power Mode or high thermal load and will resume automatically."))
+                    }
+                } else if !indexStatus.powerDeferred && indexStatus.allowHeavyWorkOnBattery
+                            && (embeddingActive || images.building || embeddingResumable || imagePending) {
+                    note(model.tr("settings.battery.continuing_notice"))
                 }
                 if let notice = indexStatus.embeddingNotice {
                     NoticeView(model: model, notice: notice)
@@ -1401,6 +1523,9 @@ struct LauncherSettings: View {
             TranslationSettingsView(model: translation, chinese: model.zh)
         }
         .settingsSearchAnchor("settings-sec-ai-providers", highlighted: highlightedAnchorID)
+        .onChange(of: model.allowLanHttp) { _, _ in
+            translation.syncAllowLanHttp()
+        }
     }
 
     private var imageModelCard: some View {
@@ -2342,7 +2467,7 @@ private extension IndexWork {
 }
 
 @MainActor
-private extension HotKeyIssue {
+extension HotKeyIssue {
     func title(_ model: Launcher) -> String {
         switch self {
         case .invalid: return model.t("请将 ⌘、⌃ 或 ⌥ 与字母、数字、符号或空格组合。",
@@ -2352,8 +2477,8 @@ private extension HotKeyIssue {
         case .app: return model.t("⌘, 用于打开 Lumen 设置。请选择其他快捷键。",
                                   "⌘, opens Lumen Settings. Choose a different shortcut.")
         case .panelConflict(let actionName):
-            return model.t("此快捷键已用于面板内「\(actionName)」。请选择其他快捷键或先修改该面板快捷键。",
-                           "This shortcut is already used by “\(actionName)”. Choose another or rebind that action first.")
+            return model.t("此快捷键已用于「\(actionName)」。请选择其他快捷键或先修改该快捷键。",
+                           "This shortcut is already used by “\(actionName)”. Choose another or rebind it first.")
         case .occupied: return model.t("此快捷键已被注册。请录制其他组合。",
                                        "This shortcut is already registered. Choose another combination.")
         case .registration(let status):

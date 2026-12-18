@@ -1630,7 +1630,7 @@ printf 'second batch text'
         )
         .unwrap();
         db.execute_batch(
-            "PRAGMA user_version=2; DELETE FROM info WHERE key IN ('scope_policy_v3','scope_policy_v4','scope_policy_v5','scope_policy_v6');",
+            "PRAGMA user_version=2; DELETE FROM info WHERE key IN ('scope_policy_v3','scope_policy_v4','scope_policy_v5','scope_policy_v6','scope_policy_v7');",
         )
         .unwrap();
         let prior_scan = info("scan");
@@ -1702,7 +1702,7 @@ printf 'second batch text'
         .unwrap();
         // Simulate a catalog already reconciled by the previous policy.
         db.execute_batch(
-            "DELETE FROM info WHERE key IN ('scope_policy_v4','scope_policy_v5','scope_policy_v6','watch_checkpoint_v1');
+            "DELETE FROM info WHERE key IN ('scope_policy_v4','scope_policy_v5','scope_policy_v6','scope_policy_v7','watch_checkpoint_v1');
              INSERT OR REPLACE INTO info VALUES('scope_policy_v3','true');",
         )
         .unwrap();
@@ -3309,7 +3309,7 @@ esac
         assert_eq!(explain(&file)["semantic"], "pending_gemma");
         let dynamic_limit = lumen::gemma_coverage(&db).unwrap().chunk_limit;
         db.execute(
-            "INSERT INTO semantic_vector_count VALUES(?1,?2)",
+            "INSERT INTO semantic_vector_count(model,vectors) VALUES(?1,?2)",
             rusqlite::params![lumen::GEMMA_MODEL_ID, dynamic_limit],
         )
         .unwrap();
@@ -4594,10 +4594,14 @@ static const struct { const void *replacement; const void *original; } interpose
             f.run(&["query", "cookierecipeneedle", "--mode", "text"])[0]["name"],
             "chocolate-chip.md"
         );
+        // Personal Documents/Caches stays indexed by filename (not falsely blocked as
+        // ~/Library/Caches), while Tier-B CONTENT_NOISE_DIRS (`cache`/`caches`) skips content.
         assert_eq!(f.run(&["query", "geo-caches"])[0]["name"], "geo-caches.md");
-        assert_eq!(
-            f.run(&["query", "geocacheneedle", "--mode", "text"])[0]["name"],
-            "geo-caches.md"
+        assert!(
+            f.run(&["query", "geocacheneedle", "--mode", "text"])
+                .as_array()
+                .unwrap()
+                .is_empty()
         );
         assert!(
             f.run(&["query", "cargo-artifact"])
@@ -5459,7 +5463,7 @@ static const struct { const void *replacement; const void *original; } interpose
         )
         .unwrap();
         db.execute_batch(
-            "DELETE FROM info WHERE key IN ('scope_policy_v6','watch_checkpoint_v1');
+            "DELETE FROM info WHERE key IN ('scope_policy_v6','scope_policy_v7','watch_checkpoint_v1');
              INSERT OR REPLACE INTO info VALUES('scope_policy_v5','true');",
         )
         .unwrap();

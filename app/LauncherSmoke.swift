@@ -1320,6 +1320,68 @@ final class LauncherSmoke {
         try key(kVK_Space, " ", in: app, throughPanel: true)
         try check(app.localPreview == nil && app.searchPresented,
                   "second Space did not close clipboard image preview while preserving search")
+
+        // Issue #87 macOS clipboard hotkey toggle + inline edit (Esc/Cmd+Return) + multi-select merge & batch delete.
+        history.clearAll()
+        try await until("clearing rich clipboard fixtures before edit/merge smoke") {
+            history.items.isEmpty && app.commands.clipboardRows.isEmpty
+        }
+        try write("alpha clip")
+        history.poll()
+        try write("beta clip")
+        history.poll()
+        try await until("two text clips loaded for edit/merge smoke") {
+            app.commands.clipboardRows.count == 2
+        }
+        app.toggleClipboardSearch()
+        try check(!app.searchPresented, "toggleClipboardSearch did not dismiss visible clipboard mode")
+        app.toggleClipboardSearch()
+        try check(app.searchPresented && app.commands.isClipboardCommand && app.commands.clipboardRows.count == 2,
+                  "toggleClipboardSearch did not summon panel directly into clipboard mode")
+        let betaClip = app.commands.clipboardRows[0]
+        let alphaClip = app.commands.clipboardRows[1]
+        app.commands.beginClipboardEdit(betaClip)
+        try check(app.commands.isEditingClipboard && app.commands.editingClipboardDraft == "beta clip",
+                  "beginClipboardEdit did not enter inline edit mode")
+        await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+        let searchFieldEditor = app.searchField.currentEditor()
+        try check(searchFieldEditor == nil || app.panel.firstResponder !== searchFieldEditor,
+                  "inline clipboard TextEditor did not take focus away from searchField")
+        // Plain Return while editing (both via panel and via searchField insertNewline guard) must NOT copy or close panel (Defect #5)
+        try key(kVK_Return, "\r", in: app, throughPanel: true)
+        try check(app.searchPresented && app.commands.isEditingClipboard,
+                  "Return while inline clipboard editing copied clip or closed launcher panel")
+        let dummyTextView = NSTextView()
+        try check(app.control(app.searchField, textView: dummyTextView, doCommandBy: #selector(NSResponder.insertNewline(_:))) &&
+                  app.searchPresented && app.commands.isEditingClipboard,
+                  "searchField insertNewline guard failed while inline clipboard editing")
+        try key(kVK_Escape, "\u{1b}", in: app, throughPanel: true)
+        try check(!app.commands.isEditingClipboard && app.searchPresented && app.commands.isClipboardCommand,
+                  "Escape during clipboard inline edit closed panel instead of cancelling edit")
+        app.commands.beginClipboardEdit(betaClip)
+        app.commands.editingClipboardDraft = "beta edited"
+        try key(kVK_Return, "\r", in: app, throughPanel: true, flags: [.command])
+        try check(!app.commands.isEditingClipboard &&
+                  history.items.first(where: { $0.id == betaClip.id })?.text == "beta edited",
+                  "Cmd+Return did not save inline clipboard edit")
+        app.commands.toggleClipboardMultiSelect()
+        app.commands.toggleClipboardSelected(alphaClip.id)
+        app.commands.toggleClipboardSelected(betaClip.id)
+        try check(app.commands.selectedClipboardTextIDs == [alphaClip.id, betaClip.id],
+                  "multi-select did not preserve selection order")
+        guard let mergedSmoke = history.mergeItems(ids: app.commands.selectedClipboardTextIDs, separator: " / ", copyMerged: true) else {
+            throw Failure("ClipboardManager.mergeItems failed in smoke")
+        }
+        try check(mergedSmoke.text == "alpha clip / beta edited" &&
+                  history.pasteboard.string(forType: .string) == "alpha clip / beta edited" &&
+                  history.pasteboard.types?.contains(ClipboardManager.internalType) == true,
+                  "mergeItems did not merge in order or write via internal pasteboard")
+        app.commands.exitClipboardMultiSelect()
+        history.removeMany(ids: [alphaClip.id, betaClip.id])
+        try await until("batch delete removed selected clips while keeping merged clip") {
+            history.items.map(\.id) == [mergedSmoke.id]
+        }
+
         history.clearAll()
         try await until("clearing rich clipboard fixtures finished") {
             history.items.isEmpty && app.commands.clipboardRows.isEmpty
@@ -3698,7 +3760,7 @@ final class LauncherSmoke {
         guard let reloadedBody = model.hits.firstIndex(where: { $0.name == "body-match.md" && $0.matched_by == "text" }) else {
             throw Failure("missing reloaded body hit")
         }
-        model.selection = model.hits[reloadedBody].path
+        model.selectRowByUser(model.hits[reloadedBody].path)
         await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
         try key(kVK_ANSI_K, "k", in: app, throughPanel: true, flags: [.command])
         try check(app.contextActions.isOpen, "Command–K did not open context actions")

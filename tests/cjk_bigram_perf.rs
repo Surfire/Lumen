@@ -652,7 +652,7 @@ fn cjk_bigram_8072_doc_seed42_ab_benchmark() {
             .prepare("INSERT INTO document(id,body,normalized) VALUES(?1,?2,?3)")
             .unwrap();
         let mut ins_fts = tx
-            .prepare("INSERT INTO content_fts(rowid,body) VALUES(?1,?2)")
+            .prepare("INSERT INTO content_fts(rowid,normalized) VALUES(?1,?2)")
             .unwrap();
 
         for i in 0..total_docs {

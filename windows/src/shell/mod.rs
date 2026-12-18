@@ -79,8 +79,8 @@ use crate::settings::{
 };
 use crate::snippets::{SnippetLibrary, expand_template_now};
 #[cfg(windows)]
-use crate::translation::stream_prompt_grounded;
-use crate::translation::{stream_prompt, validate_endpoint};
+use crate::translation::stream_prompt_grounded_with_policy;
+use crate::translation::{stream_prompt, validate_endpoint_syntax_with_policy};
 use crate::updater::{
     UpdateCheckOutcome, WindowsReleaseManifest, is_newer_version, localize_updater_error,
     localized_update_status_message, parse_release_manifest, verify_file_sha256,
@@ -205,6 +205,7 @@ pub enum HostEffect {
     ShowFloatingPreview(PreviewUiState),
     HideFloatingPreview,
     RebindHotKey(HotKeyConfig),
+    RebindClipboardHotKey(Option<HotKeyConfig>),
     SetHotKeyRecording(bool),
     SetPanelKeybindingRecording(bool),
     SyncQuickLookHook(bool),

@@ -654,6 +654,56 @@ pub(crate) fn is_wework_caches_traversal_ancestor(path: &Path) -> bool {
         .is_some_and(|parts| parts.len() == 7 && is_wework_caches_prefix(&parts))
 }
 
+/// Returns the component index in `path.components()` of the single carved-out
+/// WeWork cache segment when `path` is under:
+/// - macOS: `.../Containers/com.tencent.WeWorkMac/Data/Documents/Profiles/<NonDot>/Caches/Files[/...]` (`INV-10`)
+/// - Windows: `.../WXWork/<Account>/Cache/File[/...]`
+///
+/// Sibling folders under `Caches`/`Cache` (e.g. `OtherCache`, `Image`) and
+/// nested `cache`/`caches` directories below `Files`/`File` do NOT match and
+/// remain excluded.
+pub(crate) fn wework_carved_cache_component_index(path: &Path) -> Option<usize> {
+    let raw_parts: Vec<Option<&str>> = path
+        .components()
+        .map(|part| match part {
+            Component::Normal(seg) => seg.to_str(),
+            _ => None,
+        })
+        .collect();
+    for start in 0..raw_parts.len() {
+        if start + 8 <= raw_parts.len()
+            && let (Some(c0), Some(c1), Some(c2), Some(c3), Some(c4), Some(c5), Some(c6), Some(c7)) = (
+                raw_parts[start],
+                raw_parts[start + 1],
+                raw_parts[start + 2],
+                raw_parts[start + 3],
+                raw_parts[start + 4],
+                raw_parts[start + 5],
+                raw_parts[start + 6],
+                raw_parts[start + 7],
+            )
+            && is_wework_caches_files_tail(&[c0, c1, c2, c3, c4, c5, c6, c7])
+        {
+            return Some(start + 6);
+        }
+        if start + 4 <= raw_parts.len()
+            && let (Some(w0), Some(w1), Some(w2), Some(w3)) = (
+                raw_parts[start],
+                raw_parts[start + 1],
+                raw_parts[start + 2],
+                raw_parts[start + 3],
+            )
+            && w0.eq_ignore_ascii_case("WXWork")
+            && AppSegment::Account.matches(w1)
+            && w2.eq_ignore_ascii_case("Cache")
+            && w3.eq_ignore_ascii_case("File")
+        {
+            return Some(start + 2);
+        }
+    }
+    None
+}
+
 pub(crate) fn has_library_sensitive_tail(path: &Path) -> bool {
     if let Some(tail) = library_sensitive_tail(path) {
         if home_library_tail(path).is_some()
@@ -686,6 +736,12 @@ pub(crate) fn has_library_sensitive_tail(path: &Path) -> bool {
     false
 }
 
+fn is_wechat_container_marker(name: &str) -> bool {
+    ["com.tencent.xinwechat", "xwechat_files", "wechat files"]
+        .iter()
+        .any(|marker| name.eq_ignore_ascii_case(marker))
+}
+
 pub(crate) fn has_im_internal_segment(path: &Path) -> bool {
     let mut in_im_container = false;
     for part in path.components() {
@@ -700,6 +756,57 @@ pub(crate) fn has_im_internal_segment(path: &Path) -> bool {
                 in_im_container = true;
             }
         } else if name.eq_ignore_ascii_case("db_storage") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Gate 1 unbypassable IM content & image indexing guard.
+///
+/// Inside any `IM_CONTAINER_MARKERS` subtree, ALWAYS excludes `db_storage`,
+/// `cache`, `caches`, `temp`, `tmp`, and WeChat `Thumb`/`Thumbs` directories
+/// from content & image indexing even if the user explicitly adds the IM
+/// container root (e.g. `.../xwechat_files`) to `content_roots`, while
+/// preserving the WeWork `Caches/Files` (`INV-10`) and Windows
+/// `WXWork/<account>/Cache/File` carve-outs.
+pub(crate) fn has_im_content_internal_segment(path: &Path) -> bool {
+    let carved_idx = wework_carved_cache_component_index(path);
+    let mut in_im_container = false;
+    let mut in_wechat_container = false;
+    for (idx, part) in path.components().enumerate() {
+        let Some(name) = part.as_os_str().to_str() else {
+            continue;
+        };
+        if !in_im_container {
+            if IM_CONTAINER_MARKERS
+                .iter()
+                .any(|marker| name.eq_ignore_ascii_case(marker))
+            {
+                in_im_container = true;
+                in_wechat_container = is_wechat_container_marker(name);
+            }
+            continue;
+        }
+        if !in_wechat_container && is_wechat_container_marker(name) {
+            in_wechat_container = true;
+        }
+        if name.eq_ignore_ascii_case("db_storage") {
+            return true;
+        }
+        if Some(idx) == carved_idx {
+            continue;
+        }
+        if name.eq_ignore_ascii_case("cache")
+            || name.eq_ignore_ascii_case("caches")
+            || name.eq_ignore_ascii_case("temp")
+            || name.eq_ignore_ascii_case("tmp")
+        {
+            return true;
+        }
+        if in_wechat_container
+            && (name.eq_ignore_ascii_case("thumb") || name.eq_ignore_ascii_case("thumbs"))
+        {
             return true;
         }
     }
@@ -1270,6 +1377,41 @@ mod tests {
             match_segs("Tencent Files/10001/Msg3.0.db", WIN_DOCUMENTS_IM_PATTERNS),
             None
         );
+    }
+
+    #[test]
+    fn gate1_im_content_internal_guard_blocks_internals_and_preserves_wework_carveout() {
+        for blocked in [
+            "/Users/alice/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/wxid_1/db_storage/msg.db",
+            "/Users/alice/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/wxid_1/cache/a.png",
+            "/Users/alice/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/wxid_1/temp/a.txt",
+            "/Users/alice/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/wxid_1/tmp/a.jpg",
+            "/Users/alice/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/wxid_1/msg/attach/Thumb/t.jpg",
+            "/Users/alice/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/wxid_1/msg/attach/Thumbs/t.png",
+            "/Users/alice/Library/Containers/com.tencent.WeWorkMac/Data/Documents/Profiles/p1/Caches/OtherCache/x.png",
+            "/Users/alice/Library/Containers/com.tencent.WeWorkMac/Data/Documents/Profiles/p1/Caches/Files/cache/nested.txt",
+            "/Users/alice/Library/Containers/com.tencent.WeWorkMac/Data/Documents/Profiles/p1/Caches/Files/temp/nested.txt",
+            "/Users/alice/Documents/WXWork/16888/Cache/Image/thumb.jpg",
+            "/Users/alice/Library/Containers/com.tencent.qq/Data/Documents/cache/c.txt",
+        ] {
+            assert!(
+                has_im_content_internal_segment(Path::new(blocked)),
+                "Gate 1 missed IM internal path: {blocked}"
+            );
+        }
+        for allowed in [
+            "/Users/alice/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/wxid_1/msg/file/2026-12/contract.pdf",
+            "/Users/alice/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/wxid_1/msg/attach/2026-12/photo.png",
+            "/Users/alice/Library/Containers/com.tencent.xinWeChat/Data/Library/Application Support/com.tencent.xinWeChat/2.0b/abcd/Message/MessageTemp/chat99/File/spec.docx",
+            "/Users/alice/Library/Containers/com.tencent.WeWorkMac/Data/Documents/Profiles/p1/Caches/Files/2026-12/deck.pptx",
+            "/Users/alice/Documents/WXWork/16888/Cache/File/deck.pptx",
+            "/Users/alice/Library/Containers/com.tencent.qq/Data/Documents/notes.txt",
+        ] {
+            assert!(
+                !has_im_content_internal_segment(Path::new(allowed)),
+                "Gate 1 falsely blocked allowed IM file: {allowed}"
+            );
+        }
     }
 
     #[cfg(windows)]

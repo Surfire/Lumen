@@ -9,6 +9,7 @@ struct AgentProviderPayload: Codable, Equatable, Sendable {
     var model: String
     var api_key: String?
     var api_format: String
+    var allow_lan_http: Bool = false
 }
 
 struct AgentContextPayload: Codable, Equatable, Sendable {

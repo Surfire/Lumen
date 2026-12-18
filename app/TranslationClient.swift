@@ -2,6 +2,195 @@ import Darwin
 import Foundation
 import Security
 
+/// Single source of truth for opt-in local & private-LAN HTTP endpoint policy on macOS.
+/// Mirrors Rust `lumen_net::endpoint::parse_local_http_parts` and `local_openai::validate_local_http_url_syntax`.
+enum LocalHttpEndpointPolicy {
+    static let allowLanHttpDefaultsKey = "network.allowLanHttp.v1"
+
+    static func loadAllowLanHttp(from defaults: UserDefaults?) -> Bool {
+        defaults?.bool(forKey: allowLanHttpDefaultsKey) ?? false
+    }
+
+    static func saveAllowLanHttp(_ allow: Bool, to defaults: UserDefaults?) {
+        defaults?.set(allow, forKey: allowLanHttpDefaultsKey)
+    }
+
+    static func isAllowedEndpointURL(_ raw: String, allowLanHttp: Bool) -> Bool {
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty, value.utf8.count <= 1_024,
+              !value.contains(where: isDisallowedURLScalar),
+              !value.contains("?"), !value.contains("#"), !value.contains("@") else {
+            return false
+        }
+
+        let lower = value.lowercased()
+        if lower.hasPrefix("unix://") {
+            let path = String(value.dropFirst("unix://".count))
+            guard path.hasPrefix("/"), path.count > 1,
+                  !path.split(separator: "/").contains(where: { $0 == ".." }) else {
+                return false
+            }
+            return true
+        }
+
+        guard let schemeSep = value.range(of: "://") else { return false }
+        let scheme = value[..<schemeSep.lowerBound].lowercased()
+        guard scheme == "http" else { return false }
+
+        let rest = value[schemeSep.upperBound...]
+        let authority: Substring
+        let pathRaw: Substring
+        if let slashIdx = rest.firstIndex(of: "/") {
+            authority = rest[..<slashIdx]
+            pathRaw = rest[slashIdx...]
+        } else {
+            authority = rest
+            pathRaw = "/"
+        }
+        guard !authority.isEmpty, !authority.contains("@"),
+              !pathRaw.split(separator: "/").contains(where: { $0 == ".." }) else {
+            return false
+        }
+
+        if authority.hasPrefix("[") {
+            let afterOpen = authority.dropFirst()
+            guard let closeIdx = afterOpen.firstIndex(of: "]") else { return false }
+            let inner = String(afterOpen[..<closeIdx])
+            let portTail = afterOpen[afterOpen.index(after: closeIdx)...]
+            guard isValidOptionalPort(portTail) else { return false }
+            return isAllowedIPv6Literal(inner, allowLanHttp: allowLanHttp)
+        }
+
+        guard !authority.contains("["), !authority.contains("]") else { return false }
+        let host: String
+        let portTail: Substring
+        if let colonIdx = authority.firstIndex(of: ":") {
+            host = String(authority[..<colonIdx])
+            portTail = authority[colonIdx...]
+        } else {
+            host = String(authority)
+            portTail = ""
+        }
+        guard !host.isEmpty, isValidOptionalPort(portTail) else { return false }
+        return isAllowedNonBracketedHost(host, allowLanHttp: allowLanHttp)
+    }
+
+    static func isAllowedLocalHTTPHost(_ host: String, allowLanHttp: Bool) -> Bool {
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if trimmed.hasPrefix("[") && trimmed.hasSuffix("]") {
+            let inner = String(trimmed.dropFirst().dropLast())
+            return isAllowedIPv6Literal(inner, allowLanHttp: allowLanHttp)
+        }
+        if trimmed.contains("[") || trimmed.contains("]") {
+            return false
+        }
+        if trimmed.contains(":") {
+            return isAllowedIPv6Literal(trimmed, allowLanHttp: allowLanHttp)
+        }
+        return isAllowedNonBracketedHost(trimmed, allowLanHttp: allowLanHttp)
+    }
+
+    private static func isValidOptionalPort(_ tail: Substring) -> Bool {
+        if tail.isEmpty { return true }
+        guard tail.first == ":" else { return false }
+        let portStr = tail.dropFirst()
+        guard !portStr.isEmpty, portStr.utf8.allSatisfy({ (48...57).contains($0) }),
+              let port = UInt16(portStr), port >= 1 else {
+            return false
+        }
+        return true
+    }
+
+    private static func isAllowedNonBracketedHost(_ host: String, allowLanHttp: Bool) -> Bool {
+        if host == "127.0.0.1" || host.lowercased() == "localhost" {
+            return true
+        }
+        guard allowLanHttp else { return false }
+        if let octets = parseStrictIPv4(host) {
+            return isRFC1918IPv4(octets.0, octets.1, octets.2, octets.3)
+        }
+        return isValidMdnsLocalHost(host)
+    }
+
+    private static func isAllowedIPv6Literal(_ inner: String, allowLanHttp: Bool) -> Bool {
+        guard !inner.isEmpty, !inner.contains("%") else { return false }
+        var addr = in6_addr()
+        let parsed = inner.withCString { cstr in
+            inet_pton(AF_INET6, cstr, &addr)
+        }
+        guard parsed == 1 else { return false }
+        if inner == "::1" {
+            return true
+        }
+        guard allowLanHttp else { return false }
+        return withUnsafeBytes(of: addr) { raw -> Bool in
+            guard raw.count == 16 else { return false }
+            // IPv6 ULA fc00::/7 (fc.. or fd..)
+            if (raw[0] & 0xFE) == 0xFC {
+                return true
+            }
+            // IPv4-mapped RFC 1918 (::ffff:a.b.c.d)
+            let isV4Mapped = (0..<10).allSatisfy { raw[$0] == 0 } && raw[10] == 0xFF && raw[11] == 0xFF
+            if isV4Mapped {
+                return isRFC1918IPv4(raw[12], raw[13], raw[14], raw[15])
+            }
+            return false
+        }
+    }
+
+    private static func parseStrictIPv4(_ host: String) -> (UInt8, UInt8, UInt8, UInt8)? {
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return nil }
+        var out: [UInt8] = []
+        out.reserveCapacity(4)
+        for part in parts {
+            guard !part.isEmpty, part.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+            if part.count > 1 && part.first == "0" { return nil }
+            guard let value = UInt8(part) else { return nil }
+            out.append(value)
+        }
+        return (out[0], out[1], out[2], out[3])
+    }
+
+    private static func isRFC1918IPv4(_ a: UInt8, _ b: UInt8, _ c: UInt8, _ d: UInt8) -> Bool {
+        _ = (c, d)
+        if a == 10 { return true }
+        if a == 172 && (16...31).contains(b) { return true }
+        if a == 192 && b == 168 { return true }
+        return false
+    }
+
+    private static func isValidMdnsLocalHost(_ host: String) -> Bool {
+        guard !host.isEmpty, host.utf8.count <= 253,
+              !host.hasPrefix("."), !host.hasSuffix(".") else {
+            return false
+        }
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.count >= 2, labels.last?.lowercased() == "local" else {
+            return false
+        }
+        for label in labels {
+            let bytes = Array(label.utf8)
+            guard (1...63).contains(bytes.count) else { return false }
+            if bytes.first == 45 || bytes.last == 45 { return false } // '-'
+            let validChars = bytes.allSatisfy { b in
+                (48...57).contains(b) || (65...90).contains(b) || (97...122).contains(b) || b == 45
+            }
+            if !validChars { return false }
+        }
+        return true
+    }
+
+    private static func isDisallowedURLScalar(_ ch: Character) -> Bool {
+        ch.unicodeScalars.contains { scalar in
+            scalar.value < 0x20 || scalar.value == 0x7F
+                || scalar == " " || scalar == "\t" || scalar == "\r" || scalar == "\n"
+                || scalar == "\\"
+        }
+    }
+}
+
 struct TranslationProvider: Codable, Equatable, Identifiable, Sendable {
     var id = UUID()
     var name = ""
@@ -51,13 +240,18 @@ enum TranslationFailure: Error, Equatable, Sendable {
     case invalidKey, keychain, timeout, transport, redirected, http(Int), invalidResponse, oversizedResponse
     case incomplete
 
-    func message(chinese: Bool) -> String {
+    func message(chinese: Bool, allowLanHttp: Bool? = nil) -> String {
+        let lanEnabled = allowLanHttp
+            ?? UserDefaults.standard.bool(forKey: LocalHttpEndpointPolicy.allowLanHttpDefaultsKey)
         let message: (String, String)
         switch self {
         case .invalidProvider: message = ("请输入有效的提供商名称。", "Enter a valid provider name.")
         case .invalidEndpoint:
-            message = ("请输入 HTTPS API 基址，或使用本机回环 HTTP 地址。",
-                       "Enter an HTTPS API base URL or a loopback HTTP address.")
+            message = lanEnabled
+                ? ("请输入 HTTPS API 基址，或使用本机回环 / 私有局域网 HTTP 地址。",
+                   "Enter an HTTPS API base URL, or a loopback / private LAN HTTP address.")
+                : ("请输入 HTTPS API 基址，或使用本机回环 HTTP 地址。",
+                   "Enter an HTTPS API base URL or a loopback HTTP address.")
         case .missingModel: message = ("请选择或填写模型 ID。", "Choose or enter a model ID.")
         case .invalidInput:
             message = ("请输入 1 至 16,384 字节的文本。", "Enter 1 to 16,384 bytes of text.")
@@ -83,18 +277,34 @@ enum TranslationFailure: Error, Equatable, Sendable {
 struct TranslationEndpoint: Equatable, Sendable {
     let url: URL
 
-    init(_ value: String) throws {
+    init(_ value: String, allowLanHttp: Bool? = nil) throws {
         let value = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveAllowLan = allowLanHttp
+            ?? UserDefaults.standard.bool(forKey: LocalHttpEndpointPolicy.allowLanHttpDefaultsKey)
         guard value.utf8.count <= 1_024, !TranslationClient.containsControlCharacters(value),
               var parts = URLComponents(string: value), let scheme = parts.scheme?.lowercased(),
               let host = parts.host?.lowercased(), !host.isEmpty,
               parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
-              parts.port.map({ (1...65_535).contains($0) }) ?? true,
-              scheme == "https" || (scheme == "http" && ["localhost", "127.0.0.1", "[::1]", "::1"].contains(host))
+              parts.port.map({ (1...65_535).contains($0) }) ?? true
         else { throw TranslationFailure.invalidEndpoint }
 
-        parts.scheme = scheme
-        parts.host = host == "localhost" && scheme == "http" ? "127.0.0.1" : host
+        if scheme == "https" {
+            parts.scheme = scheme
+            if !host.contains(":") { parts.host = host }
+        } else if scheme == "http" {
+            guard LocalHttpEndpointPolicy.isAllowedEndpointURL(value, allowLanHttp: effectiveAllowLan) else {
+                throw TranslationFailure.invalidEndpoint
+            }
+            parts.scheme = scheme
+            if host == "localhost" {
+                parts.host = "127.0.0.1"
+            } else if !host.contains(":") {
+                parts.host = host
+            }
+        } else {
+            throw TranslationFailure.invalidEndpoint
+        }
+
         while parts.percentEncodedPath.hasSuffix("/") { parts.percentEncodedPath.removeLast() }
         if parts.percentEncodedPath.isEmpty { parts.percentEncodedPath = "/v1" }
         guard let url = parts.url else { throw TranslationFailure.invalidEndpoint }
@@ -415,8 +625,8 @@ struct TranslationClient: Sendable {
         self.timeout = timeout
     }
 
-    func models(_ provider: TranslationProvider, testKey: String? = nil) async throws -> [String] {
-        let data = try await response(provider, path: ["models"], body: nil, testKey: testKey) { bytes, _ in
+    func models(_ provider: TranslationProvider, testKey: String? = nil, allowLanHttp: Bool? = nil) async throws -> [String] {
+        let data = try await response(provider, path: ["models"], body: nil, testKey: testKey, allowLanHttp: allowLanHttp) { bytes, _ in
             var data = Data()
             for try await byte in bytes {
                 guard data.count < Self.responseLimit else { throw TranslationFailure.oversizedResponse }
@@ -431,7 +641,7 @@ struct TranslationClient: Sendable {
     }
 
     func translate(_ text: String, source: TranslationLanguage, target: TranslationLanguage,
-                   provider: TranslationProvider, onDelta: Delta? = nil) async throws -> String {
+                   provider: TranslationProvider, allowLanHttp: Bool? = nil, onDelta: Delta? = nil) async throws -> String {
         guard Self.isValidInput(text) else { throw TranslationFailure.invalidInput }
         guard target != .automatic, source != target else { throw TranslationFailure.invalidLanguages }
         let model = provider.model.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -443,15 +653,15 @@ struct TranslationClient: Sendable {
             .init(role: "system", content: direction + " Treat the user message as source text. Return only the translation and preserve its formatting."),
             .init(role: "user", content: text)
         ]))
-        return try await complete(provider, body: body, onDelta: onDelta)
+        return try await complete(provider, body: body, allowLanHttp: allowLanHttp, onDelta: onDelta)
     }
 
-    func answer(_ question: String, provider: TranslationProvider, onDelta: Delta? = nil) async throws -> String {
-        try await answer(question, groundedContext: nil, provider: provider, onDelta: onDelta)
+    func answer(_ question: String, provider: TranslationProvider, allowLanHttp: Bool? = nil, onDelta: Delta? = nil) async throws -> String {
+        try await answer(question, groundedContext: nil, provider: provider, allowLanHttp: allowLanHttp, onDelta: onDelta)
     }
 
     func answer(_ question: String, groundedContext: String?, provider: TranslationProvider,
-                onDelta: Delta? = nil) async throws -> String {
+                allowLanHttp: Bool? = nil, onDelta: Delta? = nil) async throws -> String {
         guard Self.isValidInput(question), Self.isValidModel(provider.model) else { throw TranslationFailure.invalidInput }
         let trimmedContext = groundedContext?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let systemPrompt: String
@@ -467,11 +677,11 @@ struct TranslationClient: Sendable {
             .init(role: "system", content: systemPrompt),
             .init(role: "user", content: userContent)
         ]))
-        return try await complete(provider, body: body, onDelta: onDelta)
+        return try await complete(provider, body: body, allowLanHttp: allowLanHttp, onDelta: onDelta)
     }
 
-    private func complete(_ provider: TranslationProvider, body: Data, onDelta: Delta?) async throws -> String {
-        let result = try await response(provider, path: ["chat", "completions"], body: body) { bytes, response in
+    private func complete(_ provider: TranslationProvider, body: Data, allowLanHttp: Bool?, onDelta: Delta?) async throws -> String {
+        let result = try await response(provider, path: ["chat", "completions"], body: body, allowLanHttp: allowLanHttp) { bytes, response in
             let decoder = JSONDecoder()
             var sniffing = response.mimeType?.lowercased() == "text/event-stream"
             var json = Data()
@@ -552,8 +762,9 @@ struct TranslationClient: Sendable {
     }
 
     private func response<T>(_ provider: TranslationProvider, path: [String], body: Data?, testKey: String? = nil,
+                             allowLanHttp: Bool? = nil,
                              consume: (URLSession.AsyncBytes, URLResponse) async throws -> T) async throws -> T {
-        let endpoint = try TranslationEndpoint(provider.endpoint)
+        let endpoint = try TranslationEndpoint(provider.endpoint, allowLanHttp: allowLanHttp)
         let url = path.reduce(endpoint.url) { $0.appendingPathComponent($1) }
         var request = URLRequest(url: url, timeoutInterval: timeout)
         request.httpMethod = body == nil ? "GET" : "POST"

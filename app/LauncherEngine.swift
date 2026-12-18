@@ -454,10 +454,17 @@ final class LauncherEngine {
     private var nextID: UInt64 = 0
     private(set) var checksCachedHitAccess = false
     private(set) var textEmbeddingBackend = TextEmbeddingBackendConfig()
+    private(set) var allowLanHttp = false
 
     func setTextEmbeddingBackend(_ config: TextEmbeddingBackendConfig) {
         guard textEmbeddingBackend != config else { return }
         textEmbeddingBackend = config
+        closeSemantic()
+    }
+
+    func setAllowLanHttp(_ enabled: Bool) {
+        guard allowLanHttp != enabled else { return }
+        allowLanHttp = enabled
         closeSemantic()
     }
 
@@ -618,12 +625,15 @@ final class LauncherEngine {
             nextID &+= 1
             let openAIURL: String?
             let openAIModel: String?
-            if includeLocalOpenAI && textEmbeddingBackend.isValidLocalOpenAI {
+            let effectiveAllowLan: Bool?
+            if includeLocalOpenAI && textEmbeddingBackend.isValidLocalOpenAI(allowLanHttp: allowLanHttp) {
                 openAIURL = textEmbeddingBackend.trimmedBaseURL
                 openAIModel = textEmbeddingBackend.trimmedModel
+                effectiveAllowLan = allowLanHttp ? true : nil
             } else {
                 openAIURL = nil
                 openAIModel = nil
+                effectiveAllowLan = nil
             }
             core.status(
                 SearchRequest(
@@ -631,7 +641,8 @@ final class LauncherEngine {
                     op: "status",
                     include_scope: includeScope,
                     openai_url: openAIURL,
-                    openai_model: openAIModel
+                    openai_model: openAIModel,
+                    allow_lan_http: effectiveAllowLan
                 ),
                 complete: complete
             )
@@ -818,7 +829,7 @@ final class LauncherEngine {
     func modelStatusArguments(verify: Bool) -> [String] {
         var args = ["model-status"]
         if textEmbeddingBackend.mode == .localOpenAI {
-            args += textEmbeddingBackend.openAICliArguments
+            args += textEmbeddingBackend.openAICliArguments(allowLanHttp: allowLanHttp)
             if verify { args.append("--verify") }
             return args
         }
@@ -837,7 +848,7 @@ final class LauncherEngine {
     func embedArguments(stream: Bool, max: Int = 32) -> [String] {
         var args = ["embed"]
         if textEmbeddingBackend.mode == .localOpenAI {
-            args += textEmbeddingBackend.openAICliArguments
+            args += textEmbeddingBackend.openAICliArguments(allowLanHttp: allowLanHttp)
             if stream { args.append("--stream") }
             args += ["--max", "\(max)"]
             return args
@@ -850,19 +861,19 @@ final class LauncherEngine {
 
     func semanticServeArguments() -> [String] {
         // Always pass gemmaOptions so image recall in semantic-serve keeps using built-in Gemma 2.
-        ["semantic-serve"] + textEmbeddingBackend.openAICliArguments + gemmaOptions
+        ["semantic-serve"] + textEmbeddingBackend.openAICliArguments(allowLanHttp: allowLanHttp) + gemmaOptions
     }
 
     func statusArguments(includeScope: Bool, includeLocalOpenAI: Bool = true) -> [String] {
         var args = includeScope ? ["status", "--include-scope"] : ["status"]
         if includeLocalOpenAI {
-            args += textEmbeddingBackend.openAICliArguments
+            args += textEmbeddingBackend.openAICliArguments(allowLanHttp: allowLanHttp)
         }
         return args
     }
 
     func diagnoseArguments(path: String) -> [String] {
-        ["diagnose"] + textEmbeddingBackend.openAICliArguments + ["--", path]
+        ["diagnose"] + textEmbeddingBackend.openAICliArguments(allowLanHttp: allowLanHttp) + ["--", path]
     }
 
     func imageIndexArguments(projector: URL, after: String? = nil, stream: Bool, max: Int = 16) -> [String] {
@@ -907,14 +918,15 @@ final class LauncherEngine {
     func diagnose(path: String, complete: @escaping @MainActor (EngineResponse) -> Void) -> Process? {
         if usesCoreLibrary {
             nextID &+= 1
-            let validOpenAI = textEmbeddingBackend.isValidLocalOpenAI
+            let validOpenAI = textEmbeddingBackend.isValidLocalOpenAI(allowLanHttp: allowLanHttp)
             enqueueCoreRPC(
                 RpcRequest(
                     id: nextID,
                     op: "diagnose",
                     path: path,
                     openai_url: validOpenAI ? textEmbeddingBackend.trimmedBaseURL : nil,
-                    openai_model: validOpenAI ? textEmbeddingBackend.trimmedModel : nil
+                    openai_model: validOpenAI ? textEmbeddingBackend.trimmedModel : nil,
+                    allow_lan_http: (validOpenAI && allowLanHttp) ? true : nil
                 ),
                 requiresDatabase: true,
                 complete: complete
@@ -925,17 +937,31 @@ final class LauncherEngine {
     }
 
     @discardableResult
-    func fetchOpenAIModels(url: String, complete: @escaping @MainActor (EngineResponse) -> Void) -> Process? {
+    func fetchOpenAIModels(
+        url: String,
+        allowLanHttp overrideAllowLan: Bool? = nil,
+        complete: @escaping @MainActor (EngineResponse) -> Void
+    ) -> Process? {
+        let effectiveAllowLan = overrideAllowLan ?? allowLanHttp
         if usesCoreLibrary {
             nextID &+= 1
             enqueueCoreRPC(
-                RpcRequest(id: nextID, op: "openai_models", url: url),
+                RpcRequest(
+                    id: nextID,
+                    op: "openai_models",
+                    allow_lan_http: effectiveAllowLan ? true : nil,
+                    url: url
+                ),
                 requiresDatabase: false,
                 complete: complete
             )
             return nil
         }
-        return run(["openai-models", "--url", url], priority: .userInitiated, complete: complete)
+        var args = ["openai-models", "--url", url]
+        if effectiveAllowLan {
+            args.append("--allow-lan-http")
+        }
+        return run(args, priority: .userInitiated, complete: complete)
     }
 
     @discardableResult
@@ -1020,15 +1046,17 @@ final class LauncherEngine {
                 gemmaHome: gemmaHome,
                 openAIURL: nil,
                 openAIModel: nil,
+                allowLanHttp: false,
                 projector: projector
             )
         }
-        let validOpenAI = textEmbeddingBackend.isValidLocalOpenAI
+        let validOpenAI = textEmbeddingBackend.isValidLocalOpenAI(allowLanHttp: allowLanHttp)
         return SemanticHandleConfig(
             database: database,
             gemmaHome: gemmaHome,
             openAIURL: validOpenAI ? textEmbeddingBackend.trimmedBaseURL : nil,
             openAIModel: validOpenAI ? textEmbeddingBackend.trimmedModel : nil,
+            allowLanHttp: validOpenAI && allowLanHttp,
             projector: nil
         )
     }
@@ -1197,6 +1225,7 @@ struct SearchRequest: Encodable {
     var include_scope: Bool? = nil
     var openai_url: String? = nil
     var openai_model: String? = nil
+    var allow_lan_http: Bool? = nil
     var path: String? = nil
     var snippet: String? = nil
     var max_chars: Int? = nil
@@ -1210,6 +1239,7 @@ private struct RpcRequest: Encodable {
     var path: String? = nil
     var openai_url: String? = nil
     var openai_model: String? = nil
+    var allow_lan_http: Bool? = nil
     var url: String? = nil
     var query: String? = nil
     var scope_dir: String? = nil
@@ -1364,8 +1394,8 @@ final class CoreSearchWorker: @unchecked Sendable {
     private var handle: OpaquePointer?
     private var binBuffer: [UInt8] = [UInt8](repeating: 0, count: CoreSearchWorker.initialBinBufferCapacity)
 
-    init(label: String, database: URL, root: URL?, withNameIndex: Bool = true) {
-        self.queue = DispatchQueue(label: label, qos: .userInitiated)
+    init(label: String, database: URL, root: URL?, withNameIndex: Bool = true, qos: DispatchQoS = .userInitiated) {
+        self.queue = DispatchQueue(label: label, qos: qos)
         self.database = database
         self.root = root
         self.withNameIndex = withNameIndex
@@ -1613,8 +1643,8 @@ final class CoreSearchLane {
     private var queued: [Pending] = []
     var isBusy: Bool { active != nil }
 
-    init(label: String, database: URL, root: URL?, withNameIndex: Bool = true) {
-        worker = CoreSearchWorker(label: label, database: database, root: root, withNameIndex: withNameIndex)
+    init(label: String, database: URL, root: URL?, withNameIndex: Bool = true, qos: DispatchQoS = .userInitiated) {
+        worker = CoreSearchWorker(label: label, database: database, root: root, withNameIndex: withNameIndex, qos: qos)
     }
 
     func warm() { worker.queue.async { [worker] in _ = worker.open() } }
@@ -1642,6 +1672,7 @@ final class CoreSearchLane {
                 return existing.include_scope == request.include_scope
                     && existing.openai_url == request.openai_url
                     && existing.openai_model == request.openai_model
+                    && existing.allow_lan_http == request.allow_lan_http
             }
             return false
         }), case .status(_, let callbacks) = queued[index].job {
@@ -1752,6 +1783,7 @@ final class CoreSearchLane {
 final class CoreSearchConnection {
     let nameLane: CoreSearchLane
     let textLane: CoreSearchLane
+    let statusLane: CoreSearchLane
 
     var isNameBusy: Bool { nameLane.isBusy }
     var isBusy: Bool { nameLane.isBusy || textLane.isBusy }
@@ -1759,6 +1791,7 @@ final class CoreSearchConnection {
     init(database: URL, root: URL?) {
         nameLane = CoreSearchLane(label: "lumen.core.name", database: database, root: root, withNameIndex: true)
         textLane = CoreSearchLane(label: "lumen.core.text", database: database, root: root, withNameIndex: false)
+        statusLane = CoreSearchLane(label: "lumen.core.status", database: database, root: root, withNameIndex: false, qos: .utility)
     }
 
     func warm() { nameLane.warm() }
@@ -1769,7 +1802,7 @@ final class CoreSearchConnection {
     }
 
     func status(_ request: SearchRequest, complete: @escaping @MainActor (EngineResponse) -> Void) {
-        textLane.enqueueStatus(request, complete: complete)
+        statusLane.enqueueStatus(request, complete: complete)
     }
 
     func excerpt(_ request: SearchRequest, complete: @escaping @MainActor (String?) -> Void) {
@@ -1784,6 +1817,7 @@ final class CoreSearchConnection {
     func close() {
         nameLane.close()
         textLane.close()
+        statusLane.close()
     }
 }
 
@@ -1792,6 +1826,7 @@ struct SemanticHandleConfig: Equatable {
     let gemmaHome: URL?
     let openAIURL: String?
     let openAIModel: String?
+    let allowLanHttp: Bool
     let projector: URL?
 }
 
@@ -1817,12 +1852,14 @@ final class CoreSemanticWorker: @unchecked Sendable {
             let gemma_home: String?
             let openai_url: String?
             let openai_model: String?
+            let allow_lan_http: Bool?
             let projector: String?
         }
         let payload = ConfigPayload(
             gemma_home: config.gemmaHome?.path,
             openai_url: config.openAIURL,
             openai_model: config.openAIModel,
+            allow_lan_http: config.allowLanHttp ? true : nil,
             projector: config.projector?.path
         )
         guard var bytes = try? JSONEncoder().encode(payload) else { return nil }

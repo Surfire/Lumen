@@ -1170,5 +1170,19 @@
   "agent.process_thinking_and_tools": "思考と実行プロセス · {count} ステップ",
   "agent.process_tools_only": "実行プロセス · {count} ステップ",
   "agent.process_thinking_only": "思考プロセス",
-  "agent.backup_available": "バックアップあり"
+  "agent.backup_available": "バックアップあり",
+  "settings.battery.paused_notice": "バッテリー駆動中のため AI インデックス作成を一時停止しています",
+  "settings.battery.continue_button": "バッテリー駆動のまま続行",
+  "settings.battery.continuing_notice": "バッテリー駆動で AI インデックス作成を続行中（省電力モード）",
+  "settings.network.allow_lan_http_title": "LAN / プライベートネットワークの HTTP を許可",
+  "settings.network.allow_lan_http_desc": "プライベート LAN IP（RFC 1918、IPv6 ULA）または *.local mDNS ホスト上のローカル AI・埋め込みサーバーへの平文 http:// 接続を許可します。パブリック IP とクラウドメタデータは引き続きブロックされます。",
+  "settings.hotkey.double_tap_label": "修飾キーのダブルタップ起動",
+  "settings.hotkey.double_tap_none": "標準ショートカット",
+  "settings.hotkey.double_tap_ctrl": "Ctrl 2回押し",
+  "settings.hotkey.double_tap_alt": "Alt 2回押し",
+  "settings.hotkey.double_tap_option": "Option 2回押し",
+  "settings.hotkey.double_tap_shift": "Shift 2回押し",
+  "settings.hotkey.double_tap_cmd": "Command 2回押し",
+  "settings.hotkey.double_tap_win": "Win 2回押し",
+  "settings.hotkey.double_tap_accessibility_hint": "アクセシビリティ権限を許可すると、ダブルタップ検出中に Ctrl+C / Cmd+C などのグローバルショートカットを確実に除外できます。"
 }

@@ -1170,5 +1170,19 @@
   "agent.process_thinking_and_tools": "사고 및 실행 과정 · {count}단계",
   "agent.process_tools_only": "실행 과정 · {count}단계",
   "agent.process_thinking_only": "사고 과정",
-  "agent.backup_available": "백업됨"
+  "agent.backup_available": "백업됨",
+  "settings.battery.paused_notice": "배터리 사용 중 AI 인덱싱이 일시 중지되었습니다",
+  "settings.battery.continue_button": "배터리에서 계속",
+  "settings.battery.continuing_notice": "배터리에서 AI 인덱싱을 계속하는 중 (절전 모드)",
+  "settings.network.allow_lan_http_title": "LAN / 사설 네트워크 HTTP 허용",
+  "settings.network.allow_lan_http_desc": "사설 LAN IP(RFC 1918, IPv6 ULA) 또는 *.local mDNS 호스트의 로컬 AI 및 임베딩 서버에 평문 http:// 연결을 허용합니다. 공인 IP와 클라우드 메타데이터 주소는 계속 차단됩니다.",
+  "settings.hotkey.double_tap_label": "보조 키 두 번 누르기",
+  "settings.hotkey.double_tap_none": "표준 단축키",
+  "settings.hotkey.double_tap_ctrl": "Ctrl 두 번",
+  "settings.hotkey.double_tap_alt": "Alt 두 번",
+  "settings.hotkey.double_tap_option": "Option 두 번",
+  "settings.hotkey.double_tap_shift": "Shift 두 번",
+  "settings.hotkey.double_tap_cmd": "Command 두 번",
+  "settings.hotkey.double_tap_win": "Win 두 번",
+  "settings.hotkey.double_tap_accessibility_hint": "손쉬운 사용 권한을 허용하면 두 번 누르기 감지 중 Ctrl+C / Cmd+C 같은 전역 단축키를 안정적으로 제외할 수 있습니다."
 }

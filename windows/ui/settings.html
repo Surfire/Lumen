@@ -111,6 +111,18 @@
                   </div>
                 </div>
               </div>
+              <div class="well">
+                <div class="hotkey-row">
+                  <span id="hotkey-double-tap-label" class="row-label">Double-Tap Trigger</span>
+                  <div id="hotkey-double-tap-chips" class="segmented" role="group" aria-label="Double-Tap Trigger">
+                    <button type="button" class="seg-btn is-active" data-double-tap="">Standard shortcut</button>
+                    <button type="button" class="seg-btn" data-double-tap="Double+Ctrl">Double-Ctrl</button>
+                    <button type="button" class="seg-btn" data-double-tap="Double+Alt">Double-Alt</button>
+                    <button type="button" class="seg-btn" data-double-tap="Double+Shift">Double-Shift</button>
+                    <button type="button" class="seg-btn" data-double-tap="Double+Win">Double-Win</button>
+                  </div>
+                </div>
+              </div>
               <div id="hotkey-conflict-banner" class="alert-banner alert-warn" hidden></div>
               <p id="hotkey-help-note" class="note" data-i18n-zh="点击「录制…」后可单按左/右 Win 键（不影响 Win+E / Win+D / Win+Shift+S 等系统组合键），或按下带 Ctrl / Alt / Shift / Win 的组合键，按 Esc 取消录制。" data-i18n-en="Click Record…, then tap Left/Right Win alone (preserves Win+E, Win+D, Win+Shift+S, etc.) or press a combo with Ctrl / Alt / Shift / Win (Esc cancels).">点击「录制…」后可单按左/右 Win 键（不影响 Win+E / Win+D / Win+Shift+S 等系统组合键），或按下带 Ctrl / Alt / Shift / Win 的组合键，按 Esc 取消录制。</p>
               <div class="hairline"></div>
@@ -247,6 +259,23 @@
                   </label>
                 </div>
                 <div class="hairline"></div>
+                <div class="clipboard-hotkey-block">
+                  <div class="row-between">
+                    <div>
+                      <div class="row-label" data-i18n-zh="剪贴板快捷键" data-i18n-en="Clipboard Hotkey">剪贴板快捷键</div>
+                      <div class="row-sub" data-i18n-zh="按下后直接呼出或收起剪贴板历史；未设置则不注册全局快捷键。" data-i18n-en="Toggle Clipboard History directly from anywhere; leave unset to disable.">按下后直接呼出或收起剪贴板历史；未设置则不注册全局快捷键。</div>
+                    </div>
+                    <div class="hotkey-row">
+                      <div id="clipboard-hotkey-keycaps" class="keycaps" tabindex="0"></div>
+                      <div class="hotkey-actions">
+                        <button id="clipboard-hotkey-record-btn" class="btn btn-secondary" type="button" data-i18n-zh="录制…" data-i18n-en="Record…">录制…</button>
+                        <button id="clipboard-hotkey-clear-btn" class="btn btn-secondary" type="button" data-i18n-zh="清除" data-i18n-en="Clear">清除</button>
+                      </div>
+                    </div>
+                  </div>
+                  <div id="clipboard-hotkey-conflict-banner" class="alert-banner alert-warn" hidden></div>
+                </div>
+                <div class="hairline"></div>
                 <div class="row-between">
                   <div>
                     <div class="row-label" data-i18n-zh="保留条数上限" data-i18n-en="Retention Limit">保留条数上限</div>
@@ -352,7 +381,16 @@
               <div id="index-pipeline-progress" class="well pipeline-well" hidden>
                 <div class="row-between">
                   <span class="well-kicker" data-i18n-zh="实时索引管线" data-i18n-en="LIVE INDEXING PIPELINE">实时索引管线</span>
-                  <button id="index-pause-resume-btn" class="btn btn-secondary btn-sm" type="button" data-i18n-zh="暂停索引" data-i18n-en="Pause Indexing">暂停索引</button>
+                  <div class="btn-row">
+                    <span id="index-battery-override-badge" class="badge badge-warn" hidden></span>
+                    <button id="index-pause-resume-btn" class="btn btn-secondary btn-sm" type="button" data-i18n-zh="暂停索引" data-i18n-en="Pause Indexing">暂停索引</button>
+                  </div>
+                </div>
+                <div id="index-battery-banner" class="advice-banner advice-banner--warn" role="status" hidden>
+                  <div class="row-between">
+                    <span id="index-battery-banner-text"></span>
+                    <button id="index-battery-continue-btn" class="btn btn-secondary btn-sm" type="button"></button>
+                  </div>
                 </div>
                 <div id="pipeline-scan-row" class="pipeline-row" hidden>
                   <div class="row-between">
@@ -656,6 +694,19 @@
               <div class="btn-row">
                 <button id="gemma-download-btn" class="btn btn-primary" type="button" data-i18n="gemma.one_click_setup">一键下载并配置</button>
                 <button id="gemma-index-btn" class="btn btn-secondary" type="button" data-i18n-zh="验证并建立索引" data-i18n-en="Verify &amp; Index">验证并建立索引</button>
+              </div>
+
+              <div class="well">
+                <div class="row-between">
+                  <div>
+                    <label id="allow-lan-http-title" for="allow-lan-http-toggle" class="row-label">Allow LAN / Private-Network HTTP</label>
+                    <div id="allow-lan-http-desc" class="row-sub">Allow plaintext HTTP endpoints on private LANs (RFC 1918, IPv6 ULA, or .local) for local AI and embeddings. Loopback-only by default.</div>
+                  </div>
+                  <label class="switch">
+                    <input id="allow-lan-http-toggle" type="checkbox" />
+                    <span class="switch-slider"></span>
+                  </label>
+                </div>
               </div>
 
               <details id="local-openai-disclosure" class="disclosure">

@@ -231,6 +231,109 @@ final class ClipboardManager: ObservableObject {
         }
     }
 
+    @discardableResult
+    func updateText(id: Int64, text: String) -> Bool {
+        let store = self.store
+        let needsFullLoad = !self.loaded || self.failed
+        let outcome: Result<(result: ClipboardStore.UpsertResult?, reloaded: [ClipboardItem]?), Error> = storeQueue.sync {
+            Result {
+                let updated = try store.updateTextReturningEvicted(id: id, text: text)
+                let records = (updated != nil && needsFullLoad) ? try store.items() : nil
+                return (updated, records)
+            }
+        }
+        switch outcome {
+        case .success(let value):
+            guard let updated = value.result else { return false }
+            if let records = value.reloaded {
+                if items != records { items = records }
+            } else {
+                var next = items
+                if !updated.evictedIDs.isEmpty {
+                    next.removeAll { updated.evictedIDs.contains($0.id) }
+                }
+                if let idx = next.firstIndex(where: { $0.id == updated.item.id }) {
+                    next[idx] = updated.item
+                } else {
+                    next.insert(updated.item, at: 0)
+                }
+                if next != items { items = next }
+            }
+            evictThumbnails(ids: updated.evictedIDs)
+            if failed { failed = false }
+            loaded = true
+            return true
+        case .failure:
+            failed = true
+            return false
+        }
+    }
+
+    @discardableResult
+    func mergeItems(ids: [Int64], separator: String, copyMerged: Bool = true) -> ClipboardItem? {
+        let store = self.store
+        let needsFullLoad = !self.loaded || self.failed
+        let outcome: Result<(result: ClipboardStore.UpsertResult?, reloaded: [ClipboardItem]?), Error> = storeQueue.sync {
+            Result {
+                let merged = try store.mergeTextsReturningEvicted(ids: ids, separator: separator)
+                let records = (merged != nil && needsFullLoad) ? try store.items() : nil
+                return (merged, records)
+            }
+        }
+        switch outcome {
+        case .success(let value):
+            guard let merged = value.result else { return nil }
+            if copyMerged, let mergedText = merged.item.text {
+                _ = Self.writeInternalString(mergedText, to: pasteboard)
+            }
+            if let records = value.reloaded {
+                if items != records { items = records }
+            } else {
+                var next = items
+                next.removeAll { $0.id == merged.item.id || merged.evictedIDs.contains($0.id) }
+                next.insert(merged.item, at: 0)
+                if next != items { items = next }
+            }
+            evictThumbnails(ids: merged.evictedIDs)
+            if failed { failed = false }
+            loaded = true
+            return merged.item
+        case .failure:
+            failed = true
+            return nil
+        }
+    }
+
+    func removeMany(ids: [Int64]) {
+        var seen = Set<Int64>()
+        let uniqueIDs = ids.filter { seen.insert($0).inserted }
+        guard !uniqueIDs.isEmpty else { return }
+        let store = self.store
+        let expectedGeneration = self.clearGeneration
+        let needsFullLoad = !self.loaded || self.failed
+        performStoreWork({ () throws -> (deleted: [Int64], reloaded: [ClipboardItem]?) in
+            let deleted = try store.removeMany(ids: uniqueIDs)
+            let records = needsFullLoad ? try store.items() : nil
+            return (deleted, records)
+        }) { manager, result in
+            guard manager.clearGeneration == expectedGeneration else { return }
+            switch result {
+            case .success(let payload):
+                let deletedSet = Set(payload.deleted)
+                if let records = payload.reloaded {
+                    if manager.items != records { manager.items = records }
+                } else if !deletedSet.isEmpty {
+                    manager.items.removeAll { deletedSet.contains($0.id) }
+                }
+                manager.evictThumbnails(ids: deletedSet)
+                if manager.failed { manager.failed = false }
+                manager.loaded = true
+            case .failure:
+                manager.failed = true
+            }
+        }
+    }
+
     func remove(id: Int64) {
         let store = self.store
         let expectedGeneration = self.clearGeneration

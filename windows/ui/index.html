@@ -131,6 +131,24 @@
       </div>
     </div>
 
+    <!-- Clipboard Multi-Select Batch Action Bar -->
+    <div id="clipboard-multi-bar" class="clipboard-multi-bar" hidden>
+      <div class="clipboard-multi-lead">
+        <span id="clipboard-multi-count" class="clipboard-multi-count"></span>
+      </div>
+      <div class="clipboard-multi-actions">
+        <select id="clipboard-merge-sep" class="panel-select clipboard-merge-sep" aria-label="合并分隔符" data-aria-zh="合并分隔符" data-aria-en="Merge Separator">
+          <option value="&#10;">换行 (\n)</option>
+          <option value="&#10;&#10;">空行 (\n\n)</option>
+          <option value=" ">空格</option>
+          <option value=", ">逗号 (, )</option>
+        </select>
+        <button id="clipboard-merge-btn" class="panel-btn panel-btn--primary" type="button" disabled>合并并复制</button>
+        <button id="clipboard-delete-many-btn" class="panel-btn panel-btn--danger" type="button" disabled>删除所选</button>
+        <button id="clipboard-multi-done-btn" class="panel-btn" type="button">完成</button>
+      </div>
+    </div>
+
     <!-- Pinned Snippets Shelf -->
     <div id="pinned-snippets" class="pinned-snippets" aria-label="置顶短语" data-aria-zh="置顶短语" data-aria-en="Pinned Snippets" hidden>
       <span id="pinned-snippets-label" class="pinned-snippets-label"></span>
@@ -291,6 +309,23 @@
         </div>
         <div id="clipboard-detail-body" class="clipboard-detail-body">
           <pre id="clipboard-detail-text" class="clipboard-detail-text" hidden></pre>
+          <div id="clipboard-edit-wrap" class="clipboard-edit-wrap" hidden>
+            <textarea
+              id="clipboard-edit-textarea"
+              class="clipboard-edit-textarea"
+              spellcheck="false"
+              aria-label="编辑剪贴板文本"
+              data-aria-zh="编辑剪贴板文本"
+              data-aria-en="Edit Clipboard Text"
+            ></textarea>
+            <div class="clipboard-edit-actions">
+              <span id="clipboard-edit-hint" class="clipboard-edit-hint">Ctrl+Enter 保存 · Esc 取消</span>
+              <div class="clipboard-edit-buttons">
+                <button id="clipboard-edit-cancel-btn" class="panel-btn" type="button">取消</button>
+                <button id="clipboard-edit-save-btn" class="panel-btn panel-btn--primary" type="button">保存</button>
+              </div>
+            </div>
+          </div>
           <div id="clipboard-detail-image-wrap" class="clipboard-detail-image-wrap" hidden>
             <img id="clipboard-detail-image" class="clipboard-detail-image" alt="" />
           </div>
@@ -298,6 +333,8 @@
         </div>
         <div class="clipboard-detail-actions">
           <button id="clipboard-copy-btn" class="panel-btn panel-btn--primary" type="button">复制 (Shift+Enter)</button>
+          <button id="clipboard-edit-btn" class="panel-btn" type="button" hidden>编辑</button>
+          <button id="clipboard-select-mode-btn" class="panel-btn" type="button">多选</button>
           <button id="clipboard-preview-btn" class="panel-btn" type="button" hidden>放大预览 (Ctrl+Y)</button>
           <button id="clipboard-save-snippet-btn" class="panel-btn" type="button">存为短语…</button>
           <button id="clipboard-pin-btn" class="panel-btn" type="button">置顶</button>

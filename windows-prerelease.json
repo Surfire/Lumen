@@ -1,8 +1,8 @@
 {
-    "version":  "0.12.1",
-    "build":  "410",
-    "url":  "https://github.com/Surfire/Lumen/releases/download/v0.12.1/Lumen-0.12.1-win64-setup.exe",
-    "sha256":  "79e9389b7fad9e3b02e455f5f1600b0e2ec8f3b83e469244d6d4a791176971b6",
-    "size":  6372947,
-    "notes":  "Lumen 0.12.1 for Windows"
+    "version":  "0.13.0-rc.1",
+    "build":  "411",
+    "url":  "https://github.com/Surfire/Lumen/releases/download/v0.13.0-rc.1/Lumen-0.13.0-rc.1-win64-setup.exe",
+    "sha256":  "9996d138fe9aa23c0eb1b3c448fab7e715e25f8079c4da58722c1ae4fe3abc5e",
+    "size":  6444514,
+    "notes":  "Lumen 0.13.0-rc.1 for Windows"
 }

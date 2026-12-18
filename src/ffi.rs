@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     ffi::{CStr, CString, c_char, c_void},
-    mem::{ManuallyDrop, size_of},
+    mem::{ManuallyDrop, align_of, size_of},
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     ptr,
@@ -1449,6 +1449,76 @@ pub unsafe extern "C" fn lumen_fuse_lexical_lanes_json(request_json: *const c_ch
         );
         Ok(serde_json::to_value(fused)?)
     })
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Double-Tap Modifier Hotkey State Machine C ABI (#94)
+// ---------------------------------------------------------------------------
+
+pub type LumenDoubleTapState = lumen_domain::double_tap::DoubleTapState;
+
+const LUMEN_DT_ACTION_NONE: u8 = lumen_domain::double_tap::DoubleTapAction::None as u8;
+
+const _: () = {
+    assert!(size_of::<LumenDoubleTapState>() == 64);
+    assert!(align_of::<LumenDoubleTapState>() == 8);
+    assert!(lumen_domain::double_tap::DoubleTapModifier::Control as u8 == 1);
+    assert!(lumen_domain::double_tap::DoubleTapModifier::Alt as u8 == 2);
+    assert!(lumen_domain::double_tap::DoubleTapModifier::Shift as u8 == 3);
+    assert!(lumen_domain::double_tap::DoubleTapModifier::Super as u8 == 4);
+    assert!(lumen_domain::double_tap::DoubleTapEventKind::TargetDown as u8 == 1);
+    assert!(lumen_domain::double_tap::DoubleTapEventKind::TargetUp as u8 == 2);
+    assert!(lumen_domain::double_tap::DoubleTapEventKind::Interrupt as u8 == 3);
+    assert!(lumen_domain::double_tap::DoubleTapAction::None as u8 == 0);
+    assert!(lumen_domain::double_tap::DoubleTapAction::Trigger as u8 == 1);
+};
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_double_tap_init(
+    state: *mut LumenDoubleTapState,
+    target_modifier: u8,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        if state.is_null() {
+            return false;
+        }
+        let Some(modifier) = lumen_domain::double_tap::DoubleTapModifier::from_u8(target_modifier)
+        else {
+            return false;
+        };
+        unsafe { ptr::write(state, LumenDoubleTapState::new(modifier)) };
+        true
+    }))
+    .unwrap_or(false)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_double_tap_reset(state: *mut LumenDoubleTapState) {
+    if state.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        unsafe { (&mut *state).reset() };
+    }));
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_double_tap_step(
+    state: *mut LumenDoubleTapState,
+    event_kind: u8,
+    now_ms: u64,
+    other_modifier_or_mouse_down: bool,
+) -> u8 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if state.is_null() {
+            return LUMEN_DT_ACTION_NONE;
+        }
+        let Some(event) = lumen_domain::double_tap::DoubleTapEventKind::from_u8(event_kind) else {
+            return LUMEN_DT_ACTION_NONE;
+        };
+        unsafe { (&mut *state).step(event, now_ms, other_modifier_or_mouse_down) }.as_u8()
+    }))
+    .unwrap_or(LUMEN_DT_ACTION_NONE)
 }
 
 #[derive(Deserialize)]
@@ -3414,6 +3484,147 @@ mod tests {
                     "expected forbidden URL rejected: {forbidden}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn lumen_double_tap_ffi_layout_roundtrip_and_fail_closed_guards() {
+        use lumen_domain::double_tap::{
+            DoubleTapAction, DoubleTapEventKind, DoubleTapModifier, DoubleTapPhase, DoubleTapState,
+        };
+
+        const LUMEN_DT_MOD_CONTROL: u8 = 1;
+        const LUMEN_DT_MOD_ALT: u8 = 2;
+        const LUMEN_DT_MOD_SHIFT: u8 = 3;
+        const LUMEN_DT_MOD_SUPER: u8 = 4;
+        const LUMEN_DT_EVENT_TARGET_DOWN: u8 = 1;
+        const LUMEN_DT_EVENT_TARGET_UP: u8 = 2;
+        const LUMEN_DT_EVENT_INTERRUPT: u8 = 3;
+        const LUMEN_DT_ACTION_TRIGGER: u8 = 1;
+
+        assert_eq!(size_of::<DoubleTapState>(), 64);
+        assert_eq!(align_of::<DoubleTapState>(), 8);
+        assert_eq!(DoubleTapModifier::Control.as_u8(), LUMEN_DT_MOD_CONTROL);
+        assert_eq!(DoubleTapModifier::Alt.as_u8(), LUMEN_DT_MOD_ALT);
+        assert_eq!(DoubleTapModifier::Shift.as_u8(), LUMEN_DT_MOD_SHIFT);
+        assert_eq!(DoubleTapModifier::Super.as_u8(), LUMEN_DT_MOD_SUPER);
+        assert_eq!(
+            DoubleTapEventKind::TargetDown.as_u8(),
+            LUMEN_DT_EVENT_TARGET_DOWN
+        );
+        assert_eq!(
+            DoubleTapEventKind::TargetUp.as_u8(),
+            LUMEN_DT_EVENT_TARGET_UP
+        );
+        assert_eq!(
+            DoubleTapEventKind::Interrupt.as_u8(),
+            LUMEN_DT_EVENT_INTERRUPT
+        );
+        assert_eq!(DoubleTapAction::None.as_u8(), LUMEN_DT_ACTION_NONE);
+        assert_eq!(DoubleTapAction::Trigger.as_u8(), LUMEN_DT_ACTION_TRIGGER);
+
+        unsafe {
+            // NULL pointer guards fail closed without panicking.
+            assert!(!lumen_double_tap_init(
+                ptr::null_mut(),
+                LUMEN_DT_MOD_CONTROL
+            ));
+            lumen_double_tap_reset(ptr::null_mut());
+            assert_eq!(
+                lumen_double_tap_step(ptr::null_mut(), LUMEN_DT_EVENT_TARGET_DOWN, 100, false),
+                LUMEN_DT_ACTION_NONE
+            );
+
+            // Invalid modifier discriminant fails closed.
+            let mut state = std::mem::MaybeUninit::<LumenDoubleTapState>::zeroed();
+            assert!(!lumen_double_tap_init(state.as_mut_ptr(), 0));
+            assert!(!lumen_double_tap_init(state.as_mut_ptr(), 99));
+
+            // Zeroed/uninitialized target fails closed in step.
+            assert_eq!(
+                lumen_double_tap_step(state.as_mut_ptr(), LUMEN_DT_EVENT_TARGET_DOWN, 100, false),
+                LUMEN_DT_ACTION_NONE
+            );
+            assert_eq!(
+                lumen_double_tap_step(state.as_mut_ptr(), LUMEN_DT_EVENT_TARGET_UP, 140, false),
+                LUMEN_DT_ACTION_NONE
+            );
+
+            // Valid init + clean double-tap round-trip triggers on 2nd TargetUp.
+            assert!(lumen_double_tap_init(
+                state.as_mut_ptr(),
+                LUMEN_DT_MOD_SUPER
+            ));
+            let mut state = state.assume_init();
+            assert_eq!(state.target, LUMEN_DT_MOD_SUPER);
+            assert_eq!(state.current_phase(), Some(DoubleTapPhase::Idle));
+
+            assert_eq!(
+                lumen_double_tap_step(&mut state, LUMEN_DT_EVENT_TARGET_DOWN, 1000, false),
+                LUMEN_DT_ACTION_NONE
+            );
+            assert_eq!(
+                lumen_double_tap_step(&mut state, LUMEN_DT_EVENT_TARGET_UP, 1060, false),
+                LUMEN_DT_ACTION_NONE
+            );
+            // Invalid event discriminant is ignored fail-closed.
+            assert_eq!(
+                lumen_double_tap_step(&mut state, 0, 1100, false),
+                LUMEN_DT_ACTION_NONE
+            );
+            assert_eq!(
+                lumen_double_tap_step(&mut state, 99, 1100, false),
+                LUMEN_DT_ACTION_NONE
+            );
+            assert_eq!(
+                lumen_double_tap_step(&mut state, LUMEN_DT_EVENT_TARGET_DOWN, 1180, false),
+                LUMEN_DT_ACTION_NONE
+            );
+            assert_eq!(
+                lumen_double_tap_step(&mut state, LUMEN_DT_EVENT_TARGET_UP, 1240, false),
+                LUMEN_DT_ACTION_TRIGGER
+            );
+            assert_eq!(state.has_triggered, 1);
+            assert_eq!(state.last_trigger_ms, 1240);
+
+            // Interrupt during chord (Ctrl+C -> Ctrl+V) never triggers.
+            assert!(lumen_double_tap_init(&mut state, LUMEN_DT_MOD_CONTROL));
+            assert_eq!(
+                lumen_double_tap_step(&mut state, LUMEN_DT_EVENT_TARGET_DOWN, 2000, false),
+                LUMEN_DT_ACTION_NONE
+            );
+            assert_eq!(
+                lumen_double_tap_step(&mut state, LUMEN_DT_EVENT_INTERRUPT, 2015, false),
+                LUMEN_DT_ACTION_NONE
+            );
+            assert_eq!(
+                lumen_double_tap_step(&mut state, LUMEN_DT_EVENT_TARGET_UP, 2040, false),
+                LUMEN_DT_ACTION_NONE
+            );
+            assert_eq!(
+                lumen_double_tap_step(&mut state, LUMEN_DT_EVENT_TARGET_DOWN, 2060, false),
+                LUMEN_DT_ACTION_NONE
+            );
+            assert_eq!(
+                lumen_double_tap_step(&mut state, LUMEN_DT_EVENT_INTERRUPT, 2075, false),
+                LUMEN_DT_ACTION_NONE
+            );
+            assert_eq!(
+                lumen_double_tap_step(&mut state, LUMEN_DT_EVENT_TARGET_UP, 2100, false),
+                LUMEN_DT_ACTION_NONE
+            );
+
+            // Reset clears phase and trigger history while preserving target & timings.
+            assert_eq!(
+                lumen_double_tap_step(&mut state, LUMEN_DT_EVENT_TARGET_DOWN, 3000, false),
+                LUMEN_DT_ACTION_NONE
+            );
+            assert_eq!(state.current_phase(), Some(DoubleTapPhase::FirstDown));
+            lumen_double_tap_reset(&mut state);
+            assert_eq!(state.target, LUMEN_DT_MOD_CONTROL);
+            assert_eq!(state.current_phase(), Some(DoubleTapPhase::Idle));
+            assert_eq!(state.has_triggered, 0);
+            assert_eq!(state.last_trigger_ms, 0);
         }
     }
 }

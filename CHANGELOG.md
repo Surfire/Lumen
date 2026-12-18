@@ -1,5 +1,21 @@
 # 更新记录
 
+## 0.13.0-rc.1（build 84）
+
+- **电池功耗治理、过滤策略统一与 Schema v6 存储/状态瘦身（macOS & Windows 双端）**：
+  - **电池优先重任务节流与 E-core QoS**：核心层新增 `PowerPolicy`（`AcFull` / `BatteryConserve` / `LowPowerOrHot`），对 `embed` / `image-index` 入口施加后台 E-core 优先级并在电池模式下限流 `llama-server` 并发与拉长流式休眠；macOS 与 Windows 同步落地电池模式自动延后向量/图像/离线模型重任务（并提供单次强制覆盖与状态提示）、macOS `statusLane` 独立隔离与流式批间让出，以及 Windows 后台子进程 EcoQoS 对齐。
+  - **统一过滤策略（`src/filter_policy.rs`）与 `scope_policy_v7`**：收口扫描/索引/诊断三端过滤逻辑，确立 Gate 1 不可绕过 IM 缓存/临时/库目录保护（保留企业微信文档例外）、Gate 2A 无条件构建产物目录与带工程标记的 `target`/`build`/`dist`/`out`/`obj`/`.next`/`.nuxt`/`CACHEDIR.TAG` 过滤，以及 Gate 2B 缓存/三方依赖/超大或压缩源码文档跳过（`MAX_CODE_DOCUMENT = 256 KiB`）。
+  - **Schema v6 外置 `content_fts`、O(1) 覆盖率与分片状态缓存**：`content_fts` 迁移为外置内容表（`content='document'`）消除双倍正文存储并移除冗余 `semantic_pending` 索引；`semantic_vector_count` 接入触发器维护实现 O(1) 语义覆盖率查询，代码/日志/CSV/TSV 仅做词法索引并与语义向量解耦（`MAX_DOCUMENT_CHUNKS = 128`）；`image_embedding` 改为单次 `CROSS JOIN` 计数，`SearchSession::status` 按 4 分片缓存与按内存档位自适应只读 PRAGMA。
+- **可选局域网 / 私有网络 HTTP 端点支持（#93，macOS & Windows 双端）**：
+  - 在共享 `crates/lumen-net` 新增 `LocalHttpPolicy`（默认 `LoopbackOnly` 零行为变化），支持用户在设置页显式开启「允许局域网/私有网络 HTTP」后连接 RFC 1918 私网 IPv4、IPv6 ULA（`fc00::/7`）与合法 `*.local` mDNS 本地 AI / 嵌入服务；连接期校验全部解析 IP 均为回环或私网，仍强制拦截公网 HTTP、`0.0.0.0`、`169.254.0.0/16`、`fe80::/10`、userinfo 与重定向，同步清理 `src/agent/provider.rs` 400+ 行重复回环代码。
+  - 双端设置页统一提供单一 opt-in 开关并贯通翻译/快答、Personal Agent、本地嵌入与 CLI `--allow-lan-http`；macOS `Info.plist` 补齐 `NSAllowsLocalNetworking` 与 `NSLocalNetworkUsageDescription`，Windows WinHTTP 对私网/`.local` 自动直连绕过系统代理且保存配置零阻塞 DNS。
+- **跨平台双击修饰键全局唤起快捷键（#94，macOS & Windows 双端）**：
+  - 在共享 `crates/lumen-domain` 新增唯一纯 Rust `DoubleTapState` 状态机（64 字节 `#[repr(C)]` POD + `lumen_double_tap_*` 零分配 C FFI），内置 300ms 按压上限、350ms 间隔上限、250ms 冷却与任意非目标键/鼠标事件即时取消机制（不干扰 `Ctrl+C`/`Ctrl+V`、`Ctrl+Click`）。
+  - macOS（`双击 Ctrl/Option/Shift/Cmd` + 辅助功能权限内联提示）与 Windows（`双击 Ctrl/Alt/Shift/Win`，`WH_KEYBOARD_LL` 始终透传不吞键零卡键）设置页同步提供触发方式切换，非双击模式零全局钩子/事件监听；同步补齐 8 套语言包新增词条。
+- **Windows 并行多会话 Agent 与跨平台剪贴板热键/编辑/合并（PR #92）**：
+  - **Windows 并行多会话 Personal Agent**：支持独立会话并行运行与流式输出隔离、运行态角标及启动前失败状态清理，对齐 macOS 多会话体验。
+  - **跨平台剪贴板全局热键与批量编辑**：双端新增独立剪贴板历史全局唤起热键（含反向冲突检测、拒收/回退恢复，并禁止绑定双击修饰键）、文本条目行内编辑、多选合并与批量删除。
+
 ## 0.12.1（build 83）
 
 - **全量自定义面板快捷键、设置项实时搜索与方向键选区稳定性（PR #80）**：共享 `crates/lumen-domain` 快捷键注册表与冲突互换引擎、OS 原生冲突探测（macOS `CopySymbolicHotKeys`/`RegisterEventHotKey`、Windows `RegisterHotKey`）、双端设置侧栏实时搜索（支持中英/全拼/首字母）与 `?` 说明气泡、搜索结果方向键首尾循环与防跳转修复。

@@ -275,6 +275,9 @@ fn is_stale_io_error(err: &io::Error) -> bool {
             | io::ErrorKind::BrokenPipe
             | io::ErrorKind::ConnectionReset
             | io::ErrorKind::ConnectionAborted
+            // macOS/Darwin returns ENOTCONN (os error 57) when writing to or
+            // configuring a pooled Unix/TCP socket after the peer hung up.
+            | io::ErrorKind::NotConnected
     )
 }
 
@@ -868,4 +871,19 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 
 fn find_crlf(buf: &[u8]) -> Option<usize> {
     buf.windows(2).position(|w| w == b"\r\n")
+}
+
+#[cfg(test)]
+mod stale_tests {
+    use super::*;
+
+    #[test]
+    fn darwin_not_connected_is_treated_as_stale_pooled_socket() {
+        assert!(is_stale_io_error(&io::Error::from(
+            io::ErrorKind::NotConnected
+        )));
+        assert!(!is_stale_io_error(&io::Error::from(
+            io::ErrorKind::TimedOut
+        )));
+    }
 }

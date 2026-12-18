@@ -1135,6 +1135,9 @@ pub(crate) mod http_pool {
                 | io::ErrorKind::BrokenPipe
                 | io::ErrorKind::ConnectionReset
                 | io::ErrorKind::ConnectionAborted
+                // macOS/Darwin returns ENOTCONN (os error 57) when writing to a
+                // pooled Unix/TCP socket whose peer already closed the connection.
+                | io::ErrorKind::NotConnected
         )
     }
 
@@ -1660,6 +1663,77 @@ pub(crate) mod http_pool {
             }
             Ok(vectors) => Ok(vectors.into_iter().map(Some).collect()),
             Err(error) => Err(error),
+        }
+    }
+
+    #[cfg(test)]
+    mod stale_retry_tests {
+        use super::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FakeStream {
+            fail_write_not_connected: bool,
+            reply: Vec<u8>,
+            cursor: usize,
+        }
+
+        impl HttpStream for FakeStream {
+            fn set_read_timeout(&self, _timeout: Option<Duration>) -> io::Result<()> {
+                Ok(())
+            }
+            fn set_write_timeout(&self, _timeout: Option<Duration>) -> io::Result<()> {
+                Ok(())
+            }
+            fn read_raw(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let rem = &self.reply[self.cursor..];
+                let n = rem.len().min(buf.len());
+                buf[..n].copy_from_slice(&rem[..n]);
+                self.cursor += n;
+                Ok(n)
+            }
+            fn write_raw(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.fail_write_not_connected {
+                    return Err(io::Error::from(io::ErrorKind::NotConnected));
+                }
+                Ok(buf.len())
+            }
+        }
+
+        #[test]
+        fn send_request_retries_fresh_socket_on_darwin_not_connected() {
+            let pool = HttpPool::new(2);
+            pool.put(FakeStream {
+                fail_write_not_connected: true,
+                reply: Vec::new(),
+                cursor: 0,
+            });
+            let connects = AtomicUsize::new(0);
+            let limits = ResponseLimits {
+                label: "test",
+                max_headers: 4096,
+                max_body: 4096,
+                max_chunk_line: 128,
+                max_trailers: 128,
+                reject_redirects: true,
+            };
+            let (status, body) = send_request(
+                &pool,
+                |_| {
+                    connects.fetch_add(1, Ordering::SeqCst);
+                    Ok(FakeStream {
+                        fail_write_not_connected: false,
+                        reply: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+                        cursor: 0,
+                    })
+                },
+                b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                Instant::now() + Duration::from_secs(5),
+                &limits,
+            )
+            .expect("pooled ENOTCONN must retry on a fresh connection");
+            assert_eq!(status, 200);
+            assert_eq!(body, b"ok");
+            assert_eq!(connects.load(Ordering::SeqCst), 1);
         }
     }
 }

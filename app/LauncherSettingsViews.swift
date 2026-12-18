@@ -1248,8 +1248,23 @@ struct LauncherSettings: View {
                         .font(.system(size: 12.5))
                 }
                 if indexStatus.powerDeferred && (embeddingResumable || imagePending) {
-                    note(model.t("低电量模式或机身偏热时已暂缓后台语义与图像索引，恢复供电或降温后将自动继续。",
-                                 "Background semantic and image indexing is paused during Low Power Mode or high thermal load and will resume automatically."))
+                    if indexStatus.isPausedForBatteryOnly {
+                        HStack(alignment: .center, spacing: 10) {
+                            note(model.tr("settings.battery.paused_notice"))
+                            Spacer(minLength: 8)
+                            Button(model.tr("settings.battery.continue_button")) {
+                                model.setAllowHeavyWorkOnBattery(true)
+                            }
+                            .buttonStyle(LumenSecondaryButtonStyle())
+                            .accessibilityIdentifier("settings.battery.continue")
+                        }
+                    } else {
+                        note(model.t("低电量模式或机身偏热时已暂缓后台语义与图像索引，恢复供电或降温后将自动继续。",
+                                     "Background semantic and image indexing is paused during Low Power Mode or high thermal load and will resume automatically."))
+                    }
+                } else if !indexStatus.powerDeferred && indexStatus.allowHeavyWorkOnBattery
+                            && (embeddingActive || images.building || embeddingResumable || imagePending) {
+                    note(model.tr("settings.battery.continuing_notice"))
                 }
                 if let notice = indexStatus.embeddingNotice {
                     NoticeView(model: model, notice: notice)

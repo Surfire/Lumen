@@ -106,6 +106,8 @@ final class IndexStatusState: ObservableObject {
     @Published var embeddingState = EmbeddingState.idle
     @Published var embeddingPaused = false
     @Published var powerDeferred = false
+    @Published var isPausedForBatteryOnly = false
+    @Published var allowHeavyWorkOnBattery = false
     @Published var embeddingBatch: EmbeddingBatch?
     @Published var embeddingNotice: LauncherNotice?
     @Published var fileDiagnosis = FileDiagnosisState.idle
@@ -266,10 +268,13 @@ final class Launcher: ObservableObject {
     var shouldDeferEmbeddingsToImages: (() -> Bool)?
     var maxEmbeddingBatchesPerTurn: (() -> Int?)?
     var onEmbeddingsTurnCompleted: (() -> Void)?
+    var onSetAllowHeavyWorkOnBattery: ((Bool) -> Void)?
     var isEmbeddingIndexingPaused: Bool {
         defaults.map { $0.bool(forKey: "gemmaIndexingPaused") } ?? indexStatus.embeddingPaused
     }
     var isPowerDeferred: Bool { indexStatus.powerDeferred }
+    var isPausedForBatteryOnly: Bool { indexStatus.isPausedForBatteryOnly }
+    var allowHeavyWorkOnBattery: Bool { indexStatus.allowHeavyWorkOnBattery }
     var indexPhase: IndexPhase { indexStatus.indexPhase }
     var indexWork: IndexWork? { indexStatus.indexWork }
     var indexReport: IndexReport? { indexStatus.indexReport }
@@ -304,6 +309,7 @@ final class Launcher: ObservableObject {
     private var stalledContentPending: Int?
     private var stalledContentAt: ContinuousClock.Instant?
     private var isOnBattery = false
+    private var isLowPowerMode = false
     private var lastBackgroundCoverageRefresh: ContinuousClock.Instant?
     private let engine: LauncherEngine
     private let defaults: UserDefaults?
@@ -2151,8 +2157,33 @@ final class Launcher: ObservableObject {
         refreshCoverage(after: .milliseconds(100))
     }
 
-    func applyPowerState(onBattery: Bool, deferHeavyWork: Bool) {
+    static let streamContentYieldBatchThreshold = 10
+
+    static func backgroundStatusRefreshInterval(
+        onBattery: Bool,
+        lowPowerMode: Bool,
+        settingsPresented: Bool
+    ) -> Duration? {
+        if settingsPresented { return .seconds(2) }
+        if lowPowerMode { return nil }
+        return onBattery ? .seconds(45) : .seconds(15)
+    }
+
+    func setAllowHeavyWorkOnBattery(_ allow: Bool) {
+        onSetAllowHeavyWorkOnBattery?(allow)
+    }
+
+    func applyPowerState(
+        onBattery: Bool,
+        lowPowerMode: Bool = false,
+        deferHeavyWork: Bool,
+        pausedForBatteryOnly: Bool = false,
+        allowHeavyWorkOnBattery: Bool = false
+    ) {
         isOnBattery = onBattery
+        isLowPowerMode = lowPowerMode
+        indexStatus.set(\.isPausedForBatteryOnly, to: pausedForBatteryOnly)
+        indexStatus.set(\.allowHeavyWorkOnBattery, to: allowHeavyWorkOnBattery)
         guard indexStatus.powerDeferred != deferHeavyWork else { return }
         indexStatus.set(\.powerDeferred, to: deferHeavyWork)
         if deferHeavyWork {
@@ -2294,9 +2325,10 @@ final class Launcher: ObservableObject {
         var batchesSeen = 0
         var noProgress = false
         var turnRollover = false
+        var contentYield = false
         writer = engine.run(arguments, onLine: { [weak self] line in
             guard let self, !self.closed, self.embeddingStreamGeneration == generation,
-                  !turnRollover,
+                  !turnRollover, !contentYield,
                   let batch = try? JSONDecoder().decode(EmbeddingBatch.self, from: line) else { return }
             lastBatch = batch
             batchesSeen += 1
@@ -2309,6 +2341,11 @@ final class Launcher: ObservableObject {
                 return
             }
             if self.embeddingState == .running {
+                if batchesSeen >= Self.streamContentYieldBatchThreshold && self.contentNeedsBatch {
+                    contentYield = true
+                    self.writer?.terminate()
+                    return
+                }
                 if let maxBatches, batchesSeen >= maxBatches, batch.has_more {
                     turnRollover = true
                     self.writer?.terminate()
@@ -2328,6 +2365,10 @@ final class Launcher: ObservableObject {
             self.writer = nil
             if noProgress || self.embeddingState == .pausing {
                 self.finishEmbeddings(.paused)
+            } else if contentYield {
+                self.automaticBuildAttempted = false
+                self.finishEmbeddings(.idle)
+                self.startContentIfReady()
             } else if turnRollover {
                 self.automaticBuildAttempted = false
                 self.finishEmbeddings(.idle)
@@ -2577,8 +2618,12 @@ final class Launcher: ObservableObject {
             } ?? .zero
             lastSettingsCoverageRefresh = .now
             refreshCoverage(after: max(.milliseconds(400), remaining))
-        } else if setupIncomplete {
-            let minGap: Duration = isOnBattery ? .seconds(5) : .seconds(2)
+        } else if setupIncomplete,
+                  let minGap = Self.backgroundStatusRefreshInterval(
+                      onBattery: isOnBattery,
+                      lowPowerMode: isLowPowerMode,
+                      settingsPresented: false
+                  ) {
             let remaining = lastBackgroundCoverageRefresh.map {
                 let elapsed = $0.duration(to: .now)
                 return elapsed >= minGap ? Duration.zero : (minGap - elapsed)

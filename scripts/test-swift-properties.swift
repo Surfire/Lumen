@@ -3631,6 +3631,233 @@ private func testAgentStoreSessionActivityIndicators() throws {
     try propCheck(store.runningSessionIDs.isEmpty && store.pendingApprovalSessionIDs.isEmpty, "shutdown must clear all indicator sets")
 }
 
+@MainActor
+private func testBatteryDeferralStatusLaneAndStreamYield() async throws {
+    // 1. PowerStateMonitor.shouldDeferHeavyWork & single-session battery override + AC auto-reset
+    try propCheck(!PowerStateMonitor.shouldDeferHeavyWork(onBattery: false, lowPowerMode: false, thermalState: .nominal),
+                  "AC nominal should not defer heavy work")
+    try propCheck(!PowerStateMonitor.shouldDeferHeavyWork(onBattery: false, lowPowerMode: false, thermalState: .fair),
+                  "AC fair should not defer heavy work")
+    try propCheck(PowerStateMonitor.shouldDeferHeavyWork(onBattery: true, lowPowerMode: false, thermalState: .nominal),
+                  "Battery without override must defer heavy work")
+    try propCheck(!PowerStateMonitor.shouldDeferHeavyWork(onBattery: true, lowPowerMode: false, thermalState: .nominal, allowHeavyOnBattery: true),
+                  "Battery with override in nominal thermal must allow heavy work")
+    try propCheck(PowerStateMonitor.shouldDeferHeavyWork(onBattery: true, lowPowerMode: true, thermalState: .nominal, allowHeavyOnBattery: true),
+                  "Low Power Mode must still defer heavy work even with battery override")
+    try propCheck(PowerStateMonitor.shouldDeferHeavyWork(onBattery: true, lowPowerMode: false, thermalState: .serious, allowHeavyOnBattery: true),
+                  "Thermal serious must still defer heavy work even with battery override")
+    try propCheck(PowerStateMonitor.shouldDeferHeavyWork(onBattery: true, lowPowerMode: false, thermalState: .critical, allowHeavyOnBattery: true),
+                  "Thermal critical must still defer heavy work even with battery override")
+    try propCheck(!PowerStateMonitor.shouldDeferHeavyWork(lowPowerMode: false, thermalState: .nominal) &&
+                  PowerStateMonitor.shouldDeferHeavyWork(lowPowerMode: true, thermalState: .nominal),
+                  "2-arg compatibility overload of shouldDeferHeavyWork regressed")
+
+    let monitor = PowerStateMonitor(observeSystem: false)
+    try propCheck(!monitor.shouldDeferHeavyBackgroundWork && !monitor.isPausedForBatteryOnly && !monitor.allowHeavyWorkOnBattery,
+                  "Synthetic PowerStateMonitor should start on AC without deferral")
+    // Setting override on AC stays false (not needed on AC)
+    monitor.setAllowHeavyWorkOnBattery(true)
+    try propCheck(!monitor.allowHeavyWorkOnBattery, "allowHeavyWorkOnBattery should not arm on AC")
+
+    // Transition to battery -> paused for battery only
+    monitor.applySyntheticState(onBattery: true, lowPowerMode: false, thermalState: .nominal)
+    try propCheck(monitor.shouldDeferHeavyBackgroundWork && monitor.isPausedForBatteryOnly,
+                  "Battery nominal must report deferred and paused-for-battery-only")
+
+    // One-click session override on battery
+    monitor.setAllowHeavyWorkOnBattery(true)
+    try propCheck(monitor.allowHeavyWorkOnBattery && !monitor.shouldDeferHeavyBackgroundWork && !monitor.isPausedForBatteryOnly,
+                  "Battery override should resume heavy work")
+
+    // Low Power Mode & Thermal Serious never expose battery-only override
+    monitor.applySyntheticState(onBattery: true, lowPowerMode: true, thermalState: .nominal)
+    try propCheck(monitor.shouldDeferHeavyBackgroundWork && !monitor.isPausedForBatteryOnly,
+                  "Low Power Mode must defer and hide battery-only override")
+    monitor.applySyntheticState(onBattery: true, lowPowerMode: false, thermalState: .serious)
+    try propCheck(monitor.shouldDeferHeavyBackgroundWork && !monitor.isPausedForBatteryOnly,
+                  "Thermal serious must defer and hide battery-only override")
+
+    // Plugging back into AC auto-resets allowHeavyWorkOnBattery
+    monitor.applySyntheticState(onBattery: false, lowPowerMode: false, thermalState: .nominal)
+    try propCheck(!monitor.allowHeavyWorkOnBattery && !monitor.shouldDeferHeavyBackgroundWork,
+                  "Transition back to AC must auto-reset allowHeavyWorkOnBattery")
+    // Unplugging again must pause again without stale override
+    monitor.applySyntheticState(onBattery: true, lowPowerMode: false, thermalState: .nominal)
+    try propCheck(!monitor.allowHeavyWorkOnBattery && monitor.shouldDeferHeavyBackgroundWork && monitor.isPausedForBatteryOnly,
+                  "Subsequent battery session must defer again after AC reset")
+
+    // Verify all 3 battery i18n keys resolve across all 8 locales
+    let batteryKeys = [
+        "settings.battery.paused_notice",
+        "settings.battery.continue_button",
+        "settings.battery.continuing_notice",
+    ]
+    for loc in LumenLocale.allCases {
+        for key in batteryKeys {
+            let value = L10n.t(key, locale: loc)
+            try propCheck(!value.isEmpty && value != key, "Missing i18n key \(key) for locale \(loc.rawValue)")
+        }
+    }
+
+    // 2. CoreSearchConnection dedicated statusLane isolation from textLane & nameLane
+    let tmp = try makeTempDirectory("status-lane-and-yield")
+    defer { try? FileManager.default.removeItem(at: tmp) }
+    let missingDB = tmp.appendingPathComponent("missing.sqlite")
+    let conn = CoreSearchConnection(database: missingDB, root: tmp)
+    defer { conn.close() }
+    try propCheck(conn.statusLane !== conn.textLane && conn.statusLane !== conn.nameLane,
+                  "statusLane must be distinct from textLane and nameLane")
+    try propCheck(conn.statusLane.worker.queue.label == "lumen.core.status",
+                  "statusLane label mismatch: \(conn.statusLane.worker.queue.label)")
+    try propCheck(conn.statusLane.worker.queue.qos == .utility,
+                  "statusLane must run at .utility QoS, got \(conn.statusLane.worker.queue.qos)")
+    try propCheck(conn.textLane.worker.queue.label == "lumen.core.text" &&
+                  conn.nameLane.worker.queue.label == "lumen.core.name",
+                  "textLane/nameLane labels changed unexpectedly")
+
+    // Block textLane completely and verify status() still completes immediately on statusLane
+    let textBlocked = DispatchSemaphore(value: 0)
+    let releaseText = DispatchSemaphore(value: 0)
+    conn.textLane.worker.queue.async {
+        textBlocked.signal()
+        _ = releaseText.wait(timeout: .now() + .seconds(5))
+    }
+    try propCheck(textBlocked.wait(timeout: .now() + .seconds(2)) == .success,
+                  "textLane test blocker failed to engage")
+    var statusCompleted = false
+    var nameBusyDuringStatus = false
+    let statusReq = SearchRequest(id: 77, op: "status", include_scope: true)
+    conn.status(statusReq) { _ in
+        statusCompleted = true
+    }
+    nameBusyDuringStatus = conn.isNameBusy
+    let statusDeadline = ContinuousClock.now + .seconds(2)
+    while !statusCompleted && ContinuousClock.now < statusDeadline {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    releaseText.signal()
+    try propCheck(statusCompleted, "CoreSearchConnection.status blocked behind textLane")
+    try propCheck(!nameBusyDuringStatus, "statusLane must not mark isNameBusy")
+
+    // 3. Launcher background status refresh cadence (45s battery / 15s AC / skipped in LPM / 2s Settings)
+    try propCheck(Launcher.backgroundStatusRefreshInterval(onBattery: false, lowPowerMode: false, settingsPresented: false) == .seconds(15),
+                  "AC background status refresh cadence must be 15s")
+    try propCheck(Launcher.backgroundStatusRefreshInterval(onBattery: true, lowPowerMode: false, settingsPresented: false) == .seconds(45),
+                  "Battery background status refresh cadence must be 45s")
+    try propCheck(Launcher.backgroundStatusRefreshInterval(onBattery: false, lowPowerMode: true, settingsPresented: false) == nil,
+                  "Low Power Mode AC must skip background status refresh")
+    try propCheck(Launcher.backgroundStatusRefreshInterval(onBattery: true, lowPowerMode: true, settingsPresented: false) == nil,
+                  "Low Power Mode battery must skip background status refresh")
+    try propCheck(Launcher.backgroundStatusRefreshInterval(onBattery: true, lowPowerMode: true, settingsPresented: true) == .seconds(2),
+                  "Settings open must retain 2s status refresh")
+
+    // 4. streamEmbeddings content-yield anti-starvation (yields at batch 10 after child releases lease)
+    let dbURL = tmp.appendingPathComponent("yield.sqlite")
+    try Data("stub".utf8).write(to: dbURL)
+    let fakeBin = tmp.appendingPathComponent("fake-lumen-yield.py")
+    let yieldScript = #"""
+    #!/usr/bin/python3
+    import json, signal, sys, time
+    from pathlib import Path
+
+    tmp = Path(\#(String(reflecting: tmp.path)))
+    args = sys.argv[1:]
+    cmd = None
+    for a in args:
+        if a in ("serve", "status", "watch", "model-status", "embed", "content"):
+            cmd = a
+            break
+
+    if cmd == "serve":
+        for line in sys.stdin:
+            req = json.loads(line)
+            sys.stdout.write(json.dumps({"id": req["id"], "hits": []}) + "\n")
+            sys.stdout.flush()
+    elif cmd == "status":
+        content_done = (tmp / "content-ran").exists()
+        pending_content = 0 if content_done else (3 if (tmp / "pending-content").exists() else 0)
+        print(json.dumps({
+            "items": 10, "documents": 10,
+            "scope": {"roots": [str(tmp)], "allow": [], "deny": [], "documents": True, "content_roots": [str(tmp)]},
+            "content": {"pending": pending_content, "checked": 10 - pending_content, "total": 10},
+            "gemma": {"documents_enabled": True, "embedded_chunks": 0, "skipped_chunks": 0, "pending": True, "limited": False, "chunk_limit": 1000}
+        }), flush=True)
+    elif cmd == "watch":
+        if "--help" in args:
+            print("watch --progress --cached-start", flush=True)
+        else:
+            print(json.dumps({"event": "ready"}), flush=True)
+            signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+            while True:
+                time.sleep(0.2)
+    elif cmd == "model-status":
+        print(json.dumps({"available": True, "verified": "--verify" in args}), flush=True)
+    elif cmd == "embed":
+        lease = tmp / "writer.lease"
+        lease.write_text("held")
+        emitted = 0
+        def on_term(*_):
+            (tmp / "embed-batches").write_text(str(emitted))
+            time.sleep(0.08)
+            lease.unlink(missing_ok=True)
+            (tmp / "embed-yielded").touch()
+            sys.exit(0)
+        signal.signal(signal.SIGTERM, on_term)
+        # Mark content pending once embed starts and keep streaming batches until Launcher yields at >= 10.
+        (tmp / "pending-content").touch()
+        for i in range(1, 100):
+            emitted = i
+            print(json.dumps({"new_embeddings": 1, "skipped_chunks": 0, "has_more": True}), flush=True)
+            time.sleep(0.04)
+        while True:
+            time.sleep(0.2)
+    elif cmd == "content":
+        lease_held = (tmp / "writer.lease").exists()
+        (tmp / "content-saw-lease").write_text("held" if lease_held else "free")
+        (tmp / "content-ran").touch()
+        print(json.dumps({"processed": 3, "indexed": 3, "pending": 0, "skipped": 0}), flush=True)
+    """#
+    try Data(yieldScript.utf8).write(to: fakeBin)
+    try propCheck(chmod(fakeBin.path, 0o755) == 0, "chmod fake yield script failed")
+
+    let suite = "io.github.surfire.lumen.yield.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let eng = LauncherEngine(executable: fakeBin, database: dbURL, supportsStreamingBatches: true)
+    let launcher = Launcher(engine: eng, defaults: defaults, locale: "en")
+    defer { launcher.close() }
+    launcher.start(automaticallyIndex: false)
+    let readyDeadline = ContinuousClock.now + .seconds(3)
+    while !(launcher.canSearch && launcher.canBuildEmbeddings) && ContinuousClock.now < readyDeadline {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    try propCheck(launcher.canBuildEmbeddings, "stream-yield test launcher never became ready")
+
+    // Start streaming embeddings; while running, mark content as pending in status coverage.
+    launcher.buildEmbeddings()
+    let runDeadline = ContinuousClock.now + .seconds(3)
+    while launcher.embeddingState != .running && ContinuousClock.now < runDeadline {
+        try await Task.sleep(for: .milliseconds(15))
+    }
+    // Wait until batch 5 sets pending-content and status refreshes contentCoverage (or set settings presented so coverage refreshes on batch)
+    launcher.setSettingsPresented(true)
+    let contentRanURL = tmp.appendingPathComponent("content-ran")
+    let yieldDeadline = ContinuousClock.now + .seconds(6)
+    while !FileManager.default.fileExists(atPath: contentRanURL.path) && ContinuousClock.now < yieldDeadline {
+        try await Task.sleep(for: .milliseconds(25))
+    }
+    try propCheck(FileManager.default.fileExists(atPath: tmp.appendingPathComponent("embed-yielded").path),
+                  "streamEmbeddings did not terminate to yield for pending content")
+    try propCheck(FileManager.default.fileExists(atPath: contentRanURL.path),
+                  "streamEmbeddings yield did not launch content extraction")
+    let leaseState = (try? String(contentsOf: tmp.appendingPathComponent("content-saw-lease"), encoding: .utf8)) ?? ""
+    try propCheck(leaseState == "free",
+                  "INV-82 violation: content started before embed child released writer lease (\(leaseState))")
+    let emittedBatches = Int((try? String(contentsOf: tmp.appendingPathComponent("embed-batches"), encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") ?? 0
+    try propCheck(emittedBatches >= Launcher.streamContentYieldBatchThreshold,
+                  "streamEmbeddings yielded before threshold (\(emittedBatches) < \(Launcher.streamContentYieldBatchThreshold))")
+}
+
 // MARK: - Entry Point
 
 @main
@@ -3724,6 +3951,9 @@ struct SwiftPropertyRunner {
         }
         try runSuite("AgentStore Running & Pending-Approval Sidebar Indicators") {
             try testAgentStoreSessionActivityIndicators()
+        }
+        try await runAsyncSuite("Battery-First Heavy Work Deferral, statusLane Isolation & Stream Content Yield") {
+            try await testBatteryDeferralStatusLaneAndStreamYield()
         }
 
         print("ALL SWIFT PROPERTY SUITES PASSED: suites=\(gSuitesPassed) assertions=\(gChecksPassed)")

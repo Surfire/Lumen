@@ -1170,5 +1170,8 @@
   "agent.process_thinking_and_tools": "Thought & ran {count} step(s)",
   "agent.process_tools_only": "Ran {count} step(s)",
   "agent.process_thinking_only": "Thought process",
-  "agent.backup_available": "Backup"
+  "agent.backup_available": "Backup",
+  "settings.battery.paused_notice": "Paused AI indexing on battery power",
+  "settings.battery.continue_button": "Continue on Battery",
+  "settings.battery.continuing_notice": "Continuing AI indexing on battery (energy-saving mode)"
 }

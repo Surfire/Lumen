@@ -1364,8 +1364,8 @@ final class CoreSearchWorker: @unchecked Sendable {
     private var handle: OpaquePointer?
     private var binBuffer: [UInt8] = [UInt8](repeating: 0, count: CoreSearchWorker.initialBinBufferCapacity)
 
-    init(label: String, database: URL, root: URL?, withNameIndex: Bool = true) {
-        self.queue = DispatchQueue(label: label, qos: .userInitiated)
+    init(label: String, database: URL, root: URL?, withNameIndex: Bool = true, qos: DispatchQoS = .userInitiated) {
+        self.queue = DispatchQueue(label: label, qos: qos)
         self.database = database
         self.root = root
         self.withNameIndex = withNameIndex
@@ -1613,8 +1613,8 @@ final class CoreSearchLane {
     private var queued: [Pending] = []
     var isBusy: Bool { active != nil }
 
-    init(label: String, database: URL, root: URL?, withNameIndex: Bool = true) {
-        worker = CoreSearchWorker(label: label, database: database, root: root, withNameIndex: withNameIndex)
+    init(label: String, database: URL, root: URL?, withNameIndex: Bool = true, qos: DispatchQoS = .userInitiated) {
+        worker = CoreSearchWorker(label: label, database: database, root: root, withNameIndex: withNameIndex, qos: qos)
     }
 
     func warm() { worker.queue.async { [worker] in _ = worker.open() } }
@@ -1752,6 +1752,7 @@ final class CoreSearchLane {
 final class CoreSearchConnection {
     let nameLane: CoreSearchLane
     let textLane: CoreSearchLane
+    let statusLane: CoreSearchLane
 
     var isNameBusy: Bool { nameLane.isBusy }
     var isBusy: Bool { nameLane.isBusy || textLane.isBusy }
@@ -1759,6 +1760,7 @@ final class CoreSearchConnection {
     init(database: URL, root: URL?) {
         nameLane = CoreSearchLane(label: "lumen.core.name", database: database, root: root, withNameIndex: true)
         textLane = CoreSearchLane(label: "lumen.core.text", database: database, root: root, withNameIndex: false)
+        statusLane = CoreSearchLane(label: "lumen.core.status", database: database, root: root, withNameIndex: false, qos: .utility)
     }
 
     func warm() { nameLane.warm() }
@@ -1769,7 +1771,7 @@ final class CoreSearchConnection {
     }
 
     func status(_ request: SearchRequest, complete: @escaping @MainActor (EngineResponse) -> Void) {
-        textLane.enqueueStatus(request, complete: complete)
+        statusLane.enqueueStatus(request, complete: complete)
     }
 
     func excerpt(_ request: SearchRequest, complete: @escaping @MainActor (String?) -> Void) {
@@ -1784,6 +1786,7 @@ final class CoreSearchConnection {
     func close() {
         nameLane.close()
         textLane.close()
+        statusLane.close()
     }
 }
 

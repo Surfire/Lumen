@@ -1170,5 +1170,8 @@
   "agent.process_thinking_and_tools": "思考與執行過程 · {count} 步",
   "agent.process_tools_only": "執行過程 · {count} 步",
   "agent.process_thinking_only": "思考過程",
-  "agent.backup_available": "可還原"
+  "agent.backup_available": "可還原",
+  "settings.battery.paused_notice": "使用電池時已暫停 AI 語意索引",
+  "settings.battery.continue_button": "使用電池時仍繼續",
+  "settings.battery.continuing_notice": "正在使用電池繼續 AI 索引（節能降頻模式）"
 }

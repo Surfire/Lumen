@@ -640,6 +640,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         if sharesGeneralPasteboard {
             selectionContextBridge.setExternalPollingActive(clipboard.isPollingActive)
         }
+        model.onSetAllowHeavyWorkOnBattery = { [weak self] allow in
+            self?.powerMonitor.setAllowHeavyWorkOnBattery(allow)
+        }
         applyPowerMonitorState()
         powerMonitor.objectWillChange.sink { [weak self] _ in
             DispatchQueue.main.async { [weak self] in self?.applyPowerMonitorState() }
@@ -3907,7 +3910,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         selectionContextBridge.updatePollingCadence(interval: cadence.interval, tolerance: cadence.tolerance)
         engine.setSemanticIdleTimeout(powerMonitor.semanticIdleTimeoutSeconds)
         let deferHeavy = powerMonitor.shouldDeferHeavyBackgroundWork
-        model.applyPowerState(onBattery: powerMonitor.isOnBattery, deferHeavyWork: deferHeavy)
+        model.applyPowerState(
+            onBattery: powerMonitor.isOnBattery,
+            lowPowerMode: powerMonitor.isLowPowerMode,
+            deferHeavyWork: deferHeavy,
+            pausedForBatteryOnly: powerMonitor.isPausedForBatteryOnly,
+            allowHeavyWorkOnBattery: powerMonitor.allowHeavyWorkOnBattery
+        )
         if deferHeavy {
             if imageSearch.building {
                 imageSearch.stop(refreshStatus: false)

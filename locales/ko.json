@@ -1170,5 +1170,8 @@
   "agent.process_thinking_and_tools": "사고 및 실행 과정 · {count}단계",
   "agent.process_tools_only": "실행 과정 · {count}단계",
   "agent.process_thinking_only": "사고 과정",
-  "agent.backup_available": "백업됨"
+  "agent.backup_available": "백업됨",
+  "settings.battery.paused_notice": "배터리 사용 중 AI 인덱싱이 일시 중지되었습니다",
+  "settings.battery.continue_button": "배터리에서 계속",
+  "settings.battery.continuing_notice": "배터리에서 AI 인덱싱을 계속하는 중 (절전 모드)"
 }

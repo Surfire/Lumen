@@ -1170,5 +1170,8 @@
   "agent.process_thinking_and_tools": "Réflexion et exécution · {count} étape(s)",
   "agent.process_tools_only": "Exécution · {count} étape(s)",
   "agent.process_thinking_only": "Processus de réflexion",
-  "agent.backup_available": "Sauvegarde"
+  "agent.backup_available": "Sauvegarde",
+  "settings.battery.paused_notice": "Indexation IA mise en pause sur batterie",
+  "settings.battery.continue_button": "Continuer sur batterie",
+  "settings.battery.continuing_notice": "Poursuite de l’indexation IA sur batterie (mode économie d’énergie)"
 }

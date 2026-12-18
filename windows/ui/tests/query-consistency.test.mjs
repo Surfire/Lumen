@@ -1348,4 +1348,9 @@ test("Delete confirms exactly the selected clips, Escape cancels and Enter honor
     { type: "set_clip_delete_confirmation", enabled: false },
     { type: "delete_clips", ids: ["a", "b"] }
   ]);
+  sendHost(baseStateUpdate({ panel_mode: "clipboard", results: results.slice(2), selected_index: 0,
+    clipboard_items: [{ id: "c", text: "remaining" }], skip_clip_delete_confirmation: true }));
+  assert.equal(app.dom.clipboardDetailText.textContent, "remaining");
+  pressKey("Delete");
+  assert.deepEqual(postedMessages.at(-1), { type: "delete_clips", ids: ["c"] });
 });

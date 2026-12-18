@@ -3986,6 +3986,10 @@
       state.navigatedSelection = false;
       state.multiSelectAnchorIndex = -1;
       clipSelection = clipAnchor = null;
+    } else if (clipSelection?.size) {
+      const remaining = selectedClipIds();
+      if (remaining.length === 0) clipSelection = clipAnchor = null;
+      else if (remaining.length !== clipSelection.size) clipSelection = new Set(remaining);
     }
 
     const hostSelectedIndex = typeof msg.selected_index === "number" ? msg.selected_index : 0;

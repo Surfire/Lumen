@@ -447,12 +447,16 @@ impl GemmaModel {
         DirBuilder::new().mode(0o700).create(&private)?;
         let socket = private.join("worker.sock");
         let (backend, gpu_layers) = macos_backend_and_gpu_layers(cfg!(target_arch = "x86_64"));
+        let cpus = thread::available_parallelism().map_or(4, |n| n.get());
+        let on_battery_or_low_power =
+            crate::platform::on_battery_power() || crate::platform::low_power_mode();
+        let (parallel_slots, _, _) = server_concurrency(cpus, on_battery_or_low_power);
         let mut worker = GemmaWorker {
             owner: None,
             private: Some(private.clone()),
             transport: WorkerTransport::Unix {
                 socket: socket.clone(),
-                pool: http_pool::HttpPool::new(PARALLEL_SLOTS),
+                pool: http_pool::HttpPool::new(parallel_slots),
             },
             backend,
             key,
@@ -468,10 +472,15 @@ server=$!
 trap 'kill -KILL "$server" 2>/dev/null; wait "$server" 2>/dev/null; /bin/rm -f "$folder/worker.sock"; /bin/rmdir "$folder" 2>/dev/null' EXIT
 IFS= read -r owner || :
 "#;
-        let cpus = thread::available_parallelism().map_or(4, |n| n.get());
         let model = self.home.join(MODEL_FILE);
-        let args =
-            server_args_with_gpu_layers(&model, projector.as_deref(), &socket, gpu_layers, cpus);
+        let args = server_args_with_gpu_layers(
+            &model,
+            projector.as_deref(),
+            &socket,
+            gpu_layers,
+            cpus,
+            on_battery_or_low_power,
+        );
         let mut command = Command::new("/bin/sh");
         let mut child = command
             .arg("-c")
@@ -517,6 +526,9 @@ IFS= read -r owner || :
         win_random_bytes(&mut key_bytes)?;
         let key: String = key_bytes.iter().map(|byte| format!("{byte:02x}")).collect();
         let cpus = thread::available_parallelism().map_or(4, |n| n.get());
+        let on_battery_or_low_power =
+            crate::platform::on_battery_power() || crate::platform::low_power_mode();
+        let (parallel_slots, _, _) = server_concurrency(cpus, on_battery_or_low_power);
         let model = self.home.join(MODEL_FILE);
         let runtime = self.home.join("runtime");
         let exe = runtime.join("llama-server.exe");
@@ -543,6 +555,7 @@ IFS= read -r owner || :
                     addr.port(),
                     gpu_layers,
                     cpus,
+                    on_battery_or_low_power,
                 );
                 let mut command = Command::new(&exe);
                 command
@@ -570,7 +583,7 @@ IFS= read -r owner || :
                     job: Some(job),
                     transport: WorkerTransport::Tcp {
                         addr,
-                        pool: http_pool::HttpPool::new(PARALLEL_SLOTS),
+                        pool: http_pool::HttpPool::new(parallel_slots),
                     },
                     backend,
                     key: key.clone(),
@@ -648,13 +661,31 @@ fn resident_runtime_present(path: &Path) -> bool {
     })
 }
 
+pub(crate) fn server_concurrency(
+    cpus: usize,
+    on_battery_or_low_power: bool,
+) -> (usize, usize, usize) {
+    if on_battery_or_low_power {
+        (1, 2, 2)
+    } else {
+        (
+            PARALLEL_SLOTS,
+            (cpus / 4).clamp(2, 4),
+            (cpus / 2).clamp(2, 6),
+        )
+    }
+}
+
 fn build_server_args(
     model: &Path,
     projector: Option<&Path>,
     host_args: &[OsString],
     gpu_layers: usize,
     cpus: usize,
+    on_battery_or_low_power: bool,
 ) -> Vec<OsString> {
+    let (parallel_slots, threads, threads_batch) =
+        server_concurrency(cpus, on_battery_or_low_power);
     let mut args: Vec<OsString> = vec!["--model".into(), model.as_os_str().to_owned()];
     if let Some(projector) = projector {
         args.push("--mmproj".into());
@@ -679,15 +710,15 @@ fn build_server_args(
         SLOT_CONTEXT.to_string().into(),
         "--gpu-layers".into(),
         gpu_layers.to_string().into(),
-        // llama-server splits the context across slots; 2 slots x 2048 keeps scratch buffers lean.
+        // llama-server splits the context across slots; scale --ctx-size to parallel_slots * SLOT_CONTEXT.
         "--parallel".into(),
-        PARALLEL_SLOTS.to_string().into(),
+        parallel_slots.to_string().into(),
         "--ctx-size".into(),
-        (PARALLEL_SLOTS * SLOT_CONTEXT).to_string().into(),
+        (parallel_slots * SLOT_CONTEXT).to_string().into(),
         "--threads".into(),
-        (cpus / 4).clamp(2, 4).to_string().into(),
+        threads.to_string().into(),
         "--threads-batch".into(),
-        (cpus / 2).clamp(2, 6).to_string().into(),
+        threads_batch.to_string().into(),
     ]);
     args
 }
@@ -709,6 +740,7 @@ fn server_args_with_gpu_layers(
     socket: &Path,
     gpu_layers: usize,
     cpus: usize,
+    on_battery_or_low_power: bool,
 ) -> Vec<OsString> {
     build_server_args(
         model,
@@ -716,6 +748,7 @@ fn server_args_with_gpu_layers(
         &["--host".into(), socket.as_os_str().to_owned()],
         gpu_layers,
         cpus,
+        on_battery_or_low_power,
     )
 }
 
@@ -725,9 +758,17 @@ fn server_args(
     projector: Option<&Path>,
     socket: &Path,
     cpus: usize,
+    on_battery_or_low_power: bool,
 ) -> Vec<OsString> {
     let (_, gpu_layers) = macos_backend_and_gpu_layers(cfg!(target_arch = "x86_64"));
-    server_args_with_gpu_layers(model, projector, socket, gpu_layers, cpus)
+    server_args_with_gpu_layers(
+        model,
+        projector,
+        socket,
+        gpu_layers,
+        cpus,
+        on_battery_or_low_power,
+    )
 }
 
 #[cfg(any(windows, test))]
@@ -737,6 +778,7 @@ fn windows_server_args(
     port: u16,
     gpu_layers: usize,
     cpus: usize,
+    on_battery_or_low_power: bool,
 ) -> Vec<OsString> {
     build_server_args(
         model,
@@ -749,6 +791,7 @@ fn windows_server_args(
         ],
         gpu_layers,
         cpus,
+        on_battery_or_low_power,
     )
 }
 
@@ -2397,6 +2440,7 @@ mod tests {
             None,
             Path::new("/tmp/w.sock"),
             10,
+            false,
         );
         assert!(!text.iter().any(|a| a == "--mmproj"));
         assert_eq!(flag(&text, "--model"), "/tmp/model.gguf");
@@ -2431,6 +2475,7 @@ mod tests {
             Some(Path::new("/tmp/mmproj.gguf")),
             Path::new("/tmp/w.sock"),
             24,
+            false,
         );
         assert_eq!(flag(&vision_high, "--mmproj"), "/tmp/mmproj.gguf");
         assert_eq!(flag(&vision_high, "--threads"), "4");
@@ -2441,9 +2486,29 @@ mod tests {
             None,
             Path::new("/tmp/w.sock"),
             2,
+            false,
         );
         assert_eq!(flag(&low_cpu, "--threads"), "2");
         assert_eq!(flag(&low_cpu, "--threads-batch"), "2");
+
+        // Battery / Low Power Mode collapses llama-server to 1 slot, 2048 ctx, 2 threads.
+        assert_eq!(server_concurrency(16, false), (PARALLEL_SLOTS, 4, 6));
+        assert_eq!(server_concurrency(10, false), (PARALLEL_SLOTS, 2, 5));
+        assert_eq!(server_concurrency(2, false), (PARALLEL_SLOTS, 2, 2));
+        assert_eq!(server_concurrency(24, true), (1, 2, 2));
+        assert_eq!(server_concurrency(2, true), (1, 2, 2));
+
+        let battery_args = server_args(
+            Path::new("/tmp/model.gguf"),
+            Some(Path::new("/tmp/mmproj.gguf")),
+            Path::new("/tmp/w.sock"),
+            24,
+            true,
+        );
+        assert_eq!(flag(&battery_args, "--parallel"), "1");
+        assert_eq!(flag(&battery_args, "--ctx-size"), "2048");
+        assert_eq!(flag(&battery_args, "--threads"), "2");
+        assert_eq!(flag(&battery_args, "--threads-batch"), "2");
     }
 
     #[test]
@@ -2466,6 +2531,7 @@ mod tests {
             Path::new("/tmp/w.sock"),
             macos_backend_and_gpu_layers(false).1,
             8,
+            false,
         );
         let x64_args = server_args_with_gpu_layers(
             Path::new("/tmp/model.gguf"),
@@ -2473,6 +2539,7 @@ mod tests {
             Path::new("/tmp/w.sock"),
             macos_backend_and_gpu_layers(true).1,
             8,
+            false,
         );
         assert_eq!(flag(&arm_args, "--gpu-layers"), "99");
         assert_eq!(flag(&x64_args, "--gpu-layers"), "0");
@@ -3006,18 +3073,34 @@ mod tests {
             48123,
             99,
             16,
+            false,
         );
         assert_eq!(flag(&vulkan, "--host"), "127.0.0.1");
         assert_eq!(flag(&vulkan, "--port"), "48123");
         assert_eq!(flag(&vulkan, "--gpu-layers"), "99");
         assert_eq!(flag(&vulkan, "--mmproj"), "C:\\Gemma\\mmproj.gguf");
+        assert_eq!(flag(&vulkan, "--parallel"), "2");
+        assert_eq!(flag(&vulkan, "--ctx-size"), "4096");
         assert_eq!(flag(&vulkan, "--threads"), "4");
         assert_eq!(flag(&vulkan, "--threads-batch"), "6");
 
-        let cpu = windows_server_args(Path::new("C:\\Gemma\\model.gguf"), None, 50001, 0, 4);
+        let cpu = windows_server_args(Path::new("C:\\Gemma\\model.gguf"), None, 50001, 0, 4, false);
         assert!(!cpu.iter().any(|a| a == "--mmproj"));
         assert_eq!(flag(&cpu, "--port"), "50001");
         assert_eq!(flag(&cpu, "--gpu-layers"), "0");
+
+        let battery_win = windows_server_args(
+            Path::new("C:\\Gemma\\model.gguf"),
+            None,
+            50002,
+            99,
+            16,
+            true,
+        );
+        assert_eq!(flag(&battery_win, "--parallel"), "1");
+        assert_eq!(flag(&battery_win, "--ctx-size"), "2048");
+        assert_eq!(flag(&battery_win, "--threads"), "2");
+        assert_eq!(flag(&battery_win, "--threads-batch"), "2");
     }
 
     #[test]

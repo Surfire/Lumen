@@ -1019,6 +1019,8 @@ fn main() -> Result<()> {
             max,
             stream,
         } => {
+            // Keep batch semantic embedding and its llama-server child on low priority / efficiency cores.
+            lumen::set_background_process_priority();
             let gemma_home = semantic.gemma_home.clone();
             let model = match semantic.configure()? {
                 Some(model) => model,
@@ -1085,6 +1087,8 @@ fn main() -> Result<()> {
             max,
             stream,
         } => {
+            // Keep batch image embedding and its llama-server child on low priority / efficiency cores.
+            lumen::set_background_process_priority();
             let model = GemmaModel::installed(gemma_home.as_deref())?;
             if stream {
                 install_stream_stop_handler();

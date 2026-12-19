@@ -943,6 +943,44 @@ class WindowsHarnessTests(unittest.TestCase):
         self.assertEqual(trial["search_ms"], 28.0)
         self.assertEqual(trial["match_source"], "uia")
 
+    def test_win_svg_panel4_falls_back_to_install_size_mb(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            res_dir = root / "results"
+            out_dir = root / "report"
+            res_dir.mkdir()
+
+            specs = [
+                ("lumen-win", "Lumen Windows", "Lumen Win", 54.0, 67.0, 61.1, 14.2, 7, 0.0, 18.1, True, False),
+                ("flow-launcher", "Flow Launcher (MIT)", "Flow Launcher", 54.5, 142.9, 148.6, 0.0, 1, 0.0, 362.45, False, False),
+                ("powertoys-run", "PowerToys Run (MIT)", "PowerToys Run", 55.0, 0.0, 106.0, 10.3, 2, 0.16, 1061.83, False, False),
+                ("everything", "Everything (NTFS Ref)", "Everything (Ref)", 63.4, 38.6, 329.0, 3.0, 2, 0.16, 3.3, False, True),
+            ]
+            for tid, dname, slabel, wp95, sp95, mmib, hmib, pcnt, cpu, install_mb, pinyin, ref_only in specs:
+                doc = _make_win_synthetic_result(
+                    tid, dname, slabel, wp95, sp95, mmib, hmib, pcnt, cpu, 0.0, pinyin, reference_only=ref_only
+                )
+                doc["memory_and_size"]["installer_size_mb"] = None
+                doc["memory_and_size"]["install_size_mb"] = install_mb
+                (res_dir / f"{tid}.json").write_text(json.dumps(doc, indent=2), encoding="utf-8")
+
+            out = compare_win_results(res_dir, out_dir)
+            for svg_key in ("dark_svg", "light_svg"):
+                svg_text = Path(out[svg_key]).read_text(encoding="utf-8")
+                self.assertNotIn("TBD MB", svg_text)
+                self.assertIn("installer/dir MB", svg_text)
+                for expected in ("18.1 MB", "362.4 MB", "1061.8 MB", "3.3 MB"):
+                    self.assertIn(expected, svg_text)
+
+            # When both installer_size_mb and install_size_mb are missing, Panel 4 still shows TBD MB.
+            lumen_path = res_dir / "lumen-win.json"
+            lumen_doc = json.loads(lumen_path.read_text(encoding="utf-8"))
+            lumen_doc["memory_and_size"]["install_size_mb"] = None
+            lumen_path.write_text(json.dumps(lumen_doc, indent=2), encoding="utf-8")
+            out_missing = compare_win_results(res_dir, out_dir)
+            dark_missing = Path(out_missing["dark_svg"]).read_text(encoding="utf-8")
+            self.assertIn("TBD MB", dark_missing)
+
 
 if __name__ == "__main__":
     unittest.main()

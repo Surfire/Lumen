@@ -167,7 +167,7 @@ def _render_win_status_card(
         label_color = palette["text_primary"] if row["tool"] == "lumen-win" else palette["text_muted"]
 
         idle_pct = row.get("idle_cpu_pct")
-        inst_mb = row.get("installer_mb")
+        inst_mb = row.get("installer_mb") if row.get("installer_mb") is not None else row.get("install_mb")
         cpu_part = f"{idle_pct:.2f}% CPU" if idle_pct is not None else "TBD CPU"
         pkg_part = f"{inst_mb:.1f} MB" if inst_mb is not None else "TBD MB"
         metric_txt = f"{cpu_part} · {pkg_part}"
@@ -382,7 +382,7 @@ def render_win_shootout_svg(summary: dict[str, Any], theme: str = "dark") -> str
         card_w=card_w,
         card_h=card_h,
         title="4. Steady Idle CPU%, Installer & Pinyin Check",
-        subtitle="60s idle CPU% · installer MB · pinyin_initials capability",
+        subtitle="60s idle CPU% · installer/dir MB · pinyin_initials capability",
         rows=rows,
         callout_text="Everything = NTFS filename ref only (no launcher/AI/preview)",
         palette=palette,

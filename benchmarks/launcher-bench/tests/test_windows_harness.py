@@ -1,0 +1,641 @@
+"""Tests for Windows black-box launcher-bench harness (parity, RAM attribution, OCR, SVG, C# 5.0)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+
+BENCH_ROOT = Path(__file__).resolve().parent.parent
+WIN_ROOT = BENCH_ROOT / "win"
+for entry in (str(BENCH_ROOT), str(WIN_ROOT)):
+    if entry not in sys.path:
+        sys.path.insert(0, entry)
+
+from launcher_bench.corpus import prepare_corpus  # noqa: E402
+from launcher_bench.evidence import verify_sha256sums  # noqa: E402
+from launcher_bench.sync_bar import stamp_sync_bar_rgb  # noqa: E402
+from win_bench.analyzer import analyze_win_observations, analyze_win_recording  # noqa: E402
+from win_bench.compare import compare_win_results  # noqa: E402
+from win_bench.metrics import classify_and_sum_windows_processes  # noqa: E402
+from win_bench.profiles import get_win_tool_profile  # noqa: E402
+
+WIN_CLI = WIN_ROOT / "launcher_bench_win.py"
+CS_HELPER = WIN_ROOT / "helper" / "LauncherBenchWinHelper.cs"
+MIB = 1024 * 1024
+
+
+def _write_synthetic_win_ppm(
+    path: Path,
+    width: int,
+    height: int,
+    t_ms: int,
+    roi_color: tuple[int, int, int],
+) -> None:
+    buf = bytearray([18, 18, 22] * (width * height))
+    x0, x1 = int(0.20 * width), int(0.80 * width)
+    y0, y1 = int(0.14 * height), int(0.72 * height)
+    r, g, b = roi_color
+    row_patch = bytes([r, g, b]) * (x1 - x0)
+    for y in range(y0, y1):
+        start = (y * width + x0) * 3
+        buf[start : start + len(row_patch)] = row_patch
+    stamp_sync_bar_rgb(buf, width, height, t_ms=t_ms, scale=1)
+    header = f"P6\n{width} {height}\n255\n".encode("ascii")
+    path.write_bytes(header + bytes(buf))
+
+
+def _make_win_synthetic_result(
+    tool_id: str,
+    display_name: str,
+    short_label: str,
+    wake_p95: float,
+    search_p95: float,
+    main_mib: float,
+    helper_mib: float,
+    proc_count: int,
+    idle_cpu: float,
+    installer_mb: float,
+    pinyin_hit: bool,
+    shared_search_mib: float | None = 185.0,
+    reference_only: bool = False,
+    unrelated_pt: list[str] | None = None,
+) -> dict:
+    return {
+        "schema_version": 1,
+        "platform": "windows",
+        "status": "measured",
+        "synthetic_fixture": True,
+        "tool": tool_id,
+        "display_name": display_name,
+        "short_label": short_label,
+        "reference_only": reference_only,
+        "corpus": {"entries": 500000, "seed": 42},
+        "latency": {
+            "overall_excluding_capability_checks": {
+                "samples": 90,
+                "hits": 90,
+                "misses": 0,
+                "top5_hit_rate": 1.0,
+                "wake_latency_ms": {"p50_ms": wake_p95 * 0.7, "p95_ms": wake_p95},
+                "search_to_screen_ms": {"p50_ms": search_p95 * 0.75, "p95_ms": search_p95},
+            },
+            "categories": {
+                "pinyin_initials": {
+                    "samples": 30,
+                    "hits": 30 if pinyin_hit else 0,
+                    "top5_hit_rate": 1.0 if pinyin_hit else 0.0,
+                    "capability_check": True,
+                    "status": "ok" if pinyin_hit else "capability_gap",
+                    "search_to_screen_ms": {"p95_ms": search_p95 * 1.05 if pinyin_hit else None},
+                }
+            },
+        },
+        "memory_and_size": {
+            "main_working_set_mib": main_mib,
+            "helper_working_set_mib": helper_mib,
+            "total_private_working_set_mib": round(main_mib + helper_mib, 2),
+            "process_count": proc_count,
+            "helper_process_count": max(0, proc_count - 1),
+            "shared_windows_search_mib": shared_search_mib,
+            "unrelated_powertoys_modules": unrelated_pt or [],
+            "installer_size_mb": installer_mb,
+        },
+        "idle_cpu": {"mean_cpu_pct": idle_cpu},
+    }
+
+
+class WindowsHarnessTests(unittest.TestCase):
+    def test_windows_prepare_matches_macos_corpus_and_queries_deterministically(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mac_corpus = root / "mac"
+            win_corpus = root / "win"
+
+            mac_res = prepare_corpus(mac_corpus, entries=800, seed=42)
+            win_cli = subprocess.run(
+                [sys.executable, str(WIN_CLI), "prepare", "--entries", "800", "--corpus", str(win_corpus), "--seed", "42"],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=30,
+            )
+            win_res = json.loads(win_cli.stdout)
+            self.assertEqual(win_res["corpus_paths_sha256"], mac_res["corpus_paths_sha256"])
+
+            mac_q = json.loads((mac_corpus / "queries.json").read_text(encoding="utf-8"))
+            win_q = json.loads((win_corpus / "queries.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(win_q["queries"]), 40)
+            self.assertEqual(len(win_q["schedule"]), 120)
+            self.assertEqual(win_q["queries"], mac_q["queries"])
+            self.assertEqual(win_q["schedule"], mac_q["schedule"])
+
+            pinyin = [q for q in win_q["queries"] if q["category"] == "pinyin_initials"]
+            self.assertEqual(len(pinyin), 10)
+            self.assertTrue(all(q["capability_check"] is True for q in pinyin))
+
+    def test_windows_private_working_set_attribution_all_four_targets(self) -> None:
+        snapshot = [
+            # Lumen Windows + WebView2 children + detached Lumen user-data-dir helper
+            {
+                "pid": 100,
+                "ppid": 4,
+                "name": "lumen-win.exe",
+                "executable_path": r"C:\Users\Alice\AppData\Local\Programs\Lumen\lumen-win.exe",
+                "command_line": "lumen-win.exe",
+                "session_id": 1,
+                "private_working_set_bytes": 42 * MIB,
+                "working_set_bytes": 60 * MIB,
+                "cpu_pct": 0.1,
+            },
+            {
+                "pid": 101,
+                "ppid": 100,
+                "name": "msedgewebview2.exe",
+                "executable_path": r"C:\Program Files (x86)\Microsoft\EdgeWebView\msedgewebview2.exe",
+                "command_line": r'--user-data-dir="C:\Users\Alice\AppData\Local\Lumen\WebView2"',
+                "session_id": 1,
+                "private_working_set_bytes": 38 * MIB,
+                "working_set_bytes": 55 * MIB,
+                "cpu_pct": 0.2,
+            },
+            {
+                "pid": 102,
+                "ppid": 999,
+                "name": "msedgewebview2.exe",
+                "executable_path": r"C:\Program Files (x86)\Microsoft\EdgeWebView\msedgewebview2.exe",
+                "command_line": r'--user-data-dir="C:\Users\Alice\AppData\Local\Lumen\WebView2" --type=renderer',
+                "session_id": 1,
+                "private_working_set_bytes": 24 * MIB,
+                "working_set_bytes": 40 * MIB,
+                "cpu_pct": 0.0,
+            },
+            # Unrelated Edge WebView2 (must NOT be attributed to lumen-win)
+            {
+                "pid": 199,
+                "ppid": 500,
+                "name": "msedgewebview2.exe",
+                "executable_path": r"C:\Program Files (x86)\Microsoft\EdgeWebView\msedgewebview2.exe",
+                "command_line": r'--user-data-dir="C:\Users\Alice\AppData\Local\Teams\WebView2"',
+                "session_id": 1,
+                "private_working_set_bytes": 300 * MIB,
+                "working_set_bytes": 350 * MIB,
+                "cpu_pct": 5.0,
+            },
+            # Flow Launcher + bundled helper inside FlowLauncher install dir
+            {
+                "pid": 200,
+                "ppid": 4,
+                "name": "Flow.Launcher.exe",
+                "executable_path": r"C:\Users\Alice\AppData\Local\FlowLauncher\app-1.19.0\Flow.Launcher.exe",
+                "command_line": "Flow.Launcher.exe",
+                "session_id": 1,
+                "private_working_set_bytes": 140 * MIB,
+                "working_set_bytes": 190 * MIB,
+                "cpu_pct": 0.3,
+            },
+            {
+                "pid": 201,
+                "ppid": 200,
+                "name": "Everything.exe",
+                "executable_path": r"C:\Users\Alice\AppData\Local\FlowLauncher\Plugins\Everything\Everything.exe",
+                "command_line": "Everything.exe -instance Flow",
+                "session_id": 1,
+                "private_working_set_bytes": 65 * MIB,
+                "working_set_bytes": 80 * MIB,
+                "cpu_pct": 0.1,
+            },
+            # PowerToys host runner + PowerLauncher + unrelated FancyZones module
+            {
+                "pid": 300,
+                "ppid": 4,
+                "name": "PowerToys.exe",
+                "executable_path": r"C:\Program Files\PowerToys\PowerToys.exe",
+                "command_line": "PowerToys.exe",
+                "session_id": 1,
+                "private_working_set_bytes": 45 * MIB,
+                "working_set_bytes": 70 * MIB,
+                "cpu_pct": 0.1,
+            },
+            {
+                "pid": 301,
+                "ppid": 300,
+                "name": "PowerToys.PowerLauncher.exe",
+                "executable_path": r"C:\Program Files\PowerToys\PowerToys.PowerLauncher.exe",
+                "command_line": "PowerToys.PowerLauncher.exe",
+                "session_id": 1,
+                "private_working_set_bytes": 160 * MIB,
+                "working_set_bytes": 210 * MIB,
+                "cpu_pct": 0.4,
+            },
+            {
+                "pid": 302,
+                "ppid": 300,
+                "name": "PowerToys.FancyZones.exe",
+                "executable_path": r"C:\Program Files\PowerToys\PowerToys.FancyZones.exe",
+                "command_line": "PowerToys.FancyZones.exe",
+                "session_id": 1,
+                "private_working_set_bytes": 55 * MIB,
+                "working_set_bytes": 75 * MIB,
+                "cpu_pct": 0.2,
+            },
+            # Standalone Everything GUI + Session-0 service
+            {
+                "pid": 400,
+                "ppid": 4,
+                "name": "Everything.exe",
+                "executable_path": r"C:\Program Files\Everything\Everything.exe",
+                "command_line": "Everything.exe -startup",
+                "session_id": 1,
+                "private_working_set_bytes": 52 * MIB,
+                "working_set_bytes": 62 * MIB,
+                "cpu_pct": 0.05,
+            },
+            {
+                "pid": 401,
+                "ppid": 600,
+                "name": "Everything.exe",
+                "executable_path": r"C:\Program Files\Everything\Everything.exe",
+                "command_line": r'"C:\Program Files\Everything\Everything.exe" -svc',
+                "session_id": 0,
+                "private_working_set_bytes": 8 * MIB,
+                "working_set_bytes": 12 * MIB,
+                "cpu_pct": 0.02,
+            },
+            # Shared OS SearchIndexer
+            {
+                "pid": 900,
+                "ppid": 600,
+                "name": "SearchIndexer.exe",
+                "executable_path": r"C:\Windows\System32\SearchIndexer.exe",
+                "command_line": "SearchIndexer.exe",
+                "session_id": 0,
+                "private_working_set_bytes": 180 * MIB,
+                "working_set_bytes": 240 * MIB,
+                "cpu_pct": 0.8,
+            },
+        ]
+
+        lumen_mem = classify_and_sum_windows_processes(get_win_tool_profile("lumen-win"), snapshot)
+        self.assertEqual(lumen_mem["process_count"], 3)
+        self.assertEqual(lumen_mem["main_working_set_mib"], 42.0)
+        self.assertEqual(lumen_mem["helper_working_set_mib"], 62.0)
+        self.assertEqual(lumen_mem["total_private_working_set_mib"], 104.0)
+        self.assertEqual(lumen_mem["shared_windows_search_mib"], 180.0)
+        self.assertAlmostEqual(lumen_mem["total_cpu_pct"], 0.3, places=3)
+
+        flow_mem = classify_and_sum_windows_processes(get_win_tool_profile("flow-launcher"), snapshot)
+        self.assertEqual(flow_mem["process_count"], 2)
+        self.assertEqual(flow_mem["main_working_set_mib"], 140.0)
+        self.assertEqual(flow_mem["helper_working_set_mib"], 65.0)
+        self.assertEqual(flow_mem["total_private_working_set_mib"], 205.0)
+        self.assertEqual(flow_mem["shared_windows_search_mib"], 180.0)
+        # Standalone Everything is still visible as external backend when not Flow's child.
+        self.assertEqual(flow_mem["shared_external_everything_mib"], 60.0)
+
+        pt_mem = classify_and_sum_windows_processes(get_win_tool_profile("powertoys-run"), snapshot)
+        self.assertEqual(pt_mem["process_count"], 2)
+        self.assertEqual(pt_mem["main_working_set_mib"], 160.0)
+        self.assertEqual(pt_mem["helper_working_set_mib"], 45.0)
+        self.assertEqual(pt_mem["total_private_working_set_mib"], 205.0)
+        self.assertEqual(pt_mem["unrelated_powertoys_modules"], ["PowerToys.FancyZones.exe"])
+
+        ev_mem = classify_and_sum_windows_processes(get_win_tool_profile("everything"), snapshot)
+        self.assertEqual(ev_mem["process_count"], 2)
+        self.assertEqual(ev_mem["main_working_set_mib"], 52.0)
+        self.assertEqual(ev_mem["helper_working_set_mib"], 8.0)
+        self.assertEqual(ev_mem["total_private_working_set_mib"], 60.0)
+        self.assertIsNone(ev_mem["shared_external_everything_mib"])
+
+    def test_windows_frame_analysis_and_pinyin_capability_gap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            frames_dir = root / "frames"
+            frames_dir.mkdir()
+            w, h = 640, 360
+
+            frame_specs = [
+                (0, 90, (18, 18, 22)),
+                (1, 130, (60, 60, 72)),
+                (2, 205, (60, 60, 72)),
+                (3, 252, (90, 145, 90)),
+                (4, 690, (18, 18, 22)),
+                (5, 740, (60, 60, 72)),
+                (6, 805, (60, 60, 72)),
+                (7, 890, (180, 90, 90)),
+            ]
+            meta_frames = []
+            for idx, t_ms, color in frame_specs:
+                fname = f"frame_{idx:04d}.ppm"
+                _write_synthetic_win_ppm(frames_dir / fname, w, h, t_ms=t_ms, roi_color=color)
+                entry: dict = {"filename": fname, "pts_ms": float(t_ms)}
+                if idx == 3:
+                    entry["ocr_lines"] = [
+                        {"text": "bench-0400001-alpha.pdf", "bbox": [0.1, 0.05, 0.5, 0.05]},
+                        {"text": "bench-0400001-alpha.pdf", "bbox": [0.1, 0.30, 0.5, 0.05]},
+                    ]
+                elif idx == 7:
+                    entry["ocr_lines"] = [
+                        {"text": "cwbg 5001", "bbox": [0.1, 0.05, 0.5, 0.05]},
+                        {"text": "No results", "bbox": [0.1, 0.30, 0.3, 0.05]},
+                    ]
+                meta_frames.append(entry)
+            (frames_dir / "frames_meta.json").write_text(json.dumps({"frames": meta_frames}), encoding="utf-8")
+
+            events_doc = {
+                "fps": 60,
+                "prefix": "",
+                "events": [
+                    {
+                        "trial_index": 1,
+                        "round": 1,
+                        "query_id": "exact_01",
+                        "category": "exact_ascii",
+                        "query": "bench-0400001-alpha.pdf",
+                        "expected_filename": "bench-0400001-alpha.pdf",
+                        "capability_check": False,
+                        "t0_hotkey_ms": 100,
+                        "t2_last_key_ms": 200,
+                        "t_dismiss_ms": 500,
+                        "t1_wake_ms": 130,
+                        "post_t2_observations": [
+                            {
+                                "t_ms": 252,
+                                "source": "winrt_ocr",
+                                "ocr_lines": [
+                                    {"text": "bench-0400001-alpha.pdf", "bbox": [0.1, 0.05, 0.5, 0.05]},
+                                    {"text": "bench-0400001-alpha.pdf", "bbox": [0.1, 0.30, 0.5, 0.05]},
+                                ],
+                            }
+                        ],
+                    },
+                    {
+                        "trial_index": 2,
+                        "round": 1,
+                        "query_id": "pinyin_01",
+                        "category": "pinyin_initials",
+                        "query": "cwbg 5001",
+                        "expected_filename": "财务报告-5001.txt",
+                        "capability_check": True,
+                        "t0_hotkey_ms": 700,
+                        "t2_last_key_ms": 800,
+                        "t_dismiss_ms": 1100,
+                        "t1_wake_ms": 740,
+                        "post_t2_observations": [
+                            {
+                                "t_ms": 890,
+                                "source": "winrt_ocr",
+                                "ocr_lines": [
+                                    {"text": "cwbg 5001", "bbox": [0.1, 0.05, 0.5, 0.05]},
+                                    {"text": "No results", "bbox": [0.1, 0.30, 0.3, 0.05]},
+                                ],
+                            }
+                        ],
+                    },
+                ],
+            }
+            events_path = root / "events.json"
+            events_path.write_text(json.dumps(events_doc), encoding="utf-8")
+
+            report = analyze_win_recording(events_path=events_path, tool_id="flow-launcher", frames_dir=frames_dir)
+            self.assertEqual(report["sync_bar_decoded_frames"], 8)
+            overall = report["overall_excluding_capability_checks"]
+            self.assertEqual(overall["samples"], 1)
+            self.assertEqual(overall["hits"], 1)
+            self.assertEqual(overall["wake_latency_ms"]["p95_ms"], 30.0)
+            self.assertEqual(overall["search_to_screen_ms"]["p95_ms"], 52.0)
+            self.assertEqual(report["categories"]["pinyin_initials"]["status"], "capability_gap")
+            self.assertIsNone(report["categories"]["pinyin_initials"]["search_to_screen_ms"]["p95_ms"])
+
+            obs_only = analyze_win_observations(events_doc=events_doc, tool_id="flow-launcher")
+            self.assertEqual(obs_only["overall_excluding_capability_checks"]["search_to_screen_ms"]["p95_ms"], 52.0)
+            self.assertEqual(obs_only["categories"]["pinyin_initials"]["status"], "capability_gap")
+
+    def test_windows_compare_svg_mixed_os_rejection_and_macos_reference(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            win_res_dir = root / "win_results"
+            mac_res_dir = root / "mac_results"
+            out_dir = root / "report"
+            win_res_dir.mkdir()
+            mac_res_dir.mkdir()
+
+            win_fixtures = {
+                "lumen-win.json": _make_win_synthetic_result(
+                    "lumen-win", "Lumen Windows", "Lumen Win", 41.2, 49.5, 44.0, 68.5, 4, 0.05, 18.4, True
+                ),
+                "flow-launcher.json": _make_win_synthetic_result(
+                    "flow-launcher", "Flow Launcher (MIT)", "Flow Launcher", 62.0, 148.0, 142.0, 64.0, 2, 0.25, 42.1, False
+                ),
+                "powertoys-run.json": _make_win_synthetic_result(
+                    "powertoys-run",
+                    "PowerToys Run (MIT)",
+                    "PowerToys Run",
+                    88.4,
+                    212.5,
+                    165.0,
+                    48.0,
+                    2,
+                    0.42,
+                    215.0,
+                    False,
+                    unrelated_pt=["PowerToys.FancyZones.exe"],
+                ),
+                "everything.json": _make_win_synthetic_result(
+                    "everything",
+                    "Everything (NTFS Ref)",
+                    "Everything (Ref)",
+                    32.0,
+                    28.4,
+                    51.0,
+                    8.5,
+                    2,
+                    0.02,
+                    2.1,
+                    False,
+                    reference_only=True,
+                ),
+            }
+            for fname, payload in win_fixtures.items():
+                (win_res_dir / fname).write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+            (mac_res_dir / "lumen.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "platform": "macos",
+                        "status": "measured",
+                        "synthetic_fixture": True,
+                        "tool": "lumen",
+                        "display_name": "Lumen",
+                        "short_label": "Lumen",
+                        "corpus": {"entries": 500000},
+                        "latency": {
+                            "overall_excluding_capability_checks": {
+                                "top5_hit_rate": 1.0,
+                                "wake_latency_ms": {"p95_ms": 38.0},
+                                "search_to_screen_ms": {"p95_ms": 45.0},
+                            },
+                            "categories": {},
+                        },
+                        "memory_and_size": {"app_footprint_mib": 72.0},
+                        "idle_cpu": {"mean_cpu_pct": 0.02},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            out = compare_win_results(win_res_dir, out_dir, macos_results_dir=mac_res_dir)
+            self.assertTrue(out["synthetic_fixture"])
+            self.assertTrue(out["macos_reference_included"])
+            self.assertEqual(out["tools_count"], 4)
+
+            md_text = Path(out["comparison_md"]).read_text(encoding="utf-8")
+            self.assertIn("SYNTHETIC FIXTURE ONLY", md_text)
+            self.assertIn("Everything (NTFS Ref)", md_text)
+            self.assertIn("Capability Gap", md_text)
+            self.assertIn("PowerToys.FancyZones.exe", md_text)
+            self.assertIn("Separate macOS Reference", md_text)
+
+            dark_svg = Path(out["dark_svg"]).read_text(encoding="utf-8")
+            light_svg = Path(out["light_svg"]).read_text(encoding="utf-8")
+            for color in ("#0D1117", "#30363D", "#38BDF8", "#22C55E"):
+                self.assertIn(color, dark_svg)
+            for color in ("#FFFFFF", "#D0D7DE", "#0284C7", "#16A34A"):
+                self.assertIn(color, light_svg)
+            # macOS rows must NEVER be mixed into Windows SVGs
+            self.assertNotIn("Spotlight", dark_svg)
+            self.assertNotIn("Ueli 9", dark_svg)
+            self.assertIn("Everything (NTFS Ref)", dark_svg)
+            self.assertIn("CAP. GAP", dark_svg)
+
+            for svg_path_str in (out["dark_svg"], out["light_svg"]):
+                tree = ET.parse(svg_path_str)
+                svg_root = tree.getroot()
+                width = float(svg_root.attrib["width"])
+                height = float(svg_root.attrib["height"])
+                for elem in svg_root.iter():
+                    if elem.tag.endswith("text"):
+                        tx = float(elem.attrib["x"])
+                        ty = float(elem.attrib["y"])
+                        self.assertGreaterEqual(tx, 0.0)
+                        self.assertLessEqual(tx, width)
+                        self.assertGreater(ty, 0.0)
+                        self.assertLess(ty, height)
+
+                if shutil.which("rsvg-convert"):
+                    png_path = Path(svg_path_str).with_suffix(".png")
+                    subprocess.run(
+                        ["rsvg-convert", "-z", "2", svg_path_str, "-o", str(png_path)],
+                        check=True,
+                        timeout=15,
+                    )
+                    raw = png_path.read_bytes()
+                    self.assertTrue(raw.startswith(b"\x89PNG"))
+                    self.assertGreater(len(raw), 10000)
+
+            # Reject mixing macOS JSON into Windows results directory
+            (win_res_dir / "ueli.json").write_text(
+                json.dumps({"platform": "macos", "tool": "ueli", "status": "measured"}),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "macOS result"):
+                compare_win_results(win_res_dir, out_dir)
+
+    def test_windows_cli_dry_run_preflight_and_compare(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            corpus = root / "corpus"
+            run_out = root / "out"
+            report_out = root / "report"
+
+            subprocess.run(
+                [sys.executable, str(WIN_CLI), "prepare", "--entries", "200", "--corpus", str(corpus), "--seed", "42"],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            pre = subprocess.run(
+                [sys.executable, str(WIN_CLI), "preflight", "--corpus", str(corpus)],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            pre_json = json.loads(pre.stdout)
+            self.assertEqual(pre_json["platform"], "windows")
+            self.assertEqual(
+                set(pre_json["launchers"].keys()),
+                {"lumen-win", "flow-launcher", "powertoys-run", "everything"},
+            )
+
+            dry = subprocess.run(
+                [
+                    sys.executable,
+                    str(WIN_CLI),
+                    "run",
+                    "--launcher",
+                    "lumen-win",
+                    "--corpus",
+                    str(corpus),
+                    "--out-dir",
+                    str(run_out),
+                    "--dry-run",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            dry_json = json.loads(dry.stdout)
+            self.assertEqual(dry_json["status"], "dry_run")
+            self.assertEqual(dry_json["platform"], "windows")
+            self.assertIsNone(dry_json["metrics"])
+            ok, errs = verify_sha256sums(run_out, run_out / "SHA256SUMS.txt")
+            self.assertTrue(ok, errs)
+
+            cmp_res = subprocess.run(
+                [
+                    sys.executable,
+                    str(WIN_CLI),
+                    "compare",
+                    "--results-dir",
+                    str(run_out / "results"),
+                    "--out-dir",
+                    str(report_out),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            cmp_json = json.loads(cmp_res.stdout)
+            self.assertFalse(cmp_json["synthetic_fixture"])
+            self.assertEqual(cmp_json["tools_count"], 4)
+            self.assertIn("TBD", Path(cmp_json["comparison_md"]).read_text(encoding="utf-8"))
+
+    def test_cs_helper_stays_csharp5_compatible(self) -> None:
+        text = CS_HELPER.read_text(encoding="utf-8")
+        # Strip line comments before checking syntax patterns forbidden in C# 5.0 (PowerShell 5.1 Add-Type).
+        code_lines = [line for line in text.splitlines() if not line.lstrip().startswith("//")]
+        code = "\n".join(code_lines)
+        self.assertNotIn("$\"", code)
+        self.assertNotIn("?.", code)
+        self.assertNotRegex(code, r"\bout\s+var\b")
+        self.assertNotRegex(code, r"\bnameof\s*\(")
+        self.assertNotRegex(code, r"\busing\s+static\b")
+        self.assertNotIn("System.Web.Extensions", code)
+        self.assertIn("public static class TrialDriver", code)
+        self.assertIn("KEYEVENTF_UNICODE", code)
+        self.assertIn("SetProcessDpiAwarenessContext", code)
+
+
+if __name__ == "__main__":
+    unittest.main()

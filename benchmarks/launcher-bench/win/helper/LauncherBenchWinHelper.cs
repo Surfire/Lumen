@@ -1,0 +1,804 @@
+// Classic C# 5.0 black-box GUI benchmark helper for Windows.
+// Compiles cleanly via PowerShell `Add-Type` on both Windows PowerShell 5.1 (.NET 4.8)
+// and PowerShell 7 (.NET 8) without Visual Studio or any external NuGet packages.
+
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Windows.Forms;
+
+namespace LumenBenchWin
+{
+    public static class DpiHelper
+    {
+        private static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = new IntPtr(-4);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SetProcessDPIAware();
+
+        [DllImport("user32.dll")]
+        private static extern uint GetDpiForSystem();
+
+        [DllImport("user32.dll")]
+        private static extern int GetSystemMetrics(int nIndex);
+
+        private const int SM_CXSCREEN = 0;
+        private const int SM_CYSCREEN = 1;
+
+        public static void EnsurePerMonitorDpiAware()
+        {
+            try
+            {
+                if (SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
+                {
+                    return;
+                }
+            }
+            catch (DllNotFoundException) { }
+            catch (EntryPointNotFoundException) { }
+
+            try
+            {
+                SetProcessDPIAware();
+            }
+            catch (DllNotFoundException) { }
+            catch (EntryPointNotFoundException) { }
+        }
+
+        public static int GetPrimaryDpi()
+        {
+            try
+            {
+                uint dpi = GetDpiForSystem();
+                if (dpi > 0)
+                {
+                    return (int)dpi;
+                }
+            }
+            catch (DllNotFoundException) { }
+            catch (EntryPointNotFoundException) { }
+
+            using (Graphics g = Graphics.FromHwnd(IntPtr.Zero))
+            {
+                return (int)Math.Round(g.DpiX);
+            }
+        }
+
+        public static int GetDpiScalePercent()
+        {
+            return (int)Math.Round((GetPrimaryDpi() / 96.0) * 100.0);
+        }
+
+        public static int GetPrimaryScreenWidth()
+        {
+            return GetSystemMetrics(SM_CXSCREEN);
+        }
+
+        public static int GetPrimaryScreenHeight()
+        {
+            return GetSystemMetrics(SM_CYSCREEN);
+        }
+    }
+
+    public static class SyncBarSpec
+    {
+        public const int CellWidth = 8;
+        public const int BarHeight = 16;
+        public const int TotalBits = 34;
+        public const int LabelWidth = 96;
+
+        public static byte[] EncodeBits(uint timestampMs)
+        {
+            uint val = timestampMs & 0x00FFFFFFu;
+            byte[] bits = new byte[TotalBits];
+            bits[0] = 1;
+            bits[1] = 0;
+            bits[2] = 1;
+            bits[3] = 0;
+
+            for (int i = 0; i < 24; i++)
+            {
+                int shift = 23 - i;
+                bits[4 + i] = (byte)((val >> shift) & 1u);
+            }
+
+            uint checksum = 0u;
+            for (int nib = 0; nib < 6; nib++)
+            {
+                checksum ^= (val >> (nib * 4)) & 0xFu;
+            }
+            for (int i = 0; i < 4; i++)
+            {
+                int shift = 3 - i;
+                bits[28 + i] = (byte)((checksum >> shift) & 1u);
+            }
+
+            bits[32] = 0;
+            bits[33] = 1;
+            return bits;
+        }
+    }
+
+    public sealed class SyncBarOverlayForm : Form
+    {
+        private const int WS_EX_TOPMOST = 0x00000008;
+        private const int WS_EX_TRANSPARENT = 0x00000020;
+        private const int WS_EX_TOOLWINDOW = 0x00000080;
+        private const int WS_EX_NOACTIVATE = 0x08000000;
+
+        private readonly Stopwatch _clock;
+        private readonly System.Windows.Forms.Timer _timer;
+        private uint _currentMs;
+
+        public SyncBarOverlayForm(Stopwatch clock)
+        {
+            _clock = clock;
+            _currentMs = 0u;
+
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            TopMost = true;
+            StartPosition = FormStartPosition.Manual;
+            Location = new Point(0, 0);
+            Size = new Size(SyncBarSpec.TotalBits * SyncBarSpec.CellWidth + SyncBarSpec.LabelWidth, SyncBarSpec.BarHeight);
+            BackColor = Color.Black;
+            DoubleBuffered = true;
+
+            _timer = new System.Windows.Forms.Timer();
+            _timer.Interval = 8;
+            _timer.Tick += new EventHandler(OnTick);
+            _timer.Start();
+        }
+
+        protected override bool ShowWithoutActivation
+        {
+            get { return true; }
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+                return cp;
+            }
+        }
+
+        private void OnTick(object sender, EventArgs e)
+        {
+            long elapsed = _clock.ElapsedMilliseconds;
+            if (elapsed < 0)
+            {
+                elapsed = 0;
+            }
+            if (elapsed > 0x00FFFFFFL)
+            {
+                elapsed = 0x00FFFFFFL;
+            }
+            _currentMs = (uint)elapsed;
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(Color.Black);
+
+            byte[] bits = SyncBarSpec.EncodeBits(_currentMs);
+            for (int i = 0; i < bits.Length; i++)
+            {
+                if (bits[i] == 1)
+                {
+                    g.FillRectangle(Brushes.White, i * SyncBarSpec.CellWidth, 0, SyncBarSpec.CellWidth, SyncBarSpec.BarHeight);
+                }
+            }
+
+            string label = _currentMs.ToString("D7") + " ms";
+            using (Font font = new Font(FontFamily.GenericMonospace, 8.5f, FontStyle.Bold))
+            {
+                g.DrawString(label, font, Brushes.LimeGreen, new PointF(SyncBarSpec.TotalBits * SyncBarSpec.CellWidth + 4, 1));
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _timer != null)
+            {
+                _timer.Stop();
+                _timer.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
+
+    public static class InputInjector
+    {
+        private const uint INPUT_KEYBOARD = 1;
+        private const uint KEYEVENTF_KEYUP = 0x0002;
+        private const uint KEYEVENTF_UNICODE = 0x0004;
+
+        private const ushort VK_BACK = 0x08;
+        private const ushort VK_TAB = 0x09;
+        private const ushort VK_RETURN = 0x0D;
+        private const ushort VK_SHIFT = 0x10;
+        private const ushort VK_CONTROL = 0x11;
+        private const ushort VK_MENU = 0x12;
+        private const ushort VK_ESCAPE = 0x1B;
+        private const ushort VK_SPACE = 0x20;
+        private const ushort VK_LWIN = 0x5B;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MOUSEINPUT
+        {
+            public int dx;
+            public int dy;
+            public uint mouseData;
+            public uint dwFlags;
+            public uint time;
+            public IntPtr dwExtraInfo;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct KEYBDINPUT
+        {
+            public ushort wVk;
+            public ushort wScan;
+            public uint dwFlags;
+            public uint time;
+            public IntPtr dwExtraInfo;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct HARDWAREINPUT
+        {
+            public uint uMsg;
+            public ushort wParamL;
+            public ushort wParamH;
+        }
+
+        [StructLayout(LayoutKind.Explicit)]
+        private struct INPUTUNION
+        {
+            [FieldOffset(0)]
+            public MOUSEINPUT mi;
+            [FieldOffset(0)]
+            public KEYBDINPUT ki;
+            [FieldOffset(0)]
+            public HARDWAREINPUT hi;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct INPUT
+        {
+            public uint type;
+            public INPUTUNION U;
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+        private static INPUT MakeVkInput(ushort vk, bool keyUp)
+        {
+            INPUT inp = new INPUT();
+            inp.type = INPUT_KEYBOARD;
+            inp.U.ki.wVk = vk;
+            inp.U.ki.wScan = 0;
+            inp.U.ki.dwFlags = keyUp ? KEYEVENTF_KEYUP : 0u;
+            inp.U.ki.time = 0;
+            inp.U.ki.dwExtraInfo = IntPtr.Zero;
+            return inp;
+        }
+
+        private static INPUT MakeUnicodeInput(char ch, bool keyUp)
+        {
+            INPUT inp = new INPUT();
+            inp.type = INPUT_KEYBOARD;
+            inp.U.ki.wVk = 0;
+            inp.U.ki.wScan = ch;
+            inp.U.ki.dwFlags = KEYEVENTF_UNICODE | (keyUp ? KEYEVENTF_KEYUP : 0u);
+            inp.U.ki.time = 0;
+            inp.U.ki.dwExtraInfo = IntPtr.Zero;
+            return inp;
+        }
+
+        private static void Dispatch(INPUT[] inputs)
+        {
+            if (inputs.Length == 0)
+            {
+                return;
+            }
+            SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT)));
+        }
+
+        private static ushort ResolveKey(string token)
+        {
+            string k = token.Trim().ToLowerInvariant();
+            if (k == "space") return VK_SPACE;
+            if (k == "enter" || k == "return") return VK_RETURN;
+            if (k == "escape" || k == "esc") return VK_ESCAPE;
+            if (k == "tab") return VK_TAB;
+            if (k == "backspace" || k == "delete") return VK_BACK;
+            if (k == "alt" || k == "menu" || k == "option" || k == "opt") return VK_MENU;
+            if (k == "ctrl" || k == "control") return VK_CONTROL;
+            if (k == "shift") return VK_SHIFT;
+            if (k == "win" || k == "lwin" || k == "super" || k == "cmd" || k == "command") return VK_LWIN;
+            if (k.Length == 1)
+            {
+                char ch = k[0];
+                if (ch >= 'a' && ch <= 'z') return (ushort)(char.ToUpperInvariant(ch));
+                if (ch >= '0' && ch <= '9') return (ushort)ch;
+            }
+            if (k.StartsWith("f") && k.Length >= 2)
+            {
+                int fnum;
+                if (int.TryParse(k.Substring(1), out fnum) && fnum >= 1 && fnum <= 12)
+                {
+                    return (ushort)(0x70 + (fnum - 1));
+                }
+            }
+            throw new ArgumentException("Unsupported hotkey token: " + token);
+        }
+
+        public static void SendHotkey(string spec)
+        {
+            string[] rawParts = spec.Split(new char[] { '+' }, StringSplitOptions.RemoveEmptyEntries);
+            if (rawParts.Length == 0)
+            {
+                throw new ArgumentException("Empty hotkey specification");
+            }
+            List<ushort> vks = new List<ushort>();
+            for (int i = 0; i < rawParts.Length; i++)
+            {
+                vks.Add(ResolveKey(rawParts[i]));
+            }
+
+            List<INPUT> seq = new List<INPUT>();
+            for (int i = 0; i < vks.Count; i++)
+            {
+                seq.Add(MakeVkInput(vks[i], false));
+            }
+            for (int i = vks.Count - 1; i >= 0; i--)
+            {
+                seq.Add(MakeVkInput(vks[i], true));
+            }
+            Dispatch(seq.ToArray());
+        }
+
+        public static void SendEscape()
+        {
+            Dispatch(new INPUT[] { MakeVkInput(VK_ESCAPE, false), MakeVkInput(VK_ESCAPE, true) });
+        }
+
+        public static void TypeUnicode(string text, int charDelayMs)
+        {
+            if (string.IsNullOrEmpty(text))
+            {
+                return;
+            }
+            for (int i = 0; i < text.Length; i++)
+            {
+                char ch = text[i];
+                Dispatch(new INPUT[] { MakeUnicodeInput(ch, false), MakeUnicodeInput(ch, true) });
+                if (charDelayMs > 0)
+                {
+                    Thread.Sleep(charDelayMs);
+                }
+            }
+        }
+    }
+
+    public static class ScreenCapture
+    {
+        private const int SRCCOPY = 0x00CC0020;
+        private const int CAPTUREBLT = 0x40000000;
+        private const uint BI_RGB = 0;
+        private const uint DIB_RGB_COLORS = 0;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BITMAPINFOHEADER
+        {
+            public uint biSize;
+            public int biWidth;
+            public int biHeight;
+            public ushort biPlanes;
+            public ushort biBitCount;
+            public uint biCompression;
+            public uint biSizeImage;
+            public int biXPelsPerMeter;
+            public int biYPelsPerMeter;
+            public uint biClrUsed;
+            public uint biClrImportant;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BITMAPINFO
+        {
+            public BITMAPINFOHEADER bmiHeader;
+            public uint bmiColors;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetDC(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+
+        [DllImport("gdi32.dll")]
+        private static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+
+        [DllImport("gdi32.dll")]
+        private static extern bool DeleteDC(IntPtr hdc);
+
+        [DllImport("gdi32.dll")]
+        private static extern IntPtr CreateCompatibleBitmap(IntPtr hdc, int nWidth, int nHeight);
+
+        [DllImport("gdi32.dll")]
+        private static extern IntPtr SelectObject(IntPtr hdc, IntPtr hgdiobj);
+
+        [DllImport("gdi32.dll")]
+        private static extern bool DeleteObject(IntPtr hObject);
+
+        [DllImport("gdi32.dll")]
+        private static extern bool BitBlt(
+            IntPtr hdcDest,
+            int nXDest,
+            int nYDest,
+            int nWidth,
+            int nHeight,
+            IntPtr hdcSrc,
+            int nXSrc,
+            int nYSrc,
+            int dwRop);
+
+        [DllImport("gdi32.dll")]
+        private static extern int GetDIBits(
+            IntPtr hdc,
+            IntPtr hbmp,
+            uint uStartScan,
+            uint cScanLines,
+            byte[] lpvBits,
+            ref BITMAPINFO lpbi,
+            uint uUsage);
+
+        public static byte[] CaptureScreenRgb24(int width, int height)
+        {
+            IntPtr screenDc = GetDC(IntPtr.Zero);
+            if (screenDc == IntPtr.Zero)
+            {
+                throw new InvalidOperationException("GetDC(NULL) failed");
+            }
+            IntPtr memDc = IntPtr.Zero;
+            IntPtr hBmp = IntPtr.Zero;
+            IntPtr oldObj = IntPtr.Zero;
+            try
+            {
+                memDc = CreateCompatibleDC(screenDc);
+                hBmp = CreateCompatibleBitmap(screenDc, width, height);
+                oldObj = SelectObject(memDc, hBmp);
+                BitBlt(memDc, 0, 0, width, height, screenDc, 0, 0, SRCCOPY | CAPTUREBLT);
+
+                BITMAPINFO bmi = new BITMAPINFO();
+                bmi.bmiHeader.biSize = (uint)Marshal.SizeOf(typeof(BITMAPINFOHEADER));
+                bmi.bmiHeader.biWidth = width;
+                bmi.bmiHeader.biHeight = -height; // top-down DIB
+                bmi.bmiHeader.biPlanes = 1;
+                bmi.bmiHeader.biBitCount = 32;
+                bmi.bmiHeader.biCompression = BI_RGB;
+
+                byte[] bgra = new byte[width * height * 4];
+                int lines = GetDIBits(memDc, hBmp, 0u, (uint)height, bgra, ref bmi, DIB_RGB_COLORS);
+                if (lines == 0)
+                {
+                    throw new InvalidOperationException("GetDIBits failed");
+                }
+
+                byte[] rgb = new byte[width * height * 3];
+                int totalPixels = width * height;
+                for (int i = 0; i < totalPixels; i++)
+                {
+                    int src = i * 4;
+                    int dst = i * 3;
+                    rgb[dst] = bgra[src + 2];
+                    rgb[dst + 1] = bgra[src + 1];
+                    rgb[dst + 2] = bgra[src];
+                }
+                return rgb;
+            }
+            finally
+            {
+                if (oldObj != IntPtr.Zero && memDc != IntPtr.Zero)
+                {
+                    SelectObject(memDc, oldObj);
+                }
+                if (hBmp != IntPtr.Zero)
+                {
+                    DeleteObject(hBmp);
+                }
+                if (memDc != IntPtr.Zero)
+                {
+                    DeleteDC(memDc);
+                }
+                ReleaseDC(IntPtr.Zero, screenDc);
+            }
+        }
+
+        public static byte[] CropRgb(byte[] rgb, int width, int height, double rx, double ry, double rw, double rh, out int cropW, out int cropH)
+        {
+            int x0 = Math.Max(0, Math.Min(width - 1, (int)(rx * width)));
+            int y0 = Math.Max(0, Math.Min(height - 1, (int)(ry * height)));
+            int x1 = Math.Max(x0 + 1, Math.Min(width, (int)((rx + rw) * width)));
+            int y1 = Math.Max(y0 + 1, Math.Min(height, (int)((ry + rh) * height)));
+            cropW = x1 - x0;
+            cropH = y1 - y0;
+
+            byte[] outBuf = new byte[cropW * cropH * 3];
+            int srcStride = width * 3;
+            int dstStride = cropW * 3;
+            for (int y = 0; y < cropH; y++)
+            {
+                Buffer.BlockCopy(rgb, (y0 + y) * srcStride + x0 * 3, outBuf, y * dstStride, dstStride);
+            }
+            return outBuf;
+        }
+
+        public static double MeanAbsDiff(byte[] a, byte[] b)
+        {
+            if (a == null || b == null || a.Length != b.Length || a.Length == 0)
+            {
+                return 255.0;
+            }
+            long total = 0;
+            for (int i = 0; i < a.Length; i++)
+            {
+                int diff = a[i] - b[i];
+                total += diff >= 0 ? diff : -diff;
+            }
+            return (double)total / (double)a.Length;
+        }
+
+        public static void SavePpm(string path, int width, int height, byte[] rgb)
+        {
+            string header = "P6\n" + width.ToString() + " " + height.ToString() + "\n255\n";
+            byte[] hdrBytes = System.Text.Encoding.ASCII.GetBytes(header);
+            using (FileStream fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                fs.Write(hdrBytes, 0, hdrBytes.Length);
+                fs.Write(rgb, 0, rgb.Length);
+            }
+        }
+    }
+
+    public sealed class TrialInput
+    {
+        public int TrialIndex { get; set; }
+        public int Round { get; set; }
+        public string QueryId { get; set; }
+        public string Category { get; set; }
+        public string Query { get; set; }
+        public string ExpectedFilename { get; set; }
+        public bool CapabilityCheck { get; set; }
+    }
+
+    public sealed class FrameRecord
+    {
+        public string Filename { get; set; }
+        public double PtsMs { get; set; }
+        public int TrialIndex { get; set; }
+        public string Phase { get; set; }
+    }
+
+    public sealed class TrialRecord
+    {
+        public int TrialIndex { get; set; }
+        public int Round { get; set; }
+        public string QueryId { get; set; }
+        public string Category { get; set; }
+        public string Query { get; set; }
+        public string ExpectedFilename { get; set; }
+        public bool CapabilityCheck { get; set; }
+        public double T0HotkeyMs { get; set; }
+        public double T2LastKeyMs { get; set; }
+        public double TDismissMs { get; set; }
+        public List<FrameRecord> Frames { get; set; }
+    }
+
+    public sealed class RunOutput
+    {
+        public int ScreenWidth { get; set; }
+        public int ScreenHeight { get; set; }
+        public int DpiScalePercent { get; set; }
+        public int TotalFramesCaptured { get; set; }
+        public List<TrialRecord> Trials { get; set; }
+    }
+
+    public static class TrialDriver
+    {
+        public static RunOutput Execute(
+            TrialInput[] trials,
+            string framesDir,
+            string hotkey,
+            string prefix,
+            string dismissMode,
+            double roiX,
+            double roiY,
+            double roiW,
+            double roiH,
+            int fps,
+            int settleMs,
+            int captureMs,
+            int cooldownMs,
+            int charDelayMs,
+            double wakeDiffThreshold,
+            double resultsDiffThreshold)
+        {
+            DpiHelper.EnsurePerMonitorDpiAware();
+            Directory.CreateDirectory(framesDir);
+
+            int width = DpiHelper.GetPrimaryScreenWidth();
+            int height = DpiHelper.GetPrimaryScreenHeight();
+            int dpiPct = DpiHelper.GetDpiScalePercent();
+            int pollIntervalMs = Math.Max(4, (int)Math.Round(1000.0 / Math.Max(1, fps)));
+
+            Stopwatch clock = new Stopwatch();
+            clock.Start();
+
+            ManualResetEvent overlayReady = new ManualResetEvent(false);
+            SyncBarOverlayForm overlayForm = null;
+            Thread uiThread = new Thread(new ThreadStart(delegate
+            {
+                overlayForm = new SyncBarOverlayForm(clock);
+                overlayForm.Load += new EventHandler(delegate
+                {
+                    overlayReady.Set();
+                });
+                Application.Run(overlayForm);
+            }));
+            uiThread.SetApartmentState(ApartmentState.STA);
+            uiThread.IsBackground = true;
+            uiThread.Start();
+            overlayReady.WaitOne(5000);
+            Thread.Sleep(250);
+
+            int frameSeq = 0;
+            List<TrialRecord> records = new List<TrialRecord>();
+
+            try
+            {
+                for (int i = 0; i < trials.Length; i++)
+                {
+                    TrialInput item = trials[i];
+                    TrialRecord rec = new TrialRecord();
+                    rec.TrialIndex = item.TrialIndex;
+                    rec.Round = item.Round;
+                    rec.QueryId = item.QueryId;
+                    rec.Category = item.Category;
+                    rec.Query = item.Query;
+                    rec.ExpectedFilename = item.ExpectedFilename;
+                    rec.CapabilityCheck = item.CapabilityCheck;
+                    rec.Frames = new List<FrameRecord>();
+
+                    int cropW;
+                    int cropH;
+
+                    // 1. Capture pre-hotkey baseline frame.
+                    double tBase = clock.Elapsed.TotalMilliseconds;
+                    byte[] baseFull = ScreenCapture.CaptureScreenRgb24(width, height);
+                    byte[] baseRoi = ScreenCapture.CropRgb(baseFull, width, height, roiX, roiY, roiW, roiH, out cropW, out cropH);
+                    string baseName = string.Format("frame_{0:D6}.ppm", frameSeq++);
+                    ScreenCapture.SavePpm(Path.Combine(framesDir, baseName), width, height, baseFull);
+                    FrameRecord baseFrame = new FrameRecord();
+                    baseFrame.Filename = baseName;
+                    baseFrame.PtsMs = Math.Round(tBase, 2);
+                    baseFrame.TrialIndex = item.TrialIndex;
+                    baseFrame.Phase = "baseline";
+                    rec.Frames.Add(baseFrame);
+
+                    // 2. Inject global hotkey (T0) and poll for visible wake frame (T1).
+                    rec.T0HotkeyMs = Math.Round(clock.Elapsed.TotalMilliseconds, 2);
+                    InputInjector.SendHotkey(hotkey);
+
+                    bool wakeCaptured = false;
+                    double wakeDeadline = rec.T0HotkeyMs + Math.Max(150, settleMs);
+                    while (clock.Elapsed.TotalMilliseconds < wakeDeadline)
+                    {
+                        double tNow = clock.Elapsed.TotalMilliseconds;
+                        byte[] curFull = ScreenCapture.CaptureScreenRgb24(width, height);
+                        byte[] curRoi = ScreenCapture.CropRgb(curFull, width, height, roiX, roiY, roiW, roiH, out cropW, out cropH);
+                        if (!wakeCaptured && ScreenCapture.MeanAbsDiff(curRoi, baseRoi) >= wakeDiffThreshold)
+                        {
+                            wakeCaptured = true;
+                            string wakeName = string.Format("frame_{0:D6}.ppm", frameSeq++);
+                            ScreenCapture.SavePpm(Path.Combine(framesDir, wakeName), width, height, curFull);
+                            FrameRecord wakeFrame = new FrameRecord();
+                            wakeFrame.Filename = wakeName;
+                            wakeFrame.PtsMs = Math.Round(tNow, 2);
+                            wakeFrame.TrialIndex = item.TrialIndex;
+                            wakeFrame.Phase = "wake";
+                            rec.Frames.Add(wakeFrame);
+                        }
+                        Thread.Sleep(pollIntervalMs);
+                    }
+
+                    // 3. Type optional prefix and query string; mark T2.
+                    if (!string.IsNullOrEmpty(prefix))
+                    {
+                        InputInjector.TypeUnicode(prefix, charDelayMs);
+                        Thread.Sleep(40);
+                    }
+                    InputInjector.TypeUnicode(item.Query, charDelayMs);
+                    rec.T2LastKeyMs = Math.Round(clock.Elapsed.TotalMilliseconds, 2);
+
+                    // 4. Poll post-keystroke frames for result list updates up to captureMs.
+                    byte[] lastSavedRoi = null;
+                    double capDeadline = rec.T2LastKeyMs + Math.Max(200, captureMs);
+                    while (clock.Elapsed.TotalMilliseconds < capDeadline)
+                    {
+                        double tNow = clock.Elapsed.TotalMilliseconds;
+                        byte[] curFull = ScreenCapture.CaptureScreenRgb24(width, height);
+                        byte[] curRoi = ScreenCapture.CropRgb(curFull, width, height, roiX, roiY, roiW, roiH, out cropW, out cropH);
+                        if (lastSavedRoi == null || ScreenCapture.MeanAbsDiff(curRoi, lastSavedRoi) >= resultsDiffThreshold)
+                        {
+                            lastSavedRoi = curRoi;
+                            string resName = string.Format("frame_{0:D6}.ppm", frameSeq++);
+                            ScreenCapture.SavePpm(Path.Combine(framesDir, resName), width, height, curFull);
+                            FrameRecord resFrame = new FrameRecord();
+                            resFrame.Filename = resName;
+                            resFrame.PtsMs = Math.Round(tNow, 2);
+                            resFrame.TrialIndex = item.TrialIndex;
+                            resFrame.Phase = "results";
+                            rec.Frames.Add(resFrame);
+                        }
+                        Thread.Sleep(pollIntervalMs);
+                    }
+
+                    // 5. Dismiss launcher window cleanly (Escape x2 or toggle hotkey).
+                    rec.TDismissMs = Math.Round(clock.Elapsed.TotalMilliseconds, 2);
+                    if (string.Equals(dismissMode, "hotkey", StringComparison.OrdinalIgnoreCase))
+                    {
+                        InputInjector.SendHotkey(hotkey);
+                    }
+                    else
+                    {
+                        InputInjector.SendEscape();
+                        Thread.Sleep(80);
+                        InputInjector.SendEscape();
+                    }
+
+                    Thread.Sleep(Math.Max(100, cooldownMs));
+                    records.Add(rec);
+                }
+            }
+            finally
+            {
+                if (overlayForm != null && !overlayForm.IsDisposed)
+                {
+                    try
+                    {
+                        overlayForm.BeginInvoke(new MethodInvoker(delegate
+                        {
+                            overlayForm.Close();
+                        }));
+                    }
+                    catch (InvalidOperationException) { }
+                }
+                uiThread.Join(2000);
+            }
+
+            RunOutput output = new RunOutput();
+            output.ScreenWidth = width;
+            output.ScreenHeight = height;
+            output.DpiScalePercent = dpiPct;
+            output.TotalFramesCaptured = frameSeq;
+            output.Trials = records;
+            return output;
+        }
+    }
+}

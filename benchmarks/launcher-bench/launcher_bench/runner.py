@@ -17,7 +17,12 @@ from .corpus import load_corpus_metadata
 from .evidence import collect_environment, sanitize_obj, sanitize_text, write_sha256sums
 from .helper import ensure_helper_compiled, run_preflight_helper
 from .icloud import evaluate_hydration_audit, snapshot_icloud_dir
-from .metrics import measure_idle_cpu, measure_package_sizes, measure_process_group_footprint
+from .metrics import (
+    find_matching_processes,
+    measure_idle_cpu,
+    measure_package_sizes,
+    measure_process_group_footprint,
+)
 from .profiles import get_tool_profile, read_app_metadata, resolve_installed_app
 
 
@@ -97,7 +102,7 @@ def run_preflight(
         if not manifest.get("spotlight_indexable_hint", True):
             msg = (
                 f"Corpus {corpus_dir} appears excluded from Spotlight (e.g. under /tmp). "
-                "Place corpus under ~/LauncherBenchCorpus for Spotlight/Raycast/Alfred indexing."
+                "Place corpus under ~/LauncherBenchCorpus for Spotlight/Raycast/Alfred/Ueli indexing."
             )
             if dry_run:
                 warnings.append(msg)
@@ -110,6 +115,25 @@ def run_preflight(
                 f"Spotlight probe file {probe_name!r} was not yet returned by `mdfind -onlyin`; "
                 "ensure mds/mds_stores has finished indexing before trusting real results."
             )
+
+    running_procs = find_matching_processes(
+        profile.process_names,
+        helper_process_prefixes=profile.helper_process_prefixes,
+    )
+    running_summary = {
+        "total": len(running_procs),
+        "main": sum(1 for p in running_procs if p.get("role", "main") == "main"),
+        "helpers": sum(1 for p in running_procs if p.get("role") == "helper"),
+        "rss_mib": round(sum(p["rss_kib"] for p in running_procs) / 1024.0, 2),
+    }
+    if running_summary["total"] == 0:
+        if tool_id == "ueli":
+            warnings.append(
+                "Ueli is not currently running. Launch Ueli 9, enable its File Search extension "
+                "(Spotlight/mdfind backend), and verify its global hotkey before running."
+            )
+        else:
+            warnings.append(f"{profile.display_name} is not currently running; launch it and verify its hotkey before running.")
 
     if platform.system() == "Darwin":
         if helper_error:
@@ -136,6 +160,7 @@ def run_preflight(
             "corpus_seed": manifest.get("seed"),
             "corpus_paths_sha256": manifest.get("corpus_paths_sha256"),
             "spotlight": spotlight_info,
+            "running_processes": running_summary,
             "permissions": helper_preflight,
             "warnings": warnings,
             "blockers": blockers,
@@ -275,6 +300,7 @@ def run_benchmark(
         dry_doc = sanitize_obj(
             {
                 "schema_version": SCHEMA_VERSION,
+                "platform": "macos",
                 "status": "dry_run",
                 "synthetic_fixture": False,
                 "tool": tool_id,
@@ -349,9 +375,16 @@ def run_benchmark(
         time.sleep(cooldown_before_footprint_s)
 
     resolved_app = resolve_installed_app(profile, explicit_app_path=app_path_override)
-    footprint_info = measure_process_group_footprint(profile.process_names)
+    footprint_info = measure_process_group_footprint(
+        profile.process_names,
+        helper_process_prefixes=profile.helper_process_prefixes,
+    )
     package_info = measure_package_sizes(resolved_app, dmg_path=dmg_path)
-    idle_cpu = measure_idle_cpu(profile.process_names, duration_s=idle_seconds)
+    idle_cpu = measure_idle_cpu(
+        profile.process_names,
+        duration_s=idle_seconds,
+        helper_process_prefixes=profile.helper_process_prefixes,
+    )
 
     if icloud_dir is not None:
         icloud_after = snapshot_icloud_dir(icloud_dir)
@@ -384,6 +417,7 @@ def run_benchmark(
     result_doc = sanitize_obj(
         {
             "schema_version": SCHEMA_VERSION,
+            "platform": "macos",
             "status": "measured",
             "synthetic_fixture": False,
             "tool": tool_id,

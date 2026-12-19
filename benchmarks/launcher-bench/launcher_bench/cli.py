@@ -12,7 +12,7 @@ from .analyzer import analyze_recording
 from .compare import compare_results
 from .corpus import prepare_corpus
 from .profiles import CANONICAL_TOOL_ORDER
-from .runner import run_benchmark
+from .runner import run_benchmark, run_preflight
 
 
 def _parse_roi(raw: str | None) -> tuple[float, float, float, float] | None:
@@ -45,6 +45,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_prep.add_argument("--rounds", type=int, default=DEFAULT_ROUNDS, help=f"Shuffled trial rounds (default: {DEFAULT_ROUNDS})")
     p_prep.add_argument("--force", action="store_true", help="Clean and regenerate existing corpus directory")
+
+    # preflight
+    p_pre = sub.add_parser("preflight", help="Check installed app, running processes, Spotlight status, and permissions")
+    p_pre.add_argument("--tool", choices=CANONICAL_TOOL_ORDER, required=True, help="Launcher profile to inspect")
+    p_pre.add_argument("--corpus", type=Path, required=True, help="Prepared corpus directory")
+    p_pre.add_argument("--app-path", type=Path, default=None, help="Explicit .app bundle path override")
 
     # run
     p_run = sub.add_parser("run", help="Run black-box ScreenCaptureKit + CGEvent benchmark for one launcher")
@@ -99,6 +105,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             queries_per_category=ns.queries_per_category,
             rounds=ns.rounds,
             force=ns.force,
+        )
+    elif ns.command == "preflight":
+        out = run_preflight(
+            tool_id=ns.tool,
+            corpus_dir=ns.corpus,
+            app_path_override=ns.app_path,
+            dry_run=True,
         )
     elif ns.command == "run":
         out = run_benchmark(

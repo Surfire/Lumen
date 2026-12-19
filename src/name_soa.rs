@@ -1215,9 +1215,131 @@ struct StagedRow {
     size_bytes: i64,
 }
 
+fn strip_windows_verbatim_prefix(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 6
+        && (bytes[0] == b'\\' || bytes[0] == b'/')
+        && (bytes[1] == b'\\' || bytes[1] == b'/')
+        && bytes[2] == b'?'
+        && (bytes[3] == b'\\' || bytes[3] == b'/')
+        && bytes[4].is_ascii_alphabetic()
+        && bytes[5] == b':'
+    {
+        &raw[4..]
+    } else {
+        raw
+    }
+}
+
+fn windows_drive_letter_str(raw: &str) -> Option<u8> {
+    let trimmed = strip_windows_verbatim_prefix(raw.trim());
+    let bytes = trimmed.as_bytes();
+    (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        .then(|| bytes[0].to_ascii_uppercase())
+}
+
+fn is_windows_drive_root_str(raw: &str) -> bool {
+    let trimmed = strip_windows_verbatim_prefix(raw.trim());
+    let bytes = trimmed.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes[2..].iter().all(|&b| b == b'\\' || b == b'/')
+}
+
+fn normalize_windows_path_for_prefix(raw: &str) -> String {
+    strip_windows_verbatim_prefix(raw.trim())
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+fn windows_path_under_prefix(parent: &str, prefix: &str) -> bool {
+    let p = normalize_windows_path_for_prefix(parent);
+    let a = normalize_windows_path_for_prefix(prefix);
+    !a.is_empty()
+        && (p == a
+            || p.strip_prefix(&a)
+                .is_some_and(|rest| rest.starts_with('\\')))
+}
+
+fn is_windows_system_or_program_path(raw: &str) -> bool {
+    let trimmed = strip_windows_verbatim_prefix(raw.trim());
+    let bytes = trimmed.as_bytes();
+    if !(bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':') {
+        return false;
+    }
+    let rest = trimmed[2..].trim_start_matches(['\\', '/']);
+    let Some(first_seg) = rest.split(['\\', '/']).next().filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    const SYSTEM_OR_PROGRAM_DIRS: &[&str] = &[
+        "program files",
+        "program files (x86)",
+        "windows",
+        "programdata",
+        "recovery",
+        "perflogs",
+        "$recycle.bin",
+        "system volume information",
+    ];
+    SYSTEM_OR_PROGRAM_DIRS
+        .iter()
+        .any(|dir| first_seg.eq_ignore_ascii_case(dir))
+}
+
+fn is_user_area_parent(
+    parent: &str,
+    parent_path: &Path,
+    home: Option<&Path>,
+    scope: Option<&Scope>,
+) -> bool {
+    if home.is_some_and(|h| {
+        parent_path.starts_with(h) || crate::platform::strip_prefix_folded(parent_path, h).is_some()
+    }) {
+        return true;
+    }
+    if windows_drive_letter_str(parent).is_some() {
+        if is_windows_system_or_program_path(parent)
+            || is_installed_app_dir(parent_path, home)
+            || crate::system_path(parent_path)
+        {
+            return false;
+        }
+        let home_drive = home
+            .and_then(|h| h.to_str())
+            .and_then(windows_drive_letter_str)
+            .unwrap_or(b'C');
+        if let Some(scope) = scope {
+            return scope
+                .roots
+                .iter()
+                .chain(&scope.allow)
+                .chain(scope.content_roots.iter().flatten())
+                .any(|anchor| {
+                    let Some(anchor_str) = anchor.to_str() else {
+                        return false;
+                    };
+                    if is_windows_drive_root_str(anchor_str)
+                        && windows_drive_letter_str(anchor_str) == Some(home_drive)
+                    {
+                        return false;
+                    }
+                    if is_windows_system_or_program_path(anchor_str)
+                        || is_installed_app_dir(anchor, home)
+                    {
+                        return false;
+                    }
+                    windows_path_under_prefix(parent, anchor_str)
+                });
+        }
+    }
+    false
+}
+
 fn compute_parent_flags(parent: &str, home: Option<&Path>, scope: Option<&Scope>) -> u8 {
     let parent_path = Path::new(parent);
-    (if home.is_some_and(|h| parent_path.starts_with(h)) {
+    (if is_user_area_parent(parent, parent_path, home, scope) {
         USER_AREA
     } else {
         0
@@ -1901,7 +2023,7 @@ impl NameIndex {
             }
             let pid = self.parent_ids[id] as usize;
             let pflags = self.parent_flags[pid];
-            let mut f = *slot & !NOISE;
+            let mut f = (*slot & !(NOISE | USER_AREA)) | (pflags & USER_AREA);
             if pflags & NOISE != 0 {
                 f |= NOISE;
             } else if f & USER_AREA != 0 {
@@ -4532,5 +4654,64 @@ mod tests {
 
         drop((reader, writer, _lease));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_windows_non_system_drives_and_subfolders_get_user_area_without_elevating_system_dirs()
+     {
+        let home = Path::new(r"C:\Users\Alice");
+        let scope_c_and_d = Scope {
+            roots: vec![PathBuf::from(r"C:\"), PathBuf::from(r"D:\")],
+            ..Scope::default()
+        };
+
+        let d_flags = compute_parent_flags(r"D:\Work\Reports", Some(home), Some(&scope_c_and_d));
+        assert_ne!(
+            d_flags & USER_AREA,
+            0,
+            "D:\\Work\\Reports must be USER_AREA"
+        );
+        assert_eq!(d_flags & NOISE, 0);
+        assert!(
+            !rank_prefix(1, 1, 2, d_flags, 100, Kind::Doc).4,
+            "explicit D:\\ user files must not be deprioritized behind C:\\ / apps"
+        );
+
+        // System/program folders remain excluded from USER_AREA even under explicit volume roots.
+        for excluded in [
+            r"C:\Program Files\Demo",
+            r"C:\Program Files (x86)\Demo",
+            r"C:\Windows\System32",
+            r"C:\ProgramData\Vendor",
+            r"D:\$Recycle.Bin\S-1-5",
+            r"D:\System Volume Information",
+        ] {
+            let flags = compute_parent_flags(excluded, Some(home), Some(&scope_c_and_d));
+            assert_eq!(
+                flags & USER_AREA,
+                0,
+                "{excluded} must never be promoted to USER_AREA"
+            );
+        }
+
+        // Adding whole C:\ does not promote arbitrary unconfigured C:\ folders,
+        // while an explicit C:\Work root does.
+        assert_eq!(
+            compute_parent_flags(r"C:\Random", Some(home), Some(&scope_c_and_d)) & USER_AREA,
+            0
+        );
+        let scope_c_work = Scope {
+            roots: vec![PathBuf::from(r"C:\Work")],
+            ..Scope::default()
+        };
+        assert_ne!(
+            compute_parent_flags(r"C:\Work\Notes", Some(home), Some(&scope_c_work)) & USER_AREA,
+            0
+        );
+        // Boundary check: C:\Work2 must not match C:\Work.
+        assert_eq!(
+            compute_parent_flags(r"C:\Work2\Notes", Some(home), Some(&scope_c_work)) & USER_AREA,
+            0
+        );
     }
 }

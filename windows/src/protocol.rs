@@ -1101,6 +1101,7 @@ pub struct MftVolumeView {
     pub mft_accessible: bool,
     pub access_state: String,
     pub fallback_reason: Option<String>,
+    pub is_external: bool,
 }
 
 /// Opt-in NTFS MFT fast indexing status and per-drive diagnostics.
@@ -1985,6 +1986,7 @@ mod tests {
                     mft_accessible: false,
                     access_state: "requires_elevation".to_string(),
                     fallback_reason: Some("MFT access requires elevation".to_string()),
+                    is_external: false,
                 }],
             },
             mft_acceleration_enabled: true,

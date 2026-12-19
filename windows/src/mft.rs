@@ -41,6 +41,14 @@ pub struct NtfsVolumeInfo {
     pub mft_accessible: bool,
     pub access_state: MftAccessState,
     pub fallback_reason: Option<String>,
+    #[serde(default)]
+    pub is_external: bool,
+}
+
+/// Returns `true` when a detected fixed volume can be offered as a primary scan-root quick-add pill.
+/// External/removable/USB/SD/MMC fixed drives must be indexed through the External Volumes card instead.
+pub fn is_primary_quick_add_eligible(vol: &NtfsVolumeInfo) -> bool {
+    !vol.is_external
 }
 
 /// Cloud-placeholder and reparse tags derived solely from Win32 file attributes.
@@ -595,6 +603,7 @@ fn detect_ntfs_volumes_windows() -> Vec<NtfsVolumeInfo> {
         if unsafe { GetDriveTypeW(PCWSTR::from_raw(root_w.as_ptr())) } != DRIVE_FIXED {
             continue;
         }
+        let is_external = lumen::is_external_path(std::path::Path::new(&root_path));
 
         let (volume_label, filesystem) = match query_fixed_volume_info(letter) {
             Ok(info) => info,
@@ -607,6 +616,7 @@ fn detect_ntfs_volumes_windows() -> Vec<NtfsVolumeInfo> {
                     mft_accessible: false,
                     access_state: MftAccessState::Unavailable,
                     fallback_reason: Some(reason),
+                    is_external,
                 });
                 continue;
             }
@@ -621,6 +631,7 @@ fn detect_ntfs_volumes_windows() -> Vec<NtfsVolumeInfo> {
                 mft_accessible: false,
                 access_state: MftAccessState::NotNtfs,
                 fallback_reason: Some(format!("filesystem is {filesystem}, not NTFS")),
+                is_external,
             });
             continue;
         }
@@ -634,6 +645,7 @@ fn detect_ntfs_volumes_windows() -> Vec<NtfsVolumeInfo> {
                 mft_accessible: true,
                 access_state: MftAccessState::Available,
                 fallback_reason: None,
+                is_external,
             }),
             Err((access_state, reason)) => volumes.push(NtfsVolumeInfo {
                 drive_letter,
@@ -643,6 +655,7 @@ fn detect_ntfs_volumes_windows() -> Vec<NtfsVolumeInfo> {
                 mft_accessible: false,
                 access_state,
                 fallback_reason: Some(reason),
+                is_external,
             }),
         }
     }
@@ -1003,5 +1016,31 @@ mod tests {
                 assert!(!vol.root_path.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn primary_quick_add_excludes_external_fixed_drives() {
+        let internal = NtfsVolumeInfo {
+            drive_letter: "D:".to_string(),
+            root_path: r"D:\".to_string(),
+            volume_label: "Data".to_string(),
+            filesystem: "NTFS".to_string(),
+            mft_accessible: false,
+            access_state: MftAccessState::RequiresElevation,
+            fallback_reason: None,
+            is_external: false,
+        };
+        let usb_fixed = NtfsVolumeInfo {
+            drive_letter: "E:".to_string(),
+            root_path: r"E:\".to_string(),
+            volume_label: "USB SSD".to_string(),
+            filesystem: "NTFS".to_string(),
+            mft_accessible: false,
+            access_state: MftAccessState::RequiresElevation,
+            fallback_reason: None,
+            is_external: true,
+        };
+        assert!(is_primary_quick_add_eligible(&internal));
+        assert!(!is_primary_quick_add_eligible(&usb_fixed));
     }
 }

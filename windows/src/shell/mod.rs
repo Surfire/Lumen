@@ -456,6 +456,7 @@ pub(super) fn mft_volume_to_view(vol: &NtfsVolumeInfo) -> MftVolumeView {
         mft_accessible: vol.mft_accessible,
         access_state: access_state.to_string(),
         fallback_reason: vol.fallback_reason.clone(),
+        is_external: vol.is_external,
     }
 }
 

@@ -192,10 +192,10 @@ python3 scripts/benchmark.py --entries 500000 --profile 8gb
 
 - **01 · Busca Rust em todo o disco &amp; pré-visualizações universais**: `crates/lumen-domain` combina nomes de arquivos, pinyin, siglas camelCase, erros de 1 caractere, `content_cjk_bigram` e vetores semânticos via RRF sem deixar nomes de pastas soterrarem correspondências de conteúdo. Veja Markdown, Word/RTF, Excel multi-abas, código e PDFs destacados com `⌘Y` / `Ctrl+Y` ou `Space`.
 - **02 · Quick Switch em Abrir/Salvar &amp; navegação com `Tab`**: Fixe pastas abertas do Finder/Explorer ou salte direto para qualquer pasta em diálogos Abrir/Salvar preservando o nome do arquivo. Pressione `Tab` em um diretório para navegar por subpastas ou `⌘K` / `Ctrl+K` para Abrir em Ferramentas de IA, Terminal, Copiar Arquivo ou Executar como Administrador (`Ctrl+Shift+Enter` no Windows).
-- **03 · Ativação por tecla `Win` única &amp; atalhos personalizáveis**: O toque único na tecla `Win` / `RWin` no Windows (nascido de feedback real da comunidade) ganha em `v0.12.1+` atalhos de painel totalmente personalizáveis com detecção ao vivo de conflitos no sistema.
-- **04 · Captura de seleção entre apps &amp; snippets permanentes**: Capture texto ou até 32 arquivos em apps nativos, navegadores e Electron/VS Code; digite `tr` + `⌘↵` / `Ctrl+↵` para substituir no local e salve modelos (`{{date}}`, `{{time}}`, `{{datetime}}`, `{{clipboard}}`) fora do limite da área de transferência.
-- **05 · Personal Agent 2.0 &amp; RAG local offline**: Respostas `ai` / `qa` exibem citações clicáveis `[1] file.pdf · P.12` para saltar à página do PDF; qualquer escrita ou comando solicitado no Quick Ask para em um cartão de aprovação por diff (com backup automático e restauração em 1 clique). Compatível com **Gemma 2**, **oMLX / Ollama** (`127.0.0.1`), `MEMORY.md`, `SKILL.md` e MCP em Rust puro.
-- **06 · Migração em 1 clique, janelas adaptativas &amp; 8 idiomas nativos**: Importe com pré-visualização do Alfred (`.alfredsnippets` / Web Searches) e Raycast (Snippets / Quicklinks / Scripts) sem copiar segredos; organize janelas (`win 21`, `win restore`), converta moedas offline (`$100 to cny`) e use em 8 idiomas nativos.
+- **03 · Toque duplo modificador, tecla `Win` e atalhos livres (`v0.13.0`)**: A máquina Rust `DoubleTapState` ativa toque duplo no macOS (`Ctrl`/`Option`/`Shift`/`Cmd`) e Windows (`Ctrl`/`Alt`/`Shift`/`Win`), além de `Win`/`RWin` único e atalhos personalizáveis com detecção ao vivo de conflitos.
+- **04 · Seleção entre apps, snippets e área de transferência aprimorada (`v0.13.0`)**: Capture texto ou até 32 arquivos (`tr` + `⌘↵`/`Ctrl+↵` para substituir) e modelos (`{{date}}`/`{{clipboard}}`). O histórico aprimorado (`#87` / PR `#98`) inclui atalho dedicado sem prefixo, filtro exato `image`/`图片`, multisseleção `Shift`/`⌘`/`Ctrl` e numerada, edição/mesclagem inline, colagem rica texto+imagem (RTFD/`CF_HTML`), `⌘/Ctrl+↵` colar e voltar, confirmação de exclusão e limpeza por idade×tipo.
+- **05 · Personal Agent 2.0, sessões paralelas e HTTP LAN opt-in (`v0.13.0`)**: Respostas `ai`/`qa` com citações clicáveis `[1] file.pdf · P.12` e cartões diff (backup automático). O Windows agora suporta **sessões Agent paralelas** como no macOS. Compatível com **Gemma 2**, **oMLX/Ollama**, **HTTP LAN/privado opt-in** (loopback por padrão, `#93`), `MEMORY.md`, `SKILL.md` e MCP em Rust.
+- **06 · Schema v6 para bateria, migração e 8 idiomas (`v0.13.0`)**: `PowerPolicy` + E-core/EcoQoS adia indexação pesada na bateria; Schema v6 (`content_fts` externo, `scope_policy_v7`) elimina texto duplicado com cobertura O(1). Importação Alfred/Raycast sem segredos, `win 21`, moedas offline e 8 idiomas nativos.
 
 ---
 
@@ -208,7 +208,8 @@ python3 scripts/benchmark.py --entries 500000 --profile 8gb
 | **Licença e custo** | **MIT · $0 para sempre** | Integrado ao SO | Base grátis / Pro e IA pagos | Powerpack pago | Freeware (fechado) |
 | **Velocidade e RAM** | **0.36–0.93 ms** (`42.6–70.1 MiB` @ 500k) | Lento com arquivos novos/CJK | Índice Spotlight/básico | Baseado no Spotlight | **NTFS MFT sub-ms** |
 | **Quick Switch Abrir/Salvar** | **Integrado** | Não | Não | Não | Via Listary / terceiros |
-| **IA offline e RAG em PDF** | **Integrado (Gemma 2 / Ollama)** | Ligado ao SO/nuvem | Assinatura paga ou BYOK | Apenas workflows | Não |
+| **IA offline / LAN e RAG em PDF** | **Integrado (Gemma 2 / Ollama / LAN)** | Ligado ao SO/nuvem | Assinatura paga ou BYOK | Apenas workflows | Não |
+| **Área de transferência rica multisseleção** | **Integrado (Opt-in · RTFD/`CF_HTML`)** | Não | Histórico básico / Pro | Powerpack pago | Não |
 | **QuickLook `Space` no Explorer** | **Integrado (Windows)** | Apenas macOS Finder | Não | Não | Requer QuickLook externo |
 | **500+ integrações SaaS** | **Não** (MCP e Quicklinks) | Não | **Referência no mercado** | **Workflows extensos** | Não |
 
@@ -222,7 +223,7 @@ python3 scripts/benchmark.py --entries 500000 --profile 8gb
 <a id="also-from-surfire"></a>
 ## Também na Surfire
 
-- **[Surfire/Vela](https://github.com/Surfire/Vela)** — Área de trabalho remota sem VPN e segunda tela nativa a 120 Hz sem escurecer o monitor principal (código aberto MIT) para **macOS, Windows e Android** (incluindo um Desktop Viewer nativo), com monitores virtuais HiDPI adaptativos, ponte Unicode para IME chinês, desbloqueio biométrico e transporte QUIC/`iroh` P2P + USB-C.
+- **[Surfire/Vela](https://github.com/Surfire/Vela)** — Área de trabalho remota sem VPN e segunda tela nativa a 120 Hz sem escurecer o monitor principal (código aberto AGPL-3.0 + MIT Protocol) para **macOS, Windows e Android** (incluindo um Desktop Viewer nativo), com monitores virtuais HiDPI adaptativos, ponte Unicode para IME chinês, desbloqueio biométrico e transporte QUIC/`iroh` P2P + USB-C.
 
 ---
 

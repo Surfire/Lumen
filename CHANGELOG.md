@@ -1,5 +1,26 @@
 # 更新记录
 
+## 0.13.0（build 85）
+
+- **电池功耗治理、统一过滤策略（`scope_policy_v7`）与 Schema v6 存储/状态瘦身（macOS & Windows 双端）**：
+  - 核心层新增 `PowerPolicy`（`AcFull` / `BatteryConserve` / `LowPowerOrHot`），为 `embed` / `image-index` 施加后台 E-core / EcoQoS 优先级并在电池模式下自动延后重型向量、图像与离线模型任务（支持单次强制覆盖与状态提示）。
+  - 收口扫描/索引/诊断过滤策略至 `src/filter_policy.rs`（`scope_policy_v7`），统一 IM 缓存/临时/库目录保护（保留企业微信文档例外）、构建产物与超大源码文档限制（`MAX_CODE_DOCUMENT = 256 KiB`）。
+  - Schema v6 将 `content_fts` 迁移为外置内容表消除双倍正文存储，通过触发器实现 O(1) 语义覆盖率查询，代码/日志/CSV/TSV 仅做词法索引，`image_embedding` 改用单次 `CROSS JOIN` 计数，`SearchSession::status` 按 4 分片缓存。
+- **跨平台双击修饰键全局唤醒（#94，macOS & Windows 双端）**：
+  - 共享 `crates/lumen-domain` 新增纯 Rust `DoubleTapState` 状态机（64B POD + `lumen_double_tap_*` 零分配 C FFI），内置 300ms 按压上限、350ms 间隔上限与 250ms 冷却；任意组合键或鼠标点击即时取消，不影响 `Ctrl+C`/`Ctrl+V`/`Ctrl+Click`。
+  - macOS 支持双击 `Ctrl`/`Option`/`Shift`/`Cmd`，Windows 支持双击 `Ctrl`/`Alt`/`Shift`/`Win`（`WH_KEYBOARD_LL` 始终透传零卡键）；非双击模式零全局监听。
+- **可选局域网 / 私有网络 HTTP 端点支持（#93，macOS & Windows 双端）**：
+  - `crates/lumen-net` 新增 `LocalHttpPolicy`（默认 `LoopbackOnly` 零行为变化）；用户显式开启「允许局域网/私有网络 HTTP」后可连接 RFC 1918 私网 IPv4、IPv6 ULA（`fc00::/7`）与 `*.local` mDNS 本地 AI / 嵌入服务，仍强制拦截公网 HTTP、`0.0.0.0`、`169.254.0.0/16`、`fe80::/10`、userinfo 与重定向。
+  - 双端设置页统一单一 opt-in 开关并贯通翻译/快答、Personal Agent、本地嵌入与 CLI `--allow-lan-http`；macOS `Info.plist` 补齐 `NSAllowsLocalNetworking`，Windows WinHTTP 对私网/`.local` 自动直连绕过系统代理。
+- **Windows 并行多会话 Personal Agent（对齐 macOS 体验）**：
+  - 支持独立会话并行运行与流式输出隔离、运行态与待审批角标及启动前失败状态清理。
+- **跨平台剪贴板历史完整增强（#87 / PR #92 & PR #98，感谢社区贡献者 `@nonpool`）与双端多选稳定性加固**：
+  - **无前缀直达与独立热键**：支持录制独立剪贴板全局快捷键（含反向冲突检测与回滚，禁用双击修饰键），呼出后搜索框为空可直接输入筛选，`图片`/`image` 精确筛选图片记录不混入同名文件。
+  - **原生多选、行内编辑与合并**：支持 `Shift+↑↓` 连选、`⌘/Ctrl+点击` 跳选及顶部「多选」带序号点选；保留文本行内编辑（`⌘/Ctrl+↵` 保存、`Esc` 取消不关窗）与自定义分隔符「合并并复制」，右侧实时多选预览并隐藏单条操作按钮。
+  - **图文混选富文本粘贴与连续粘贴并返回**：`⌘/Ctrl+↵` 粘贴后自动返回历史并保留筛选与选区；图文混选与纯多图走富文本（macOS RTFD/HTML/plain、Windows `CF_HTML`/plain，附 32 MiB 图片预算），Windows 不再泄漏内部图片文件路径；macOS 辅助功能权限缺失时保留选区并提示手动粘贴。
+  - **删除确认与按「时间 × 类型」手动清理**：支持删除前二次确认弹窗（「下次不再提示」与设置开关同步）、行内二次确认（Windows 设置页），以及基于持久化 `last_pasted` 的年龄×类型清理（保留固定项、不删磁盘原文件）；并补齐 8 套语言包 23 个新增词条。
+  - **GA 发布前多选加固**：修复 macOS 非激活面板下 SwiftUI 手势丢修饰键（改用原生 `ClipboardRowClickView`）、多选 0 勾选误高亮/误删/右侧预览塌陷、取消勾选剩 1 条归一化、多选后 `Esc` 优先清选区、取消删除确认保留多选，以及 Windows `Ctrl+点击` 取消勾选焦点漂移、徽章不刷预览、批量删除绕过确认框等缺陷，并补齐双端回归测试。
+
 ## 0.13.0-rc.1（build 84）
 
 - **电池功耗治理、过滤策略统一与 Schema v6 存储/状态瘦身（macOS & Windows 双端）**：

@@ -192,10 +192,10 @@ python3 scripts/benchmark.py --entries 500000 --profile 8gb
 
 - **01 · 全盤 Rust 秒搜與萬用預覽**：共用 `crates/lumen-domain` 透過 RRF 統一融合檔名、拼音/首字母、駝峰縮寫、1 字元容錯、`content_cjk_bigram` 與語意向量，避免資料夾名稱擠掉唯一的內文命中。按 `⌘Y` / `Ctrl+Y` 或 `Space` 預覽 Markdown、Word/RTF、多工作表 Excel、程式碼與高亮頁碼 PDF。
 - **02 · 開啟/儲存對話方塊 Quick Switch 與 `Tab` 目錄鑽取**：在任意開啟或儲存對話方塊中釘選目前 Finder/檔案總管目錄或跨盤跳轉，完整保留儲存檔名；於資料夾按下 `Tab` 進行無空白路徑問題的階層瀏覽，或按 `⌘K` / `Ctrl+K` 開啟 AI 工具、終端機、複製檔案或 Windows 系統管理員執行（`Ctrl+Shift+Enter`）。
-- **03 · 單鍵 `Win` 喚醒與全量自訂面板快捷鍵**：依社群使用者實測回饋，Windows 端支援單敲 `Win` / `RWin` 喚醒，`v0.12.1+` 更全面開放面板動作快捷鍵自訂、即時系統熱鍵衝突偵測與一鍵互換/重設。
-- **04 · 跨應用選取直通與獨立永久片段**：於原生軟體、瀏覽器與 Electron/VS Code 擷取選取文字或最多 32 個檔案，輸入 `tr` + `⌘↵` / `Ctrl+↵` 原位替換；常用片段支援 `{{date}}`、`{{time}}`、`{{datetime}}`、`{{clipboard}}`，獨立儲存不受剪貼簿清除影響。
-- **05 · Personal Agent 2.0 與離線本機 RAG**：行內 `ai` / `qa` 回答提供可點擊跳頁的 `[1] file.pdf · P.12` 引文；從快答列觸發的任何檔案修改或命令一律停在互動式 Diff 審批卡片（自動備份並支援一鍵還原）。支援一鍵取得 **Gemma 2**、本機 **oMLX / Ollama**（`127.0.0.1`）、`MEMORY.md`、`SKILL.md` 及純 Rust MCP 工具。
-- **06 · 一鍵匯入、自適應視窗排列與 8 國語系**：從 Alfred（`.alfredsnippets` / Web Searches）與 Raycast（Snippets / Quicklinks / Scripts）預覽匯入且不觸碰機密金鑰；提供 `win 21` / `win restore` 視窗排列、`$100 to cny` 離線匯率換算與 8 種原生介面語言。
+- **03 · 雙擊修飾鍵喚醒、單鍵 `Win` 與全量自訂快捷鍵（`v0.13.0`）**：共用純 Rust `DoubleTapState` 狀態機，支援 macOS 雙擊 `Ctrl`/`Option`/`Shift`/`Cmd` 與 Windows 雙擊 `Ctrl`/`Alt`/`Shift`/`Win`（及單敲 `Win`/`RWin`），並開放全量面板動作快捷鍵自訂、即時系統熱鍵衝突偵測與一鍵互換/重設。
+- **04 · 跨應用選取直通、永久片段與剪貼簿歷史增強（`v0.13.0`）**：於原生軟體、瀏覽器與 Electron/VS Code 擷取選取文字或最多 32 個檔案（`tr` + `⌘↵` / `Ctrl+↵` 原位替換）；常用片段支援 `{{date}}`/`{{clipboard}}` 變數。剪貼簿歷史增強（`#87` / PR `#98`）新增獨立熱鍵無前綴直達、精確 `圖片`/`image` 篩選、原生 `Shift`/`⌘`/`Ctrl` 與序號多選、行內編輯與自訂分隔符號合併、圖文混選富文字貼上（RTFD/`CF_HTML`）、`⌘/Ctrl+↵` 貼上並返回、刪除確認對話方塊及依時間×類型清理。
+- **05 · Personal Agent 2.0、並行多會話與可選區域網路 HTTP（`v0.13.0`）**：行內 `ai` / `qa` 回答提供 `[1] file.pdf · P.12` 點擊跳頁與互動式 Diff 審批卡片（自動備份一鍵還原）。Windows 新增**並行多會話 Agent** 對齊 macOS。支援一鍵取得 **Gemma 2**、本機 **oMLX / Ollama**（`127.0.0.1`）與**預設關閉、按需開啟的區域網路/私網 HTTP**（`192.168.x.x` / `*.local`，`#93`）、`MEMORY.md`、`SKILL.md` 及純 Rust MCP 工具。
+- **06 · 電池優先 Schema v6、一鍵匯入與 8 國語系（`v0.13.0`）**：`PowerPolicy` + E-core / EcoQoS 於電池模式下自動延後重型向量/圖像建置，Schema v6 外置 `content_fts` 與 `scope_policy_v7` 消除雙倍內文儲存並提供 O(1) 語意覆蓋率查詢；支援從 Alfred/Raycast 無金鑰預覽匯入、`win 21` 視窗排列、`$100 to cny` 離線匯率換算與 8 種原生介面語言。
 
 ---
 
@@ -208,7 +208,8 @@ python3 scripts/benchmark.py --entries 500000 --profile 8gb
 | **授權與費用** | **MIT · 永久免費 $0** | 系統內建 | 核心免費 / Pro &amp; AI 付費 | Powerpack 付費 | 閉源免費軟體 |
 | **全盤速度與記憶體** | **0.36–0.93 ms**（50 萬檔案 `42.6–70.1 MiB`） | 新建或中文常較慢 | 依賴 Spotlight/基礎索引 | 依賴 Spotlight | **亞毫秒 NTFS MFT** |
 | **開啟/儲存對話方塊秒切** | **原生內建** | 無 | 無 | 無 | 需搭配 Listary 等工具 |
-| **離線本機 AI 與 PDF RAG** | **內建（Gemma 2 / Ollama）** | 綁定系統/雲端 | 需付費訂閱或 BYOK | 僅靠工作流延伸 | 無 |
+| **離線本機 / 區域網路 AI 與 PDF RAG** | **內建（Gemma 2 / Ollama / 可選 LAN）** | 綁定系統/雲端 | 需付費訂閱或 BYOK | 僅靠工作流延伸 | 無 |
+| **圖文多選剪貼簿歷史** | **內建（預設關閉 · RTFD/`CF_HTML`）** | 無 | 基礎 / Pro 歷史 | Powerpack 付費 | 無 |
 | **檔案總管空白鍵 QuickLook** | **原生內建（Windows）** | 僅 macOS Finder | 無 | 無 | 需額外安裝 QuickLook |
 | **原生中文拼音/雙字加速** | **原生內建** | 部分支援 | 基礎支援 | 需外掛工作流 | 需外掛延伸 |
 | **500+ SaaS 外掛市集** | **無**（提供 MCP 與快鏈） | 無 | **生態最完整** | **豐富工作流** | 無 |
@@ -223,7 +224,7 @@ python3 scripts/benchmark.py --entries 500000 --profile 8gb
 <a id="also-from-surfire"></a>
 ## 同系列開源專案（Also from Surfire）
 
-- **[Surfire/Vela](https://github.com/Surfire/Vela)** — 開源（MIT）不黑屏 120Hz 原生虛擬副屏與零 VPN 遠端桌面，橫跨 **macOS、Windows 與 Android**（含原生 Desktop Viewer 桌面檢視端），具備自適應 HiDPI 虛擬螢幕、中文輸入法 Unicode 橋接、生物辨識解鎖，以及 QUIC/`iroh` P2P 與 USB-C 傳輸。
+- **[Surfire/Vela](https://github.com/Surfire/Vela)** — 開源（AGPL-3.0 + MIT Protocol）不黑屏 120Hz 原生虛擬副屏與零 VPN 遠端桌面，橫跨 **macOS、Windows 與 Android**（含原生 Desktop Viewer 桌面檢視端），具備自適應 HiDPI 虛擬螢幕、中文輸入法 Unicode 橋接、生物辨識解鎖，以及 QUIC/`iroh` P2P 與 USB-C 傳輸。
 
 ---
 

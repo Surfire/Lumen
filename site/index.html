@@ -115,7 +115,7 @@
       <div class="container">
         <div class="hero-copy">
           <div class="hero-badges">
-            <span class="meta-pill" data-i18n="heroBadge">v0.12.1 · macOS 14+ Universal &amp; Windows 10/11 · MIT Open Source</span>
+            <span class="meta-pill" data-i18n="heroBadge">v0.13.0 · macOS 14+ Universal &amp; Windows 10/11 · MIT Open Source</span>
             <a class="bench-rank-badge" id="bench-rank-slot" href="#benchmarks" hidden data-slot="launcher-benchmark-rank" data-i18n="benchRankBadge">Benchmarked #1 fastest Mac file launcher →</a>
           </div>
 
@@ -200,6 +200,7 @@
                 <button type="button" class="sim-chip" data-sim-query="s:>10mb"><code>s:&gt;10mb</code> <span data-i18n="simPresetSize">Size Filter</span></button>
                 <button type="button" class="sim-chip" data-sim-query="qa 总结"><code>qa 总结</code> <span data-i18n="simPresetQa">Local RAG</span></button>
                 <button type="button" class="sim-chip" data-sim-query="tr"><code>tr</code> <span data-i18n="simPresetTr">Translate</span></button>
+                <button type="button" class="sim-chip" data-sim-query="cb"><code>cb</code> <span data-i18n="simPresetCb">Clipboard</span></button>
                 <button type="button" class="sim-chip" data-sim-query="win 21"><code>win 21</code> <span data-i18n="simPresetWin">Window Tile</span></button>
               </div>
 
@@ -217,7 +218,7 @@
                     autocomplete="off"
                     spellcheck="false"
                     aria-label="Try Lumen search query"
-                    placeholder="Type xm, s:>10mb, qa 总结, tr, or win 21…">
+                    placeholder="Type xm, s:>10mb, qa 总结, tr, cb, or win 21…">
                   <span class="sim-latency" id="sim-latency" aria-live="polite">0.79 ms</span>
                   <button type="button" class="sim-clear-btn" id="sim-clear" aria-label="Clear query" title="Esc">×</button>
                 </div>
@@ -431,7 +432,7 @@
           <article class="boundary-item">
             <div class="boundary-tag" data-i18n="priv1Tag">01 · Zero Telemetry &amp; SHA-256 Affinity</div>
             <h3 data-i18n="priv1Title">No accounts, tracking, or query history uploads</h3>
-            <p data-i18n="priv1Body">Zero analytics or background telemetry. Frecency is stored locally as irreversible SHA-256 hashes—never plaintext paths. AI requests leave your machine only when you press Return on tr or ai toward an endpoint you configured.</p>
+            <p data-i18n="priv1Body">Zero analytics or background telemetry. Frecency is stored locally as irreversible SHA-256 hashes—never plaintext paths. AI requests leave your machine only when you press Return on tr or ai toward an endpoint you configured (loopback-only by default; private LAN HTTP requires explicit opt-in).</p>
           </article>
 
           <article class="boundary-item">
@@ -443,7 +444,7 @@
           <article class="boundary-item">
             <div class="boundary-tag" data-i18n="priv3Tag">03 · Password Hard-Abort · Clipboard Opt-In</div>
             <h3 data-i18n="priv3Title">Password-field abort &amp; clipboard off by default</h3>
-            <p data-i18n="priv3Body">Focused password fields and 5 password-manager markers hard-abort before touching selection or clipboard. Clipboard history ships off by default on both OSes, skips remote-desktop bridges (rdpclip.exe), and isolates 60s quick-pick from disk.</p>
+            <p data-i18n="priv3Body">Focused password fields and 5 password-manager markers hard-abort before touching selection or clipboard. Clipboard history ships off by default on both OSes, skips remote-desktop bridges (rdpclip.exe), enforces delete confirmation &amp; age×type cleanup, and isolates 60s quick-pick from disk.</p>
           </article>
 
           <article class="boundary-item">
@@ -477,26 +478,26 @@
 
           <article class="workflow-card">
             <span class="workflow-num">03</span>
-            <h3 data-i18n="wf3Title">Single-Key Win &amp; Custom Keybindings</h3>
-            <p data-i18n="wf3Body">Bind single-tap Win / RWin wake on Windows without breaking Win+E/D/Shift+S, and customize panel action shortcuts (v0.12.1+) with live conflict detection and one-click reset.</p>
+            <h3 data-i18n="wf3Title">Double-Tap Modifiers, Win Key &amp; Custom Shortcuts</h3>
+            <p data-i18n="wf3Body">Bind double-tap Ctrl/Option/Shift/Cmd (macOS) or Ctrl/Alt/Shift/Win (Windows) via a shared pure-Rust state machine, single-tap Win / RWin wake, and full custom panel shortcuts with live conflict detection and one-click reset.</p>
           </article>
 
           <article class="workflow-card">
             <span class="workflow-num">04</span>
-            <h3 data-i18n="wf4Title">Selection Pass-Through &amp; Snippets</h3>
-            <p data-i18n="wf4Body">Grab selected text or up to 32 files across native apps, browsers, and Electron/VS Code. Type tr + ⌘↵ / Ctrl+↵ to replace in place; keep {{date}} / {{clipboard}} templates in permanent Snippets.</p>
+            <h3 data-i18n="wf4Title">Selection, Snippets &amp; Rich Clipboard</h3>
+            <p data-i18n="wf4Body">Grab selected text or up to 32 files (tr + ⌘↵ / Ctrl+↵ replace in place); keep {{date}} / {{clipboard}} templates in Snippets. Enhanced clipboard adds a dedicated hotkey with prefix-free search, Shift/⌘/Ctrl &amp; numbered multi-select, inline edit/merge, mixed RTFD/CF_HTML paste, and ⌘/Ctrl+↵ paste-and-return.</p>
           </article>
 
           <article class="workflow-card">
             <span class="workflow-num">05</span>
-            <h3 data-i18n="wf5Title">Personal Agent 2.0 &amp; Offline RAG</h3>
-            <p data-i18n="wf5Body">Inline ai / qa answers cite clickable [1] file.pdf · P.12 pages; file edits stop at interactive approval diffs with Auto Safe backups. Supports 1-click Gemma 2, local oMLX/Ollama, MEMORY.md, SKILL.md, and Rust MCP.</p>
+            <h3 data-i18n="wf5Title">Personal Agent 2.0, Parallel Runs &amp; LAN AI</h3>
+            <p data-i18n="wf5Body">Inline ai / qa answers cite clickable [1] file.pdf · P.12 pages with diff approval cards and Auto Safe backups. Windows now runs parallel multi-session Agent tasks. Supports Gemma 2, oMLX/Ollama, opt-in LAN HTTP (192.168.x.x / *.local), MEMORY.md, SKILL.md, and Rust MCP.</p>
           </article>
 
           <article class="workflow-card">
             <span class="workflow-num">06</span>
-            <h3 data-i18n="wf6Title">1-Click Migration, Tiling &amp; 8 Languages</h3>
-            <p data-i18n="wf6Body">Preview-import Alfred (.alfredsnippets / Web Searches) and Raycast Snippets/Quicklinks/Scripts without copying secrets; tile windows (win 21), convert currencies offline ($100 to cny), and switch across 8 UI languages.</p>
+            <h3 data-i18n="wf6Title">Battery-First Schema v6, Migration &amp; 8 Languages</h3>
+            <p data-i18n="wf6Body">PowerPolicy + E-core / EcoQoS defers heavy embedding on battery while Schema v6 external-content FTS5 &amp; scope_policy_v7 cut duplicate text storage with O(1) coverage. Includes Alfred/Raycast import, win 21 tiling, offline FX math, and 8 UI languages.</p>
           </article>
         </div>
       </div>
@@ -555,11 +556,19 @@
                 <td data-i18n="cmpEvQs">Via Listary/3rd-party</td>
               </tr>
               <tr>
-                <th scope="row" data-i18n="cmpRowAi">Offline Local AI &amp; PDF RAG</th>
-                <td class="col-lumen" data-i18n="cmpLumAi">Built-in (Gemma 2 / Ollama)</td>
+                <th scope="row" data-i18n="cmpRowAi">Offline Local / LAN AI &amp; PDF RAG</th>
+                <td class="col-lumen" data-i18n="cmpLumAi">Built-in (Gemma 2 / Ollama / LAN)</td>
                 <td data-i18n="cmpSpotAi">Cloud/OS-tied</td>
                 <td data-i18n="cmpRayAi">Paid subscription / BYOK</td>
                 <td data-i18n="cmpAlfAi">Workflows only</td>
+                <td data-i18n="cmpNo">No</td>
+              </tr>
+              <tr>
+                <th scope="row" data-i18n="cmpRowClip">Rich Multi-Select Clipboard</th>
+                <td class="col-lumen" data-i18n="cmpLumClip">Built-in (Opt-in · RTFD/CF_HTML)</td>
+                <td data-i18n="cmpNo">No</td>
+                <td data-i18n="cmpRayClip">Basic / Pro history</td>
+                <td data-i18n="cmpAlfCost">Paid Powerpack</td>
                 <td data-i18n="cmpNo">No</td>
               </tr>
               <tr>
@@ -641,11 +650,11 @@
       <div class="container">
         <div class="surfire-card">
           <div class="surfire-copy">
-            <span class="meta-pill" data-i18n="surfireTag">Also from Surfire · MIT Open Source</span>
+            <span class="meta-pill" data-i18n="surfireTag">Also from Surfire · AGPL-3.0 + MIT Protocol</span>
             <h2>
               <a href="https://github.com/Surfire/Vela" target="_blank" rel="noopener noreferrer">Surfire/Vela ↗</a>
             </h2>
-            <p data-i18n="surfireDesc">Open-source (MIT) non-blackout 120Hz second display &amp; zero-VPN remote desktop across macOS, Windows &amp; Android (including a native Desktop Viewer), with adaptive HiDPI virtual displays, Chinese IME Unicode bridge, biometric unlock, and QUIC/iroh P2P + USB-C transport.</p>
+            <p data-i18n="surfireDesc">Open-source (AGPL-3.0 + MIT Protocol) non-blackout 120Hz second display &amp; zero-VPN remote desktop across macOS, Windows &amp; Android (including a native Desktop Viewer), with adaptive HiDPI virtual displays, Chinese IME Unicode bridge, biometric unlock, and QUIC/iroh P2P + USB-C transport.</p>
           </div>
           <a class="btn btn-secondary" href="https://github.com/Surfire/Vela" target="_blank" rel="noopener noreferrer" data-i18n="surfireBtn">Explore Vela on GitHub ↗</a>
         </div>
@@ -658,7 +667,7 @@
       <div class="footer-top">
         <div class="footer-brand">
           <img src="./assets/readme/lumen-logo.png" alt="Lumen" width="24" height="24">
-          <span data-i18n="footerBrand">Lumen v0.12.1 · MIT License · Zero Telemetry</span>
+          <span data-i18n="footerBrand">Lumen v0.13.0 · MIT License · Zero Telemetry</span>
         </div>
         <div class="footer-links">
           <a href="./SKILL.md">SKILL.md</a>

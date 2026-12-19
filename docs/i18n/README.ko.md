@@ -192,10 +192,10 @@ python3 scripts/benchmark.py --entries 500000 --profile 8gb
 
 - **01 · 전체 디스크 Rust 검색 &amp; 통합 미리보기**: 공유 `crates/lumen-domain`이 파일명, 병음, 카멜케이스 약어, 1글자 오타, `content_cjk_bigram`, 시맨틱 벡터를 RRF로 통합 순위화해 폴더 이름이 본문 정확 일치를 밀어내는 문제를 막습니다. `⌘Y` / `Ctrl+Y` 또는 `Space`로 Markdown, Word/RTF, 다중 시트 Excel, 코드, 매치 페이지가 강조된 PDF를 바로 확인합니다.
 - **02 · 열기/저장 Quick Switch &amp; `Tab` 폴더 드릴다운**: 열기·저장 대화상자에서 현재 Finder/탐색기 폴더를 고정하거나 원하는 경로로 점프하면서도 저장 파일명을 지우지 않습니다. 폴더에서 `Tab`을 누르면 공백 포함 경로도 안전하게 탐색하며, `⌘K` / `Ctrl+K`로 AI 도구 열기, 터미널, 파일 복사, Windows 관리자 권한 실행(`Ctrl+Shift+Enter`)을 호출합니다.
-- **03 · 단독 `Win` 키 호출 &amp; 전체 패널 단축키 커스터마이징**: 커뮤니티 사용자 피드백으로 구현된 Windows 단독 `Win` / `RWin` 호출에 더해, `v0.12.1+`는 모든 패널 액션 단축키 사용자 지정과 실시간 OS 단축키 충돌 감지 및 스왑·초기화를 지원합니다.
-- **04 · 앱 간 선택 연동 &amp; 영구 스니펫**: 네이티브 앱, 브라우저, Electron/VS Code에서 선택 텍스트나 최대 32개 파일을 캡처해 `tr` + `⌘↵` / `Ctrl+↵`로 제자리 치환하며, 스니펫 전용 저장소(`{{date}}`, `{{time}}`, `{{datetime}}`, `{{clipboard}}`)로 클립보드 밀림 없이 템플릿을 관리합니다.
-- **05 · Personal Agent 2.0 &amp; 오프라인 로컬 RAG**: 인라인 `ai` / `qa` 응답의 `[1] file.pdf · P.12`를 클릭하면 해당 PDF 페이지로 바로 이동합니다. 빠른 질문에서 파일 수정이나 명령 실행을 요청하면 자동 백업 및 원클릭 복원을 포함한 Diff 승인 카드에서 멈춥니다. 원클릭 **Gemma 2**, 로컬 **oMLX / Ollama** (`127.0.0.1`), `MEMORY.md`, `SKILL.md`, 순수 Rust MCP를 지원합니다.
-- **06 · 원클릭 마이그레이션, 방향 인식 창 타일링 &amp; 8개 네이티브 언어**: Alfred(`.alfredsnippets` / Web Searches)와 Raycast(Snippets / Quicklinks / Scripts)에서 비밀 키를 제외하고 미리보기 후 가져올 수 있습니다. `win 21` / `win restore` 창 분할, 오프라인 환율 계산(`$100 to cny`), 8개 모국어 UI를 제공합니다.
+- **03 · 더블탭 보조키 호출, 단독 `Win` 키 &amp; 커스텀 단축키 (`v0.13.0`)**: 공유 순수 Rust `DoubleTapState`로 macOS(`Ctrl`/`Option`/`Shift`/`Cmd`)·Windows(`Ctrl`/`Alt`/`Shift`/`Win`) 더블탭 및 단독 `Win`/`RWin` 호출을 지원하며 실시간 OS 충돌 감지 및 스왑·초기화를 제공합니다.
+- **04 · 앱 간 선택 연동, 영구 스니펫 &amp; 강화 클립보드 (`v0.13.0`)**: 네이티브 앱·브라우저·Electron/VS Code에서 텍스트/파일(최대 32개)을 캡처해 `tr` + `⌘↵`/`Ctrl+↵`로 제자리 치환합니다. 클립보드 기록 강화(`#87` / PR `#98`)는 전용 단축키 무접두 직접 검색, 정확한 `image`/`图片` 필터, `Shift`/`⌘`/`Ctrl` 및 번호 다중 선택, 인라인 편집·병합, 이미지+텍스트 리치 붙여넣기(RTFD/`CF_HTML`), `⌘/Ctrl+↵` 연속 붙여넣기 복귀, 삭제 확인, 기간×유형 정리를 지원합니다.
+- **05 · Personal Agent 2.0, 병렬 세션 &amp; 옵트인 LAN HTTP (`v0.13.0`)**: `ai`/`qa` 응답의 `[1] file.pdf · P.12` 클릭 점프와 Diff 승인 카드(자동 백업·원클릭 복원)를 제공하며, Windows도 macOS와 동등한 **병렬 멀티세션 Agent**를 지원합니다. **Gemma 2**, 로컬 **oMLX/Ollama**, **옵트인 LAN/사설 HTTP**(기본 루프백, `#93`), `MEMORY.md`, `SKILL.md`, 순수 Rust MCP 지원.
+- **06 · 배터리 우선 Schema v6, 마이그레이션 &amp; 8개 언어 (`v0.13.0`)**: `PowerPolicy` + E-core/EcoQoS가 배터리 시 무거운 벡터/이미지 인덱싱을 연기하고 Schema v6 외부 콘텐츠 `content_fts`와 `scope_policy_v7`으로 중복 저장 제거 및 O(1) 커버리지를 제공합니다. Alfred/Raycast 무비밀 가져오기, `win 21` 타일링, 오프라인 환율, 8개 언어 UI 포함.
 
 ---
 
@@ -208,7 +208,8 @@ python3 scripts/benchmark.py --entries 500000 --profile 8gb
 | **라이선스 &amp; 가격** | **MIT · 평생 $0** | OS 기본 내장 | 기본 무료 / Pro·AI 유료 | Powerpack 유료 | 프리웨어 (비공개 소스) |
 | **전체 디스크 속도 &amp; RAM** | **0.36–0.93 ms** (50만 개 `42.6–70.1 MiB`) | 새 파일/CJK에서 느릴 수 있음 | Spotlight/기본 인덱스 의존 | Spotlight 기반 | **서브밀리초 NTFS MFT** |
 | **열기/저장 Quick Switch** | **기본 내장** | 없음 | 없음 | 없음 | Listary 등 별도 앱 필요 |
-| **오프라인 AI &amp; PDF RAG** | **내장 (Gemma 2 / Ollama)** | OS/클라우드 연동 | 유료 구독 또는 BYOK | 워크플로만 지원 | 없음 |
+| **오프라인 로컬 / LAN AI &amp; PDF RAG** | **내장 (Gemma 2 / Ollama / LAN)** | OS/클라우드 연동 | 유료 구독 또는 BYOK | 워크플로만 지원 | 없음 |
+| **리치 다중 선택 클립보드** | **내장 (기본 꺼짐 · RTFD/`CF_HTML`)** | 없음 | 기본 / Pro 기록 | Powerpack 유료 | 없음 |
 | **탐색기 `Space` QuickLook** | **기본 내장 (Windows)** | macOS Finder만 | 없음 | 없음 | 외부 QuickLook 필요 |
 | **500+ SaaS 확장 스토어** | **없음** (MCP &amp; Quicklinks) | 없음 | **최고 수준 생태계** | **방대한 워크플로** | 없음 |
 
@@ -222,7 +223,7 @@ python3 scripts/benchmark.py --entries 500000 --profile 8gb
 <a id="also-from-surfire"></a>
 ## Surfire의 다른 오픈소스 프로젝트
 
-- **[Surfire/Vela](https://github.com/Surfire/Vela)** — 오픈소스(MIT) 무블랙아웃 120Hz 네이티브 가상 보조 디스플레이 &amp; 제로 VPN 원격 데스크톱. **macOS, Windows 및 Android**(네이티브 Desktop Viewer 포함)를 지원하며 적응형 HiDPI 가상 디스플레이, 중국어 IME Unicode 브리지, 생체 잠금 해제, QUIC/`iroh` P2P 및 USB-C 전송을 제공합니다.
+- **[Surfire/Vela](https://github.com/Surfire/Vela)** — 오픈소스(AGPL-3.0 + MIT Protocol) 무블랙아웃 120Hz 네이티브 가상 보조 디스플레이 &amp; 제로 VPN 원격 데스크톱. **macOS, Windows 및 Android**(네이티브 Desktop Viewer 포함)를 지원하며 적응형 HiDPI 가상 디스플레이, 중국어 IME Unicode 브리지, 생체 잠금 해제, QUIC/`iroh` P2P 및 USB-C 전송을 제공합니다.
 
 ---
 

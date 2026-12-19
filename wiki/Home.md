@@ -2,7 +2,7 @@
   <img src="https://raw.githubusercontent.com/Surfire/Lumen/main/assets/readme/lumen-logo.png" width="64" alt="Lumen Logo">
 </p>
 
-<h1 align="center">Lumen Wiki (v0.12.1)</h1>
+<h1 align="center">Lumen Wiki (v0.13.0)</h1>
 
 <p align="center">
   <strong>简体中文使用文档</strong> · <strong>English Documentation</strong><br>
@@ -22,7 +22,7 @@
 
 ## 🇨🇳 简体中文文档导航
 
-欢迎使用 **Lumen v0.12.1**！如果你刚安装好 Lumen，建议先花 1 分钟浏览 **快速安装与上手**，然后按需查阅各项效率功能：
+欢迎使用 **Lumen v0.13.0**！如果你刚安装好 Lumen，建议先花 1 分钟浏览 **快速安装与上手**，然后按需查阅各项效率功能：
 
 > **新用户推荐先看（3 分钟上手）**：[**▶ Lumen v0.9.1 官方新手导览视频（B 站 · 作者原声）**](https://www.bilibili.com/video/BV1r3koznEvo/) — 23 秒全景速览 + 8 章手把手实操，看完只记 3 个键（热键 · `?` · `Tab`），也可在 [官网主页](https://surfire.github.io/Lumen/#demos) 免登录直接播放。
 
@@ -35,8 +35,8 @@
 | **本地 AI 与 Agent** | [个人 AI 助手 `ai`、翻译 `tr`、目录 RAG `qa` 与搜图 `img`](zh-AI-Translation-and-Image-Search) | 内置 Personal Agent 2.0（独立 AI 窗口/记忆/技能/MCP/审批 Diff）、量化 ANN 混合 RRF 本地 RAG（Markdown + `[1]` 直跳 PDF 原页）、12 语翻译、多选文件问 AI 与内置 Gemma 2 |
 | **效率工具** | [常用短语、剪贴板历史与日常工具](zh-Snippets-Clipboard-and-Utilities) | 永久短语库与 `{{date}}`/`{{clipboard}}` 变量、`cb` 图文剪贴板、汇率单位换算、词典、多浏览器书签与个人数据 |
 | **窗口与扩展** | [智能分屏 `win`、快捷链接与本地脚本](zh-Window-Management-and-Scripts) | 横竖屏分屏、`win 21`/`70:30`/`121` 自定义比例、网页快捷搜索、`@lumen.*` 本地脚本与 Apple 快捷指令 |
-| **范围、能耗与安全** | [索引范围、外置盘/NAS 与隐私安全](zh-Indexing-Privacy-and-Volumes) | 三档内存预算（70.1 / 42.6 MiB）、默认 NTFS MFT 加速、电池模式后台 CPU 降 ~265×、默认策略、云盘零下载与密码框隔离 |
-| **速查手册** | [全平台快捷键、指令与双端对照表](zh-Shortcuts-and-Commands) | macOS ↔ Windows 完整快捷键映射（含 Windows 单键 `Win`/`RWin` 唤醒、`⌘1`–`⌘4`/`Ctrl+1`–`4`、多选直通 AI）、全部内置命令与 `s:`/`m:` 过滤前缀、v0.12.1 双端能力对照 |
+| **范围、能耗与安全** | [索引范围、外置盘/NAS 与隐私安全](zh-Indexing-Privacy-and-Volumes) | 三档内存预算（70.1 / 42.6 MiB）、默认 NTFS MFT 加速、Schema v6 外置 FTS5、电池优先节流（稳态 `0%`）、`scope_policy_v7`、云盘零下载与密码框隔离 |
+| **速查手册** | [全平台快捷键、指令与双端对照表](zh-Shortcuts-and-Commands) | macOS ↔ Windows 完整快捷键映射（含双击修饰键唤醒、单键 `Win`/`RWin`、剪贴板热键与多选粘贴、`⌘1`–`⌘4`/`Ctrl+1`–`4`）、全部内置命令与 `s:`/`m:` 过滤前缀、v0.13.0 双端能力对照 |
 | **排障进阶** | [常见问题排查与 CLI 进阶](zh-FAQ-and-Troubleshooting) | 首次打开放行、电池耗电/完全磁盘权限、图像增量索引进度、高级维护单文件诊断、一键迁移与 `lumen` CLI |
 
 > 💡 **高频入门提示**：随时在 Lumen 搜索框输入 **`?`**，即可交互式浏览所有内置指令与快捷链接别名；按 **`Tab`** 可快速补全命令或钻入选中目录。
@@ -45,7 +45,7 @@
 
 ## 🇺🇸 English Documentation
 
-Welcome to the **Lumen v0.12.1** Wiki! Start with **Installation & 1-Minute Setup**, then dive into the workflows you use every day across **macOS** and **Windows**:
+Welcome to the **Lumen v0.13.0** Wiki! Start with **Installation & 1-Minute Setup**, then dive into the workflows you use every day across **macOS** and **Windows**:
 
 | Category | Guide | What You Will Learn |
 | :--- | :--- | :--- |
@@ -56,8 +56,8 @@ Welcome to the **Lumen v0.12.1** Wiki! Start with **Installation & 1-Minute Setu
 | **Local AI & Agent** | [Personal Agent (`ai`), Translation (`tr`), Local RAG (`qa`) & Image Search (`img`)](en-AI-Translation-and-Image-Search) | Built-in Personal Agent 2.0 (persistent AI window, Memory, Skills, MCP & diff approvals), quantized hybrid RRF folder RAG (Markdown + clickable `[1]` PDF jumps), multi-file AI handoff, 12-lang `tr` & Gemma 2 |
 | **Daily Kit** | [Snippets, Clipboard History & Daily Utilities](en-Snippets-Clipboard-and-Utilities) | Permanent Snippets with `{{date}}`/`{{clipboard}}`, `cb` rich clipboard, FX & unit math, Dictionary, bookmarks & personal data |
 | **Power Flow** | [Window Tiling (`win`), Quicklinks & Local Scripts](en-Window-Management-and-Scripts) | Adaptive tiling, custom split ratios (`win 21`, `70:30`, `121`), web quicklinks, `@lumen.*` scripts & Apple Shortcuts |
-| **Scope, Power & Safety** | [Indexing Scope, External Volumes & Privacy](en-Indexing-Privacy-and-Volumes) | 3-tier RAM budgets (70.1 / 42.6 MiB), default zero-UAC NTFS MFT, ~265× lower idle CPU on battery, `scope_policy_v6`, zero cloud downloads & privacy guards |
-| **Cheat Sheet** | [Cross-Platform Shortcuts, Commands & Parity](en-Shortcuts-and-Commands) | Side-by-side macOS ↔ Windows shortcut map (incl. Windows standalone `Win`/`RWin` wake, `⌘1`–`⌘4`/`Ctrl+1`–`4`, multi-file AI), all prefixes incl. `s:`/`m:`, and v0.12.1 parity matrix |
+| **Scope, Power & Safety** | [Indexing Scope, External Volumes & Privacy](en-Indexing-Privacy-and-Volumes) | 3-tier RAM budgets (70.1 / 42.6 MiB), default zero-UAC NTFS MFT, Schema v6 external FTS5, battery-first throttling (`0%` steady), `scope_policy_v7`, zero cloud downloads & privacy guards |
+| **Cheat Sheet** | [Cross-Platform Shortcuts, Commands & Parity](en-Shortcuts-and-Commands) | Side-by-side macOS ↔ Windows shortcut map (incl. double-tap modifiers, standalone `Win`/`RWin`, clipboard hotkey & multi-select paste, `⌘1`–`⌘4`/`Ctrl+1`–`4`), all prefixes incl. `s:`/`m:`, and v0.13.0 parity matrix |
 | **Help & CLI** | [FAQ, Troubleshooting & CLI Reference](en-FAQ-and-Troubleshooting) | Gatekeeper & signing, battery & Full Disk Access guidance, incremental image progress, Advanced Maintenance diagnostics, migration & `lumen` CLI |
 
 > 💡 **Quick Tip**: Type **`?`** in the Lumen bar at any time to browse all built-in commands and aliases interactively; press **`Tab`** to complete a command or drill down into a selected folder.

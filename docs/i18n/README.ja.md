@@ -192,10 +192,10 @@ python3 scripts/benchmark.py --entries 500000 --profile 8gb
 
 - **01 · 全ディスク Rust 検索＆統合プレビュー**：共有 `crates/lumen-domain` がファイル名・ピンイン・キャメルケース・1 文字タイプミス・`content_cjk_bigram`・セマンティックベクトルを RRF で融合し、ディレクトリ名の一致で本文ヒットが埋もれるのを防ぎます。`⌘Y` / `Ctrl+Y` または `Space` で Markdown、Word/RTF、複数シート Excel、コード、ハイライト付き PDF を即座に確認できます。
 - **02 · 開く/保存ダイアログ Quick Switch＆`Tab` 階層ドリル**：保存シート内で開いている Finder/エクスプローラーのフォルダを固定表示または全ディスクからあいまいジャンプし、入力済みファイル名を保持。フォルダ上で `Tab` を押すとスペースを含むパスでも安全に掘り下げられ、`⌘K` / `Ctrl+K` から AI ツール連携・ターミナル・ファイルコピー・Windows 管理者実行（`Ctrl+Shift+Enter`）へ直結します。
-- **03 · 単一 `Win` キー起動＆パネルショートカット全カスタマイズ**：Windows ユーザーからのフィードバックを受けて実装した単打 `Win` / `RWin` 起動に加え、`v0.12.1+` ではパネル内アクションキーの自由変更と OS ショートカット競合のリアルタイム検知に対応しました。
-- **04 · アプリ横断選択連携＆永続スニペット**：ネイティブアプリ、ブラウザ、Electron/VS Code から選択テキストや最大 32 件のファイルを取得し、`tr` + `⌘↵` / `Ctrl+↵` でテキストをそのまま置換。定型文は `{{date}}` / `{{time}}` / `{{datetime}}` / `{{clipboard}}` 展開付きで専用スニペット領域に保存されます。
-- **05 · Personal Agent 2.0＆オフラインローカル RAG**：`ai` / `qa` の回答内の `[1] file.pdf · P.12` をクリックすると該当 PDF ページへ直接ジャンプ。クイック検索からファイル編集やコマンド実行が要求された場合は必ず Diff 承認カードで一時停止し、自動バックアップ＋ワンクリック復元を備えます。ワンクリック **Gemma 2**、ローカル **oMLX / Ollama**（`127.0.0.1`）、`MEMORY.md`、`SKILL.md`、純 Rust MCP に対応。
-- **06 · ワンクリック移行・画面向き適応タイル・8 言語ネイティブ UI**：Alfred（`.alfredsnippets` / Web Searches）と Raycast（Snippets / Quicklinks / Scripts）から機密情報を除いてプレビュー移行が可能。`win 21` / `win restore` によるウィンドウ整列、オフライン為替計算（`$100 to cny`）、8 カ国語のネイティブ UI を収録しています。
+- **03 · ダブルタップ修飾キー起動・単一 `Win` キー・自由カスタマイズ（`v0.13.0`）**：共有純 Rust `DoubleTapState` により macOS（`Ctrl`/`Option`/`Shift`/`Cmd`）・Windows（`Ctrl`/`Alt`/`Shift`/`Win`）のダブルタップ起動および単打 `Win` / `RWin` 起動に対応し、全パネルアクションキーの自由変更と競合検知も備えます。
+- **04 · アプリ横断選択連携・永続スニペット・強化クリップボード（`v0.13.0`）**：ネイティブアプリ、ブラウザ、Electron/VS Code からテキストや最大 32 件のファイルを取得し `tr` + `⌘↵` / `Ctrl+↵` で置換。強化クリップボード履歴（`#87` / PR `#98`）は専用ホットキーによるプレフィックスなし直接検索、`画像`/`image` 絞り込み、`Shift`/`⌘`/`Ctrl`＆番号付き複数選択、インライン編集＆結合、画像＋テキストのリッチ貼付（RTFD/`CF_HTML`）、`⌘/Ctrl+↵` 連続貼付復帰、削除確認と期間×種別クリーンアップに対応します。
+- **05 · Personal Agent 2.0・並列マルチセッション・オプトイン LAN HTTP（`v0.13.0`）**：`ai` / `qa` 回答の `[1] file.pdf · P.12` クリックで該当ページへ直行し、ファイル編集は Diff 承認カード＋自動バックアップで停止。Windows も macOS と揃った**並列マルチセッション Agent**に対応。**Gemma 2**・ローカル **oMLX / Ollama**・**オプトイン LAN / プライベート HTTP**（既定ループバック、`#93`）・`MEMORY.md`・`SKILL.md`・純 Rust MCP を収録。
+- **06 · バッテリー優先 Schema v6・移行・8 言語ネイティブ UI（`v0.13.0`）**：`PowerPolicy`＋E-core / EcoQoS がバッテリー時の重いベクトル/画像構築を自動延期し、Schema v6 外部コンテンツ `content_fts` と `scope_policy_v7` が重複テキスト保存を排除し O(1) カバレッジを実現。Alfred/Raycast 移行、`win 21` 整列、オフライン為替計算、8 言語 UI に対応。
 
 ---
 
@@ -208,7 +208,8 @@ python3 scripts/benchmark.py --entries 500000 --profile 8gb
 | **ライセンス＆費用** | **MIT · ずっと $0** | OS 標準 | 基本無料 / Pro・AI 有料 | Powerpack 有料 | クローズド無料 |
 | **全ディスク速度＆メモリ** | **0.36–0.93 ms**（50 万件 `42.6–70.1 MiB`） | 新規ファイルや CJK で遅延しがち | Spotlight / 基本インデックス依存 | Spotlight 依存 | **サブミリ秒 NTFS MFT** |
 | **開く/保存ダイアログジャンプ** | **標準内蔵** | なし | なし | なし | Listary 等が必要 |
-| **オフライン AI＆PDF RAG** | **内蔵（Gemma 2 / Ollama）** | OS/クラウド連携 | 有料プランまたは BYOK | ワークフローのみ | なし |
+| **オフラインローカル / LAN AI＆PDF RAG** | **内蔵（Gemma 2 / Ollama / LAN）** | OS/クラウド連携 | 有料プランまたは BYOK | ワークフローのみ | なし |
+| **リッチ複数選択クリップボード** | **内蔵（既定オフ · RTFD/`CF_HTML`）** | なし | 基本 / Pro 履歴 | Powerpack 有料 | なし |
 | **エクスプローラー `Space` プレビュー** | **標準内蔵（Windows）** | macOS Finder のみ | なし | なし | 外部 QuickLook が必要 |
 | **500+ SaaS 拡張ストア** | **なし**（MCP＆Quicklinks） | なし | **圧倒的な拡張数** | **豊富なワークフロー** | なし |
 
@@ -222,7 +223,7 @@ python3 scripts/benchmark.py --entries 500000 --profile 8gb
 <a id="also-from-surfire"></a>
 ## Surfire の関連プロジェクト（Also from Surfire）
 
-- **[Surfire/Vela](https://github.com/Surfire/Vela)** — MIT オープンソースの非暗転 120Hz ネイティブ仮想サブディスプレイ＆ゼロ VPN リモートデスクトップ。**macOS・Windows・Android**（ネイティブ Desktop Viewer 含む）に対応し、適応型 HiDPI 仮想ディスプレイ、中国語 IME Unicode ブリッジ、生体認証ロック解除、QUIC/`iroh` P2P および USB-C 接続をサポートします。
+- **[Surfire/Vela](https://github.com/Surfire/Vela)** — AGPL-3.0 + MIT Protocol オープンソースの非暗転 120Hz ネイティブ仮想サブディスプレイ＆ゼロ VPN リモートデスクトップ。**macOS・Windows・Android**（ネイティブ Desktop Viewer 含む）に対応し、適応型 HiDPI 仮想ディスプレイ、中国語 IME Unicode ブリッジ、生体認証ロック解除、QUIC/`iroh` P2P および USB-C 接続をサポートします。
 
 ---
 

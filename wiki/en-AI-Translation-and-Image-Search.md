@@ -46,10 +46,11 @@ Simplified Chinese (`zh`), Traditional Chinese (`zh-tw`), English (`en`), French
 
 ### Configuring Providers for `tr` and `qa`
 Open **Settings → AI & Models → Translation & Q&A Providers**:
-1. **Free Local Providers (Recommended)**:
+1. **Free Local Providers & Opt-In LAN HTTP (`#93`, `v0.13.0`)**:
    - **oMLX**: preset `http://127.0.0.1:8000/v1`
    - **Ollama**: preset `http://127.0.0.1:11434/v1`
-   - Plain HTTP is permitted strictly for loopback addresses (`127.0.0.1`, `[::1]`, `localhost`).
+   - Plain HTTP is limited to loopback (`127.0.0.1`, `[::1]`, `localhost`) by default. Toggle **Allow Local Network HTTP** in Settings (or pass `--allow-lan-http` on CLI) to reach RFC 1918 private IPv4, IPv6 ULA (`fc00::/7`), and `*.local` mDNS endpoints—still strictly blocking public HTTP, `0.0.0.0`, link-local ranges, userinfo, and redirects.
+   - **Parallel Multi-Session Agent on Windows (`v0.13.0`)**: Windows now matches macOS with isolated parallel Agent runs, streaming isolation, and live running / pending-approval badges.
 2. **Custom OpenAI-Compatible HTTPS API**: Click **New Provider**, enter your `https://.../v1` base URL and API key, click **Test Connection** or **List Models** to pick a chat model, and save.
 3. **Key Isolation**: Saved API keys are strictly bound to both the provider and its endpoint URL (changing an endpoint never leaks the old key to the new host). Keys live in user-only `0600` / Keychain storage on macOS and current-user DACL storage on Windows.
 
@@ -93,7 +94,7 @@ Toggle **Image OCR** under **Settings → Index** to extract text from local scr
 
 ---
 
-## 5. 3-Tier RAM Budgets & Battery-Quiet Power Pacing (Upgraded in v0.9.0)
+## 5. 3-Tier RAM Budgets & Battery-First Power Architecture (Upgraded in `v0.13.0`)
 
 - **3 Adaptive RAM Tiers (`Low` / `Balanced` / `High`)**: Without AI models loaded, the **8 GB Low-RAM tier indexes 500K files in `70.1 MiB` on macOS (`0.36 ms` p50) and `42.6 MiB` on Windows x64 (`0.93 ms` p50)**, while 1.67M real files stay in **~`144.7 MiB`**.
 - **Automatic RAM-Scaled Vector Ceilings & Idle Unload**: Compact `f16` vectors cap automatically at **2.5%** of physical RAM for text (~`410 MiB` on 16 GB, max `1,024 MiB`) and **1%** for images (max `512 MiB`), auto-unloading when idle.

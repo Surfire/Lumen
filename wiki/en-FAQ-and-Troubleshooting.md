@@ -39,7 +39,7 @@ Open **System Settings → Keyboard → Keyboard Shortcuts → Spotlight** and u
 1. **Run built-in Single-File Diagnostics**: Open **Settings → Status & About → Advanced Maintenance → Single-File Diagnostics** (tucked inside Advanced Maintenance since v0.9.0) and pick the file. Lumen reports the exact reason (excluded by scope rule, online-only cloud placeholder, size limit, or not inside a content-indexed folder).
 2. **Filename vs. Content Scope**: Filenames are indexed across your home folder automatically; **full-text & semantic indexing require explicitly adding document folders under Settings → Index**.
 3. **Source Code Toggle**: Full-text code indexing (`.rs`, `.py`, `.ts`, `.json`, etc.) is off by default—enable **Include Source Code** under **Settings → Index** if needed.
-4. **Hidden Folders**: `scope_policy_v6` covers curated IM download folders and 14 Coding Harness output directories by default; other non-sensitive hidden folders can be added manually under **Settings → Index**.
+4. **Hidden Folders**: `scope_policy_v7` covers curated IM download folders and 14 Coding Harness output directories by default; other non-sensitive hidden folders can be added manually under **Settings → Index**.
 
 ### Q7: How much RAM and battery does Lumen use on an 8 GB / 16 GB laptop?
 - **3-Tier Low-RAM Budgets (v0.9.0)**: Without AI models loaded, the 8 GB tier fits 500K files into **`70.1 MiB`** on macOS (`0.36 ms` p50) and **`42.6 MiB`** on Windows x64 (`0.93 ms` p50), while 1.67M real files stay in **~`144.7 MiB`**.

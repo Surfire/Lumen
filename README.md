@@ -51,7 +51,7 @@
 
 > Spotlight stalls on fresh files and ignores pinyin initials or local document bodies. Raycast locks AI behind monthly subscriptions. Everything is Windows-only with no document preview or offline RAG.
 >
-> **Lumen puts them into one native Rust launcher** (`6.37 MB` installer on Windows, MIT `$0`, zero telemetry). Already on Raycast or Alfred? Keep them on `⌘Space` for SaaS extensions and bind Lumen to `⌥Space`—or single-tap `Win` on Windows.
+> **Lumen puts them into one native Rust launcher** (`v0.13.0` · `6.37 MB` installer on Windows, MIT `$0`, zero telemetry). Already on Raycast or Alfred? Keep them on `⌘Space` for SaaS extensions and bind Lumen to `⌥Space`—or single-tap `Win` / double-tap modifier keys.
 
 ---
 
@@ -189,10 +189,10 @@ python3 scripts/benchmark.py --entries 500000 --profile 8gb
 
 - **01 · Whole-Disk Rust Search &amp; Universal Previews**: Shared `crates/lumen-domain` fuses filename, pinyin/initials, camelCase acronyms, 1-char typos, `content_cjk_bigram`, and semantic vectors via RRF without letting directory matches bury exact content hits. Inspect Markdown, Word/RTF, multi-sheet Excel, code, and highlighted PDFs via `⌘Y` / `Ctrl+Y` or `Space`.
 - **02 · Open/Save Dialog Quick Switch &amp; `Tab` Breadcrumbs**: Pin open Finder/Explorer folders or jump across disk inside any Save/Open sheet while keeping your Save filename intact. Hit `Tab` on any directory for space-safe breadcrumb drilling or `⌘K` / `Ctrl+K` for Open in AI Tools, Terminal, Copy File, or Windows `Ctrl+Shift+Enter` Run as Admin.
-- **03 · Single-Key `Win` Wake &amp; Full Custom Panel Keybindings**: Bind single-tap `Win` / `RWin` on Windows (born directly from community user feedback) and customize panel action shortcuts (`v0.12.1+`) with live OS hotkey conflict detection and one-click swap/reset.
-- **04 · Selection Pass-Through &amp; Permanent Snippets**: Capture selected text or up to 32 files across native apps, browsers, and Electron/VS Code. Type `tr` + `⌘↵` / `Ctrl+↵` to replace editable text in place; store reusable templates (`{{date}}`, `{{time}}`, `{{datetime}}`, `{{clipboard}}`) under dedicated Snippets outside clipboard eviction.
-- **05 · Personal Agent 2.0 &amp; Offline Local RAG**: Inline `ai` / `qa` answers cite clickable `[1] file.pdf · P.12` pages; any file write or command requested from Quick Ask stops at an interactive diff approval card (`Auto Safe` backups + 1-click restore). Runs with 1-click **Gemma 2**, local **oMLX / Ollama** (`127.0.0.1`), `MEMORY.md`, `SKILL.md`, and pure-Rust MCP tools.
-- **06 · 1-Click Migration, Adaptive Tiling &amp; 8 Native Languages**: Preview-import Alfred (`.alfredsnippets` / Web Searches) and Raycast Snippets/Quicklinks/Scripts without copying secrets; tile windows (`win 21`, `win restore`); convert currencies offline (`$100 to cny`); ships in 8 native UI languages.
+- **03 · Double-Tap Modifier Wake, Single-Key `Win` &amp; Custom Keybindings (`v0.13.0`)**: Bind double-tap `Ctrl` / `Option` / `Shift` / `Cmd` (macOS) or `Ctrl` / `Alt` / `Shift` / `Win` (Windows) via a shared pure-Rust `DoubleTapState` machine, single-tap `Win` / `RWin` on Windows, and full custom panel action shortcuts with live OS conflict detection and one-click swap/reset.
+- **04 · Selection Pass-Through, Snippets &amp; Enhanced Clipboard (`v0.13.0`)**: Capture selected text or up to 32 files across native apps, browsers, and Electron/VS Code (`tr` + `⌘↵` / `Ctrl+↵` in-place replace); keep `{{date}}`/`{{clipboard}}` templates in permanent Snippets. Enhanced clipboard history (`#87` / PR `#98`) adds a dedicated global hotkey with prefix-free search, exact `image`/`图片` filtering, native `Shift`/`⌘`/`Ctrl` &amp; numbered multi-select, inline text editing &amp; custom-separator merge, mixed text+image rich paste (RTFD/`CF_HTML`), `⌘/Ctrl+↵` paste-and-return, delete confirmation, and age×type cleanup.
+- **05 · Personal Agent 2.0, Parallel Sessions &amp; Opt-In LAN AI (`v0.13.0`)**: Inline `ai` / `qa` answers cite clickable `[1] file.pdf · P.12` pages with diff approval cards and Auto Safe backups. Windows now supports **parallel multi-session Agent runs** aligned with macOS. Runs with 1-click **Gemma 2**, local **oMLX / Ollama** (`127.0.0.1`), and **opt-in LAN / private-network HTTP** (`192.168.x.x` / `*.local`, loopback-only by default; `#93`), plus `MEMORY.md`, `SKILL.md`, and pure-Rust MCP tools.
+- **06 · Battery-First Schema v6, Migration &amp; 8 Native Languages (`v0.13.0`)**: `PowerPolicy` + E-core / EcoQoS throttling defers heavy embedding on battery, while Schema v6 external-content `content_fts` and `scope_policy_v7` eliminate duplicate text storage and deliver O(1) semantic coverage. Preview-import Alfred/Raycast without secrets; tile windows (`win 21`, `win restore`); convert currencies offline (`$100 to cny`); ships in 8 native UI languages.
 
 ---
 
@@ -204,7 +204,8 @@ python3 scripts/benchmark.py --entries 500000 --profile 8gb
 | **License &amp; Cost** | **MIT · $0 forever** | Built-in OS | Free core / Paid Pro &amp; AI | Paid Powerpack | Freeware (closed) |
 | **Whole-disk speed &amp; RAM** | **0.36–0.93 ms** (`42.6–70.1 MiB` @ 500k) | Often slow on fresh/CJK | Spotlight/basic index | Spotlight-backed | **Sub-ms NTFS MFT** |
 | **Open/Save Quick Switch** | **Built-in** | No | No | No | Via Listary/3rd-party |
-| **Offline Local AI &amp; PDF RAG** | **Built-in (Gemma 2 / Ollama)** | Cloud/OS-tied | Paid subscription / BYOK | Workflows only | No |
+| **Offline Local / LAN AI &amp; PDF RAG** | **Built-in (Gemma 2 / Ollama / opt-in LAN)** | Cloud/OS-tied | Paid subscription / BYOK | Workflows only | No |
+| **Rich Multi-Select Clipboard** | **Built-in (Opt-in · RTFD/`CF_HTML`)** | No | Basic / Pro history | Paid Powerpack | No |
 | **Explorer `Space` QuickLook** | **Built-in (Windows)** | macOS Finder only | No | No | Via external QuickLook |
 | **Native Chinese Pinyin/Bigram** | **Built-in** | Partial | Basic | Via plugins | External plugins |
 | **500+ SaaS Integrations** | **No** (MCP &amp; Quicklinks) | No | **Best-in-class** | **Extensive workflows** | No |
@@ -218,7 +219,7 @@ python3 scripts/benchmark.py --entries 500000 --profile 8gb
 
 ## Also from Surfire
 
-- **[Surfire/Vela](https://github.com/Surfire/Vela)** — Open-source (MIT) non-blackout 120Hz second display &amp; zero-VPN remote desktop across **macOS, Windows &amp; Android** (including a native Desktop Viewer), with adaptive HiDPI virtual displays, Chinese IME Unicode bridge, biometric unlock, and QUIC/`iroh` P2P + USB-C transport.
+- **[Surfire/Vela](https://github.com/Surfire/Vela)** — Open-source (AGPL-3.0 + MIT Protocol) non-blackout 120Hz second display &amp; zero-VPN remote desktop across **macOS, Windows &amp; Android** (including a native Desktop Viewer), with adaptive HiDPI virtual displays, Chinese IME Unicode bridge, biometric unlock, and QUIC/`iroh` P2P + USB-C transport.
 
 ---
 

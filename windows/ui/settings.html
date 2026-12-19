@@ -703,6 +703,47 @@
                   </div>
                 </div>
               </div>
+              <div id="gemma-installed-well" class="well" hidden>
+                <div class="well-kicker" data-i18n="gemma.installed_models_kicker">INSTALLED LOCAL MODELS</div>
+                <div id="gemma-installed-text-row" class="row-between gemma-model-row" hidden>
+                  <div>
+                    <div class="row-label" data-i18n="gemma.text_model_title">Text Semantic Model</div>
+                    <div id="gemma-installed-text-size" class="row-sub"></div>
+                  </div>
+                  <div class="btn-row">
+                    <span class="badge badge-ok" data-i18n="gemma.installed_badge">Installed</span>
+                    <button id="gemma-delete-text-btn" class="btn btn-danger btn-sm" type="button" data-i18n="gemma.uninstall_btn">Uninstall</button>
+                  </div>
+                </div>
+                <div id="gemma-installed-divider" class="hairline" hidden></div>
+                <div id="gemma-installed-image-row" class="row-between gemma-model-row" hidden>
+                  <div>
+                    <div class="row-label" data-i18n="gemma.image_model_title">Image Multimodal Model (mmproj)</div>
+                    <div id="gemma-installed-image-size" class="row-sub"></div>
+                  </div>
+                  <div class="btn-row">
+                    <span class="badge badge-ok" data-i18n="gemma.installed_badge">Installed</span>
+                    <button id="gemma-delete-image-btn" class="btn btn-danger btn-sm" type="button" data-i18n="gemma.uninstall_btn">Uninstall</button>
+                  </div>
+                </div>
+                <div id="gemma-installed-runtime-row" class="row-between gemma-model-row" hidden>
+                  <div>
+                    <div class="row-label" data-i18n="gemma.runtime_only_title">Local llama.cpp Runtime</div>
+                    <div id="gemma-installed-runtime-size" class="row-sub"></div>
+                  </div>
+                  <div class="btn-row">
+                    <button id="gemma-delete-runtime-btn" class="btn btn-danger btn-sm" type="button" data-i18n="gemma.uninstall_btn">Uninstall</button>
+                  </div>
+                </div>
+              </div>
+              <div id="gemma-delete-confirm" class="well confirm-inline confirm-inline--danger" hidden>
+                <div id="gemma-delete-confirm-title" class="row-label" data-i18n="gemma.confirm_uninstall_title">Uninstall Local Model</div>
+                <div id="gemma-delete-confirm-text" class="note"></div>
+                <div class="btn-row">
+                  <button id="gemma-delete-confirm-btn" class="btn btn-danger" type="button" data-i18n="gemma.confirm_uninstall_btn">Confirm &amp; Uninstall</button>
+                  <button id="gemma-delete-cancel-btn" class="btn btn-secondary" type="button" data-i18n-zh="取消" data-i18n-en="Cancel">取消</button>
+                </div>
+              </div>
               <div id="gemma-progress-wrap" class="well" hidden>
                 <div class="row-between">
                   <span id="gemma-status-msg" class="note"></span>

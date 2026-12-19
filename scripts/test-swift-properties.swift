@@ -4663,7 +4663,131 @@ struct SwiftPropertyRunner {
         try await runAsyncSuite("macOS P0 Hover/Layout Loop Fix, Instant Wake & Search-to-Render Invariants") {
             try await testMacOSHoverLoopFixAndWakeRenderPerf()
         }
+        try await runAsyncSuite("Issue #100 Gemma Uninstall Safety, Dependency Cascade & State Reset") {
+            try await testGemmaUninstallSafetyAndDependencyCleanup()
+        }
 
         print("ALL SWIFT PROPERTY SUITES PASSED: suites=\(gSuitesPassed) assertions=\(gChecksPassed)")
     }
+}
+
+@MainActor
+private func testGemmaUninstallSafetyAndDependencyCleanup() async throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent("lumen-gemma-uninstall-\(UUID().uuidString)", isDirectory: true)
+    try fm.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: root) }
+
+    let manifest = GemmaAssetManifest(
+        model: GemmaAssetSpec(name: "embeddinggemma-2-Q8_0.gguf", member: nil, directory: nil, revision: "rev", size: 5, sha256: "00"),
+        image_projector: GemmaAssetSpec(name: "mmproj-embeddinggemma-2-Q8_0.gguf", member: nil, directory: nil, revision: "rev", size: 7, sha256: "00"),
+        archive: GemmaAssetSpec(name: "llama-b11457-bin-macos-arm64.tar.gz", member: nil, directory: "llama-b11457", revision: nil, size: 11, sha256: "00"),
+        runtime: [
+            "llama-server": GemmaAssetSpec(name: nil, member: "llama-server", directory: nil, revision: nil, size: 4, sha256: "00"),
+        ],
+        macos_x86_64: nil
+    )
+
+    func seed(_ home: URL, model: Bool, projector: Bool, runtime: Bool) throws {
+        try fm.createDirectory(at: home, withIntermediateDirectories: true)
+        if model { try Data("12345".utf8).write(to: home.appendingPathComponent(manifest.modelName)) }
+        if projector { try Data("1234567".utf8).write(to: home.appendingPathComponent(manifest.projectorName)) }
+        if runtime {
+            let rt = home.appendingPathComponent("runtime", isDirectory: true)
+            try fm.createDirectory(at: rt, withIntermediateDirectories: true)
+            try Data("exec".utf8).write(to: rt.appendingPathComponent("llama-server"))
+        }
+        try Data("{}".utf8).write(to: home.appendingPathComponent(GemmaAssetManager.verificationCacheFilename))
+    }
+
+    // 1. Uninstall .image preserves text model and runtime.
+    let home1 = root.appendingPathComponent("img-only", isDirectory: true)
+    try seed(home1, model: true, projector: true, runtime: true)
+    let res1 = try GemmaAssetManager.removeManagedAssets(.image, home: home1, manifest: manifest)
+    try propCheck(!res1.removedText && res1.removedImage && !res1.removedRuntime, "Image uninstall must remove only projector")
+    try propCheck(res1.reclaimedBytes == 9, "Expected 7 + 2 reclaimed bytes, got \(res1.reclaimedBytes)")
+    try propCheck(fm.fileExists(atPath: home1.appendingPathComponent(manifest.modelName).path), "Text model must remain")
+    try propCheck(fm.fileExists(atPath: home1.appendingPathComponent("runtime/llama-server").path), "Runtime must remain")
+    try propCheck(!fm.fileExists(atPath: home1.appendingPathComponent(manifest.projectorName).path), "Projector must be removed")
+
+    // 2. Uninstall .text cascades image projector, runtime, cache, and removes empty home.
+    let home2 = root.appendingPathComponent("text-cascade", isDirectory: true)
+    try seed(home2, model: true, projector: true, runtime: true)
+    let res2 = try GemmaAssetManager.removeManagedAssets(.text, home: home2, manifest: manifest)
+    try propCheck(res2.removedText && res2.removedImage && res2.removedRuntime, "Text uninstall must cascade projector and runtime")
+    try propCheck(!fm.fileExists(atPath: home2.path), "Empty home folder should be removed")
+
+    // 3. Uninstall .image when text model is absent removes orphaned runtime.
+    let home3 = root.appendingPathComponent("img-orphan", isDirectory: true)
+    try seed(home3, model: false, projector: true, runtime: true)
+    let res3 = try GemmaAssetManager.removeManagedAssets(.image, home: home3, manifest: manifest)
+    try propCheck(!res3.removedText && res3.removedImage && res3.removedRuntime, "Orphaned runtime must be cleaned with image model")
+    try propCheck(!fm.fileExists(atPath: home3.path), "Empty home folder should be removed")
+
+    // 4. Unrelated user file inside home is preserved.
+    let home4 = root.appendingPathComponent("preserve-notes", isDirectory: true)
+    try seed(home4, model: true, projector: true, runtime: true)
+    let noteURL = home4.appendingPathComponent("notes.txt")
+    try Data("keep".utf8).write(to: noteURL)
+    _ = try GemmaAssetManager.removeManagedAssets(.text, home: home4, manifest: manifest)
+    try propCheck(fm.fileExists(atPath: noteURL.path), "Unrelated file must be preserved")
+
+    // 5. Symlink / path-escape safety.
+    let external = root.appendingPathComponent("external", isDirectory: true)
+    try fm.createDirectory(at: external, withIntermediateDirectories: true)
+    let victim = external.appendingPathComponent("victim.bin")
+    try Data("safe".utf8).write(to: victim)
+
+    let linkedHome = root.appendingPathComponent("linked-home", isDirectory: true)
+    try fm.createSymbolicLink(at: linkedHome, withDestinationURL: external)
+    var threw = false
+    do { _ = try GemmaAssetManager.removeManagedAssets(.text, home: linkedHome, manifest: manifest) } catch { threw = true }
+    try propCheck(threw && fm.fileExists(atPath: victim.path), "Must refuse symlinked home directory")
+
+    let homeModelLink = root.appendingPathComponent("model-link", isDirectory: true)
+    try seed(homeModelLink, model: false, projector: true, runtime: true)
+    try fm.createSymbolicLink(at: homeModelLink.appendingPathComponent(manifest.modelName), withDestinationURL: victim)
+    threw = false
+    do { _ = try GemmaAssetManager.removeManagedAssets(.text, home: homeModelLink, manifest: manifest) } catch { threw = true }
+    try propCheck(threw && fm.fileExists(atPath: victim.path), "Must refuse symlinked model file")
+    try propCheck(fm.fileExists(atPath: homeModelLink.appendingPathComponent(manifest.projectorName).path), "No sibling deleted on symlink refusal")
+
+    let homeRtLink = root.appendingPathComponent("rt-link", isDirectory: true)
+    try seed(homeRtLink, model: true, projector: false, runtime: false)
+    try fm.createSymbolicLink(at: homeRtLink.appendingPathComponent("runtime"), withDestinationURL: external)
+    threw = false
+    do { _ = try GemmaAssetManager.removeManagedAssets(.text, home: homeRtLink, manifest: manifest) } catch { threw = true }
+    try propCheck(threw && fm.fileExists(atPath: victim.path), "Must refuse symlinked runtime directory")
+
+    let homeRtChild = root.appendingPathComponent("rt-child-link", isDirectory: true)
+    try seed(homeRtChild, model: true, projector: false, runtime: true)
+    try fm.createSymbolicLink(at: homeRtChild.appendingPathComponent("runtime/escape.dylib"), withDestinationURL: victim)
+    threw = false
+    do { _ = try GemmaAssetManager.removeManagedAssets(.text, home: homeRtChild, manifest: manifest) } catch { threw = true }
+    try propCheck(threw && fm.fileExists(atPath: victim.path), "Must refuse symlinked entry inside runtime/")
+
+    // 6. GemmaAssetManager lifecycle: beforeDelete runs before deletion, state resets, notice published.
+    let home6 = root.appendingPathComponent("mgr-lifecycle", isDirectory: true)
+    try seed(home6, model: true, projector: true, runtime: true)
+    let manager = GemmaAssetManager(home: home6, manifest: manifest, defaults: nil)
+    try propCheck(manager.textInstalled && manager.imageInstalled && manager.cascadesImageOnTextUninstall(),
+                  "Manager must detect both installed models")
+    var sawModelAliveDuringBeforeDelete = false
+    let outcome: Result<GemmaUninstallResult, Error> = await withCheckedContinuation { continuation in
+        manager.uninstall(.text, beforeDelete: { removeText, removeImage in
+            sawModelAliveDuringBeforeDelete = removeText && removeImage
+                && fm.fileExists(atPath: home6.appendingPathComponent(manifest.modelName).path)
+        }) { result in
+            continuation.resume(returning: result)
+        }
+    }
+    guard case .success(let removed) = outcome else {
+        throw TestFailure(message: "Expected manager.uninstall(.text) to succeed")
+    }
+    try propCheck(sawModelAliveDuringBeforeDelete, "beforeDelete must finish before files are deleted")
+    try propCheck(removed.removedText && removed.removedImage && removed.removedRuntime, "Expected full cascade removal")
+    try propCheck(!manager.textInstalled && !manager.imageInstalled && !manager.hasRemovableTextAssets && !manager.hasRemovableImageAssets,
+                  "Manager state must reset immediately after uninstall")
+    try propCheck(manager.phase == .idle && manager.statusNotice?.component == .text,
+                  "Expected idle phase and scoped text statusNotice after uninstall")
 }

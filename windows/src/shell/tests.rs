@@ -6125,3 +6125,128 @@ fn mft_volume_to_view_preserves_is_external() {
     assert!(!mft_volume_to_view(&internal).is_external);
     assert!(mft_volume_to_view(&external).is_external);
 }
+
+#[test]
+fn delete_gemma_assets_state_machine_respects_download_guard_and_backend() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let gemma_dir = temp.0.join("Gemma2");
+    fs::create_dir_all(&gemma_dir).unwrap();
+    let mut core = make_host_core(&temp.0);
+    core.gemma_home_override = Some(gemma_dir.clone());
+    core.settings_mut().gemma_semantic_enabled = true;
+    core.settings_mut().embedding_backend = "gemma".to_string();
+
+    // Blocked while downloading.
+    core.gemma_downloading = true;
+    let blocked = core.handle_ui_message(UiToHost::DeleteGemmaAssets {
+        target: GemmaUninstallTarget::Text,
+    });
+    assert!(!core.gemma_uninstalling);
+    assert!(
+        !blocked
+            .iter()
+            .any(|e| matches!(e, HostEffect::DeleteGemmaAssets { .. }))
+    );
+    assert!(
+        blocked
+            .iter()
+            .any(|e| matches!(e, HostEffect::SendToUi(HostToUi::Toast { .. })))
+    );
+    core.gemma_downloading = false;
+
+    // Transitions to uninstalling and emits DeleteGemmaAssets effect.
+    let start_eff = core.handle_ui_message(UiToHost::DeleteGemmaAssets {
+        target: GemmaUninstallTarget::Text,
+    });
+    assert!(core.gemma_uninstalling);
+    assert!(start_eff.iter().any(|e| matches!(
+        e,
+        HostEffect::DeleteGemmaAssets {
+            target: GemmaUninstallTarget::Text,
+            gemma_home,
+        } if gemma_home == &gemma_dir
+    )));
+    assert!(start_eff.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s)) if s.gemma_status.uninstalling
+    )));
+
+    // Duplicate requests while uninstalling are ignored.
+    assert!(
+        core.handle_ui_message(UiToHost::DeleteGemmaAssets {
+            target: GemmaUninstallTarget::All,
+        })
+        .is_empty()
+    );
+
+    // Download / index / import are blocked while uninstalling.
+    let dl_blocked = core.handle_ui_message(UiToHost::DownloadGemmaAssets {
+        include_projector: true,
+    });
+    assert!(!core.gemma_downloading);
+    assert!(
+        !dl_blocked
+            .iter()
+            .any(|e| matches!(e, HostEffect::StartGemmaDownload { .. }))
+    );
+    let idx_blocked = core.handle_ui_message(UiToHost::TriggerGemmaIndex);
+    assert!(!core.gemma_indexing);
+    assert!(
+        !idx_blocked
+            .iter()
+            .any(|e| matches!(e, HostEffect::TriggerGemmaIndex))
+    );
+
+    // Successful deletion clears uninstalling and disables built-in semantic toggle when model is gone.
+    let ok_eff = core.handle_gemma_assets_deleted(
+        GemmaUninstallTarget::Text,
+        Ok(GemmaUninstallReport {
+            removed_model: true,
+            removed_projector: true,
+            removed_runtime: true,
+            reclaimed_bytes: 898_000_000,
+        }),
+    );
+    assert!(!core.gemma_uninstalling);
+    assert!(!core.settings.gemma_semantic_enabled);
+    assert!(ok_eff.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
+            if !s.gemma_status.uninstalling && !s.gemma_semantic_enabled
+    )));
+    assert!(
+        ok_eff
+            .iter()
+            .any(|e| matches!(e, HostEffect::RefreshSettingsProbes))
+    );
+    assert!(ok_eff.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::Toast { is_error: false, message }) if message.contains("898 MB")
+    )));
+
+    // Error completion clears uninstalling and emits error toast.
+    core.gemma_uninstalling = true;
+    let err_eff = core.handle_gemma_assets_deleted(
+        GemmaUninstallTarget::Image,
+        Err("sharing violation".to_string()),
+    );
+    assert!(!core.gemma_uninstalling);
+    assert!(err_eff.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::Toast { is_error: true, message }) if message.contains("sharing violation")
+    )));
+
+    // local_openai backend preserves gemma_semantic_enabled when local Gemma model is deleted.
+    core.settings_mut().embedding_backend = "local_openai".to_string();
+    core.settings_mut().gemma_semantic_enabled = true;
+    let _ = core.handle_gemma_assets_deleted(
+        GemmaUninstallTarget::Text,
+        Ok(GemmaUninstallReport {
+            removed_model: true,
+            removed_projector: false,
+            removed_runtime: true,
+            reclaimed_bytes: 320_000_000,
+        }),
+    );
+    assert!(core.settings.gemma_semantic_enabled);
+}

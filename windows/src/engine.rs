@@ -132,6 +132,17 @@ impl Default for EngineRuntimeState {
     }
 }
 
+/// RAII guard keeping built-in Gemma workers halted while managed model files are deleted.
+pub struct GemmaUninstallGuard {
+    stop_flag: Arc<AtomicBool>,
+}
+
+impl Drop for GemmaUninstallGuard {
+    fn drop(&mut self) {
+        self.stop_flag.store(false, Ordering::Release);
+    }
+}
+
 #[derive(Default)]
 struct WatchControl {
     stop: Option<Arc<WatchStop>>,
@@ -168,6 +179,8 @@ pub struct EngineHandle {
     last_gemma_used: Arc<Mutex<Option<Instant>>>,
     gemma_reaper_running: Arc<AtomicBool>,
     gemma_reaper_signal: Arc<(Mutex<bool>, Condvar)>,
+    gemma_stop_requested: Arc<AtomicBool>,
+    gemma_index_lock: Arc<Mutex<()>>,
     state: Arc<Mutex<EngineRuntimeState>>,
     cached_status_view: Arc<Mutex<Option<IndexStatusView>>>,
     cached_scope_view: Arc<Mutex<Option<IndexScopeView>>>,
@@ -239,6 +252,8 @@ impl EngineHandle {
             last_gemma_used: Arc::new(Mutex::new(None)),
             gemma_reaper_running: Arc::new(AtomicBool::new(false)),
             gemma_reaper_signal: Arc::new((Mutex::new(false), Condvar::new())),
+            gemma_stop_requested: Arc::new(AtomicBool::new(false)),
+            gemma_index_lock: Arc::new(Mutex::new(())),
             state: Arc::new(Mutex::new(initial_rt)),
             cached_status_view: Arc::new(Mutex::new(Some(initial_status))),
             cached_scope_view: Arc::new(Mutex::new(None)),
@@ -626,6 +641,23 @@ impl EngineHandle {
         if let Ok(mut stop) = lock.lock() {
             *stop = true;
             cvar.notify_all();
+        }
+    }
+
+    /// Halts all active background and on-demand Gemma indexing/search sessions and blocks new
+    /// ones from starting until the returned [`GemmaUninstallGuard`] is dropped.
+    pub fn begin_gemma_uninstall(&self) -> GemmaUninstallGuard {
+        self.gemma_stop_requested.store(true, Ordering::Release);
+        self.stop_content_drain();
+        self.reset_gemma_session();
+        // Wait for any in-flight manual `run_gemma_index_now()` to finish aborting and drop its
+        // `GemmaWorker` (which kills and waits `llama-server.exe` + JobHandle).
+        let _idx = self
+            .gemma_index_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        GemmaUninstallGuard {
+            stop_flag: Arc::clone(&self.gemma_stop_requested),
         }
     }
 
@@ -1134,6 +1166,9 @@ impl EngineHandle {
         stop: &AtomicBool,
         notifier: Option<&Arc<dyn Fn(EngineEvent) + Send + Sync>>,
     ) -> Result<usize> {
+        if self.gemma_stop_requested.load(Ordering::Acquire) || stop.load(Ordering::Acquire) {
+            return Ok(0);
+        }
         if let Ok(mut st) = self.state.lock() {
             st.semantic_running = true;
             st.semantic_error = None;
@@ -1153,6 +1188,7 @@ impl EngineHandle {
                 }
                 if self.reindexing.load(Ordering::Acquire)
                     || self.indexing_paused.load(Ordering::Acquire)
+                    || self.gemma_stop_requested.load(Ordering::Acquire)
                     || self.should_defer_heavy_work()
                 {
                     stop.store(true, Ordering::Release);
@@ -1178,6 +1214,9 @@ impl EngineHandle {
         stop: &AtomicBool,
         notifier: Option<&Arc<dyn Fn(EngineEvent) + Send + Sync>>,
     ) -> Result<usize> {
+        if self.gemma_stop_requested.load(Ordering::Acquire) || stop.load(Ordering::Acquire) {
+            return Ok(0);
+        }
         if let Ok(mut st) = self.state.lock() {
             st.image_running = true;
         }
@@ -1198,6 +1237,7 @@ impl EngineHandle {
                 }
                 if self.reindexing.load(Ordering::Acquire)
                     || self.indexing_paused.load(Ordering::Acquire)
+                    || self.gemma_stop_requested.load(Ordering::Acquire)
                     || self.should_defer_heavy_work()
                 {
                     stop.store(true, Ordering::Release);
@@ -1358,8 +1398,8 @@ impl EngineHandle {
                             .with_allow_lan_http(embed_cfg.allow_lan_http);
                     let _ = self.run_local_openai_embed_stage(&cfg, &heavy_stop, notifier);
                 }
-            } else if let Ok(model) =
-                lumen::GemmaModel::installed(Some(&crate::paths::gemma_home()))
+            } else if !self.gemma_stop_requested.load(Ordering::Acquire)
+                && let Ok(model) = lumen::GemmaModel::installed(Some(&crate::paths::gemma_home()))
             {
                 let st = model.install_status();
                 if st.has_model && st.has_runtime {
@@ -1381,6 +1421,7 @@ impl EngineHandle {
         if wants_image
             && !should_abort()
             && !heavy_stop.load(Ordering::Acquire)
+            && !self.gemma_stop_requested.load(Ordering::Acquire)
             && !self.should_defer_heavy_work()
             && let Ok(model) = lumen::GemmaModel::installed(Some(&crate::paths::gemma_home()))
         {
@@ -2624,7 +2665,7 @@ impl EngineHandle {
 
     /// Lazily opens `GemmaSearchSession` in memory if assets and embeddings exist.
     pub fn warm_gemma_session(&self) -> Result<bool> {
-        if !self.db_path.exists() {
+        if !self.db_path.exists() || self.gemma_stop_requested.load(Ordering::Acquire) {
             return Ok(false);
         }
         let mut guard = self
@@ -2756,7 +2797,11 @@ impl EngineHandle {
     /// Lazily opens `GemmaSearchSession` when `img <query>` is invoked and queries indexed image vectors.
     pub fn search_images(&self, query: &str, limit: usize) -> Result<Vec<Hit>> {
         let trimmed = query.trim();
-        if !self.db_path.exists() || trimmed.is_empty() || !lumen::query_allows_semantic(trimmed) {
+        if !self.db_path.exists()
+            || self.gemma_stop_requested.load(Ordering::Acquire)
+            || trimmed.is_empty()
+            || !lumen::query_allows_semantic(trimmed)
+        {
             return Ok(Vec::new());
         }
         let mut guard = self
@@ -2790,7 +2835,11 @@ impl EngineHandle {
     /// Lazily opens `GemmaSearchSession` when semantic text search is enabled and indexed.
     pub fn search_semantic(&self, query: &str, limit: usize) -> Result<Vec<Hit>> {
         let trimmed = query.trim();
-        if !self.db_path.exists() || trimmed.is_empty() || !lumen::query_allows_semantic(trimmed) {
+        if !self.db_path.exists()
+            || self.gemma_stop_requested.load(Ordering::Acquire)
+            || trimmed.is_empty()
+            || !lumen::query_allows_semantic(trimmed)
+        {
             return Ok(Vec::new());
         }
         let mut guard = self
@@ -2998,7 +3047,16 @@ impl EngineHandle {
             self.db_path.exists(),
             "Index database has not been created yet"
         );
+        // Preserve lock ordering with `begin_gemma_uninstall`: stop drain before `gemma_index_lock`.
         self.stop_content_drain();
+        let _idx_guard = self
+            .gemma_index_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        anyhow::ensure!(
+            !self.gemma_stop_requested.load(Ordering::Acquire),
+            "Local model uninstall in progress"
+        );
         let model = lumen::GemmaModel::installed(Some(&crate::paths::gemma_home()))?;
         model.inspect(false)?;
         let notifier = self.current_notifier();
@@ -6486,5 +6544,26 @@ mod tests {
         assert!(saw_ready, "expected EngineEvent::Ready after valid scope");
         let recovered = engine.status();
         assert!(recovered.watcher_error.is_none());
+    }
+
+    #[test]
+    fn begin_gemma_uninstall_guard_blocks_warmup_and_resets_on_drop() {
+        let temp = make_temp_dir("gemma-uninstall-guard");
+        let docs = temp.0.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let db = temp.0.join("index.sqlite");
+        let engine = EngineHandle::open(&db).unwrap();
+        engine.index_directory(&docs, false).unwrap();
+
+        assert!(!engine.gemma_stop_requested.load(Ordering::Acquire));
+        {
+            let _guard = engine.begin_gemma_uninstall();
+            assert!(engine.gemma_stop_requested.load(Ordering::Acquire));
+            assert!(!engine.warm_gemma_session().unwrap());
+            assert!(engine.search_semantic("hello", 5).unwrap().is_empty());
+            assert!(engine.search_images("cat", 5).unwrap().is_empty());
+            assert!(engine.run_gemma_index_now().is_err());
+        }
+        assert!(!engine.gemma_stop_requested.load(Ordering::Acquire));
     }
 }

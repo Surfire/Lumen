@@ -243,6 +243,21 @@
     gemmaDownloadConfirmText: document.getElementById("gemma-download-confirm-text"),
     gemmaDownloadConfirmBtn: document.getElementById("gemma-download-confirm-btn"),
     gemmaDownloadCancelConfirmBtn: document.getElementById("gemma-download-cancel-confirm-btn"),
+    gemmaInstalledWell: document.getElementById("gemma-installed-well"),
+    gemmaInstalledTextRow: document.getElementById("gemma-installed-text-row"),
+    gemmaInstalledTextSize: document.getElementById("gemma-installed-text-size"),
+    gemmaDeleteTextBtn: document.getElementById("gemma-delete-text-btn"),
+    gemmaInstalledDivider: document.getElementById("gemma-installed-divider"),
+    gemmaInstalledImageRow: document.getElementById("gemma-installed-image-row"),
+    gemmaInstalledImageSize: document.getElementById("gemma-installed-image-size"),
+    gemmaDeleteImageBtn: document.getElementById("gemma-delete-image-btn"),
+    gemmaInstalledRuntimeRow: document.getElementById("gemma-installed-runtime-row"),
+    gemmaInstalledRuntimeSize: document.getElementById("gemma-installed-runtime-size"),
+    gemmaDeleteRuntimeBtn: document.getElementById("gemma-delete-runtime-btn"),
+    gemmaDeleteConfirm: document.getElementById("gemma-delete-confirm"),
+    gemmaDeleteConfirmText: document.getElementById("gemma-delete-confirm-text"),
+    gemmaDeleteConfirmBtn: document.getElementById("gemma-delete-confirm-btn"),
+    gemmaDeleteCancelBtn: document.getElementById("gemma-delete-cancel-btn"),
     gemmaIndexBtn: document.getElementById("gemma-index-btn"),
     gemmaDownloadBtn: document.getElementById("gemma-download-btn"),
     gemmaImportBtn: document.getElementById("gemma-import-btn"),
@@ -437,9 +452,13 @@
       has_model: false,
       has_projector: false,
       has_runtime: false,
+      model_size_bytes: 0,
+      projector_size_bytes: 0,
+      runtime_size_bytes: 0,
       semantic_chunks: 0,
       image_vectors: 0,
       downloading: false,
+      uninstalling: false,
       indexing: false,
       download_progress_pct: null,
       status_message: null,
@@ -531,6 +550,7 @@
   let editingSnippetId = null;
   let editingQuicklinkId = null;
   let localOpenAiDisclosureTouched = false;
+  let pendingGemmaDeleteTarget = null;
   let clipboardDebounceTimer = null;
   let toastTimer = null;
   let lastAppliedSnippetPrefill = null;
@@ -2913,6 +2933,58 @@
     el.textContent = `${label} · ${ready ? t("已就绪", "Ready") : t("未安装", "Missing")}`;
   }
 
+  function formatGemmaBytes(bytes) {
+    const n = Math.max(0, Number(bytes) || 0);
+    if (n >= 1000 * 1000 * 1000) return `${(n / (1000 * 1000 * 1000)).toFixed(2)} GB`;
+    if (n >= 1000 * 1000) return `${Math.round(n / (1000 * 1000))} MB`;
+    if (n >= 1000) return `${Math.round(n / 1000)} KB`;
+    return `${n} B`;
+  }
+
+  function gemmaAssetSizes(g) {
+    const hasModel = Boolean(g.has_model);
+    const hasProjector = Boolean(g.has_projector);
+    const hasRuntime = Boolean(g.has_runtime);
+    const modelBytes = Number(g.model_size_bytes) || (hasModel ? 309855456 : 0);
+    const projectorBytes = Number(g.projector_size_bytes) || (hasProjector ? 554821056 : 0);
+    const runtimeBytes = Number(g.runtime_size_bytes) || 0;
+    return { hasModel, hasProjector, hasRuntime, modelBytes, projectorBytes, runtimeBytes };
+  }
+
+  function updateGemmaDeleteConfirmCopy(target, g) {
+    if (!dom.gemmaDeleteConfirmText) return;
+    const { hasModel, hasProjector, hasRuntime, modelBytes, projectorBytes, runtimeBytes } = gemmaAssetSizes(g);
+    let key = "gemma.confirm_uninstall_all_body";
+    let bytes = modelBytes + projectorBytes + runtimeBytes;
+    if (target === "text") {
+      if (hasProjector) {
+        key = "gemma.confirm_uninstall_text_cascade_body";
+        bytes = modelBytes + runtimeBytes + projectorBytes;
+      } else {
+        key = "gemma.confirm_uninstall_text_body";
+        bytes = modelBytes + runtimeBytes;
+      }
+    } else if (target === "image") {
+      if (!hasModel && hasRuntime) {
+        key = "gemma.confirm_uninstall_image_orphan_body";
+        bytes = projectorBytes + runtimeBytes;
+      } else {
+        key = "gemma.confirm_uninstall_image_body";
+        bytes = projectorBytes;
+      }
+    }
+    const size = formatGemmaBytes(bytes);
+    dom.gemmaDeleteConfirmText.textContent = tKey(key, { size }, `Remove local model files to free ${size}?`);
+  }
+
+  function openGemmaDeleteConfirm(target) {
+    const g = snapshot.gemma_status || {};
+    pendingGemmaDeleteTarget = target;
+    if (dom.gemmaDownloadConfirm) dom.gemmaDownloadConfirm.hidden = true;
+    updateGemmaDeleteConfirmCopy(target, g);
+    if (dom.gemmaDeleteConfirm) dom.gemmaDeleteConfirm.hidden = false;
+  }
+
   function renderGemmaSection() {
     const g = snapshot.gemma_status || {};
     const isVulkan = Boolean(g.vulkan_available) || String(g.recommended_backend || "").toLowerCase() === "vulkan";
@@ -3037,21 +3109,63 @@
     }
 
     const downloading = Boolean(g.downloading);
+    const uninstalling = Boolean(g.uninstalling);
     const semRunning = Boolean(semCov && (semCov.running || (semCov.pending && !semCov.paused)));
     const imgRunning = Boolean(imgCov && imgCov.running);
     const indexing = Boolean(g.indexing) || semRunning || imgRunning;
     const hasDownloadPct = typeof g.download_progress_pct === "number" && Number.isFinite(g.download_progress_pct);
 
+    const { hasModel, hasProjector, hasRuntime, modelBytes, projectorBytes, runtimeBytes } = gemmaAssetSizes(g);
+    const anyInstalled = hasModel || hasProjector || hasRuntime;
+    const showOrphanRuntime = !hasModel && !hasProjector && hasRuntime;
+    if (dom.gemmaInstalledWell) {
+      dom.gemmaInstalledWell.hidden = !anyInstalled;
+    }
+    if (dom.gemmaInstalledTextRow) {
+      dom.gemmaInstalledTextRow.hidden = !hasModel;
+      if (hasModel && dom.gemmaInstalledTextSize) {
+        dom.gemmaInstalledTextSize.textContent = `~${formatGemmaBytes(modelBytes + runtimeBytes)}`;
+      }
+    }
+    if (dom.gemmaInstalledDivider) {
+      dom.gemmaInstalledDivider.hidden = !(hasModel && hasProjector);
+    }
+    if (dom.gemmaInstalledImageRow) {
+      dom.gemmaInstalledImageRow.hidden = !hasProjector;
+      if (hasProjector && dom.gemmaInstalledImageSize) {
+        dom.gemmaInstalledImageSize.textContent = `~${formatGemmaBytes(projectorBytes + (!hasModel ? runtimeBytes : 0))}`;
+      }
+    }
+    if (dom.gemmaInstalledRuntimeRow) {
+      dom.gemmaInstalledRuntimeRow.hidden = !showOrphanRuntime;
+      if (showOrphanRuntime && dom.gemmaInstalledRuntimeSize) {
+        dom.gemmaInstalledRuntimeSize.textContent = runtimeBytes > 0 ? `~${formatGemmaBytes(runtimeBytes)}` : "llama-server.exe";
+      }
+    }
+    if (dom.gemmaDeleteTextBtn) dom.gemmaDeleteTextBtn.disabled = downloading || uninstalling;
+    if (dom.gemmaDeleteImageBtn) dom.gemmaDeleteImageBtn.disabled = downloading || uninstalling;
+    if (dom.gemmaDeleteRuntimeBtn) dom.gemmaDeleteRuntimeBtn.disabled = downloading || uninstalling;
+    if (dom.gemmaDeleteConfirmBtn) dom.gemmaDeleteConfirmBtn.disabled = downloading || uninstalling;
+    if (uninstalling || downloading || !anyInstalled) {
+      pendingGemmaDeleteTarget = null;
+      if (dom.gemmaDeleteConfirm) dom.gemmaDeleteConfirm.hidden = true;
+    } else if (pendingGemmaDeleteTarget && dom.gemmaDeleteConfirm && !dom.gemmaDeleteConfirm.hidden) {
+      updateGemmaDeleteConfirmCopy(pendingGemmaDeleteTarget, g);
+    }
+
     let pct = null;
     if (downloading) {
       pct = hasDownloadPct ? Math.max(0, Math.min(100, Math.round(g.download_progress_pct))) : null;
-    } else if ((semRunning || indexing || embeddingBackend === "local_openai") && chunkLimit > 0) {
+    } else if (!uninstalling && (semRunning || indexing || embeddingBackend === "local_openai") && chunkLimit > 0) {
       pct = Math.max(0, Math.min(100, Math.round((liveChunks / chunkLimit) * 100)));
-    } else if (imgRunning && vectorLimit > 0) {
+    } else if (!uninstalling && imgRunning && vectorLimit > 0) {
       pct = Math.max(0, Math.min(100, Math.round((liveImages / vectorLimit) * 100)));
     }
 
     let statusText = g.status_message || "";
+    if (uninstalling && !statusText) {
+      statusText = tKey("gemma.uninstalling_status", null, "Stopping local model runtime and removing files…");
+    }
     if (!statusText) {
       if (downloading) {
         statusText = t("正在下载并校验 Gemma 2 模型文件…", "Downloading and verifying Gemma 2 assets…");
@@ -3070,7 +3184,7 @@
       }
     }
 
-    const showBar = downloading || indexing || (embeddingBackend === "local_openai" && chunkLimit > 0 && liveChunks > 0);
+    const showBar = downloading || uninstalling || indexing || (embeddingBackend === "local_openai" && chunkLimit > 0 && liveChunks > 0);
     const showProgress = showBar || Boolean(statusText);
     dom.gemmaProgressWrap.hidden = !showProgress;
     if (showProgress) {
@@ -3087,11 +3201,12 @@
     }
 
     const assetsReady = Boolean(g.has_model && g.has_projector && g.has_runtime);
-    dom.gemmaIndexBtn.disabled = downloading || indexing;
+    dom.gemmaSemanticToggle.disabled = uninstalling;
+    dom.gemmaIndexBtn.disabled = downloading || uninstalling || indexing;
     dom.gemmaIndexBtn.hidden = !assetsReady && !indexing;
-    dom.gemmaDownloadBtn.disabled = indexing;
+    dom.gemmaDownloadBtn.disabled = uninstalling || indexing;
     if (dom.gemmaImportBtn) {
-      dom.gemmaImportBtn.disabled = downloading || indexing;
+      dom.gemmaImportBtn.disabled = downloading || uninstalling || indexing;
     }
     if (downloading) {
       if (dom.gemmaDownloadConfirm) dom.gemmaDownloadConfirm.hidden = true;
@@ -4839,6 +4954,8 @@
       if (downloading) {
         postToHost({ type: "cancel_gemma_download" });
       } else if (dom.gemmaDownloadConfirm && dom.gemmaDownloadConfirmText) {
+        pendingGemmaDeleteTarget = null;
+        if (dom.gemmaDeleteConfirm) dom.gemmaDeleteConfirm.hidden = true;
         const effective = String(g.effective_mirror || "huggingface").toLowerCase();
         const sourceLabel = effective === "hf_mirror"
           ? (window.LumenI18n ? window.LumenI18n.tKey("gemma.source_hf_mirror") : t("HF-Mirror（中国大陆镜像）", "HF-Mirror (China Mirror)"))
@@ -4862,6 +4979,36 @@
     if (dom.gemmaDownloadCancelConfirmBtn) {
       dom.gemmaDownloadCancelConfirmBtn.addEventListener("click", () => {
         if (dom.gemmaDownloadConfirm) dom.gemmaDownloadConfirm.hidden = true;
+      });
+    }
+
+    if (dom.gemmaDeleteTextBtn) {
+      dom.gemmaDeleteTextBtn.addEventListener("click", () => openGemmaDeleteConfirm("text"));
+    }
+
+    if (dom.gemmaDeleteImageBtn) {
+      dom.gemmaDeleteImageBtn.addEventListener("click", () => openGemmaDeleteConfirm("image"));
+    }
+
+    if (dom.gemmaDeleteRuntimeBtn) {
+      dom.gemmaDeleteRuntimeBtn.addEventListener("click", () => openGemmaDeleteConfirm("all"));
+    }
+
+    if (dom.gemmaDeleteConfirmBtn) {
+      dom.gemmaDeleteConfirmBtn.addEventListener("click", () => {
+        const target = pendingGemmaDeleteTarget;
+        pendingGemmaDeleteTarget = null;
+        if (dom.gemmaDeleteConfirm) dom.gemmaDeleteConfirm.hidden = true;
+        if (target) {
+          postToHost({ type: "delete_gemma_assets", target });
+        }
+      });
+    }
+
+    if (dom.gemmaDeleteCancelBtn) {
+      dom.gemmaDeleteCancelBtn.addEventListener("click", () => {
+        pendingGemmaDeleteTarget = null;
+        if (dom.gemmaDeleteConfirm) dom.gemmaDeleteConfirm.hidden = true;
       });
     }
 

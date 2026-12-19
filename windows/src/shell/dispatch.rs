@@ -900,6 +900,11 @@ impl HostCore {
                 ]
             }
             UiToHost::DownloadGemmaAssets { include_projector } => {
+                if self.gemma_uninstalling {
+                    return vec![toast_info(
+                        crate::i18n::t(self.locale(), "gemma.uninstalling_status").to_string(),
+                    )];
+                }
                 if self.gemma_downloading {
                     return vec![toast_info(self.t(
                         "EmbeddingGemma 2 模型正在下载中",
@@ -936,7 +941,32 @@ impl HostCore {
                 }
                 vec![self.settings_snapshot_effect()]
             }
+            UiToHost::DeleteGemmaAssets { target } => {
+                if self.gemma_uninstalling {
+                    return Vec::new();
+                }
+                if self.gemma_downloading {
+                    return vec![toast_info(
+                        crate::i18n::t(self.locale(), "gemma.uninstall_busy_download").to_string(),
+                    )];
+                }
+                self.gemma_uninstalling = true;
+                self.gemma_status_msg =
+                    Some(crate::i18n::t(self.locale(), "gemma.uninstalling_status").to_string());
+                vec![
+                    self.settings_snapshot_effect(),
+                    HostEffect::DeleteGemmaAssets {
+                        target,
+                        gemma_home: self.gemma_home_dir(),
+                    },
+                ]
+            }
             UiToHost::TriggerGemmaIndex => {
+                if self.gemma_uninstalling {
+                    return vec![toast_info(
+                        crate::i18n::t(self.locale(), "gemma.uninstalling_status").to_string(),
+                    )];
+                }
                 if self.gemma_indexing {
                     return vec![toast_info(self.t(
                         "语义索引正在建立中",
@@ -1017,6 +1047,11 @@ impl HostCore {
                 effects
             }
             UiToHost::ImportOfflineGemmaFile => {
+                if self.gemma_uninstalling {
+                    return vec![toast_info(
+                        crate::i18n::t(self.locale(), "gemma.uninstalling_status").to_string(),
+                    )];
+                }
                 if self.gemma_downloading {
                     return vec![toast_info(self.t(
                         "EmbeddingGemma 2 模型正在下载中",

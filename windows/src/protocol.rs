@@ -319,6 +319,9 @@ pub enum UiToHost {
         include_projector: bool,
     },
     CancelGemmaDownload,
+    DeleteGemmaAssets {
+        target: crate::gemma_runtime::GemmaUninstallTarget,
+    },
     TriggerGemmaIndex,
     OpenGemmaDir,
     SetEmbeddingConfig {
@@ -1068,9 +1071,17 @@ pub struct LocalGemmaStatusView {
     pub has_model: bool,
     pub has_projector: bool,
     pub has_runtime: bool,
+    #[serde(default)]
+    pub model_size_bytes: u64,
+    #[serde(default)]
+    pub projector_size_bytes: u64,
+    #[serde(default)]
+    pub runtime_size_bytes: u64,
     pub semantic_chunks: u64,
     pub image_vectors: u64,
     pub downloading: bool,
+    #[serde(default)]
+    pub uninstalling: bool,
     pub indexing: bool,
     pub download_progress_pct: Option<u8>,
     pub status_message: Option<String>,
@@ -1618,6 +1629,15 @@ mod tests {
                 include_projector: false,
             },
             UiToHost::CancelGemmaDownload,
+            UiToHost::DeleteGemmaAssets {
+                target: crate::gemma_runtime::GemmaUninstallTarget::Text,
+            },
+            UiToHost::DeleteGemmaAssets {
+                target: crate::gemma_runtime::GemmaUninstallTarget::Image,
+            },
+            UiToHost::DeleteGemmaAssets {
+                target: crate::gemma_runtime::GemmaUninstallTarget::All,
+            },
             UiToHost::TriggerGemmaIndex,
             UiToHost::OpenGemmaDir,
             UiToHost::SetEmbeddingConfig {
@@ -1962,9 +1982,13 @@ mod tests {
                 has_model: true,
                 has_projector: true,
                 has_runtime: true,
+                model_size_bytes: crate::gemma_runtime::GEMMA_MODEL_SIZE,
+                projector_size_bytes: crate::gemma_runtime::GEMMA_PROJECTOR_SIZE,
+                runtime_size_bytes: 33_377_746,
                 semantic_chunks: 42,
                 image_vectors: 15,
                 downloading: false,
+                uninstalling: false,
                 indexing: false,
                 download_progress_pct: None,
                 status_message: None,
@@ -2549,6 +2573,7 @@ mod tests {
                 UiToHost::RefreshGemmaStatus => "refresh_gemma_status",
                 UiToHost::DownloadGemmaAssets { .. } => "download_gemma_assets",
                 UiToHost::CancelGemmaDownload => "cancel_gemma_download",
+                UiToHost::DeleteGemmaAssets { .. } => "delete_gemma_assets",
                 UiToHost::TriggerGemmaIndex => "trigger_gemma_index",
                 UiToHost::OpenGemmaDir => "open_gemma_dir",
                 UiToHost::SetEmbeddingConfig { .. } => "set_embedding_config",

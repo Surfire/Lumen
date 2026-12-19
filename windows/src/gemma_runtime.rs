@@ -206,11 +206,35 @@ pub struct GemmaHomeStatus {
     pub has_projector: bool,
     pub projector_size_bytes: Option<u64>,
     pub has_runtime: bool,
+    #[serde(default)]
+    pub runtime_size_bytes: u64,
     pub expected_model_size: u64,
     pub expected_model_sha256: String,
     pub expected_projector_size: u64,
     pub expected_projector_sha256: String,
 }
+
+/// Target scope for uninstalling locally managed EmbeddingGemma 2 assets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GemmaUninstallTarget {
+    Text,
+    Image,
+    All,
+}
+
+/// Summary returned after safely removing managed Gemma 2 assets.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GemmaUninstallReport {
+    pub removed_model: bool,
+    pub removed_projector: bool,
+    pub removed_runtime: bool,
+    pub reclaimed_bytes: u64,
+}
+
+const VERIFICATION_CACHE_FILENAME: &str = ".verified-assets-v1.json";
+const RUNTIME_ARCHIVE_FILENAME: &str = "runtime-archive.zip";
+const DELETE_RETRY_DELAYS_MS: &[u64] = &[20, 40, 80, 120, 160, 200, 250, 300, 350, 400];
 
 /// Returns the active Gemma 2 asset directory (portable `<exe_dir>/data/Gemma2` or per-user default).
 pub fn default_gemma_home() -> PathBuf {
@@ -221,11 +245,13 @@ pub fn default_gemma_home() -> PathBuf {
 pub fn inspect_gemma_home(home: &Path) -> GemmaHomeStatus {
     let model_path = home.join(GEMMA_MODEL_FILENAME);
     let projector_path = home.join(GEMMA_PROJECTOR_FILENAME);
-    let runtime_exe = home.join("runtime").join("llama-server.exe");
+    let runtime_dir = home.join("runtime");
+    let runtime_exe = runtime_dir.join("llama-server.exe");
 
     let model_size_bytes = regular_resident_file_size(&model_path);
     let projector_size_bytes = regular_resident_file_size(&projector_path);
     let has_runtime = regular_resident_file_size(&runtime_exe).is_some_and(|sz| sz > 0);
+    let runtime_size_bytes = resident_dir_files_size(&runtime_dir);
 
     GemmaHomeStatus {
         home: home.to_path_buf(),
@@ -234,11 +260,240 @@ pub fn inspect_gemma_home(home: &Path) -> GemmaHomeStatus {
         has_projector: projector_size_bytes == Some(GEMMA_PROJECTOR_SIZE),
         projector_size_bytes,
         has_runtime,
+        runtime_size_bytes,
         expected_model_size: GEMMA_MODEL_SIZE,
         expected_model_sha256: GEMMA_MODEL_SHA256.to_string(),
         expected_projector_size: GEMMA_PROJECTOR_SIZE,
         expected_projector_sha256: GEMMA_PROJECTOR_SHA256.to_string(),
     }
+}
+
+fn resident_dir_files_size(dir: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return 0;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() || is_non_resident_or_reparse(&meta) {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        if let Some(sz) = regular_resident_file_size(&entry.path()) {
+            total = total.saturating_add(sz);
+        }
+    }
+    total
+}
+
+fn path_entry_exists(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(err) => err.kind() != io::ErrorKind::NotFound,
+    }
+}
+
+fn validate_managed_file(path: &Path) -> Result<Option<u64>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            ensure!(
+                !meta.file_type().is_symlink()
+                    && meta.is_file()
+                    && !is_non_resident_or_reparse(&meta),
+                "refusing to remove symlink, reparse point, or non-regular file {}",
+                path.display()
+            );
+            Ok(Some(meta.len()))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("failed to inspect {}", path.display())),
+    }
+}
+
+fn is_transient_delete_error(err: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        if matches!(err.raw_os_error(), Some(32 | 33 | 5 | 145)) {
+            return true;
+        }
+    }
+    err.kind() == io::ErrorKind::PermissionDenied
+}
+
+fn retry_fs_op<F>(delays_ms: &[u64], mut op: F) -> io::Result<()>
+where
+    F: FnMut() -> io::Result<()>,
+{
+    let mut attempt = 0usize;
+    loop {
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) if is_transient_delete_error(&err) && attempt < delays_ms.len() => {
+                std::thread::sleep(std::time::Duration::from_millis(delays_ms[attempt]));
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn remove_managed_file_with_retry(path: &Path) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
+    retry_fs_op(DELETE_RETRY_DELAYS_MS, || fs::remove_file(path))
+        .with_context(|| format!("failed to remove {}", path.display()))
+}
+
+/// Safely removes managed Gemma 2 assets strictly inside `home`, rejecting symlinks,
+/// reparse points, and unexpected subdirectories before deleting any file.
+///
+/// Retries transient sharing/lock violations so Windows releases file handles from a
+/// freshly terminated `llama-server.exe` cleanly.
+pub fn uninstall_gemma_assets(
+    home: &Path,
+    target: GemmaUninstallTarget,
+) -> Result<GemmaUninstallReport> {
+    let home_meta = match fs::symlink_metadata(home) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(GemmaUninstallReport::default());
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to inspect {}", home.display()));
+        }
+    };
+    ensure!(
+        !home_meta.file_type().is_symlink()
+            && home_meta.is_dir()
+            && !is_non_resident_or_reparse(&home_meta),
+        "refusing to uninstall from symlink, reparse point, or non-directory {}",
+        home.display()
+    );
+
+    let model_path = home.join(GEMMA_MODEL_FILENAME);
+    let model_part = home.join(format!("{GEMMA_MODEL_FILENAME}.part"));
+    let projector_path = home.join(GEMMA_PROJECTOR_FILENAME);
+    let projector_part = home.join(format!("{GEMMA_PROJECTOR_FILENAME}.part"));
+    let runtime_dir = home.join("runtime");
+    let runtime_archive = home.join(RUNTIME_ARCHIVE_FILENAME);
+    let runtime_archive_part = home.join(format!("{RUNTIME_ARCHIVE_FILENAME}.part"));
+    let cache_path = home.join(VERIFICATION_CACHE_FILENAME);
+
+    let model_exists = path_entry_exists(&model_path);
+    let projector_exists = path_entry_exists(&projector_path);
+    let runtime_exists = path_entry_exists(&runtime_dir);
+
+    let remove_model = matches!(
+        target,
+        GemmaUninstallTarget::Text | GemmaUninstallTarget::All
+    );
+    let remove_projector = matches!(
+        target,
+        GemmaUninstallTarget::Image | GemmaUninstallTarget::All
+    ) || (matches!(target, GemmaUninstallTarget::Text) && projector_exists);
+    let remove_runtime = remove_model || !model_exists;
+
+    // Pre-validate every target before mutating disk so path-escape or symlink entries fail closed.
+    let mut files_to_delete: Vec<(PathBuf, u64)> = Vec::new();
+    let mut removed_model = false;
+    let mut removed_projector = false;
+    if remove_model {
+        if let Some(sz) = validate_managed_file(&model_path)? {
+            files_to_delete.push((model_path, sz));
+            removed_model = true;
+        }
+        if let Some(sz) = validate_managed_file(&model_part)? {
+            files_to_delete.push((model_part, sz));
+        }
+    }
+    if remove_projector {
+        if let Some(sz) = validate_managed_file(&projector_path)? {
+            files_to_delete.push((projector_path, sz));
+            removed_projector = true;
+        }
+        if let Some(sz) = validate_managed_file(&projector_part)? {
+            files_to_delete.push((projector_part, sz));
+        }
+    }
+
+    let mut runtime_files: Vec<(PathBuf, u64)> = Vec::new();
+    let mut should_remove_runtime_dir = false;
+    if remove_runtime {
+        if runtime_exists {
+            let rt_meta = fs::symlink_metadata(&runtime_dir)
+                .with_context(|| format!("failed to inspect {}", runtime_dir.display()))?;
+            ensure!(
+                !rt_meta.file_type().is_symlink()
+                    && rt_meta.is_dir()
+                    && !is_non_resident_or_reparse(&rt_meta),
+                "refusing to remove symlink, reparse point, or non-directory {}",
+                runtime_dir.display()
+            );
+            for entry in fs::read_dir(&runtime_dir)
+                .with_context(|| format!("failed to read {}", runtime_dir.display()))?
+            {
+                let entry = entry?;
+                let child = entry.path();
+                if let Some(sz) = validate_managed_file(&child)? {
+                    runtime_files.push((child, sz));
+                }
+            }
+            should_remove_runtime_dir = true;
+        }
+        if let Some(sz) = validate_managed_file(&runtime_archive)? {
+            files_to_delete.push((runtime_archive, sz));
+        }
+        if let Some(sz) = validate_managed_file(&runtime_archive_part)? {
+            files_to_delete.push((runtime_archive_part, sz));
+        }
+    }
+
+    let mut cache_to_delete: Option<(PathBuf, u64)> = None;
+    if (!files_to_delete.is_empty() || should_remove_runtime_dir)
+        && let Some(sz) = validate_managed_file(&cache_path)?
+    {
+        cache_to_delete = Some((cache_path, sz));
+    }
+
+    let mut reclaimed_bytes = 0u64;
+    for (path, sz) in files_to_delete {
+        remove_managed_file_with_retry(&path)?;
+        reclaimed_bytes = reclaimed_bytes.saturating_add(sz);
+    }
+
+    let mut removed_runtime = false;
+    if should_remove_runtime_dir {
+        for (path, sz) in runtime_files {
+            remove_managed_file_with_retry(&path)?;
+            reclaimed_bytes = reclaimed_bytes.saturating_add(sz);
+        }
+        retry_fs_op(DELETE_RETRY_DELAYS_MS, || fs::remove_dir(&runtime_dir))
+            .with_context(|| format!("failed to remove {}", runtime_dir.display()))?;
+        removed_runtime = true;
+    }
+
+    if let Some((path, sz)) = cache_to_delete {
+        remove_managed_file_with_retry(&path)?;
+        reclaimed_bytes = reclaimed_bytes.saturating_add(sz);
+    }
+
+    // Only remove the managed root when empty so unrelated user files remain untouched.
+    let _ = fs::remove_dir(home);
+
+    Ok(GemmaUninstallReport {
+        removed_model,
+        removed_projector,
+        removed_runtime,
+        reclaimed_bytes,
+    })
 }
 
 /// Parsed and security-validated download URL.
@@ -2441,5 +2696,194 @@ mod tests {
         assert_eq!(classify_hardware_advice(true, 8_192, 8), "not_recommended");
         // CPU-only host -> not_recommended
         assert_eq!(classify_hardware_advice(false, 0, 32), "not_recommended");
+    }
+
+    fn seed_managed_gemma_home(
+        home: &Path,
+        with_model: bool,
+        with_projector: bool,
+        with_runtime: bool,
+    ) {
+        fs::create_dir_all(home).unwrap();
+        if with_model {
+            fs::write(home.join(GEMMA_MODEL_FILENAME), b"model-payload-bytes").unwrap();
+        }
+        if with_projector {
+            fs::write(home.join(GEMMA_PROJECTOR_FILENAME), b"projector-payload").unwrap();
+        }
+        if with_runtime {
+            let rt = home.join("runtime");
+            fs::create_dir_all(&rt).unwrap();
+            fs::write(rt.join("llama-server.exe"), b"MZ-server-bin").unwrap();
+            fs::write(rt.join("ggml.dll"), b"MZ-dll").unwrap();
+        }
+        fs::write(home.join(VERIFICATION_CACHE_FILENAME), b"{}").unwrap();
+    }
+
+    #[test]
+    fn uninstall_gemma_assets_handles_dependencies_orphan_runtime_and_preserves_user_files() {
+        let root = unique_temp_dir("uninstall-matrix");
+        fs::create_dir_all(&root).unwrap();
+
+        // 1. Removing image model preserves text model and runtime.
+        let home1 = root.join("img-only");
+        seed_managed_gemma_home(&home1, true, true, true);
+        let rt_size = inspect_gemma_home(&home1).runtime_size_bytes;
+        assert_eq!(
+            rt_size,
+            b"MZ-server-bin".len() as u64 + b"MZ-dll".len() as u64
+        );
+        let rep1 = uninstall_gemma_assets(&home1, GemmaUninstallTarget::Image).unwrap();
+        assert!(!rep1.removed_model);
+        assert!(rep1.removed_projector);
+        assert!(!rep1.removed_runtime);
+        assert!(home1.join(GEMMA_MODEL_FILENAME).exists());
+        assert!(!home1.join(GEMMA_PROJECTOR_FILENAME).exists());
+        assert!(home1.join("runtime").join("llama-server.exe").exists());
+        assert!(!home1.join(VERIFICATION_CACHE_FILENAME).exists());
+        assert_eq!(
+            rep1.reclaimed_bytes,
+            b"projector-payload".len() as u64 + b"{}".len() as u64
+        );
+
+        // 2. Removing text model cascades image projector, runtime, cache, and empty home.
+        let home2 = root.join("text-cascade");
+        seed_managed_gemma_home(&home2, true, true, true);
+        let rep2 = uninstall_gemma_assets(&home2, GemmaUninstallTarget::Text).unwrap();
+        assert!(rep2.removed_model && rep2.removed_projector && rep2.removed_runtime);
+        assert!(!home2.exists());
+
+        // 3. Removing image model when text model is absent cleans up orphaned runtime.
+        let home3 = root.join("img-orphan");
+        seed_managed_gemma_home(&home3, false, true, true);
+        let rep3 = uninstall_gemma_assets(&home3, GemmaUninstallTarget::Image).unwrap();
+        assert!(!rep3.removed_model && rep3.removed_projector && rep3.removed_runtime);
+        assert!(!home3.exists());
+
+        // 4. Unrelated user file inside Gemma2/ is preserved and keeps home directory.
+        let home4 = root.join("user-notes");
+        seed_managed_gemma_home(&home4, true, true, true);
+        fs::write(home4.join("my-notes.txt"), b"keep me").unwrap();
+        let rep4 = uninstall_gemma_assets(&home4, GemmaUninstallTarget::All).unwrap();
+        assert!(rep4.removed_model && rep4.removed_projector && rep4.removed_runtime);
+        assert!(home4.join("my-notes.txt").exists());
+        assert!(!home4.join("runtime").exists());
+
+        // 5. Missing home is a safe no-op.
+        let missing = root.join("does-not-exist");
+        let rep5 = uninstall_gemma_assets(&missing, GemmaUninstallTarget::All).unwrap();
+        assert_eq!(rep5, GemmaUninstallReport::default());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn uninstall_gemma_assets_refuses_symlinks_and_junctions_without_deleting_targets() {
+        let root = unique_temp_dir("uninstall-escape");
+        let external = root.join("external");
+        fs::create_dir_all(&external).unwrap();
+        let victim_file = external.join("victim.bin");
+        fs::write(&victim_file, b"do-not-delete").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // Symlinked home directory.
+            let linked_home = root.join("linked-home");
+            symlink(&external, &linked_home).unwrap();
+            assert!(uninstall_gemma_assets(&linked_home, GemmaUninstallTarget::All).is_err());
+            assert!(victim_file.exists());
+
+            // Symlinked model file inside real home.
+            let home_model_link = root.join("home-model-link");
+            seed_managed_gemma_home(&home_model_link, false, true, true);
+            symlink(&victim_file, home_model_link.join(GEMMA_MODEL_FILENAME)).unwrap();
+            assert!(uninstall_gemma_assets(&home_model_link, GemmaUninstallTarget::Text).is_err());
+            assert!(victim_file.exists());
+            assert!(home_model_link.join(GEMMA_PROJECTOR_FILENAME).exists());
+
+            // Symlinked runtime directory inside real home.
+            let home_rt_link = root.join("home-rt-link");
+            seed_managed_gemma_home(&home_rt_link, true, false, false);
+            symlink(&external, home_rt_link.join("runtime")).unwrap();
+            assert!(uninstall_gemma_assets(&home_rt_link, GemmaUninstallTarget::Text).is_err());
+            assert!(victim_file.exists());
+            assert!(home_rt_link.join(GEMMA_MODEL_FILENAME).exists());
+
+            // Symlinked file inside real runtime directory.
+            let home_rt_child = root.join("home-rt-child");
+            seed_managed_gemma_home(&home_rt_child, true, false, true);
+            symlink(
+                &victim_file,
+                home_rt_child.join("runtime").join("escape.dll"),
+            )
+            .unwrap();
+            assert!(uninstall_gemma_assets(&home_rt_child, GemmaUninstallTarget::Text).is_err());
+            assert!(victim_file.exists());
+            assert!(home_rt_child.join(GEMMA_MODEL_FILENAME).exists());
+        }
+
+        #[cfg(windows)]
+        {
+            // Directory junctions do not require admin/Developer Mode on Windows CI runners.
+            let junction_home = root.join("junction-home");
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&junction_home)
+                .arg(&external)
+                .status()
+                .expect("spawn mklink /J");
+            if status.success() {
+                assert!(uninstall_gemma_assets(&junction_home, GemmaUninstallTarget::All).is_err());
+                assert!(victim_file.exists());
+            }
+
+            let home_rt_junction = root.join("home-rt-junction");
+            seed_managed_gemma_home(&home_rt_junction, true, false, false);
+            let rt_junction = home_rt_junction.join("runtime");
+            let status_rt = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&rt_junction)
+                .arg(&external)
+                .status()
+                .expect("spawn mklink /J for runtime");
+            if status_rt.success() {
+                assert!(
+                    uninstall_gemma_assets(&home_rt_junction, GemmaUninstallTarget::Text).is_err()
+                );
+                assert!(victim_file.exists());
+                assert!(home_rt_junction.join(GEMMA_MODEL_FILENAME).exists());
+            }
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn retry_fs_op_recovers_transient_sharing_error_and_propagates_persistent_error() {
+        let mut attempts = 0usize;
+        retry_fs_op(&[1, 1, 1], || {
+            attempts += 1;
+            if attempts < 3 {
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "locked"))
+            } else {
+                Ok(())
+            }
+        })
+        .expect("expected transient error to recover on 3rd attempt");
+        assert_eq!(attempts, 3);
+
+        let mut fail_attempts = 0usize;
+        let err = retry_fs_op(&[1, 1], || {
+            fail_attempts += 1;
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "still locked",
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(fail_attempts, 3);
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 }

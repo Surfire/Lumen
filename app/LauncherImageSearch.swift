@@ -219,6 +219,35 @@ final class LauncherImageSearch: ObservableObject {
         if refreshStatus { refresh() }
     }
 
+    func stopAndWait() async {
+        generation += 1
+        let active = process
+        process = nil
+        building = false
+        if let active {
+            await LauncherEngine.terminateAndWait(active)
+        }
+        await engine.closeImagesAndWait()
+    }
+
+    func handleProjectorUninstalled() {
+        engine.closeImages()
+        if !customProjector {
+            adoptInstalledProjector()
+            return
+        }
+        if let home = engine.installedGemmaHome, let projector {
+            let homePrefix = home.standardizedFileURL.path + "/"
+            if projector.standardizedFileURL.path.hasPrefix(homePrefix) {
+                customProjector = false
+                defaults?.removeObject(forKey: "launcher.imageProjector.v1")
+                self.projector = nil
+                failed = false
+                noProgressExhausted = false
+            }
+        }
+    }
+
     private func finishBuild(succeeded: Bool, bounded: Bool = false) {
         lastBuildWasBounded = bounded
         if succeeded, indexedInCurrentBuild == 0, !limited {

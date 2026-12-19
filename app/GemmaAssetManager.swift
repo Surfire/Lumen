@@ -88,6 +88,18 @@ struct GemmaInstallFailure: LocalizedError, Sendable {
     var errorDescription: String? { message }
 }
 
+struct GemmaUninstallResult: Equatable, Sendable {
+    let removedText: Bool
+    let removedImage: Bool
+    let removedRuntime: Bool
+    let reclaimedBytes: Int64
+}
+
+struct GemmaStatusNotice: Equatable, Sendable {
+    let component: GemmaComponent
+    let message: String
+}
+
 /// Downloads or imports the pinned EmbeddingGemma 2 assets into
 /// `~/Library/Application Support/Lumen/Gemma2` with the exact layout `GemmaModel` checks.
 @MainActor
@@ -97,17 +109,26 @@ final class GemmaAssetManager: ObservableObject {
         case downloading(String)
         case verifying(String)
         case installing
+        case uninstalling
         case unrecognizedImport
         case failed(String)
+        case uninstallFailed(GemmaComponent, String)
     }
 
     static let shared = GemmaAssetManager()
     nonisolated static let repository = "ggml-org/embeddinggemma-2-GGUF"
+    nonisolated static let verificationCacheFilename = ".verified-assets-v1.json"
     nonisolated static let defaultHome: URL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/Lumen/Gemma2", isDirectory: true)
 
     @Published private(set) var textInstalled = false
     @Published private(set) var imageInstalled = false
+    @Published private(set) var hasRemovableTextAssets = false
+    @Published private(set) var hasRemovableImageAssets = false
+    @Published private(set) var installedTextBytes: Int64 = 0
+    @Published private(set) var installedImageBytes: Int64 = 0
+    @Published private(set) var installedRuntimeBytes: Int64 = 0
+    @Published private(set) var statusNotice: GemmaStatusNotice?
     @Published private(set) var phase = Phase.idle
     @Published private(set) var downloadedBytes: Int64 = 0
     @Published private(set) var totalBytes: Int64 = 0
@@ -135,8 +156,8 @@ final class GemmaAssetManager: ObservableObject {
 
     var busy: Bool {
         switch phase {
-        case .downloading, .verifying, .installing: return true
-        case .idle, .unrecognizedImport, .failed: return false
+        case .downloading, .verifying, .installing, .uninstalling: return true
+        case .idle, .unrecognizedImport, .failed, .uninstallFailed: return false
         }
     }
 
@@ -148,11 +169,54 @@ final class GemmaAssetManager: ObservableObject {
     var textBytes: Int64 { manifest.map { $0.model.size + $0.activeArchive.size } ?? 0 }
     var imageBytes: Int64 { manifest?.image_projector.size ?? 0 }
 
+    func cascadesImageOnTextUninstall() -> Bool {
+        hasRemovableImageAssets
+    }
+
+    func uninstallWillRemoveRuntime(for component: GemmaComponent) -> Bool {
+        switch component {
+        case .text: return installedRuntimeBytes > 0
+        case .image: return installedTextBytes == 0 && installedRuntimeBytes > 0
+        }
+    }
+
+    func estimatedReclaimBytes(for component: GemmaComponent) -> Int64 {
+        switch component {
+        case .text:
+            let total = installedTextBytes + installedRuntimeBytes + (hasRemovableImageAssets ? installedImageBytes : 0)
+            return total > 0 ? total : (textBytes + (imageInstalled ? imageBytes : 0))
+        case .image:
+            let total = installedImageBytes + (installedTextBytes == 0 ? installedRuntimeBytes : 0)
+            return total > 0 ? total : imageBytes
+        }
+    }
+
     /// Cheap presence check (lstat + exact size); `lumen model-status --verify` owns the SHA-256 check.
     func refresh() {
-        guard let manifest else { textInstalled = false; imageInstalled = false; return }
+        guard let manifest else {
+            textInstalled = false
+            imageInstalled = false
+            hasRemovableTextAssets = false
+            hasRemovableImageAssets = false
+            installedTextBytes = 0
+            installedImageBytes = 0
+            installedRuntimeBytes = 0
+            return
+        }
+        let modelURL = home.appendingPathComponent(manifest.modelName)
+        let projectorURL = home.appendingPathComponent(manifest.projectorName)
+        let runtimeURL = home.appendingPathComponent("runtime", isDirectory: true)
+        let modelBytes = Self.regularFileSize(modelURL)
+        let projectorBytes = Self.regularFileSize(projectorURL)
+        let runtimeBytes = Self.directoryRegularFilesSize(runtimeURL)
+
         textInstalled = Self.textAssetsPresent(home: home, manifest: manifest)
-        imageInstalled = Self.regularFile(home.appendingPathComponent(manifest.projectorName), size: manifest.image_projector.size)
+        imageInstalled = projectorBytes == manifest.image_projector.size
+        installedTextBytes = modelBytes ?? 0
+        installedImageBytes = projectorBytes ?? 0
+        installedRuntimeBytes = runtimeBytes
+        hasRemovableTextAssets = modelBytes != nil || (runtimeBytes > 0 && projectorBytes == nil)
+        hasRemovableImageAssets = projectorBytes != nil
     }
 
     // MARK: Pure helpers (offline-testable)
@@ -221,6 +285,149 @@ final class GemmaAssetManager: ObservableObject {
     nonisolated static func regularFile(_ url: URL, size: Int64) -> Bool {
         var info = stat()
         return lstat(url.path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG && Int64(info.st_size) == size
+    }
+
+    nonisolated static func regularFileSize(_ url: URL) -> Int64? {
+        var info = stat()
+        guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+        return Int64(info.st_size)
+    }
+
+    nonisolated static func directoryRegularFilesSize(_ url: URL) -> Int64 {
+        var info = stat()
+        guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { return 0 }
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: url.path) else { return 0 }
+        var total: Int64 = 0
+        for name in entries {
+            total += regularFileSize(url.appendingPathComponent(name)) ?? 0
+        }
+        return total
+    }
+
+    /// Safely removes managed model files strictly inside `home`, rejecting symlinks, non-owned
+    /// folders, and unexpected subdirectories before unlinking anything.
+    nonisolated static func removeManagedAssets(
+        _ component: GemmaComponent,
+        home: URL,
+        manifest: GemmaAssetManifest
+    ) throws -> GemmaUninstallResult {
+        var homeInfo = stat()
+        if lstat(home.path, &homeInfo) != 0 {
+            if errno == ENOENT {
+                return GemmaUninstallResult(removedText: false, removedImage: false, removedRuntime: false, reclaimedBytes: 0)
+            }
+            throw failure("Could not inspect \(home.path)")
+        }
+        guard (homeInfo.st_mode & S_IFMT) == S_IFDIR, homeInfo.st_uid == geteuid() else {
+            throw failure("\(home.path) is not a private folder owned by this user")
+        }
+
+        let modelURL = home.appendingPathComponent(manifest.modelName)
+        let modelPartURL = home.appendingPathComponent(manifest.modelName + ".part")
+        let projectorURL = home.appendingPathComponent(manifest.projectorName)
+        let projectorPartURL = home.appendingPathComponent(manifest.projectorName + ".part")
+        let runtimeURL = home.appendingPathComponent("runtime", isDirectory: true)
+        let cacheURL = home.appendingPathComponent(verificationCacheFilename)
+
+        func entryExists(_ url: URL) -> Bool {
+            var info = stat()
+            return lstat(url.path, &info) == 0
+        }
+
+        func verifyManagedRegularFile(_ url: URL) throws -> Int64? {
+            var info = stat()
+            if lstat(url.path, &info) != 0 {
+                if errno == ENOENT { return nil }
+                throw failure("Could not inspect \(url.lastPathComponent)")
+            }
+            guard (info.st_mode & S_IFMT) == S_IFREG else {
+                throw failure("Refusing to remove symlink or non-regular file \(url.lastPathComponent)")
+            }
+            return Int64(info.st_size)
+        }
+
+        let modelExists = entryExists(modelURL)
+        let projectorExists = entryExists(projectorURL)
+        let runtimeExists = entryExists(runtimeURL)
+
+        let removeModel = (component == .text) && modelExists
+        let removeProjector = (component == .image || component == .text) && projectorExists
+        let removeRuntime = runtimeExists && (component == .text || !modelExists)
+
+        // Pre-validate every target before deleting anything.
+        var filesToUnlink: [(URL, Int64)] = []
+        if component == .text {
+            if let sz = try verifyManagedRegularFile(modelURL) { filesToUnlink.append((modelURL, sz)) }
+            if let sz = try verifyManagedRegularFile(modelPartURL) { filesToUnlink.append((modelPartURL, sz)) }
+        }
+        if component == .image || component == .text {
+            if let sz = try verifyManagedRegularFile(projectorURL) { filesToUnlink.append((projectorURL, sz)) }
+            if let sz = try verifyManagedRegularFile(projectorPartURL) { filesToUnlink.append((projectorPartURL, sz)) }
+        }
+
+        var runtimeFiles: [(URL, Int64)] = []
+        if removeRuntime {
+            var rtInfo = stat()
+            guard lstat(runtimeURL.path, &rtInfo) == 0,
+                  (rtInfo.st_mode & S_IFMT) == S_IFDIR,
+                  rtInfo.st_uid == geteuid() else {
+                throw failure("Refusing to remove symlink or non-owned runtime folder")
+            }
+            let entries = try FileManager.default.contentsOfDirectory(atPath: runtimeURL.path)
+            for name in entries {
+                let child = runtimeURL.appendingPathComponent(name)
+                if let sz = try verifyManagedRegularFile(child) {
+                    runtimeFiles.append((child, sz))
+                }
+            }
+        }
+
+        let shouldRemoveCache = !filesToUnlink.isEmpty || removeRuntime
+        var cacheToUnlink: (URL, Int64)?
+        if shouldRemoveCache, let sz = try verifyManagedRegularFile(cacheURL) {
+            cacheToUnlink = (cacheURL, sz)
+        }
+
+        _ = chmod(home.path, 0o700)
+        var reclaimed: Int64 = 0
+
+        for (url, sz) in filesToUnlink {
+            if unlink(url.path) == 0 {
+                reclaimed += sz
+            } else if errno != ENOENT {
+                throw failure("Could not remove \(url.lastPathComponent) (errno \(errno))")
+            }
+        }
+
+        if removeRuntime {
+            _ = chmod(runtimeURL.path, 0o700)
+            for (url, sz) in runtimeFiles {
+                if unlink(url.path) == 0 {
+                    reclaimed += sz
+                } else if errno != ENOENT {
+                    throw failure("Could not remove runtime/\(url.lastPathComponent) (errno \(errno))")
+                }
+            }
+            if rmdir(runtimeURL.path) != 0 && errno != ENOENT {
+                throw failure("Could not remove runtime folder (errno \(errno))")
+            }
+        }
+
+        if let (url, sz) = cacheToUnlink {
+            if unlink(url.path) == 0 {
+                reclaimed += sz
+            }
+        }
+
+        // Remove the managed directory only if completely empty so unrelated user files stay untouched.
+        _ = rmdir(home.path)
+
+        return GemmaUninstallResult(
+            removedText: removeModel,
+            removedImage: removeProjector,
+            removedRuntime: removeRuntime,
+            reclaimedBytes: reclaimed
+        )
     }
 
     nonisolated static func textAssetsPresent(home: URL, manifest: GemmaAssetManifest) -> Bool {
@@ -310,7 +517,58 @@ final class GemmaAssetManager: ObservableObject {
     }
 
     func cancel() {
+        if case .uninstalling = phase { return }
         work?.cancel()
+    }
+
+    /// Stops any active helper processes via `beforeDelete`, removes managed files safely off the
+    /// main actor, refreshes state immediately, and publishes a scoped status notice or error.
+    func uninstall(
+        _ component: GemmaComponent,
+        beforeDelete: @escaping @MainActor (Bool, Bool) async -> Void = { _, _ in },
+        completion: @escaping @MainActor (Result<GemmaUninstallResult, Error>) -> Void = { _ in }
+    ) {
+        guard let manifest, !busy else { return }
+        let willRemoveText = component == .text
+        let willRemoveImage = component == .image || (component == .text && hasRemovableImageAssets)
+        let home = self.home
+        statusNotice = nil
+        downloadedBytes = 0
+        totalBytes = 0
+        phase = .uninstalling
+        work = Task {
+            await beforeDelete(willRemoveText, willRemoveImage)
+            let result: Result<GemmaUninstallResult, Error>
+            do {
+                let removed = try await Task.detached(priority: .userInitiated) {
+                    try Self.removeManagedAssets(component, home: home, manifest: manifest)
+                }.value
+                result = .success(removed)
+            } catch {
+                result = .failure(error)
+            }
+            self.work = nil
+            self.refresh()
+            switch result {
+            case .success(let removed):
+                let sizeText = ByteCountFormatter.string(fromByteCount: removed.reclaimedBytes, countStyle: .file)
+                self.statusNotice = GemmaStatusNotice(
+                    component: component,
+                    message: L10n.t("gemma.uninstall_success", ["size": sizeText])
+                )
+                self.phase = .idle
+                completion(.success(removed))
+            case .failure(let error):
+                LauncherDiagnostics.shared.record(
+                    level: "ERROR",
+                    component: "gemma-assets",
+                    message: "uninstall: \(error.localizedDescription)"
+                )
+                let message = L10n.t("gemma.uninstall_failed", ["error": error.localizedDescription])
+                self.phase = .uninstallFailed(component, message)
+                completion(.failure(error))
+            }
+        }
     }
 
     private enum Source: Sendable {
@@ -319,6 +577,7 @@ final class GemmaAssetManager: ObservableObject {
     }
 
     private func start(_ sources: [GemmaAsset: Source], manifest: GemmaAssetManifest, completion: @escaping (Bool) -> Void) {
+        statusNotice = nil
         downloadedBytes = 0
         totalBytes = 0
         phase = .verifying("")
@@ -599,17 +858,41 @@ struct GemmaAssetSettings: View {
     var scope: Scope = .all
     var showAdvancedDisclosure: Bool = true
     let installed: (GemmaComponent) -> Void
+    var prepareUninstall: (@MainActor (Bool, Bool) async -> Void)? = nil
+    var uninstalled: (GemmaUninstallResult) -> Void = { _ in }
 
     @State private var showAdvanced = false
+
+    private func matchesScope(_ component: GemmaComponent) -> Bool {
+        switch scope {
+        case .all: return true
+        case .textOnly: return component == .text
+        case .imageOnly: return component == .image
+        }
+    }
+
+    private var imageDisplayBytes: Int64 {
+        if assets.imageInstalled && assets.textInstalled {
+            return assets.installedImageBytes > 0 ? assets.installedImageBytes : assets.imageBytes
+        }
+        if assets.hasRemovableImageAssets {
+            return assets.installedImageBytes + (assets.installedTextBytes == 0 ? assets.installedRuntimeBytes : 0)
+        }
+        return assets.textInstalled ? assets.imageBytes : (assets.textBytes + assets.imageBytes)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             LumenSettingsWell(padding: 12) {
                 VStack(alignment: .leading, spacing: 10) {
                     if scope == .all || scope == .textOnly {
-                        row(launcher.t("文本语义模型", "Text Semantic Model"),
-                            bytes: assets.textBytes,
+                        let textDisplayBytes = assets.hasRemovableTextAssets
+                            ? (assets.installedTextBytes + assets.installedRuntimeBytes)
+                            : assets.textBytes
+                        row(launcher.tr("gemma.text_model_title"),
+                            bytes: textDisplayBytes,
                             ready: assets.textInstalled,
+                            canUninstallPartial: assets.hasRemovableTextAssets,
                             component: .text,
                             identifier: "settings.gemma.text")
                     }
@@ -617,10 +900,11 @@ struct GemmaAssetSettings: View {
                         LumenSettingsHairline()
                     }
                     if scope == .all || scope == .imageOnly {
-                        let imageRequiredBytes = assets.textInstalled ? assets.imageBytes : (assets.textBytes + assets.imageBytes)
-                        row(launcher.t("图像多模态模型 (mmproj)", "Image Multimodal Model (mmproj)"),
-                            bytes: imageRequiredBytes,
-                            ready: assets.imageInstalled && assets.textInstalled,
+                        let imageReady = assets.imageInstalled && assets.textInstalled
+                        row(launcher.tr("gemma.image_model_title"),
+                            bytes: imageDisplayBytes,
+                            ready: imageReady,
+                            canUninstallPartial: assets.hasRemovableImageAssets,
                             component: .image,
                             identifier: "settings.gemma.image")
                     }
@@ -644,9 +928,11 @@ struct GemmaAssetSettings: View {
                                 .foregroundStyle(SettingsTheme.textSecondary)
                             Spacer()
                         }
-                        Button(launcher.t("取消", "Cancel"), action: assets.cancel)
-                            .buttonStyle(LumenSecondaryButtonStyle())
-                            .accessibilityIdentifier("settings.gemma.cancel")
+                        if assets.phase != .uninstalling {
+                            Button(launcher.t("取消", "Cancel"), action: assets.cancel)
+                                .buttonStyle(LumenSecondaryButtonStyle())
+                                .accessibilityIdentifier("settings.gemma.cancel")
+                        }
                     }
                 }
             }
@@ -660,6 +946,14 @@ struct GemmaAssetSettings: View {
                 .foregroundStyle(SettingsTheme.textSecondary)
             }
 
+            if let notice = assets.statusNotice, matchesScope(notice.component) {
+                Text(notice.message)
+                    .font(.system(size: 12))
+                    .foregroundStyle(SettingsTheme.green)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("settings.gemma.notice")
+            }
+
             if assets.phase == .unrecognizedImport {
                 Text(launcher.t("未识别所选文件。请同时选择模型 .gguf 与 llama 运行库压缩包。",
                                 "The selected files were not recognized. Choose the model .gguf and the llama runtime archive."))
@@ -671,6 +965,11 @@ struct GemmaAssetSettings: View {
                     .font(.system(size: 12))
                     .foregroundStyle(SettingsTheme.red)
                     .fixedSize(horizontal: false, vertical: true)
+            } else if case .uninstallFailed(let component, let message) = assets.phase, matchesScope(component) {
+                Text(message)
+                    .font(.system(size: 12))
+                    .foregroundStyle(SettingsTheme.red)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -679,6 +978,7 @@ struct GemmaAssetSettings: View {
         switch assets.phase {
         case .verifying: return launcher.t("正在校验 SHA-256…", "Verifying SHA-256…")
         case .installing: return launcher.t("正在安装…", "Installing…")
+        case .uninstalling: return launcher.tr("gemma.uninstalling_status")
         default: return launcher.t("正在准备…", "Preparing…")
         }
     }
@@ -701,7 +1001,45 @@ struct GemmaAssetSettings: View {
         assets.install(component) { ok in if ok { installed(component) } }
     }
 
-    private func row(_ title: String, bytes: Int64, ready: Bool, component: GemmaComponent, identifier: String) -> some View {
+    private func confirmAndUninstall(_ component: GemmaComponent) {
+        let bytes = assets.estimatedReclaimBytes(for: component)
+        let sizeText = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        let bodyKey: String
+        switch component {
+        case .text:
+            bodyKey = assets.cascadesImageOnTextUninstall()
+                ? "gemma.confirm_uninstall_text_cascade_body"
+                : "gemma.confirm_uninstall_text_body"
+        case .image:
+            bodyKey = assets.uninstallWillRemoveRuntime(for: .image)
+                ? "gemma.confirm_uninstall_image_orphan_body"
+                : "gemma.confirm_uninstall_image_body"
+        }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = launcher.tr("gemma.confirm_uninstall_title")
+        alert.informativeText = launcher.tr(bodyKey, ["size": sizeText])
+        let confirmButton = alert.addButton(withTitle: launcher.tr("gemma.confirm_uninstall_btn"))
+        confirmButton.hasDestructiveAction = true
+        alert.addButton(withTitle: launcher.t("取消", "Cancel"))
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        assets.uninstall(component, beforeDelete: { removeText, removeImage in
+            await prepareUninstall?(removeText, removeImage)
+        }) { result in
+            if case .success(let removed) = result {
+                uninstalled(removed)
+            }
+        }
+    }
+
+    private func row(
+        _ title: String,
+        bytes: Int64,
+        ready: Bool,
+        canUninstallPartial: Bool,
+        component: GemmaComponent,
+        identifier: String
+    ) -> some View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
@@ -713,14 +1051,32 @@ struct GemmaAssetSettings: View {
             }
             Spacer(minLength: 8)
             if ready {
-                LumenStatusPill(text: launcher.t("已安装", "Installed"), color: SettingsTheme.green)
-            } else {
-                Button(launcher.tr("gemma.one_click_setup")) {
-                    confirmAndInstall(component, bytes: bytes)
+                HStack(spacing: 8) {
+                    LumenStatusPill(text: launcher.tr("gemma.installed_badge"), color: SettingsTheme.green)
+                    Button(launcher.tr("gemma.uninstall_btn")) {
+                        confirmAndUninstall(component)
+                    }
+                    .buttonStyle(LumenDestructiveButtonStyle())
+                    .disabled(assets.busy || assets.manifest == nil)
+                    .accessibilityIdentifier("\(identifier).uninstall")
                 }
-                .buttonStyle(LumenPrimaryButtonStyle())
-                .disabled(assets.busy || assets.manifest == nil)
-                .accessibilityIdentifier(identifier)
+            } else {
+                HStack(spacing: 8) {
+                    if canUninstallPartial {
+                        Button(launcher.tr("gemma.uninstall_btn")) {
+                            confirmAndUninstall(component)
+                        }
+                        .buttonStyle(LumenDestructiveButtonStyle())
+                        .disabled(assets.busy || assets.manifest == nil)
+                        .accessibilityIdentifier("\(identifier).uninstall")
+                    }
+                    Button(launcher.tr("gemma.one_click_setup")) {
+                        confirmAndInstall(component, bytes: bytes)
+                    }
+                    .buttonStyle(LumenPrimaryButtonStyle())
+                    .disabled(assets.busy || assets.manifest == nil)
+                    .accessibilityIdentifier(identifier)
+                }
             }
         }
     }

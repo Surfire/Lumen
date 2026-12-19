@@ -476,7 +476,11 @@ impl HostCore {
                     let target_hwnd = self.last_foreground_hwnd;
                     self.dismiss_transient_state();
                     return vec![
-                        HostEffect::PasteClipboardItem { item, target_hwnd },
+                        HostEffect::PasteClipboardItem {
+                            clip_ids: vec![item.id.clone()],
+                            item,
+                            target_hwnd,
+                        },
                         HostEffect::HideFloatingPreview,
                         HostEffect::HidePanel,
                     ];
@@ -497,6 +501,7 @@ impl HostCore {
                 self.dismiss_transient_state();
                 vec![
                     HostEffect::PasteText {
+                        clip_ids: vec![id],
                         text: resolved,
                         target_hwnd,
                     },
@@ -825,6 +830,7 @@ impl HostCore {
 
         self.recent_files_pending_in_show = false;
         if self.settings.show_recent_files
+            && !self.is_clipboard_panel_mode()
             && self.active_dialog.is_none()
             && self.query.trim().is_empty()
             && self.scope_stack.is_empty()
@@ -1641,6 +1647,7 @@ impl HostCore {
         self.dismiss_transient_state();
         vec![
             HostEffect::PasteText {
+                clip_ids: vec![],
                 text: expanded,
                 target_hwnd,
             },
@@ -1649,6 +1656,112 @@ impl HostCore {
             self.state_update_effect(),
             self.settings_snapshot_effect(),
         ]
+    }
+
+    pub(super) fn paste_clips(
+        &mut self,
+        ids: Vec<String>,
+        generation: u64,
+        reopen: bool,
+    ) -> Vec<HostEffect> {
+        if !self.is_clipboard_panel_mode() || generation != self.results_gen || ids.is_empty() {
+            return Vec::new();
+        }
+        let clips: Vec<_> = self
+            .results
+            .iter()
+            .filter(|row| ids.contains(&row.id))
+            .filter_map(|row| self.clipboard.get_item(&row.id))
+            .collect();
+        if clips.len() != ids.len() {
+            return Vec::new();
+        }
+        if clips.len() > 1 && clips.iter().any(|clip| clip.kind == "image") {
+            let clips = clips.into_iter().cloned().collect();
+            let target_hwnd = self.last_foreground_hwnd;
+            self.mark_clipboard_consumed_or_stripped();
+            if !reopen {
+                self.dismiss_transient_state();
+            }
+            return vec![HostEffect::PasteMixed {
+                clips,
+                target_hwnd,
+                reopen,
+            }];
+        }
+        let mut item = clips[0].clone();
+        if clips.len() > 1 {
+            let mut parts = Vec::new();
+            let as_text = clips.iter().any(|clip| clip.kind == "text");
+            for clip in clips {
+                if !clip.paths.is_empty() {
+                    parts.extend(clip.paths.iter().cloned());
+                } else if let Some(value) = clip.text.as_ref().or(clip.file_path.as_ref()) {
+                    parts.push(value.clone());
+                } else {
+                    return Vec::new();
+                }
+            }
+            if as_text {
+                item.kind = "text".into();
+                item.text = Some(parts.join("\r\n"));
+            } else {
+                item.kind = "files".into();
+                item.paths = parts;
+            }
+        }
+        self.mark_clipboard_consumed_or_stripped();
+        if reopen {
+            return vec![HostEffect::PasteAndReturn {
+                clip_ids: ids,
+                item,
+                target_hwnd: self.last_foreground_hwnd,
+            }];
+        }
+        self.dismiss_transient_state();
+        vec![HostEffect::PasteClipboardItem {
+            clip_ids: ids,
+            item,
+            target_hwnd: self.last_foreground_hwnd,
+        }]
+    }
+
+    pub(super) fn finish_clipboard_removal(
+        &mut self,
+        cleanup_count: Option<usize>,
+    ) -> Vec<HostEffect> {
+        if let Err(err) = self.save_clipboard_and_flush() {
+            let message = if self.is_zh() {
+                format!("保存剪贴板历史失败：{err}")
+            } else {
+                format!("Failed to save clipboard: {err}")
+            };
+            return if cleanup_count.is_some() {
+                vec![
+                    HostEffect::SendToSettings(HostToUi::Toast {
+                        message,
+                        is_error: true,
+                    }),
+                    self.settings_snapshot_effect(),
+                ]
+            } else {
+                vec![toast_error(message)]
+            };
+        }
+        self.refresh_results();
+        let mut effects = vec![self.state_update_effect(), self.settings_snapshot_effect()];
+        if let Some(count) = cleanup_count {
+            let message = if self.is_zh() {
+                format!("已清理 {count} 条记录")
+            } else {
+                format!("Removed {count} clips")
+            };
+            effects.push(HostEffect::SendToSettings(HostToUi::Toast {
+                message,
+                is_error: false,
+            }));
+        }
+        effects
     }
 
     pub(super) fn handle_clipboard_action(
@@ -1673,7 +1786,11 @@ impl HostCore {
                     let target_hwnd = self.last_foreground_hwnd;
                     self.dismiss_transient_state();
                     return vec![
-                        HostEffect::PasteClipboardItem { item, target_hwnd },
+                        HostEffect::PasteClipboardItem {
+                            clip_ids: vec![item.id.clone()],
+                            item,
+                            target_hwnd,
+                        },
                         HostEffect::HideFloatingPreview,
                         HostEffect::HidePanel,
                         self.state_update_effect(),
@@ -1689,7 +1806,11 @@ impl HostCore {
                 let target_hwnd = self.last_foreground_hwnd;
                 self.dismiss_transient_state();
                 vec![
-                    HostEffect::PasteText { text, target_hwnd },
+                    HostEffect::PasteText {
+                        clip_ids: vec![target_id],
+                        text,
+                        target_hwnd,
+                    },
                     HostEffect::HideFloatingPreview,
                     HostEffect::HidePanel,
                     self.state_update_effect(),
@@ -1770,15 +1891,7 @@ impl HostCore {
                 if !self.clipboard.delete(&target_id) {
                     return Vec::new();
                 }
-                if let Err(err) = self.save_clipboard_and_flush() {
-                    return vec![toast_error(if self.is_zh() {
-                        format!("保存剪贴板历史失败：{err}")
-                    } else {
-                        format!("Failed to save clipboard: {err}")
-                    })];
-                }
-                self.refresh_results();
-                vec![self.state_update_effect(), self.settings_snapshot_effect()]
+                self.finish_clipboard_removal(None)
             }
             "clear_all" => {
                 self.clipboard.clear_all();

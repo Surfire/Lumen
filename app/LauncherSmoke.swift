@@ -42,6 +42,7 @@ final class LauncherSmoke {
     var wasActivated = false
     var dispatchedQuicklinks: [URL] = []
     var pasteIntoPreviousAppCount = 0
+    let pasteReceiver = NSTextView()
     var openedInTerminal: [(directory: URL, terminal: URL)] = []
     var preferredTerminalOverride: URL?
     var openedWith: [(file: URL, application: URL)] = []
@@ -1069,6 +1070,7 @@ final class LauncherSmoke {
     }
 
     private func verifyClipboardHistory(_ app: AppDelegate) async throws {
+        try verifyClipboardCleanup()
         try verifyClipboardStorageLinks()
         try verifyClipboardDeduplication()
         try verifyInactiveClipboardStartup()
@@ -1155,6 +1157,45 @@ final class LauncherSmoke {
         }
         try check(history.items.map(\.text) == ["recent text", "to be pruned", invoice] && history.items.last?.pinned == true,
                   "LRU did not preserve the oldest pin")
+        app.dismissSearch()
+        app.toggleClipboardSearch()
+        try check(app.commands.clipboardRows == history.items && app.searchField.stringValue.isEmpty,
+                  "direct history opened with stale rows or non-empty filter")
+        windowAdapter.trusted = false
+        let beforeDeniedPaste = pasteIntoPreviousAppCount
+        try key(kVK_Return, "\r", in: app)
+        try check(app.searchPresented && app.windowManagement.issue == .permissionRequired &&
+                  board.string(forType: .string) == "recent text" && pasteIntoPreviousAppCount == beforeDeniedPaste,
+                  "denied paste must keep history visible and offer the copied text")
+        try key(kVK_DownArrow, "\u{f701}", in: app, throughPanel: true, flags: [.shift])
+        try check(app.commands.selectedClips.map(\.text) == ["recent text", "to be pruned"],
+                  "Shift range failed: \(app.commands.selectedClips.map(\.id)), rows \(history.items.map(\.id))")
+        app.commands.chooseClipboard(history.items[1].id, toggle: true)
+        app.commands.chooseClipboard(pinned.id, toggle: true)
+        try key(kVK_Return, "\r", in: app, throughPanel: true, flags: [.command])
+        try check(app.searchPresented && app.commands.selectedClips.map(\.text) == ["recent text", invoice] &&
+                  board.string(forType: .string) == "recent text\n" + invoice &&
+                  pasteIntoPreviousAppCount == beforeDeniedPaste,
+                  "denied modified Return lost the selection or sent a paste")
+        windowAdapter.trusted = true
+        pasteReceiver.string = ""
+        var expectedText = ""
+        for flag: NSEvent.ModifierFlags in [.command, .command, .command, .control] {
+            let count = pasteIntoPreviousAppCount
+            try key(kVK_Return, "\r", in: app, throughPanel: true, flags: flag)
+            try check(!app.searchPresented, "history reclaimed focus before the paste receiver ran")
+            try await until("history did not reopen after paste") { app.searchPresented }
+            expectedText += "recent text\n" + invoice
+            try check(pasteReceiver.string == expectedText, "continuous modified Return lost or duplicated text")
+            try check(pasteIntoPreviousAppCount == count + 1 && app.searchPresented &&
+                      app.commands.selectedClips.map(\.text) == ["recent text", invoice],
+                      "modified Return lost the history selection")
+        }
+        try key(kVK_Return, "\r", in: app)
+        try check(board.string(forType: .string) == "recent text\n" + invoice && !app.searchPresented,
+                  "noncontiguous clipboard selection was not pasted in display order")
+        app.showSearch()
+        try type("cb ", into: app)
         let editorBefore = try editor(app)
         let image = NSImage(size: NSSize(width: 512, height: 256), flipped: false) { rect in
             NSColor.systemOrange.setFill()
@@ -1182,6 +1223,19 @@ final class LauncherSmoke {
         await history.poll()?.value
         try check(history.items.map(\.id).first == clip.id && history.items.count == 3,
                   "consecutive identical image was not deduplicated")
+        guard let recent = history.items.first(where: { $0.text == "recent text" }),
+              history.copySelection([recent, clip, pinned]) else { throw Failure("mixed copy failed") }
+        let receiver = NSTextView()
+        receiver.isRichText = true
+        receiver.importsGraphics = true
+        try check(receiver.readSelection(from: board) &&
+                  receiver.string == "recent text\n\u{fffc}\n" + invoice &&
+                  receiver.textStorage?.attribute(.attachment, at: 12, effectiveRange: nil) is NSTextAttachment,
+                  "rich paste lost text, image or display order")
+        try check(board.string(forType: .string) == "recent text\n" + invoice &&
+                  board.string(forType: .html)?.contains(png.base64EncodedString()) == true &&
+                  board.types?.contains(ClipboardManager.internalType) == true,
+                  "mixed selection lost plain text, embedded HTML image or internal marker")
         try type("cb INVOICE", into: app)
         try check(app.commands.clipboardRows.map(\.id) == [pinned.id] && app.model.query.isEmpty,
                   "clipboard substring filter failed or ran a file search")
@@ -1205,6 +1259,17 @@ final class LauncherSmoke {
             app.panel.contentView?.layoutSubtreeIfNeeded()
             return preview(app.panel.contentView)?.string == invoice
         }
+        app.commands.chooseClipboard(recent.id, toggle: true)
+        try await until("preview did not show both selected texts in display order") {
+            app.panel.contentView?.layoutSubtreeIfNeeded()
+            return preview(app.panel.contentView)?.string == "recent text\n" + invoice
+        }
+        app.commands.chooseClipboard(recent.id, toggle: true)
+        try await until("preview followed the deselected row instead of the remaining selection") {
+            app.panel.contentView?.layoutSubtreeIfNeeded()
+            return preview(app.panel.contentView)?.string == invoice
+        }
+        app.commands.chooseClipboard(pinned.id)
         try check(app.panel.firstResponder === editorBefore, "clipboard navigation stole field focus")
         try key(kVK_Return, "\r", in: app)
         try check(!app.searchPresented && board.string(forType: .string) == invoice &&
@@ -1238,10 +1303,21 @@ final class LauncherSmoke {
         try key(kVK_DownArrow, "\u{f701}", in: app)
         try key(kVK_DownArrow, "\u{f701}", in: app)
         try key(kVK_Return, "\r", in: app)
+        try check(history.pendingDeletion == [clip.id] && history.items.contains { $0.id == clip.id },
+                  "context Delete bypassed confirmation")
+        try key(kVK_Escape, "\u{1b}", in: app, throughPanel: true)
+        try check(history.pendingDeletion.isEmpty && history.items.contains { $0.id == clip.id }, "Escape deleted a clip")
+        app.panel.browsing = true
+        try key(kVK_Delete, "\u{7f}", in: app, throughPanel: true)
+        try check(history.pendingDeletion == [clip.id], "Delete key did not target the selected clip")
+        try key(kVK_Space, " ", in: app, throughPanel: true)
+        try key(kVK_Return, "\r", in: app, throughPanel: true)
+        try check(!history.confirmDeletion && app.searchPresented, "Return pasted or lost the suppression preference")
         try await until("Delete did not remove the selected image from clipboard rows") {
             !app.commands.clipboardRows.contains { $0.id == clip.id }
         }
         try check(try store.image(id: clip.id) == nil, "Delete did not remove the selected image from storage")
+        history.confirmDeletion = true
 
         try store.clearUnpinned()
         try check(try store.items().map(\.id) == [pinned.id], "clearUnpinned deleted a pin or retained a recent clip")
@@ -1287,11 +1363,21 @@ final class LauncherSmoke {
         }
         try type("", into: app)
         try type("cb ", into: app)
+        for filter in ["图片", "IMAGE"] {
+            try check(ClipboardItem.filtered([fileClip, jpegClip], for: filter) == [jpegClip],
+                      "image filtering should include captured images only")
+        }
         try await until("clipboard rich clips loaded into cb rows") {
             app.commands.clipboardRows.contains { $0.id == jpegClip.id } &&
                 app.commands.clipboardRows.contains { $0.id == fileClip.id } &&
                 app.commands.clipboardSelection == jpegClip.id
         }
+        try key(kVK_DownArrow, "\u{f701}", in: app, throughPanel: true, flags: [.shift])
+        try key(kVK_Space, " ", in: app, throughPanel: true)
+        try check(app.commands.selectedClips.count == 2 && app.commands.previewableClip == nil &&
+                  app.localPreview == nil && app.searchField.stringValue == "cb ",
+                  "Space previewed a multi-selection or changed its filter")
+        app.commands.chooseClipboard(jpegClip.id)
         // Navigating rows enters browse mode so Space toggles floating preview for files and images.
         try key(kVK_DownArrow, "\u{f701}", in: app)
         try check(app.commands.clipboardSelection == fileClip.id && app.panel.browsing,
@@ -1437,6 +1523,44 @@ final class LauncherSmoke {
                   "inactive startup captured a change before the session became active")
         try write("active after launch")
         try check(history.items.map(\.text) == ["active after launch"], "capture did not resume on session activation")
+    }
+
+    private func verifyClipboardCleanup() throws {
+        let dir = clipboardFixtureRoot.appendingPathComponent("cleanup/Clipboard")
+        let store = ClipboardStore(directory: dir)
+        let now = Date.now
+        let old = now.addingTimeInterval(-60 * 86400)
+        let file = dir.deletingLastPathComponent().appendingPathComponent("keep.txt")
+        guard let text = try store.upsertText("old", capturedAt: old, bundleID: nil, appName: nil)?.item,
+              let pin = try store.upsertText("pin", capturedAt: old, bundleID: nil, appName: nil)?.item,
+              let pasted = try store.upsertText("pasted", capturedAt: old, bundleID: nil, appName: nil)?.item,
+              let fresh = try store.upsertText("fresh", capturedAt: now, bundleID: nil, appName: nil)?.item,
+              let path = try store.upsertFile(file.path, capturedAt: old, bundleID: nil, appName: nil)?.item
+        else { throw Failure("could not seed cleanup history") }
+        try "keep".write(to: file, atomically: true, encoding: .utf8)
+        try store.togglePin(id: pin.id)
+        try store.notePasted(ids: [pasted.id, path.id], at: now.addingTimeInterval(-10 * 86400))
+        let reopened = ClipboardStore(directory: dir)
+        try check(try reopened.cleanupCount(age: .month, kind: .text, now: now) == 1 &&
+                  reopened.cleanupCount(age: .week, kind: .all, now: now) == 3 &&
+                  reopened.cleanupCount(age: .all, kind: .image, now: now) == 0 &&
+                  reopened.cleanupCount(age: .all, kind: .all, now: now) == 4,
+                  "cleanup count included pins, ignored last paste or mutated history")
+        try check(try reopened.clean(age: .month, kind: .text, now: now) == [text.id], "month/type or pin mismatch")
+        try check(try reopened.clean(age: .days15, kind: .all, now: now).isEmpty, "lost last paste time on restart")
+        try check(try reopened.clean(age: .week, kind: .file, now: now) == [path.id] &&
+                  FileManager.default.fileExists(atPath: file.path), "file cleanup changed the original or missed its record")
+        let manager = ClipboardManager(defaults: translationPreferences!, pasteboard: filePasteboard,
+                                       directory: dir, automaticPolling: false)
+        manager.loadHistory()
+        var count: Int?
+        manager.cleanupCount(age: .week, kind: .text) { count = $0 }
+        try check(count == 1, "expected one eligible text before paste")
+        manager.notePasted([pasted.id])
+        manager.clean(age: .week, kind: .text) { count = $0 }
+        try check(count == 0, "cleanup reported stale preview count instead of actual removals")
+        try check(try reopened.clean(age: .all, kind: .all) == [fresh.id, pasted.id] &&
+                  reopened.items().map(\.id) == [pin.id], "clear matching did not preserve exactly the pin")
     }
 
     private func verifyClipboardDeduplication() throws {
@@ -11262,8 +11386,9 @@ final class LauncherSmoke {
         app.panel.appearance = nil
         let cbTexts = recognizedStrings(in: cbLight).joined(separator: " ")
         try check((cbTexts.contains("管理短语") || cbTexts.contains("Manage Snippets")) &&
-                  (cbTexts.contains("存为短语") || cbTexts.contains("Save as Snippet")),
-                  "ClipboardHistoryView did not render 管理短语… and 存为短语… buttons (recognized: \(cbTexts))")
+                  (cbTexts.contains("存为短语") || cbTexts.contains("Save as Snippet")) &&
+                  !cbTexts.contains("全部清除") && !cbTexts.contains("Clear All"),
+                  "ClipboardHistoryView buttons mismatch (recognized: \(cbTexts))")
 
         try key(kVK_ANSI_K, "k", in: app, throughPanel: true, flags: [.command])
         guard let saveSnippetIdx = app.contextActions.items.firstIndex(where: { $0.id == "save-as-snippet" }) else {

@@ -144,6 +144,8 @@ function createFakeNode(tagName, id = "") {
       if (idx >= 0) this.parentNode.childNodes.splice(idx, 1);
       this.parentNode = null;
     },
+    showModal() { this.open = true; },
+    close() { this.open = false; },
     replaceChildren(...nodes) {
       this.textContent = "";
       for (const n of nodes) this.appendChild(n);
@@ -1277,4 +1279,78 @@ test("settings-assist.js searches bilingual/pinyin settings, expands targets, an
   }
   assert.equal(helpPopover.hidden, true);
   assert.equal(helpBtn.getAttribute("aria-expanded"), "false");
+});
+
+test("direct clipboard opening keeps filters in history and resets on launcher wake", () => {
+  const { app, typeText, postedMessages, sendHost } = bootApp();
+  sendHost(baseStateUpdate({ panel_mode: "clipboard", query: "", force_query_sync: true, results_gen: 10 }));
+  assert.equal(app.dom.searchInput.value, "");
+  assert.match(app.dom.footerLegend.textContent, /↵ 粘贴\/复制/);
+  assert.match(app.dom.footerLegend.textContent, /Ctrl\+↵ 粘贴并返回/);
+  assert.doesNotMatch(app.dom.footerLegend.textContent, /图片|image/i);
+  typeText("invoice");
+  assert.equal(postedMessages.at(-1).mode, "clipboard");
+  assert.equal(postedMessages.at(-1).query, "invoice");
+  sendHost(baseStateUpdate({ panel_mode: "search", query: "", force_query_sync: true, results_gen: 11 }));
+  typeText("report");
+  assert.equal(postedMessages.at(-1).mode, null);
+});
+
+test("Shift navigation selects a clipboard range and Enter pastes it in order", () => {
+  const { pressKey, sendHost, postedMessages } = bootApp();
+  const results = ["a", "b", "c"].map(id => ({ ...makeFileRow(id, id, id), kind: "clipboard_item" }));
+  sendHost(baseStateUpdate({ panel_mode: "clipboard", query: "", results, selected_index: 0,
+    force_query_sync: true, results_gen: 10 }));
+  pressKey("ArrowDown", { shiftKey: true });
+  pressKey("ArrowDown", { shiftKey: true });
+  pressKey("ArrowUp", { shiftKey: true });
+  const beforeSpace = postedMessages.length;
+  results[1].category_badge = "图片";
+  pressKey(" ");
+  assert.equal(postedMessages.length, beforeSpace);
+  for (const ctrlKey of [true, false]) {
+    pressKey("Enter", { ctrlKey });
+    assert.deepEqual(postedMessages.at(-1), { type: "paste_clips", ids: ["a", "b"], results_gen: 10, reopen: ctrlKey });
+  }
+});
+
+test("clipboard detail shows selected text and image in visible order, then returns to one row", () => {
+  const { app, pressKey, sendHost } = bootApp();
+  const results = ["a", "b", "c"].map(id => ({ ...makeFileRow(id, id, id), kind: "clipboard_item" }));
+  const uri = "data:image/png;base64,AAAA";
+  sendHost(baseStateUpdate({ panel_mode: "clipboard", results, selected_index: 0,
+    clipboard_items: [{ id: "a", text: "first" }, { id: "b", kind: "image", image_data_uri: uri }, { id: "c", text: "last" }],
+    force_query_sync: true, results_gen: 10 }));
+  pressKey("ArrowDown", { shiftKey: true });
+  pressKey("ArrowDown", { shiftKey: true });
+  const body = app.dom.clipboardDetailText;
+  assert.equal(body.children[0].textContent, "first");
+  assert.equal(body.children[1].src, uri);
+  assert.equal(body.children[2].textContent, "last");
+  pressKey("ArrowDown");
+  assert.equal(body.textContent, "first");
+});
+
+test("Delete confirms exactly the selected clips, Escape cancels and Enter honors suppression", () => {
+  const { app, pressKey, postedMessages, sendHost } = bootApp();
+  const results = ["a", "b", "c"].map(id => ({ ...makeFileRow(id, id, id), kind: "clipboard_item" }));
+  sendHost(baseStateUpdate({ panel_mode: "clipboard", results, selected_index: 0, force_query_sync: true }));
+  pressKey("ArrowDown", { shiftKey: true });
+  pressKey("Delete");
+  assert.equal(app.dom.deleteDialog.open, true);
+  pressKey("Escape");
+  assert.equal(app.dom.deleteDialog.open, false);
+  assert.ok(!postedMessages.some(m => m.type === "clipboard_delete_many"));
+  pressKey("Delete");
+  app.dom.deleteSkip.checked = true;
+  pressKey("Enter");
+  assert.deepEqual(postedMessages.slice(-2), [
+    { type: "set_clip_delete_confirmation", enabled: false },
+    { type: "clipboard_delete_many", ids: ["a", "b"] }
+  ]);
+  sendHost(baseStateUpdate({ panel_mode: "clipboard", results: results.slice(2), selected_index: 0,
+    clipboard_items: [{ id: "c", text: "remaining" }], skip_clip_delete_confirmation: true }));
+  assert.equal(app.dom.clipboardDetailText.textContent, "remaining");
+  pressKey("Delete");
+  assert.deepEqual(postedMessages.at(-1), { type: "clipboard_delete_many", ids: ["c"] });
 });

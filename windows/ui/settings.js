@@ -145,6 +145,9 @@
     clipboardHotkeyConflictBanner: document.getElementById("clipboard-hotkey-conflict-banner"),
     clipboardLimitRange: document.getElementById("clipboard-limit-range"),
     clipboardLimitInput: document.getElementById("clipboard-limit-input"),
+    clipDeleteConfirm: document.getElementById("clip-delete-confirm"),
+    clipAge: document.getElementById("clip-age"),
+    clipKind: document.getElementById("clip-kind"),
     clipboardCountLabel: document.getElementById("clipboard-count-label"),
     clipboardClearBtn: document.getElementById("clipboard-clear-btn"),
     clipboardClearConfirmBtn: document.getElementById("clipboard-clear-confirm-btn"),
@@ -482,6 +485,45 @@
   let lastStandardHotkey = { modifiers: MOD_ALT, vk: 0x20 };
   let isComposing = false;
   let confirmClearClipboard = false;
+  let countRequest = 0;
+  let pendingItemDeleteId = null;
+
+  function cleanupFilter() {
+    const cutoff = new Date();
+    const age = dom.clipAge ? dom.clipAge.value : "all";
+    if (age === "month") {
+      const day = cutoff.getDate();
+      cutoff.setDate(0);
+      cutoff.setDate(Math.min(day, cutoff.getDate()));
+    } else if (age !== "all") {
+      cutoff.setDate(cutoff.getDate() - Number(age));
+    }
+    return {
+      kind: dom.clipKind ? dom.clipKind.value : "all",
+      before_ms: age === "all" ? Number.MAX_SAFE_INTEGER : cutoff.getTime(),
+    };
+  }
+
+  function showCleanupCount(count) {
+    if (dom.clipboardCountLabel) {
+      dom.clipboardCountLabel.textContent =
+        count == null
+          ? t("统计中…", "Counting…")
+          : t(`符合条件 ${count} 条`, `${count} matching clips`);
+    }
+    if (dom.clipboardClearBtn) dom.clipboardClearBtn.disabled = !count;
+    if (dom.clipboardClearConfirmBtn) dom.clipboardClearConfirmBtn.disabled = !count;
+  }
+
+  function refreshCleanupCount() {
+    countRequest++;
+    if (!snapshot.clipboard_items || !snapshot.clipboard_items.some((item) => item && !item.pinned)) {
+      showCleanupCount(0);
+      return;
+    }
+    showCleanupCount(null);
+    postToHost({ type: "count_clips", request_id: countRequest, ...cleanupFilter() });
+  }
   let editingProviderId = null;
   let editingSnippetId = null;
   let editingQuicklinkId = null;
@@ -1706,6 +1748,9 @@
 
     dom.selectionEnabledToggle.checked = Boolean(snapshot.selection_enabled);
     dom.clipboardEnabledToggle.checked = Boolean(snapshot.clipboard_enabled);
+    if (dom.clipDeleteConfirm) {
+      dom.clipDeleteConfirm.checked = !snapshot.skip_clip_delete_confirmation;
+    }
     renderClipboardHotkeySection();
 
     if (dom.clipboardMigrationBanner) {
@@ -1726,16 +1771,15 @@
     }
 
     const clipItems = Array.isArray(snapshot.clipboard_items) ? snapshot.clipboard_items : [];
-    dom.clipboardCountLabel.textContent = window.LumenI18n
-      ? window.LumenI18n.tKey("clipboard.recorded_count", { count: clipItems.length })
-      : t(`当前已记录 ${clipItems.length} 条`, `${clipItems.length} recorded entries`);
+    if (!confirmClearClipboard) refreshCleanupCount();
     dom.clipboardItemsSummary.textContent = `${t(
       "查看最近剪贴板记录",
       "Inspect Recent Clipboard Entries"
     )} (${clipItems.length})`;
 
     dom.clipboardClearBtn.hidden = confirmClearClipboard;
-    dom.clipboardClearBtn.disabled = clipItems.length === 0;
+    if (dom.clipAge) dom.clipAge.disabled = confirmClearClipboard;
+    if (dom.clipKind) dom.clipKind.disabled = confirmClearClipboard;
     dom.clipboardClearConfirmBtn.hidden = !confirmClearClipboard;
     dom.clipboardClearCancelBtn.hidden = !confirmClearClipboard;
 
@@ -1846,10 +1890,17 @@
 
         const delBtn = document.createElement("button");
         delBtn.type = "button";
-        delBtn.className = "btn btn-secondary btn-sm";
-        delBtn.textContent = t("删除", "Delete");
+        const isConfirming = pendingItemDeleteId === item.id;
+        delBtn.className = isConfirming ? "btn btn-danger btn-sm" : "btn btn-secondary btn-sm";
+        delBtn.textContent = isConfirming ? t("确认删除", "Confirm Delete") : t("删除", "Delete");
         delBtn.addEventListener("click", () => {
-          postToHost({ type: "clipboard_action", action: "delete", id: item.id });
+          if (snapshot.skip_clip_delete_confirmation || pendingItemDeleteId === item.id) {
+            pendingItemDeleteId = null;
+            postToHost({ type: "clipboard_action", action: "delete", id: item.id });
+          } else {
+            pendingItemDeleteId = item.id;
+            renderGeneralTab();
+          }
         });
 
         actions.appendChild(pinBtn);
@@ -3632,6 +3683,10 @@
         break;
       }
 
+      case "clip_count":
+        if (msg.request_id === countRequest) showCleanupCount(msg.count);
+        break;
+
       case "settings_snapshot": {
         snapshot = Object.assign({}, snapshot, msg);
         if (!Object.prototype.hasOwnProperty.call(msg, "hotkey_double_tap")) {
@@ -4267,6 +4322,18 @@
       commitClipboardLimit(dom.clipboardLimitInput.value);
     });
 
+    if (dom.clipDeleteConfirm) {
+      dom.clipDeleteConfirm.addEventListener("change", () => {
+        pendingItemDeleteId = null;
+        postToHost({
+          type: "set_clip_delete_confirmation",
+          enabled: dom.clipDeleteConfirm.checked,
+        });
+      });
+    }
+    if (dom.clipAge) dom.clipAge.addEventListener("change", refreshCleanupCount);
+    if (dom.clipKind) dom.clipKind.addEventListener("change", refreshCleanupCount);
+
     dom.clipboardClearBtn.addEventListener("click", () => {
       confirmClearClipboard = true;
       renderGeneralTab();
@@ -4279,7 +4346,7 @@
 
     dom.clipboardClearConfirmBtn.addEventListener("click", () => {
       confirmClearClipboard = false;
-      postToHost({ type: "clipboard_action", action: "clear_all", id: null });
+      postToHost({ type: "clean_clips", ...cleanupFilter() });
       renderGeneralTab();
     });
 

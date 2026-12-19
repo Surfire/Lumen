@@ -674,6 +674,19 @@ impl HostCore {
         tracker.fresh_text(self.settings.selection_enabled, Instant::now(), read_text)
     }
 
+    #[cfg(any(windows, test))]
+    pub(super) fn note_clips_pasted(&mut self, ids: &[String], now: u64) {
+        if ids.is_empty() {
+            return;
+        }
+        for item in &mut self.clipboard.items {
+            if ids.contains(&item.id) {
+                item.last_pasted_ms = Some(now);
+            }
+        }
+        self.schedule_clipboard_save();
+    }
+
     pub(super) fn schedule_clipboard_save(&self) {
         self.clipboard_writer.enqueue(
             self.clipboard.path().to_path_buf(),
@@ -959,7 +972,7 @@ impl HostCore {
         self.preview_state = PreviewUiState::Hidden;
         self.active_dialog = None;
         self.quick_switch_folders.clear();
-        self.query = "clip ".to_string();
+        self.query.clear();
         self.scope_stack.clear();
         self.mode = Some("clipboard".to_string());
         self.selected_index = 0;
@@ -1098,7 +1111,14 @@ impl HostCore {
         vec![self.state_update_effect(), HostEffect::ResizePanel]
     }
 
-    /// Computes logical `(width, height)` for the current launcher panel state.
+    pub fn open_clipboard_history(&mut self) -> Vec<HostEffect> {
+        self.dismiss_transient_state();
+        self.mode = Some("clipboard".into());
+        self.refresh_results();
+        self.pending_force_query_sync.store(true, Ordering::Release);
+        vec![self.state_update_effect(), HostEffect::ResizePanel]
+    }
+
     pub fn is_clipboard_panel_mode(&self) -> bool {
         self.active_dialog.is_none()
             && (self.mode.as_deref() == Some("clipboard")
@@ -1118,6 +1138,7 @@ impl HostCore {
             && matches!(self.overlay, OverlayState::None)
     }
 
+    /// Computes logical `(width, height)` for the current launcher panel state.
     pub fn current_logical_size(&self) -> (i32, i32) {
         let has_banner = self.file_dialog_banner().is_some();
         let empty_query = self.query.trim().is_empty() && self.scope_stack.is_empty();
@@ -1380,6 +1401,7 @@ impl HostCore {
             theme_mode: self.settings.theme_mode.clone(),
             clipboard_items,
             clipboard_migration_pending: self.settings.clipboard_migration_pending,
+            skip_clip_delete_confirmation: self.settings.skip_clip_delete_confirmation,
             backdrop_active: self.backdrop_active,
             show_onboarding: self.should_show_onboarding(),
             query_gen: self.client_query_gen,
@@ -1509,6 +1531,7 @@ impl HostCore {
             quick_switch_folders: self.settings.quick_switch_folders.clone(),
             clipboard_enabled: self.settings.clipboard_enabled,
             clipboard_migration_pending: self.settings.clipboard_migration_pending,
+            skip_clip_delete_confirmation: self.settings.skip_clip_delete_confirmation,
             clipboard_limit: self.settings.clipboard_limit,
             clipboard_items: self.clipboard.items.iter().map(|i| i.to_view()).collect(),
             selection_enabled: self.settings.selection_enabled,

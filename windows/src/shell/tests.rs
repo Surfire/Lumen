@@ -5420,7 +5420,7 @@ fn clipboard_hotkey_mutual_conflict_validation_and_toggle_ux() {
             force_query_sync: true,
             clipboard_items,
             ..
-        }) if query == "clip " && panel_mode == "clipboard" && clipboard_items.len() == 2
+        }) if query.is_empty() && panel_mode == "clipboard" && clipboard_items.len() == 2
     )));
 
     let close_effs = core.toggle_clipboard_hotkey(true, 0x8888);
@@ -5918,4 +5918,171 @@ fn issue_93_save_ai_provider_accepts_offline_mdns_local_without_dns() {
             "{bad_url} must remain rejected even when allow_lan_http is true"
         );
     }
+}
+
+#[test]
+fn clipboard_shortcut_is_independent_and_keeps_target_while_filtering() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+    let launcher = core.hotkey_config();
+    core.handle_ui_message(UiToHost::SetClipboardHotKey {
+        shortcut: Some("Ctrl+Alt+V".into()),
+    });
+    assert!(core.settings().clipboard_hotkey.is_some());
+    assert_eq!(core.hotkey_config(), launcher);
+    core.handle_ui_message(UiToHost::SetClipboardConfig {
+        enabled: true,
+        limit: 50,
+    });
+    core.record_system_clipboard_change(301, false, Some("abc invoice".into()), None);
+    core.record_system_clipboard_change(302, false, Some("other".into()), None);
+    core.prepare_for_instant_show(123, None);
+    core.open_clipboard_history();
+    assert_eq!(core.results.len(), 2);
+    assert!(
+        matches!(core.state_update_message(), HostToUi::StateUpdate { query, panel_mode, .. } if query.is_empty() && panel_mode == "clipboard")
+    );
+    core.handle_query_changed("abc".into(), vec![], Some("clipboard".into()), 1);
+    assert!(core.is_clipboard_panel_mode());
+    assert_eq!(core.last_foreground_hwnd, 123);
+    assert_eq!(core.results.len(), 1);
+    let effects = core.handle_ui_message(UiToHost::Activate {
+        index: 0,
+        alternate: false,
+        expected_id: None,
+        results_gen: None,
+    });
+    assert!(effects.iter().any(|effect| matches!(effect, HostEffect::PasteClipboardItem { item, target_hwnd: 123, clip_ids } if clip_ids == std::slice::from_ref(&item.id) && item.text.as_deref() == Some("abc invoice"))));
+    assert!(!core.is_clipboard_panel_mode());
+    core.handle_ui_message(UiToHost::SetClipboardHotKey { shortcut: None });
+    assert_eq!(core.settings().clipboard_hotkey, None);
+}
+
+#[test]
+fn multi_clip_paste_uses_visible_order_and_rejects_stale_ids() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+    core.handle_ui_message(UiToHost::SetClipboardConfig {
+        enabled: true,
+        limit: 50,
+    });
+    for (seq, value) in [(301, "a"), (302, "b"), (303, "c")] {
+        core.record_system_clipboard_change(seq, false, Some(value.into()), None);
+    }
+    core.prepare_for_instant_show(123, None);
+    core.open_clipboard_history();
+    let ids = vec![core.results[2].id.clone(), core.results[0].id.clone()];
+    assert!(
+        core.paste_clips(ids.clone(), core.results_gen + 1, false)
+            .is_empty()
+    );
+    let repeat = core.paste_clips(ids.clone(), core.results_gen, true);
+    assert!(matches!(
+        &repeat[0],
+        HostEffect::PasteAndReturn {
+            target_hwnd: 123,
+            ..
+        }
+    ));
+    assert!(core.is_clipboard_panel_mode());
+    let effects = core.paste_clips(ids, core.results_gen, false);
+    assert!(
+        matches!(&effects[0], HostEffect::PasteClipboardItem { item, target_hwnd: 123, clip_ids } if clip_ids.len() == 2 && item.text.as_deref() == Some("c\r\na"))
+    );
+}
+
+#[test]
+fn mixed_clip_paste_keeps_image_instead_of_substituting_media_path() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+    core.handle_ui_message(UiToHost::SetClipboardConfig {
+        enabled: true,
+        limit: 50,
+    });
+    core.record_system_clipboard_change(301, false, Some("caption".into()), None);
+    let png = crate::clipboard::encode_png_rgba(2, 2, &[255u8; 16]).unwrap();
+    core.record_system_clipboard_image(302, false, png, None, None);
+    core.prepare_for_instant_show(123, None);
+    core.open_clipboard_history();
+    for reopen in [true, false] {
+        let ids = core
+            .results
+            .iter()
+            .rev()
+            .map(|row| row.id.clone())
+            .collect();
+        let effects = core.paste_clips(ids, core.results_gen, reopen);
+        assert!(
+            matches!(&effects[..], [HostEffect::PasteMixed { clips, target_hwnd: 123, reopen: again }]
+            if *again == reopen && clips.len() == 2 && clips[0].kind == "image" && clips[1].text.as_deref() == Some("caption"))
+        );
+    }
+}
+
+#[test]
+fn multi_image_paste_routes_to_paste_mixed_not_internal_file_paths() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+    core.handle_ui_message(UiToHost::SetClipboardConfig {
+        enabled: true,
+        limit: 50,
+    });
+    let png1 = crate::clipboard::encode_png_rgba(2, 2, &[255u8; 16]).unwrap();
+    let png2 = crate::clipboard::encode_png_rgba(2, 2, &[0u8; 16]).unwrap();
+    core.record_system_clipboard_image(401, false, png1, None, None);
+    core.record_system_clipboard_image(402, false, png2, None, None);
+    core.prepare_for_instant_show(123, None);
+    core.open_clipboard_history();
+    assert_eq!(core.results.len(), 2);
+    let ids = core.results.iter().map(|row| row.id.clone()).collect();
+    let effects = core.paste_clips(ids, core.results_gen, false);
+    assert!(
+        matches!(&effects[..], [HostEffect::PasteMixed { clips, target_hwnd: 123, reopen: false }]
+            if clips.len() == 2 && clips.iter().all(|c| c.kind == "image")),
+        "selecting 2 images must route to PasteMixed, not file paths: {effects:?}"
+    );
+}
+
+#[test]
+fn manual_cleanup_preserves_pins_and_checks_kind_and_paste_age_together() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+    let old = core.clipboard.record_text("old", 10).unwrap();
+    let pin = core.clipboard.record_text("pinned", 20).unwrap();
+    core.clipboard.toggle_pin(&pin.id);
+    let recent = core.clipboard.record_text("recent", 30).unwrap();
+    let png = crate::clipboard::encode_png_rgba(2, 2, &[255u8; 16]).unwrap();
+    let image = core.clipboard.record_image(&png, None, None, 20).unwrap();
+    core.note_clips_pasted(std::slice::from_ref(&recent.id), 100);
+    let preview = core.handle_ui_message(UiToHost::CountClips {
+        request_id: 42,
+        before_ms: 80,
+        kind: "text".into(),
+    });
+    assert!(matches!(
+        &preview[..],
+        [HostEffect::SendToSettings(HostToUi::ClipCount {
+            request_id: 42,
+            count: 1
+        })]
+    ));
+    assert!(core.clipboard.get_item(&old.id).is_some());
+    let result = core.handle_ui_message(UiToHost::CleanClips {
+        before_ms: 80,
+        kind: "text".into(),
+    });
+    assert!(result.iter().any(|effect| matches!(effect,
+        HostEffect::SendToSettings(HostToUi::Toast { message, is_error: false }) if message.contains('1'))));
+    assert!(core.clipboard.get_item(&old.id).is_none());
+    assert!(core.clipboard.get_item(&image.id).is_some());
+    assert_eq!(
+        core.clipboard.get_item(&recent.id).unwrap().last_pasted_ms,
+        Some(100)
+    );
+    core.handle_ui_message(UiToHost::CleanClips {
+        before_ms: u64::MAX,
+        kind: "all".into(),
+    });
+    assert_eq!(core.clipboard.items.len(), 1);
+    assert_eq!(core.clipboard.items[0].id, pin.id);
 }

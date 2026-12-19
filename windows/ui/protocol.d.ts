@@ -228,6 +228,10 @@ export type UiToHost =
   | { type: "clipboard_action"; action: string; id?: string | null }
   | { type: "clipboard_edit_text"; id: string; text: string }
   | { type: "clipboard_merge"; ids: string[]; separator: string; copy_after?: boolean }
+  | { type: "set_clip_delete_confirmation"; enabled: boolean }
+  | { type: "count_clips"; request_id: number; before_ms: number; kind: string }
+  | { type: "clean_clips"; before_ms: number; kind: string }
+  | { type: "paste_clips"; ids: string[]; results_gen: number; reopen?: boolean }
   | { type: "clipboard_delete_many"; ids: string[] }
   | { type: "set_selection_enabled"; enabled: boolean }
   | { type: "set_bookmarks_enabled"; enabled: boolean }
@@ -354,6 +358,7 @@ export type HostToUi =
       theme_mode?: string;
       clipboard_items?: ClipboardItemView[];
       clipboard_migration_pending?: boolean;
+      skip_clip_delete_confirmation?: boolean;
       backdrop_active?: boolean;
       show_onboarding?: boolean;
       query_gen?: number;
@@ -373,6 +378,7 @@ export type HostToUi =
       results_gen?: number;
       force_query_sync?: boolean;
     }
+  | { type: "clip_count"; request_id: number; count: number }
   | { type: "inline_preview_update"; state: PreviewUiState }
   | {
       type: "floating_preview_update";

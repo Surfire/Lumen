@@ -2568,6 +2568,16 @@ kbd {
   background: var(--surface-elevated);
 }
 
+#clip-delete-dialog {
+  color: var(--text);
+  background: var(--surface-elevated);
+  padding: 20px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+#clip-delete-dialog label { display: block; margin: 16px 0; }
+#clip-delete-dialog::backdrop { background: rgb(0 0 0 / 28%); }
+
 /* Clipboard Inline Edit & Multi-Select Bar */
 .clipboard-edit-wrap {
   display: flex;

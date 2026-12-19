@@ -15,9 +15,10 @@ struct SearchWindow: View {
     @ObservedObject var windowManagement: WindowManagement
     @ObservedObject var inlinePreview: LauncherInlinePreview
     @ObservedObject var imageSearch: LauncherImageSearch
-    let clipboard: ClipboardManager
+    @ObservedObject var clipboard: ClipboardManager
     let selectClipboard: (Int64) -> Void
     let previewClipboard: (ClipboardItem) -> Void
+    let deleteClipboard: () -> Void
     let activateCommand: () -> Void
     let activateExecution: () -> Void
     let copyOutput: () -> Void
@@ -192,10 +193,33 @@ struct SearchWindow: View {
                 }
             }
             if windowManagement.issue == .permissionRequired {
-                WindowAccessibilityBanner(model: model, openSettings: windowManagement.openAccessibilitySettings)
+                WindowAccessibilityBanner(model: model, clipboard: state.mode == .clipboard,
+                                          openSettings: windowManagement.requestAccessibilityAccess)
                     .frame(height: WindowAccessibilityBanner.launcherHeight)
             }
             footer(for: state)
+        }
+        .disabled(!clipboard.pendingDeletion.isEmpty)
+        .overlay {
+            if !clipboard.pendingDeletion.isEmpty {
+                let count = clipboard.pendingDeletion.count
+                ZStack {
+                    Color.black.opacity(0.25)
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text(model.t("删除选中的 \(count) 条记录？", "Delete \(count) selected clip(s)?")).font(.headline)
+                        Toggle(model.t("下次不再提示", "Don’t ask again"), isOn: $clipboard.skipNextConfirmation)
+                            .toggleStyle(.checkbox)
+                        HStack {
+                            Spacer()
+                            Button(model.t("取消", "Cancel")) { clipboard.finishDeletion(confirm: false) }
+                            Button(model.t("删除", "Delete")) { clipboard.finishDeletion(confirm: true) }
+                                .buttonStyle(.borderedProminent).tint(.red)
+                        }
+                    }
+                    .padding(20).frame(width: 310)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+                }
+            }
         }
         .overlay(alignment: .top) {
             Rectangle()
@@ -327,12 +351,23 @@ struct SearchWindow: View {
             if case .contextMenu = overlay {
                 keyHint("↑↓", model.t("选择操作", "Select Action"))
                 keyHint("↵", model.t("执行", "Run"))
-            } else if let item = commands.selectedClipboardItem {
-                keyHint("↑↓", model.t("选择", "Select"))
-                keyHint("↵", model.t("复制", "Copy"))
-                if item.text == nil {
-                    keyHint(model.t("空格", "Space"), model.t("预览", "Preview"))
+            } else {
+                HStack(spacing: 8) {
+                    keyHint("⌃/⌘", model.t("点选多项", "Multi-click"))
+                    keyHint("⇧", model.t("连选", "Range"))
+                    keyHint("↵", model.t("粘贴 / 复制", "Paste / Copy"))
+                    keyHint("⌃/⌘↵", model.t("粘贴并返回", "Paste & return"))
+                    if commands.previewableClip != nil {
+                        keyHint("␣", model.t("预览", "Preview"))
+                    }
                 }
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+                Button(action: deleteClipboard) {
+                    keyHint("⌫", model.t("删除", "Delete"))
+                }
+                .buttonStyle(.borderless)
+                .disabled(commands.effectiveSelectedClipIDs.isEmpty)
                 Button(action: toggleContextActions) {
                     keyHint(model.keybindings.label(for: .toggleContextMenu) ?? "", model.t("操作", "Actions"))
                 }
@@ -1468,6 +1503,7 @@ struct FolderAliasHeaderPill: View {
 struct WindowAccessibilityBanner: View {
     static let launcherHeight: CGFloat = 66
     let model: Launcher
+    let clipboard: Bool
     let openSettings: () -> Void
 
     var body: some View {
@@ -1475,7 +1511,11 @@ struct WindowAccessibilityBanner: View {
             Image(systemName: "accessibility").font(.title2).foregroundStyle(Color.accentColor)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
-                Text(WindowActionIssue.permissionRequired.title(model)).font(.callout.weight(.semibold))
+                Text(clipboard
+                     ? model.t("已复制，可按 Esc 后用 ⌘V 粘贴。自动粘贴需要辅助功能权限。",
+                               "Copied. Press Esc, then ⌘V. Auto-paste needs Accessibility access.")
+                     : WindowActionIssue.permissionRequired.title(model))
+                    .font(.callout.weight(.semibold))
                 Text(model.t("请在「隐私与安全性」→「辅助功能」中启用 Lumen（更新或重签后如已开启，请先选中点「-」移除再重新添加）。",
                              "Enable Lumen in Privacy & Security → Accessibility (if already enabled after an update, remove with '-' and re-add)."))
                     .font(.caption).foregroundStyle(.secondary)

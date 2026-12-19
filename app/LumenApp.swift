@@ -75,6 +75,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     private(set) lazy var clipboardHotKey = GlobalHotKey(signature: GlobalHotKey.clipboardSignature) { [weak self] in
         self?.toggleClipboardSearch()
     }
+    private var browsingHistory = false
+    private var pasteActivation: AnyCancellable?
+    private var pasteActivationTimeout: DispatchWorkItem?
     private var statusItem: NSStatusItem?
     private var statusSymbol: String?
     private(set) var statusMenu: NSMenu?
@@ -266,6 +269,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         panel.onNavigate = { [weak self] nav in self?.handleListNavigation(nav) ?? false }
         panel.onLeftArrow = { [weak self] in self?.handleContextMenuLeftArrow() ?? false }
         panel.onSettings = { [weak self] in self?.showSearchSettings() }
+        panel.onClipboardDeleteKey = { [weak self] event in
+            guard let self else { return false }
+            if !self.clipboard.pendingDeletion.isEmpty {
+                if !event.isARepeat {
+                    switch Int(event.keyCode) {
+                    case kVK_Return, kVK_ANSI_KeypadEnter: self.clipboard.finishDeletion(confirm: true)
+                    case kVK_Escape: self.clipboard.finishDeletion(confirm: false)
+                    case kVK_Space: self.clipboard.skipNextConfirmation.toggle()
+                    default: break
+                    }
+                }
+                return true
+            }
+            guard !self.commands.isEditingClipboard,
+                  event.modifierFlags.isDisjoint(with: [.command, .control, .option, .shift]),
+                  event.keyCode == kVK_Delete || event.keyCode == kVK_ForwardDelete,
+                  self.commands.isClipboardCommand, !self.contextActions.isOpen,
+                  self.panel.browsing || self.searchText.isEmpty else { return false }
+            if !event.isARepeat { self.deleteSelectedClips() }
+            return true
+        }
+        panel.onPasteAndReturn = { [weak self] repeatKey in
+            guard let self, self.commands.isClipboardCommand, !self.commands.isEditingClipboard,
+                  !self.contextActions.isOpen,
+                  let id = self.commands.clipboardSelection else { return false }
+            if !repeatKey { self.copyClipboardItem(id, reopen: true) }
+            return true
+        }
         panel.onCommandReturn = { [weak self] in
             guard let self else { return false }
             if self.saveActiveClipboardEditIfNeeded() { return true }
@@ -283,7 +314,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             self?.triggerContextQuickAction(slot: slot) ?? false
         }
         panel.onShiftNavigate = { [weak self] delta in
-            self?.handleShiftFileMultiSelect(delta: delta) ?? false
+            guard let self else { return false }
+            if self.commands.isClipboardCommand && !self.contextActions.isOpen && !self.commands.isEditingClipboard {
+                self.panel.browsing = true
+                self.commands.moveClipboard(delta, extend: true)
+                return true
+            }
+            return self.handleShiftFileMultiSelect(delta: delta)
         }
         panel.onAskAIWithSelectedFiles = { [weak self] in
             self?.askAIWithSelectedFiles() ?? false
@@ -309,7 +346,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             guard let self else { return false }
             let state = self.panelState
             if case .contextMenu = state.overlay { return false }
-            if state.mode == .clipboard, let clip = self.commands.selectedClipboardItem, clip.text == nil {
+            if state.mode == .clipboard, self.commands.effectiveSelectedClipIDs.count > 1 { return true }
+            if state.mode == .clipboard, let clip = self.commands.previewableClip {
                 if self.localPreview != nil { self.closeLocalPreview() }
                 else { self.previewClipboardItem(clip) }
                 return true
@@ -370,12 +408,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             clipboard: clipboard,
             selectClipboard: { [weak self] id in
                 self?.panel.browsing = true
-                self?.commands.chooseClipboard(id)
+                let flags = NSApp.currentEvent?.modifierFlags ?? []
+                self?.commands.chooseClipboard(id, toggle: !flags.isDisjoint(with: [.control, .command]),
+                                               extend: flags.contains(.shift))
                 self?.focusSearch()
             },
             previewClipboard: { [weak self] item in
                 self?.previewClipboardItem(item)
             },
+            deleteClipboard: { [weak self] in self?.deleteSelectedClips() },
             activateCommand: { [weak self] in self?.activateCommand() },
             activateExecution: { [weak self] in self?.activateExecution() },
             copyOutput: { [weak self] in self?.copyCommandOutput() },
@@ -944,6 +985,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
 
     @objc func showSearch() {
+        cancelPendingPasteActivation()
         let firstShow = !searchPresented
         let frontmostSnapshot: FrontmostAppSnapshot?
         let shouldCaptureSelection: Bool
@@ -982,7 +1024,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         (panel.contentView as? SearchBackdrop)?.refreshTransparency()
         geometryController.present(panel, firstShow: firstShow, instant: isSmokeRun)
         focusSearch()
-        if firstShow {
+        if firstShow && !browsingHistory {
             scheduleAsyncContextProbe(
                 frontmost: frontmostSnapshot,
                 shouldCaptureSelection: shouldCaptureSelection,
@@ -1216,11 +1258,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         return false
     }
 
-    @objc func dismissSearch() {
+    @objc func dismissSearch() { dismissPanel(forPaste: false) }
+
+    private func dismissPanel(forPaste: Bool) {
         guard searchPresented else { return }
+        if !clipboard.pendingDeletion.isEmpty { clipboard.finishDeletion(confirm: false) }
         geometryController.flushPendingSaveIfNeeded(for: panel, isPresented: searchPresented)
         searchPresentationGeneration &+= 1
         let dismissGeneration = searchPresentationGeneration
+        browsingHistory = false
         searchPresented = false
         model.setSearchPresented(false)
         windowManagement.issue = nil
@@ -1251,7 +1297,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         let allowDeactivate = !isSmokeRun
         geometryController.dismiss(
             panel,
-            instant: isSmokeRun,
+            instant: forPaste || isSmokeRun,
             isStillDismissed: { [weak self] in
                 guard let self else { return false }
                 return !self.searchPresented && self.searchPresentationGeneration == dismissGeneration
@@ -1304,13 +1350,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             commands.closeDefinition()
         }
         let inDirectoryScope = model.activeScopedDirectory != nil
-        let routed = CommandRouter.resolve(
-            raw: text,
-            literalCommand: literalCommand,
-            inDirectoryScope: inDirectoryScope,
-            activeContext: model.activeContext,
-            catalog: catalog
-        )
+        let routed = browsingHistory
+            ? CommandRouter.Resolution(command: .clipboard(text), translationCommand: nil, preservesDirectoryScope: false)
+            : CommandRouter.resolve(
+                raw: text,
+                literalCommand: literalCommand,
+                inDirectoryScope: inDirectoryScope,
+                activeContext: model.activeContext,
+                catalog: catalog
+            )
         let next = routed.command
         let translationCommand = routed.translationCommand
         if priorRaw != text || previousCommand != next {
@@ -1368,6 +1416,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
 
     private func searchCommandAsFiles() {
+        browsingHistory = false
         literalCommand = searchText
         searchFieldAction()
         focusSearch()
@@ -1788,45 +1837,144 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }
     }
 
-    private func copyClipboardItem(_ id: Int64) {
+    private func cancelPendingPasteActivation() {
+        pasteActivation = nil
+        pasteActivationTimeout?.cancel()
+        pasteActivationTimeout = nil
+    }
+
+    private func copyClipboardItem(_ id: Int64, reopen: Bool = false) {
         guard searchPresented, commands.isClipboardCommand, commands.clipboardSelection == id else { return }
-        if clipboard.copy(id: id) {
-            dismissSearch()
-            pasteIntoPreviousAppIfPermitted()
+        let clips = commands.selectedClips
+        guard case .clipboard(let filter) = commands.resolution,
+              clipboard.copySelection(clips) else { return }
+        let ids = Set(clips.map(\.id))
+        guard reopen else { dismissAndPaste(historyIDs: ids); return }
+        dismissAndPaste(historyIDs: ids) { [weak self] in
+            guard let self, !self.searchPresented else { return }
+            self.showClipboardSearch()
+            if !filter.isEmpty { self.setSearchFieldAndRoute(filter) }
+            self.commands.restoreClipboardSelection(ids, focus: id)
         }
     }
 
-    private func pasteIntoPreviousAppIfPermitted() {
-        #if LUMEN_SMOKE
-        if let smoke {
-            smoke.pasteIntoPreviousAppCount += 1
+    private func dismissAndPaste(historyIDs: Set<Int64> = [], afterPaste: (() -> Void)? = nil) {
+        // A replacement build may have lost Accessibility access. Keep the
+        // selection and offer a manual paste instead of silently closing.
+        windowManagement.refreshTrust()
+        if !historyIDs.isEmpty && windowManagement.isTrusted != true {
+            contextActions.close()
+            windowManagement.issue = .permissionRequired
             return
         }
-        #endif
-        guard AXIsProcessTrusted() else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(50)) {
-            guard let source = CGEventSource(stateID: .combinedSessionState),
-                  let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true),
-                  let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: false) else {
+        let pid = lastFrontmostSnapshot?.pid
+        dismissPanel(forPaste: true)
+        let generation = searchPresentationGeneration
+        let board = targetPasteboard
+        let change = board.changeCount
+        let target = pid.flatMap { NSRunningApplication(processIdentifier: $0) }
+
+        func paste() {
+            guard let afterPaste else {
+                #if LUMEN_SMOKE
+                if let smoke { smoke.pasteIntoPreviousAppCount += 1; clipboard.notePasted(historyIDs); return }
+                #endif
+                guard let target, target.isActive, board.changeCount == change else { return }
+                if Self.postPaste(to: target.processIdentifier) { clipboard.notePasted(historyIDs) }
                 return
             }
-            down.flags = .maskCommand
-            up.flags = .maskCommand
-            down.post(tap: .cgAnnotatedSessionEventTap)
-            up.post(tap: .cgAnnotatedSessionEventTap)
+            // The nonactivating panel still takes keyboard focus when it returns.
+            // Finish the target's Paste action before making the panel key again.
+            Task { @MainActor [weak self] in
+                guard let self, self.searchPresentationGeneration == generation,
+                      board.changeCount == change else { return }
+                #if LUMEN_SMOKE
+                if let smoke {
+                    guard smoke.pasteReceiver.readSelection(from: board, type: .string) else { return }
+                    smoke.pasteIntoPreviousAppCount += 1
+                    self.clipboard.notePasted(historyIDs)
+                }
+                #endif
+                if let target, !self.isSmokeRun {
+                    if await self.pasteBeforeReturning(to: target, generation: generation, change: change) {
+                        self.clipboard.notePasted(historyIDs)
+                    }
+                    guard target.isActive else { return }
+                }
+                guard self.searchPresentationGeneration == generation else { return }
+                afterPaste()
+            }
         }
+        #if LUMEN_SMOKE
+        if smoke != nil { paste(); return }
+        #endif
+        guard let target, windowManagement.isTrusted == true else { return }
+        if target.isActive { paste(); return }
+        cancelPendingPasteActivation()
+        let targetPID = target.processIdentifier
+        pasteActivation = NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didActivateApplicationNotification)
+            .filter { ($0.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier == targetPID }
+            .first()
+            .sink { [weak self] _ in
+                self?.cancelPendingPasteActivation()
+                paste()
+            }
+        let timeout = DispatchWorkItem { [weak self] in
+            self?.cancelPendingPasteActivation()
+        }
+        pasteActivationTimeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(1500), execute: timeout)
+        if !target.activate() { cancelPendingPasteActivation() }
+    }
+
+    private func pasteBeforeReturning(to target: NSRunningApplication, generation: UInt64, change: Int) async -> Bool {
+        let pid = target.processIdentifier
+        let command = await Task.detached(priority: .userInitiated) {
+            LiveSelectionAXSystemBridge().pasteMenuItem(for: pid)
+        }.value
+        guard target.isActive, searchPresentationGeneration == generation,
+              targetPasteboard.changeCount == change else { return false }
+        if let command {
+            let result = await Task.detached(priority: .userInitiated) {
+                guard let item = command.axElement else { return AXError.invalidUIElement }
+                return AXUIElementPerformAction(item, kAXPressAction as CFString)
+            }.value
+            // A timeout may mean the app already accepted the action. Never paste twice.
+            if result == .success || result == .cannotComplete { return result == .success }
+        }
+        guard target.isActive, searchPresentationGeneration == generation,
+              targetPasteboard.changeCount == change else { return false }
+        let sent = Self.postPaste(to: pid)
+        await Task.yield()
+        return sent
+    }
+
+    private static func postPaste(to pid: pid_t) -> Bool {
+        guard let source = CGEventSource(stateID: .privateState),
+              let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: false) else { return false }
+        down.flags = .maskCommand
+        up.flags = .maskCommand
+        down.postToPid(pid)
+        up.postToPid(pid)
+        return true
+    }
+
+    private func deleteSelectedClips() {
+        closeLocalPreview()
+        clipboard.requestDeletion(commands.effectiveSelectedClipIDs)
     }
 
     private func showClipboardActions() {
         guard let clip = commands.selectedClipboardItem else { return }
         var items: [ContextActions.Item] = [
-            .init(id: "copy-clip", title: model.t("复制", "Copy"), symbol: "doc.on.doc") { [weak self] in
+            .init(id: "copy-clip", title: model.t("粘贴", "Paste"), symbol: "doc.on.doc") { [weak self] in
                 self?.copyClipboardItem(clip.id)
             },
             .init(id: "pin-clip", title: clip.pinned ? model.t("取消固定", "Unpin") : model.t("固定", "Pin"),
                   symbol: clip.pinned ? "pin.slash" : "pin") { [weak self] in self?.clipboard.togglePin(id: clip.id) },
             .init(id: "delete-clip", title: model.t("删除", "Delete"), symbol: "trash") { [weak self] in
-                self?.clipboard.remove(id: clip.id)
+                self?.deleteSelectedClips()
             }
         ]
         if let text = clip.text {
@@ -2230,8 +2378,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             let expanded = model.snippets.expand(snippet, liveClipboardText: clipboard.currentPasteboardPreviewText())
             if ClipboardManager.writeInternalString(expanded, to: targetPasteboard) {
                 model.snippets.noteUsed(snippet.id)
-                dismissSearch()
-                pasteIntoPreviousAppIfPermitted()
+                dismissAndPaste()
             } else {
                 model.openingFailed()
             }
@@ -3222,7 +3369,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             guard let data = try? store.image(id: expectedID), let image = NSImage(data: data) else { return }
             await MainActor.run { [weak self] in
                 guard let self, self.searchPresented, self.commands.isClipboardCommand,
-                      self.commands.clipboardSelection == expectedID,
+                      self.commands.previewableClip?.id == expectedID,
                       let preview = LocalPreviewPanel(image: image, title: self.model.t("剪贴板图片", "Clipboard Image"),
                                                       maxSize: metrics.maxSize, backingScale: metrics.scale) else { return }
                 self.presentLocalPreview(preview, on: metrics.visible)
@@ -3551,8 +3698,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             return false
         }
         translation.noteCopied()
-        dismissSearch()
-        pasteIntoPreviousAppIfPermitted()
+        dismissAndPaste()
         return true
     }
 
@@ -3564,19 +3710,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }
     }
 
+    func toggleClipboardHistory() { toggleClipboardSearch() }
+
     func showClipboardSearch() {
+        browsingHistory = true
         showSearch()
+        model.clearDirectoryScope()
+        model.clearFileDialogContext()
+        model.setActiveContext(nil)
         clipboard.loadHistory()
-        if let editor = searchField.currentEditor() as? NSTextView {
-            if editor.hasMarkedText() {
-                editor.unmarkText()
-            }
-            editor.insertText("clip ", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
-        } else {
-            searchField.stringValue = "clip "
-            searchFieldAction()
-            focusSearch()
-        }
+        setSearchFieldAndRoute("")
         commands.updateClipboard(clipboard.items, resetSelection: true)
         updatePresentation()
     }
@@ -3642,7 +3785,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             closeLocalPreview()
             return true
         }
-        if state.mode == .clipboard, let clip = commands.selectedClipboardItem, clip.text == nil {
+        if state.mode == .clipboard, let clip = commands.previewableClip {
             previewClipboardItem(clip)
             return true
         }
@@ -4219,6 +4362,7 @@ final class SearchPanel: NSPanel {
     var isSearchFieldClick: ((NSPoint) -> Bool)?
     var isHeaderResetClick: ((NSPoint) -> Bool)?
     var onResetPosition: (() -> Void)?
+    var onClipboardDeleteKey: ((NSEvent) -> Bool)?
     var onSpace: (() -> Bool)?
     var onCancel: (() -> Void)?
     var onFileAction: ((FileAction) -> Void)?
@@ -4228,6 +4372,7 @@ final class SearchPanel: NSPanel {
     var onNavigate: ((PanelListNavigation) -> Bool)?
     var onLeftArrow: (() -> Bool)?
     var onSettings: (() -> Void)?
+    var onPasteAndReturn: ((Bool) -> Bool)?
     var onCommandReturn: (() -> Bool)?
     var onDismissContext: (() -> Bool)?
     var onContextQuickAction: ((Int) -> Bool)?
@@ -4252,6 +4397,10 @@ final class SearchPanel: NSPanel {
             }
             return false
         }
+        if onClipboardDeleteKey?(event) == true { return true }
+        if (modifiers == [.command] || modifiers == [.control]),
+           (event.keyCode == kVK_Return || event.keyCode == kVK_ANSI_KeypadEnter),
+           onPasteAndReturn?(event.isARepeat) == true { return true }
         if modifiers == [.shift] {
             if event.keyCode == kVK_DownArrow, onShiftNavigate?(1) == true { return true }
             if event.keyCode == kVK_UpArrow, onShiftNavigate?(-1) == true { return true }

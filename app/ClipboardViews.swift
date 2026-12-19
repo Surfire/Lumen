@@ -43,9 +43,6 @@ struct ClipboardHistoryView: View {
                     }
                     .buttonStyle(.borderless)
                 }
-                ClipboardClearButton(clipboard: clipboard, chinese: chinese, short: true) {
-                    commands.resetClipboardInteractionState()
-                }
             }
             .padding(.horizontal, 16).padding(.vertical, 9)
             if clipboard.failed {
@@ -75,7 +72,32 @@ struct ClipboardHistoryView: View {
                 HStack(spacing: 0) {
                     rows.frame(maxWidth: .infinity)
                     Divider()
-                    if let item = commands.selectedClipboardItem {
+                    let selection = commands.selectedClips
+                    if selection.count > 1 {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(t("已选 \(selection.count) 项", "\(selection.count) selected")).font(.headline)
+                            if selection.allSatisfy({ $0.text != nil }) {
+                                LauncherScrollableText(text: selection.compactMap(\.text).joined(separator: "\n"),
+                                                       label: t("剪贴板预览", "Clipboard Preview"),
+                                                       identifier: "clipboard-text-preview")
+                                    .frame(maxHeight: .infinity)
+                            } else {
+                                ScrollView {
+                                    LazyVStack(alignment: .leading, spacing: 8) {
+                                        ForEach(selection) { clip in
+                                            if let text = clip.text ?? clip.filePath {
+                                                Text(verbatim: text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                                            } else {
+                                                ClipboardSelectionImage(clipboard: clipboard, id: clip.id)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .padding(12)
+                        .frame(width: 330)
+                    } else if let item = selection.first {
                         ClipboardItemPreview(item: item, commands: commands, clipboard: clipboard, chinese: chinese,
                                              select: select, copy: copy,
                                              onOpenPreview: onOpenPreview,
@@ -84,7 +106,7 @@ struct ClipboardHistoryView: View {
                             .frame(width: 330)
                     }
                 }
-                if commands.clipboardMultiSelect {
+                if commands.clipboardMultiSelect || commands.selectedClips.count > 1 {
                     Divider()
                     batchToolbar
                 }
@@ -104,7 +126,7 @@ struct ClipboardHistoryView: View {
             ScrollView {
                 LazyVStack(spacing: 2) {
                     ForEach(commands.clipboardRows) { item in
-                        let selected = item.id == commands.clipboardSelection
+                        let selected = commands.effectiveSelectedClipIDs.contains(item.id)
                         let order = commands.clipboardMultiSelect ? commands.selectionOrder(for: item.id) : nil
                         HStack(spacing: 9) {
                             if commands.clipboardMultiSelect {
@@ -155,7 +177,7 @@ struct ClipboardHistoryView: View {
                         .accessibilityElement(children: .combine)
                         .accessibilityAddTraits(selected ? .isSelected : [])
                         .accessibilityAction { select(item.id) }
-                        .accessibilityAction(named: Text(t("复制", "Copy"))) {
+                        .accessibilityAction(named: Text(t("粘贴", "Paste"))) {
                             select(item.id)
                             copy()
                         }
@@ -177,7 +199,7 @@ struct ClipboardHistoryView: View {
     }
 
     private var batchToolbar: some View {
-        let selectedCount = commands.clipboardSelectedIDs.count
+        let selectedCount = commands.selectedClips.count
         let textIDs = commands.selectedClipboardTextIDs
         return HStack(spacing: 8) {
             Text(t("已选 \(selectedCount) 项", "\(selectedCount) selected"))
@@ -215,9 +237,9 @@ struct ClipboardHistoryView: View {
             .accessibilityIdentifier("clipboard-merge-copy")
 
             Button(t("删除所选", "Delete Selected"), role: .destructive) {
-                let ids = commands.clipboardSelectedIDs
+                let ids = commands.effectiveSelectedClipIDs
                 commands.exitClipboardMultiSelect()
-                clipboard.removeMany(ids: ids)
+                clipboard.requestDeletion(ids)
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
@@ -243,10 +265,29 @@ struct ClipboardHistoryView: View {
         select(id)
         // Select on mouseUp without waiting to see if it becomes a double click.
         let event = NSApp.currentEvent
-        if event?.type == .leftMouseUp, event?.clickCount == 2 { copy() }
+        if event?.modifierFlags.intersection([.control, .command, .shift]).isEmpty == true,
+           event?.type == .leftMouseUp, event?.clickCount == 2 { copy() }
     }
 
     private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en, chinese: chinese) }
+}
+
+@MainActor
+private struct ClipboardSelectionImage: View {
+    let clipboard: ClipboardManager
+    let id: Int64
+    @State private var thumbnail: NSImage?
+
+    var body: some View {
+        Group {
+            if let thumbnail {
+                Image(nsImage: thumbnail).resizable().scaledToFit()
+            } else {
+                Image(systemName: "photo")
+            }
+        }
+        .task(id: id) { thumbnail = await clipboard.loadThumbnail(id: id) }
+    }
 }
 
 private struct ClipboardAliasBadge: View {
@@ -386,7 +427,7 @@ private struct ClipboardItemPreview: View {
                                 Button(t("预览", "Preview")) { onOpenPreview(item) }
                             }
                             Button(item.pinned ? t("取消固定", "Unpin") : t("固定", "Pin")) { clipboard.togglePin(id: item.id) }
-                            Button(t("删除", "Delete"), role: .destructive) { clipboard.remove(id: item.id) }
+                            Button(t("删除", "Delete"), role: .destructive) { clipboard.requestDeletion([item.id]) }
                         }
                         if let text = item.text, let onSaveAsSnippet {
                             Button(t("存为短语…", "Save as Snippet…")) {
@@ -421,7 +462,7 @@ private struct ClipboardItemPreview: View {
             Button(t("预览", "Preview")) { onOpenPreview(item) }
         }
         Button(item.pinned ? t("取消固定", "Unpin") : t("固定", "Pin")) { clipboard.togglePin(id: item.id) }
-        Button(t("删除", "Delete"), role: .destructive) { clipboard.remove(id: item.id) }
+        Button(t("删除", "Delete"), role: .destructive) { clipboard.requestDeletion([item.id]) }
     }
 
     private func saveEdit() {
@@ -526,6 +567,27 @@ private struct ClipboardItemPreview: View {
 
 @MainActor
 struct ClipboardSettingsView: View {
+    @State private var age = ClipboardStore.Age.week
+    @State private var kind = ClipboardStore.Kind.all
+    @State private var confirmingCleanup = false
+    @State private var matchCount: Int?
+    @State private var removedCount: Int?
+    @State private var counting = true
+    @State private var cleaning = false
+    @State private var countRequest = 0
+
+    private func refreshCount(reset: Bool = false) {
+        if reset { removedCount = nil }
+        countRequest += 1
+        let request = countRequest
+        counting = true
+        clipboard.cleanupCount(age: age, kind: kind) { count in
+            guard countRequest == request else { return }
+            matchCount = count
+            counting = false
+        }
+    }
+
     @ObservedObject var model: Launcher
     @ObservedObject var clipboard: ClipboardManager
     let chinese: Bool
@@ -548,6 +610,11 @@ struct ClipboardSettingsView: View {
                         .font(.system(size: 12))
                         .foregroundStyle(LumenTheme.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
+
+                    LumenSettingsHairline()
+
+                    Toggle(t("删除记录前确认", "Confirm before deleting clips"), isOn: $clipboard.confirmDeletion)
+                        .toggleStyle(.switch)
 
                     LumenSettingsHairline()
 
@@ -618,10 +685,61 @@ struct ClipboardSettingsView: View {
                 }
             }
 
-            HStack {
-                ClipboardClearButton(clipboard: clipboard, chinese: chinese, styled: true)
-                Spacer()
+            LumenSettingsWell(padding: 12) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text(t("手动清理", "Manual Cleanup")).font(.headline)
+                        Spacer()
+                        if counting {
+                            Text(t("统计中…", "Counting…"))
+                        } else if let matchCount {
+                            Text(t("符合条件 \(matchCount) 条", "\(matchCount) matching clips")).monospacedDigit()
+                        } else {
+                            Text(t("无法统计记录", "Count unavailable"))
+                        }
+                    }
+                    Text(t("按上次粘贴时间清理，未粘贴过的按记录时间计算。保留固定项目，不删除原文件。",
+                           "Uses the last paste time, or capture time if never pasted. Keeps pinned clips and original files."))
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    HStack {
+                        Picker(t("时间", "Age"), selection: $age) {
+                            Text(t("7 天以前", "Older than 7 days")).tag(ClipboardStore.Age.week)
+                            Text(t("15 天以前", "Older than 15 days")).tag(ClipboardStore.Age.days15)
+                            Text(t("1 个月以前", "Older than 1 month")).tag(ClipboardStore.Age.month)
+                            Text(t("全部", "All")).tag(ClipboardStore.Age.all)
+                        }
+                        Picker(t("类型", "Type"), selection: $kind) {
+                            Text(t("图片", "Images")).tag(ClipboardStore.Kind.image)
+                            Text(t("文本", "Text")).tag(ClipboardStore.Kind.text)
+                            Text(t("文件", "Files")).tag(ClipboardStore.Kind.file)
+                            Text(t("全部", "All")).tag(ClipboardStore.Kind.all)
+                        }
+                        Button(t("清理…", "Clean Up…")) { confirmingCleanup = true }
+                            .buttonStyle(LumenSecondaryButtonStyle())
+                            .disabled(counting || (matchCount ?? 0) == 0)
+                            .confirmationDialog(t("清理符合条件的未固定记录？", "Remove matching unpinned clips?"),
+                                                isPresented: $confirmingCleanup, titleVisibility: .visible) {
+                                Button(t("清理", "Clean Up"), role: .destructive) {
+                                    cleaning = true
+                                    removedCount = nil
+                                    clipboard.clean(age: age, kind: kind) { removed in
+                                        removedCount = removed
+                                        cleaning = false
+                                    }
+                                }
+                            }
+                    }
+                    .disabled(cleaning)
+                    if let removedCount {
+                        Label(t("已清理 \(removedCount) 条记录", "Removed \(removedCount) clips"),
+                              systemImage: "checkmark.circle").font(.callout).foregroundStyle(.secondary)
+                    }
+                }
             }
+            .onAppear { refreshCount() }
+            .onChange(of: age) { refreshCount(reset: true) }
+            .onChange(of: kind) { refreshCount(reset: true) }
+            .onReceive(clipboard.cleanupChanged) { refreshCount() }
 
             if clipboard.failed {
                 Text(t("无法更新剪贴板历史。", "Could not update clipboard history."))
@@ -629,39 +747,6 @@ struct ClipboardSettingsView: View {
                     .foregroundStyle(LumenTheme.red)
             }
         }
-    }
-
-    private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en, chinese: chinese) }
-}
-
-@MainActor
-private struct ClipboardClearButton: View {
-    @ObservedObject var clipboard: ClipboardManager
-    let chinese: Bool
-    var short = false
-    var styled = false
-    var onClear: (() -> Void)? = nil
-    @State private var confirm = false
-
-    var body: some View {
-        if styled {
-            button
-                .buttonStyle(LumenSecondaryButtonStyle())
-        } else {
-            button
-        }
-    }
-
-    private var button: some View {
-        Button(short ? t("全部清除…", "Clear All…") : t("清除剪贴板历史…", "Clear Clipboard History…")) { confirm = true }
-            .disabled(clipboard.items.isEmpty && !clipboard.failed)
-            .confirmationDialog(t("清除全部剪贴板历史（包括固定项目）？", "Clear all clipboard history, including pinned clips?"),
-                                isPresented: $confirm, titleVisibility: .visible) {
-                Button(t("全部清除", "Clear All"), role: .destructive) {
-                    onClear?()
-                    clipboard.clearAll()
-                }
-            }
     }
 
     private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en, chinese: chinese) }

@@ -1385,3 +1385,42 @@ test("settings.js renders Double-Tap hotkey chips, dispatches double_tap set_hot
     vk: 0x20,
   });
 });
+
+test("clipboard cleanup combines age and kind and waits for explicit confirmation", () => {
+  const { document, sendHost, postedMessages } = bootRealSettingsApp();
+  sendHost({ type: "settings_snapshot", ...makeBaseSnapshot({
+    clipboard_items: [{ id: "clip1", kind: "text", text: "example", pinned: false }],
+    skip_clip_delete_confirmation: true
+  }) });
+  const get = id => document.getElementById(id);
+  assert.equal(get("clip-delete-confirm").checked, false);
+  get("clip-delete-confirm").checked = true;
+  get("clip-delete-confirm").dispatchEvent({ type: "change" });
+  assert.deepEqual(postedMessages.at(-1), { type: "set_clip_delete_confirmation", enabled: true });
+  get("clip-age").value = "15";
+  get("clip-age").dispatchEvent({ type: "change" });
+  const first = postedMessages.at(-1);
+  assert.equal(first.type, "count_clips");
+  sendHost({ type: "clip_count", request_id: first.request_id, count: 0 });
+  assert.equal(get("clipboard-clear-btn").disabled, true);
+  assert.match(get("clipboard-count-label").textContent, /0/);
+  get("clip-kind").value = "image";
+  get("clip-kind").dispatchEvent({ type: "change" });
+  const second = postedMessages.at(-1);
+  assert.equal(second.kind, "image");
+  sendHost({ type: "clip_count", request_id: second.request_id, count: 2 });
+  sendHost({ type: "clip_count", request_id: first.request_id, count: 0 });
+  assert.equal(get("clipboard-clear-btn").disabled, false);
+  assert.match(get("clipboard-count-label").textContent, /2/);
+  get("clipboard-clear-btn").click();
+  assert.ok(!postedMessages.some(msg => msg.type === "clean_clips"));
+  const start = new Date();
+  start.setDate(start.getDate() - 15);
+  get("clipboard-clear-confirm-btn").click();
+  const end = new Date();
+  end.setDate(end.getDate() - 15);
+  const msg = postedMessages.findLast(m => m.type === "clean_clips");
+  assert.equal(msg.type, "clean_clips");
+  assert.equal(msg.kind, "image");
+  assert.ok(msg.before_ms >= start.getTime() && msg.before_ms <= end.getTime());
+});

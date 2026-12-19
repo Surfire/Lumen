@@ -222,6 +222,7 @@ final class LauncherCommands: ObservableObject {
     @Published private(set) var clipboardSelection: Int64?
     @Published var clipboardMultiSelect = false
     @Published private(set) var clipboardSelectedIDs: [Int64] = []
+    private var clipAnchor: Int64?
     @Published var clipboardMergeSeparator: ClipboardMergeSeparator = .newline
     @Published private(set) var editingClipboardID: Int64?
     @Published var editingClipboardDraft = ""
@@ -269,9 +270,29 @@ final class LauncherCommands: ObservableObject {
     var isEditingClipboard: Bool { editingClipboardID != nil }
     var selectedWindowAction: LaunchAction? { windowRows.indices.contains(windowSelection) ? windowRows[windowSelection] : nil }
     var selectedClipboardItem: ClipboardItem? { clipboardRows.first { $0.id == clipboardSelection } }
+    var effectiveSelectedClipIDs: Set<Int64> {
+        if !clipboardSelectedIDs.isEmpty { return Set(clipboardSelectedIDs) }
+        if let clipboardSelection, clipboardRows.contains(where: { $0.id == clipboardSelection }) {
+            return [clipboardSelection]
+        }
+        return []
+    }
+    var selectedClips: [ClipboardItem] {
+        if clipboardMultiSelect {
+            let byID = Dictionary(uniqueKeysWithValues: clipboardRows.map { ($0.id, $0) })
+            return clipboardSelectedIDs.compactMap { byID[$0] }
+        }
+        let ids = effectiveSelectedClipIDs
+        return clipboardRows.filter { ids.contains($0.id) }
+    }
+    var previewableClip: ClipboardItem? {
+        let ids = effectiveSelectedClipIDs
+        guard ids.count == 1, let id = ids.first,
+              let item = clipboardRows.first(where: { $0.id == id }), item.text == nil else { return nil }
+        return item
+    }
     var selectedClipboardTextIDs: [Int64] {
-        let textIDs = Set(clipboardRows.filter { $0.text != nil && $0.filePath == nil }.map(\.id))
-        return clipboardSelectedIDs.filter { textIDs.contains($0) }
+        selectedClips.filter { $0.text != nil && $0.filePath == nil }.map(\.id)
     }
     var showsCard: Bool {
         switch resolution {
@@ -400,10 +421,17 @@ final class LauncherCommands: ObservableObject {
         if clipboardRows != rows { clipboardRows = rows }
         if resetSelection || selectedClipboardItem == nil {
             if clipboardSelection != rows.first?.id { clipboardSelection = rows.first?.id }
+            if resetSelection { clipAnchor = clipboardSelection }
         }
         let validIDs = Set(rows.map(\.id))
-        let prunedSelected = clipboardSelectedIDs.filter { validIDs.contains($0) }
+        let prunedSelected = resetSelection ? [] : clipboardSelectedIDs.filter { validIDs.contains($0) }
         if prunedSelected != clipboardSelectedIDs { clipboardSelectedIDs = prunedSelected }
+        if !clipboardMultiSelect, !prunedSelected.isEmpty,
+           let current = clipboardSelection, !prunedSelected.contains(current),
+           let firstVisible = rows.first(where: { prunedSelected.contains($0.id) })?.id {
+            clipboardSelection = firstVisible
+        }
+        if let anchor = clipAnchor, !validIDs.contains(anchor) { clipAnchor = clipboardSelection }
         if let editID = editingClipboardID,
            !rows.contains(where: { $0.id == editID && $0.text != nil && $0.filePath == nil }) {
             cancelClipboardEdit()
@@ -413,13 +441,51 @@ final class LauncherCommands: ObservableObject {
         }
     }
 
-    func chooseClipboard(_ id: Int64) {
-        if clipboardRows.contains(where: { $0.id == id }) {
-            if editingClipboardID != nil && editingClipboardID != id {
-                cancelClipboardEdit()
-            }
-            clipboardSelection = id
+    func restoreClipboardSelection(_ ids: Set<Int64>, focus: Int64) {
+        let ordered = clipboardRows.map(\.id).filter { ids.contains($0) }
+        guard let first = ordered.first else { return }
+        clipboardSelectedIDs = ordered.count > 1 ? ordered : []
+        clipboardSelection = ordered.contains(focus) ? focus : first
+        clipAnchor = clipboardSelection
+    }
+
+    func chooseClipboard(_ id: Int64, toggle: Bool = false, extend: Bool = false) {
+        guard let end = clipboardRows.firstIndex(where: { $0.id == id }) else { return }
+        if editingClipboardID != nil && editingClipboardID != id {
+            cancelClipboardEdit()
         }
+        if extend {
+            let start = clipboardRows.firstIndex { $0.id == (clipAnchor ?? clipboardSelection) } ?? 0
+            clipboardSelectedIDs = clipboardRows[min(start, end)...max(start, end)].map(\.id)
+            clipboardSelection = id
+            return
+        }
+        clipAnchor = id
+        if toggle {
+            if clipboardSelectedIDs.isEmpty && !clipboardMultiSelect,
+               let previous = clipboardSelection,
+               clipboardRows.contains(where: { $0.id == previous }) {
+                clipboardSelectedIDs = [previous]
+            }
+            if let idx = clipboardSelectedIDs.firstIndex(of: id) {
+                clipboardSelectedIDs.remove(at: idx)
+            } else {
+                clipboardSelectedIDs.append(id)
+            }
+            if !clipboardMultiSelect,
+               !clipboardSelectedIDs.isEmpty,
+               !clipboardSelectedIDs.contains(id),
+               let remaining = clipboardRows.first(where: { clipboardSelectedIDs.contains($0.id) })?.id {
+                clipboardSelection = remaining
+            } else {
+                clipboardSelection = id
+            }
+            return
+        }
+        if !clipboardMultiSelect && !clipboardSelectedIDs.isEmpty {
+            clipboardSelectedIDs = []
+        }
+        clipboardSelection = id
     }
 
     func beginClipboardEdit(_ item: ClipboardItem) {
@@ -474,21 +540,23 @@ final class LauncherCommands: ObservableObject {
         exitClipboardMultiSelect()
     }
 
-    func moveClipboard(_ delta: Int) {
+    func moveClipboard(_ delta: Int, extend: Bool = false) {
         guard !clipboardRows.isEmpty, delta != 0 else { return }
         guard let index = clipboardRows.firstIndex(where: { $0.id == clipboardSelection }) else {
             chooseClipboard((delta > 0 ? clipboardRows.first : clipboardRows.last)!.id)
             return
         }
         let nextIndex: Int
-        if delta == 1 {
+        if extend {
+            nextIndex = min(max(0, index + delta), clipboardRows.count - 1)
+        } else if delta == 1 {
             nextIndex = (index + 1) % clipboardRows.count
         } else if delta == -1 {
             nextIndex = (index - 1 + clipboardRows.count) % clipboardRows.count
         } else {
             nextIndex = min(max(0, index + delta), clipboardRows.count - 1)
         }
-        chooseClipboard(clipboardRows[nextIndex].id)
+        chooseClipboard(clipboardRows[nextIndex].id, extend: extend)
     }
 
     /// `filter` defaults to the text after `win`; pass it only to override the parsed resolution.

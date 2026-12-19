@@ -70,9 +70,20 @@ final class ClipboardManager: ObservableObject {
         case pruned(Set<Int64>)
     }
 
+    private static let skipDeleteKey = "clipboard.skipDeleteConfirmation"
+    private static let maxRichSelectionImageBytes = 32 * 1024 * 1024
+
     @Published private(set) var enabled: Bool
+    @Published var confirmDeletion: Bool {
+        didSet { defaults.set(!confirmDeletion, forKey: Self.skipDeleteKey) }
+    }
+    @Published private(set) var pendingDeletion: Set<Int64> = []
+    @Published var skipNextConfirmation = false
     @Published private(set) var limit: Int
-    @Published private(set) var items: [ClipboardItem] = []
+    let cleanupChanged = PassthroughSubject<Void, Never>()
+    @Published private(set) var items: [ClipboardItem] = [] {
+        didSet { cleanupChanged.send() }
+    }
     @Published private(set) var failed = false
     let store: ClipboardStore
     private let storeQueue = DispatchQueue(label: "io.github.surfire.lumen.clipboard.store", qos: .userInitiated)
@@ -102,6 +113,7 @@ final class ClipboardManager: ObservableObject {
          isConsoleSessionActive: @escaping () -> Bool = ClipboardManager.isOnConsole) {
         self.isConsoleSessionActive = isConsoleSessionActive
         self.defaults = defaults
+        confirmDeletion = !defaults.bool(forKey: Self.skipDeleteKey)
         self.pasteboard = pasteboard
         self.automaticPolling = automaticPolling
         self.sessionCenter = sessionCenter
@@ -334,6 +346,75 @@ final class ClipboardManager: ObservableObject {
         }
     }
 
+    func requestDeletion(_ ids: Set<Int64>) {
+        guard !ids.isEmpty else { return }
+        skipNextConfirmation = false
+        pendingDeletion = ids
+        if !confirmDeletion { finishDeletion(confirm: true) }
+    }
+
+    func finishDeletion(confirm: Bool) {
+        let ids = pendingDeletion
+        pendingDeletion = []
+        guard confirm, !ids.isEmpty else { return }
+        if skipNextConfirmation { confirmDeletion = false }
+        removeMatching { store in
+            try store.remove(ids: ids)
+            return ids
+        }
+    }
+
+    func notePasted(_ ids: Set<Int64>) {
+        guard !ids.isEmpty else { return }
+        let store = self.store
+        let date = Date.now
+        performStoreWork({ try store.notePasted(ids: ids, at: date) }) { manager, result in
+            switch result {
+            case .success: manager.cleanupChanged.send()
+            case .failure: manager.failed = true
+            }
+        }
+    }
+
+    func cleanupCount(age: ClipboardStore.Age, kind: ClipboardStore.Kind, completion: @escaping (Int?) -> Void) {
+        let store = self.store
+        performStoreWork({ try store.cleanupCount(age: age, kind: kind) }) { _, result in
+            completion(try? result.get())
+        }
+    }
+
+    func clean(age: ClipboardStore.Age, kind: ClipboardStore.Kind, completion: @escaping (Int?) -> Void) {
+        removeMatching(completion: completion) { try $0.clean(age: age, kind: kind) }
+    }
+
+    private func removeMatching(completion: ((Int?) -> Void)? = nil, _ work: @escaping @Sendable (ClipboardStore) throws -> Set<Int64>) {
+        let store = self.store
+        let expectedGeneration = self.clearGeneration
+        let needsFullLoad = !self.loaded || self.failed
+        performStoreWork({ () throws -> (removed: Set<Int64>, reloaded: [ClipboardItem]?) in
+            let removed = try work(store)
+            let records = needsFullLoad ? try store.items() : nil
+            return (removed, records)
+        }) { manager, result in
+            guard manager.clearGeneration == expectedGeneration else { completion?(nil); return }
+            switch result {
+            case .success(let payload):
+                if let records = payload.reloaded {
+                    if manager.items != records { manager.items = records }
+                } else if !payload.removed.isEmpty {
+                    manager.items.removeAll { payload.removed.contains($0.id) }
+                }
+                manager.evictThumbnails(ids: payload.removed)
+                if manager.failed { manager.failed = false }
+                manager.loaded = true
+                completion?(payload.removed.count)
+            case .failure:
+                manager.failed = true
+                completion?(nil)
+            }
+        }
+    }
+
     func remove(id: Int64) {
         let store = self.store
         let expectedGeneration = self.clearGeneration
@@ -449,6 +530,80 @@ final class ClipboardManager: ObservableObject {
         guard item.setData(Data(), forType: internalType) else { return false }
         pasteboard.clearContents()
         return pasteboard.writeObjects([item])
+    }
+
+    func copySelection(_ clips: [ClipboardItem]) -> Bool {
+        guard let first = clips.first else { return false }
+        if clips.count == 1 { return copy(id: first.id) }
+        if clips.allSatisfy({ $0.text != nil }) {
+            return Self.writeInternalString(clips.compactMap(\.text).joined(separator: "\n"), to: pasteboard)
+        }
+        if clips.contains(where: \.isImage) {
+            return copyRichSelection(clips)
+        }
+        // Preserve native file references and text for apps supporting multiple pasteboard items.
+        var payload: [NSPasteboardItem] = []
+        for clip in clips {
+            let item = NSPasteboardItem()
+            guard item.setData(Data(), forType: Self.internalType) else { return false }
+            if let path = clip.filePath {
+                guard item.setString(URL(fileURLWithPath: path).absoluteString, forType: .fileURL) else { return false }
+            } else if let text = clip.text {
+                guard item.setString(text, forType: .string) else { return false }
+            } else {
+                return false
+            }
+            payload.append(item)
+        }
+        pasteboard.clearContents()
+        return pasteboard.writeObjects(payload)
+    }
+
+    // A receiver may choose only one pasteboard item. Offer the entire selection in each format.
+    private func copyRichSelection(_ clips: [ClipboardItem]) -> Bool {
+        let imageIDs = clips.filter(\.isImage).map(\.id)
+        let store = self.store
+        let loadedImages: [Int64: Data]? = storeQueue.sync {
+            var map: [Int64: Data] = [:]
+            var totalBytes = 0
+            for id in imageIDs {
+                guard let png = try? store.image(id: id) else { return nil }
+                totalBytes += png.count
+                guard totalBytes <= Self.maxRichSelectionImageBytes else { return nil }
+                map[id] = png
+            }
+            return map
+        }
+        guard let loadedImages else { return false }
+
+        let rich = NSMutableAttributedString()
+        var html = "<meta charset='utf-8'><div style='white-space:pre-wrap'>"
+        var plain: [String] = []
+        for (index, clip) in clips.enumerated() {
+            if index > 0 {
+                rich.append(NSAttributedString(string: "\n"))
+                html += "<br>"
+            }
+            if let text = clip.text ?? clip.filePath {
+                plain.append(text)
+                rich.append(NSAttributedString(string: text))
+                html += text.replacingOccurrences(of: "&", with: "&amp;")
+                    .replacingOccurrences(of: "<", with: "&lt;")
+                    .replacingOccurrences(of: ">", with: "&gt;")
+            } else {
+                guard let png = loadedImages[clip.id] else { return false }
+                let file = FileWrapper(regularFileWithContents: png)
+                file.preferredFilename = "image-\(index).png"
+                rich.append(NSAttributedString(attachment: NSTextAttachment(fileWrapper: file)))
+                html += "<img src='data:image/png;base64,\(png.base64EncodedString())'>"
+            }
+        }
+        let item = NSPasteboardItem()
+        guard let data = rich.rtfd(from: NSRange(location: 0, length: rich.length), documentAttributes: [:]),
+              item.setData(data, forType: .rtfd),
+              item.setString(html + "</div>", forType: .html),
+              item.setString(plain.joined(separator: "\n"), forType: .string) else { return false }
+        return Self.writeInternalItem(item, to: pasteboard)
     }
 
     @discardableResult func copy(id: Int64) -> Bool {

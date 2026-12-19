@@ -593,6 +593,40 @@ impl HostCore {
                 separator,
                 copy_after,
             } => self.handle_clipboard_merge(&ids, &separator, copy_after),
+            UiToHost::SetClipDeleteConfirmation { enabled } => {
+                self.settings_mut().skip_clip_delete_confirmation = !enabled;
+                let mut effects = self.persist_settings();
+                effects.push(self.state_update_effect());
+                effects.push(self.settings_snapshot_effect());
+                effects
+            }
+            UiToHost::CountClips {
+                request_id,
+                before_ms,
+                kind,
+            } => {
+                let count = self
+                    .clipboard
+                    .items
+                    .iter()
+                    .filter(|item| item.matches_cleanup(before_ms, &kind))
+                    .count();
+                vec![HostEffect::SendToSettings(HostToUi::ClipCount {
+                    request_id,
+                    count,
+                })]
+            }
+            UiToHost::CleanClips { before_ms, kind } => {
+                let removed = self
+                    .clipboard
+                    .remove_matching(|item| item.matches_cleanup(before_ms, &kind));
+                self.finish_clipboard_removal(Some(removed))
+            }
+            UiToHost::PasteClips {
+                ids,
+                results_gen,
+                reopen,
+            } => self.paste_clips(ids, results_gen, reopen),
             UiToHost::ClipboardDeleteMany { ids } => self.handle_clipboard_delete_many(&ids),
             UiToHost::SetSelectionEnabled { enabled } => {
                 self.settings_mut().selection_enabled = enabled;
@@ -1568,6 +1602,9 @@ impl HostCore {
     }
 
     pub(super) fn build_schedule_async_search_effect(&self, generation: u64) -> Option<HostEffect> {
+        if self.is_clipboard_panel_mode() {
+            return None;
+        }
         let state = QueryState {
             query: self.query.clone(),
             scope_stack: self.scope_stack.clone(),

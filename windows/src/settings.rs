@@ -252,6 +252,8 @@ pub struct WinSettings {
     pub clipboard_default_migrated: bool,
     #[serde(default)]
     pub clipboard_migration_pending: bool,
+    #[serde(default)]
+    pub skip_clip_delete_confirmation: bool,
     #[serde(default = "default_clipboard_limit")]
     pub clipboard_limit: usize,
     #[serde(default = "default_true")]
@@ -325,6 +327,7 @@ impl Default for WinSettings {
             clipboard_enabled: false,
             clipboard_default_migrated: true,
             clipboard_migration_pending: false,
+            skip_clip_delete_confirmation: false,
             clipboard_limit: DEFAULT_CLIPBOARD_LIMIT,
             selection_enabled: true,
             bookmarks_enabled: true,

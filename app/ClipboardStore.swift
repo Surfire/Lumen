@@ -305,6 +305,9 @@ struct ClipboardItem: Identifiable, Equatable, Sendable {
     static func filtered(_ items: [ClipboardItem], for query: String) -> [ClipboardItem] {
         guard !query.isEmpty else { return items }
         let folded = fold(query)
+        if ["图片", "image"].contains(folded.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            return items.filter(\.isImage)
+        }
         guard !folded.isEmpty else { return [] }
         let needleBytes = Array(folded.utf8)
         let (needLow, needHigh, needNonAscii) = SearchField.presenceMask(needleBytes)
@@ -625,6 +628,75 @@ final class ClipboardStore: @unchecked Sendable {
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceThumbnailMaxPixelSize: 64
         ] as CFDictionary) != nil
+    }
+
+    enum Age: Sendable {
+        case week, days15, month, all
+
+        func cutoff(at now: Date, calendar: Calendar = .current) -> Date? {
+            switch self {
+            case .week: return calendar.date(byAdding: .day, value: -7, to: now)
+            case .days15: return calendar.date(byAdding: .day, value: -15, to: now)
+            case .month: return calendar.date(byAdding: .month, value: -1, to: now)
+            case .all: return nil
+            }
+        }
+    }
+
+    enum Kind: Sendable { case image, text, file, all }
+
+    func notePasted(ids: Set<Int64>, at date: Date) throws {
+        guard !ids.isEmpty else { return }
+        try lock.withLock {
+            guard let db = try databaseLocked() else { return }
+            try transaction(db) {
+                try statement(db, "UPDATE clips SET last_pasted = ?1 WHERE id = ?2") { row in
+                    try requireOK(sqlite3_bind_double(row, 1, date.timeIntervalSince1970))
+                    for id in ids {
+                        try requireOK(sqlite3_bind_int64(row, 2, id))
+                        _ = try next(row)
+                        try requireOK(sqlite3_reset(row))
+                    }
+                }
+            }
+        }
+    }
+
+    private func cleanupQuery<T>(age: Age, kind: Kind, now: Date, countOnly: Bool, empty: T,
+                                 read: (OpaquePointer) throws -> T) throws -> T {
+        try lock.withLock {
+            guard let db = try databaseLocked() else { return empty }
+            var sql = countOnly ? "SELECT COUNT(*) FROM clips" : "DELETE FROM clips"
+            sql += " WHERE pinned = 0"
+            switch kind {
+            case .image: sql += " AND image IS NOT NULL"
+            case .text: sql += " AND text IS NOT NULL"
+            case .file: sql += " AND file_path IS NOT NULL"
+            case .all: break
+            }
+            if age != .all { sql += " AND COALESCE(last_pasted, captured) < ?1" }
+            if !countOnly { sql += " RETURNING id" }
+            return try statement(db, sql) { row in
+                if let cutoff = age.cutoff(at: now) {
+                    try requireOK(sqlite3_bind_double(row, 1, cutoff.timeIntervalSince1970))
+                }
+                return try read(row)
+            }
+        }
+    }
+
+    func cleanupCount(age: Age, kind: Kind, now: Date = .now) throws -> Int {
+        try cleanupQuery(age: age, kind: kind, now: now, countOnly: true, empty: 0) { row in
+            try next(row) ? Int(sqlite3_column_int64(row, 0)) : 0
+        }
+    }
+
+    func clean(age: Age, kind: Kind, now: Date = .now) throws -> Set<Int64> {
+        try cleanupQuery(age: age, kind: kind, now: now, countOnly: false, empty: []) { row in
+            var removed = Set<Int64>()
+            while try next(row) { removed.insert(sqlite3_column_int64(row, 0)) }
+            return removed
+        }
     }
 
     func noteUsed(id: Int64) throws {
@@ -972,6 +1044,11 @@ final class ClipboardStore: @unchecked Sendable {
         }
     }
 
+    func remove(ids: Set<Int64>) throws {
+        guard !ids.isEmpty else { return }
+        _ = try removeMany(ids: Array(ids))
+    }
+
     func remove(id: Int64) throws {
         try lock.withLock { try updateLocked(id, "DELETE FROM clips WHERE id = ?") }
     }
@@ -1093,6 +1170,7 @@ final class ClipboardStore: @unchecked Sendable {
                 """)
             try addFilePathColumnIfNeeded(db)
             try addAliasColumnIfNeeded(db)
+            try addColumnIfNeeded(db, named: "last_pasted", definition: "REAL")
             connection = db
             return db
         } catch {

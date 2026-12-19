@@ -1340,17 +1340,17 @@ test("Delete confirms exactly the selected clips, Escape cancels and Enter honor
   assert.equal(app.dom.deleteDialog.open, true);
   pressKey("Escape");
   assert.equal(app.dom.deleteDialog.open, false);
-  assert.ok(!postedMessages.some(m => m.type === "delete_clips"));
+  assert.ok(!postedMessages.some(m => m.type === "clipboard_delete_many"));
   pressKey("Delete");
   app.dom.deleteSkip.checked = true;
   pressKey("Enter");
   assert.deepEqual(postedMessages.slice(-2), [
     { type: "set_clip_delete_confirmation", enabled: false },
-    { type: "delete_clips", ids: ["a", "b"] }
+    { type: "clipboard_delete_many", ids: ["a", "b"] }
   ]);
   sendHost(baseStateUpdate({ panel_mode: "clipboard", results: results.slice(2), selected_index: 0,
     clipboard_items: [{ id: "c", text: "remaining" }], skip_clip_delete_confirmation: true }));
   assert.equal(app.dom.clipboardDetailText.textContent, "remaining");
   pressKey("Delete");
-  assert.deepEqual(postedMessages.at(-1), { type: "delete_clips", ids: ["c"] });
+  assert.deepEqual(postedMessages.at(-1), { type: "clipboard_delete_many", ids: ["c"] });
 });

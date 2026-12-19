@@ -6,6 +6,8 @@ on:
     paths:
       - 'site/**'
       - 'assets/readme/**'
+      - 'SKILL.md'
+      - 'docs/assets/**'
       - '.github/workflows/pages.yml'
   release:
     types: [published]
@@ -36,9 +38,11 @@ jobs:
       - name: Stage site artifact
         run: |
           rm -rf _site
-          mkdir -p _site/assets/readme
+          mkdir -p _site/assets/readme _site/docs/assets
           cp -R site/. _site/
           cp -R assets/readme/. _site/assets/readme/
+          cp SKILL.md _site/SKILL.md
+          cp -R docs/assets/. _site/docs/assets/
           touch _site/.nojekyll
 
       - name: Upload Pages artifact

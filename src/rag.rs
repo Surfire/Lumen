@@ -2759,7 +2759,7 @@ mod tests {
                       'section 4. penalty clause: late delivery incurs a 2% weekly liquidated damages fee.'),
                    (2,'违约金条款：逾期交付按每周 2% 计算违约金。',
                       '违约金条款：逾期交付按每周 2% 计算违约金。');
-             INSERT INTO content_fts(rowid,body)
+             INSERT INTO content_fts(rowid,normalized)
              VALUES(1,'section 4. penalty clause: late delivery incurs a 2% weekly liquidated damages fee.'),
                    (2,'违约金条款：逾期交付按每周 2% 计算违约金。');",
         )?;
@@ -2830,7 +2830,7 @@ mod tests {
             params![full_pdf, norm(&full_pdf)],
         )?;
         writer2.execute(
-            "INSERT INTO content_fts(rowid,body) VALUES(4,?1)",
+            "INSERT INTO content_fts(rowid,normalized) VALUES(4,?1)",
             params![norm(&full_pdf)],
         )?;
         writer2.execute(

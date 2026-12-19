@@ -2557,6 +2557,17 @@ kbd {
   text-overflow: ellipsis;
 }
 
+.clipboard-detail-actions {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--surface-elevated);
+}
+
 #clip-delete-dialog {
   color: var(--text);
   background: var(--surface-elevated);
@@ -2566,6 +2577,121 @@ kbd {
 }
 #clip-delete-dialog label { display: block; margin: 16px 0; }
 #clip-delete-dialog::backdrop { background: rgb(0 0 0 / 28%); }
+
+/* Clipboard Inline Edit & Multi-Select Bar */
+.clipboard-edit-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.clipboard-edit-textarea {
+  flex: 1 1 auto;
+  min-height: 120px;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--accent-border);
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  line-height: 1.5;
+  resize: none;
+  outline: none;
+}
+
+.clipboard-edit-textarea:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.clipboard-edit-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.clipboard-edit-hint {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.clipboard-edit-buttons {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.clipboard-multi-bar {
+  flex: 0 0 38px;
+  min-height: 38px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 12px 4px 14px;
+  background: var(--accent-soft);
+  border-bottom: 1px solid var(--accent-border);
+}
+
+.clipboard-multi-lead {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.clipboard-multi-count {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent);
+  white-space: nowrap;
+}
+
+.clipboard-multi-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 0 auto;
+}
+
+.clipboard-merge-sep {
+  height: 24px;
+  font-size: 11px;
+  padding: 0 6px;
+}
+
+.clip-check-badge {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1.5px solid var(--muted);
+  background: transparent;
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+
+.clip-check-badge.is-checked {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+.result-row.is-clip-multi-selected {
+  background: var(--accent-soft);
+}
 
 /* Windows 11 Acrylic Backdrop Translucent Surfaces */
 html.backdrop-active,

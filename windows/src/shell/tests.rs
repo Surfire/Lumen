@@ -151,6 +151,7 @@ fn host_core_handles_all_ui_to_host_transitions() {
     let hotkey_effects = core.handle_ui_message(UiToHost::SetHotKey {
         modifiers: 0x0006,
         vk: 0x20,
+        double_tap: None,
     });
     assert!(hotkey_effects.iter().any(|e| matches!(
         e,
@@ -784,6 +785,7 @@ fn windows_uat_regressions_cover_hotkey_quick_switch_shell_filter_and_context_l1
     let invalid = core.handle_ui_message(UiToHost::SetHotKey {
         modifiers: 0,
         vk: b'K' as u32,
+        double_tap: None,
     });
     assert!(invalid.iter().any(|e| matches!(
         e,
@@ -798,6 +800,7 @@ fn windows_uat_regressions_cover_hotkey_quick_switch_shell_filter_and_context_l1
     let valid = core.handle_ui_message(UiToHost::SetHotKey {
         modifiers: 0x0002,
         vk: 0x20,
+        double_tap: None,
     });
     let snap_pos = valid
         .iter()
@@ -842,6 +845,7 @@ fn windows_uat_regressions_cover_hotkey_quick_switch_shell_filter_and_context_l1
     let bare_win = core.handle_ui_message(UiToHost::SetHotKey {
         modifiers: 0,
         vk: crate::hotkey::VK_LWIN,
+        double_tap: None,
     });
     assert!(
         bare_win.iter().any(|e| matches!(
@@ -866,6 +870,7 @@ fn windows_uat_regressions_cover_hotkey_quick_switch_shell_filter_and_context_l1
     let bare_rwin = core.handle_ui_message(UiToHost::SetHotKey {
         modifiers: 0,
         vk: crate::hotkey::VK_RWIN,
+        double_tap: None,
     });
     assert!(
         bare_rwin.iter().any(|e| matches!(
@@ -881,6 +886,7 @@ fn windows_uat_regressions_cover_hotkey_quick_switch_shell_filter_and_context_l1
     let invalid_mod_win = core.handle_ui_message(UiToHost::SetHotKey {
         modifiers: 0x0002,
         vk: crate::hotkey::VK_LWIN,
+        double_tap: None,
     });
     assert!(
         invalid_mod_win.iter().any(|e| matches!(
@@ -1164,10 +1170,7 @@ fn wave_a_regressions_zero_hydration_selection_ai_updates_and_layout() {
     );
 
     // 8. Hotkey rollback restores prior hotkey & emits error toast.
-    let prev_hk = HotKeyConfig {
-        modifiers: 0x0002,
-        vk: 0x20,
-    };
+    let prev_hk = HotKeyConfig::new(0x0002, 0x20);
     let rollback = core.handle_hotkey_rebind_failed(
         prev_hk,
         HotKeyStatus {
@@ -2690,7 +2693,7 @@ fn m5_rag_scoped_qa_emits_citations_and_citation_preview_jumps_to_pdf_page() {
         .unwrap();
     writer
         .execute(
-            "INSERT INTO content_fts(rowid,body) VALUES(999,?1)",
+            "INSERT INTO content_fts(rowid,normalized) VALUES(999,?1)",
             rusqlite::params![full_norm],
         )
         .unwrap();
@@ -4974,6 +4977,7 @@ fn custom_panel_keybindings_rebind_swap_global_conflict_and_dynamic_menus() {
     let global_conflict = core.handle_ui_message(UiToHost::SetHotKey {
         modifiers: crate::hotkey::MOD_CONTROL,
         vk: b'P' as u32,
+        double_tap: None,
     });
     assert!(global_conflict.iter().any(|e| matches!(
         e,
@@ -5303,24 +5307,628 @@ fn diagnostics_report_exports_redacted_hardware_status_panic_tail_and_events() {
 }
 
 #[test]
+fn clipboard_hotkey_mutual_conflict_validation_and_toggle_ux() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+
+    // Enable clipboard history and record two items.
+    let _ = core.handle_ui_message(UiToHost::SetClipboardConfig {
+        enabled: true,
+        limit: 100,
+    });
+    core.record_system_clipboard_change(
+        10,
+        false,
+        Some("first clip".into()),
+        Some("Notepad".into()),
+    );
+    core.record_system_clipboard_change(11, false, Some("second clip".into()), Some("Code".into()));
+
+    // 1. Standalone Win/RWin rejected for secondary clipboard hotkey.
+    let win_reject = core.handle_ui_message(UiToHost::SetClipboardHotKey {
+        shortcut: Some("Win".into()),
+    });
+    assert!(win_reject.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::Toast { is_error: true, .. })
+    )));
+    assert_eq!(core.clipboard_hotkey_config(), None);
+
+    // 2. Mutual conflict with default primary hotkey (Alt+Space) rejected.
+    let same_as_main = core.handle_ui_message(UiToHost::SetClipboardHotKey {
+        shortcut: Some("Alt+Space".into()),
+    });
+    assert!(same_as_main.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::Toast { is_error: true, .. })
+    )));
+    assert!(
+        !same_as_main
+            .iter()
+            .any(|e| matches!(e, HostEffect::RebindClipboardHotKey(_)))
+    );
+    assert_eq!(core.clipboard_hotkey_config(), None);
+
+    // 3. Valid clipboard hotkey (Ctrl+Shift+V) accepted, persisted, snapshot precedes rebind.
+    let valid_clip = core.handle_ui_message(UiToHost::SetClipboardHotKey {
+        shortcut: Some("Ctrl+Shift+V".into()),
+    });
+    let snap_pos = valid_clip
+        .iter()
+        .position(|e| matches!(
+            e,
+            HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
+                if s.clipboard_hotkey_status.as_ref().is_some_and(|st| st.shortcut == "Ctrl+Shift+V")
+        ))
+        .expect("SetClipboardHotKey must push SettingsSnapshot with Ctrl+Shift+V");
+    let rebind_pos = valid_clip
+        .iter()
+        .position(|e| matches!(
+            e,
+            HostEffect::RebindClipboardHotKey(Some(cfg)) if cfg.format_shortcut() == "Ctrl+Shift+V"
+        ))
+        .expect("SetClipboardHotKey must emit RebindClipboardHotKey");
+    assert!(snap_pos < rebind_pos);
+
+    // 4. Reverse mutual conflict: setting primary hotkey to Ctrl+Shift+V must be rejected.
+    let main_conflict = core.handle_ui_message(UiToHost::SetHotKey {
+        modifiers: crate::hotkey::MOD_CONTROL | crate::hotkey::MOD_SHIFT,
+        vk: b'V' as u32,
+        double_tap: None,
+    });
+    assert!(main_conflict.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::Toast { is_error: true, .. })
+    )));
+    assert!(
+        !main_conflict
+            .iter()
+            .any(|e| matches!(e, HostEffect::RebindHotKey(_)))
+    );
+    assert_eq!(core.hotkey_config().format_shortcut(), "Alt+Space");
+
+    // 5. Panel keybinding conflict with clipboard hotkey rejected.
+    let kb_conflict = core.handle_ui_message(UiToHost::SetKeybinding {
+        action_id: "panel.toggle_inline_preview".into(),
+        chord: Some("Ctrl+Shift+V".into()),
+        conflict_mode: Some("reject".into()),
+    });
+    assert!(kb_conflict.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::Toast { is_error: true, .. })
+    )));
+
+    // 6. Clearing clipboard hotkey with None unregisters and clears snapshot status.
+    let cleared = core.handle_ui_message(UiToHost::SetClipboardHotKey { shortcut: None });
+    assert!(
+        cleared
+            .iter()
+            .any(|e| matches!(e, HostEffect::RebindClipboardHotKey(None)))
+    );
+    assert_eq!(core.clipboard_hotkey_config(), None);
+    assert_eq!(core.settings_snapshot().clipboard_hotkey_status, None);
+
+    // 7. Toggle UX: hidden -> opens in clipboard mode; visible in search -> switches to clipboard;
+    //    visible in clipboard -> hides panel.
+    let open_effs = core.toggle_clipboard_hotkey(false, 0x7777);
+    assert!(core.is_clipboard_panel_mode());
+    assert!(open_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::StateUpdate {
+            query,
+            panel_mode,
+            force_query_sync: true,
+            clipboard_items,
+            ..
+        }) if query.is_empty() && panel_mode == "clipboard" && clipboard_items.len() == 2
+    )));
+
+    let close_effs = core.toggle_clipboard_hotkey(true, 0x8888);
+    assert!(
+        close_effs
+            .iter()
+            .any(|e| matches!(e, HostEffect::HidePanel))
+    );
+
+    // Switch from visible search mode into clipboard mode preserves previous foreground HWND.
+    let _ = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "hello".into(),
+        scope_stack: vec![],
+        mode: None,
+        query_gen: 1,
+    });
+    assert!(!core.is_clipboard_panel_mode());
+    let switch_effs = core.toggle_clipboard_hotkey(true, 0x9999);
+    assert!(core.is_clipboard_panel_mode());
+    assert!(
+        !switch_effs
+            .iter()
+            .any(|e| matches!(e, HostEffect::HidePanel))
+    );
+    assert_eq!(core.last_foreground_hwnd, 0x7777);
+}
+
+#[test]
+fn clipboard_edit_merge_and_delete_many_dispatch_end_to_end() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+
+    let _ = core.handle_ui_message(UiToHost::SetClipboardConfig {
+        enabled: true,
+        limit: 100,
+    });
+    core.record_system_clipboard_change(20, false, Some("alpha".into()), Some("AppA".into()));
+    core.record_system_clipboard_change(21, false, Some("beta".into()), Some("AppB".into()));
+    core.record_system_clipboard_files(
+        22,
+        false,
+        vec![r"C:\cloud\online-only.pdf".into()],
+        Some("Explorer".into()),
+    );
+    let _ = core.toggle_clipboard_hotkey(false, 0x1010);
+
+    let id_alpha = core
+        .clipboard
+        .items
+        .iter()
+        .find(|i| i.text.as_deref() == Some("alpha"))
+        .unwrap()
+        .id
+        .clone();
+    let id_beta = core
+        .clipboard
+        .items
+        .iter()
+        .find(|i| i.text.as_deref() == Some("beta"))
+        .unwrap()
+        .id
+        .clone();
+    let id_file = core
+        .clipboard
+        .items
+        .iter()
+        .find(|i| i.kind == "files")
+        .unwrap()
+        .id
+        .clone();
+
+    // 1. Editing non-text item fails cleanly with error toast.
+    let edit_file = core.handle_ui_message(UiToHost::ClipboardEditText {
+        id: id_file.clone(),
+        text: "mutated".into(),
+    });
+    assert!(edit_file.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::Toast { is_error: true, .. })
+    )));
+
+    // 2. Editing text item updates store, persists, refreshes state & settings.
+    let edit_ok = core.handle_ui_message(UiToHost::ClipboardEditText {
+        id: id_alpha.clone(),
+        text: "alpha-edited".into(),
+    });
+    assert_eq!(core.clipboard.get_text(&id_alpha), Some("alpha-edited"));
+    assert!(
+        edit_ok
+            .iter()
+            .any(|e| matches!(e, HostEffect::SendToUi(HostToUi::StateUpdate { .. })))
+    );
+    assert!(
+        edit_ok
+            .iter()
+            .any(|e| matches!(e, HostEffect::SendToSettings(HostToUi::SettingsSnapshot(_))))
+    );
+
+    // 3. Merging in caller order [id_alpha, id_file(skipped), id_beta] with copy_after=true
+    //    keeps originals, selects merged item, and emits HostEffect::CopyText.
+    let merge_effs = core.handle_ui_message(UiToHost::ClipboardMerge {
+        ids: vec![id_alpha.clone(), id_file.clone(), id_beta.clone()],
+        separator: "\n---\n".into(),
+        copy_after: true,
+    });
+    assert!(merge_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::CopyText { text, .. } if text == "alpha-edited\n---\nbeta"
+    )));
+    assert_eq!(
+        core.clipboard.items[0].text.as_deref(),
+        Some("alpha-edited\n---\nbeta")
+    );
+    assert!(core.clipboard.get_item(&id_alpha).is_some());
+    assert!(core.clipboard.get_item(&id_beta).is_some());
+
+    // 4. Batch delete removes selected entries and persists.
+    let del_effs = core.handle_ui_message(UiToHost::ClipboardDeleteMany {
+        ids: vec![id_alpha.clone(), id_file.clone()],
+    });
+    assert!(del_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::Toast {
+            is_error: false,
+            ..
+        })
+    )));
+    assert!(core.clipboard.get_item(&id_alpha).is_none());
+    assert!(core.clipboard.get_item(&id_file).is_none());
+    assert!(core.clipboard.get_item(&id_beta).is_some());
+}
+
+#[test]
+fn rejected_hotkey_rebind_resumes_recording_and_reset_all_guards_clipboard_hotkey() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+
+    // Bind a valid clipboard hotkey (Ctrl+Shift+V).
+    let _ = core.handle_ui_message(UiToHost::SetClipboardHotKey {
+        shortcut: Some("Ctrl+Shift+V".into()),
+    });
+
+    // 1. Every rejected SetHotKey while hotkey_recording=true MUST clear flag & emit SetHotKeyRecording(false).
+    for rejected in [
+        // Invalid (unmodified letter)
+        UiToHost::SetHotKey {
+            modifiers: 0,
+            vk: b'A' as u32,
+            double_tap: None,
+        },
+        // Mutual conflict with clipboard hotkey (Ctrl+Shift+V)
+        UiToHost::SetHotKey {
+            modifiers: crate::hotkey::MOD_CONTROL | crate::hotkey::MOD_SHIFT,
+            vk: b'V' as u32,
+            double_tap: None,
+        },
+        // Panel conflict (Ctrl+Y default inline preview)
+        UiToHost::SetHotKey {
+            modifiers: crate::hotkey::MOD_CONTROL,
+            vk: b'Y' as u32,
+            double_tap: None,
+        },
+    ] {
+        let _ = core.handle_ui_message(UiToHost::SetHotKeyRecording { active: true });
+        assert!(core.hotkey_recording);
+        let effs = core.handle_ui_message(rejected);
+        assert!(
+            !core.hotkey_recording,
+            "rejected SetHotKey must clear hotkey_recording"
+        );
+        assert!(
+            effs.iter()
+                .any(|e| matches!(e, HostEffect::SetHotKeyRecording(false))),
+            "rejected SetHotKey must emit SetHotKeyRecording(false) to restore paused global hotkeys: {effs:?}"
+        );
+    }
+
+    // 2. Every rejected SetClipboardHotKey while panel_keybinding_recording=true MUST clear flag & emit SetPanelKeybindingRecording(false).
+    for rejected in [
+        UiToHost::SetClipboardHotKey {
+            shortcut: Some("NotAKey".into()),
+        },
+        UiToHost::SetClipboardHotKey {
+            shortcut: Some("Win".into()),
+        },
+        UiToHost::SetClipboardHotKey {
+            shortcut: Some("Alt+Space".into()),
+        },
+        UiToHost::SetClipboardHotKey {
+            shortcut: Some("Ctrl+Y".into()),
+        },
+    ] {
+        let _ = core.handle_ui_message(UiToHost::SetPanelKeybindingRecording { active: true });
+        assert!(core.panel_keybinding_recording);
+        let effs = core.handle_ui_message(rejected);
+        assert!(
+            !core.panel_keybinding_recording,
+            "rejected SetClipboardHotKey must clear panel_keybinding_recording"
+        );
+        assert!(
+            effs.iter()
+                .any(|e| matches!(e, HostEffect::SetPanelKeybindingRecording(false))),
+            "rejected SetClipboardHotKey must emit SetPanelKeybindingRecording(false) to restore paused global hotkeys: {effs:?}"
+        );
+    }
+
+    // 3. ResetAllKeybindings rejects if a restored default collides with active clipboard_hotkey.
+    let _ = core.handle_ui_message(UiToHost::SetKeybinding {
+        action_id: "panel.toggle_inline_preview".into(),
+        chord: None,
+        conflict_mode: Some("reject".into()),
+    });
+    let bind_ctrl_y = core.handle_ui_message(UiToHost::SetClipboardHotKey {
+        shortcut: Some("Ctrl+Y".into()),
+    });
+    assert!(bind_ctrl_y.iter().any(|e| matches!(
+        e,
+        HostEffect::RebindClipboardHotKey(Some(cfg)) if cfg.format_shortcut() == "Ctrl+Y"
+    )));
+
+    let blocked_reset = core.handle_ui_message(UiToHost::ResetAllKeybindings);
+    assert!(
+        blocked_reset.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::Toast { is_error: true, .. })
+        )),
+        "ResetAllKeybindings must reject when a default panel chord collides with clipboard_hotkey"
+    );
+    assert!(
+        core.settings()
+            .keybindings
+            .contains_key("panel.toggle_inline_preview"),
+        "existing non-colliding keybinding overrides must be preserved on rejected reset"
+    );
+
+    // Clearing clipboard_hotkey allows ResetAllKeybindings to succeed cleanly.
+    let _ = core.handle_ui_message(UiToHost::SetClipboardHotKey { shortcut: None });
+    let ok_reset = core.handle_ui_message(UiToHost::ResetAllKeybindings);
+    assert!(ok_reset.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::Toast {
+            is_error: false,
+            ..
+        })
+    )));
+    assert!(core.settings().keybindings.is_empty());
+}
+
+#[test]
+fn issue_93_allow_lan_http_host_core_plumbing_and_validation() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+    core.set_settings_window_visible(true);
+
+    // 1. Safe default: allow_lan_http == false, RFC 1918 AI provider is rejected.
+    assert!(!core.settings().allow_lan_http);
+    assert!(!core.settings_snapshot().allow_lan_http);
+
+    let rejected_lan = core.handle_ui_message(UiToHost::SaveAiProvider {
+        id: None,
+        name: "LAN Ollama".to_string(),
+        base_url: "http://192.168.1.50:11434/v1".to_string(),
+        model: "qwen3".to_string(),
+        api_format: Some("openai_chat".to_string()),
+        api_key: None,
+        clear_api_key: false,
+        set_active: true,
+    });
+    assert!(
+        rejected_lan.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::Toast { is_error: true, .. })
+        )),
+        "RFC 1918 HTTP provider must be rejected while allow_lan_http is false"
+    );
+    assert!(core.settings().ai_providers.is_empty());
+
+    // 2. Opt in via SetAllowLanHttp { enabled: true } -> persisted, snapshot updated, RFC 1918 accepted.
+    let enable_eff = core.handle_ui_message(UiToHost::SetAllowLanHttp { enabled: true });
+    assert!(core.settings().allow_lan_http);
+    assert!(enable_eff.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s)) if s.allow_lan_http
+    )));
+
+    let saved_lan = core.handle_ui_message(UiToHost::SaveAiProvider {
+        id: None,
+        name: "LAN Ollama".to_string(),
+        base_url: "http://192.168.1.50:11434/v1".to_string(),
+        model: "qwen3".to_string(),
+        api_format: Some("openai_chat".to_string()),
+        api_key: None,
+        clear_api_key: false,
+        set_active: true,
+    });
+    assert!(
+        saved_lan.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::Toast {
+                is_error: false,
+                ..
+            })
+        )),
+        "RFC 1918 HTTP provider must be accepted when allow_lan_http is true"
+    );
+    let agent_provider = core
+        .active_agent_provider()
+        .expect("active agent provider present");
+    assert_eq!(agent_provider.base_url, "http://192.168.1.50:11434/v1");
+    assert!(
+        agent_provider.allow_lan_http,
+        "AgentProviderConfig.allow_lan_http must reflect settings.allow_lan_http"
+    );
+
+    // 3. Public IP / metadata HTTP remain strictly rejected even when allow_lan_http is true.
+    for bad_url in [
+        "http://8.8.8.8:8000/v1",
+        "http://169.254.169.254/v1",
+        "http://0.0.0.0:11434/v1",
+        "http://example.com/v1",
+    ] {
+        let rej = core.handle_ui_message(UiToHost::SaveAiProvider {
+            id: None,
+            name: "Bad".to_string(),
+            base_url: bad_url.to_string(),
+            model: "qwen3".to_string(),
+            api_format: Some("openai_chat".to_string()),
+            api_key: None,
+            clear_api_key: false,
+            set_active: false,
+        });
+        assert!(
+            rej.iter().any(|e| matches!(
+                e,
+                HostEffect::SendToUi(HostToUi::Toast { is_error: true, .. })
+            )),
+            "must reject {bad_url} even when allow_lan_http is true"
+        );
+    }
+
+    // 4. Disabling allow_lan_http updates AgentProviderConfig immediately.
+    let _ = core.handle_ui_message(UiToHost::SetAllowLanHttp { enabled: false });
+    assert!(!core.settings().allow_lan_http);
+    assert!(!core.active_agent_provider().unwrap().allow_lan_http);
+}
+
+#[test]
+fn issue_94_double_tap_hotkey_dispatch_rebind_and_clipboard_guard() {
+    use lumen_domain::double_tap::DoubleTapModifier;
+
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+    core.set_settings_window_visible(true);
+
+    // 1. Bind all 4 double-tap modifiers via SetHotKey { double_tap: Some(...) }.
+    for (spec, expected_mod) in [
+        ("Double+Ctrl", DoubleTapModifier::Control),
+        ("Double+Alt", DoubleTapModifier::Alt),
+        ("Double+Shift", DoubleTapModifier::Shift),
+        ("Double+Win", DoubleTapModifier::Super),
+    ] {
+        let effs = core.handle_ui_message(UiToHost::SetHotKey {
+            modifiers: 0,
+            vk: 0,
+            double_tap: Some(spec.to_string()),
+        });
+        assert!(
+            effs.iter().any(|e| matches!(
+                e,
+                HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
+                    if s.hotkey_double_tap.as_deref() == Some(spec)
+                        && s.hotkey_status.as_ref().is_some_and(|st| st.shortcut == spec)
+            )),
+            "SetHotKey({spec}) must push SettingsSnapshot with hotkey_double_tap"
+        );
+        assert!(
+            effs.iter().any(|e| matches!(
+                e,
+                HostEffect::RebindHotKey(cfg)
+                    if cfg == &HotKeyConfig::from_double_tap(expected_mod) && cfg.is_double_tap()
+            )),
+            "SetHotKey({spec}) must emit RebindHotKey with double-tap config"
+        );
+    }
+
+    // 2. Invalid double-tap token is rejected without emitting RebindHotKey.
+    let bad = core.handle_ui_message(UiToHost::SetHotKey {
+        modifiers: 0,
+        vk: 0,
+        double_tap: Some("Double+Space".to_string()),
+    });
+    assert!(bad.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::Toast { is_error: true, .. })
+    )));
+    assert!(!bad.iter().any(|e| matches!(e, HostEffect::RebindHotKey(_))));
+
+    // 3. Double-tap modifier is rejected for Clipboard History global hotkey.
+    let bad_clip = core.handle_ui_message(UiToHost::SetClipboardHotKey {
+        shortcut: Some("Double+Ctrl".to_string()),
+    });
+    assert!(bad_clip.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::Toast { is_error: true, .. })
+    )));
+    assert!(core.clipboard_hotkey_config().is_none());
+
+    // 4. Switching back to standard Alt+Space clears hotkey_double_tap cleanly.
+    let back = core.handle_ui_message(UiToHost::SetHotKey {
+        modifiers: crate::hotkey::MOD_ALT,
+        vk: 0x20,
+        double_tap: None,
+    });
+    assert!(back.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
+            if s.hotkey_double_tap.is_none()
+                && s.hotkey_status.as_ref().is_some_and(|st| st.shortcut == "Alt+Space")
+    )));
+    assert_eq!(core.hotkey_config(), HotKeyConfig::default());
+}
+
+#[test]
+fn issue_93_save_ai_provider_accepts_offline_mdns_local_without_dns() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+    core.set_settings_window_visible(true);
+
+    // 1. With allow_lan_http == false, offline .local endpoint is rejected immediately.
+    let rejected_default = core.handle_ui_message(UiToHost::SaveAiProvider {
+        id: None,
+        name: "Offline NAS".to_string(),
+        base_url: "http://offline-nas-test.local:11434/v1".to_string(),
+        model: "qwen3".to_string(),
+        api_format: Some("openai_chat".to_string()),
+        api_key: None,
+        clear_api_key: false,
+        set_active: true,
+    });
+    assert!(
+        rejected_default.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::Toast { is_error: true, .. })
+        )),
+        "offline .local HTTP must be rejected when allow_lan_http is false"
+    );
+    assert!(core.settings().ai_providers.is_empty());
+
+    // 2. With allow_lan_http == true, offline .local endpoint saves cleanly without blocking DNS.
+    let _ = core.handle_ui_message(UiToHost::SetAllowLanHttp { enabled: true });
+    let saved_mdns = core.handle_ui_message(UiToHost::SaveAiProvider {
+        id: None,
+        name: "Offline NAS".to_string(),
+        base_url: "http://offline-nas-test.local:11434/v1".to_string(),
+        model: "qwen3".to_string(),
+        api_format: Some("openai_chat".to_string()),
+        api_key: None,
+        clear_api_key: false,
+        set_active: true,
+    });
+    assert!(
+        saved_mdns.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::Toast {
+                is_error: false,
+                ..
+            })
+        )),
+        "offline .local HTTP must succeed on save via syntax-only validation when allow_lan_http is true"
+    );
+    assert_eq!(
+        core.settings()
+            .active_ai_provider()
+            .map(|p| p.base_url.as_str()),
+        Some("http://offline-nas-test.local:11434/v1")
+    );
+
+    // 3. Public IP and cloud metadata HTTP remain rejected even when allow_lan_http == true.
+    for bad_url in ["http://8.8.8.8:11434/v1", "http://169.254.169.254/v1"] {
+        let rej = core.handle_ui_message(UiToHost::SaveAiProvider {
+            id: None,
+            name: "Blocked".to_string(),
+            base_url: bad_url.to_string(),
+            model: "qwen3".to_string(),
+            api_format: Some("openai_chat".to_string()),
+            api_key: None,
+            clear_api_key: false,
+            set_active: false,
+        });
+        assert!(
+            rej.iter().any(|e| matches!(
+                e,
+                HostEffect::SendToUi(HostToUi::Toast { is_error: true, .. })
+            )),
+            "{bad_url} must remain rejected even when allow_lan_http is true"
+        );
+    }
+}
+
+#[test]
 fn clipboard_shortcut_is_independent_and_keeps_target_while_filtering() {
     let temp = create_smoke_temp_dir().unwrap();
     let mut core = make_host_core(&temp.0);
     let launcher = core.hotkey_config();
-    let key = HotKeyConfig {
-        modifiers: 3,
-        vk: 0x56,
-    };
     core.handle_ui_message(UiToHost::SetClipboardHotKey {
-        modifiers: key.modifiers,
-        vk: key.vk,
+        shortcut: Some("Ctrl+Alt+V".into()),
     });
-    assert_eq!(core.settings().clipboard_hotkey, Some(key));
-    assert_eq!(core.hotkey_config(), launcher);
-    core.handle_ui_message(UiToHost::SetHotKey {
-        modifiers: key.modifiers,
-        vk: key.vk,
-    });
+    assert!(core.settings().clipboard_hotkey.is_some());
     assert_eq!(core.hotkey_config(), launcher);
     core.handle_ui_message(UiToHost::SetClipboardConfig {
         enabled: true,
@@ -5346,10 +5954,7 @@ fn clipboard_shortcut_is_independent_and_keeps_target_while_filtering() {
     });
     assert!(effects.iter().any(|effect| matches!(effect, HostEffect::PasteClipboardItem { item, target_hwnd: 123, clip_ids } if clip_ids == std::slice::from_ref(&item.id) && item.text.as_deref() == Some("abc invoice"))));
     assert!(!core.is_clipboard_panel_mode());
-    core.handle_ui_message(UiToHost::SetClipboardHotKey {
-        modifiers: 0,
-        vk: 0,
-    });
+    core.handle_ui_message(UiToHost::SetClipboardHotKey { shortcut: None });
     assert_eq!(core.settings().clipboard_hotkey, None);
 }
 
@@ -5412,6 +6017,30 @@ fn mixed_clip_paste_keeps_image_instead_of_substituting_media_path() {
             if *again == reopen && clips.len() == 2 && clips[0].kind == "image" && clips[1].text.as_deref() == Some("caption"))
         );
     }
+}
+
+#[test]
+fn multi_image_paste_routes_to_paste_mixed_not_internal_file_paths() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+    core.handle_ui_message(UiToHost::SetClipboardConfig {
+        enabled: true,
+        limit: 50,
+    });
+    let png1 = crate::clipboard::encode_png_rgba(2, 2, &[255u8; 16]).unwrap();
+    let png2 = crate::clipboard::encode_png_rgba(2, 2, &[0u8; 16]).unwrap();
+    core.record_system_clipboard_image(401, false, png1, None, None);
+    core.record_system_clipboard_image(402, false, png2, None, None);
+    core.prepare_for_instant_show(123, None);
+    core.open_clipboard_history();
+    assert_eq!(core.results.len(), 2);
+    let ids = core.results.iter().map(|row| row.id.clone()).collect();
+    let effects = core.paste_clips(ids, core.results_gen, false);
+    assert!(
+        matches!(&effects[..], [HostEffect::PasteMixed { clips, target_hwnd: 123, reopen: false }]
+            if clips.len() == 2 && clips.iter().all(|c| c.kind == "image")),
+        "selecting 2 images must route to PasteMixed, not file paths: {effects:?}"
+    );
 }
 
 #[test]

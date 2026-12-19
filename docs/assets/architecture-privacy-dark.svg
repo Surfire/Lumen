@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="560" viewBox="0 0 920 560" role="img" aria-label="Lumen Shared Rust Architecture and Four Privacy Boundaries (Dark Theme)">
+  <defs>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    </style>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="1" y="1" width="918" height="558" rx="14" fill="#0D1117" stroke="#30363D" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="32" y="42" fill="#E6EDF3" font-size="20" font-weight="700" class="sans">Lumen Shared Rust Architecture &amp; Privacy Boundaries</text>
+  <text x="32" y="64" fill="#8B949E" font-size="12" class="sans">Native OS shells over one shared Rust core — zero Electron, zero telemetry, zero silent cloud pulls</text>
+  <rect x="730" y="24" width="158" height="28" rx="14" fill="#161B22" stroke="#30363D" stroke-width="1"/>
+  <text x="809" y="42" fill="#38BDF8" font-size="12" font-weight="600" text-anchor="middle" class="mono">Zero Electron · MIT</text>
+
+  <!-- Layer 1: Native OS Shells -->
+  <!-- macOS Card -->
+  <rect x="32" y="86" width="416" height="106" rx="10" fill="#161B22" stroke="#30363D" stroke-width="1"/>
+  <rect x="48" y="98" width="236" height="22" rx="6" fill="#0D1117" stroke="#38BDF8" stroke-width="1"/>
+  <text x="166" y="113" fill="#38BDF8" font-size="11.5" font-weight="600" text-anchor="middle" class="mono">macOS 14+ (Universal arm64 + x64)</text>
+  <text x="48" y="142" fill="#E6EDF3" font-size="13" font-weight="600" class="sans">AppKit + SwiftUI Native Shell · FSEvents</text>
+  <text x="48" y="161" fill="#8B949E" font-size="11.5" class="sans">AX Quick Switch · Selection tr · Floating Previews</text>
+  <text x="48" y="179" fill="#8B949E" font-size="11" class="mono">Homebrew --no-quarantine / Universal DMG</text>
+
+  <!-- Windows Card -->
+  <rect x="472" y="86" width="416" height="106" rx="10" fill="#161B22" stroke="#30363D" stroke-width="1"/>
+  <rect x="488" y="98" width="230" height="22" rx="6" fill="#0D1117" stroke="#22C55E" stroke-width="1"/>
+  <text x="603" y="113" fill="#22C55E" font-size="11.5" font-weight="600" text-anchor="middle" class="mono">Windows 10 / 11 x64 (6.37 MB)</text>
+  <text x="488" y="142" fill="#E6EDF3" font-size="13" font-weight="600" class="sans">Win32 + WebView2 Shell · NTFS MFT &amp; USN v2</text>
+  <text x="488" y="161" fill="#8B949E" font-size="11.5" class="sans">Single-Key Win Wake · Explorer Space QuickLook</text>
+  <text x="488" y="179" fill="#8B949E" font-size="11" class="mono">Zero-UAC setup.exe / Registry-free portable.zip</text>
+
+  <!-- Connectors -->
+  <line x1="240" y1="192" x2="240" y2="218" stroke="#38BDF8" stroke-width="1.5"/>
+  <polygon points="235,212 245,212 240,220" fill="#38BDF8"/>
+  <text x="250" y="210" fill="#8B949E" font-size="11" class="mono">In-process C FFI</text>
+
+  <line x1="680" y1="192" x2="680" y2="218" stroke="#22C55E" stroke-width="1.5"/>
+  <polygon points="675,212 685,212 680,220" fill="#22C55E"/>
+  <text x="690" y="210" fill="#8B949E" font-size="11" class="mono">HostCore / Binary FFI</text>
+
+  <!-- Layer 2: Shared Rust Core -->
+  <rect x="32" y="220" width="856" height="142" rx="10" fill="#161B22" stroke="#38BDF8" stroke-width="1.2"/>
+  <text x="48" y="246" fill="#38BDF8" font-size="14" font-weight="700" class="sans">Shared Rust Core (crates/lumen-domain · lumen-net · lumen-preview · src/)</text>
+
+  <!-- Sub-block 1 -->
+  <rect x="48" y="260" width="264" height="86" rx="8" fill="#0D1117" stroke="#30363D" stroke-width="1"/>
+  <text x="62" y="282" fill="#E6EDF3" font-size="12.5" font-weight="700" class="sans">NameSoA &amp; Delta Engine</text>
+  <text x="62" y="302" fill="#8B949E" font-size="11" class="mono">mmap cache (&lt;db&gt;-names.soa)</text>
+  <text x="62" y="319" fill="#8B949E" font-size="11" class="mono">0.13-0.29 ms item_delta patch</text>
+  <text x="62" y="336" fill="#8B949E" font-size="11" class="mono">Pinyin · camelCase · s: m: filters</text>
+
+  <!-- Sub-block 2 -->
+  <rect x="328" y="260" width="264" height="86" rx="8" fill="#0D1117" stroke="#30363D" stroke-width="1"/>
+  <text x="342" y="282" fill="#E6EDF3" font-size="12.5" font-weight="700" class="sans">Hybrid RAG &amp; Fusion</text>
+  <text x="342" y="302" fill="#8B949E" font-size="11" class="mono">Unified lexical + RRF ranking</text>
+  <text x="342" y="319" fill="#8B949E" font-size="11" class="mono">CJK bigram (395x-3,399x boost)</text>
+  <text x="342" y="336" fill="#8B949E" font-size="11" class="mono">872 B/vec ANN + PDF [P.N] jump</text>
+
+  <!-- Sub-block 3 -->
+  <rect x="608" y="260" width="264" height="86" rx="8" fill="#0D1117" stroke="#30363D" stroke-width="1"/>
+  <text x="622" y="282" fill="#E6EDF3" font-size="12.5" font-weight="700" class="sans">Personal Agent 2.0 &amp; Keys</text>
+  <text x="622" y="302" fill="#8B949E" font-size="11" class="mono">Approval-first Quick Ask diffs</text>
+  <text x="622" y="319" fill="#8B949E" font-size="11" class="mono">Gemma 2 / Ollama / oMLX (local)</text>
+  <text x="622" y="336" fill="#8B949E" font-size="11" class="mono">MEMORY.md · SKILL.md · Rust MCP</text>
+
+  <!-- Layer 3: Four Hard Privacy Boundaries -->
+  <rect x="32" y="378" width="856" height="150" rx="10" fill="#161B22" stroke="#22C55E" stroke-width="1.2"/>
+  <text x="48" y="403" fill="#22C55E" font-size="14" font-weight="700" class="sans">Four Hard Privacy &amp; Trust Boundaries (Enforced in Core)</text>
+
+  <!-- Boundary 1 -->
+  <rect x="48" y="416" width="404" height="46" rx="8" fill="#0D1117" stroke="#30363D" stroke-width="1"/>
+  <text x="62" y="435" fill="#E6EDF3" font-size="12" font-weight="700" class="sans">1. Zero Telemetry &amp; Hashed Affinity</text>
+  <text x="62" y="452" fill="#8B949E" font-size="11" class="sans">No analytics; frecency saves SHA-256 hashes, never plaintext paths</text>
+
+  <!-- Boundary 2 -->
+  <rect x="468" y="416" width="404" height="46" rx="8" fill="#0D1117" stroke="#30363D" stroke-width="1"/>
+  <text x="482" y="435" fill="#E6EDF3" font-size="12" font-weight="700" class="sans">2. Zero Silent Cloud Downloads</text>
+  <text x="482" y="452" fill="#8B949E" font-size="11" class="sans">Skips iCloud SF_DATALESS &amp; OneDrive recall placeholders on scan</text>
+
+  <!-- Boundary 3 -->
+  <rect x="48" y="470" width="404" height="46" rx="8" fill="#0D1117" stroke="#30363D" stroke-width="1"/>
+  <text x="62" y="489" fill="#E6EDF3" font-size="12" font-weight="700" class="sans">3. Password &amp; Clipboard Guardrails</text>
+  <text x="62" y="506" fill="#8B949E" font-size="11" class="sans">Aborts on password fields; history off by default + RDP safe</text>
+
+  <!-- Boundary 4 -->
+  <rect x="468" y="470" width="404" height="46" rx="8" fill="#0D1117" stroke="#30363D" stroke-width="1"/>
+  <text x="482" y="489" fill="#E6EDF3" font-size="12" font-weight="700" class="sans">4. Signed Updates &amp; Redacted Logs</text>
+  <text x="482" y="506" fill="#8B949E" font-size="11" class="sans">ECDSA P-256 anti-rollback updates + stripped diagnostic export</text>
+
+  <!-- Footer -->
+  <text x="32" y="546" fill="#8B949E" font-size="11" class="mono">Private user dirs (0o700/0o600 macOS · user-only DACL Windows) · External AI only on explicit tr/ai submit</text>
+</svg>

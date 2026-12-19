@@ -17,6 +17,7 @@ struct SearchWindow: View {
     @ObservedObject var imageSearch: LauncherImageSearch
     @ObservedObject var clipboard: ClipboardManager
     let selectClipboard: (Int64) -> Void
+    let previewClipboard: (ClipboardItem) -> Void
     let deleteClipboard: () -> Void
     let activateCommand: () -> Void
     let activateExecution: () -> Void
@@ -137,7 +138,7 @@ struct SearchWindow: View {
             case (.clipboard, _):
                 ClipboardHistoryView(commands: commands, clipboard: clipboard, chinese: model.zh,
                                      select: selectClipboard, copy: activateCommand, openSettings: showSettings,
-                                     onOpenSnippets: openSnippets)
+                                     onOpenPreview: previewClipboard, onOpenSnippets: openSnippets)
             case (.window, _):
                 windowRowsView
             case (.commandCard, .inlinePreview):
@@ -366,7 +367,7 @@ struct SearchWindow: View {
                     keyHint("⌫", model.t("删除", "Delete"))
                 }
                 .buttonStyle(.borderless)
-                .disabled(commands.selectedClipIDs.isEmpty)
+                .disabled(commands.effectiveSelectedClipIDs.isEmpty)
                 Button(action: toggleContextActions) {
                     keyHint(model.keybindings.label(for: .toggleContextMenu) ?? "", model.t("操作", "Actions"))
                 }

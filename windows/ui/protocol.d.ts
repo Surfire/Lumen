@@ -107,6 +107,8 @@ export interface IndexStatusView {
   total_items: number;
   message: string | null;
   indexing_paused?: boolean;
+  battery_paused?: boolean;
+  allow_heavy_on_battery?: boolean;
   content_coverage?: Record<string, unknown> | null;
   semantic_coverage?: Record<string, unknown> | null;
   image_coverage?: Record<string, unknown> | null;
@@ -197,7 +199,8 @@ export type UiToHost =
   | { type: "set_default_file_action"; action: DefaultFileAction }
   | { type: "set_folder_alias"; alias: string; path: string }
   | { type: "remove_folder_alias"; alias: string }
-  | { type: "set_hotkey"; modifiers: number; vk: number }
+  | { type: "set_hotkey"; modifiers?: number; vk?: number; double_tap?: string | null }
+  | { type: "set_clipboard_hotkey"; shortcut?: string | null }
   | { type: "set_hotkey_recording"; active: boolean }
   | { type: "set_panel_keybinding_recording"; active: boolean }
   | { type: "set_keybinding"; action_id: string; chord?: string | null; conflict_mode?: "reject" | "replace" | "swap" | null }
@@ -223,6 +226,13 @@ export type UiToHost =
   | { type: "set_clipboard_config"; enabled: boolean; limit: number }
   | { type: "resolve_clipboard_migration"; keep_enabled: boolean; clear_history?: boolean }
   | { type: "clipboard_action"; action: string; id?: string | null }
+  | { type: "clipboard_edit_text"; id: string; text: string }
+  | { type: "clipboard_merge"; ids: string[]; separator: string; copy_after?: boolean }
+  | { type: "set_clip_delete_confirmation"; enabled: boolean }
+  | { type: "count_clips"; request_id: number; before_ms: number; kind: string }
+  | { type: "clean_clips"; before_ms: number; kind: string }
+  | { type: "paste_clips"; ids: string[]; results_gen: number; reopen?: boolean }
+  | { type: "clipboard_delete_many"; ids: string[] }
   | { type: "set_selection_enabled"; enabled: boolean }
   | { type: "set_bookmarks_enabled"; enabled: boolean }
   | { type: "set_currency_auto_refresh"; enabled: boolean }
@@ -274,6 +284,7 @@ export type UiToHost =
       gemma_mirror: string;
     }
   | { type: "test_local_openai_embedding"; url: string; model: string }
+  | { type: "set_allow_lan_http"; enabled: boolean }
   | { type: "import_offline_gemma_file" }
   | { type: "set_auto_check_updates"; enabled: boolean }
   | { type: "set_update_channel"; channel: UpdateChannel }
@@ -283,6 +294,7 @@ export type UiToHost =
   | { type: "launch_verified_update" }
   | { type: "set_explorer_quicklook_enabled"; enabled: boolean }
   | { type: "set_indexing_paused"; paused: boolean }
+  | { type: "set_allow_heavy_on_battery"; allow: boolean }
   | { type: "restart_watcher" }
   | { type: "request_content_scope_preview"; scope: IndexScopeView }
   | { type: "submit_script_argument"; script_id: string; argument: string }
@@ -346,6 +358,7 @@ export type HostToUi =
       theme_mode?: string;
       clipboard_items?: ClipboardItemView[];
       clipboard_migration_pending?: boolean;
+      skip_clip_delete_confirmation?: boolean;
       backdrop_active?: boolean;
       show_onboarding?: boolean;
       query_gen?: number;
@@ -365,6 +378,7 @@ export type HostToUi =
       results_gen?: number;
       force_query_sync?: boolean;
     }
+  | { type: "clip_count"; request_id: number; count: number }
   | { type: "inline_preview_update"; state: PreviewUiState }
   | {
       type: "floating_preview_update";

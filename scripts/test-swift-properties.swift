@@ -9,6 +9,10 @@ import SQLite3
 import SwiftUI
 import UniformTypeIdentifiers
 import WebKit
+#if LUMEN_MODULAR_BUILD
+@testable import LumenCore
+private typealias WindowAttributes = LumenCore.WindowAttributes
+#endif
 
 // MARK: - Deterministic PRNG (SplitMix64) & Property Harness
 
@@ -106,6 +110,16 @@ func propCheck(_ condition: @autoclosure () throws -> Bool, _ message: @autoclos
         throw TestFailure(message: "FAIL [seed=\(String(format: "0x%016llx", gSeed)) \(file):\(line)] \(message())")
     }
     gChecksPassed += 1
+}
+
+@inline(__always)
+func propUnwrap<T>(_ value: @autoclosure () throws -> T?, _ message: @autoclosure () -> String,
+                   file: StaticString = #file, line: UInt = #line) throws -> T {
+    guard let unwrapped = try value() else {
+        throw TestFailure(message: "FAIL [seed=\(String(format: "0x%016llx", gSeed)) \(file):\(line)] \(message())")
+    }
+    gChecksPassed += 1
+    return unwrapped
 }
 
 func makeTempDirectory(_ label: String) throws -> URL {
@@ -3332,6 +3346,836 @@ private func testDiagnosticsRingBufferAndRedactedExport() throws {
     try propCheck(baseScope.arguments.contains("--filename-filter-json"), "Explicit empty FilenameFilter must emit --filename-filter-json to clear saved rules")
 }
 
+@MainActor
+private func testClipboardEditingMergeAndBatchDelete() async throws {
+    let dir = try makeTempDirectory("clip-edit-merge")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = ClipboardStore(directory: dir, limit: 20)
+
+    let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+    let item1 = try propUnwrap(store.upsertText("first line", capturedAt: t0, bundleID: "com.apple.Notes", appName: "Notes")?.item, "insert item1")
+    let item2 = try propUnwrap(store.upsertText("second line", capturedAt: t0.addingTimeInterval(1), bundleID: "com.apple.Notes", appName: "Notes")?.item, "insert item2")
+    let item3 = try propUnwrap(store.upsertText("third line", capturedAt: t0.addingTimeInterval(2), bundleID: nil, appName: nil)?.item, "insert item3")
+    let fileClip = try propUnwrap(store.upsertFile("/tmp/nonexistent-cloud-placeholder.pdf", capturedAt: t0.addingTimeInterval(3), bundleID: "com.apple.finder", appName: "Finder")?.item, "insert fileClip")
+    let validPNG = try makeValidPNG(width: 4, height: 4)
+    let imageClip = try propUnwrap(store.upsertImage(validPNG, thumbnail: validPNG, capturedAt: t0.addingTimeInterval(4), bundleID: nil, appName: nil)?.item, "insert imageClip")
+
+    // 1. updateText edits text and preserves pinned + alias
+    _ = try store.setTemplateMetadata(id: item1.id, alias: "sig", pinned: true)
+    let edited1 = try propUnwrap(store.updateText(id: item1.id, text: "first line edited"), "updateText failed")
+    try propCheck(edited1.id == item1.id && edited1.text == "first line edited", "updateText text mismatch")
+    try propCheck(edited1.pinned && edited1.alias == "sig", "updateText must preserve pinned and alias")
+
+    // Empty/whitespace text rejected without mutating original
+    try propCheck(try store.updateText(id: item1.id, text: "   \n\t ") == nil, "updateText accepted whitespace-only text")
+    try propCheck(try store.items().first(where: { $0.id == item1.id })?.text == "first line edited", "rejected edit mutated original")
+
+    // Non-text items (file & image) strictly refused (cloud-placeholder boundary)
+    try propCheck(try store.updateText(id: fileClip.id, text: "hack") == nil, "updateText must refuse file clips")
+    try propCheck(try store.updateText(id: imageClip.id, text: "hack") == nil, "updateText must refuse image clips")
+
+    // Duplicate digest dedup: editing item2 to match item1's text merges pinned & alias cleanly without crashing
+    let deduped = try propUnwrap(store.updateText(id: item2.id, text: "first line edited"), "updateText duplicate dedup failed")
+    try propCheck(deduped.id == item2.id && deduped.text == "first line edited", "dedup updated item mismatch")
+    try propCheck(deduped.pinned && deduped.alias == "sig", "dedup must preserve pinned=A||B and alias from duplicate")
+    let afterDedup = try store.items()
+    try propCheck(!afterDedup.contains(where: { $0.id == item1.id }), "duplicate row was not removed on collision")
+    try propCheck(afterDedup.filter { $0.text == "first line edited" }.count == 1, "duplicate text rows remained")
+
+    // 2. mergeTexts preserves EXACT selection order, skips non-text, keeps originals intact
+    let item4 = try propUnwrap(store.upsertText("alpha", capturedAt: t0.addingTimeInterval(5), bundleID: nil, appName: nil)?.item, "insert alpha")
+    let item5 = try propUnwrap(store.upsertText("beta", capturedAt: t0.addingTimeInterval(6), bundleID: nil, appName: nil)?.item, "insert beta")
+    // Order is [item5, fileClip, item3, imageClip, item4] -> skips file & image, preserves beta, third line, alpha
+    let merged = try propUnwrap(store.mergeTexts(ids: [item5.id, fileClip.id, item3.id, imageClip.id, item4.id], separator: " | "), "mergeTexts failed")
+    try propCheck(merged.text == "beta | third line | alpha", "mergeTexts did not preserve exact order or separator: got \(merged.text ?? "nil")")
+    let afterMerge = try store.items()
+    try propCheck(afterMerge.contains(where: { $0.id == item5.id && $0.text == "beta" }), "mergeTexts must keep originals intact (item5)")
+    try propCheck(afterMerge.contains(where: { $0.id == item3.id && $0.text == "third line" }), "mergeTexts must keep originals intact (item3)")
+    try propCheck(afterMerge.contains(where: { $0.id == item4.id && $0.text == "alpha" }), "mergeTexts must keep originals intact (item4)")
+
+    // Requires >= 2 distinct valid text items
+    try propCheck(try store.mergeTexts(ids: [item4.id], separator: "\n") == nil, "mergeTexts accepted 1 item")
+    try propCheck(try store.mergeTexts(ids: [item4.id, item4.id], separator: "\n") == nil, "mergeTexts accepted duplicate single ID")
+    try propCheck(try store.mergeTexts(ids: [item4.id, fileClip.id, imageClip.id], separator: "\n") == nil, "mergeTexts accepted <2 text items")
+
+    // 3. removeMany deletes batch cleanly in one transaction
+    let deletedIDs = try store.removeMany(ids: [item3.id, fileClip.id, 999_999])
+    try propCheck(deletedIDs == [item3.id, fileClip.id], "removeMany returned unexpected IDs: \(deletedIDs)")
+    let afterBatchDelete = try store.items()
+    try propCheck(!afterBatchDelete.contains(where: { $0.id == item3.id || $0.id == fileClip.id }), "removeMany left deleted items behind")
+    try propCheck(afterBatchDelete.contains(where: { $0.id == item4.id && $0.text == "alpha" }), "removeMany deleted unrelated item")
+
+    // 4. ClipboardManager integration: mergeItems writes via internal pasteboard (no loop capture) + updateText + removeMany
+    let mgrDir = try makeTempDirectory("clip-mgr-edit")
+    defer { try? FileManager.default.removeItem(at: mgrDir) }
+    let suiteName = "io.github.surfire.lumen.test.clipedit.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+    let pasteboard = NSPasteboard.withUniqueName()
+    let center = NotificationCenter()
+    let manager = ClipboardManager(
+        defaults: defaults,
+        pasteboard: pasteboard,
+        directory: mgrDir,
+        automaticPolling: false,
+        sessionCenter: center,
+        isConsoleSessionActive: { true }
+    )
+    manager.setEnabled(true)
+    manager.start()
+    defer { manager.stop() }
+
+    pasteboard.clearContents()
+    pasteboard.setString("one", forType: .string)
+    _ = manager.poll()
+    pasteboard.clearContents()
+    pasteboard.setString("two", forType: .string)
+    _ = manager.poll()
+    try propCheck(manager.items.count == 2, "manager expected 2 captured items, got \(manager.items.count)")
+    let idTwo = manager.items[0].id
+    let idOne = manager.items[1].id
+
+    try propCheck(manager.updateText(id: idOne, text: "one-updated"), "manager.updateText failed")
+    try propCheck(manager.items.first(where: { $0.id == idOne })?.text == "one-updated", "manager.items did not reflect updateText")
+
+    let mergedItem = try propUnwrap(manager.mergeItems(ids: [idOne, idTwo], separator: "\n", copyMerged: true), "manager.mergeItems failed")
+    try propCheck(mergedItem.text == "one-updated\ntwo", "manager.mergeItems text mismatch")
+    try propCheck(pasteboard.string(forType: .string) == "one-updated\ntwo", "mergeItems did not copy merged text")
+    try propCheck(pasteboard.types?.contains(ClipboardManager.internalType) == true, "mergeItems must use writeInternalString")
+    // Subsequent poll must ignore our internal write and not create a duplicate
+    try propCheck(manager.poll() == nil, "poll() must not re-capture internal merged pasteboard write")
+    try propCheck(manager.items.count == 3, "internal merged write caused unexpected item count: \(manager.items.count)")
+
+    manager.removeMany(ids: [idOne, idTwo])
+    try propCheck(manager.items.map(\.id) == [mergedItem.id], "manager.removeMany did not prune deleted items cleanly")
+}
+
+@MainActor
+private func testGlobalHotKeyDistinctSignaturesAndMutualConflict() throws {
+    let primary = GlobalHotKey(signature: GlobalHotKey.defaultSignature) {}
+    let clipboard = GlobalHotKey(signature: GlobalHotKey.clipboardSignature) {}
+    defer {
+        primary.close()
+        clipboard.close()
+    }
+    try propCheck(primary.signature != clipboard.signature, "GlobalHotKey signatures must be distinct")
+
+    let keyA = HotKey(code: UInt32(kVK_F11), modifiers: UInt32(controlKey | optionKey | shiftKey), key: "F11")
+    let keyB = HotKey(code: UInt32(kVK_F12), modifiers: UInt32(controlKey | optionKey | shiftKey), key: "F12")
+
+    // Mutual conflict check: clipboard rejects primary's key, primary rejects clipboard's key
+    var clipRejectedPrimary = false
+    do {
+        try clipboard.set(keyA, conflictingHotKey: keyA, conflictingHotKeyTitle: "Global Shortcut", enforceDefaultCommaGuard: false)
+    } catch HotKeyIssue.panelConflict(let title) {
+        clipRejectedPrimary = (title == "Global Shortcut")
+    }
+    try propCheck(clipRejectedPrimary, "Clipboard hotkey must reject primary hotkey conflict")
+
+    var primaryRejectedClip = false
+    do {
+        try primary.set(keyB, conflictingHotKey: keyB, conflictingHotKeyTitle: "Clipboard Hotkey", enforceDefaultCommaGuard: false)
+    } catch HotKeyIssue.panelConflict(let title) {
+        primaryRejectedClip = (title == "Clipboard Hotkey")
+    }
+    try propCheck(primaryRejectedClip, "Primary hotkey must reject clipboard hotkey conflict")
+
+    // Registering distinct shortcuts yields distinct EventHotKeyID signatures
+    try primary.set(keyA, conflictingHotKey: keyB, conflictingHotKeyTitle: "Clipboard Hotkey", enforceDefaultCommaGuard: false)
+    try clipboard.set(keyB, conflictingHotKey: keyA, conflictingHotKeyTitle: "Global Shortcut", enforceDefaultCommaGuard: false)
+    let idA = try propUnwrap(primary.identifier, "primary EventHotKeyID missing")
+    let idB = try propUnwrap(clipboard.identifier, "clipboard EventHotKeyID missing")
+    try propCheck(idA.signature == GlobalHotKey.defaultSignature, "primary signature mismatch")
+    try propCheck(idB.signature == GlobalHotKey.clipboardSignature, "clipboard signature mismatch")
+    try propCheck(idA.signature != idB.signature, "primary and clipboard EventHotKeyID signatures collided")
+
+    // Even when both are suspended (as during Settings shortcut recording), mutual conflict still rejects
+    primary.suspend()
+    clipboard.suspend()
+    var rejectedWhileSuspended = false
+    do {
+        try clipboard.set(keyA, conflictingHotKey: keyA, conflictingHotKeyTitle: "Global Shortcut", enforceDefaultCommaGuard: false)
+    } catch HotKeyIssue.panelConflict {
+        rejectedWhileSuspended = true
+    }
+    try propCheck(rejectedWhileSuspended, "Mutual conflict must still reject while hotkeys are suspended during recording")
+    primary.resume()
+    clipboard.resume()
+
+    // Reverse conflict check: Panel Keybindings -> Clipboard HotKey + probeExternalConflicts exclusion (Defect #3)
+    let kbSuite = "io.github.surfire.lumen.test.clipkb.\(UUID().uuidString)"
+    let kbDefaults = UserDefaults(suiteName: kbSuite)!
+    defer { kbDefaults.removePersistentDomain(forName: kbSuite) }
+    let kbStore = KeybindingStore(defaults: kbDefaults, globalHotKeyLabel: "⌥␣")
+
+    if case .failure(let issue) = kbStore.set(
+        action: .toggleInlinePreview,
+        chordSpec: "Ctrl+Shift+V",
+        globalHotKeyLabel: "⌥␣",
+        clipboardHotKeyLabel: "⌃⇧V"
+    ) {
+        try propCheck(issue.code == "conflicts_with_global_hot_key" && issue.global_label == "⌃⇧V",
+                      "Unexpected issue for panel->clipboard conflict: \(issue)")
+    } else {
+        try propCheck(false, "KeybindingStore.set allowed binding panel shortcut to active clipboardHotKey")
+    }
+
+    // importOverrides must skip entries colliding with clipboardHotKeyLabel
+    _ = kbStore.importOverrides([PanelShortcutAction.copyName.rawValue: "Ctrl+Shift+V"], globalHotKeyLabel: "⌥␣", clipboardHotKeyLabel: "⌃⇧V")
+    try propCheck(!KeybindingEventCodec.chordsMatch(kbStore.canonical(for: .copyName), "⌃⇧V"),
+                  "importOverrides allowed panel shortcut colliding with clipboardHotKey")
+
+    // resetAll must not restore a default binding that collides with active clipboardHotKey
+    kbStore.resetAll(globalHotKeyLabel: "⌥␣", clipboardHotKeyLabel: "⇧⌘C")
+    try propCheck(!KeybindingEventCodec.chordsMatch(kbStore.canonical(for: .copyPath), "⇧⌘C"),
+                  "resetAll restored default Cmd+Shift+C colliding with active clipboardHotKey")
+
+    // probeExternalConflicts excludes registered clipboardHotKey
+    let probeWithClipConflict = HotKey.probeExternalConflicts(
+        candidates: [(id: "clip-probe", code: keyB.code, modifiers: keyB.modifiers)],
+        excludingGlobalHotKey: keyA,
+        excludingClipboardHotKey: nil
+    )
+    let probeExcludingClip = HotKey.probeExternalConflicts(
+        candidates: [(id: "clip-probe", code: keyB.code, modifiers: keyB.modifiers)],
+        excludingGlobalHotKey: keyA,
+        excludingClipboardHotKey: keyB
+    )
+    try propCheck(probeWithClipConflict["clip-probe"] == .occupiedGlobally,
+                  "Expected occupiedGlobally when registered clipboardHotKey is not excluded: \(probeWithClipConflict)")
+    try propCheck(probeExcludingClip["clip-probe"] == nil,
+                  "probeExternalConflicts failed to exclude registered clipboardHotKey: \(probeExcludingClip)")
+}
+
+@MainActor
+private func testAgentStoreSessionActivityIndicators() throws {
+    let dir = try makeTempDirectory("agent-indicators")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let bridge = AgentBridge(
+        agentDbPath: dir.appendingPathComponent("agent.db").path,
+        indexDbPath: dir.appendingPathComponent("index.db").path,
+        agentHomeDir: dir.path,
+        scriptsDir: dir.appendingPathComponent("scripts").path
+    )
+    let store = AgentStore(bridge: bridge, resolveProvider: { _, _ in nil })
+    defer { store.shutdown() }
+
+    try propCheck(store.runningSessionIDs.isEmpty && store.pendingApprovalSessionIDs.isEmpty, "initial indicator sets must be empty")
+
+    // Run 1 starts on existing session sess-1
+    store.registerLiveRun(runID: "run-1", sessionID: "sess-1", makeActive: true)
+    try propCheck(store.runningSessionIDs == ["sess-1"], "sess-1 should be running")
+    try propCheck(store.pendingApprovalSessionIDs.isEmpty, "pendingApprovalSessionIDs should be empty before approval")
+
+    // Run 2 starts without sessionID yet, then receives runStarted with sess-2
+    store.registerLiveRun(runID: "run-2", sessionID: nil, makeActive: false)
+    try propCheck(store.runningSessionIDs == ["sess-1"], "unnamed run must not add empty session ID")
+    store.handleWorkspaceEvent(.runStarted(runID: "run-2", sessionID: "sess-2", mode: "workspace_agent"))
+    try propCheck(store.runningSessionIDs == ["sess-1", "sess-2"], "both sess-1 and sess-2 should be running")
+
+    // Approval required on run-1
+    let approval = AgentApprovalPrompt(
+        approval_id: "appr-1",
+        run_id: "run-1",
+        session_id: "sess-1",
+        tool_call_id: "tc-1",
+        tool_name: "run_shell",
+        risk_level: "L2",
+        title: "Run command",
+        summary: "echo hi",
+        args_json: "{}",
+        diff_preview: nil,
+        command_preview: "echo hi",
+        cwd: nil,
+        requires_terminal_handoff: false,
+        timeout_secs: nil
+    )
+    store.handleWorkspaceEvent(.approvalRequired(prompt: approval))
+    try propCheck(store.pendingApprovalSessionIDs == ["sess-1"], "sess-1 must show pending approval")
+    try propCheck(store.runningSessionIDs == ["sess-1", "sess-2"], "runningSessionIDs must remain intact during approval")
+
+    // Submitting approval clears pendingApprovalSessionIDs while keeping sess-1 running
+    store.submitApproval("allow_once")
+    try propCheck(store.pendingApprovalSessionIDs.isEmpty, "submitApproval must clear pendingApprovalSessionIDs")
+    try propCheck(store.runningSessionIDs == ["sess-1", "sess-2"], "sess-1 stays running after submitApproval")
+
+    // turnDone removes sess-1 from runningSessionIDs
+    store.handleWorkspaceEvent(.turnDone(runID: "run-1", sessionID: "sess-1", answer: "done", citations: [], usage: nil, transient: nil, cancelled: false))
+    try propCheck(store.runningSessionIDs == ["sess-2"], "turnDone must clear sess-1 running badge")
+
+    // error removes sess-2 from runningSessionIDs
+    store.handleWorkspaceEvent(.error(runID: "run-2", sessionID: "sess-2", code: "err", message: "boom"))
+    try propCheck(store.runningSessionIDs.isEmpty, "error must clear sess-2 running badge")
+
+    // shutdown clears any remaining running/approval indicators
+    store.registerLiveRun(runID: "run-3", sessionID: "sess-3", makeActive: true)
+    let approval3 = AgentApprovalPrompt(
+        approval_id: "appr-3",
+        run_id: "run-3",
+        session_id: "sess-3",
+        tool_call_id: "tc-3",
+        tool_name: "write_file",
+        risk_level: "L1",
+        title: "Write file",
+        summary: "foo.txt",
+        args_json: "{}",
+        diff_preview: nil,
+        command_preview: nil,
+        cwd: nil,
+        requires_terminal_handoff: false,
+        timeout_secs: nil
+    )
+    store.handleWorkspaceEvent(.approvalRequired(prompt: approval3))
+    try propCheck(store.runningSessionIDs == ["sess-3"] && store.pendingApprovalSessionIDs == ["sess-3"], "sess-3 should be running and pending approval")
+    store.shutdown()
+    try propCheck(store.runningSessionIDs.isEmpty && store.pendingApprovalSessionIDs.isEmpty, "shutdown must clear all indicator sets")
+}
+
+@MainActor
+private func testBatteryDeferralStatusLaneAndStreamYield() async throws {
+    // 1. PowerStateMonitor.shouldDeferHeavyWork & single-session battery override + AC auto-reset
+    try propCheck(!PowerStateMonitor.shouldDeferHeavyWork(onBattery: false, lowPowerMode: false, thermalState: .nominal),
+                  "AC nominal should not defer heavy work")
+    try propCheck(!PowerStateMonitor.shouldDeferHeavyWork(onBattery: false, lowPowerMode: false, thermalState: .fair),
+                  "AC fair should not defer heavy work")
+    try propCheck(PowerStateMonitor.shouldDeferHeavyWork(onBattery: true, lowPowerMode: false, thermalState: .nominal),
+                  "Battery without override must defer heavy work")
+    try propCheck(!PowerStateMonitor.shouldDeferHeavyWork(onBattery: true, lowPowerMode: false, thermalState: .nominal, allowHeavyOnBattery: true),
+                  "Battery with override in nominal thermal must allow heavy work")
+    try propCheck(PowerStateMonitor.shouldDeferHeavyWork(onBattery: true, lowPowerMode: true, thermalState: .nominal, allowHeavyOnBattery: true),
+                  "Low Power Mode must still defer heavy work even with battery override")
+    try propCheck(PowerStateMonitor.shouldDeferHeavyWork(onBattery: true, lowPowerMode: false, thermalState: .serious, allowHeavyOnBattery: true),
+                  "Thermal serious must still defer heavy work even with battery override")
+    try propCheck(PowerStateMonitor.shouldDeferHeavyWork(onBattery: true, lowPowerMode: false, thermalState: .critical, allowHeavyOnBattery: true),
+                  "Thermal critical must still defer heavy work even with battery override")
+    try propCheck(!PowerStateMonitor.shouldDeferHeavyWork(lowPowerMode: false, thermalState: .nominal) &&
+                  PowerStateMonitor.shouldDeferHeavyWork(lowPowerMode: true, thermalState: .nominal),
+                  "2-arg compatibility overload of shouldDeferHeavyWork regressed")
+
+    let monitor = PowerStateMonitor(observeSystem: false)
+    try propCheck(!monitor.shouldDeferHeavyBackgroundWork && !monitor.isPausedForBatteryOnly && !monitor.allowHeavyWorkOnBattery,
+                  "Synthetic PowerStateMonitor should start on AC without deferral")
+    // Setting override on AC stays false (not needed on AC)
+    monitor.setAllowHeavyWorkOnBattery(true)
+    try propCheck(!monitor.allowHeavyWorkOnBattery, "allowHeavyWorkOnBattery should not arm on AC")
+
+    // Transition to battery -> paused for battery only
+    monitor.applySyntheticState(onBattery: true, lowPowerMode: false, thermalState: .nominal)
+    try propCheck(monitor.shouldDeferHeavyBackgroundWork && monitor.isPausedForBatteryOnly,
+                  "Battery nominal must report deferred and paused-for-battery-only")
+
+    // One-click session override on battery
+    monitor.setAllowHeavyWorkOnBattery(true)
+    try propCheck(monitor.allowHeavyWorkOnBattery && !monitor.shouldDeferHeavyBackgroundWork && !monitor.isPausedForBatteryOnly,
+                  "Battery override should resume heavy work")
+
+    // Low Power Mode & Thermal Serious never expose battery-only override
+    monitor.applySyntheticState(onBattery: true, lowPowerMode: true, thermalState: .nominal)
+    try propCheck(monitor.shouldDeferHeavyBackgroundWork && !monitor.isPausedForBatteryOnly,
+                  "Low Power Mode must defer and hide battery-only override")
+    monitor.applySyntheticState(onBattery: true, lowPowerMode: false, thermalState: .serious)
+    try propCheck(monitor.shouldDeferHeavyBackgroundWork && !monitor.isPausedForBatteryOnly,
+                  "Thermal serious must defer and hide battery-only override")
+
+    // Plugging back into AC auto-resets allowHeavyWorkOnBattery
+    monitor.applySyntheticState(onBattery: false, lowPowerMode: false, thermalState: .nominal)
+    try propCheck(!monitor.allowHeavyWorkOnBattery && !monitor.shouldDeferHeavyBackgroundWork,
+                  "Transition back to AC must auto-reset allowHeavyWorkOnBattery")
+    // Unplugging again must pause again without stale override
+    monitor.applySyntheticState(onBattery: true, lowPowerMode: false, thermalState: .nominal)
+    try propCheck(!monitor.allowHeavyWorkOnBattery && monitor.shouldDeferHeavyBackgroundWork && monitor.isPausedForBatteryOnly,
+                  "Subsequent battery session must defer again after AC reset")
+
+    // Verify all 3 battery i18n keys resolve across all 8 locales
+    let batteryKeys = [
+        "settings.battery.paused_notice",
+        "settings.battery.continue_button",
+        "settings.battery.continuing_notice",
+    ]
+    for loc in LumenLocale.allCases {
+        for key in batteryKeys {
+            let value = L10n.t(key, locale: loc)
+            try propCheck(!value.isEmpty && value != key, "Missing i18n key \(key) for locale \(loc.rawValue)")
+        }
+    }
+
+    // 2. CoreSearchConnection dedicated statusLane isolation from textLane & nameLane
+    let tmp = try makeTempDirectory("status-lane-and-yield")
+    defer { try? FileManager.default.removeItem(at: tmp) }
+    let missingDB = tmp.appendingPathComponent("missing.sqlite")
+    let conn = CoreSearchConnection(database: missingDB, root: tmp)
+    defer { conn.close() }
+    try propCheck(conn.statusLane !== conn.textLane && conn.statusLane !== conn.nameLane,
+                  "statusLane must be distinct from textLane and nameLane")
+    try propCheck(conn.statusLane.worker.queue.label == "lumen.core.status",
+                  "statusLane label mismatch: \(conn.statusLane.worker.queue.label)")
+    try propCheck(conn.statusLane.worker.queue.qos == .utility,
+                  "statusLane must run at .utility QoS, got \(conn.statusLane.worker.queue.qos)")
+    try propCheck(conn.textLane.worker.queue.label == "lumen.core.text" &&
+                  conn.nameLane.worker.queue.label == "lumen.core.name",
+                  "textLane/nameLane labels changed unexpectedly")
+
+    // Block textLane completely and verify status() still completes immediately on statusLane
+    let textBlocked = DispatchSemaphore(value: 0)
+    let releaseText = DispatchSemaphore(value: 0)
+    conn.textLane.worker.queue.async {
+        textBlocked.signal()
+        _ = releaseText.wait(timeout: .now() + .seconds(5))
+    }
+    try propCheck(textBlocked.wait(timeout: .now() + .seconds(2)) == .success,
+                  "textLane test blocker failed to engage")
+    var statusCompleted = false
+    var nameBusyDuringStatus = false
+    let statusReq = SearchRequest(id: 77, op: "status", include_scope: true)
+    conn.status(statusReq) { _ in
+        statusCompleted = true
+    }
+    nameBusyDuringStatus = conn.isNameBusy
+    let statusDeadline = ContinuousClock.now + .seconds(2)
+    while !statusCompleted && ContinuousClock.now < statusDeadline {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    releaseText.signal()
+    try propCheck(statusCompleted, "CoreSearchConnection.status blocked behind textLane")
+    try propCheck(!nameBusyDuringStatus, "statusLane must not mark isNameBusy")
+
+    // 3. Launcher background status refresh cadence (45s battery / 15s AC / skipped in LPM / 2s Settings)
+    try propCheck(Launcher.backgroundStatusRefreshInterval(onBattery: false, lowPowerMode: false, settingsPresented: false) == .seconds(15),
+                  "AC background status refresh cadence must be 15s")
+    try propCheck(Launcher.backgroundStatusRefreshInterval(onBattery: true, lowPowerMode: false, settingsPresented: false) == .seconds(45),
+                  "Battery background status refresh cadence must be 45s")
+    try propCheck(Launcher.backgroundStatusRefreshInterval(onBattery: false, lowPowerMode: true, settingsPresented: false) == nil,
+                  "Low Power Mode AC must skip background status refresh")
+    try propCheck(Launcher.backgroundStatusRefreshInterval(onBattery: true, lowPowerMode: true, settingsPresented: false) == nil,
+                  "Low Power Mode battery must skip background status refresh")
+    try propCheck(Launcher.backgroundStatusRefreshInterval(onBattery: true, lowPowerMode: true, settingsPresented: true) == .seconds(2),
+                  "Settings open must retain 2s status refresh")
+
+    // 4. streamEmbeddings content-yield anti-starvation (yields at batch 10 after child releases lease)
+    let dbURL = tmp.appendingPathComponent("yield.sqlite")
+    try Data("stub".utf8).write(to: dbURL)
+    let fakeBin = tmp.appendingPathComponent("fake-lumen-yield.py")
+    let yieldScript = #"""
+    #!/usr/bin/python3
+    import json, signal, sys, time
+    from pathlib import Path
+
+    tmp = Path(\#(String(reflecting: tmp.path)))
+    args = sys.argv[1:]
+    cmd = None
+    for a in args:
+        if a in ("serve", "status", "watch", "model-status", "embed", "content"):
+            cmd = a
+            break
+
+    if cmd == "serve":
+        for line in sys.stdin:
+            req = json.loads(line)
+            sys.stdout.write(json.dumps({"id": req["id"], "hits": []}) + "\n")
+            sys.stdout.flush()
+    elif cmd == "status":
+        content_done = (tmp / "content-ran").exists()
+        pending_content = 0 if content_done else (3 if (tmp / "pending-content").exists() else 0)
+        print(json.dumps({
+            "items": 10, "documents": 10,
+            "scope": {"roots": [str(tmp)], "allow": [], "deny": [], "documents": True, "content_roots": [str(tmp)]},
+            "content": {"pending": pending_content, "checked": 10 - pending_content, "total": 10},
+            "gemma": {"documents_enabled": True, "embedded_chunks": 0, "skipped_chunks": 0, "pending": True, "limited": False, "chunk_limit": 1000}
+        }), flush=True)
+    elif cmd == "watch":
+        if "--help" in args:
+            print("watch --progress --cached-start", flush=True)
+        else:
+            print(json.dumps({"event": "ready"}), flush=True)
+            signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+            while True:
+                time.sleep(0.2)
+    elif cmd == "model-status":
+        print(json.dumps({"available": True, "verified": "--verify" in args}), flush=True)
+    elif cmd == "embed":
+        lease = tmp / "writer.lease"
+        lease.write_text("held")
+        emitted = 0
+        def on_term(*_):
+            (tmp / "embed-batches").write_text(str(emitted))
+            time.sleep(0.08)
+            lease.unlink(missing_ok=True)
+            (tmp / "embed-yielded").touch()
+            sys.exit(0)
+        signal.signal(signal.SIGTERM, on_term)
+        # Mark content pending once embed starts and keep streaming batches until Launcher yields at >= 10.
+        (tmp / "pending-content").touch()
+        for i in range(1, 100):
+            emitted = i
+            print(json.dumps({"new_embeddings": 1, "skipped_chunks": 0, "has_more": True}), flush=True)
+            time.sleep(0.04)
+        while True:
+            time.sleep(0.2)
+    elif cmd == "content":
+        lease_held = (tmp / "writer.lease").exists()
+        (tmp / "content-saw-lease").write_text("held" if lease_held else "free")
+        (tmp / "content-ran").touch()
+        print(json.dumps({"processed": 3, "indexed": 3, "pending": 0, "skipped": 0}), flush=True)
+    """#
+    try Data(yieldScript.utf8).write(to: fakeBin)
+    try propCheck(chmod(fakeBin.path, 0o755) == 0, "chmod fake yield script failed")
+
+    let suite = "io.github.surfire.lumen.yield.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let eng = LauncherEngine(executable: fakeBin, database: dbURL, supportsStreamingBatches: true)
+    let launcher = Launcher(engine: eng, defaults: defaults, locale: "en")
+    defer { launcher.close() }
+    launcher.start(automaticallyIndex: false)
+    let readyDeadline = ContinuousClock.now + .seconds(3)
+    while !(launcher.canSearch && launcher.canBuildEmbeddings) && ContinuousClock.now < readyDeadline {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    try propCheck(launcher.canBuildEmbeddings, "stream-yield test launcher never became ready")
+
+    // Start streaming embeddings; while running, mark content as pending in status coverage.
+    launcher.buildEmbeddings()
+    let runDeadline = ContinuousClock.now + .seconds(3)
+    while launcher.embeddingState != .running && ContinuousClock.now < runDeadline {
+        try await Task.sleep(for: .milliseconds(15))
+    }
+    // Wait until batch 5 sets pending-content and status refreshes contentCoverage (or set settings presented so coverage refreshes on batch)
+    launcher.setSettingsPresented(true)
+    let contentRanURL = tmp.appendingPathComponent("content-ran")
+    let yieldDeadline = ContinuousClock.now + .seconds(6)
+    while !FileManager.default.fileExists(atPath: contentRanURL.path) && ContinuousClock.now < yieldDeadline {
+        try await Task.sleep(for: .milliseconds(25))
+    }
+    try propCheck(FileManager.default.fileExists(atPath: tmp.appendingPathComponent("embed-yielded").path),
+                  "streamEmbeddings did not terminate to yield for pending content")
+    try propCheck(FileManager.default.fileExists(atPath: contentRanURL.path),
+                  "streamEmbeddings yield did not launch content extraction")
+    let leaseState = (try? String(contentsOf: tmp.appendingPathComponent("content-saw-lease"), encoding: .utf8)) ?? ""
+    try propCheck(leaseState == "free",
+                  "INV-82 violation: content started before embed child released writer lease (\(leaseState))")
+    let emittedBatches = Int((try? String(contentsOf: tmp.appendingPathComponent("embed-batches"), encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") ?? 0
+    try propCheck(emittedBatches >= Launcher.streamContentYieldBatchThreshold,
+                  "streamEmbeddings yielded before threshold (\(emittedBatches) < \(Launcher.streamContentYieldBatchThreshold))")
+}
+
+// MARK: - Suite 24: Issue #93 Opt-In Private LAN HTTP Policy
+
+@MainActor
+private func testOptInLanHttpEndpointPolicy() throws {
+    // 1. Loopback URLs always accepted regardless of allowLanHttp.
+    let alwaysValidEmbedding = [
+        "http://127.0.0.1:8000/v1",
+        "http://127.0.0.1:11434",
+        "http://localhost:11434/v1",
+        "http://[::1]:8000/v1",
+        "unix:///tmp/omlx.sock",
+    ]
+    for url in alwaysValidEmbedding {
+        try propCheck(TextEmbeddingBackendConfig.isLoopbackEndpointURL(url),
+                      "isLoopbackEndpointURL rejected valid loopback URL: \(url)")
+        try propCheck(TextEmbeddingBackendConfig.isAllowedEndpointURL(url, allowLanHttp: false),
+                      "isAllowedEndpointURL(false) rejected loopback URL: \(url)")
+        try propCheck(TextEmbeddingBackendConfig.isAllowedEndpointURL(url, allowLanHttp: true),
+                      "isAllowedEndpointURL(true) rejected loopback URL: \(url)")
+    }
+
+    // 2. Private LAN (RFC 1918, IPv6 ULA, IPv4-mapped RFC 1918, mDNS *.local) rejected by default, accepted when opted in.
+    let lanOnlyValid = [
+        "http://10.0.0.5:8000/v1",
+        "http://172.16.0.1:11434",
+        "http://172.31.255.254:8000/v1",
+        "http://192.168.1.50:11434/v1",
+        "http://[fc00::1]:8000/v1",
+        "http://[fd12:3456:789a::1]:11434/v1",
+        "http://[::ffff:192.168.1.10]:8000/v1",
+        "http://ollama.local:11434/v1",
+        "http://mac-studio.local:8000",
+        "http://my-node-1.lab.local:8080/v1",
+    ]
+    for url in lanOnlyValid {
+        try propCheck(!TextEmbeddingBackendConfig.isLoopbackEndpointURL(url),
+                      "isLoopbackEndpointURL must reject LAN URL: \(url)")
+        try propCheck(!TextEmbeddingBackendConfig.isAllowedEndpointURL(url, allowLanHttp: false),
+                      "isAllowedEndpointURL(false) must reject LAN URL: \(url)")
+        try propCheck(TextEmbeddingBackendConfig.isAllowedEndpointURL(url, allowLanHttp: true),
+                      "isAllowedEndpointURL(true) must accept LAN URL: \(url)")
+    }
+
+    // 3. Public IPs, IMDS/link-local, 0.0.0.0, public domains, userinfo, query, fragment, malformed hosts ALWAYS rejected.
+    let alwaysRejected = [
+        "",
+        "https://api.openai.com/v1",
+        "https://192.168.1.50:8000/v1",
+        "http://8.8.8.8:8000/v1",
+        "http://1.1.1.1/v1",
+        "http://172.15.255.255:8000/v1",
+        "http://172.32.0.1:8000/v1",
+        "http://192.169.1.1:8000/v1",
+        "http://100.64.0.1:8000/v1",
+        "http://169.254.169.254/latest/meta-data",
+        "http://0.0.0.0:8000/v1",
+        "http://[::]:8000/v1",
+        "http://[fe80::1]:8000/v1",
+        "http://[2001:db8::1]:8000/v1",
+        "http://api.openai.com/v1",
+        "http://ollama.local.evil.com:11434/v1",
+        "http://.local:11434/v1",
+        "http://bad..local:11434/v1",
+        "http://-bad.local:11434/v1",
+        "http://bad-.local:11434/v1",
+        "http://user:pass@192.168.1.50:8000/v1",
+        "http://192.168.1.50:8000/v1?token=1",
+        "http://192.168.1.50:8000/v1#frag",
+        "http://192.168.1.50:8000/v1/../secret",
+        "http://192.168.1.50:/v1",
+        "http://192.168.1.50:0/v1",
+        "http://010.0.0.1:8000/v1",
+        "http://10.1:8000/v1",
+        "unix://relative.sock",
+        "unix:///tmp/../evil.sock",
+    ]
+    for url in alwaysRejected {
+        try propCheck(!TextEmbeddingBackendConfig.isAllowedEndpointURL(url, allowLanHttp: false),
+                      "isAllowedEndpointURL(false) accepted unsafe URL: \(url)")
+        try propCheck(!TextEmbeddingBackendConfig.isAllowedEndpointURL(url, allowLanHttp: true),
+                      "isAllowedEndpointURL(true) accepted unsafe URL: \(url)")
+    }
+
+    // 4. Cross-check Swift syntax validator against live Rust FFI `lumen_rpc_json` (`validate_local_http`).
+    let ffiParityCases: [(String, Bool)] = [
+        ("http://127.0.0.1:8000/v1", false),
+        ("http://192.168.1.50:11434/v1", false),
+        ("http://192.168.1.50:11434/v1", true),
+        ("http://[fd12:3456::1]:8000/v1", true),
+        ("http://ollama.local:11434/v1", true),
+        ("http://169.254.169.254/latest/meta-data", true),
+        ("http://0.0.0.0:8000/v1", true),
+        ("http://8.8.8.8:8000/v1", true),
+        ("http://user:pass@192.168.1.50:8000/v1", true),
+        ("http://192.168.1.50:8000/v1?q=1", true),
+    ]
+    for (idx, item) in ffiParityCases.enumerated() {
+        let reqObj: [String: Any] = [
+            "id": idx + 1,
+            "op": "validate_local_http",
+            "url": item.0,
+            "allow_lan_http": item.1,
+        ]
+        let reqData = try JSONSerialization.data(withJSONObject: reqObj)
+        let reqStr = String(data: reqData, encoding: .utf8)!
+        let replyPtr = reqStr.withCString { lumen_rpc_json(nil, $0) }
+        try propCheck(replyPtr != nil, "lumen_rpc_json(validate_local_http) returned NULL for \(item.0)")
+        defer { lumen_string_free(replyPtr) }
+        let replyData = Data(String(cString: replyPtr!).utf8)
+        let replyJSON = try JSONSerialization.jsonObject(with: replyData) as? [String: Any]
+        let resultObj = replyJSON?["result"] as? [String: Any]
+        let rustValid = resultObj?["valid"] as? Bool
+        let swiftValid = TextEmbeddingBackendConfig.isAllowedEndpointURL(item.0, allowLanHttp: item.1)
+        try propCheck(rustValid == swiftValid,
+                      "Swift/Rust validate_local_http mismatch for \(item.0) (allowLan=\(item.1)): swift=\(swiftValid), rust=\(String(describing: rustValid))")
+    }
+
+    // 5. CLI arguments & LauncherEngine propagation.
+    let lanBackend = TextEmbeddingBackendConfig(mode: .localOpenAI, baseURL: "http://192.168.1.50:11434/v1", model: "bge-m3")
+    try propCheck(!lanBackend.isValidLocalOpenAI, "default isValidLocalOpenAI must reject LAN URL")
+    try propCheck(lanBackend.openAICliArguments.isEmpty, "default openAICliArguments must be empty for LAN URL")
+    try propCheck(lanBackend.isValidLocalOpenAI(allowLanHttp: true), "LAN backend must be valid when allowLanHttp=true")
+    try propCheck(
+        lanBackend.openAICliArguments(allowLanHttp: true) == ["--openai-url", "http://192.168.1.50:11434/v1", "--openai-model", "bge-m3", "--allow-lan-http"],
+        "openAICliArguments(allowLanHttp: true) did not append --allow-lan-http"
+    )
+
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("lumen-lan-prop-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmp) }
+    let suite = "io.github.surfire.lumen.prop.lan.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+
+    let eng = LauncherEngine(executable: URL(fileURLWithPath: "/usr/bin/true"), database: tmp.appendingPathComponent("lan.sqlite"))
+    let launcher = Launcher(engine: eng, defaults: defaults, locale: "en")
+    defer { launcher.close() }
+    try propCheck(!launcher.allowLanHttp, "allowLanHttp must default to false")
+    try propCheck(!eng.allowLanHttp, "engine.allowLanHttp must default to false")
+    launcher.setAllowLanHttp(true)
+    try propCheck(launcher.allowLanHttp && eng.allowLanHttp, "setAllowLanHttp(true) did not propagate to engine")
+    try propCheck(defaults.bool(forKey: TextEmbeddingBackendConfig.allowLanHttpDefaultsKey),
+                  "allowLanHttp did not persist under \(TextEmbeddingBackendConfig.allowLanHttpDefaultsKey)")
+    eng.setTextEmbeddingBackend(lanBackend)
+    try propCheck(eng.embedArguments(stream: false).contains("--allow-lan-http"),
+                  "embedArguments missing --allow-lan-http when opted in")
+    try propCheck(eng.modelStatusArguments(verify: true).contains("--allow-lan-http"),
+                  "modelStatusArguments missing --allow-lan-http when opted in")
+    try propCheck(eng.semanticServeArguments().contains("--allow-lan-http"),
+                  "semanticServeArguments missing --allow-lan-http when opted in")
+    try propCheck(eng.diagnoseArguments(path: "/tmp/a.pdf").contains("--allow-lan-http"),
+                  "diagnoseArguments missing --allow-lan-http when opted in")
+
+    // 6. TranslationEndpoint & AgentProviderPayload.
+    try propCheck((try? TranslationEndpoint("https://api.openai.com/v1", allowLanHttp: false)) != nil,
+                  "TranslationEndpoint rejected HTTPS URL")
+    try propCheck((try? TranslationEndpoint("http://192.168.1.50:11434/v1", allowLanHttp: false)) == nil,
+                  "TranslationEndpoint(allowLanHttp: false) must reject LAN HTTP")
+    let lanEp = try TranslationEndpoint("http://192.168.1.50:11434", allowLanHttp: true)
+    try propCheck(lanEp.url.absoluteString == "http://192.168.1.50:11434/v1",
+                  "TranslationEndpoint LAN normalization failed: \(lanEp.url.absoluteString)")
+    let ulaEp = try TranslationEndpoint("http://[fd12:3456::1]:8000", allowLanHttp: true)
+    try propCheck(ulaEp.url.absoluteString == "http://[fd12:3456::1]:8000/v1",
+                  "TranslationEndpoint IPv6 ULA normalization failed: \(ulaEp.url.absoluteString)")
+    let mdnsEp = try TranslationEndpoint("http://ollama.local:11434/v1", allowLanHttp: true)
+    try propCheck(mdnsEp.url.absoluteString == "http://ollama.local:11434/v1",
+                  "TranslationEndpoint mDNS .local normalization failed: \(mdnsEp.url.absoluteString)")
+    try propCheck((try? TranslationEndpoint("http://169.254.169.254/v1", allowLanHttp: true)) == nil,
+                  "TranslationEndpoint(allowLanHttp: true) must still reject IMDS IP")
+    try propCheck((try? TranslationEndpoint("http://8.8.8.8:8000/v1", allowLanHttp: true)) == nil,
+                  "TranslationEndpoint(allowLanHttp: true) must still reject public IP")
+
+    let payload = AgentProviderPayload(
+        id: "p1", name: "LAN Ollama", base_url: "http://192.168.1.50:11434/v1",
+        model: "qwen2.5", api_key: nil, api_format: "openai_chat", allow_lan_http: true
+    )
+    let encodedPayload = try JSONEncoder().encode(payload)
+    let payloadJSON = try JSONSerialization.jsonObject(with: encodedPayload) as? [String: Any]
+    try propCheck(payloadJSON?["allow_lan_http"] as? Bool == true,
+                  "AgentProviderPayload must serialize allow_lan_http=true")
+}
+
+// MARK: - Suite 25: Issue #94 Double-Tap Modifier Hotkey & Shared Rust C FFI
+
+@MainActor
+private func testDoubleTapModifierHotKeyAndFFI() throws {
+    // 1. HotKey Codable round-trip + backward compatibility with legacy JSON lacking `doubleTap`.
+    let legacyJSON = Data(#"{"code":49,"modifiers":2048,"key":"␣"}"#.utf8)
+    let decodedLegacy = try JSONDecoder().decode(HotKey.self, from: legacyJSON)
+    try propCheck(decodedLegacy == HotKey.standard && decodedLegacy.doubleTap == nil && decodedLegacy.label == "⌥␣",
+                  "Legacy HotKey JSON failed to decode cleanly: \(decodedLegacy)")
+
+    let expectedCases: [(DoubleTapModifier, UInt8, String, UInt16, UInt16)] = [
+        (.control, UInt8(LUMEN_DT_MOD_CONTROL), "⌃⌃", 59, 62),
+        (.option, UInt8(LUMEN_DT_MOD_ALT), "⌥⌥", 58, 61),
+        (.shift, UInt8(LUMEN_DT_MOD_SHIFT), "⇧⇧", 56, 60),
+        (.command, UInt8(LUMEN_DT_MOD_SUPER), "⌘⌘", 55, 54),
+    ]
+    for (mod, expectedFFI, expectedLabel, leftCode, rightCode) in expectedCases {
+        try propCheck(mod.ffiValue == expectedFFI, "Wrong FFI value for \(mod)")
+        try propCheck(mod.label == expectedLabel, "Wrong label for \(mod)")
+        try propCheck(mod.keyCodes.contains(leftCode) && mod.keyCodes.contains(rightCode),
+                      "Missing left/right keyCodes for \(mod)")
+
+        let hk = HotKey.doubleTap(mod)
+        try propCheck(hk.doubleTap == mod && hk.label == expectedLabel && hk.code == 0 && hk.modifiers == 0,
+                      "HotKey.doubleTap(\(mod)) fields mismatch")
+        let encoded = try JSONEncoder().encode(hk)
+        let roundTripped = try JSONDecoder().decode(HotKey.self, from: encoded)
+        try propCheck(roundTripped == hk, "HotKey.doubleTap(\(mod)) Codable round-trip mismatch")
+
+        // checkSystemShortcut allows double-tap without Carbon conflict unless conflictingHotKey matches same double-tap.
+        try hk.checkSystemShortcut(panelConflictAction: .openSettings, panelConflictTitle: "Settings",
+                                   conflictingHotKey: HotKey.standard, conflictingHotKeyTitle: "Standard")
+        var sameConflictRejected = false
+        do {
+            try hk.checkSystemShortcut(panelConflictAction: nil, panelConflictTitle: nil,
+                                       conflictingHotKey: hk, conflictingHotKeyTitle: "Clipboard")
+        } catch HotKeyIssue.panelConflict(let title) where title == "Clipboard" {
+            sameConflictRejected = true
+        }
+        try propCheck(sameConflictRejected, "Identical double-tap conflict was not rejected for \(mod)")
+
+        // Standard shortcut with keyCode 0 (kVK_ANSI_A) + Cmd must NOT falsely collide with double-tap (code 0, mod 0).
+        let cmdA = HotKey(code: 0, modifiers: UInt32(cmdKey), key: "A")
+        try cmdA.checkSystemShortcut(panelConflictAction: nil, panelConflictTitle: nil,
+                                     conflictingHotKey: hk, conflictingHotKeyTitle: "DoubleTap")
+
+        // 2. Drive real Rust `lumen_double_tap_step` C FFI via DoubleTapDetector: valid double-tap (mixed L/R + CapsLock on).
+        var detector = DoubleTapDetector(modifier: mod)
+        let flag = mod.modifierFlag
+        try propCheck(!detector.handleFlagsChanged(keyCode: leftCode, modifierFlags: [flag, .capsLock], mouseButtonsDown: false, nowMs: 1_000),
+                      "Tap 1 down must not trigger for \(mod)")
+        try propCheck(!detector.handleFlagsChanged(keyCode: leftCode, modifierFlags: [.capsLock], mouseButtonsDown: false, nowMs: 1_080),
+                      "Tap 1 up must not trigger for \(mod)")
+        try propCheck(!detector.handleFlagsChanged(keyCode: rightCode, modifierFlags: [flag, .capsLock], mouseButtonsDown: false, nowMs: 1_180),
+                      "Tap 2 down must not trigger for \(mod)")
+        try propCheck(detector.handleFlagsChanged(keyCode: rightCode, modifierFlags: [.capsLock], mouseButtonsDown: false, nowMs: 1_240),
+                      "Clean double-tap failed to trigger for \(mod)")
+
+        // Triple-tap within cooldown (<250ms after t=1240) must NOT trigger.
+        try propCheck(!detector.handleFlagsChanged(keyCode: leftCode, modifierFlags: [flag], mouseButtonsDown: false, nowMs: 1_310),
+                      "Cooldown tap down must not trigger for \(mod)")
+        try propCheck(!detector.handleFlagsChanged(keyCode: leftCode, modifierFlags: [], mouseButtonsDown: false, nowMs: 1_360),
+                      "Cooldown tap up must not trigger for \(mod)")
+        try propCheck(!detector.handleFlagsChanged(keyCode: leftCode, modifierFlags: [flag], mouseButtonsDown: false, nowMs: 1_410),
+                      "Triple-tap follow-up down must not trigger during cooldown for \(mod)")
+        try propCheck(!detector.handleFlagsChanged(keyCode: leftCode, modifierFlags: [], mouseButtonsDown: false, nowMs: 1_450),
+                      "Triple-tap within cooldown wrongly triggered for \(mod)")
+
+        // Clean double-tap AFTER cooldown (>=250ms after t=1240 -> t=1600) triggers again.
+        try propCheck(!detector.handleFlagsChanged(keyCode: leftCode, modifierFlags: [flag], mouseButtonsDown: false, nowMs: 1_600),
+                      "Post-cooldown tap 1 down")
+        try propCheck(!detector.handleFlagsChanged(keyCode: leftCode, modifierFlags: [], mouseButtonsDown: false, nowMs: 1_650),
+                      "Post-cooldown tap 1 up")
+        try propCheck(!detector.handleFlagsChanged(keyCode: leftCode, modifierFlags: [flag], mouseButtonsDown: false, nowMs: 1_720),
+                      "Post-cooldown tap 2 down")
+        try propCheck(detector.handleFlagsChanged(keyCode: leftCode, modifierFlags: [], mouseButtonsDown: false, nowMs: 1_780),
+                      "Post-cooldown clean double-tap did not trigger for \(mod)")
+    }
+
+    // 3. False-trigger rejections: Ctrl+C -> Ctrl+V, Ctrl+Click, other modifier, long hold, slow gap.
+    var ctrl = DoubleTapDetector(modifier: .control)
+    // Ctrl+C then Ctrl+V
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 59, modifierFlags: [.control], mouseButtonsDown: false, nowMs: 2_000), "Ctrl+C down")
+    try propCheck(!ctrl.handleInterrupt(modifierFlags: [.control], mouseButtonsDown: false, nowMs: 2_030), "C keyDown interrupt")
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 59, modifierFlags: [], mouseButtonsDown: false, nowMs: 2_080), "Ctrl+C up")
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 59, modifierFlags: [.control], mouseButtonsDown: false, nowMs: 2_150), "Ctrl+V down")
+    try propCheck(!ctrl.handleInterrupt(modifierFlags: [.control], mouseButtonsDown: false, nowMs: 2_180), "V keyDown interrupt")
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 59, modifierFlags: [], mouseButtonsDown: false, nowMs: 2_230), "Ctrl+V must never trigger")
+
+    // Ctrl+Click
+    ctrl.reset()
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 59, modifierFlags: [.control], mouseButtonsDown: false, nowMs: 3_000), "Ctrl down")
+    try propCheck(!ctrl.handleInterrupt(modifierFlags: [.control], mouseButtonsDown: true, nowMs: 3_040), "Mouse down")
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 59, modifierFlags: [], mouseButtonsDown: false, nowMs: 3_090), "Ctrl up after click")
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 59, modifierFlags: [.control], mouseButtonsDown: false, nowMs: 3_150), "Second Ctrl down")
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 59, modifierFlags: [], mouseButtonsDown: false, nowMs: 3_200), "Ctrl+Click + Ctrl must never trigger")
+
+    // Other modifier between taps (Ctrl -> Shift -> Ctrl)
+    ctrl.reset()
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 59, modifierFlags: [.control], mouseButtonsDown: false, nowMs: 4_000), "Tap 1 down")
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 59, modifierFlags: [], mouseButtonsDown: false, nowMs: 4_050), "Tap 1 up")
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 56, modifierFlags: [.shift], mouseButtonsDown: false, nowMs: 4_090), "Shift down interrupt")
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 56, modifierFlags: [], mouseButtonsDown: false, nowMs: 4_120), "Shift up")
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 59, modifierFlags: [.control], mouseButtonsDown: false, nowMs: 4_160), "Ctrl down after shift")
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 59, modifierFlags: [], mouseButtonsDown: false, nowMs: 4_210), "Ctrl -> Shift -> Ctrl must not trigger")
+
+    // Long hold (> 300ms)
+    ctrl.reset()
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 59, modifierFlags: [.control], mouseButtonsDown: false, nowMs: 5_000), "Long hold down")
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 59, modifierFlags: [], mouseButtonsDown: false, nowMs: 5_380), "Long hold up (380ms)")
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 59, modifierFlags: [.control], mouseButtonsDown: false, nowMs: 5_440), "Tap 2 down after long hold")
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 59, modifierFlags: [], mouseButtonsDown: false, nowMs: 5_490), "Long hold + tap must not trigger")
+
+    // Slow gap (> 350ms)
+    ctrl.reset()
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 59, modifierFlags: [.control], mouseButtonsDown: false, nowMs: 6_000), "Tap 1 down")
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 59, modifierFlags: [], mouseButtonsDown: false, nowMs: 6_060), "Tap 1 up")
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 59, modifierFlags: [.control], mouseButtonsDown: false, nowMs: 6_480), "Slow tap 2 down (420ms gap)")
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 59, modifierFlags: [], mouseButtonsDown: false, nowMs: 6_530), "Slow gap must not trigger")
+
+    // 4. GlobalHotKey monitor lifecycle (set / suspend / resume / disable / close).
+    let ghk = GlobalHotKey(signature: GlobalHotKey.defaultSignature) {}
+    defer { ghk.close() }
+    try ghk.set(.doubleTap(.option))
+    try propCheck(ghk.shortcut == .doubleTap(.option), "GlobalHotKey.shortcut not set to doubleTap(.option)")
+    try propCheck(ghk.identifier == nil, "Double-tap GlobalHotKey must not expose a Carbon EventHotKeyID")
+    try propCheck(ghk.hasActiveDoubleTapMonitors, "Double-tap GlobalHotKey did not install NSEvent monitors")
+    ghk.suspend()
+    try propCheck(!ghk.hasActiveDoubleTapMonitors, "suspend() did not remove double-tap NSEvent monitors")
+    try propCheck(ghk.shortcut == .doubleTap(.option), "suspend() must preserve shortcut for resume()")
+    ghk.resume()
+    try propCheck(ghk.hasActiveDoubleTapMonitors, "resume() did not reinstall double-tap NSEvent monitors")
+    ghk.disable()
+    try propCheck(!ghk.hasActiveDoubleTapMonitors && ghk.shortcut == nil, "disable() did not tear down double-tap state")
+}
+
 // MARK: - Entry Point
 
 @main
@@ -3416,6 +4260,24 @@ struct SwiftPropertyRunner {
         }
         try runSuite("Diagnostics Ring Buffer, Redacted FFI Report & Atomic Export") {
             try testDiagnosticsRingBufferAndRedactedExport()
+        }
+        try await runAsyncSuite("ClipboardStore Edit, Merge & Batch Delete + Manager Loop Guard") {
+            try await testClipboardEditingMergeAndBatchDelete()
+        }
+        try runSuite("GlobalHotKey Distinct EventHotKeyID Signatures & Mutual Conflict Rejection") {
+            try testGlobalHotKeyDistinctSignaturesAndMutualConflict()
+        }
+        try runSuite("AgentStore Running & Pending-Approval Sidebar Indicators") {
+            try testAgentStoreSessionActivityIndicators()
+        }
+        try await runAsyncSuite("Battery-First Heavy Work Deferral, statusLane Isolation & Stream Content Yield") {
+            try await testBatteryDeferralStatusLaneAndStreamYield()
+        }
+        try runSuite("Issue #93 Opt-In Private LAN HTTP Policy & Rust FFI Parity") {
+            try testOptInLanHttpEndpointPolicy()
+        }
+        try runSuite("Issue #94 Double-Tap Modifier HotKey Codable, Rust C FFI & Lifecycle") {
+            try testDoubleTapModifierHotKeyAndFFI()
         }
 
         print("ALL SWIFT PROPERTY SUITES PASSED: suites=\(gSuitesPassed) assertions=\(gChecksPassed)")

@@ -149,6 +149,14 @@ pub(crate) fn current_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Returns the current Unix epoch timestamp in milliseconds.
+pub(crate) fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// Tracks clipboard sequence freshness, sensitive content suppression, self-writes,
 /// and anti-resurrection consumption state.
 #[derive(Clone, Debug, Default)]
@@ -664,6 +672,105 @@ impl ClipboardHistoryStore {
         }
         self.cleanup_media_for_removed(&removed);
         true
+    }
+
+    /// Updates the text content of an existing `kind == "text"` entry in place.
+    ///
+    /// Refuses non-text items (`image`, `files`) and empty/invisible text. If another text entry
+    /// already holds identical bounded text, merges its `pinned` flag and alias and removes the
+    /// duplicate entry cleanly.
+    pub fn update_text(
+        &mut self,
+        id: &str,
+        new_text: &str,
+    ) -> std::result::Result<Option<ClipboardHistoryItem>, &'static str> {
+        let Some(mut idx) = self.items.iter().position(|item| item.id == id) else {
+            return Ok(None);
+        };
+        if self.items[idx].kind != "text" {
+            return Err("only text clipboard items can be edited");
+        }
+        let Some(bounded) = bounded_non_empty_text(new_text, MAX_ITEM_TEXT_BYTES) else {
+            return Err("clipboard text cannot be empty");
+        };
+
+        let mut merged_pinned = self.items[idx].pinned;
+        let mut merged_alias = self.items[idx].alias.clone();
+        let mut scan = 0usize;
+        while scan < self.items.len() {
+            if scan != idx
+                && self.items[scan].kind == "text"
+                && self.items[scan].text.as_deref() == Some(bounded.as_str())
+            {
+                let dup = self.items.remove(scan);
+                merged_pinned = merged_pinned || dup.pinned;
+                if merged_alias.is_none() {
+                    merged_alias = dup.alias;
+                }
+                if scan < idx {
+                    idx -= 1;
+                }
+            } else {
+                scan += 1;
+            }
+        }
+
+        let item = &mut self.items[idx];
+        item.text = Some(bounded);
+        item.pinned = merged_pinned;
+        item.alias = merged_alias;
+        item.captured_at_ms = current_unix_ms();
+        Ok(Some(item.clone()))
+    }
+
+    /// Non-destructively merges 2 or more `kind == "text"` entries in the caller's exact `ids`
+    /// order using `separator`, recording the merged entry at the front of history.
+    pub fn merge_texts(&mut self, ids: &[String], separator: &str) -> Option<ClipboardHistoryItem> {
+        let mut seen = HashSet::new();
+        let mut parts = Vec::new();
+        for raw_id in ids {
+            if !seen.insert(raw_id.as_str()) {
+                continue;
+            }
+            let Some(item) = self.items.iter().find(|it| it.id == *raw_id) else {
+                continue;
+            };
+            if item.kind != "text" {
+                continue;
+            }
+            if let Some(text) = item.text.as_deref().filter(|t| !t.is_empty()) {
+                parts.push(text.to_string());
+            }
+        }
+        if parts.len() < 2 {
+            return None;
+        }
+        let merged = parts.join(separator);
+        self.record_text_with_source(&merged, current_unix_ms(), Some("Lumen".to_string()))
+    }
+
+    /// Deletes all entries whose IDs are in `ids`, cleaning up orphaned image media files,
+    /// and returns the number of entries removed.
+    pub fn delete_many(&mut self, ids: &[String]) -> usize {
+        if ids.is_empty() {
+            return 0;
+        }
+        let targets: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let mut removed = Vec::new();
+        let mut kept = Vec::with_capacity(self.items.len());
+        for item in self.items.drain(..) {
+            if targets.contains(item.id.as_str()) {
+                removed.push(item);
+            } else {
+                kept.push(item);
+            }
+        }
+        self.items = kept;
+        let count = removed.len();
+        if count > 0 {
+            self.cleanup_media_for_removed(&removed);
+        }
+        count
     }
 
     /// Removes all unpinned entries while keeping pinned entries intact.
@@ -1706,20 +1813,29 @@ impl ClipboardUpdateCoalescer {
 }
 
 #[cfg(any(windows, test))]
+const MAX_RICH_SELECTION_PNG_BYTES: usize = 32 * 1024 * 1024;
+
+#[cfg(any(windows, test))]
 fn mixed_formats(
     clips: &[ClipboardHistoryItem],
     read_png: impl Fn(&ClipboardHistoryItem) -> Result<Vec<u8>>,
 ) -> Result<(String, String)> {
     let mut fragment = String::new();
     let mut plain = Vec::new();
+    let mut total_png_bytes = 0usize;
     for (index, clip) in clips.iter().enumerate() {
         if index != 0 {
             fragment.push_str("<br>");
         }
         if clip.kind == "image" {
+            let png = read_png(clip)?;
+            total_png_bytes = total_png_bytes.saturating_add(png.len());
+            if total_png_bytes > MAX_RICH_SELECTION_PNG_BYTES {
+                anyhow::bail!("mixed clipboard selection exceeds maximum image size budget");
+            }
             fragment.push_str(&format!(
                 "<img src='data:image/png;base64,{}'>",
-                base64_encode(&read_png(clip)?)
+                base64_encode(&png)
             ));
         } else {
             let text = if clip.paths.is_empty() {
@@ -2879,6 +2995,19 @@ mod tests {
     }
 
     #[test]
+    fn mixed_clipboard_rejects_images_exceeding_byte_budget() {
+        let path = unique_temp_path("mixed-budget");
+        let mut store = ClipboardHistoryStore::load(&path, 10).unwrap();
+        let png = encode_png_rgba(2, 2, &[255u8; 16]).unwrap();
+        let img1 = store.record_image(&png, None, None, 1).unwrap();
+        let img2 = store.record_image(&png, None, None, 2).unwrap();
+        let oversized = vec![0u8; MAX_RICH_SELECTION_PNG_BYTES / 2 + 1];
+        let err = mixed_formats(&[img1, img2], |_| Ok(oversized.clone())).unwrap_err();
+        assert!(err.to_string().contains("budget"));
+        store.clear_unpinned();
+    }
+
+    #[test]
     fn record_image_dedups_and_cleans_media_files_on_all_removal_paths() {
         let path = unique_temp_path("image-media-lifecycle");
         let parent = path.parent().unwrap().to_path_buf();
@@ -3205,5 +3334,161 @@ mod tests {
         // Next external copy (seq 14) arms cleanly.
         assert!(coalescer.on_update(14));
         assert_eq!(coalescer.take_ready(14), Some(14));
+    }
+
+    #[test]
+    fn update_text_edits_in_place_dedups_with_pinned_merge_and_refuses_non_text() {
+        let dir = std::env::temp_dir().join(format!(
+            "lumen-win-clip-edit-{}",
+            ITEM_ID_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("clipboard-history.json");
+
+        let mut store = ClipboardHistoryStore::load(&path, 50).unwrap();
+        let first = store.record_text("alpha   text", 1_000).unwrap();
+        let second = store.record_text("beta target", 2_000).unwrap();
+        assert_eq!(store.toggle_pin(&first.id), Some(true));
+
+        let files_item = store
+            .record_files(vec![r"C:\docs\report.pdf".to_string()], None, 3_000)
+            .unwrap();
+        let png = encode_png_rgba(2, 2, &[255; 16]).unwrap();
+        let img_item = store.record_image(&png, None, None, 4_000).unwrap();
+
+        // Non-text items must be refused.
+        assert!(store.update_text(&files_item.id, "nope").is_err());
+        assert!(store.update_text(&img_item.id, "nope").is_err());
+
+        // Empty / invisible text must be refused.
+        assert!(store.update_text(&second.id, "   \n\t\u{200B} ").is_err());
+
+        // Missing ID returns Ok(None).
+        assert_eq!(store.update_text("missing-id", "hello"), Ok(None));
+
+        // Valid text update modifies text & computed preview in place.
+        let edited = store
+            .update_text(&second.id, "updated   line1\nline2")
+            .unwrap()
+            .expect("edited item");
+        assert_eq!(edited.id, second.id);
+        assert_eq!(edited.text.as_deref(), Some("updated   line1\nline2"));
+        assert_eq!(edited.to_view().preview, "updated line1 line2");
+        assert!(!edited.pinned);
+
+        // Editing to match another existing text item merges `pinned` and removes duplicate.
+        let merged_dup = store
+            .update_text(&second.id, "alpha   text")
+            .unwrap()
+            .expect("deduped edit");
+        assert_eq!(merged_dup.id, second.id);
+        assert!(merged_dup.pinned, "must inherit pinned=true from duplicate");
+        assert!(
+            store.get_item(&first.id).is_none(),
+            "duplicate text item must be removed"
+        );
+        assert_eq!(
+            store
+                .items
+                .iter()
+                .filter(|i| i.kind == "text" && i.text.as_deref() == Some("alpha   text"))
+                .count(),
+            1
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_texts_preserves_order_skips_non_text_and_keeps_originals() {
+        let dir = std::env::temp_dir().join(format!(
+            "lumen-win-clip-merge-{}",
+            ITEM_ID_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("clipboard-history.json");
+
+        let mut store = ClipboardHistoryStore::load(&path, 50).unwrap();
+        let a = store.record_text("first", 1_000).unwrap();
+        let b = store.record_text("second", 2_000).unwrap();
+        let c = store.record_text("third", 3_000).unwrap();
+        let f = store
+            .record_files(vec![r"C:\cloud\placeholder.docx".to_string()], None, 4_000)
+            .unwrap();
+
+        // Fewer than 2 valid text items (1 text + 1 files) returns None.
+        assert!(
+            store
+                .merge_texts(&[a.id.clone(), f.id.clone()], "\n")
+                .is_none()
+        );
+        // Duplicate of single ID returns None.
+        assert!(
+            store
+                .merge_texts(&[a.id.clone(), a.id.clone()], "\n")
+                .is_none()
+        );
+
+        // Caller order [c, f(skipped), a, b] with custom separator ", ".
+        let merged = store
+            .merge_texts(
+                &[c.id.clone(), f.id.clone(), a.id.clone(), b.id.clone()],
+                ", ",
+            )
+            .expect("merged item");
+        assert_eq!(merged.kind, "text");
+        assert_eq!(merged.text.as_deref(), Some("third, first, second"));
+        assert_eq!(store.items[0].id, merged.id);
+        // Non-destructive: all originals remain present.
+        assert!(store.get_item(&a.id).is_some());
+        assert!(store.get_item(&b.id).is_some());
+        assert!(store.get_item(&c.id).is_some());
+        assert!(store.get_item(&f.id).is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_many_removes_selected_items_and_cleans_up_image_media() {
+        let dir = std::env::temp_dir().join(format!(
+            "lumen-win-clip-delmany-{}",
+            ITEM_ID_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("clipboard-history.json");
+
+        let mut store = ClipboardHistoryStore::load(&path, 50).unwrap();
+        let t1 = store.record_text("keep me", 1_000).unwrap();
+        let t2 = store.record_text("delete me", 2_000).unwrap();
+        let png1 = encode_png_rgba(2, 2, &[10; 16]).unwrap();
+        let png2 = encode_png_rgba(2, 2, &[200; 16]).unwrap();
+        let img_del = store.record_image(&png1, None, None, 3_000).unwrap();
+        let img_keep = store.record_image(&png2, None, None, 4_000).unwrap();
+
+        let del_media = PathBuf::from(img_del.file_path.as_deref().unwrap());
+        let keep_media = PathBuf::from(img_keep.file_path.as_deref().unwrap());
+        assert!(del_media.is_file());
+        assert!(keep_media.is_file());
+
+        let removed = store.delete_many(&[
+            t2.id.clone(),
+            img_del.id.clone(),
+            "nonexistent-id".to_string(),
+        ]);
+        assert_eq!(removed, 2);
+        assert!(store.get_item(&t1.id).is_some());
+        assert!(store.get_item(&img_keep.id).is_some());
+        assert!(store.get_item(&t2.id).is_none());
+        assert!(store.get_item(&img_del.id).is_none());
+        assert!(
+            !del_media.exists(),
+            "deleted image media must be cleaned up"
+        );
+        assert!(keep_media.is_file(), "kept image media must stay intact");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

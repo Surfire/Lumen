@@ -13,6 +13,26 @@ case "$LUMEN_ARCH" in
         ;;
 esac
 
+LUMEN_CARGO_PROFILE="${LUMEN_CARGO_PROFILE:-release}"
+case "$LUMEN_CARGO_PROFILE" in
+    release)
+        CARGO_PROFILE_DIR="release"
+        CARGO_PROFILE_FLAG="--release"
+        ;;
+    ci-fast)
+        CARGO_PROFILE_DIR="ci-fast"
+        CARGO_PROFILE_FLAG="--profile ci-fast"
+        ;;
+    dev)
+        CARGO_PROFILE_DIR="debug"
+        CARGO_PROFILE_FLAG=""
+        ;;
+    *)
+        echo "Unsupported LUMEN_CARGO_PROFILE='$LUMEN_CARGO_PROFILE' (expected release, ci-fast, or dev)" >&2
+        exit 2
+        ;;
+esac
+
 rust_triple_for_arch() {
     case "$1" in
         arm64) printf '%s\n' "aarch64-apple-darwin" ;;
@@ -24,9 +44,27 @@ rust_triple_for_arch() {
 rust_dir_for_arch() {
     triple="$(rust_triple_for_arch "$1")"
     if [ "$triple" = "$HOST_RUST_TARGET" ]; then
-        printf '%s\n' "target/release"
+        printf '%s\n' "target/$CARGO_PROFILE_DIR"
     else
-        printf '%s\n' "target/$triple/release"
+        printf '%s\n' "target/$triple/$CARGO_PROFILE_DIR"
+    fi
+}
+
+has_min_macos_flag() {
+    case " $1 " in
+        *" -mmacosx-version-min="*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+effective_macos_cflags() {
+    raw_flags="$1"
+    if has_min_macos_flag "$raw_flags"; then
+        printf '%s\n' "$raw_flags"
+    elif [ -n "$raw_flags" ]; then
+        printf '%s -mmacosx-version-min=14.0\n' "$raw_flags"
+    else
+        printf '%s\n' "-mmacosx-version-min=14.0"
     fi
 }
 
@@ -35,14 +73,26 @@ build_rust_slice() {
     shift
     triple="$(rust_triple_for_arch "$slice_arch")"
     c_flags_var="CFLAGS_$(printf '%s' "$triple" | tr '-' '_')"
-    c_flags="$(printenv "CFLAGS_$triple" || printenv "$c_flags_var" || :)"
+    c_flags_dash="$(printenv "CFLAGS_$triple" || :)"
+    c_flags_under="$(printenv "$c_flags_var" || :)"
     # Match the bundled SQLite C object to the app without changing Rust host proc-macro builds.
-    if [ "$triple" = "$HOST_RUST_TARGET" ]; then
-        env "CFLAGS_$triple=$c_flags -mmacosx-version-min=14.0" "$c_flags_var=$c_flags -mmacosx-version-min=14.0" \
-            cargo build --locked --release "$@"
+    # Avoid mutating env vars when -mmacosx-version-min= is already configured by the caller.
+    # shellcheck disable=SC2086
+    if has_min_macos_flag "$c_flags_dash" || has_min_macos_flag "$c_flags_under"; then
+        if [ "$triple" = "$HOST_RUST_TARGET" ]; then
+            cargo build --locked $CARGO_PROFILE_FLAG "$@"
+        else
+            cargo build --locked $CARGO_PROFILE_FLAG --target "$triple" "$@"
+        fi
     else
-        env "CFLAGS_$triple=$c_flags -mmacosx-version-min=14.0" "$c_flags_var=$c_flags -mmacosx-version-min=14.0" \
-            cargo build --locked --release --target "$triple" "$@"
+        eff_c_flags="$(effective_macos_cflags "$c_flags_under")"
+        if [ "$triple" = "$HOST_RUST_TARGET" ]; then
+            env "$c_flags_var=$eff_c_flags" \
+                cargo build --locked $CARGO_PROFILE_FLAG "$@"
+        else
+            env "$c_flags_var=$eff_c_flags" \
+                cargo build --locked $CARGO_PROFILE_FLAG --target "$triple" "$@"
+        fi
     fi
 }
 
@@ -118,6 +168,22 @@ compile_swift_app() {
     out_bin="$3"
     # The archive supplies SQLite for Rust and Swift's SQLite3 calls. Strip unused
     # archive code and dylibs (including the SQLite3 module's system autolink).
+    if [ "$SWIFT_OPT" = "-Onone" ] && [ "${LUMEN_SMOKE:-0}" != "1" ]; then
+        core_dir="$(sh scripts/build-swift-core.sh "$slice_arch" "$SWIFT_OPT" $OPT_FLAG)"
+        # shellcheck disable=SC2086
+        xcrun swiftc "$SWIFT_OPT" -j "$(sysctl -n hw.ncpu)" -swift-version 5 \
+            -target "${slice_arch}-apple-macosx14.0" \
+            -module-cache-path "$PWD/target/SwiftModuleCache/$slice_arch" -parse-as-library \
+            -DLUMEN_MODULAR_BUILD $OPT_FLAG \
+            -I "$core_dir" -I include \
+            app/LumenApp.swift \
+            -Xlinker -force_load -Xlinker "$core_dir/libLumenCore.a" \
+            "$rust_lib" -larchive \
+            -Xlinker -dead_strip -Xlinker -dead_strip_dylibs \
+            -framework DiskArbitration -framework IOKit -framework WebKit -framework Contacts -framework EventKit \
+            -o "$out_bin"
+        return 0
+    fi
     # shellcheck disable=SC2086
     xcrun swiftc "$SWIFT_OPT" -j "$(sysctl -n hw.ncpu)" -swift-version 5 \
         -target "${slice_arch}-apple-macosx14.0" \
@@ -179,16 +245,18 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
  <key>CFBundleName</key><string>Lumen</string>
  <key>CFBundleIconFile</key><string>Lumen.icns</string>
  <key>CFBundlePackageType</key><string>APPL</string>
- <key>CFBundleShortVersionString</key><string>0.12.1-rc.4</string>
- <key>CFBundleVersion</key><string>82</string>
+ <key>CFBundleShortVersionString</key><string>0.13.0-rc.1</string>
+ <key>CFBundleVersion</key><string>84</string>
  <key>LSMinimumSystemVersion</key><string>14.0</string>
  <key>LSUIElement</key><true/>
  <key>NSAppleEventsUsageDescription</key><string>Lumen uses macOS automation only when you run a system action such as Empty Trash or Toggle Dark Mode.</string>
  <key>NSContactsUsageDescription</key><string>Lumen searches your local Contacts only after you explicitly turn on Contacts search in Settings.</string>
  <key>NSCalendarsFullAccessUsageDescription</key><string>Lumen searches your upcoming Calendar events and meeting links only after you explicitly turn on Calendar search in Settings.</string>
  <key>NSRemindersFullAccessUsageDescription</key><string>Lumen searches and lets you complete your Reminders only after you explicitly turn on Reminders search in Settings.</string>
+ <key>NSLocalNetworkUsageDescription</key><string>Lumen connects to local network AI or embedding servers only after you explicitly turn on Allow Local Network HTTP in Settings.</string>
  <key>NSAppTransportSecurity</key>
  <dict>
+  <key>NSAllowsLocalNetworking</key><true/>
   <key>NSExceptionDomains</key>
   <dict>
    <key>127.0.0.1</key><dict><key>NSExceptionAllowsInsecureHTTPLoads</key><true/></dict>

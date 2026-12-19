@@ -43,6 +43,7 @@ NON_CODE_EXACT = {
 MACOS_APP_EXACT = {
     "scripts/swift-sources.txt",
     "scripts/build-app.sh",
+    "scripts/build-swift-core.sh",
     "scripts/run-swift-properties.sh",
     "scripts/test-swift-properties.swift",
     "scripts/package-release.sh",
@@ -53,6 +54,18 @@ MACOS_APP_EXACT = {
     "scripts/smoke-translation.py",
     "scripts/smoke-updater.py",
     "scripts/smoke-install-app.py",
+    "scripts/setup-local-signing.sh",
+}
+MACOS_INTEL_EXACT = {
+    "scripts/build-app.sh",
+    "scripts/build-swift-core.sh",
+    "scripts/run-swift-properties.sh",
+}
+MACOS_PACKAGING_EXACT = {
+    "scripts/build-app.sh",
+    "scripts/build-swift-core.sh",
+    "scripts/package-release.sh",
+    "scripts/install-app.py",
     "scripts/setup-local-signing.sh",
 }
 WINDOWS_ONLY_EXACT = {
@@ -85,21 +98,42 @@ def gh_api_json(endpoint: str, token: str) -> object:
         return json.loads(resp.read().decode("utf-8"))
 
 
-def classify_files(paths: list[str]) -> dict[str, str]:
+def normalize_repo_path(raw: str) -> str:
+    p = raw.replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    return p.lstrip("/")
+
+
+def _all_scope_flags(value: bool = True) -> dict[str, str]:
+    flag = "true" if value else "false"
+    return {
+        "run_macos_rust": flag,
+        "run_macos_app": flag,
+        "run_macos_intel": flag,
+        "run_macos_packaging": flag,
+        "run_macos_universal": flag,
+        "run_win_root": flag,
+        "run_win_app": flag,
+    }
+
+
+def classify_files(paths: list[str], *, force_intel: bool = False) -> dict[str, str]:
     if not paths:
-        return {
-            "run_macos_rust": "true",
-            "run_macos_app": "true",
-            "run_win_root": "true",
-            "run_win_app": "true",
-        }
+        return _all_scope_flags(True)
 
     shared_core = False
     has_macos_app = False
+    has_macos_intel = False
+    has_macos_packaging = False
     has_windows = False
 
     for raw in paths:
-        p = raw.replace("\\", "/").lstrip("./")
+        p = normalize_repo_path(raw)
+        if p in MACOS_INTEL_EXACT:
+            has_macos_intel = True
+        if p in MACOS_PACKAGING_EXACT:
+            has_macos_packaging = True
         if p.endswith(".md") or p.startswith(NON_CODE_PREFIXES) or p in NON_CODE_EXACT:
             continue
         if p.startswith("app/") or p in MACOS_APP_EXACT:
@@ -109,23 +143,24 @@ def classify_files(paths: list[str]) -> dict[str, str]:
             has_windows = True
             continue
         shared_core = True
-        break
+
+    run_macos_intel = has_macos_intel or force_intel
+    run_macos_packaging = has_macos_packaging or force_intel
+    run_macos_universal = has_macos_packaging or force_intel
 
     return {
         "run_macos_rust": "true" if shared_core else "false",
-        "run_macos_app": "true" if (shared_core or has_macos_app) else "false",
+        "run_macos_app": "true" if (shared_core or has_macos_app or force_intel) else "false",
+        "run_macos_intel": "true" if run_macos_intel else "false",
+        "run_macos_packaging": "true" if run_macos_packaging else "false",
+        "run_macos_universal": "true" if run_macos_universal else "false",
         "run_win_root": "true" if shared_core else "false",
         "run_win_app": "true" if (shared_core or has_windows) else "false",
     }
 
 
 def cmd_ci_scope(args: argparse.Namespace) -> int:
-    default_all = {
-        "run_macos_rust": "true",
-        "run_macos_app": "true",
-        "run_win_root": "true",
-        "run_win_app": "true",
-    }
+    default_all = _all_scope_flags(True)
     if not args.pr:
         print("Non-PR event; running full verification suite.", file=sys.stderr)
         write_outputs(args.github_output, default_all)
@@ -161,8 +196,9 @@ def cmd_ci_scope(args: argparse.Namespace) -> int:
         write_outputs(args.github_output, default_all)
         return 0
 
-    result = classify_files(files)
-    print(f"PR #{args.pr} changed {len(files)} file(s): {result}", file=sys.stderr)
+    force_intel = str(args.force_intel).lower() in ("1", "true", "yes")
+    result = classify_files(files, force_intel=force_intel)
+    print(f"PR #{args.pr} changed {len(files)} file(s) (force_intel={force_intel}): {result}", file=sys.stderr)
     write_outputs(args.github_output, result)
     return 0
 
@@ -270,6 +306,7 @@ def main() -> int:
     p_scope = sub.add_parser("ci-scope")
     p_scope.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))
     p_scope.add_argument("--pr", default="")
+    p_scope.add_argument("--force-intel", default="false")
     p_scope.add_argument("--github-output", default=os.environ.get("GITHUB_OUTPUT"))
 
     p_rel = sub.add_parser("verify-release-ci")

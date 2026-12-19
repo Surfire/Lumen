@@ -113,6 +113,16 @@ final class TranslationPanelModel: ObservableObject {
     private let client: TranslationClient
     private var work: Task<Void, Never>?
     private var generation = 0
+    private var allowLanHttpOverride: Bool?
+
+    var allowLanHttp: Bool {
+        allowLanHttpOverride ?? LocalHttpEndpointPolicy.loadAllowLanHttp(from: defaults)
+    }
+
+    func syncAllowLanHttp(_ allow: Bool? = nil) {
+        allowLanHttpOverride = allow
+        objectWillChange.send()
+    }
 
     init(defaults: UserDefaults? = .standard, client: TranslationClient = .init()) {
         self.defaults = defaults
@@ -148,33 +158,34 @@ final class TranslationPanelModel: ObservableObject {
             if !trimmed.isEmpty { chosen.model = trimmed }
         }
         guard TranslationClient.isValidModel(chosen.model),
-              let endpoint = try? TranslationEndpoint(chosen.endpoint) else { return nil }
+              let endpoint = try? TranslationEndpoint(chosen.endpoint, allowLanHttp: allowLanHttp) else { return nil }
         let key = try? client.secrets.key(provider: chosen.id, endpoint: endpoint)
         return (chosen, endpoint.url.absoluteString, key)
     }
 
     func fetchAvailableModels(providerID: UUID) async -> [String] {
         guard let target = providers.first(where: { $0.id == providerID }) else { return [] }
-        return (try? await client.models(target)) ?? []
+        return (try? await client.models(target, allowLanHttp: allowLanHttp)) ?? []
     }
 
     func answerWithSavedProvider(groundedContext: String? = nil) -> StreamingAnswer? {
+        let allowLan = allowLanHttp
         guard let provider, TranslationClient.isValidModel(provider.model),
-              (try? TranslationEndpoint(provider.endpoint)) != nil else { return nil }
+              (try? TranslationEndpoint(provider.endpoint, allowLanHttp: allowLan)) != nil else { return nil }
         return { [client] question, onDelta in
-            try await client.answer(question, groundedContext: groundedContext, provider: provider, onDelta: onDelta)
+            try await client.answer(question, groundedContext: groundedContext, provider: provider, allowLanHttp: allowLan, onDelta: onDelta)
         }
     }
 
     var availableModels: [String] {
-        guard let endpoint = try? TranslationEndpoint(draft.endpoint), endpoint == discoveredEndpoint else { return [] }
+        guard let endpoint = try? TranslationEndpoint(draft.endpoint, allowLanHttp: allowLanHttp), endpoint == discoveredEndpoint else { return [] }
         return discovered
     }
 
     var canTranslate: Bool {
         guard activity == nil, let command, command.unsupportedLanguage == nil, let provider else { return false }
         return TranslationClient.isValidInput(command.text) && TranslationClient.isValidModel(provider.model)
-            && (try? TranslationEndpoint(provider.endpoint)) != nil
+            && (try? TranslationEndpoint(provider.endpoint, allowLanHttp: allowLanHttp)) != nil
     }
 
     func choose(_ id: UUID) {
@@ -208,7 +219,7 @@ final class TranslationPanelModel: ObservableObject {
                 throw TranslationFailure.invalidProvider
             }
             proposed.name = name
-            let endpoint = try TranslationEndpoint(proposed.endpoint)
+            let endpoint = try TranslationEndpoint(proposed.endpoint, allowLanHttp: allowLanHttp)
             proposed.endpoint = endpoint.url.absoluteString
             proposed.model = proposed.model.trimmingCharacters(in: .whitespacesAndNewlines)
             guard proposed.model.isEmpty || TranslationClient.isValidModel(proposed.model)
@@ -254,7 +265,7 @@ final class TranslationPanelModel: ObservableObject {
     var canRemoveKey: Bool {
         guard activity == nil,
               let provider = providers.first(where: { $0.id == draft.id }),
-              let endpoint = try? TranslationEndpoint(draft.endpoint) else { return false }
+              let endpoint = try? TranslationEndpoint(draft.endpoint, allowLanHttp: allowLanHttp) else { return false }
         return endpoint.url.absoluteString == provider.endpoint
     }
 
@@ -271,13 +282,14 @@ final class TranslationPanelModel: ObservableObject {
         guard activity == nil else { return }
         let provider = draft
         let testKey = keyInput.isEmpty ? nil : keyInput
+        let allowLan = allowLanHttp
         discoveredEndpoint = nil
         discovered = []
         start(listModels ? .listing : .testing) { [client] model in
-            let models = try await client.models(provider, testKey: testKey)
+            let models = try await client.models(provider, testKey: testKey, allowLanHttp: allowLan)
             try Task.checkCancellation()
             if listModels {
-                model.discoveredEndpoint = try TranslationEndpoint(provider.endpoint)
+                model.discoveredEndpoint = try TranslationEndpoint(provider.endpoint, allowLanHttp: allowLan)
                 model.discovered = models
                 model.status = .models(models.count)
             } else {
@@ -288,11 +300,12 @@ final class TranslationPanelModel: ObservableObject {
 
     func translate() {
         guard canTranslate, let command, let provider else { return }
+        let allowLan = allowLanHttp
         output = ""
         copied = false
         start(.translating) { [client] model in
             let result = try await client.translate(command.text, source: command.source, target: command.target,
-                                                    provider: provider) { [weak model] delta in
+                                                    provider: provider, allowLanHttp: allowLan) { [weak model] delta in
                 guard !Task.isCancelled, let model, model.command == command else { return }
                 model.output += delta
             }

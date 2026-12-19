@@ -106,6 +106,8 @@ final class IndexStatusState: ObservableObject {
     @Published var embeddingState = EmbeddingState.idle
     @Published var embeddingPaused = false
     @Published var powerDeferred = false
+    @Published var isPausedForBatteryOnly = false
+    @Published var allowHeavyWorkOnBattery = false
     @Published var embeddingBatch: EmbeddingBatch?
     @Published var embeddingNotice: LauncherNotice?
     @Published var fileDiagnosis = FileDiagnosisState.idle
@@ -186,9 +188,9 @@ final class Launcher: ObservableObject {
     @Published private(set) var searchNotice: LauncherNotice?
     @Published private(set) var canSearchFlag = false
     @Published var hotKey: HotKey?
-    @Published var clipboardHotKey: HotKey?
-    @Published var clipboardShortcutIssue: HotKeyIssue?
     @Published var hotKeyIssue: HotKeyIssue?
+    @Published var clipboardHotKey: HotKey?
+    @Published var clipboardHotKeyIssue: HotKeyIssue?
     let localeState: LumenLocaleState
     @Published var language: String {
         didSet {
@@ -218,6 +220,7 @@ final class Launcher: ObservableObject {
     @Published var appearanceMode: AppearanceMode
     @Published var fileDefaultAction: FileDefaultAction
     @Published var textEmbeddingBackend: TextEmbeddingBackendConfig
+    @Published var allowLanHttp: Bool
     @Published var showRecentFiles: Bool {
         didSet {
             guard showRecentFiles != oldValue else { return }
@@ -266,10 +269,13 @@ final class Launcher: ObservableObject {
     var shouldDeferEmbeddingsToImages: (() -> Bool)?
     var maxEmbeddingBatchesPerTurn: (() -> Int?)?
     var onEmbeddingsTurnCompleted: (() -> Void)?
+    var onSetAllowHeavyWorkOnBattery: ((Bool) -> Void)?
     var isEmbeddingIndexingPaused: Bool {
         defaults.map { $0.bool(forKey: "gemmaIndexingPaused") } ?? indexStatus.embeddingPaused
     }
     var isPowerDeferred: Bool { indexStatus.powerDeferred }
+    var isPausedForBatteryOnly: Bool { indexStatus.isPausedForBatteryOnly }
+    var allowHeavyWorkOnBattery: Bool { indexStatus.allowHeavyWorkOnBattery }
     var indexPhase: IndexPhase { indexStatus.indexPhase }
     var indexWork: IndexWork? { indexStatus.indexWork }
     var indexReport: IndexReport? { indexStatus.indexReport }
@@ -304,6 +310,7 @@ final class Launcher: ObservableObject {
     private var stalledContentPending: Int?
     private var stalledContentAt: ContinuousClock.Instant?
     private var isOnBattery = false
+    private var isLowPowerMode = false
     private var lastBackgroundCoverageRefresh: ContinuousClock.Instant?
     private let engine: LauncherEngine
     private let defaults: UserDefaults?
@@ -574,7 +581,7 @@ final class Launcher: ObservableObject {
     var relatedExcerptsLabel: String { t("相关原文", "Related Excerpts") }
     var canBuildEmbeddings: Bool {
         canSearch && !scopePending && !contentRunning && indexWork == nil && localModelState != .checking && embeddingState != .verifying &&
-            (textEmbeddingBackend.mode == .builtin || textEmbeddingBackend.isValidLocalOpenAI) &&
+            (textEmbeddingBackend.mode == .builtin || textEmbeddingBackend.isValidLocalOpenAI(allowLanHttp: allowLanHttp)) &&
             gemmaCoverage?.documents_enabled == true && gemmaCoverage?.pending == true && gemmaCoverage?.limited == false
     }
 
@@ -601,8 +608,11 @@ final class Launcher: ObservableObject {
         self.personalDataStore = personalDataStore ?? PersonalDataStore(defaults: storeDefaults)
         self.definitionLookup = definitionLookup ?? { LauncherSystemActions.dictionaryDefinition($0) }
         let loadedBackend = TextEmbeddingBackendConfig.load(from: defaults)
+        let loadedAllowLanHttp = TextEmbeddingBackendConfig.loadAllowLanHttp(from: defaults)
         self.textEmbeddingBackend = loadedBackend
+        self.allowLanHttp = loadedAllowLanHttp
         engine.setTextEmbeddingBackend(loadedBackend)
+        engine.setAllowLanHttp(loadedAllowLanHttp)
         let frecency = LauncherFrecency(defaults: defaults)
         self.frecency = frecency
         shortcuts = ShortcutLibrary(defaults: defaults)
@@ -706,7 +716,7 @@ final class Launcher: ObservableObject {
                 if let report = self.report(from: response) {
                     self.publish(report)
                     self.acceptCoverage(from: report, includeGemma: self.textEmbeddingBackend.mode == .builtin)
-                    if self.textEmbeddingBackend.isValidLocalOpenAI {
+                    if self.textEmbeddingBackend.isValidLocalOpenAI(allowLanHttp: self.allowLanHttp) {
                         self.refreshCoverage()
                     }
                 } else {
@@ -1582,7 +1592,7 @@ final class Launcher: ObservableObject {
 
     private func relatedSearchKind(directCount: Int) -> RelatedSearchKind? {
         guard !scopePending, activeScopedDirectory == nil, activeAliasFolder == nil else { return nil }
-        let textBackendConfigured = textEmbeddingBackend.mode == .builtin || textEmbeddingBackend.isValidLocalOpenAI
+        let textBackendConfigured = textEmbeddingBackend.mode == .builtin || textEmbeddingBackend.isValidLocalOpenAI(allowLanHttp: allowLanHttp)
         let textReady = textEmbeddingBackend.mode == .builtin || canUseLocalTextModel
         if textBackendConfigured && textReady && gemmaCoverage?.hasResults == true &&
             Self.qualifiesForRelatedExcerpts(query, directCount: directCount) {
@@ -1725,14 +1735,35 @@ final class Launcher: ObservableObject {
         refreshCoverage()
     }
 
+    func setAllowLanHttp(_ allow: Bool) {
+        guard allowLanHttp != allow else { return }
+        allowLanHttp = allow
+        TextEmbeddingBackendConfig.saveAllowLanHttp(allow, to: defaults)
+        engine.setAllowLanHttp(allow)
+        if textEmbeddingBackend.mode == .localOpenAI {
+            cancelModelCheck()
+            if modelInspection?.isRunning == true {
+                modelInspection?.terminate()
+                modelInspection = nil
+            }
+            indexStatus.set(\.localModelState, to: .unchecked)
+            verifyLocalModel()
+            refreshCoverage()
+        }
+    }
+
     func fetchOpenAIEmbeddingModels(url: String) async -> Result<[String], SearchFailure> {
         let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard isLoopbackEndpointURL(trimmedURL) else {
-            return .failure(SearchFailure(t("仅支持本机回环地址。", "Only loopback addresses are supported.")))
+        guard TextEmbeddingBackendConfig.isAllowedEndpointURL(trimmedURL, allowLanHttp: allowLanHttp) else {
+            let message = allowLanHttp
+                ? t("仅支持本机回环、私有局域网 HTTP 或 unix:// 地址。", "Only loopback, private LAN HTTP, or unix:// addresses are supported.")
+                : t("仅支持本机回环地址。", "Only loopback addresses are supported.")
+            return .failure(SearchFailure(message))
         }
         struct ModelsReply: Decodable { let models: [String] }
+        let allowLan = allowLanHttp
         return await withCheckedContinuation { continuation in
-            _ = engine.fetchOpenAIModels(url: trimmedURL) { [weak self] response in
+            _ = engine.fetchOpenAIModels(url: trimmedURL, allowLanHttp: allowLan) { [weak self] response in
                 if response.succeeded, let decoded = try? JSONDecoder().decode(ModelsReply.self, from: response.output) {
                     continuation.resume(returning: .success(decoded.models))
                 } else {
@@ -1749,11 +1780,15 @@ final class Launcher: ObservableObject {
         let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedModel = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
         let probeConfig = TextEmbeddingBackendConfig(mode: .localOpenAI, baseURL: trimmedURL, model: trimmedModel)
-        guard probeConfig.isValidLocalOpenAI else {
-            return .failure(SearchFailure(t("请填写有效的本机回环地址和模型 ID。", "Enter a valid loopback endpoint URL and model ID.")))
+        let allowLan = allowLanHttp
+        guard probeConfig.isValidLocalOpenAI(allowLanHttp: allowLan) else {
+            let message = allowLan
+                ? t("请填写有效的本机或局域网 HTTP 端点地址和模型 ID。", "Enter a valid loopback or private LAN endpoint URL and model ID.")
+                : t("请填写有效的本机回环地址和模型 ID。", "Enter a valid loopback endpoint URL and model ID.")
+            return .failure(SearchFailure(message))
         }
         return await withCheckedContinuation { continuation in
-            _ = engine.run(["model-status"] + probeConfig.openAICliArguments + ["--verify"], priority: .userInitiated) { [weak self] response in
+            _ = engine.run(["model-status"] + probeConfig.openAICliArguments(allowLanHttp: allowLan) + ["--verify"], priority: .userInitiated) { [weak self] response in
                 if let status = try? JSONDecoder().decode(LocalModelStatus.self, from: response.output) {
                     continuation.resume(returning: .success(status))
                 } else {
@@ -1767,7 +1802,7 @@ final class Launcher: ObservableObject {
     }
 
     private func inspectLocalResources() {
-        if textEmbeddingBackend.mode == .localOpenAI && !textEmbeddingBackend.isValidLocalOpenAI {
+        if textEmbeddingBackend.mode == .localOpenAI && !textEmbeddingBackend.isValidLocalOpenAI(allowLanHttp: allowLanHttp) {
             indexStatus.set(\.localModelState, to: .unavailable(.verification))
             if relatedSearchInFlightKind != .imageOnly {
                 set(\.semanticBusy, to: false)
@@ -1794,7 +1829,7 @@ final class Launcher: ObservableObject {
 
     func verifyLocalModel(then complete: ((Bool) -> Void)? = nil) {
         guard localModelState != .checking else { return }
-        if textEmbeddingBackend.mode == .localOpenAI && !textEmbeddingBackend.isValidLocalOpenAI {
+        if textEmbeddingBackend.mode == .localOpenAI && !textEmbeddingBackend.isValidLocalOpenAI(allowLanHttp: allowLanHttp) {
             indexStatus.set(\.localModelState, to: .unavailable(.verification))
             handleTextModelVerificationFailure()
             complete?(false)
@@ -2151,8 +2186,33 @@ final class Launcher: ObservableObject {
         refreshCoverage(after: .milliseconds(100))
     }
 
-    func applyPowerState(onBattery: Bool, deferHeavyWork: Bool) {
+    static let streamContentYieldBatchThreshold = 10
+
+    static func backgroundStatusRefreshInterval(
+        onBattery: Bool,
+        lowPowerMode: Bool,
+        settingsPresented: Bool
+    ) -> Duration? {
+        if settingsPresented { return .seconds(2) }
+        if lowPowerMode { return nil }
+        return onBattery ? .seconds(45) : .seconds(15)
+    }
+
+    func setAllowHeavyWorkOnBattery(_ allow: Bool) {
+        onSetAllowHeavyWorkOnBattery?(allow)
+    }
+
+    func applyPowerState(
+        onBattery: Bool,
+        lowPowerMode: Bool = false,
+        deferHeavyWork: Bool,
+        pausedForBatteryOnly: Bool = false,
+        allowHeavyWorkOnBattery: Bool = false
+    ) {
         isOnBattery = onBattery
+        isLowPowerMode = lowPowerMode
+        indexStatus.set(\.isPausedForBatteryOnly, to: pausedForBatteryOnly)
+        indexStatus.set(\.allowHeavyWorkOnBattery, to: allowHeavyWorkOnBattery)
         guard indexStatus.powerDeferred != deferHeavyWork else { return }
         indexStatus.set(\.powerDeferred, to: deferHeavyWork)
         if deferHeavyWork {
@@ -2294,9 +2354,10 @@ final class Launcher: ObservableObject {
         var batchesSeen = 0
         var noProgress = false
         var turnRollover = false
+        var contentYield = false
         writer = engine.run(arguments, onLine: { [weak self] line in
             guard let self, !self.closed, self.embeddingStreamGeneration == generation,
-                  !turnRollover,
+                  !turnRollover, !contentYield,
                   let batch = try? JSONDecoder().decode(EmbeddingBatch.self, from: line) else { return }
             lastBatch = batch
             batchesSeen += 1
@@ -2309,6 +2370,11 @@ final class Launcher: ObservableObject {
                 return
             }
             if self.embeddingState == .running {
+                if batchesSeen >= Self.streamContentYieldBatchThreshold && self.contentNeedsBatch {
+                    contentYield = true
+                    self.writer?.terminate()
+                    return
+                }
                 if let maxBatches, batchesSeen >= maxBatches, batch.has_more {
                     turnRollover = true
                     self.writer?.terminate()
@@ -2328,6 +2394,10 @@ final class Launcher: ObservableObject {
             self.writer = nil
             if noProgress || self.embeddingState == .pausing {
                 self.finishEmbeddings(.paused)
+            } else if contentYield {
+                self.automaticBuildAttempted = false
+                self.finishEmbeddings(.idle)
+                self.startContentIfReady()
             } else if turnRollover {
                 self.automaticBuildAttempted = false
                 self.finishEmbeddings(.idle)
@@ -2577,8 +2647,12 @@ final class Launcher: ObservableObject {
             } ?? .zero
             lastSettingsCoverageRefresh = .now
             refreshCoverage(after: max(.milliseconds(400), remaining))
-        } else if setupIncomplete {
-            let minGap: Duration = isOnBattery ? .seconds(5) : .seconds(2)
+        } else if setupIncomplete,
+                  let minGap = Self.backgroundStatusRefreshInterval(
+                      onBattery: isOnBattery,
+                      lowPowerMode: isLowPowerMode,
+                      settingsPresented: false
+                  ) {
             let remaining = lastBackgroundCoverageRefresh.map {
                 let elapsed = $0.duration(to: .now)
                 return elapsed >= minGap ? Duration.zero : (minGap - elapsed)

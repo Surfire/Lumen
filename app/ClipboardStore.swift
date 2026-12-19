@@ -646,6 +646,7 @@ final class ClipboardStore: @unchecked Sendable {
     enum Kind: Sendable { case image, text, file, all }
 
     func notePasted(ids: Set<Int64>, at date: Date) throws {
+        guard !ids.isEmpty else { return }
         try lock.withLock {
             guard let db = try databaseLocked() else { return }
             try transaction(db) {
@@ -892,13 +893,164 @@ final class ClipboardStore: @unchecked Sendable {
         }
     }
 
-    func remove(ids: Set<Int64>) throws {
-        try lock.withLock {
-            guard let db = try databaseLocked() else { return }
-            try transaction(db) {
-                for id in ids { try updateLocked(id, "DELETE FROM clips WHERE id = ?") }
+    func updateText(id: Int64, text: String) throws -> ClipboardItem? {
+        try updateTextReturningEvicted(id: id, text: text)?.item
+    }
+
+    func updateTextReturningEvicted(id: Int64, text: String) throws -> UpsertResult? {
+        guard let bounded = Self.boundedText(text) else { return nil }
+        let digest = Self.contentDigest(domainByte: 0, bytes: Data(bounded.utf8))
+        return try lock.withLock {
+            guard let db = try databaseLocked() else { return nil }
+            return try transaction(db) {
+                let existing = try statement(db, """
+                    SELECT text, captured, bundle_id, app_name, pinned, alias
+                    FROM clips
+                    WHERE id = ?1 AND file_path IS NULL AND text IS NOT NULL
+                    """) { row -> (capturedAt: Date, bundleID: String?, appName: String?, pinned: Bool, alias: String?)? in
+                    try requireOK(sqlite3_bind_int64(row, 1, id))
+                    guard try next(row), self.text(row, 0) != nil else { return nil }
+                    return (Date(timeIntervalSince1970: sqlite3_column_double(row, 1)),
+                            self.text(row, 2), self.text(row, 3),
+                            sqlite3_column_int(row, 4) != 0,
+                            self.text(row, 5))
+                }
+                guard let existing else { return nil }
+
+                var mergedPinned = existing.pinned
+                var mergedAlias = existing.alias.flatMap { $0.isEmpty ? nil : $0 }
+                var removedIDs = Set<Int64>()
+
+                let collisions = try statement(db, """
+                    SELECT id, pinned, alias FROM clips WHERE digest = ?1 AND id != ?2
+                    """) { row -> [(id: Int64, pinned: Bool, alias: String?)] in
+                    try bind(digest, to: row, at: 1)
+                    try requireOK(sqlite3_bind_int64(row, 2, id))
+                    var found: [(id: Int64, pinned: Bool, alias: String?)] = []
+                    while try next(row) {
+                        found.append((sqlite3_column_int64(row, 0),
+                                      sqlite3_column_int(row, 1) != 0,
+                                      self.text(row, 2)))
+                    }
+                    return found
+                }
+                for dup in collisions {
+                    if dup.pinned { mergedPinned = true }
+                    if mergedAlias == nil, let dupAlias = dup.alias, !dupAlias.isEmpty {
+                        mergedAlias = dupAlias
+                    }
+                    try statement(db, "DELETE FROM clips WHERE id = ?1") { row in
+                        try requireOK(sqlite3_bind_int64(row, 1, dup.id))
+                        _ = try next(row)
+                    }
+                    removedIDs.insert(dup.id)
+                }
+
+                try statement(db, """
+                    UPDATE clips SET text = ?1, digest = ?2, pinned = ?3, alias = ?4
+                    WHERE id = ?5 AND file_path IS NULL AND text IS NOT NULL
+                    """) { row in
+                    try bind(bounded, to: row, at: 1)
+                    try bind(digest, to: row, at: 2)
+                    try requireOK(sqlite3_bind_int(row, 3, mergedPinned ? 1 : 0))
+                    try bind(mergedAlias, to: row, at: 4)
+                    try requireOK(sqlite3_bind_int64(row, 5, id))
+                    _ = try next(row)
+                }
+                guard sqlite3_changes(db) != 0 else { return nil }
+                var evicted = try pruneLocked(db, limit: limit)
+                evicted.formUnion(removedIDs)
+                let item = ClipboardItem(id: id, text: bounded, capturedAt: existing.capturedAt,
+                                         sourceBundleID: existing.bundleID, sourceAppName: existing.appName,
+                                         pinned: mergedPinned, filePath: nil, alias: mergedAlias)
+                return UpsertResult(item: item, evictedIDs: evicted)
             }
         }
+    }
+
+    func mergeTexts(ids: [Int64], separator: String, capturedAt: Date = .now) throws -> ClipboardItem? {
+        try mergeTextsReturningEvicted(ids: ids, separator: separator, capturedAt: capturedAt)?.item
+    }
+
+    func mergeTextsReturningEvicted(ids: [Int64], separator: String, capturedAt: Date = .now) throws -> UpsertResult? {
+        var seen = Set<Int64>()
+        let orderedIDs = ids.filter { seen.insert($0).inserted }
+        guard orderedIDs.count >= 2 else { return nil }
+
+        let texts: [String] = try lock.withLock {
+            guard let db = try databaseLocked() else { return [] }
+            let placeholders = orderedIDs.indices.map { "?\($0 + 1)" }.joined(separator: ", ")
+            let sql = "SELECT id, text FROM clips WHERE id IN (\(placeholders)) AND file_path IS NULL AND text IS NOT NULL"
+            let byID: [Int64: String] = try statement(db, sql) { row in
+                for (offset, id) in orderedIDs.enumerated() {
+                    try requireOK(sqlite3_bind_int64(row, Int32(offset + 1), id))
+                }
+                var map: [Int64: String] = [:]
+                while try next(row) {
+                    if let value = self.text(row, 1) {
+                        map[sqlite3_column_int64(row, 0)] = value
+                    }
+                }
+                return map
+            }
+            return orderedIDs.compactMap { byID[$0] }
+        }
+        guard texts.count >= 2 else { return nil }
+        let joined = texts.joined(separator: separator)
+        guard let bounded = Self.boundedText(joined) else { return nil }
+        if let upserted = try upsertText(bounded, capturedAt: capturedAt, bundleID: nil, appName: nil) {
+            return upserted
+        }
+        let digest = Self.contentDigest(domainByte: 0, bytes: Data(bounded.utf8))
+        return try lock.withLock {
+            guard let db = try databaseLocked() else { return nil }
+            let existing: ClipboardItem? = try statement(db, """
+                SELECT id, text, captured, bundle_id, app_name, pinned, file_path, alias
+                FROM clips WHERE digest = ?1 ORDER BY recency DESC LIMIT 1
+                """) { row in
+                try bind(digest, to: row, at: 1)
+                guard try next(row) else { return nil }
+                return ClipboardItem(id: sqlite3_column_int64(row, 0), text: self.text(row, 1),
+                                     capturedAt: Date(timeIntervalSince1970: sqlite3_column_double(row, 2)),
+                                     sourceBundleID: self.text(row, 3), sourceAppName: self.text(row, 4),
+                                     pinned: sqlite3_column_int(row, 5) != 0,
+                                     filePath: self.text(row, 6), alias: self.text(row, 7))
+            }
+            return existing.map { UpsertResult(item: $0, evictedIDs: []) }
+        }
+    }
+
+    func removeMany(ids: [Int64]) throws -> [Int64] {
+        var seen = Set<Int64>()
+        let uniqueIDs = ids.filter { seen.insert($0).inserted }
+        guard !uniqueIDs.isEmpty else { return [] }
+        return try lock.withLock {
+            guard let db = try databaseLocked() else { return [] }
+            return try transaction(db) {
+                let placeholders = uniqueIDs.indices.map { "?\($0 + 1)" }.joined(separator: ", ")
+                let sql = "DELETE FROM clips WHERE id IN (\(placeholders)) RETURNING id"
+                let deleted: Set<Int64> = try statement(db, sql) { row in
+                    for (offset, id) in uniqueIDs.enumerated() {
+                        try requireOK(sqlite3_bind_int64(row, Int32(offset + 1), id))
+                    }
+                    var ids = Set<Int64>()
+                    while try next(row) {
+                        ids.insert(sqlite3_column_int64(row, 0))
+                    }
+                    return ids
+                }
+                return uniqueIDs.filter { deleted.contains($0) }
+            }
+        }
+    }
+
+    func remove(ids: Set<Int64>) throws {
+        guard !ids.isEmpty else { return }
+        _ = try removeMany(ids: Array(ids))
+    }
+
+    func remove(id: Int64) throws {
+        try lock.withLock { try updateLocked(id, "DELETE FROM clips WHERE id = ?") }
     }
 
     func clearUnpinned() throws {

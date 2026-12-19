@@ -462,7 +462,7 @@ pub(crate) fn physical_memory_bytes() -> u64 {
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum ThermalPressure {
+pub enum ThermalPressure {
     Nominal,
     Fair,
     Serious,
@@ -589,6 +589,33 @@ pub fn low_power_mode() -> bool {
     false
 }
 
+/// Coarse power and thermal policy for background indexing throttling and concurrency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerPolicy {
+    AcFull,
+    BatteryConserve,
+    LowPowerOrHot,
+}
+
+pub fn power_policy_for(
+    on_battery: bool,
+    low_power: bool,
+    thermal: ThermalPressure,
+) -> PowerPolicy {
+    if low_power || thermal >= ThermalPressure::Serious {
+        PowerPolicy::LowPowerOrHot
+    } else if on_battery {
+        PowerPolicy::BatteryConserve
+    } else {
+        PowerPolicy::AcFull
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn power_policy() -> PowerPolicy {
+    power_policy_for(on_battery_power(), low_power_mode(), thermal_pressure())
+}
+
 /// Lower the current thread onto efficiency cores / EcoQoS for background indexing work.
 #[cfg(target_os = "macos")]
 pub fn set_background_thread_priority() {
@@ -597,10 +624,9 @@ pub fn set_background_thread_priority() {
     unsafe extern "C" {
         fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
     }
-    let qos = if on_battery_power() || low_power_mode() {
-        QOS_CLASS_BACKGROUND
-    } else {
-        QOS_CLASS_UTILITY
+    let qos = match power_policy() {
+        PowerPolicy::AcFull => QOS_CLASS_UTILITY,
+        PowerPolicy::BatteryConserve | PowerPolicy::LowPowerOrHot => QOS_CLASS_BACKGROUND,
     };
     unsafe {
         let _ = pthread_set_qos_class_self_np(qos, 0);
@@ -645,12 +671,17 @@ pub(crate) fn stream_rest_duration(
         (ThermalPressure::Nominal, false) => bounded
             .mul_f64(2.0)
             .clamp(Duration::from_millis(200), Duration::from_secs(5)),
-        (ThermalPressure::Fair, false) | (ThermalPressure::Nominal, true) => bounded
+        (ThermalPressure::Fair, false) => bounded
             .mul_f64(3.5)
             .clamp(Duration::from_millis(300), Duration::from_secs(8)),
+        // Enforce a real energy-saving rest floor on battery so fast Apple Silicon
+        // GPUs (e.g. 250ms/batch) do not wake the GPU every second.
+        (ThermalPressure::Nominal, true) => bounded
+            .mul_f64(4.0)
+            .clamp(Duration::from_secs(10), Duration::from_secs(20)),
         (ThermalPressure::Fair, true) => bounded
             .mul_f64(7.0)
-            .clamp(Duration::from_millis(500), Duration::from_secs(12)),
+            .clamp(Duration::from_secs(15), Duration::from_secs(30)),
         (ThermalPressure::Serious | ThermalPressure::Critical, _) => Duration::from_secs(1),
     }
 }
@@ -707,10 +738,14 @@ pub(crate) fn pace_stream_batch(work: Duration, stop: &AtomicBool) {
         || {
             let thermal = thermal_pressure();
             let battery = on_battery_power();
-            if low_power_mode() {
-                (thermal.max(ThermalPressure::Fair), true)
-            } else {
-                (thermal, battery)
+            let low_power = low_power_mode();
+            match power_policy_for(battery, low_power, thermal) {
+                PowerPolicy::LowPowerOrHot if low_power => {
+                    (thermal.max(ThermalPressure::Fair), true)
+                }
+                PowerPolicy::LowPowerOrHot | PowerPolicy::BatteryConserve | PowerPolicy::AcFull => {
+                    (thermal, battery)
+                }
             }
         },
         std::thread::sleep,
@@ -2275,17 +2310,41 @@ mod tests {
         assert_eq!(stream_rest_duration(ms(1000), Nominal, false), secs(2));
         assert_eq!(stream_rest_duration(secs(5), Nominal, false), secs(5));
 
-        // Fair on AC or Nominal on battery: 3.5x clamped to [300ms, 8s].
-        for (thermal, battery) in [(Fair, false), (Nominal, true)] {
-            assert_eq!(stream_rest_duration(ms(50), thermal, battery), ms(300));
-            assert_eq!(stream_rest_duration(ms(1000), thermal, battery), ms(3500));
-            assert_eq!(stream_rest_duration(secs(3), thermal, battery), secs(8));
-        }
+        // Fair on AC: 3.5x clamped to [300ms, 8s].
+        assert_eq!(stream_rest_duration(ms(50), Fair, false), ms(300));
+        assert_eq!(stream_rest_duration(ms(1000), Fair, false), ms(3500));
+        assert_eq!(stream_rest_duration(secs(3), Fair, false), secs(8));
 
-        // Fair on battery: 7.0x clamped to [500ms, 12s].
-        assert_eq!(stream_rest_duration(ms(50), Fair, true), ms(500));
-        assert_eq!(stream_rest_duration(ms(1000), Fair, true), secs(7));
-        assert_eq!(stream_rest_duration(secs(2), Fair, true), secs(12));
+        // Nominal on battery: 4.0x clamped to [10s, 20s] so fast GPUs rest properly.
+        assert_eq!(stream_rest_duration(ms(50), Nominal, true), secs(10));
+        assert_eq!(stream_rest_duration(ms(250), Nominal, true), secs(10));
+        assert_eq!(stream_rest_duration(secs(3), Nominal, true), secs(12));
+        assert_eq!(stream_rest_duration(secs(10), Nominal, true), secs(20));
+
+        // Fair on battery: 7.0x clamped to [15s, 30s].
+        assert_eq!(stream_rest_duration(ms(50), Fair, true), secs(15));
+        assert_eq!(stream_rest_duration(ms(1000), Fair, true), secs(15));
+        assert_eq!(stream_rest_duration(secs(3), Fair, true), secs(21));
+        assert_eq!(stream_rest_duration(secs(5), Fair, true), secs(30));
+    }
+
+    #[test]
+    fn power_policy_for_covers_all_battery_low_power_and_thermal_states() {
+        use PowerPolicy::{AcFull, BatteryConserve, LowPowerOrHot};
+        use ThermalPressure::{Critical, Fair, Nominal, Serious};
+
+        assert_eq!(power_policy_for(false, false, Nominal), AcFull);
+        assert_eq!(power_policy_for(false, false, Fair), AcFull);
+        assert_eq!(power_policy_for(true, false, Nominal), BatteryConserve);
+        assert_eq!(power_policy_for(true, false, Fair), BatteryConserve);
+        for on_battery in [false, true] {
+            for thermal in [Nominal, Fair, Serious, Critical] {
+                assert_eq!(power_policy_for(on_battery, true, thermal), LowPowerOrHot);
+            }
+            assert_eq!(power_policy_for(on_battery, false, Serious), LowPowerOrHot);
+            assert_eq!(power_policy_for(on_battery, false, Critical), LowPowerOrHot);
+        }
+        let _live: PowerPolicy = power_policy();
     }
 
     #[test]
@@ -2388,7 +2447,7 @@ mod tests {
             },
         );
         assert_eq!(calls.get(), 2);
-        assert_eq!(fair_recovery, secs(7));
+        assert_eq!(fair_recovery, secs(15));
 
         // Stuck Serious yields cleanly at the 30s cap.
         let mut cap_total = Duration::ZERO;

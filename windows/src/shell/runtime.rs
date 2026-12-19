@@ -95,8 +95,8 @@ const TRAY_NIN_SELECT: u32 = 0x0400;
 const WM_POWERBROADCAST: u32 = 0x0218;
 const PBT_APMPOWERSTATUSCHANGE: usize = 0x000A;
 
-const CLIPBOARD_HOTKEY_ID: i32 = 0x4C56;
 const HOTKEY_ID: i32 = 0x4C55;
+const CLIPBOARD_HOTKEY_ID: i32 = crate::hotkey::CLIPBOARD_HOTKEY_ID;
 const DEVICE_CHANGE_TIMER_ID: usize = 0x4C56;
 const DEVICE_CHANGE_DEBOUNCE_MS: u32 = 450;
 const IDLE_SUSPEND_TIMER_ID: usize = 0x4C57;
@@ -817,9 +817,9 @@ pub(super) struct ShellRuntime {
     pub(super) agent_tx: Sender<AgentUiMsg>,
     pub(super) active_quick_agent_run: RefCell<Option<(Arc<lumen::agent::AgentRuntime>, String)>>,
     pub(super) tray: RefCell<TrayController>,
-    returning_to_history: Cell<bool>,
-    clipboard_hotkey: RefCell<Option<HotKeyRegistration>>,
+    pub(super) returning_to_history: Cell<bool>,
     pub(super) hotkey: RefCell<Option<HotKeyRegistration>>,
+    pub(super) clipboard_hotkey: RefCell<Option<HotKeyRegistration>>,
     pub(super) hotkey_recorder: RefCell<Option<WinTapRecorderGuard>>,
     pub(super) window_controller: RefCell<WindowController>,
     pub(super) inbound_rx: Receiver<UiToHost>,
@@ -850,6 +850,7 @@ pub(super) struct ShellRuntime {
     pub(super) last_inactive_hide_at: Cell<Option<Instant>>,
     pub(super) clipboard_coalescer: RefCell<ClipboardUpdateCoalescer>,
     pub(super) last_active_hotkey: Cell<Option<HotKeyConfig>>,
+    pub(super) last_active_clipboard_hotkey: Cell<Option<HotKeyConfig>>,
     pub(super) user_data_dir: PathBuf,
     pub(super) dragging_panel: Cell<bool>,
     pub(super) dragging_file: Cell<bool>,
@@ -920,10 +921,10 @@ impl ShellRuntime {
             return;
         };
         if active {
-            // Pause active wake hotkey while recording so tapping the current shortcut does not
-            // toggle the launcher mid-recording, and arm low-level capture for standalone Win taps.
-            *self.clipboard_hotkey.borrow_mut() = None;
+            // Pause BOTH global hotkeys while recording so tapping either current shortcut does
+            // not toggle the launcher mid-recording, and arm low-level capture for standalone Win taps.
             *self.hotkey.borrow_mut() = None;
+            *self.clipboard_hotkey.borrow_mut() = None;
             *self.hotkey_recorder.borrow_mut() = None;
             if let Ok(guard) = WinTapRecorderGuard::install(hwnd, WM_APP_WIN_TAP_RECORDED) {
                 *self.hotkey_recorder.borrow_mut() = Some(guard);
@@ -931,25 +932,45 @@ impl ShellRuntime {
             return;
         }
         *self.hotkey_recorder.borrow_mut() = None;
-        if !self.shutting_down.get() && self.hotkey.borrow().is_none() {
-            let cfg = self.core.borrow().hotkey_config();
-            self.register_hotkey(cfg);
-        }
+        self.ensure_global_hotkeys_registered();
     }
 
     fn set_panel_keybinding_recording(self: &Rc<Self>, active: bool) {
         if active {
-            // Pause active wake hotkey while recording an in-panel shortcut (no Win-tap hook needed).
-            *self.clipboard_hotkey.borrow_mut() = None;
+            // Pause BOTH global hotkeys while recording an in-panel shortcut (no Win-tap hook needed).
             *self.hotkey.borrow_mut() = None;
+            *self.clipboard_hotkey.borrow_mut() = None;
             return;
         }
-        if !self.shutting_down.get()
-            && self.hotkey.borrow().is_none()
-            && !self.core.borrow().hotkey_recording
-        {
-            let cfg = self.core.borrow().hotkey_config();
-            self.register_hotkey(cfg);
+        self.ensure_global_hotkeys_registered();
+    }
+
+    /// Restores any paused global hotkeys (main launcher and/or standalone clipboard) once
+    /// shortcut recording is inactive and the shell is not shutting down.
+    fn ensure_global_hotkeys_registered(self: &Rc<Self>) {
+        if self.shutting_down.get() {
+            return;
+        }
+        let (recording, main_cfg, clip_cfg) = {
+            let core = self.core.borrow();
+            (
+                core.hotkey_recording || core.panel_keybinding_recording,
+                core.hotkey_config(),
+                core.clipboard_hotkey_config(),
+            )
+        };
+        if recording {
+            return;
+        }
+        let needs_main = self.hotkey.borrow().is_none();
+        if needs_main {
+            self.register_hotkey(main_cfg);
+        }
+        if let Some(clip) = clip_cfg {
+            let needs_clip = self.clipboard_hotkey.borrow().is_none();
+            if needs_clip {
+                self.register_clipboard_hotkey(Some(clip));
+            }
         }
     }
 
@@ -960,7 +981,6 @@ impl ShellRuntime {
         let prev_cfg = self.last_active_hotkey.get();
         // Drop any active recorder guard and previous registration before binding the new shortcut.
         *self.hotkey_recorder.borrow_mut() = None;
-        *self.clipboard_hotkey.borrow_mut() = None;
         *self.hotkey.borrow_mut() = None;
         let reg = HotKeyRegistration::register_with_win_tap(
             Some(hwnd),
@@ -968,14 +988,6 @@ impl ShellRuntime {
             config,
             WM_APP_WIN_TAP_HOTKEY,
         );
-        let clipboard_key = self.core.borrow().settings().clipboard_hotkey;
-        if let Some(key) = clipboard_key {
-            let binding = HotKeyRegistration::register(Some(hwnd), CLIPBOARD_HOTKEY_ID, key);
-            if let Some(error) = binding.status().conflict.clone() {
-                self.send_toast(error, true);
-            }
-            *self.clipboard_hotkey.borrow_mut() = Some(binding);
-        }
         let mut status = reg.status().clone();
         if !status.active {
             if self.core.borrow().is_zh()
@@ -1027,6 +1039,7 @@ impl ShellRuntime {
                         toast,
                     );
                     self.execute_effects_without_rebind(effects);
+                    self.ensure_global_hotkeys_registered();
                     return;
                 }
                 *self.hotkey.borrow_mut() = Some(prev_reg);
@@ -1043,12 +1056,106 @@ impl ShellRuntime {
         }
         let state_msg = self.core.borrow().state_update_message();
         self.send_to_ui(state_msg);
+        self.ensure_global_hotkeys_registered();
+        self.push_settings_snapshot();
+    }
+
+    fn register_clipboard_hotkey(self: &Rc<Self>, config: Option<HotKeyConfig>) {
+        let Some(hwnd) = self.main_hwnd() else {
+            return;
+        };
+        let prev_cfg = self.last_active_clipboard_hotkey.get();
+        *self.hotkey_recorder.borrow_mut() = None;
+        *self.clipboard_hotkey.borrow_mut() = None;
+        let Some(config) = config else {
+            self.last_active_clipboard_hotkey.set(None);
+            self.core.borrow_mut().set_clipboard_hotkey_status(None);
+            self.ensure_global_hotkeys_registered();
+            self.push_settings_snapshot();
+            return;
+        };
+
+        let reg = HotKeyRegistration::register(Some(hwnd), CLIPBOARD_HOTKEY_ID, config);
+        let mut status = reg.status().clone();
+        if !status.active {
+            if self.core.borrow().is_zh()
+                && let Some(raw) = status.conflict.as_deref()
+            {
+                let zh_msg = if raw.contains("already registered") {
+                    format!(
+                        "{} 已被其他程序或远程桌面占用，请更换剪贴板快捷键",
+                        status.shortcut
+                    )
+                } else {
+                    format!("注册剪贴板快捷键 {} 失败：{raw}", status.shortcut)
+                };
+                status.conflict = Some(zh_msg);
+            }
+
+            if let Some(prev) = prev_cfg
+                && prev != config
+            {
+                drop(reg);
+                let prev_reg = HotKeyRegistration::register(Some(hwnd), CLIPBOARD_HOTKEY_ID, prev);
+                if prev_reg.status().active {
+                    let prev_status = prev_reg.status().clone();
+                    *self.clipboard_hotkey.borrow_mut() = Some(prev_reg);
+                    self.last_active_clipboard_hotkey.set(Some(prev));
+                    let conflict = status.conflict.unwrap_or_else(|| {
+                        if self.core.borrow().is_zh() {
+                            format!("注册剪贴板快捷键 {} 失败", config.format_shortcut())
+                        } else {
+                            format!(
+                                "Failed to register clipboard hotkey {}",
+                                config.format_shortcut()
+                            )
+                        }
+                    });
+                    let toast = if self.core.borrow().is_zh() {
+                        format!("{conflict}，已恢复为 {}", prev.format_shortcut())
+                    } else {
+                        format!("{conflict} — reverted to {}", prev.format_shortcut())
+                    };
+                    self.core
+                        .borrow_mut()
+                        .set_settings_window_visible(self.settings_window.is_visible());
+                    let effects = self
+                        .core
+                        .borrow_mut()
+                        .handle_clipboard_hotkey_rebind_failed(
+                            Some(prev),
+                            Some(prev_status),
+                            toast,
+                        );
+                    self.execute_effects_without_rebind(effects);
+                    self.ensure_global_hotkeys_registered();
+                    return;
+                }
+                *self.clipboard_hotkey.borrow_mut() = Some(prev_reg);
+            } else {
+                *self.clipboard_hotkey.borrow_mut() = Some(reg);
+            }
+        } else {
+            *self.clipboard_hotkey.borrow_mut() = Some(reg);
+            self.last_active_clipboard_hotkey.set(Some(config));
+        }
+
+        self.core
+            .borrow_mut()
+            .set_clipboard_hotkey_status(Some(status.clone()));
+        if let Some(conflict) = status.conflict {
+            self.send_toast(conflict, true);
+        }
+        self.ensure_global_hotkeys_registered();
         self.push_settings_snapshot();
     }
 
     fn execute_effects_without_rebind(self: &Rc<Self>, effects: Vec<HostEffect>) {
         for effect in effects {
-            if !matches!(effect, HostEffect::RebindHotKey(_)) {
+            if !matches!(
+                effect,
+                HostEffect::RebindHotKey(_) | HostEffect::RebindClipboardHotKey(_)
+            ) {
                 self.execute_effects(vec![effect]);
             }
         }
@@ -1626,6 +1733,69 @@ impl ShellRuntime {
         }
     }
 
+    fn toggle_clipboard_panel(self: &Rc<Self>) {
+        let Some(hwnd) = self.main_hwnd() else {
+            return;
+        };
+        let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+        if visible && self.core.borrow().is_clipboard_panel_mode() {
+            self.hide_panel();
+            return;
+        }
+        self.show_clipboard_panel(visible);
+    }
+
+    fn show_clipboard_panel(self: &Rc<Self>, already_visible: bool) {
+        let Some(hwnd) = self.main_hwnd() else {
+            return;
+        };
+        let prev_isize = if already_visible {
+            0
+        } else {
+            self.resolve_target_foreground_hwnd()
+        };
+
+        unsafe {
+            let _ = KillTimer(Some(hwnd), IDLE_SUSPEND_TIMER_ID);
+        }
+        if let Err(err) = self.ensure_main_webview() {
+            let is_zh = self.core.borrow().is_zh();
+            show_fatal_error_dialog(Some(hwnd), is_zh, &err);
+            return;
+        }
+        if already_visible {
+            self.cancel_active_quick_agent_run();
+            self.hide_floating_preview(false);
+        }
+        let effects = {
+            let mut core = self.core.borrow_mut();
+            let target_hwnd = if already_visible && core.last_foreground_hwnd != 0 {
+                core.last_foreground_hwnd
+            } else {
+                prev_isize
+            };
+            let (_show_gen, effects) = core.prepare_for_clipboard_show(target_hwnd);
+            effects
+        };
+        self.reposition_and_resize_main();
+        let effects: Vec<HostEffect> = effects
+            .into_iter()
+            .filter(|e| !matches!(e, HostEffect::ResizePanel))
+            .collect();
+        self.execute_effects(effects);
+        if let Some(wv) = self.main_webview.borrow().as_ref() {
+            let _ = wv.set_visible(true);
+        }
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+        }
+        if let Some(wv) = self.main_webview.borrow().as_ref() {
+            let _ = wv.focus();
+            let _ = wv.set_normal_memory_target();
+        }
+    }
+
     fn schedule_clipboard_update(&self, hwnd: HWND) {
         let seq = unsafe { GetClipboardSequenceNumber() };
         if last_internal_clipboard_seq() == Some(seq) {
@@ -2069,7 +2239,7 @@ impl ShellRuntime {
                         if send_ctrl_v() {
                             self.core
                                 .borrow_mut()
-                                .note_clips_pasted(clip_ids, current_unix_ms());
+                                .note_clips_pasted(clip_ids, crate::clipboard::current_unix_ms());
                         }
                         return;
                     }
@@ -2538,6 +2708,7 @@ impl ShellRuntime {
                 }
                 HostEffect::HideFloatingPreview => self.hide_floating_preview(!hiding_panel),
                 HostEffect::RebindHotKey(cfg) => self.register_hotkey(cfg),
+                HostEffect::RebindClipboardHotKey(cfg) => self.register_clipboard_hotkey(cfg),
                 HostEffect::SetHotKeyRecording(active) => self.set_hotkey_recording(active),
                 HostEffect::SetPanelKeybindingRecording(active) => {
                     self.set_panel_keybinding_recording(active);
@@ -3153,9 +3324,11 @@ impl ShellRuntime {
         if let Some(mut rec) = self.hotkey_recorder.borrow_mut().take() {
             rec.uninstall();
         }
-        self.clipboard_hotkey.borrow_mut().take();
         if let Some(mut hk) = self.hotkey.borrow_mut().take() {
             hk.unregister();
+        }
+        if let Some(mut chk) = self.clipboard_hotkey.borrow_mut().take() {
+            chk.unregister();
         }
         self.agent_window.close_and_destroy();
         self.settings_window.close_and_destroy();
@@ -3300,8 +3473,8 @@ pub fn run_desktop_shell(start_hidden: bool) -> Result<()> {
         active_quick_agent_run: RefCell::new(None),
         tray: RefCell::new(TrayController::new()),
         returning_to_history: Cell::new(false),
-        clipboard_hotkey: RefCell::new(None),
         hotkey: RefCell::new(None),
+        clipboard_hotkey: RefCell::new(None),
         hotkey_recorder: RefCell::new(None),
         window_controller: RefCell::new(WindowController::new()),
         inbound_rx,
@@ -3332,6 +3505,7 @@ pub fn run_desktop_shell(start_hidden: bool) -> Result<()> {
         last_inactive_hide_at: Cell::new(None),
         clipboard_coalescer: RefCell::new(ClipboardUpdateCoalescer::default()),
         last_active_hotkey: Cell::new(None),
+        last_active_clipboard_hotkey: Cell::new(None),
         user_data_dir: _user_data_dir_init.clone(),
         dragging_panel: Cell::new(false),
         dragging_file: Cell::new(false),
@@ -3395,6 +3569,10 @@ pub fn run_desktop_shell(start_hidden: bool) -> Result<()> {
     }
     let hotkey_cfg = runtime.core.borrow().hotkey_config();
     runtime.register_hotkey(hotkey_cfg);
+    let clip_hotkey_cfg = runtime.core.borrow().clipboard_hotkey_config();
+    if let Some(clip_hotkey_cfg) = clip_hotkey_cfg {
+        runtime.register_clipboard_hotkey(Some(clip_hotkey_cfg));
+    }
     if runtime.core.borrow().settings().explorer_quicklook_enabled {
         runtime.sync_quicklook_hook(true);
     }
@@ -3602,16 +3780,7 @@ fn handle_main_message(
             if wparam.0 == HOTKEY_ID as usize {
                 runtime.toggle_panel();
             } else if wparam.0 == CLIPBOARD_HOTKEY_ID as usize {
-                let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
-                if visible && runtime.core.borrow().is_clipboard_panel_mode() {
-                    runtime.hide_panel();
-                } else {
-                    if !visible {
-                        runtime.show_panel();
-                    }
-                    let effects = runtime.core.borrow_mut().open_clipboard_history();
-                    runtime.execute_effects(effects);
-                }
+                runtime.toggle_clipboard_panel();
             }
             LRESULT(0)
         }
@@ -3626,7 +3795,11 @@ fn handle_main_message(
                 let effects = runtime
                     .core
                     .borrow_mut()
-                    .handle_ui_message(UiToHost::SetHotKey { modifiers: 0, vk });
+                    .handle_ui_message(UiToHost::SetHotKey {
+                        modifiers: 0,
+                        vk,
+                        double_tap: None,
+                    });
                 runtime.execute_effects(effects);
             } else {
                 let effects = runtime

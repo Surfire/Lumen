@@ -2,7 +2,10 @@
 
 use crate::protocol::{TranslationProviderView, TranslationStateView};
 use anyhow::{Context, Result, bail, ensure};
-use lumen::local_openai::{ValidatedEndpoint, validate_loopback_url};
+use lumen::LocalHttpPolicy;
+use lumen::local_openai::{
+    ValidatedEndpoint, validate_local_http_url, validate_local_http_url_syntax,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -71,13 +74,12 @@ impl ValidatedAiEndpoint {
     }
 }
 
-/// Validates an OpenAI-compatible provider base URL.
-///
-/// - Local endpoints are validated via `lumen::local_openai::validate_loopback_url`
-///   (`http://127.0.0.1`, `http://localhost`, `http://[::1]`), rejecting `unix://` sockets
-///   and non-loopback `http://` hosts.
-/// - Remote endpoints MUST use `https://`.
-pub fn validate_endpoint(raw: &str) -> Result<ValidatedAiEndpoint> {
+enum EndpointPreamble<'a> {
+    Https(ValidatedAiEndpoint),
+    LocalHttp(&'a str),
+}
+
+fn validate_endpoint_preamble(raw: &str) -> Result<EndpointPreamble<'_>> {
     let trimmed = raw.trim();
     ensure!(!trimmed.is_empty(), "AI endpoint URL must not be empty");
     ensure!(
@@ -114,30 +116,70 @@ pub fn validate_endpoint(raw: &str) -> Result<ValidatedAiEndpoint> {
         );
         let (host, port) = parse_https_authority(authority)?;
         let base_path = normalize_https_base_path(raw_path)?;
-        return Ok(ValidatedAiEndpoint::Https {
+        return Ok(EndpointPreamble::Https(ValidatedAiEndpoint::Https {
             host,
             port,
             base_path,
-        });
+        }));
     }
 
     if scheme.eq_ignore_ascii_case("unix") {
         bail!("unix:// socket endpoints are not supported for AI providers");
     }
 
-    match validate_loopback_url(trimmed)? {
-        ValidatedEndpoint::Http {
-            host,
-            addrs,
-            base_path,
-        } => Ok(ValidatedAiEndpoint::LocalHttp {
-            host,
-            addrs,
-            base_path,
-        }),
-        ValidatedEndpoint::Unix { .. } => {
-            bail!("unix:// socket endpoints are not supported for AI providers")
-        }
+    Ok(EndpointPreamble::LocalHttp(trimmed))
+}
+
+/// Validates an OpenAI-compatible provider base URL syntactically under `policy` without
+/// performing synchronous DNS/mDNS resolution (suitable for foreground Settings save).
+///
+/// - Remote endpoints MUST use `https://`.
+/// - Plaintext `http://` endpoints are validated via `validate_local_http_url_syntax`
+///   (loopback-only by default, or RFC 1918 / IPv6 ULA / `.local` mDNS when opted in).
+/// - Rejects `unix://` sockets, public HTTP hosts, and malformed URLs.
+pub fn validate_endpoint_syntax_with_policy(raw: &str, policy: LocalHttpPolicy) -> Result<()> {
+    match validate_endpoint_preamble(raw)? {
+        EndpointPreamble::Https(_) => Ok(()),
+        EndpointPreamble::LocalHttp(trimmed) => validate_local_http_url_syntax(trimmed, policy),
+    }
+}
+
+/// Validates an OpenAI-compatible provider base URL under the default strict loopback policy.
+///
+/// - Local endpoints are validated via `lumen::local_openai::validate_local_http_url`
+///   (`http://127.0.0.1`, `http://localhost`, `http://[::1]`), rejecting `unix://` sockets
+///   and non-loopback `http://` hosts.
+/// - Remote endpoints MUST use `https://`.
+pub fn validate_endpoint(raw: &str) -> Result<ValidatedAiEndpoint> {
+    validate_endpoint_with_policy(raw, LocalHttpPolicy::LoopbackOnly)
+}
+
+/// Validates an OpenAI-compatible provider base URL under an explicit [`LocalHttpPolicy`].
+///
+/// - Remote endpoints MUST use `https://`.
+/// - Plaintext `http://` endpoints are validated via `lumen::local_openai::validate_local_http_url`
+///   (loopback-only by default, or RFC 1918 / IPv6 ULA / `.local` mDNS when opted in, with
+///   DNS-resolved IP enforcement and zero `unix://` support).
+pub fn validate_endpoint_with_policy(
+    raw: &str,
+    policy: LocalHttpPolicy,
+) -> Result<ValidatedAiEndpoint> {
+    match validate_endpoint_preamble(raw)? {
+        EndpointPreamble::Https(ep) => Ok(ep),
+        EndpointPreamble::LocalHttp(trimmed) => match validate_local_http_url(trimmed, policy)? {
+            ValidatedEndpoint::Http {
+                host,
+                addrs,
+                base_path,
+            } => Ok(ValidatedAiEndpoint::LocalHttp {
+                host,
+                addrs,
+                base_path,
+            }),
+            ValidatedEndpoint::Unix { .. } => {
+                bail!("unix:// socket endpoints are not supported for AI providers")
+            }
+        },
     }
 }
 
@@ -354,7 +396,16 @@ struct ChatContent {
 
 /// Lists available model IDs from `<base_url>/models` (sorted & deduplicated).
 pub fn list_models(base_url: &str, api_key: Option<&str>) -> Result<Vec<String>> {
-    let endpoint = validate_endpoint(base_url)?;
+    list_models_with_policy(base_url, api_key, LocalHttpPolicy::LoopbackOnly)
+}
+
+/// Lists available model IDs from `<base_url>/models` under an explicit [`LocalHttpPolicy`].
+pub fn list_models_with_policy(
+    base_url: &str,
+    api_key: Option<&str>,
+    policy: LocalHttpPolicy,
+) -> Result<Vec<String>> {
+    let endpoint = validate_endpoint_with_policy(base_url, policy)?;
     if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
         validate_api_key(key)?;
     }
@@ -386,7 +437,17 @@ pub fn list_models(base_url: &str, api_key: Option<&str>) -> Result<Vec<String>>
 
 /// Verifies connectivity, authentication, and model readiness against `<base_url>/chat/completions`.
 pub fn test_provider(base_url: &str, model: &str, api_key: Option<&str>) -> Result<()> {
-    let endpoint = validate_endpoint(base_url)?;
+    test_provider_with_policy(base_url, model, api_key, LocalHttpPolicy::LoopbackOnly)
+}
+
+/// Verifies connectivity, authentication, and model readiness under an explicit [`LocalHttpPolicy`].
+pub fn test_provider_with_policy(
+    base_url: &str,
+    model: &str,
+    api_key: Option<&str>,
+    policy: LocalHttpPolicy,
+) -> Result<()> {
+    let endpoint = validate_endpoint_with_policy(base_url, policy)?;
     let model = validate_model_id(model)?;
     let clean_key = api_key.map(str::trim).filter(|k| !k.is_empty());
     if let Some(key) = clean_key {
@@ -436,13 +497,14 @@ pub fn stream_prompt<F>(
 where
     F: FnMut(TranslationStateView),
 {
-    stream_prompt_grounded(
+    stream_prompt_grounded_with_policy(
         mode,
         text,
         target_lang,
         None,
         provider,
         api_key,
+        LocalHttpPolicy::LoopbackOnly,
         cancel,
         on_update,
     )
@@ -458,6 +520,35 @@ pub fn stream_prompt_grounded<F>(
     provider: &TranslationProviderView,
     api_key: Option<&str>,
     cancel: &AtomicBool,
+    on_update: F,
+) -> Result<TranslationStateView>
+where
+    F: FnMut(TranslationStateView),
+{
+    stream_prompt_grounded_with_policy(
+        mode,
+        text,
+        target_lang,
+        grounded_context,
+        provider,
+        api_key,
+        LocalHttpPolicy::LoopbackOnly,
+        cancel,
+        on_update,
+    )
+}
+
+/// Streams a translation or quick-answer prompt with optional grounded excerpts under `policy`.
+#[allow(clippy::too_many_arguments)]
+pub fn stream_prompt_grounded_with_policy<F>(
+    mode: &str,
+    text: &str,
+    target_lang: &str,
+    grounded_context: Option<&str>,
+    provider: &TranslationProviderView,
+    api_key: Option<&str>,
+    policy: LocalHttpPolicy,
+    cancel: &AtomicBool,
     mut on_update: F,
 ) -> Result<TranslationStateView>
 where
@@ -468,7 +559,7 @@ where
         !trimmed_text.is_empty() && text.len() <= MAX_INPUT_BYTES,
         "Enter 1 to {MAX_INPUT_BYTES} bytes of text"
     );
-    let endpoint = validate_endpoint(&provider.base_url)?;
+    let endpoint = validate_endpoint_with_policy(&provider.base_url, policy)?;
     let model = validate_model_id(&provider.model)?;
     let clean_key = api_key.map(str::trim).filter(|k| !k.is_empty());
     if let Some(key) = clean_key {
@@ -899,7 +990,7 @@ where
     }
     let mut stream = stream.with_context(|| {
         format!(
-            "failed to connect to loopback endpoint {host_header}: {}",
+            "failed to connect to local endpoint {host_header}: {}",
             last_err
                 .map(|e| e.to_string())
                 .unwrap_or_else(|| "no addresses".to_string())
@@ -1234,10 +1325,44 @@ mod tests {
         assert!(validate_endpoint("http://[::1]:8080/v1").is_ok());
         assert!(validate_endpoint("https://api.openai.com/v1").is_ok());
 
-        // Reject non-loopback HTTP and Unix sockets.
+        // Reject non-loopback HTTP and Unix sockets under default LoopbackOnly policy.
         assert!(validate_endpoint("http://example.com/v1").is_err());
         assert!(validate_endpoint("http://192.168.1.50:8000/v1").is_err());
+        assert!(validate_endpoint("http://10.0.0.5:11434/v1").is_err());
+        assert!(validate_endpoint("http://[fd12:3456::1]:11434/v1").is_err());
         assert!(validate_endpoint("unix:///tmp/ollama.sock").is_err());
+
+        // Opt-in LoopbackAndPrivateLan accepts RFC 1918 and IPv6 ULA HTTP, while still rejecting
+        // public IPs, metadata/link-local, unspecified, public domains, and unix://.
+        let lan = LocalHttpPolicy::LoopbackAndPrivateLan;
+        assert!(validate_endpoint_with_policy("http://192.168.1.50:8000/v1", lan).is_ok());
+        assert!(validate_endpoint_with_policy("http://10.0.0.5:11434/v1", lan).is_ok());
+        assert!(validate_endpoint_with_policy("http://172.16.4.12:11434/v1", lan).is_ok());
+        assert!(validate_endpoint_with_policy("http://[fd12:3456::1]:11434/v1", lan).is_ok());
+        assert!(validate_endpoint_with_policy("https://api.openai.com/v1", lan).is_ok());
+        assert!(validate_endpoint_with_policy("http://8.8.8.8:8000/v1", lan).is_err());
+        assert!(validate_endpoint_with_policy("http://169.254.169.254/v1", lan).is_err());
+        assert!(validate_endpoint_with_policy("http://0.0.0.0:11434/v1", lan).is_err());
+        assert!(validate_endpoint_with_policy("http://example.com/v1", lan).is_err());
+        assert!(validate_endpoint_with_policy("unix:///tmp/ollama.sock", lan).is_err());
+
+        // Syntax-only validation accepts offline .local mDNS hosts without DNS when opted in,
+        // rejects them under LoopbackOnly, and always rejects public/metadata HTTP and unix://.
+        assert!(
+            validate_endpoint_syntax_with_policy(
+                "http://offline-nas-test.local:11434/v1",
+                LocalHttpPolicy::LoopbackOnly
+            )
+            .is_err()
+        );
+        assert!(
+            validate_endpoint_syntax_with_policy("http://offline-nas-test.local:11434/v1", lan)
+                .is_ok()
+        );
+        assert!(validate_endpoint_syntax_with_policy("http://8.8.8.8:11434/v1", lan).is_err());
+        assert!(validate_endpoint_syntax_with_policy("http://169.254.169.254/v1", lan).is_err());
+        assert!(validate_endpoint_syntax_with_policy("unix:///tmp/ollama.sock", lan).is_err());
+        assert!(validate_endpoint_syntax_with_policy("https://api.openai.com/v1", lan).is_ok());
 
         assert_eq!(
             parse_ai_query("tr en: hello world", true, "simplified_chinese"),

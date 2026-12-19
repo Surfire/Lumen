@@ -486,7 +486,14 @@ fn mmap_pragma_and_legacy_db_without_item_delta_work_safely() {
         "mmap_size pragma should be configured cleanly"
     );
     #[cfg(target_os = "macos")]
-    assert_eq!(mmap_size, 67_108_864);
+    {
+        let expected_mmap = match lumen::memory_tier() {
+            lumen::MemoryTier::Low => 67_108_864,
+            lumen::MemoryTier::Balanced => 268_435_456,
+            lumen::MemoryTier::High => 536_870_912,
+        };
+        assert_eq!(mmap_size, expected_mmap);
+    }
     drop(reader);
 
     // Simulate a legacy read-only catalog without `item_delta`: must still search cleanly.

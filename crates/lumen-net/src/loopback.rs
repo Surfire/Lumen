@@ -1,7 +1,10 @@
 //! Pure-std HTTP/1.1 keep-alive connection pool for loopback (`127.0.0.1`, `[::1]`, `localhost`)
-//! enforcing redirect refusal, bounded response caps, and strict chunked EOF trailer validation (`INV-48`).
+//! and opt-in private LAN endpoints, enforcing redirect refusal, resolved-IP guards, bounded
+//! response caps, and strict chunked EOF trailer validation (`INV-48`).
 
-use crate::endpoint::{ParsedLoopback, parse_loopback_http};
+use crate::endpoint::{
+    LocalHttpPolicy, ParsedLoopback, is_local_or_private_lan_ip, parse_local_http_with_policy,
+};
 use crate::sse::sanitize_error_body;
 use crate::transport::{
     DEFAULT_MAX_RESPONSE_BYTES, HttpMethod, HttpResponse, HttpStreamOutcome, HttpStreamRequest,
@@ -10,7 +13,7 @@ use crate::transport::{
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{IpAddr, TcpStream};
 use std::sync::{
     Mutex,
     atomic::{AtomicBool, Ordering},
@@ -49,15 +52,17 @@ impl Default for ResponseLimits {
 
 struct PooledConn {
     stream: TcpStream,
+    peer_ip: IpAddr,
     returned_at: Instant,
 }
 
-/// Thread-safe HTTP/1.1 keep-alive connection pool restricted strictly to loopback endpoints.
+/// Thread-safe HTTP/1.1 keep-alive connection pool for loopback and opt-in private LAN endpoints.
 pub struct LoopbackHttpPool {
     idle: Mutex<HashMap<String, Vec<PooledConn>>>,
     max_idle_per_host: usize,
     idle_ttl: Duration,
     limits: ResponseLimits,
+    policy: LocalHttpPolicy,
 }
 
 impl Default for LoopbackHttpPool {
@@ -68,12 +73,30 @@ impl Default for LoopbackHttpPool {
 
 impl LoopbackHttpPool {
     pub fn new(max_idle_per_host: usize, limits: ResponseLimits) -> Self {
+        Self::new_with_policy(max_idle_per_host, limits, LocalHttpPolicy::LoopbackOnly)
+    }
+
+    pub fn new_with_policy(
+        max_idle_per_host: usize,
+        limits: ResponseLimits,
+        policy: LocalHttpPolicy,
+    ) -> Self {
         Self {
             idle: Mutex::new(HashMap::new()),
             max_idle_per_host: max_idle_per_host.max(1),
             idle_ttl: DEFAULT_IDLE_TTL,
             limits,
+            policy,
         }
+    }
+
+    pub fn with_policy(mut self, policy: LocalHttpPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    pub fn policy(&self) -> LocalHttpPolicy {
+        self.policy
     }
 
     pub fn with_idle_ttl(mut self, ttl: Duration) -> Self {
@@ -91,7 +114,7 @@ impl LoopbackHttpPool {
         guard.get(pool_key).map_or(0, Vec::len)
     }
 
-    /// Returns total idle keep-alive sockets across all loopback authorities.
+    /// Returns total idle keep-alive sockets across all loopback/LAN authorities.
     pub fn total_idle(&self) -> usize {
         let guard = self.idle.lock().unwrap_or_else(|e| e.into_inner());
         guard.values().map(Vec::len).sum()
@@ -103,41 +126,54 @@ impl LoopbackHttpPool {
         guard.clear();
     }
 
-    fn pop(&self, key: &str) -> Option<TcpStream> {
+    fn pop(&self, key: &str, policy: LocalHttpPolicy) -> Option<(TcpStream, IpAddr)> {
         let mut guard = self.idle.lock().unwrap_or_else(|e| e.into_inner());
         let list = guard.get_mut(key)?;
         let now = Instant::now();
         while let Some(conn) = list.pop() {
-            if now.saturating_duration_since(conn.returned_at) <= self.idle_ttl {
+            if now.saturating_duration_since(conn.returned_at) <= self.idle_ttl
+                && is_local_or_private_lan_ip(conn.peer_ip, policy)
+            {
                 if list.is_empty() {
                     guard.remove(key);
                 }
-                return Some(conn.stream);
+                return Some((conn.stream, conn.peer_ip));
             }
         }
         guard.remove(key);
         None
     }
 
-    fn put(&self, key: &str, stream: TcpStream) {
+    fn put(&self, key: &str, stream: TcpStream, peer_ip: IpAddr) {
         let mut guard = self.idle.lock().unwrap_or_else(|e| e.into_inner());
         let list = guard.entry(key.to_owned()).or_default();
         if list.len() < self.max_idle_per_host {
             list.push(PooledConn {
                 stream,
+                peer_ip,
                 returned_at: Instant::now(),
             });
         }
     }
 
-    /// Executes a buffered loopback HTTP/1.1 request with keep-alive reuse.
+    /// Executes a buffered local HTTP/1.1 request using the pool's configured [`LocalHttpPolicy`].
     pub fn send_request(
         &self,
         req: &HttpStreamRequest,
         cancel: &AtomicBool,
     ) -> Result<HttpResponse> {
+        self.send_request_with_policy(req, self.policy, cancel)
+    }
+
+    /// Executes a buffered local HTTP/1.1 request under an explicit [`LocalHttpPolicy`].
+    pub fn send_request_with_policy(
+        &self,
+        req: &HttpStreamRequest,
+        policy: LocalHttpPolicy,
+        cancel: &AtomicBool,
+    ) -> Result<HttpResponse> {
         let mut body = Vec::new();
-        let outcome = self.post_stream(req, cancel, &mut |chunk| {
+        let outcome = self.post_stream_with_policy(req, policy, cancel, &mut |chunk| {
             body.extend_from_slice(chunk);
             Ok(true)
         })?;
@@ -146,6 +182,59 @@ impl LoopbackHttpPool {
             content_type: outcome.content_type,
             body,
         })
+    }
+
+    /// Executes a streaming local HTTP/1.1 request under an explicit [`LocalHttpPolicy`],
+    /// preserving redirect refusal and verifying every resolved IP against `policy`.
+    pub fn post_stream_with_policy(
+        &self,
+        req: &HttpStreamRequest,
+        policy: LocalHttpPolicy,
+        cancel: &AtomicBool,
+        on_chunk: &mut dyn FnMut(&[u8]) -> Result<bool>,
+    ) -> Result<HttpStreamOutcome> {
+        let parsed = parse_local_http_with_policy(&req.url, policy)?;
+        let limits = self.effective_limits(req);
+        let wire = build_http11_request(req, &parsed)?;
+        let deadline = Instant::now() + Duration::from_secs(req.timeout_secs.max(1));
+
+        // Attempt once on a pooled keep-alive socket; retry on a fresh socket only when
+        // the pooled socket was closed by the peer before delivering any response bytes.
+        if let Some((mut pooled, peer_ip)) = self.pop(&parsed.pool_key, policy) {
+            match execute_once(
+                &mut pooled,
+                &wire,
+                deadline,
+                &limits,
+                true,
+                cancel,
+                on_chunk,
+            ) {
+                Ok((outcome, keep_alive)) => {
+                    if keep_alive {
+                        self.put(&parsed.pool_key, pooled, peer_ip);
+                    }
+                    return Ok(outcome);
+                }
+                Err(AttemptError::RetryableStale(_)) => {
+                    drop(pooled);
+                }
+                Err(AttemptError::Fatal(err)) => return Err(err),
+            }
+        }
+
+        let (mut fresh, peer_ip) = connect_local(&parsed, policy, deadline)?;
+        match execute_once(
+            &mut fresh, &wire, deadline, &limits, false, cancel, on_chunk,
+        ) {
+            Ok((outcome, keep_alive)) => {
+                if keep_alive {
+                    self.put(&parsed.pool_key, fresh, peer_ip);
+                }
+                Ok(outcome)
+            }
+            Err(AttemptError::RetryableStale(err) | AttemptError::Fatal(err)) => Err(err),
+        }
     }
 
     fn effective_limits(&self, req: &HttpStreamRequest) -> ResponseLimits {
@@ -164,48 +253,7 @@ impl HttpTransport for LoopbackHttpPool {
         cancel: &AtomicBool,
         on_chunk: &mut dyn FnMut(&[u8]) -> Result<bool>,
     ) -> Result<HttpStreamOutcome> {
-        let parsed = parse_loopback_http(&req.url)?;
-        let limits = self.effective_limits(req);
-        let wire = build_http11_request(req, &parsed)?;
-        let deadline = Instant::now() + Duration::from_secs(req.timeout_secs.max(1));
-
-        // Attempt once on a pooled keep-alive socket; retry on a fresh socket only when
-        // the pooled socket was closed by the peer before delivering any response bytes.
-        if let Some(mut pooled) = self.pop(&parsed.pool_key) {
-            match execute_once(
-                &mut pooled,
-                &wire,
-                deadline,
-                &limits,
-                true,
-                cancel,
-                on_chunk,
-            ) {
-                Ok((outcome, keep_alive)) => {
-                    if keep_alive {
-                        self.put(&parsed.pool_key, pooled);
-                    }
-                    return Ok(outcome);
-                }
-                Err(AttemptError::RetryableStale(_)) => {
-                    drop(pooled);
-                }
-                Err(AttemptError::Fatal(err)) => return Err(err),
-            }
-        }
-
-        let mut fresh = connect_loopback(&parsed, deadline)?;
-        match execute_once(
-            &mut fresh, &wire, deadline, &limits, false, cancel, on_chunk,
-        ) {
-            Ok((outcome, keep_alive)) => {
-                if keep_alive {
-                    self.put(&parsed.pool_key, fresh);
-                }
-                Ok(outcome)
-            }
-            Err(AttemptError::RetryableStale(err) | AttemptError::Fatal(err)) => Err(err),
-        }
+        self.post_stream_with_policy(req, self.policy, cancel, on_chunk)
     }
 }
 
@@ -227,26 +275,38 @@ fn is_stale_io_error(err: &io::Error) -> bool {
             | io::ErrorKind::BrokenPipe
             | io::ErrorKind::ConnectionReset
             | io::ErrorKind::ConnectionAborted
+            // macOS/Darwin returns ENOTCONN (os error 57) when writing to or
+            // configuring a pooled Unix/TCP socket after the peer hung up.
+            | io::ErrorKind::NotConnected
     )
 }
 
-fn connect_loopback(parsed: &ParsedLoopback, deadline: Instant) -> Result<TcpStream> {
+fn connect_local(
+    parsed: &ParsedLoopback,
+    policy: LocalHttpPolicy,
+    deadline: Instant,
+) -> Result<(TcpStream, IpAddr)> {
     let mut last_err = None;
     for addr in &parsed.addrs {
+        ensure!(
+            is_local_or_private_lan_ip(addr.ip(), policy),
+            "refusing HTTP connection target {} outside permitted policy",
+            addr.ip()
+        );
         let left = deadline.saturating_duration_since(Instant::now());
-        ensure!(!left.is_zero(), "loopback connect deadline elapsed");
+        ensure!(!left.is_zero(), "local HTTP connect deadline elapsed");
         let timeout = left.min(CONNECT_TIMEOUT);
         match TcpStream::connect_timeout(addr, timeout) {
             Ok(stream) => {
                 let _ = stream.set_nodelay(true);
-                return Ok(stream);
+                return Ok((stream, addr.ip()));
             }
             Err(err) => last_err = Some(err),
         }
     }
     Err(last_err
         .map(anyhow::Error::from)
-        .unwrap_or_else(|| anyhow::anyhow!("failed to connect to loopback endpoint")))
+        .unwrap_or_else(|| anyhow::anyhow!("failed to connect to local HTTP endpoint")))
 }
 
 fn build_http11_request(req: &HttpStreamRequest, parsed: &ParsedLoopback) -> Result<Vec<u8>> {
@@ -811,4 +871,19 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 
 fn find_crlf(buf: &[u8]) -> Option<usize> {
     buf.windows(2).position(|w| w == b"\r\n")
+}
+
+#[cfg(test)]
+mod stale_tests {
+    use super::*;
+
+    #[test]
+    fn darwin_not_connected_is_treated_as_stale_pooled_socket() {
+        assert!(is_stale_io_error(&io::Error::from(
+            io::ErrorKind::NotConnected
+        )));
+        assert!(!is_stale_io_error(&io::Error::from(
+            io::ErrorKind::TimedOut
+        )));
+    }
 }

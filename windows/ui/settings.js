@@ -109,6 +109,8 @@
     hotkeyKeycaps: document.getElementById("hotkey-keycaps"),
     hotkeyRecordBtn: document.getElementById("hotkey-record-btn"),
     hotkeyResetBtn: document.getElementById("hotkey-reset-btn"),
+    hotkeyDoubleTapLabel: document.getElementById("hotkey-double-tap-label"),
+    hotkeyDoubleTapChips: document.getElementById("hotkey-double-tap-chips"),
     hotkeyConflictBanner: document.getElementById("hotkey-conflict-banner"),
     panelKeybindingsDetails: document.getElementById("panel-keybindings-details"),
     panelKeybindingsSummaryMeta: document.getElementById("panel-keybindings-summary-meta"),
@@ -136,13 +138,17 @@
     clipboardMigrationKeepBtn: document.getElementById("clipboard-migration-keep-btn"),
     clipboardMigrationClearBtn: document.getElementById("clipboard-migration-clear-btn"),
     clipboardMigrationDismissBtn: document.getElementById("clipboard-migration-dismiss-btn"),
-    clipDeleteConfirm: document.getElementById("clip-delete-confirm"),
     clipboardEnabledToggle: document.getElementById("clipboard-enabled-toggle"),
+    clipboardHotkeyKeycaps: document.getElementById("clipboard-hotkey-keycaps"),
+    clipboardHotkeyRecordBtn: document.getElementById("clipboard-hotkey-record-btn"),
+    clipboardHotkeyClearBtn: document.getElementById("clipboard-hotkey-clear-btn"),
+    clipboardHotkeyConflictBanner: document.getElementById("clipboard-hotkey-conflict-banner"),
     clipboardLimitRange: document.getElementById("clipboard-limit-range"),
     clipboardLimitInput: document.getElementById("clipboard-limit-input"),
-    clipboardCountLabel: document.getElementById("clipboard-count-label"),
+    clipDeleteConfirm: document.getElementById("clip-delete-confirm"),
     clipAge: document.getElementById("clip-age"),
     clipKind: document.getElementById("clip-kind"),
+    clipboardCountLabel: document.getElementById("clipboard-count-label"),
     clipboardClearBtn: document.getElementById("clipboard-clear-btn"),
     clipboardClearConfirmBtn: document.getElementById("clipboard-clear-confirm-btn"),
     clipboardClearCancelBtn: document.getElementById("clipboard-clear-cancel-btn"),
@@ -159,6 +165,10 @@
     indexTotalPill: document.getElementById("index-total-pill"),
     indexStatusMsg: document.getElementById("index-status-msg"),
     indexPipelineProgress: document.getElementById("index-pipeline-progress"),
+    indexBatteryOverrideBadge: document.getElementById("index-battery-override-badge"),
+    indexBatteryBanner: document.getElementById("index-battery-banner"),
+    indexBatteryBannerText: document.getElementById("index-battery-banner-text"),
+    indexBatteryContinueBtn: document.getElementById("index-battery-continue-btn"),
     indexPauseResumeBtn: document.getElementById("index-pause-resume-btn"),
     pipelineScanRow: document.getElementById("pipeline-scan-row"),
     pipelineScanLabel: document.getElementById("pipeline-scan-label"),
@@ -239,6 +249,9 @@
     gemmaOpenDirBtn: document.getElementById("gemma-open-dir-btn"),
     gemmaRefreshBtn: document.getElementById("gemma-refresh-btn"),
     localOpenAiDisclosure: document.getElementById("local-openai-disclosure"),
+    allowLanHttpTitle: document.getElementById("allow-lan-http-title"),
+    allowLanHttpDesc: document.getElementById("allow-lan-http-desc"),
+    allowLanHttpToggle: document.getElementById("allow-lan-http-toggle"),
     embeddingBackendSelect: document.getElementById("embedding-backend-select"),
     localOpenAiUrlInput: document.getElementById("local-openai-url-input"),
     localOpenAiModelInput: document.getElementById("local-openai-model-input"),
@@ -367,8 +380,10 @@
     launch_at_login: false,
     default_file_action: "open",
     hotkey_status: { active: true, shortcut: "Alt+Space", conflict: null },
+    clipboard_hotkey_status: null,
     hotkey_modifiers: MOD_ALT,
     hotkey_vk: 0x20,
+    hotkey_double_tap: null,
     folder_aliases: {},
     quick_switch_folders: [],
     custom_quicklinks: [],
@@ -449,6 +464,7 @@
     embedding_backend: "gemma",
     local_openai_url: "",
     local_openai_model: "",
+    allow_lan_http: false,
     gemma_mirror: "huggingface",
     local_openai_test_result: null,
     keybindings: [],
@@ -462,16 +478,19 @@
 
   let scopeDraft = cloneScope(snapshot.index_scope);
   let scopeDirty = false;
-  let recordingClipboard = false;
   let recordingHotkey = false;
+  let recordingClipboardHotkey = false;
   let pendingStandaloneWinVk = null;
+  let pendingDoubleTapMod = null;
+  let lastStandardHotkey = { modifiers: MOD_ALT, vk: 0x20 };
   let isComposing = false;
   let confirmClearClipboard = false;
   let countRequest = 0;
+  let pendingItemDeleteId = null;
 
   function cleanupFilter() {
     const cutoff = new Date();
-    const age = dom.clipAge.value;
+    const age = dom.clipAge ? dom.clipAge.value : "all";
     if (age === "month") {
       const day = cutoff.getDate();
       cutoff.setDate(0);
@@ -479,19 +498,26 @@
     } else if (age !== "all") {
       cutoff.setDate(cutoff.getDate() - Number(age));
     }
-    return { kind: dom.clipKind.value, before_ms: age === "all" ? Number.MAX_SAFE_INTEGER : cutoff.getTime() };
+    return {
+      kind: dom.clipKind ? dom.clipKind.value : "all",
+      before_ms: age === "all" ? Number.MAX_SAFE_INTEGER : cutoff.getTime(),
+    };
   }
 
   function showCleanupCount(count) {
-    dom.clipboardCountLabel.textContent = count == null
-      ? t("统计中…", "Counting…")
-      : t(`符合条件 ${count} 条`, `${count} matching clips`);
-    dom.clipboardClearBtn.disabled = dom.clipboardClearConfirmBtn.disabled = !count;
+    if (dom.clipboardCountLabel) {
+      dom.clipboardCountLabel.textContent =
+        count == null
+          ? t("统计中…", "Counting…")
+          : t(`符合条件 ${count} 条`, `${count} matching clips`);
+    }
+    if (dom.clipboardClearBtn) dom.clipboardClearBtn.disabled = !count;
+    if (dom.clipboardClearConfirmBtn) dom.clipboardClearConfirmBtn.disabled = !count;
   }
 
   function refreshCleanupCount() {
     countRequest++;
-    if (!snapshot.clipboard_items?.some(item => !item.pinned)) {
+    if (!snapshot.clipboard_items || !snapshot.clipboard_items.some((item) => item && !item.pinned)) {
       showCleanupCount(0);
       return;
     }
@@ -537,8 +563,314 @@
     return isZh() ? zhText : enText;
   }
 
-  function tKey(key, vars) {
-    return window.LumenI18n ? window.LumenI18n.tKey(key, vars) : key;
+  function tKey(key, vars, fallback) {
+    const val = window.LumenI18n ? window.LumenI18n.tKey(key, vars) : key;
+    if (fallback && val === key) {
+      return fallback;
+    }
+    return val;
+  }
+
+  const DOUBLE_TAP_CANONICAL_SPECS = new Set([
+    "Double+Ctrl",
+    "Double+Alt",
+    "Double+Shift",
+    "Double+Win",
+  ]);
+
+  function normalizeDoubleTapSpec(raw) {
+    const text = String(raw || "").trim();
+    if (!text) return "";
+    if (DOUBLE_TAP_CANONICAL_SPECS.has(text)) return text;
+    const lower = text.toLowerCase().replace(/[\s_-]+/g, "+");
+    if (lower === "double+ctrl" || lower === "double+control" || lower === "ctrl+ctrl" || lower === "control") {
+      return "Double+Ctrl";
+    }
+    if (lower === "double+alt" || lower === "double+option" || lower === "alt+alt" || lower === "alt") {
+      return "Double+Alt";
+    }
+    if (lower === "double+shift" || lower === "shift+shift" || lower === "shift") {
+      return "Double+Shift";
+    }
+    if (lower === "double+win" || lower === "double+super" || lower === "double+meta" || lower === "win+win" || lower === "super") {
+      return "Double+Win";
+    }
+    return "";
+  }
+
+  function domEventToDoubleTapSpec(e) {
+    const code = String(e.code || "");
+    const key = String(e.key || "");
+    if (code === "ControlLeft" || code === "ControlRight" || key === "Control") {
+      return "Double+Ctrl";
+    }
+    if (code === "AltLeft" || code === "AltRight" || key === "Alt") {
+      return "Double+Alt";
+    }
+    if (code === "ShiftLeft" || code === "ShiftRight" || key === "Shift") {
+      return "Double+Shift";
+    }
+    return "";
+  }
+
+  function parseStrictIpv4(host) {
+    const parts = host.split(".");
+    if (parts.length !== 4) return null;
+    const octets = [];
+    for (const part of parts) {
+      if (!/^(?:0|[1-9]\d{0,2})$/.test(part)) return null;
+      const num = Number(part);
+      if (!Number.isInteger(num) || num < 0 || num > 255) return null;
+      octets.push(num);
+    }
+    return octets;
+  }
+
+  function isRfc1918Octets(octets) {
+    if (!octets || octets.length !== 4) return false;
+    if (octets[0] === 10) return true;
+    if (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31) return true;
+    if (octets[0] === 192 && octets[1] === 168) return true;
+    return false;
+  }
+
+  function parseIpv6Groups(raw) {
+    let text = String(raw || "").trim().toLowerCase();
+    if (!text || text.includes("%")) return null;
+    // Handle trailing embedded IPv4 (e.g. ::ffff:192.168.1.5)
+    const lastColon = text.lastIndexOf(":");
+    if (lastColon >= 0 && text.slice(lastColon + 1).includes(".")) {
+      const v4 = parseStrictIpv4(text.slice(lastColon + 1));
+      if (!v4) return null;
+      const hi = ((v4[0] << 8) | v4[1]).toString(16);
+      const lo = ((v4[2] << 8) | v4[3]).toString(16);
+      text = `${text.slice(0, lastColon + 1)}${hi}:${lo}`;
+    }
+    const halves = text.split("::");
+    if (halves.length > 2) return null;
+    const parseSide = (side) => {
+      if (!side) return [];
+      const parts = side.split(":");
+      const out = [];
+      for (const p of parts) {
+        if (!/^[0-9a-f]{1,4}$/.test(p)) return null;
+        out.push(parseInt(p, 16));
+      }
+      return out;
+    };
+    const left = parseSide(halves[0]);
+    if (!left) return null;
+    if (halves.length === 1) {
+      return left.length === 8 ? left : null;
+    }
+    const right = parseSide(halves[1]);
+    if (!right) return null;
+    const missing = 8 - (left.length + right.length);
+    if (missing < 1) return null;
+    return [...left, ...new Array(missing).fill(0), ...right];
+  }
+
+  function isIpv6Loopback(groups) {
+    return (
+      groups.length === 8 &&
+      groups[0] === 0 &&
+      groups[1] === 0 &&
+      groups[2] === 0 &&
+      groups[3] === 0 &&
+      groups[4] === 0 &&
+      groups[5] === 0 &&
+      groups[6] === 0 &&
+      groups[7] === 1
+    );
+  }
+
+  function isIpv6PrivateLan(groups) {
+    if (!groups || groups.length !== 8) return false;
+    // IPv6 ULA fc00::/7
+    if ((groups[0] & 0xfe00) === 0xfc00) return true;
+    // IPv4-mapped ::ffff:a.b.c.d
+    if (
+      groups[0] === 0 &&
+      groups[1] === 0 &&
+      groups[2] === 0 &&
+      groups[3] === 0 &&
+      groups[4] === 0 &&
+      groups[5] === 0xffff
+    ) {
+      const octets = [
+        (groups[6] >> 8) & 0xff,
+        groups[6] & 0xff,
+        (groups[7] >> 8) & 0xff,
+        groups[7] & 0xff,
+      ];
+      return isRfc1918Octets(octets);
+    }
+    return false;
+  }
+
+  function isValidMdnsLocalHost(host) {
+    if (!host || host.length > 253 || host.startsWith(".") || host.endsWith(".")) {
+      return false;
+    }
+    const labels = host.split(".");
+    if (labels.length < 2) return false;
+    if (labels[labels.length - 1].toLowerCase() !== "local") return false;
+    for (const label of labels) {
+      if (!label || label.length > 63) return false;
+      if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label)) return false;
+    }
+    return true;
+  }
+
+  function isValidPortTail(tail) {
+    if (!tail) return true;
+    if (!tail.startsWith(":")) return false;
+    const digits = tail.slice(1);
+    if (!/^\d{1,5}$/.test(digits)) return false;
+    const port = Number(digits);
+    return Number.isInteger(port) && port >= 1 && port <= 65535;
+  }
+
+  function effectiveAllowLanHttp() {
+    if (dom.allowLanHttpToggle) {
+      return Boolean(dom.allowLanHttpToggle.checked);
+    }
+    return Boolean(snapshot.allow_lan_http);
+  }
+
+  function validateEndpointUrlClient(rawUrl, allowLanHttp, options) {
+    const allowHttps = Boolean(options && options.allowHttps);
+    const trimmed = String(rawUrl || "").trim();
+    if (!trimmed) {
+      return { ok: false, error: t("请填写服务地址 (Base URL)。", "Enter an endpoint Base URL.") };
+    }
+    if (trimmed.length > 1024 || /[\x00-\x20\x7f\\]/.test(trimmed)) {
+      return { ok: false, error: t("URL 包含非法字符或过长。", "Endpoint URL contains disallowed characters or is too long.") };
+    }
+    if (trimmed.includes("?") || trimmed.includes("#")) {
+      return { ok: false, error: t("URL 不能包含查询参数 (?) 或片段 (#)。", "Endpoint URL must not contain query (?) or fragment (#) components.") };
+    }
+    const sep = trimmed.indexOf("://");
+    if (sep <= 0) {
+      return {
+        ok: false,
+        error: allowHttps
+          ? t("URL 必须以 HTTP 或 HTTPS 协议开头。", "URL must start with an HTTP or HTTPS scheme.")
+          : t("本地 Embedding 服务 URL 必须使用本地 HTTP 协议。", "Local embedding URL must use a local HTTP scheme."),
+      };
+    }
+    const scheme = trimmed.slice(0, sep).toLowerCase();
+    const rest = trimmed.slice(sep + 3);
+    const slash = rest.indexOf("/");
+    const authority = slash >= 0 ? rest.slice(0, slash) : rest;
+    const rawPath = slash >= 0 ? rest.slice(slash) : "";
+
+    if (!authority || authority.includes("@")) {
+      return { ok: false, error: t("URL 主机部分无效或包含用户信息。", "Invalid URL host or disallowed userinfo (@).") };
+    }
+    if (rawPath.split("/").some((seg) => seg === "..")) {
+      return { ok: false, error: t("URL 路径不能包含 '..'。", "URL path must not contain '..'.") };
+    }
+
+    if (scheme === "https") {
+      if (!allowHttps) {
+        return {
+          ok: false,
+          error: t(
+            "本地 Embedding 服务仅支持本机或局域网 HTTP 地址。",
+            "Local embedding endpoints only accept local HTTP URLs."
+          ),
+        };
+      }
+      if (authority.startsWith("[")) {
+        const close = authority.indexOf("]");
+        if (close <= 1 || !isValidPortTail(authority.slice(close + 1))) {
+          return { ok: false, error: t("HTTPS IPv6 地址或端口格式无效。", "Invalid HTTPS IPv6 address or port.") };
+        }
+      } else {
+        if (authority.includes("[") || authority.includes("]")) {
+          return { ok: false, error: t("HTTPS 主机名格式无效。", "Malformed HTTPS host.") };
+        }
+        const colon = authority.indexOf(":");
+        const host = colon >= 0 ? authority.slice(0, colon) : authority;
+        const tail = colon >= 0 ? authority.slice(colon) : "";
+        if (!host || !isValidPortTail(tail)) {
+          return { ok: false, error: t("HTTPS 主机或端口无效。", "Invalid HTTPS host or port.") };
+        }
+      }
+      return { ok: true };
+    }
+
+    if (scheme !== "http") {
+      return {
+        ok: false,
+        error: allowHttps
+          ? t("仅支持 HTTPS 或本地/局域网 HTTP 地址。", "Only HTTPS or local/private-LAN HTTP URLs are supported.")
+          : t("仅支持本机或局域网 HTTP 地址。", "Only local/private-LAN HTTP URLs are supported."),
+      };
+    }
+
+    const lanDisabledHint = t(
+      "检测到内网 HTTP 地址。请先开启「允许局域网 / 内网 HTTP 端点」，或改用 HTTPS。",
+      "Private LAN HTTP requires enabling \"Allow LAN / Private-Network HTTP\" first (or use HTTPS)."
+    );
+    const publicHttpRejectedHint = allowHttps
+      ? t(
+          "公网地址或受限网段 (如 169.254.x.x / 0.0.0.0) 不允许明文 HTTP，请使用 HTTPS 或本机/私网地址。",
+          "Plaintext HTTP is rejected for public domains, public IPs, 169.254.x.x, and 0.0.0.0. Use HTTPS or a loopback/RFC1918/ULA/.local host."
+        )
+      : t(
+          "本地 Embedding 拒绝公网或受限明文 HTTP (如 169.254.x.x / 0.0.0.0)；请使用 127.0.0.1 / localhost 或开启局域网选项后的内网地址。",
+          "Plaintext HTTP is rejected for public domains, public IPs, 169.254.x.x, and 0.0.0.0. Use loopback or an opt-in RFC1918/ULA/.local address."
+        );
+
+    if (authority.startsWith("[")) {
+      const close = authority.indexOf("]");
+      if (close <= 1) {
+        return { ok: false, error: t("IPv6 地址括号未闭合。", "Unclosed IPv6 bracket in URL.") };
+      }
+      const inner = authority.slice(1, close);
+      const tail = authority.slice(close + 1);
+      if (!isValidPortTail(tail)) {
+        return { ok: false, error: t("URL 端口号无效。", "Invalid port in URL.") };
+      }
+      const groups = parseIpv6Groups(inner);
+      if (!groups) {
+        return { ok: false, error: t("IPv6 地址格式无效。", "Invalid IPv6 literal in URL.") };
+      }
+      if (isIpv6Loopback(groups)) {
+        return { ok: true };
+      }
+      if (isIpv6PrivateLan(groups)) {
+        return allowLanHttp ? { ok: true } : { ok: false, error: lanDisabledHint };
+      }
+      return { ok: false, error: publicHttpRejectedHint };
+    }
+
+    if (authority.includes("[") || authority.includes("]")) {
+      return { ok: false, error: t("URL 主机括号格式无效。", "Malformed brackets in URL host.") };
+    }
+    const colon = authority.indexOf(":");
+    const host = (colon >= 0 ? authority.slice(0, colon) : authority).toLowerCase();
+    const tail = colon >= 0 ? authority.slice(colon) : "";
+    if (!host || !isValidPortTail(tail)) {
+      return { ok: false, error: t("URL 主机或端口号无效。", "Invalid URL host or port.") };
+    }
+
+    if (host === "127.0.0.1" || host === "localhost") {
+      return { ok: true };
+    }
+    const v4 = parseStrictIpv4(host);
+    if (v4) {
+      if (isRfc1918Octets(v4)) {
+        return allowLanHttp ? { ok: true } : { ok: false, error: lanDisabledHint };
+      }
+      return { ok: false, error: publicHttpRejectedHint };
+    }
+    if (isValidMdnsLocalHost(host)) {
+      return allowLanHttp ? { ok: true } : { ok: false, error: lanDisabledHint };
+    }
+    return { ok: false, error: publicHttpRejectedHint };
   }
 
   function isImeActive(e) {
@@ -679,14 +1011,16 @@
     if (next && recordingPanelActionId) {
       stopPanelKeybindingRecording(true);
     }
+    if (next && recordingClipboardHotkey) {
+      stopClipboardHotkeyRecording(true);
+    }
     const changed = recordingHotkey !== next;
-    const clipboard = recordingClipboard;
     recordingHotkey = next;
-    if (!next) recordingClipboard = false;
     pendingStandaloneWinVk = null;
+    pendingDoubleTapMod = null;
     renderHotkeySection();
     if (notifyHost && changed) {
-      postToHost({ type: clipboard ? "set_panel_keybinding_recording" : "set_hotkey_recording", active: recordingHotkey });
+      postToHost({ type: "set_hotkey_recording", active: recordingHotkey });
     }
   }
 
@@ -695,10 +1029,34 @@
     setHotkeyRecording(false, notifyHost);
   }
 
+  function setClipboardHotkeyRecording(active, notifyHost = true) {
+    const next = Boolean(active);
+    if (next && recordingHotkey) {
+      stopHotkeyRecording(true);
+    }
+    if (next && recordingPanelActionId) {
+      stopPanelKeybindingRecording(true);
+    }
+    const changed = recordingClipboardHotkey !== next;
+    recordingClipboardHotkey = next;
+    renderClipboardHotkeySection();
+    if (notifyHost && changed) {
+      postToHost({ type: "set_panel_keybinding_recording", active: recordingClipboardHotkey });
+    }
+  }
+
+  function stopClipboardHotkeyRecording(notifyHost = true) {
+    if (!recordingClipboardHotkey) return;
+    setClipboardHotkeyRecording(false, notifyHost);
+  }
+
   function setPanelKeybindingRecording(actionId, notifyHost = true) {
     const next = actionId || null;
     if (next && recordingHotkey) {
       stopHotkeyRecording(true);
+    }
+    if (next && recordingClipboardHotkey) {
+      stopClipboardHotkeyRecording(true);
     }
     const wasActive = Boolean(recordingPanelActionId);
     const isActive = Boolean(next);
@@ -716,6 +1074,7 @@
 
   function setActiveTab(tabName, updateHash) {
     stopHotkeyRecording();
+    stopClipboardHotkeyRecording();
     stopPanelKeybindingRecording();
     if (window.LumenSettingsAssist && typeof window.LumenSettingsAssist.closeHelpPopover === "function") {
       window.LumenSettingsAssist.closeHelpPopover();
@@ -961,22 +1320,23 @@
       typeof snapshot.hotkey_modifiers === "number" ? snapshot.hotkey_modifiers : MOD_ALT;
     const resolvedVk =
       typeof snapshot.hotkey_vk === "number" && snapshot.hotkey_vk > 0 ? snapshot.hotkey_vk : 0x20;
+    const activeDoubleTap =
+      normalizeDoubleTapSpec(snapshot.hotkey_double_tap) ||
+      normalizeDoubleTapSpec(snapshot.hotkey_status && snapshot.hotkey_status.shortcut);
+    if (!activeDoubleTap && resolvedVk > 0) {
+      lastStandardHotkey = { modifiers: resolvedMods, vk: resolvedVk };
+    }
     const shortcutText =
+      activeDoubleTap ||
       (snapshot.hotkey_status && snapshot.hotkey_status.shortcut) ||
       formatHotkeyString(resolvedMods, resolvedVk);
 
     dom.hotkeyKeycaps.textContent = "";
-    const clipButton = document.getElementById("clipboard-hotkey-record");
-    if (clipButton) {
-      clipButton.textContent = recordingClipboard ? t("取消录制", "Cancel") : t("录制…", "Record…");
-      document.getElementById("clipboard-hotkey-value").textContent = recordingClipboard
-        ? t("按下组合键", "Press shortcut") : snapshot.clipboard_hotkey || t("未设置", "Off");
-    }
-    if (recordingHotkey && !recordingClipboard) {
+    if (recordingHotkey) {
       dom.hotkeyKeycaps.classList.add("is-recording");
       dom.hotkeyKeycaps.textContent = t(
-        "请按下快捷键，支持单按 Win 键（Esc 取消）",
-        "Press shortcut or tap Win key (Esc cancels)"
+        "请按下快捷键，或双击 Ctrl / Alt / Shift、单按 Win（Esc 取消）",
+        "Press shortcut, double-tap Ctrl/Alt/Shift, or tap Win (Esc cancels)"
       );
       dom.hotkeyRecordBtn.textContent = t("取消录制", "Cancel");
     } else {
@@ -990,6 +1350,36 @@
       dom.hotkeyRecordBtn.textContent = t("录制…", "Record…");
     }
 
+    if (dom.hotkeyDoubleTapLabel) {
+      dom.hotkeyDoubleTapLabel.textContent = tKey(
+        "settings.hotkey.double_tap_label",
+        null,
+        "Double-Tap Trigger"
+      );
+    }
+    if (dom.hotkeyDoubleTapChips) {
+      dom.hotkeyDoubleTapChips.setAttribute(
+        "aria-label",
+        tKey("settings.hotkey.double_tap_label", null, "Double-Tap Trigger")
+      );
+      const chipLabels = {
+        "": tKey("settings.hotkey.double_tap_none", null, "Standard shortcut"),
+        "Double+Ctrl": tKey("settings.hotkey.double_tap_ctrl", null, "Double-Ctrl"),
+        "Double+Alt": tKey("settings.hotkey.double_tap_alt", null, "Double-Alt"),
+        "Double+Shift": tKey("settings.hotkey.double_tap_shift", null, "Double-Shift"),
+        "Double+Win": tKey("settings.hotkey.double_tap_win", null, "Double-Win"),
+      };
+      dom.hotkeyDoubleTapChips.querySelectorAll(".seg-btn").forEach((btn) => {
+        const val = btn.dataset.doubleTap || "";
+        if (Object.prototype.hasOwnProperty.call(chipLabels, val)) {
+          btn.textContent = chipLabels[val];
+        }
+        const selected = val === activeDoubleTap;
+        btn.classList.toggle("is-active", selected);
+        btn.setAttribute("aria-pressed", selected ? "true" : "false");
+      });
+    }
+
     const conflict = snapshot.hotkey_status && snapshot.hotkey_status.conflict;
     if (conflict) {
       dom.hotkeyConflictBanner.hidden = false;
@@ -1001,6 +1391,54 @@
 
     if (dom.cheatGlobalHotkey) {
       dom.cheatGlobalHotkey.textContent = shortcutText;
+    }
+  }
+
+  function renderClipboardHotkeySection() {
+    if (!dom.clipboardHotkeyKeycaps || !dom.clipboardHotkeyRecordBtn) return;
+    const status = snapshot.clipboard_hotkey_status || null;
+    const shortcutText = (status && status.shortcut) || "";
+
+    dom.clipboardHotkeyKeycaps.textContent = "";
+    if (recordingClipboardHotkey) {
+      dom.clipboardHotkeyKeycaps.classList.add("is-recording");
+      dom.clipboardHotkeyKeycaps.textContent = t(
+        "请按下组合键或功能键（Esc 取消）",
+        "Press a modifier combo or F-key (Esc cancels)"
+      );
+      dom.clipboardHotkeyRecordBtn.textContent = t("取消录制", "Cancel");
+    } else {
+      dom.clipboardHotkeyKeycaps.classList.remove("is-recording");
+      if (shortcutText) {
+        const tokens = shortcutText.split("+").filter(Boolean);
+        for (const tok of tokens) {
+          const kbd = document.createElement("kbd");
+          kbd.textContent = tok;
+          dom.clipboardHotkeyKeycaps.appendChild(kbd);
+        }
+      } else {
+        const unset = document.createElement("span");
+        unset.className = "hotkey-unset-label";
+        unset.textContent = t("未设置", "Not set");
+        dom.clipboardHotkeyKeycaps.appendChild(unset);
+      }
+      dom.clipboardHotkeyRecordBtn.textContent = t("录制…", "Record…");
+    }
+
+    if (dom.clipboardHotkeyClearBtn) {
+      dom.clipboardHotkeyClearBtn.textContent = t("清除", "Clear");
+      dom.clipboardHotkeyClearBtn.disabled = !shortcutText && !(status && status.conflict);
+    }
+
+    if (dom.clipboardHotkeyConflictBanner) {
+      const conflict = status && status.conflict;
+      if (conflict) {
+        dom.clipboardHotkeyConflictBanner.hidden = false;
+        dom.clipboardHotkeyConflictBanner.textContent = `${t("快捷键冲突：", "Shortcut conflict: ")}${conflict}`;
+      } else {
+        dom.clipboardHotkeyConflictBanner.hidden = true;
+        dom.clipboardHotkeyConflictBanner.textContent = "";
+      }
     }
   }
 
@@ -1310,7 +1748,10 @@
 
     dom.selectionEnabledToggle.checked = Boolean(snapshot.selection_enabled);
     dom.clipboardEnabledToggle.checked = Boolean(snapshot.clipboard_enabled);
-    dom.clipDeleteConfirm.checked = !snapshot.skip_clip_delete_confirmation;
+    if (dom.clipDeleteConfirm) {
+      dom.clipDeleteConfirm.checked = !snapshot.skip_clip_delete_confirmation;
+    }
+    renderClipboardHotkeySection();
 
     if (dom.clipboardMigrationBanner) {
       const migrationPending = Boolean(snapshot.clipboard_migration_pending);
@@ -1337,7 +1778,8 @@
     )} (${clipItems.length})`;
 
     dom.clipboardClearBtn.hidden = confirmClearClipboard;
-    dom.clipAge.disabled = dom.clipKind.disabled = confirmClearClipboard;
+    if (dom.clipAge) dom.clipAge.disabled = confirmClearClipboard;
+    if (dom.clipKind) dom.clipKind.disabled = confirmClearClipboard;
     dom.clipboardClearConfirmBtn.hidden = !confirmClearClipboard;
     dom.clipboardClearCancelBtn.hidden = !confirmClearClipboard;
 
@@ -1448,11 +1890,16 @@
 
         const delBtn = document.createElement("button");
         delBtn.type = "button";
-        delBtn.className = "btn btn-secondary btn-sm";
-        delBtn.textContent = t("删除", "Delete");
+        const isConfirming = pendingItemDeleteId === item.id;
+        delBtn.className = isConfirming ? "btn btn-danger btn-sm" : "btn btn-secondary btn-sm";
+        delBtn.textContent = isConfirming ? t("确认删除", "Confirm Delete") : t("删除", "Delete");
         delBtn.addEventListener("click", () => {
-          if (snapshot.skip_clip_delete_confirmation || window.confirm(t("删除此记录？", "Delete this clip?"))) {
+          if (snapshot.skip_clip_delete_confirmation || pendingItemDeleteId === item.id) {
+            pendingItemDeleteId = null;
             postToHost({ type: "clipboard_action", action: "delete", id: item.id });
+          } else {
+            pendingItemDeleteId = item.id;
+            renderGeneralTab();
           }
         });
 
@@ -1591,8 +2038,50 @@
         imgCov &&
         (imgCov.vectors > 0 || imgCov.vector_limit > 0 || imgCov.running || imgCov.pending || imgCov.limited)
       );
-      const showPipeline = showScan || showContent || showSemantic || showImage || Boolean(idx.indexing) || isPaused;
+      const batteryPaused = Boolean(idx.battery_paused) && !isPaused;
+      const allowHeavyOnBattery = Boolean(idx.allow_heavy_on_battery) && !isPaused;
+      const showBatteryOverrideBadge = !batteryPaused && allowHeavyOnBattery;
+      const showPipeline =
+        showScan ||
+        showContent ||
+        showSemantic ||
+        showImage ||
+        Boolean(idx.indexing) ||
+        isPaused ||
+        batteryPaused ||
+        showBatteryOverrideBadge;
       dom.indexPipelineProgress.hidden = !showPipeline;
+
+      if (dom.indexBatteryBanner) {
+        dom.indexBatteryBanner.hidden = !batteryPaused;
+        if (batteryPaused) {
+          if (dom.indexBatteryBannerText) {
+            dom.indexBatteryBannerText.textContent = tKey(
+              "settings.battery.paused_notice",
+              null,
+              "Semantic & image indexing paused on battery to save power."
+            );
+          }
+          if (dom.indexBatteryContinueBtn) {
+            dom.indexBatteryContinueBtn.textContent = tKey(
+              "settings.battery.continue_button",
+              null,
+              "Continue on Battery"
+            );
+          }
+        }
+      }
+
+      if (dom.indexBatteryOverrideBadge) {
+        dom.indexBatteryOverrideBadge.hidden = !showBatteryOverrideBadge;
+        if (showBatteryOverrideBadge) {
+          dom.indexBatteryOverrideBadge.textContent = tKey(
+            "settings.battery.continuing_notice",
+            null,
+            "Continuing on battery (resets on AC)"
+          );
+        }
+      }
 
       if (dom.pipelineScanRow) {
         dom.pipelineScanRow.hidden = !showScan;
@@ -2262,6 +2751,23 @@
     }
 
     dom.gemmaSemanticToggle.checked = Boolean(snapshot.gemma_semantic_enabled);
+    if (dom.allowLanHttpTitle) {
+      dom.allowLanHttpTitle.textContent = tKey(
+        "settings.network.allow_lan_http_title",
+        null,
+        "Allow LAN / Private-Network HTTP"
+      );
+    }
+    if (dom.allowLanHttpDesc) {
+      dom.allowLanHttpDesc.textContent = tKey(
+        "settings.network.allow_lan_http_desc",
+        null,
+        "Allow plaintext HTTP endpoints on private LANs (RFC 1918, IPv6 ULA, or .local) for local AI and embeddings. Loopback-only by default."
+      );
+    }
+    if (dom.allowLanHttpToggle) {
+      dom.allowLanHttpToggle.checked = Boolean(snapshot.allow_lan_http);
+    }
     setGemmaAssetBadge(dom.gemmaAssetModel, Boolean(g.has_model), t("文本模型 309 MB", "Text Model 309 MB"));
     setGemmaAssetBadge(dom.gemmaAssetProjector, Boolean(g.has_projector), t("图像投影器 555 MB", "Image Projector 555 MB"));
     setGemmaAssetBadge(dom.gemmaAssetRuntime, Boolean(g.has_runtime), "llama-server.exe");
@@ -3183,6 +3689,12 @@
 
       case "settings_snapshot": {
         snapshot = Object.assign({}, snapshot, msg);
+        if (!Object.prototype.hasOwnProperty.call(msg, "hotkey_double_tap")) {
+          const derived = normalizeDoubleTapSpec(
+            msg.hotkey_status && msg.hotkey_status.shortcut
+          );
+          snapshot.hotkey_double_tap = derived || null;
+        }
         if (
           snapshot.settings_catalog &&
           window.LumenSettingsAssist &&
@@ -3190,9 +3702,10 @@
         ) {
           window.LumenSettingsAssist.updateCatalog(snapshot.settings_catalog);
         }
-        if (recordingHotkey && !recordingClipboard && snapshot.hotkey_recording === false) {
+        if (recordingHotkey && snapshot.hotkey_recording === false) {
           recordingHotkey = false;
           pendingStandaloneWinVk = null;
+          pendingDoubleTapMod = null;
         }
         if (!scopeDirty) {
           scopeDraft = cloneScope(snapshot.index_scope);
@@ -3366,15 +3879,6 @@
       postToHost({ type: "set_launch_at_login", enabled: dom.launchAtLoginToggle.checked });
     });
 
-    document.getElementById("clipboard-hotkey-record")?.addEventListener("click", () => {
-      if (recordingHotkey) return stopHotkeyRecording(true);
-      recordingClipboard = true;
-      setHotkeyRecording(true);
-    });
-    document.getElementById("clipboard-hotkey-off")?.addEventListener("click", () => {
-      stopHotkeyRecording(true);
-      postToHost({ type: "set_clipboard_hotkey", modifiers: 0, vk: 0 });
-    });
     dom.hotkeyRecordBtn.addEventListener("click", () => {
       setHotkeyRecording(!recordingHotkey, true);
       if (recordingHotkey) {
@@ -3394,6 +3898,50 @@
       postToHost({ type: "set_hotkey", modifiers: MOD_ALT, vk: 0x20 });
     });
 
+    if (dom.hotkeyDoubleTapChips) {
+      dom.hotkeyDoubleTapChips.addEventListener("click", (e) => {
+        const btn = e.target.closest(".seg-btn");
+        if (!btn) return;
+        const spec = normalizeDoubleTapSpec(btn.dataset.doubleTap || "");
+        stopHotkeyRecording(false);
+        if (spec) {
+          postToHost({
+            type: "set_hotkey",
+            modifiers: 0,
+            vk: 0,
+            double_tap: spec,
+          });
+        } else {
+          const fallback = lastStandardHotkey || { modifiers: MOD_ALT, vk: 0x20 };
+          postToHost({
+            type: "set_hotkey",
+            modifiers: fallback.modifiers,
+            vk: fallback.vk,
+          });
+        }
+      });
+    }
+
+    if (dom.clipboardHotkeyRecordBtn) {
+      dom.clipboardHotkeyRecordBtn.addEventListener("click", () => {
+        if (recordingClipboardHotkey) {
+          stopClipboardHotkeyRecording(true);
+        } else {
+          setClipboardHotkeyRecording(true, true);
+        }
+        if (dom.clipboardHotkeyKeycaps && typeof dom.clipboardHotkeyKeycaps.focus === "function") {
+          dom.clipboardHotkeyKeycaps.focus();
+        }
+      });
+    }
+
+    if (dom.clipboardHotkeyClearBtn) {
+      dom.clipboardHotkeyClearBtn.addEventListener("click", () => {
+        stopClipboardHotkeyRecording(true);
+        postToHost({ type: "set_clipboard_hotkey", shortcut: null });
+      });
+    }
+
     if (dom.keybindingsResetAllBtn) {
       dom.keybindingsResetAllBtn.addEventListener("click", () => {
         stopPanelKeybindingRecording(true);
@@ -3409,11 +3957,13 @@
 
     window.addEventListener("blur", () => {
       stopHotkeyRecording(true);
+      stopClipboardHotkeyRecording(true);
       stopPanelKeybindingRecording(true);
     });
     document.addEventListener("visibilitychange", () => {
       if (document.hidden) {
         stopHotkeyRecording(true);
+        stopClipboardHotkeyRecording(true);
         stopPanelKeybindingRecording(true);
       }
     });
@@ -3479,6 +4029,58 @@
         });
         return;
       }
+      if (recordingClipboardHotkey) {
+        if (e.repeat) {
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
+        const key = String(e.key || "");
+        const code = String(e.code || "");
+        if (
+          MODIFIER_CODES.has(code) ||
+          key === "Control" ||
+          key === "Shift" ||
+          key === "Alt" ||
+          key === "AltGraph" ||
+          key === "Meta" ||
+          key === "OS"
+        ) {
+          return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        if (code === "Escape" || key === "Escape") {
+          stopClipboardHotkeyRecording(true);
+          return;
+        }
+        let modifiers = 0;
+        if (e.altKey) modifiers |= MOD_ALT;
+        if (e.ctrlKey) modifiers |= MOD_CONTROL;
+        if (e.shiftKey) modifiers |= MOD_SHIFT;
+        if (e.metaKey) modifiers |= MOD_WIN;
+
+        const vk = domEventToVk(e);
+        if (!vk) {
+          showToast(t("不支持此按键，请使用字母、数字、空格或功能键。", "Unsupported key. Use letters, digits, Space, or F-keys."), true);
+          return;
+        }
+        const isFunctionKey = vk >= 0x70 && vk <= 0x87;
+        if (modifiers === 0 && !isFunctionKey) {
+          showToast(
+            t(
+              "请搭配 Ctrl / Alt / Shift / Win 修饰键，或使用功能键。",
+              "Combine with Ctrl, Alt, Shift, or Win, or use an F-key."
+            ),
+            true
+          );
+          return;
+        }
+        const shortcut = formatHotkeyString(modifiers, vk);
+        stopClipboardHotkeyRecording(false);
+        postToHost({ type: "set_clipboard_hotkey", shortcut });
+        return;
+      }
       if (!recordingHotkey) return;
       if (e.repeat) {
         e.preventDefault();
@@ -3491,6 +4093,7 @@
       const isLeftWin = code === "MetaLeft" || code === "OSLeft";
       const isRightWin = code === "MetaRight" || code === "OSRight";
       if (isLeftWin || isRightWin || key === "Meta" || key === "OS") {
+        pendingDoubleTapMod = null;
         if (!e.ctrlKey && !e.altKey && !e.shiftKey) {
           pendingStandaloneWinVk = isRightWin ? VK_RWIN : VK_LWIN;
         } else {
@@ -3506,10 +4109,36 @@
         key === "AltGraph"
       ) {
         pendingStandaloneWinVk = null;
+        const dtSpec = domEventToDoubleTapSpec(e);
+        const otherModDown =
+          (dtSpec !== "Double+Ctrl" && Boolean(e.ctrlKey)) ||
+          (dtSpec !== "Double+Alt" && Boolean(e.altKey)) ||
+          (dtSpec !== "Double+Shift" && Boolean(e.shiftKey)) ||
+          Boolean(e.metaKey);
+        if (dtSpec && !otherModDown) {
+          if (dtSpec === "Double+Alt") {
+            e.preventDefault();
+          }
+          const now = Date.now();
+          if (
+            pendingDoubleTapMod &&
+            pendingDoubleTapMod.mod === dtSpec &&
+            pendingDoubleTapMod.upAt > 0 &&
+            now - pendingDoubleTapMod.upAt <= 400
+          ) {
+            pendingDoubleTapMod.tapCount = 2;
+            pendingDoubleTapMod.downAt = now;
+          } else {
+            pendingDoubleTapMod = { mod: dtSpec, downAt: now, upAt: 0, tapCount: 1 };
+          }
+        } else {
+          pendingDoubleTapMod = null;
+        }
         return;
       }
 
       pendingStandaloneWinVk = null;
+      pendingDoubleTapMod = null;
       e.preventDefault();
       e.stopPropagation();
 
@@ -3541,15 +4170,44 @@
         return;
       }
 
-      const clipboard = recordingClipboard;
-      setHotkeyRecording(false, clipboard);
-      postToHost({ type: clipboard ? "set_clipboard_hotkey" : "set_hotkey", modifiers, vk });
+      setHotkeyRecording(false, false);
+      postToHost({ type: "set_hotkey", modifiers, vk });
     }, true);
 
     document.addEventListener("keyup", (e) => {
-      if (recordingClipboard || !recordingHotkey || pendingStandaloneWinVk === null) return;
+      if (!recordingHotkey) return;
       const code = String(e.code || "");
       const key = String(e.key || "");
+      if (pendingDoubleTapMod) {
+        const releasedDt = domEventToDoubleTapSpec(e);
+        if (releasedDt && releasedDt === pendingDoubleTapMod.mod) {
+          const now = Date.now();
+          const holdMs = now - pendingDoubleTapMod.downAt;
+          if (holdMs > 350) {
+            pendingDoubleTapMod = null;
+            return;
+          }
+          if (pendingDoubleTapMod.tapCount === 1) {
+            pendingDoubleTapMod.upAt = now;
+            return;
+          }
+          if (pendingDoubleTapMod.tapCount === 2) {
+            e.preventDefault();
+            e.stopPropagation();
+            const dt = pendingDoubleTapMod.mod;
+            pendingDoubleTapMod = null;
+            setHotkeyRecording(false, false);
+            postToHost({
+              type: "set_hotkey",
+              modifiers: 0,
+              vk: 0,
+              double_tap: dt,
+            });
+            return;
+          }
+        }
+      }
+      if (pendingStandaloneWinVk === null) return;
       const releasedVk =
         code === "MetaLeft" || code === "OSLeft"
           ? VK_LWIN
@@ -3664,12 +4322,18 @@
       commitClipboardLimit(dom.clipboardLimitInput.value);
     });
 
-    dom.clipDeleteConfirm.addEventListener("change", () => {
-      postToHost({ type: "set_clip_delete_confirmation", enabled: dom.clipDeleteConfirm.checked });
-    });
+    if (dom.clipDeleteConfirm) {
+      dom.clipDeleteConfirm.addEventListener("change", () => {
+        pendingItemDeleteId = null;
+        postToHost({
+          type: "set_clip_delete_confirmation",
+          enabled: dom.clipDeleteConfirm.checked,
+        });
+      });
+    }
+    if (dom.clipAge) dom.clipAge.addEventListener("change", refreshCleanupCount);
+    if (dom.clipKind) dom.clipKind.addEventListener("change", refreshCleanupCount);
 
-    dom.clipAge.addEventListener("change", refreshCleanupCount);
-    dom.clipKind.addEventListener("change", refreshCleanupCount);
     dom.clipboardClearBtn.addEventListener("click", () => {
       confirmClearClipboard = true;
       renderGeneralTab();
@@ -3708,6 +4372,12 @@
     dom.indexReindexBtn.addEventListener("click", () => {
       postToHost({ type: "trigger_reindex" });
     });
+
+    if (dom.indexBatteryContinueBtn) {
+      dom.indexBatteryContinueBtn.addEventListener("click", () => {
+        postToHost({ type: "set_allow_heavy_on_battery", allow: true });
+      });
+    }
 
     if (dom.indexPauseResumeBtn) {
       dom.indexPauseResumeBtn.addEventListener("click", () => {
@@ -3897,6 +4567,14 @@
       postToHost({ type: "set_gemma_semantic_enabled", enabled: dom.gemmaSemanticToggle.checked });
     });
 
+    if (dom.allowLanHttpToggle) {
+      dom.allowLanHttpToggle.addEventListener("change", () => {
+        const enabled = Boolean(dom.allowLanHttpToggle.checked);
+        snapshot.allow_lan_http = enabled;
+        postToHost({ type: "set_allow_lan_http", enabled });
+      });
+    }
+
     dom.gemmaIndexBtn.addEventListener("click", () => {
       postToHost({ type: "trigger_gemma_index" });
     });
@@ -3984,12 +4662,19 @@
         const mirror = rawMirrorVal === "hf_mirror"
           ? "hf_mirror"
           : (rawMirrorVal === "huggingface" ? "huggingface" : "auto");
-        if (backend === "local_openai" && (!url || !model)) {
-          showToast(
-            t("请填写本地服务基址和向量模型名称。", "Enter both Local Base URL and Embedding Model."),
-            true
-          );
-          return;
+        if (backend === "local_openai") {
+          if (!url || !model) {
+            showToast(
+              t("请填写本地服务基址和向量模型名称。", "Enter both Local Base URL and Embedding Model."),
+              true
+            );
+            return;
+          }
+          const check = validateEndpointUrlClient(url, effectiveAllowLanHttp(), { allowHttps: false });
+          if (!check.ok) {
+            showToast(check.error, true);
+            return;
+          }
         }
         postToHost({
           type: "set_embedding_config",
@@ -4010,6 +4695,15 @@
             t("请先填写本地服务基址和向量模型名称。", "Enter Local Base URL and Embedding Model first."),
             true
           );
+          return;
+        }
+        const check = validateEndpointUrlClient(url, effectiveAllowLanHttp(), { allowHttps: false });
+        if (!check.ok) {
+          if (dom.localOpenAiStatus) {
+            dom.localOpenAiStatus.hidden = false;
+            dom.localOpenAiStatus.textContent = check.error;
+          }
+          showToast(check.error, true);
           return;
         }
         if (dom.localOpenAiStatus) {
@@ -4049,6 +4743,13 @@
         showToast(t("请先填写 API 基址。", "Enter an API Base URL first."), true);
         return;
       }
+      const check = validateEndpointUrlClient(baseUrl, effectiveAllowLanHttp(), { allowHttps: true });
+      if (!check.ok) {
+        dom.aiModelsStatus.hidden = false;
+        dom.aiModelsStatus.textContent = check.error;
+        showToast(check.error, true);
+        return;
+      }
       const apiKey = dom.aiApikeyInput.value.trim();
       dom.aiModelsStatus.hidden = false;
       dom.aiModelsStatus.textContent = t("正在获取模型列表…", "Fetching available models…");
@@ -4073,6 +4774,11 @@
       const apiKey = dom.aiApikeyInput.value.trim();
       if (!name || !baseUrl) {
         showToast(t("请填写提供商名称与 API 基址。", "Name and Base URL are required."), true);
+        return;
+      }
+      const check = validateEndpointUrlClient(baseUrl, effectiveAllowLanHttp(), { allowHttps: true });
+      if (!check.ok) {
+        showToast(check.error, true);
         return;
       }
       postToHost({
@@ -4293,6 +4999,7 @@
       setActiveTab,
       applySettingsTarget,
       renderAll,
+      validateEndpointUrlClient,
     };
   }
 
@@ -4302,7 +5009,8 @@
       window.LumenSettingsAssist.init({
         getLocaleIsZh: () => isZh(),
         onNavigate: (tab) => setActiveTab(tab, true),
-        isRecordingShortcut: () => Boolean(recordingHotkey || recordingPanelActionId),
+        isRecordingShortcut: () =>
+          Boolean(recordingHotkey || recordingClipboardHotkey || recordingPanelActionId),
       });
     }
     applySettingsTarget(window.location.hash, false);

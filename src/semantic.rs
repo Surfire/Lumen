@@ -25,7 +25,10 @@ use std::{
 const CHUNK_CHARS: usize = 512;
 const OVERLAP_CHARS: usize = 96;
 const EARLIEST_BREAK: usize = 320;
-const MAX_DOCUMENT_CHUNKS: usize = 512;
+const MAX_DOCUMENT_CHUNKS: usize = 128;
+const LEGACY_COUNT_FALLBACK_THRESHOLD: i64 = 1024;
+/// Structured/log text files remain lexical-only (FTS5) and are excluded from semantic vectors.
+const LEXICAL_ONLY_TEXT_EXTENSIONS: &[&str] = &["log", "csv", "tsv"];
 const LOW_RAM_MIN_TEXT_VECTOR_BYTES: u64 = 32 * 1024 * 1024;
 const LOW_RAM_MAX_TEXT_VECTOR_BYTES: u64 = 64 * 1024 * 1024;
 const BALANCED_MAX_TEXT_VECTOR_BYTES: u64 = 512 * 1024 * 1024;
@@ -86,33 +89,446 @@ pub(super) const SKIP_SCHEMA: &str = "
     END;
 ";
 
+macro_rules! versioned_count_triggers_sql {
+    () => {
+        "
+    CREATE TRIGGER IF NOT EXISTS semantic_versioned_chunk_deleted BEFORE DELETE ON semantic_chunk
+    BEGIN
+        DELETE FROM semantic_vector WHERE chunk_id=old.id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS semantic_versioned_vector_inserted AFTER INSERT ON semantic_vector
+        WHEN typeof(new.vector)='blob' AND length(new.vector)>=16
+         AND EXISTS(
+             SELECT 1 FROM semantic_chunk c
+             JOIN item i ON i.id=c.document_id
+             JOIN document_state ds ON ds.id=c.document_id
+             WHERE c.id=new.chunk_id
+               AND i.availability IN ('local','provider_metadata_only')
+         )
+    BEGIN
+        INSERT INTO semantic_vector_count(model, vectors, skipped) VALUES(new.model, 1, 0)
+            ON CONFLICT(model) DO UPDATE SET vectors=vectors+1;
+    END;
+    CREATE TRIGGER IF NOT EXISTS semantic_versioned_vector_deleted AFTER DELETE ON semantic_vector
+        WHEN typeof(old.vector)='blob' AND length(old.vector)>=16
+         AND EXISTS(
+             SELECT 1 FROM semantic_chunk c
+             JOIN item i ON i.id=c.document_id
+             JOIN document_state ds ON ds.id=c.document_id
+             WHERE c.id=old.chunk_id
+               AND i.availability IN ('local','provider_metadata_only')
+         )
+    BEGIN
+        UPDATE semantic_vector_count SET vectors=max(0, vectors-1) WHERE model=old.model;
+    END;
+    CREATE TRIGGER IF NOT EXISTS semantic_versioned_vector_skipped_inserted AFTER INSERT ON semantic_vector
+        WHEN new.vector IS NULL
+         AND EXISTS(
+             SELECT 1 FROM semantic_chunk c
+             JOIN item i ON i.id=c.document_id
+             JOIN document_state ds ON ds.id=c.document_id
+             WHERE c.id=new.chunk_id
+               AND i.availability IN ('local','provider_metadata_only')
+         )
+    BEGIN
+        INSERT INTO semantic_vector_count(model, vectors, skipped) VALUES(new.model, 0, 1)
+            ON CONFLICT(model) DO UPDATE SET skipped=skipped+1;
+    END;
+    CREATE TRIGGER IF NOT EXISTS semantic_versioned_vector_skipped_deleted AFTER DELETE ON semantic_vector
+        WHEN old.vector IS NULL
+         AND EXISTS(
+             SELECT 1 FROM semantic_chunk c
+             JOIN item i ON i.id=c.document_id
+             JOIN document_state ds ON ds.id=c.document_id
+             WHERE c.id=old.chunk_id
+               AND i.availability IN ('local','provider_metadata_only')
+         )
+    BEGIN
+        UPDATE semantic_vector_count SET skipped=max(0, skipped-1) WHERE model=old.model;
+    END;
+    CREATE TRIGGER IF NOT EXISTS semantic_versioned_vector_updated AFTER UPDATE OF vector ON semantic_vector
+        WHEN (
+            (typeof(old.vector)='blob' AND length(old.vector)>=16)
+                != (typeof(new.vector)='blob' AND length(new.vector)>=16)
+            OR (old.vector IS NULL) != (new.vector IS NULL)
+        )
+         AND EXISTS(
+             SELECT 1 FROM semantic_chunk c
+             JOIN item i ON i.id=c.document_id
+             JOIN document_state ds ON ds.id=c.document_id
+             WHERE c.id=new.chunk_id
+               AND i.availability IN ('local','provider_metadata_only')
+         )
+    BEGIN
+        INSERT INTO semantic_vector_count(model, vectors, skipped)
+        VALUES(
+            new.model,
+            CASE WHEN typeof(new.vector)='blob' AND length(new.vector)>=16 THEN 1 ELSE 0 END,
+            CASE WHEN new.vector IS NULL THEN 1 ELSE 0 END
+        )
+        ON CONFLICT(model) DO UPDATE SET
+            vectors=max(0, vectors
+                + (CASE WHEN typeof(new.vector)='blob' AND length(new.vector)>=16 THEN 1 ELSE 0 END)
+                - (CASE WHEN typeof(old.vector)='blob' AND length(old.vector)>=16 THEN 1 ELSE 0 END)),
+            skipped=max(0, skipped
+                + (CASE WHEN new.vector IS NULL THEN 1 ELSE 0 END)
+                - (CASE WHEN old.vector IS NULL THEN 1 ELSE 0 END));
+    END;
+    CREATE TRIGGER IF NOT EXISTS semantic_versioned_item_availability_left AFTER UPDATE OF availability ON item
+        WHEN old.availability IN ('local','provider_metadata_only')
+         AND new.availability NOT IN ('local','provider_metadata_only')
+         AND EXISTS(SELECT 1 FROM document_state WHERE id=old.id)
+         AND EXISTS(SELECT 1 FROM semantic_chunk WHERE document_id=old.id)
+    BEGIN
+        UPDATE semantic_vector_count
+        SET vectors=max(0, vectors - coalesce((
+                SELECT count(*) FROM semantic_chunk c
+                JOIN semantic_vector v INDEXED BY semantic_vector_chunk ON v.chunk_id=c.id
+                WHERE c.document_id=old.id AND v.model=semantic_vector_count.model
+                  AND typeof(v.vector)='blob' AND length(v.vector)>=16
+            ), 0)),
+            skipped=max(0, skipped - coalesce((
+                SELECT count(*) FROM semantic_chunk c
+                JOIN semantic_vector v INDEXED BY semantic_vector_chunk ON v.chunk_id=c.id
+                WHERE c.document_id=old.id AND v.model=semantic_vector_count.model
+                  AND v.vector IS NULL
+            ), 0))
+        WHERE model IN (
+            SELECT DISTINCT v.model FROM semantic_chunk c
+            JOIN semantic_vector v INDEXED BY semantic_vector_chunk ON v.chunk_id=c.id
+            WHERE c.document_id=old.id
+        );
+    END;
+    CREATE TRIGGER IF NOT EXISTS semantic_versioned_item_availability_entered AFTER UPDATE OF availability ON item
+        WHEN old.availability NOT IN ('local','provider_metadata_only')
+         AND new.availability IN ('local','provider_metadata_only')
+         AND EXISTS(SELECT 1 FROM document_state WHERE id=new.id)
+         AND EXISTS(SELECT 1 FROM semantic_chunk WHERE document_id=new.id)
+    BEGIN
+        INSERT INTO semantic_vector_count(model, vectors, skipped)
+        SELECT model, vecs, skips FROM (
+            SELECT v.model AS model,
+                   coalesce(sum(CASE WHEN typeof(v.vector)='blob' AND length(v.vector)>=16 THEN 1 ELSE 0 END), 0) AS vecs,
+                   coalesce(sum(CASE WHEN v.vector IS NULL THEN 1 ELSE 0 END), 0) AS skips
+            FROM semantic_chunk c
+            JOIN semantic_vector v INDEXED BY semantic_vector_chunk ON v.chunk_id=c.id
+            WHERE c.document_id=new.id
+            GROUP BY v.model
+        ) WHERE vecs > 0 OR skips > 0
+        ON CONFLICT(model) DO UPDATE SET
+            vectors=vectors + excluded.vectors,
+            skipped=skipped + excluded.skipped;
+    END;
+    CREATE TRIGGER IF NOT EXISTS semantic_versioned_item_deleted BEFORE DELETE ON item
+        WHEN old.availability IN ('local','provider_metadata_only')
+         AND EXISTS(SELECT 1 FROM document_state WHERE id=old.id)
+         AND EXISTS(SELECT 1 FROM semantic_chunk WHERE document_id=old.id)
+    BEGIN
+        UPDATE semantic_vector_count
+        SET vectors=max(0, vectors - coalesce((
+                SELECT count(*) FROM semantic_chunk c
+                JOIN semantic_vector v INDEXED BY semantic_vector_chunk ON v.chunk_id=c.id
+                WHERE c.document_id=old.id AND v.model=semantic_vector_count.model
+                  AND typeof(v.vector)='blob' AND length(v.vector)>=16
+            ), 0)),
+            skipped=max(0, skipped - coalesce((
+                SELECT count(*) FROM semantic_chunk c
+                JOIN semantic_vector v INDEXED BY semantic_vector_chunk ON v.chunk_id=c.id
+                WHERE c.document_id=old.id AND v.model=semantic_vector_count.model
+                  AND v.vector IS NULL
+            ), 0))
+        WHERE model IN (
+            SELECT DISTINCT v.model FROM semantic_chunk c
+            JOIN semantic_vector v INDEXED BY semantic_vector_chunk ON v.chunk_id=c.id
+            WHERE c.document_id=old.id
+        );
+    END;
+    CREATE TRIGGER IF NOT EXISTS semantic_versioned_doc_state_inserted AFTER INSERT ON document_state
+        WHEN EXISTS(SELECT 1 FROM item WHERE id=new.id AND availability IN ('local','provider_metadata_only'))
+         AND EXISTS(SELECT 1 FROM semantic_chunk WHERE document_id=new.id)
+    BEGIN
+        INSERT INTO semantic_vector_count(model, vectors, skipped)
+        SELECT model, vecs, skips FROM (
+            SELECT v.model AS model,
+                   coalesce(sum(CASE WHEN typeof(v.vector)='blob' AND length(v.vector)>=16 THEN 1 ELSE 0 END), 0) AS vecs,
+                   coalesce(sum(CASE WHEN v.vector IS NULL THEN 1 ELSE 0 END), 0) AS skips
+            FROM semantic_chunk c
+            JOIN semantic_vector v INDEXED BY semantic_vector_chunk ON v.chunk_id=c.id
+            WHERE c.document_id=new.id
+            GROUP BY v.model
+        ) WHERE vecs > 0 OR skips > 0
+        ON CONFLICT(model) DO UPDATE SET
+            vectors=vectors + excluded.vectors,
+            skipped=skipped + excluded.skipped;
+    END;
+    CREATE TRIGGER IF NOT EXISTS semantic_versioned_doc_state_deleted BEFORE DELETE ON document_state
+        WHEN EXISTS(SELECT 1 FROM item WHERE id=old.id AND availability IN ('local','provider_metadata_only'))
+         AND EXISTS(SELECT 1 FROM semantic_chunk WHERE document_id=old.id)
+    BEGIN
+        UPDATE semantic_vector_count
+        SET vectors=max(0, vectors - coalesce((
+                SELECT count(*) FROM semantic_chunk c
+                JOIN semantic_vector v INDEXED BY semantic_vector_chunk ON v.chunk_id=c.id
+                WHERE c.document_id=old.id AND v.model=semantic_vector_count.model
+                  AND typeof(v.vector)='blob' AND length(v.vector)>=16
+            ), 0)),
+            skipped=max(0, skipped - coalesce((
+                SELECT count(*) FROM semantic_chunk c
+                JOIN semantic_vector v INDEXED BY semantic_vector_chunk ON v.chunk_id=c.id
+                WHERE c.document_id=old.id AND v.model=semantic_vector_count.model
+                  AND v.vector IS NULL
+            ), 0))
+        WHERE model IN (
+            SELECT DISTINCT v.model FROM semantic_chunk c
+            JOIN semantic_vector v INDEXED BY semantic_vector_chunk ON v.chunk_id=c.id
+            WHERE c.document_id=old.id
+        );
+    END;
+"
+    };
+}
+
+const VERSIONED_COUNT_TRIGGERS: &str = versioned_count_triggers_sql!();
+
 // Additive to the legacy helper slot. The versioned store allows upgrades
 // without changing the legacy vectors or stranding them on rollback.
-pub(super) const VERSIONED_SCHEMA: &str = "
+pub(super) const VERSIONED_SCHEMA: &str = concat!(
+    "
     CREATE TABLE IF NOT EXISTS semantic_vector(
         model TEXT NOT NULL, chunk_id INTEGER NOT NULL,
         vector BLOB, PRIMARY KEY(model,chunk_id)
     ) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS semantic_vector_chunk ON semantic_vector(chunk_id);
     CREATE TABLE IF NOT EXISTS semantic_vector_count(
-        model TEXT PRIMARY KEY, vectors INTEGER NOT NULL CHECK(vectors>=0)
-    ) WITHOUT ROWID;
-    CREATE TRIGGER IF NOT EXISTS semantic_versioned_chunk_deleted AFTER DELETE ON semantic_chunk
-    BEGIN
-        DELETE FROM semantic_vector WHERE chunk_id=old.id;
-    END;
-    CREATE TRIGGER IF NOT EXISTS semantic_versioned_vector_inserted AFTER INSERT ON semantic_vector
-        WHEN new.vector IS NOT NULL
-    BEGIN
-        INSERT INTO semantic_vector_count VALUES(new.model,1)
-            ON CONFLICT(model) DO UPDATE SET vectors=vectors+1;
-    END;
-    CREATE TRIGGER IF NOT EXISTS semantic_versioned_vector_deleted AFTER DELETE ON semantic_vector
-        WHEN old.vector IS NOT NULL
-    BEGIN
-        UPDATE semantic_vector_count SET vectors=vectors-1 WHERE model=old.model;
-    END;
-";
+        model TEXT PRIMARY KEY,
+        vectors INTEGER NOT NULL CHECK(vectors>=0),
+        skipped INTEGER NOT NULL DEFAULT 0 CHECK(skipped>=0)
+    ) WITHOUT ROWID;",
+    versioned_count_triggers_sql!()
+);
+
+/// Returns `true` when `path` belongs to a natural-language document category
+/// eligible for semantic chunking & vector embedding. Source code
+/// (`CODE_EXTENSIONS`) and structured/log text (`.log`, `.csv`, `.tsv`) remain
+/// lexical-only (FTS5) even when `ContentFilter::enable_code` is enabled.
+pub(crate) fn is_semantic_eligible_path(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let lower = ext.to_ascii_lowercase();
+    if LEXICAL_ONLY_TEXT_EXTENSIONS.contains(&lower.as_str())
+        || crate::CODE_EXTENSIONS.contains(&lower.as_str())
+    {
+        return false;
+    }
+    DocumentKind::for_path(path).is_some()
+}
+
+fn has_live_vector_count_schema(conn: &Connection) -> Result<bool> {
+    let has_skipped: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('semantic_vector_count') WHERE name='skipped')",
+        )?
+        .query_row([], |r| r.get(0))?;
+    if !has_skipped {
+        return Ok(false);
+    }
+    Ok(conn
+        .prepare_cached(
+            "SELECT count(*)=11 FROM sqlite_schema
+             WHERE type='trigger' AND name IN (
+                 'semantic_versioned_chunk_deleted',
+                 'semantic_versioned_vector_inserted',
+                 'semantic_versioned_vector_deleted',
+                 'semantic_versioned_vector_skipped_inserted',
+                 'semantic_versioned_vector_skipped_deleted',
+                 'semantic_versioned_vector_updated',
+                 'semantic_versioned_item_availability_left',
+                 'semantic_versioned_item_availability_entered',
+                 'semantic_versioned_item_deleted',
+                 'semantic_versioned_doc_state_inserted',
+                 'semantic_versioned_doc_state_deleted'
+             )",
+        )?
+        .query_row([], |r| r.get(0))?)
+}
+
+fn ensure_vector_count_schema(conn: &Connection) -> Result<()> {
+    if !has_gemma_store(conn)? || has_live_vector_count_schema(conn)? {
+        return Ok(());
+    }
+    let tx = conn
+        .is_autocommit()
+        .then(|| conn.unchecked_transaction())
+        .transpose()?;
+    let db = tx.as_deref().unwrap_or(conn);
+    let has_table: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='semantic_vector_count')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_table {
+        db.execute_batch(
+            "CREATE TABLE semantic_vector_count(
+                 model TEXT PRIMARY KEY,
+                 vectors INTEGER NOT NULL CHECK(vectors>=0),
+                 skipped INTEGER NOT NULL DEFAULT 0 CHECK(skipped>=0)
+             ) WITHOUT ROWID;",
+        )?;
+    } else {
+        let has_skipped: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('semantic_vector_count') WHERE name='skipped')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_skipped {
+            db.execute_batch(
+                "ALTER TABLE semantic_vector_count ADD COLUMN skipped INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+    }
+    db.execute_batch(
+        "DROP TRIGGER IF EXISTS semantic_versioned_chunk_deleted;
+         DROP TRIGGER IF EXISTS semantic_versioned_vector_inserted;
+         DROP TRIGGER IF EXISTS semantic_versioned_vector_deleted;
+         DROP TRIGGER IF EXISTS semantic_versioned_vector_skipped_inserted;
+         DROP TRIGGER IF EXISTS semantic_versioned_vector_skipped_deleted;
+         DROP TRIGGER IF EXISTS semantic_versioned_vector_updated;
+         DROP TRIGGER IF EXISTS semantic_versioned_item_availability_left;
+         DROP TRIGGER IF EXISTS semantic_versioned_item_availability_entered;
+         DROP TRIGGER IF EXISTS semantic_versioned_item_deleted;
+         DROP TRIGGER IF EXISTS semantic_versioned_doc_state_inserted;
+         DROP TRIGGER IF EXISTS semantic_versioned_doc_state_deleted;",
+    )?;
+    db.execute_batch(VERSIONED_COUNT_TRIGGERS)?;
+    db.execute("DELETE FROM semantic_vector_count", [])?;
+    db.execute(
+        "INSERT INTO semantic_vector_count(model, vectors, skipped)
+         SELECT v.model,
+                coalesce(sum(CASE WHEN typeof(v.vector)='blob' AND length(v.vector)>=16 THEN 1 ELSE 0 END), 0),
+                coalesce(sum(CASE WHEN v.vector IS NULL THEN 1 ELSE 0 END), 0)
+         FROM semantic_vector v
+         JOIN semantic_chunk c ON c.id=v.chunk_id
+         JOIN item i ON i.id=c.document_id
+         JOIN document_state ds ON ds.id=c.document_id
+         WHERE i.availability IN ('local','provider_metadata_only')
+         GROUP BY v.model",
+        [],
+    )?;
+    if let Some(tx) = tx {
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+fn item_has_path_column(conn: &Connection) -> Result<bool> {
+    Ok(conn
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM pragma_table_info('item') WHERE name='path')")?
+        .query_row([], |r| r.get(0))?)
+}
+
+fn has_eligible_documents_without_store(conn: &Connection) -> Result<bool> {
+    if !item_has_path_column(conn)? {
+        return Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM document JOIN item USING(id) WHERE availability IN ('local','provider_metadata_only'))",
+            [],
+            |row| row.get(0),
+        )?);
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT i.path FROM document JOIN item i USING(id) WHERE i.availability IN ('local','provider_metadata_only')",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        if is_semantic_eligible_path(Path::new(row.get_ref(0)?.as_str()?)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn has_pending_unprepared_document(conn: &Connection) -> Result<bool> {
+    if !item_has_path_column(conn)? {
+        return Ok(conn
+            .prepare_cached(
+                "SELECT EXISTS(
+                    SELECT 1 FROM semantic_document p JOIN item i ON i.id=p.document_id
+                    JOIN document_state ds ON ds.id=p.document_id
+                    WHERE p.prepared=0 AND i.availability IN ('local','provider_metadata_only')
+                )",
+            )?
+            .query_row([], |r| r.get(0))?);
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT i.path FROM semantic_document p
+         JOIN item i ON i.id=p.document_id
+         JOIN document_state ds ON ds.id=p.document_id
+         WHERE p.prepared=0 AND i.availability IN ('local','provider_metadata_only')",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        if is_semantic_eligible_path(Path::new(row.get_ref(0)?.as_str()?)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn read_model_counts(conn: &Connection, model_id: &str, dims: usize) -> Result<(i64, i64)> {
+    if has_live_vector_count_schema(conn)? {
+        // O(1) point lookup on PRIMARY KEY(model); triggers keep vectors & skipped
+        // synchronized with live ('local'|'provider_metadata_only' + document_state) rows.
+        let counts: Option<(i64, i64)> = conn
+            .prepare_cached("SELECT vectors, skipped FROM semantic_vector_count WHERE model=?1")?
+            .query_row([model_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        return Ok(counts.unwrap_or((0, 0)));
+    }
+
+    // Legacy read-only catalog before open_write installs `skipped` + live triggers:
+    // keep large legacy databases O(1) by reading `semantic_vector_count.vectors` directly
+    // (subtracting any unverified items via `item_unverified`), while falling back to the
+    // exact scan only for tiny legacy fixtures (<= 1024 vectors).
+    let raw_vectors = model_count(conn, model_id)?;
+    if raw_vectors > LEGACY_COUNT_FALLBACK_THRESHOLD {
+        let has_unverified: bool = conn
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM item WHERE availability='unverified')")?
+            .query_row([], |r| r.get(0))?;
+        let unverified = if has_unverified {
+            conn.prepare_cached(
+                "SELECT count(*)
+                 FROM item i
+                 JOIN semantic_chunk c ON c.document_id=i.id
+                 JOIN semantic_vector v INDEXED BY semantic_vector_chunk
+                   ON v.chunk_id=c.id AND v.model=?1
+                 WHERE i.availability='unverified'
+                   AND typeof(v.vector)='blob' AND length(v.vector) IN (?2/2,?2)",
+            )?
+            .query_row(params![model_id, vector_bytes(dims)], |r| {
+                r.get::<_, i64>(0)
+            })?
+        } else {
+            0
+        };
+        return Ok(((raw_vectors - unverified).max(0), 0));
+    }
+    if raw_vectors == 0 {
+        let any_row: bool = conn
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM semantic_vector WHERE model=?1 LIMIT 1)")?
+            .query_row([model_id], |r| r.get(0))?;
+        if !any_row {
+            return Ok((0, 0));
+        }
+    }
+
+    Ok(conn
+        .prepare_cached(&format!(
+            "SELECT count(*) FILTER (WHERE {GEMMA_VECTOR}), count(*) FILTER (WHERE v.vector IS NULL) {GEMMA_LIVE}"
+        ))?
+        .query_row(params![model_id, vector_bytes(dims)], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?)
+}
 
 #[derive(serde::Serialize)]
 pub struct GemmaCoverage {
@@ -165,20 +581,10 @@ fn read_model_coverage(conn: &Connection, model_id: &str, dims: usize) -> Result
     // Provider documents are created only within explicit content roots and
     // pruned on scope changes, just like the rest of the document store.
     if !has_gemma_store(conn)? {
-        coverage.pending = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM document JOIN item USING(id) WHERE availability IN ('local','provider_metadata_only'))",
-            [],
-            |row| row.get(0),
-        )?;
+        coverage.pending = has_eligible_documents_without_store(conn)?;
         return Ok(coverage);
     }
-    (coverage.embedded_chunks, coverage.skipped_chunks) = conn
-        .prepare_cached(&format!(
-            "SELECT count(*) FILTER (WHERE {GEMMA_VECTOR}), count(*) FILTER (WHERE v.vector IS NULL) {GEMMA_LIVE}"
-        ))?
-        .query_row(params![model_id, vector_bytes(dims)], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })?;
+    (coverage.embedded_chunks, coverage.skipped_chunks) = read_model_counts(conn, model_id, dims)?;
     coverage.pending = model_pending(conn, model_id)?;
     coverage.limited = coverage.pending
         && coverage.chunk_limit > 0
@@ -276,25 +682,35 @@ fn coverage_for_optional_target(
     let pending = if !docs_enabled {
         false
     } else if !has_gemma_store(conn)? {
-        conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM document JOIN item USING(id) WHERE availability IN ('local','provider_metadata_only'))",
-            [],
-            |row| row.get(0),
-        )?
+        has_eligible_documents_without_store(conn)?
     } else {
-        conn.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM semantic_chunk c JOIN item i ON i.id=c.document_id
-                JOIN document_state ds ON ds.id=c.document_id
-                WHERE i.availability IN ('local','provider_metadata_only')
-             ) OR EXISTS(
-                SELECT 1 FROM semantic_document p JOIN item i ON i.id=p.document_id
-                JOIN document_state ds ON ds.id=p.document_id
-                WHERE p.prepared=0 AND i.availability IN ('local','provider_metadata_only')
-             )",
-            [],
-            |row| row.get(0),
-        )?
+        let has_chunk = if item_has_path_column(conn)? {
+            let mut stmt = conn.prepare_cached(
+                "SELECT i.path FROM semantic_chunk c JOIN item i ON i.id=c.document_id
+                 JOIN document_state ds ON ds.id=c.document_id
+                 WHERE i.availability IN ('local','provider_metadata_only')",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut found = false;
+            while let Some(row) = rows.next()? {
+                if is_semantic_eligible_path(Path::new(row.get_ref(0)?.as_str()?)) {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        } else {
+            conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM semantic_chunk c JOIN item i ON i.id=c.document_id
+                    JOIN document_state ds ON ds.id=c.document_id
+                    WHERE i.availability IN ('local','provider_metadata_only')
+                 )",
+                [],
+                |row| row.get(0),
+            )?
+        };
+        has_chunk || has_pending_unprepared_document(conn)?
     };
     Ok((
         None,
@@ -344,15 +760,19 @@ fn gemma_searchable(conn: &Connection) -> Result<bool> {
 }
 
 fn read_model_searchable(conn: &Connection, model_id: &str, dims: usize) -> Result<bool> {
-    Ok(documents_enabled(conn)?
-        && has_gemma_store(conn)?
-        && conn
-            .prepare_cached(&format!(
-                "SELECT EXISTS(SELECT 1 {GEMMA_LIVE} AND {GEMMA_VECTOR})"
-            ))?
-            .query_row(params![model_id, vector_bytes(dims)], |row| {
-                row.get::<_, bool>(0)
-            })?)
+    if !documents_enabled(conn)? || !has_gemma_store(conn)? {
+        return Ok(false);
+    }
+    if has_live_vector_count_schema(conn)? && model_count(conn, model_id)? == 0 {
+        return Ok(false);
+    }
+    Ok(conn
+        .prepare_cached(&format!(
+            "SELECT EXISTS(SELECT 1 {GEMMA_LIVE} AND {GEMMA_VECTOR})"
+        ))?
+        .query_row(params![model_id, vector_bytes(dims)], |row| {
+            row.get::<_, bool>(0)
+        })?)
 }
 
 fn read_gemma_searchable(conn: &Connection) -> Result<bool> {
@@ -429,6 +849,7 @@ pub(crate) fn ensure_active_pending_queue(conn: &Connection) -> Result<()> {
     if !has_gemma_store(conn)? {
         return Ok(());
     }
+    ensure_vector_count_schema(conn)?;
     let tables: bool = conn
         .prepare_cached(
             "SELECT count(*)=2 FROM sqlite_schema
@@ -451,7 +872,11 @@ pub(crate) fn ensure_active_pending_queue(conn: &Connection) -> Result<()> {
 }
 
 pub(crate) fn ensure_model_queue(conn: &Connection, model_id: &str) -> Result<()> {
-    if has_model_pending_queue(conn, model_id)? || !has_gemma_store(conn)? {
+    if !has_gemma_store(conn)? {
+        return Ok(());
+    }
+    ensure_vector_count_schema(conn)?;
+    if has_model_pending_queue(conn, model_id)? {
         return Ok(());
     }
     let model_sql = model_id.replace('\'', "''");
@@ -519,38 +944,53 @@ pub(crate) fn ensure_gemma_queue(conn: &Connection) -> Result<()> {
 fn gemma_queue_fetch_sql(fast: bool) -> String {
     if fast {
         format!(
-            "WITH next AS (SELECT c.id,c.document_id,c.start_byte,c.end_byte,i.mtime {GEMMA_QUEUE_FAST} AND gemma_pending_chunk.chunk_id>?1 ORDER BY i.mtime DESC,c.id LIMIT ?2)
-             SELECT n.id, CAST(substr(CAST(d.body AS BLOB),n.start_byte+1,n.end_byte-n.start_byte) AS TEXT)
+            "WITH next AS (SELECT c.id,c.document_id,c.start_byte,c.end_byte,i.mtime,i.path {GEMMA_QUEUE_FAST} AND gemma_pending_chunk.chunk_id>?1 ORDER BY i.mtime DESC,c.id LIMIT ?2)
+             SELECT n.id, CAST(substr(CAST(d.body AS BLOB),n.start_byte+1,n.end_byte-n.start_byte) AS TEXT), n.path
              FROM next n JOIN document d ON d.id=n.document_id ORDER BY n.mtime DESC,n.id"
         )
     } else {
         format!(
-            "WITH next AS (SELECT c.id,c.document_id,c.start_byte,c.end_byte,i.mtime {GEMMA_QUEUE} AND c.id>?2 ORDER BY i.mtime DESC,c.id LIMIT ?3)
-             SELECT n.id, CAST(substr(CAST(d.body AS BLOB),n.start_byte+1,n.end_byte-n.start_byte) AS TEXT)
+            "WITH next AS (SELECT c.id,c.document_id,c.start_byte,c.end_byte,i.mtime,i.path {GEMMA_QUEUE} AND c.id>?2 ORDER BY i.mtime DESC,c.id LIMIT ?3)
+             SELECT n.id, CAST(substr(CAST(d.body AS BLOB),n.start_byte+1,n.end_byte-n.start_byte) AS TEXT), n.path
              FROM next n JOIN document d ON d.id=n.document_id ORDER BY n.mtime DESC,n.id"
         )
     }
 }
 
 fn model_pending(conn: &Connection, model_id: &str) -> Result<bool> {
-    if has_model_pending_queue(conn, model_id)? {
-        return Ok(conn
-            .prepare_cached(&format!(
-                "SELECT EXISTS(SELECT 1 {GEMMA_QUEUE_FAST}) OR EXISTS(
-                SELECT 1 FROM semantic_document p JOIN item i ON i.id=p.document_id
-                JOIN document_state ds ON ds.id=p.document_id
-                WHERE p.prepared=0 AND i.availability IN ('local','provider_metadata_only'))"
-            ))?
-            .query_row([], |row| row.get(0))?);
-    }
-    Ok(conn
-        .prepare_cached(&format!(
-            "SELECT EXISTS(SELECT 1 {GEMMA_QUEUE}) OR EXISTS(
-            SELECT 1 FROM semantic_document p JOIN item i ON i.id=p.document_id
-            JOIN document_state ds ON ds.id=p.document_id
-            WHERE p.prepared=0 AND i.availability IN ('local','provider_metadata_only'))"
-        ))?
-        .query_row([model_id], |row| row.get(0))?)
+    let has_path = item_has_path_column(conn)?;
+    let has_chunk = if has_model_pending_queue(conn, model_id)? {
+        if has_path {
+            let mut stmt = conn.prepare_cached(&format!("SELECT i.path {GEMMA_QUEUE_FAST}"))?;
+            let mut rows = stmt.query([])?;
+            let mut found = false;
+            while let Some(row) = rows.next()? {
+                if is_semantic_eligible_path(Path::new(row.get_ref(0)?.as_str()?)) {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        } else {
+            conn.prepare_cached(&format!("SELECT EXISTS(SELECT 1 {GEMMA_QUEUE_FAST})"))?
+                .query_row([], |row| row.get(0))?
+        }
+    } else if has_path {
+        let mut stmt = conn.prepare_cached(&format!("SELECT i.path {GEMMA_QUEUE}"))?;
+        let mut rows = stmt.query([model_id])?;
+        let mut found = false;
+        while let Some(row) = rows.next()? {
+            if is_semantic_eligible_path(Path::new(row.get_ref(0)?.as_str()?)) {
+                found = true;
+                break;
+            }
+        }
+        found
+    } else {
+        conn.prepare_cached(&format!("SELECT EXISTS(SELECT 1 {GEMMA_QUEUE})"))?
+            .query_row([model_id], |row| row.get(0))?
+    };
+    Ok(has_chunk || has_pending_unprepared_document(conn)?)
 }
 
 #[cfg(test)]
@@ -695,6 +1135,9 @@ pub(crate) mod http_pool {
                 | io::ErrorKind::BrokenPipe
                 | io::ErrorKind::ConnectionReset
                 | io::ErrorKind::ConnectionAborted
+                // macOS/Darwin returns ENOTCONN (os error 57) when writing to a
+                // pooled Unix/TCP socket whose peer already closed the connection.
+                | io::ErrorKind::NotConnected
         )
     }
 
@@ -1222,6 +1665,77 @@ pub(crate) mod http_pool {
             Err(error) => Err(error),
         }
     }
+
+    #[cfg(test)]
+    mod stale_retry_tests {
+        use super::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FakeStream {
+            fail_write_not_connected: bool,
+            reply: Vec<u8>,
+            cursor: usize,
+        }
+
+        impl HttpStream for FakeStream {
+            fn set_read_timeout(&self, _timeout: Option<Duration>) -> io::Result<()> {
+                Ok(())
+            }
+            fn set_write_timeout(&self, _timeout: Option<Duration>) -> io::Result<()> {
+                Ok(())
+            }
+            fn read_raw(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let rem = &self.reply[self.cursor..];
+                let n = rem.len().min(buf.len());
+                buf[..n].copy_from_slice(&rem[..n]);
+                self.cursor += n;
+                Ok(n)
+            }
+            fn write_raw(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.fail_write_not_connected {
+                    return Err(io::Error::from(io::ErrorKind::NotConnected));
+                }
+                Ok(buf.len())
+            }
+        }
+
+        #[test]
+        fn send_request_retries_fresh_socket_on_darwin_not_connected() {
+            let pool = HttpPool::new(2);
+            pool.put(FakeStream {
+                fail_write_not_connected: true,
+                reply: Vec::new(),
+                cursor: 0,
+            });
+            let connects = AtomicUsize::new(0);
+            let limits = ResponseLimits {
+                label: "test",
+                max_headers: 4096,
+                max_body: 4096,
+                max_chunk_line: 128,
+                max_trailers: 128,
+                reject_redirects: true,
+            };
+            let (status, body) = send_request(
+                &pool,
+                |_| {
+                    connects.fetch_add(1, Ordering::SeqCst);
+                    Ok(FakeStream {
+                        fail_write_not_connected: false,
+                        reply: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+                        cursor: 0,
+                    })
+                },
+                b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                Instant::now() + Duration::from_secs(5),
+                &limits,
+            )
+            .expect("pooled ENOTCONN must retry on a fresh connection");
+            assert_eq!(status, 200);
+            assert_eq!(body, b"ok");
+            assert_eq!(connects.load(Ordering::SeqCst), 1);
+        }
+    }
 }
 
 trait PassageEncoder {
@@ -1307,22 +1821,29 @@ fn embed_model_batch_with_progress(
     let max = max.clamp(1, MAX_BATCH);
     let mut items = Vec::with_capacity(max);
     let mut prepared = 0;
+    let mut cleaned_stale = false;
     let mut after = 0_i64;
     let extra_budget = max.max(32);
     let fast_queue = has_model_pending_queue(conn, model_id)?;
     let fetch_sql = gemma_queue_fetch_sql(fast_queue);
     while items.len() < max {
         if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-            return Ok((EmbedBatch::default(), true, prepared > 0));
+            return Ok((EmbedBatch::default(), true, prepared > 0 || cleaned_stale));
         }
         let (scope_now, enabled) = scope_state(conn)?;
         if !enabled || initial_scope.is_some_and(|expected| scope_now.as_deref() != Some(expected))
         {
-            return Ok((EmbedBatch::default(), true, prepared > 0));
+            return Ok((EmbedBatch::default(), true, prepared > 0 || cleaned_stale));
         }
         let remaining = (max - items.len()) as i64;
         let mut stmt = conn.prepare_cached(&fetch_sql)?;
-        let map_row = |r: &rusqlite::Row<'_>| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?));
+        let map_row = |r: &rusqlite::Row<'_>| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        };
         let rows = if fast_queue {
             stmt.query_map(params![after, remaining], map_row)?
         } else {
@@ -1331,13 +1852,28 @@ fn embed_model_batch_with_progress(
         // A short fetch drains the queue, so later chunks come from newly
         // prepared documents whose AUTOINCREMENT ids exceed every fetched id.
         let mut fetched = 0;
+        let mut stale_lexical_chunks = Vec::new();
         for row in rows {
-            let (id, text) = row?;
+            let (id, text, path) = row?;
             after = after.max(id);
-            items.push((id, text));
             fetched += 1;
+            if !is_semantic_eligible_path(Path::new(&path)) {
+                stale_lexical_chunks.push(id);
+                continue;
+            }
+            items.push((id, text));
         }
         drop(stmt);
+        if !stale_lexical_chunks.is_empty() {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut del = tx.prepare_cached("DELETE FROM semantic_chunk WHERE id=?1")?;
+            for id in stale_lexical_chunks {
+                del.execute([id])?;
+            }
+            drop(del);
+            tx.commit()?;
+            cleaned_stale = true;
+        }
         if fetched == 0 {
             if prepared >= extra_budget || !prepare_next_document(conn, true)? {
                 break;
@@ -1359,7 +1895,7 @@ fn embed_model_batch_with_progress(
                 ..EmbedBatch::default()
             },
             !enabled || scope_mismatch,
-            prepared > 0,
+            prepared > 0 || cleaned_stale,
         ));
     }
 
@@ -1435,7 +1971,7 @@ fn embed_model_batch_with_progress(
         && model_count(conn, model_id)? < limit
         && model_pending(conn, model_id)?;
     let yielded = stopped || scope_changed || !enabled || scope_mismatch;
-    Ok((report, yielded, prepared > 0))
+    Ok((report, yielded, prepared > 0 || cleaned_stale))
 }
 
 fn embed_gemma_batch(
@@ -2157,28 +2693,42 @@ fn embed_encoder_batch(
     let reuse = state.model.as_deref() == Some(signature);
     if !(reuse && state.full()) {
         report.has_more = next_chunk(conn, reuse, signature)?.is_some()
-            || conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM semantic_document p JOIN item i ON i.id=p.document_id
-                   WHERE p.prepared=0 AND i.availability IN ('local','provider_metadata_only'))",
-                [],
-                |row| row.get(0),
-            )?;
+            || has_pending_unprepared_legacy_document(conn)?;
     }
     Ok(report)
 }
 
+fn has_pending_unprepared_legacy_document(conn: &Connection) -> Result<bool> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT i.path FROM semantic_document p JOIN item i ON i.id=p.document_id
+         WHERE p.prepared=0 AND i.availability IN ('local','provider_metadata_only')",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        if is_semantic_eligible_path(Path::new(row.get_ref(0)?.as_str()?)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn next_chunk(conn: &Connection, reuse: bool, signature: &str) -> Result<Option<(i64, String)>> {
     const SELECT: &str = "SELECT c.id,
-               CAST(substr(CAST(d.body AS BLOB), c.start_byte+1, c.end_byte-c.start_byte) AS TEXT)
+               CAST(substr(CAST(d.body AS BLOB), c.start_byte+1, c.end_byte-c.start_byte) AS TEXT),
+               i.path
          FROM semantic_chunk c JOIN document d ON d.id=c.document_id JOIN item i ON i.id=d.id
          WHERE i.availability IN ('local','provider_metadata_only')
            AND NOT EXISTS(SELECT 1 FROM semantic_skip s WHERE s.chunk_id=c.id AND s.model=?1)";
     let vector = if reuse { " AND c.vector IS NULL" } else { "" };
-    let sql = format!("{SELECT}{vector} ORDER BY c.id LIMIT 1");
-    Ok(conn
-        .prepare_cached(&sql)?
-        .query_row([signature], |r| Ok((r.get(0)?, r.get(1)?)))
-        .optional()?)
+    let sql = format!("{SELECT}{vector} ORDER BY c.id");
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut rows = stmt.query([signature])?;
+    while let Some(row) = rows.next()? {
+        if is_semantic_eligible_path(Path::new(row.get_ref(2)?.as_str()?)) {
+            return Ok(Some((row.get(0)?, row.get(1)?)));
+        }
+    }
+    Ok(None)
 }
 
 fn save_skip(
@@ -2210,6 +2760,7 @@ struct PrecomputedDoc {
     stamp: Option<String>,
     body_len: i64,
     body_head: Vec<u8>,
+    eligible: bool,
     ranges: Vec<Range<usize>>,
 }
 
@@ -2268,9 +2819,9 @@ fn prepare_next_document(conn: &mut Connection, require_stamp: bool) -> Result<b
             return Ok(false);
         }
         let has_pages = crate::content::has_table(db, "pdf_page")?;
-        let raw_docs: Vec<(i64, String, Option<String>)> = if has_state {
+        let raw_docs: Vec<(i64, String, Option<String>, String)> = if has_state {
             db.prepare_cached(
-                "SELECT p.document_id, d.body, ds.stamp
+                "SELECT p.document_id, d.body, ds.stamp, i.path
                  FROM semantic_document p
                  JOIN item i ON i.id=p.document_id
                  JOIN document d ON d.id=p.document_id
@@ -2280,12 +2831,12 @@ fn prepare_next_document(conn: &mut Connection, require_stamp: bool) -> Result<b
                  ORDER BY i.mtime DESC,p.document_id LIMIT ?2",
             )?
             .query_map(params![require_stamp, PREPARE_DOCUMENTS], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })?
             .collect::<rusqlite::Result<_>>()?
         } else {
             db.prepare_cached(
-                "SELECT p.document_id, d.body, NULL
+                "SELECT p.document_id, d.body, NULL, i.path
                  FROM semantic_document p
                  JOIN item i ON i.id=p.document_id
                  JOIN document d ON d.id=p.document_id
@@ -2293,7 +2844,7 @@ fn prepare_next_document(conn: &mut Connection, require_stamp: bool) -> Result<b
                  ORDER BY i.mtime DESC,p.document_id LIMIT ?1",
             )?
             .query_map([PREPARE_DOCUMENTS], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })?
             .collect::<rusqlite::Result<_>>()?
         };
@@ -2304,9 +2855,14 @@ fn prepare_next_document(conn: &mut Connection, require_stamp: bool) -> Result<b
             return Ok(false);
         }
         let mut staged = Vec::with_capacity(raw_docs.len());
-        for (id, body, stamp) in raw_docs {
-            let pages = load_pages_if_present(db, has_pages, id)?;
-            staged.push((id, body, stamp, pages));
+        for (id, body, stamp, path) in raw_docs {
+            let eligible = is_semantic_eligible_path(Path::new(&path));
+            let pages = if eligible {
+                load_pages_if_present(db, has_pages, id)?
+            } else {
+                Vec::new()
+            };
+            staged.push((id, body, stamp, eligible, pages));
         }
         if let Some(tx) = read_tx {
             tx.commit()?;
@@ -2317,15 +2873,20 @@ fn prepare_next_document(conn: &mut Connection, require_stamp: bool) -> Result<b
     // Perform UTF-8 scanning and paragraph chunking outside any SQLite transaction.
     let precomputed: Vec<PrecomputedDoc> = staged
         .into_iter()
-        .map(|(id, body, stamp, pages)| {
+        .map(|(id, body, stamp, eligible, pages)| {
             let body_len = body.len() as i64;
             let body_head = body.as_bytes()[..body.len().min(DOCUMENT_HEAD_GUARD_BYTES)].to_vec();
-            let ranges = compute_chunk_ranges(&body, &pages);
+            let ranges = if eligible {
+                compute_chunk_ranges(&body, &pages)
+            } else {
+                Vec::new()
+            };
             PrecomputedDoc {
                 id,
                 stamp,
                 body_len,
                 body_head,
+                eligible,
                 ranges,
             }
         })
@@ -2418,6 +2979,9 @@ fn prepare_precomputed_document(
         .execute([doc.id])?;
     if marked == 0 {
         return Ok(false);
+    }
+    if !doc.eligible {
+        return Ok(true);
     }
     let pages = load_pages_if_present(tx, has_pages, doc.id)?;
     let ranges = compute_chunk_ranges(&body, &pages);
@@ -2765,7 +3329,8 @@ pub(crate) fn scope_fingerprint(model_id: &str, scope_raw: Option<&str>) -> u64 
 pub(crate) fn paragraph_path_allowed(scope: &Scope, path: &Path) -> bool {
     let filter = &scope.content_filter;
     let filter_roots = scope.content_roots.as_deref().unwrap_or(&scope.roots);
-    !crate::external::is_external(path)
+    is_semantic_eligible_path(path)
+        && !crate::external::is_external(path)
         && scope.roots.iter().any(|root| path.starts_with(root))
         && scope.allows(path)
         && (scope.content_roots.is_none() || in_explicit_content_root(scope, path))
@@ -4526,6 +5091,7 @@ mod tests {
         let config = LocalOpenAiConfig {
             url: format!("http://127.0.0.1:{port}/v1"),
             model: "bge-m3".into(),
+            allow_lan_http: false,
         };
         let model_id = "openai-local:bge-m3@16";
 
@@ -4747,6 +5313,7 @@ mod tests {
         let config = LocalOpenAiConfig {
             url: format!("http://127.0.0.1:{port}/v1"),
             model: "embed-upgrade".into(),
+            allow_lan_http: false,
         };
 
         // 1. Embed at 16d and verify status/search.
@@ -4822,6 +5389,7 @@ mod tests {
         let localhost_config = LocalOpenAiConfig {
             url: format!("http://localhost:{port}/v1"),
             model: "embed-upgrade".into(),
+            allow_lan_http: false,
         };
         {
             let conn = crate::open_read(&database).unwrap();
@@ -4874,6 +5442,7 @@ mod tests {
                 &LocalOpenAiConfig {
                     url: sock_url,
                     model: "embed-upgrade".into(),
+                    allow_lan_http: false,
                 },
             )
             .unwrap();
@@ -4886,6 +5455,7 @@ mod tests {
             let invalid_cfg = LocalOpenAiConfig {
                 url: "https://api.openai.com/v1".into(),
                 model: "never-indexed".into(),
+                allow_lan_http: false,
             };
             let degraded = crate::status_with_local_openai(&conn, &invalid_cfg).unwrap();
             assert_eq!(degraded["documents"], 2);
@@ -5079,11 +5649,17 @@ mod tests {
         fs::create_dir_all(docs.join("dist")).unwrap();
         fs::create_dir_all(docs.join("src")).unwrap();
         let note = docs.join("note.txt");
+        let draft = docs.join("draft.md");
         let secret = docs.join("secret").join("hidden.txt");
         let bundle = docs.join("dist").join("bundle.txt");
         let code = docs.join("src").join("lib.rs");
+        let json_cfg = docs.join("config.json");
         let log = docs.join("run.log");
-        for path in [&note, &secret, &bundle, &code, &log] {
+        let csv = docs.join("table.csv");
+        let tsv = docs.join("table.tsv");
+        for path in [
+            &note, &draft, &secret, &bundle, &code, &json_cfg, &log, &csv, &tsv,
+        ] {
             fs::write(path, "Searchable paragraph content.").unwrap();
         }
 
@@ -5093,9 +5669,27 @@ mod tests {
             ..Scope::default()
         };
         assert!(paragraph_path_allowed(&default_scope, &note));
+        assert!(paragraph_path_allowed(&default_scope, &draft));
         assert!(!paragraph_path_allowed(&default_scope, &bundle));
         assert!(!paragraph_path_allowed(&default_scope, &code));
-        assert!(paragraph_path_allowed(&default_scope, &log));
+        assert!(!paragraph_path_allowed(&default_scope, &json_cfg));
+        // Structured/log text files remain lexical-only (FTS5) and are excluded from semantic vectors.
+        assert!(!paragraph_path_allowed(&default_scope, &log));
+        assert!(!paragraph_path_allowed(&default_scope, &csv));
+        assert!(!paragraph_path_allowed(&default_scope, &tsv));
+
+        // Even with enable_code: true, code and JSON remain lexical-only (never semantic-embedded).
+        let code_scope = Scope {
+            content_filter: crate::ContentFilter {
+                enable_code: true,
+                ..Default::default()
+            },
+            ..default_scope.clone()
+        };
+        assert!(!paragraph_path_allowed(&code_scope, &code));
+        assert!(!paragraph_path_allowed(&code_scope, &json_cfg));
+        assert!(!paragraph_path_allowed(&code_scope, &log));
+        assert!(paragraph_path_allowed(&code_scope, &note));
 
         let ocr_scope = Scope {
             image_ocr: true,
@@ -5128,13 +5722,23 @@ mod tests {
             &docs.join("paper.pdf")
         ));
 
-        // End-to-end semantic search respects content_filter updates immediately.
+        // End-to-end semantic search respects semantic eligibility and content_filter updates immediately.
         let database = root.join("index.sqlite");
-        crate::scan(&database, &default_scope).unwrap();
+        crate::scan(&database, &code_scope).unwrap();
         let writer = Connection::open(&database).unwrap();
         let mut prep_conn = Connection::open(&database).unwrap();
         while prepare_next_document(&mut prep_conn, true).unwrap() {}
         drop(prep_conn);
+        // Code, JSON, log, csv, tsv must be in `document` (FTS5 lexical) but have ZERO semantic chunks.
+        let non_semantic_chunks: i64 = writer
+            .query_row(
+                "SELECT count(*) FROM semantic_chunk c JOIN item i ON i.id=c.document_id
+                 WHERE i.display IN ('lib.rs','config.json','run.log','table.csv','table.tsv')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(non_semantic_chunks, 0);
         writer
             .execute(
                 "INSERT INTO semantic_vector SELECT ?1,c.id,?2 FROM semantic_chunk c",
@@ -5158,11 +5762,11 @@ mod tests {
             names.sort();
             names
         };
-        assert_eq!(hits(&mut session), ["hidden.txt", "note.txt", "run.log"]);
+        assert_eq!(hits(&mut session), ["draft.md", "hidden.txt", "note.txt"]);
 
         writer
             .execute(
-                "UPDATE info SET value=json_set(value,'$.content_filter',json('{\"deny_folders\":[\"secret\"],\"deny_extensions\":[\"log\"]}')) WHERE key='scope'",
+                "UPDATE info SET value=json_set(value,'$.content_filter',json('{\"deny_folders\":[\"secret\"],\"deny_extensions\":[\"md\"]}')) WHERE key='scope'",
                 [],
             )
             .unwrap();
@@ -5364,6 +5968,7 @@ mod tests {
             stamp: Some("large-v1".into()),
             body_len: large_body.len() as i64,
             body_head: large_body.as_bytes()[..DOCUMENT_HEAD_GUARD_BYTES].to_vec(),
+            eligible: true,
             ranges: compute_chunk_ranges(&large_body, &pages),
         };
         // Simulate a concurrent stamp/body update between read and write transactions.
@@ -5519,6 +6124,167 @@ mod tests {
             "CoarseIvf two-stage rank_model must recover exact Top-10 ordering"
         );
         drop(reader);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn semantic_vector_count_triggers_stay_exact_across_lifecycle_and_legacy_upgrade() {
+        let root = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-sem-count-life-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let docs = root.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        for i in 0..3 {
+            fs::write(
+                docs.join(format!("doc-{i}.txt")),
+                format!("Substantive paragraph {i}."),
+            )
+            .unwrap();
+        }
+        let db = root.join("index.sqlite");
+        crate::scan(
+            &db,
+            &Scope {
+                roots: vec![docs.clone()],
+                documents: true,
+                ..Scope::default()
+            },
+        )
+        .unwrap();
+
+        let (mut conn, _lease) = open_write(&db, false).unwrap();
+        assert!(has_live_vector_count_schema(&conn).unwrap());
+        while prepare_next_document(&mut conn, true).unwrap() {}
+
+        let chunk_ids: Vec<(i64, i64)> = conn
+            .prepare("SELECT id, document_id FROM semantic_chunk ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(chunk_ids.len(), 3);
+
+        // Insert 2 valid vectors + 1 skipped (NULL).
+        conn.execute(
+            "INSERT INTO semantic_vector(model,chunk_id,vector) VALUES(?1,?2,?3)",
+            params![gemma::ID, chunk_ids[0].0, pack(&query_vector())],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO semantic_vector(model,chunk_id,vector) VALUES(?1,?2,?3)",
+            params![gemma::ID, chunk_ids[1].0, pack(&query_vector())],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO semantic_vector(model,chunk_id,vector) VALUES(?1,?2,NULL)",
+            params![gemma::ID, chunk_ids[2].0],
+        )
+        .unwrap();
+        let cov = gemma_coverage(&conn).unwrap();
+        assert_eq!((cov.embedded_chunks, cov.skipped_chunks), (2, 1));
+
+        // Flip doc 0 to unverified -> embedded drops to 1; flip back -> 2.
+        conn.execute(
+            "UPDATE item SET availability='unverified' WHERE id=?1",
+            [chunk_ids[0].1],
+        )
+        .unwrap();
+        let cov = gemma_coverage(&conn).unwrap();
+        assert_eq!((cov.embedded_chunks, cov.skipped_chunks), (1, 1));
+        conn.execute(
+            "UPDATE item SET availability='local' WHERE id=?1",
+            [chunk_ids[0].1],
+        )
+        .unwrap();
+        let cov = gemma_coverage(&conn).unwrap();
+        assert_eq!((cov.embedded_chunks, cov.skipped_chunks), (2, 1));
+
+        // UPDATE vector NULL -> blob and blob -> NULL keep vectors & skipped exact.
+        conn.execute(
+            "UPDATE semantic_vector SET vector=?3 WHERE model=?1 AND chunk_id=?2",
+            params![gemma::ID, chunk_ids[2].0, pack(&query_vector())],
+        )
+        .unwrap();
+        let cov = gemma_coverage(&conn).unwrap();
+        assert_eq!((cov.embedded_chunks, cov.skipped_chunks), (3, 0));
+        conn.execute(
+            "UPDATE semantic_vector SET vector=NULL WHERE model=?1 AND chunk_id=?2",
+            params![gemma::ID, chunk_ids[2].0],
+        )
+        .unwrap();
+        let cov = gemma_coverage(&conn).unwrap();
+        assert_eq!((cov.embedded_chunks, cov.skipped_chunks), (2, 1));
+
+        // Removing document_state subtracts live counts; re-inserting restores them.
+        let saved_stamp: String = conn
+            .query_row(
+                "SELECT stamp FROM document_state WHERE id=?1",
+                [chunk_ids[1].1],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute("DELETE FROM document_state WHERE id=?1", [chunk_ids[1].1])
+            .unwrap();
+        let cov = gemma_coverage(&conn).unwrap();
+        assert_eq!((cov.embedded_chunks, cov.skipped_chunks), (1, 1));
+        conn.execute(
+            "INSERT INTO document_state(id,stamp) VALUES(?1,?2)",
+            params![chunk_ids[1].1, saved_stamp],
+        )
+        .unwrap();
+        let cov = gemma_coverage(&conn).unwrap();
+        assert_eq!((cov.embedded_chunks, cov.skipped_chunks), (2, 1));
+
+        // Simulate legacy 2-column semantic_vector_count without `skipped` column.
+        conn.execute_batch(
+            "DROP TRIGGER IF EXISTS semantic_versioned_chunk_deleted;
+             DROP TRIGGER IF EXISTS semantic_versioned_vector_inserted;
+             DROP TRIGGER IF EXISTS semantic_versioned_vector_deleted;
+             DROP TRIGGER IF EXISTS semantic_versioned_vector_skipped_inserted;
+             DROP TRIGGER IF EXISTS semantic_versioned_vector_skipped_deleted;
+             DROP TRIGGER IF EXISTS semantic_versioned_vector_updated;
+             DROP TRIGGER IF EXISTS semantic_versioned_item_availability_left;
+             DROP TRIGGER IF EXISTS semantic_versioned_item_availability_entered;
+             DROP TRIGGER IF EXISTS semantic_versioned_item_deleted;
+             DROP TRIGGER IF EXISTS semantic_versioned_doc_state_inserted;
+             DROP TRIGGER IF EXISTS semantic_versioned_doc_state_deleted;
+             DROP TABLE semantic_vector_count;
+             CREATE TABLE semantic_vector_count(model TEXT PRIMARY KEY, vectors INTEGER NOT NULL CHECK(vectors>=0)) WITHOUT ROWID;
+             INSERT INTO semantic_vector_count VALUES((SELECT model FROM semantic_vector LIMIT 1), 2);",
+        )
+        .unwrap();
+        assert!(!has_live_vector_count_schema(&conn).unwrap());
+        // Read-only connection on legacy DB still computes exact (2, 1).
+        let ro = crate::open_read(&db).unwrap();
+        let legacy_cov = gemma_coverage(&ro).unwrap();
+        assert_eq!(
+            (legacy_cov.embedded_chunks, legacy_cov.skipped_chunks),
+            (2, 1)
+        );
+        drop(ro);
+        drop((conn, _lease));
+
+        // Next open_write upgrades legacy table with `skipped` column, 11 triggers, and exact backfill.
+        let (conn, _lease) = open_write(&db, false).unwrap();
+        assert!(has_live_vector_count_schema(&conn).unwrap());
+        let row: (i64, i64) = conn
+            .query_row(
+                "SELECT vectors, skipped FROM semantic_vector_count WHERE model=?1",
+                [gemma::ID],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (2, 1));
+
+        // Deleting a document with a skipped chunk decrements skipped back to 0.
+        conn.execute("DELETE FROM document WHERE id=?1", [chunk_ids[2].1])
+            .unwrap();
+        let cov = gemma_coverage(&conn).unwrap();
+        assert_eq!((cov.embedded_chunks, cov.skipped_chunks), (2, 0));
+
+        drop((conn, _lease));
         let _ = fs::remove_dir_all(&root);
     }
 }

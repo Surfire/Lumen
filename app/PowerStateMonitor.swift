@@ -9,6 +9,7 @@ final class PowerStateMonitor: ObservableObject {
     @Published private(set) var isOnBattery: Bool
     @Published private(set) var isLowPowerMode: Bool
     @Published private(set) var thermalState: ProcessInfo.ThermalState
+    @Published private(set) var allowHeavyWorkOnBattery: Bool = false
 
     private var observers: [NSObjectProtocol] = []
     private var powerSourceRunLoopSource: CFRunLoopSource?
@@ -38,7 +39,23 @@ final class PowerStateMonitor: ObservableObject {
     }
 
     var shouldDeferHeavyBackgroundWork: Bool {
-        Self.shouldDeferHeavyWork(lowPowerMode: isLowPowerMode, thermalState: thermalState)
+        Self.shouldDeferHeavyWork(
+            onBattery: isOnBattery,
+            lowPowerMode: isLowPowerMode,
+            thermalState: thermalState,
+            allowHeavyOnBattery: allowHeavyWorkOnBattery
+        )
+    }
+
+    var isPausedForBatteryOnly: Bool {
+        isOnBattery && !isLowPowerMode && thermalState != .serious && thermalState != .critical && !allowHeavyWorkOnBattery
+    }
+
+    func setAllowHeavyWorkOnBattery(_ allow: Bool) {
+        let next = allow && isOnBattery
+        if allowHeavyWorkOnBattery != next {
+            allowHeavyWorkOnBattery = next
+        }
     }
 
     var clipboardCadence: (interval: TimeInterval, tolerance: TimeInterval) {
@@ -68,10 +85,22 @@ final class PowerStateMonitor: ObservableObject {
         if isOnBattery != onBattery { isOnBattery = onBattery }
         if isLowPowerMode != lowPowerMode { isLowPowerMode = lowPowerMode }
         if self.thermalState != thermalState { self.thermalState = thermalState }
+        if !onBattery && allowHeavyWorkOnBattery {
+            allowHeavyWorkOnBattery = false
+        }
+    }
+
+    static func shouldDeferHeavyWork(
+        onBattery: Bool,
+        lowPowerMode: Bool,
+        thermalState: ProcessInfo.ThermalState,
+        allowHeavyOnBattery: Bool = false
+    ) -> Bool {
+        lowPowerMode || thermalState == .serious || thermalState == .critical || (onBattery && !allowHeavyOnBattery)
     }
 
     static func shouldDeferHeavyWork(lowPowerMode: Bool, thermalState: ProcessInfo.ThermalState) -> Bool {
-        lowPowerMode || thermalState == .serious || thermalState == .critical
+        shouldDeferHeavyWork(onBattery: false, lowPowerMode: lowPowerMode, thermalState: thermalState, allowHeavyOnBattery: false)
     }
 
     static func clipboardCadence(onBattery: Bool, lowPowerMode: Bool) -> (interval: TimeInterval, tolerance: TimeInterval) {
@@ -130,5 +159,8 @@ final class PowerStateMonitor: ObservableObject {
         if isOnBattery != battery { isOnBattery = battery }
         if isLowPowerMode != lowPower { isLowPowerMode = lowPower }
         if thermalState != thermal { thermalState = thermal }
+        if !battery && allowHeavyWorkOnBattery {
+            allowHeavyWorkOnBattery = false
+        }
     }
 }

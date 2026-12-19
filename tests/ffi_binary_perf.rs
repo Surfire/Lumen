@@ -962,6 +962,7 @@ fn semantic_handle_preserves_warm_session_across_transient_errors() {
     let cfg = LocalOpenAiConfig {
         url: server.url.clone(),
         model: "bge-m3".into(),
+        allow_lan_http: false,
     };
     assert_eq!(
         lumen::embed_local_openai_batch(&db, &cfg, 16)
@@ -1075,6 +1076,7 @@ fn mode_all_hybrid_rrf_surfaces_semantic_hits_while_keeping_exact_filename_first
     let cfg = LocalOpenAiConfig {
         url: server.url.clone(),
         model: "bge-m3".into(),
+        allow_lan_http: false,
     };
     assert_eq!(
         lumen::embed_local_openai_batch(&db, &cfg, 32)

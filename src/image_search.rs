@@ -39,10 +39,14 @@ const LEGACY_VECTOR_BYTES: i64 = (DIMENSIONS * 4) as i64;
 const IMAGE_ITEM_WHERE: &str = "i.kind='file' AND i.availability IN ('local','provider_metadata_only') AND (substr(lower(i.path),-4) IN ('.png','.jpg') OR substr(lower(i.path),-5) IN ('.jpeg','.heic','.heif','.webp'))";
 #[cfg(test)]
 pub(crate) const CREATE_IMAGE_MTIME_INDEX: &str = "CREATE INDEX IF NOT EXISTS item_image_mtime ON item(mtime DESC, id DESC, path, kind, availability) WHERE kind='file' AND availability IN ('local','provider_metadata_only') AND (substr(lower(path),-4) IN ('.png','.jpg') OR substr(lower(path),-5) IN ('.jpeg','.heic','.heif','.webp'));";
-const IMAGE_LIVE: &str = "FROM image_embedding e JOIN item i USING(id)
+const IMAGE_LIVE: &str = "FROM image_embedding e CROSS JOIN item i USING(id)
     WHERE e.model=?1 AND i.path>=?2 AND i.path<?3 AND i.kind='file'
     AND i.availability IN ('local','provider_metadata_only')
     AND typeof(e.vector)='blob' AND length(e.vector) IN (?4/2,?4)";
+const IMAGE_COUNT_SQL: &str = "SELECT i.path FROM image_embedding e CROSS JOIN item i USING(id)
+    WHERE e.model=?1 AND i.kind='file'
+    AND i.availability IN ('local','provider_metadata_only')
+    AND typeof(e.vector)='blob' AND length(e.vector) IN (?2/2,?2)";
 pub(crate) const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS image_embedding(
         id INTEGER PRIMARY KEY, model TEXT NOT NULL, stamp TEXT NOT NULL, vector BLOB NOT NULL
@@ -332,13 +336,11 @@ pub fn image_scope(database: &Path, root: Option<&Path>) -> Result<ImageScopeSta
 }
 
 fn count_images(conn: &Connection, rules: &Rules) -> Result<i64> {
-    let mut stmt = conn.prepare_cached(&format!("SELECT i.path {IMAGE_LIVE}"))?;
+    let mut stmt = conn.prepare_cached(IMAGE_COUNT_SQL)?;
+    let mut rows = stmt.query(params![MODEL_ID, LEGACY_VECTOR_BYTES])?;
     let mut count = 0;
-    for (lower, upper) in rules.bounds() {
-        let mut rows = stmt.query(params![MODEL_ID, lower, upper, LEGACY_VECTOR_BYTES])?;
-        while let Some(row) = rows.next()? {
-            count += i64::from(rules.allows(Path::new(row.get_ref(0)?.as_str()?)));
-        }
+    while let Some(row) = rows.next()? {
+        count += i64::from(rules.allows(Path::new(row.get_ref(0)?.as_str()?)));
     }
     Ok(count)
 }
@@ -356,13 +358,11 @@ fn read_has_vectors(conn: &Connection) -> Result<bool> {
     let Some(rules) = Rules::read(conn)? else {
         return Ok(false);
     };
-    let mut stmt = conn.prepare_cached(&format!("SELECT i.path {IMAGE_LIVE}"))?;
-    for (lower, upper) in rules.bounds() {
-        let mut rows = stmt.query(params![MODEL_ID, lower, upper, LEGACY_VECTOR_BYTES])?;
-        while let Some(row) = rows.next()? {
-            if rules.allows(Path::new(row.get_ref(0)?.as_str()?)) {
-                return Ok(true);
-            }
+    let mut stmt = conn.prepare_cached(IMAGE_COUNT_SQL)?;
+    let mut rows = stmt.query(params![MODEL_ID, LEGACY_VECTOR_BYTES])?;
+    while let Some(row) = rows.next()? {
+        if rules.allows(Path::new(row.get_ref(0)?.as_str()?)) {
+            return Ok(true);
         }
     }
     Ok(false)
@@ -3044,6 +3044,96 @@ mod tests {
             got_names, expected_names,
             "CoarseIvf two-stage rank_images must recover exact Top-10 ordering"
         );
+        drop(reader);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn count_images_query_plan_drives_from_image_embedding_not_item_path_index() {
+        let root = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-img-count-plan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let media = root.join("media");
+        fs::create_dir_all(&media).unwrap();
+        let photo = media.join("shot.png");
+        fs::write(&photo, "img").unwrap();
+        let db = root.join("index.sqlite");
+        crate::scan(
+            &db,
+            &Scope {
+                roots: vec![media.clone()],
+                documents: true,
+                content_roots: Some(vec![media.clone()]),
+                ..Scope::default()
+            },
+        )
+        .unwrap();
+
+        let (mut writer, _lease) = open_write(&db, false).unwrap();
+        {
+            let tx = writer.transaction().unwrap();
+            // Seed many non-image items so SQLite statistics see a huge `item` table vs tiny `image_embedding`.
+            for i in 0..2000 {
+                let p = media.join(format!("file_{i:04}.txt"));
+                let ps = p.to_string_lossy();
+                tx.execute(
+                    "INSERT INTO item(path,display,kind,availability,name,full,initials,searchable_path,mtime)
+                     VALUES(?1,?2,'file','local',?2,'','',?1,100)",
+                    params![ps.as_ref(), format!("file_{i:04}.txt")],
+                )
+                .unwrap();
+            }
+            let img_id: i64 = tx
+                .query_row(
+                    "SELECT id FROM item WHERE path=?1",
+                    [photo.to_str().unwrap()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            tx.execute(
+                "INSERT INTO image_embedding VALUES (?1,?2,'0:0:3:1:0',?3)",
+                params![img_id, MODEL_ID, pack(&query_vector())],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        writer.execute_batch("ANALYZE;").unwrap();
+        drop((writer, _lease));
+
+        let reader = open_read(&db).unwrap();
+        let plan: Vec<String> = reader
+            .prepare(&format!("EXPLAIN QUERY PLAN {IMAGE_COUNT_SQL}"))
+            .unwrap()
+            .query_map(params![MODEL_ID, LEGACY_VECTOR_BYTES], |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let joined = plan.join(" | ");
+        let scan_e_idx = plan
+            .iter()
+            .position(|line| line.contains("SCAN e"))
+            .unwrap_or_else(|| {
+                panic!("count_images must drive from image_embedding (SCAN e): {joined}")
+            });
+        let search_i_idx = plan
+            .iter()
+            .position(|line| line.contains("SEARCH i USING INTEGER PRIMARY KEY"))
+            .unwrap_or_else(|| {
+                panic!("count_images must join item via INTEGER PRIMARY KEY: {joined}")
+            });
+        assert!(
+            scan_e_idx < search_i_idx,
+            "image_embedding must drive before item lookup: {joined}"
+        );
+        assert!(
+            !joined.contains("sqlite_autoindex_item_1"),
+            "count_images must NEVER scan item path index sqlite_autoindex_item_1: {joined}"
+        );
+
+        let rules = Rules::read(&reader).unwrap().unwrap();
+        assert_eq!(count_images(&reader, &rules).unwrap(), 1);
+        assert!(read_has_vectors(&reader).unwrap());
         drop(reader);
         let _ = fs::remove_dir_all(&root);
     }

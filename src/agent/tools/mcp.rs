@@ -1254,6 +1254,7 @@ impl<'a> HttpMcpClient<'a> {
             headers: self.headers.clone(),
             body: serde_json::to_vec(&payload)?,
             timeout_secs: self.timeout_secs,
+            local_http_policy: lumen_net::LocalHttpPolicy::LoopbackOnly,
         };
         let mut buf = Vec::new();
         let outcome = self.transport.post_stream(&req, cancel, &mut |chunk| {

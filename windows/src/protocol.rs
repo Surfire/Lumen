@@ -83,13 +83,17 @@ pub enum UiToHost {
     },
     #[serde(rename = "set_hotkey")]
     SetHotKey {
+        #[serde(default)]
         modifiers: u32,
+        #[serde(default)]
         vk: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        double_tap: Option<String>,
     },
     #[serde(rename = "set_clipboard_hotkey")]
     SetClipboardHotKey {
-        modifiers: u32,
-        vk: u32,
+        #[serde(default)]
+        shortcut: Option<String>,
     },
     #[serde(rename = "set_hotkey_recording")]
     SetHotKeyRecording {
@@ -184,9 +188,6 @@ pub enum UiToHost {
         before_ms: u64,
         kind: String,
     },
-    DeleteClips {
-        ids: Vec<String>,
-    },
     PasteClips {
         #[serde(default)]
         reopen: bool,
@@ -197,6 +198,19 @@ pub enum UiToHost {
         action: String,
         #[serde(default)]
         id: Option<String>,
+    },
+    ClipboardEditText {
+        id: String,
+        text: String,
+    },
+    ClipboardMerge {
+        ids: Vec<String>,
+        separator: String,
+        #[serde(default)]
+        copy_after: bool,
+    },
+    ClipboardDeleteMany {
+        ids: Vec<String>,
     },
     SetSelectionEnabled {
         enabled: bool,
@@ -318,6 +332,9 @@ pub enum UiToHost {
         url: String,
         model: String,
     },
+    SetAllowLanHttp {
+        enabled: bool,
+    },
     ImportOfflineGemmaFile,
     SetAutoCheckUpdates {
         enabled: bool,
@@ -334,6 +351,9 @@ pub enum UiToHost {
     },
     SetIndexingPaused {
         paused: bool,
+    },
+    SetAllowHeavyOnBattery {
+        allow: bool,
     },
     RestartWatcher,
     RequestContentScopePreview {
@@ -788,6 +808,8 @@ pub struct IndexStatusView {
     pub watcher_state: String,
     pub watcher_error: Option<String>,
     pub indexing_paused: bool,
+    pub battery_paused: bool,
+    pub allow_heavy_on_battery: bool,
     pub scan_progress: Option<ScanProgressView>,
     pub content_coverage: Option<ContentCoverageView>,
     pub semantic_coverage: Option<SemanticCoverageView>,
@@ -1134,9 +1156,12 @@ pub struct SettingsSnapshot {
     pub launch_at_login: bool,
     pub default_file_action: DefaultFileAction,
     pub hotkey_status: Option<HotKeyStatusView>,
+    #[serde(default)]
+    pub clipboard_hotkey_status: Option<HotKeyStatusView>,
     pub hotkey_modifiers: u32,
-    pub clipboard_hotkey: Option<String>,
     pub hotkey_vk: u32,
+    #[serde(default)]
+    pub hotkey_double_tap: Option<String>,
     #[serde(default)]
     pub hotkey_recording: bool,
     pub folder_aliases: BTreeMap<String, String>,
@@ -1185,6 +1210,8 @@ pub struct SettingsSnapshot {
     #[serde(default)]
     pub local_openai_model: String,
     #[serde(default)]
+    pub allow_lan_http: bool,
+    #[serde(default)]
     pub gemma_mirror: String,
     #[serde(default)]
     pub local_openai_test_result: Option<String>,
@@ -1220,9 +1247,10 @@ impl Default for SettingsSnapshot {
             launch_at_login: false,
             default_file_action: DefaultFileAction::default(),
             hotkey_status: None,
+            clipboard_hotkey_status: None,
             hotkey_modifiers: 0,
-            clipboard_hotkey: None,
             hotkey_vk: 0,
+            hotkey_double_tap: None,
             hotkey_recording: false,
             folder_aliases: BTreeMap::new(),
             quick_switch_folders: Vec::new(),
@@ -1259,6 +1287,7 @@ impl Default for SettingsSnapshot {
             embedding_backend: String::new(),
             local_openai_url: String::new(),
             local_openai_model: String::new(),
+            allow_lan_http: false,
             gemma_mirror: String::new(),
             local_openai_test_result: None,
             auto_check_updates: false,
@@ -1454,7 +1483,14 @@ mod tests {
             UiToHost::SetHotKey {
                 modifiers: 0x0001,
                 vk: 0x20,
+                double_tap: None,
             },
+            UiToHost::SetHotKey {
+                modifiers: 0,
+                vk: 0,
+                double_tap: Some("Double+Ctrl".to_string()),
+            },
+            UiToHost::SetAllowLanHttp { enabled: true },
             UiToHost::SetHotKeyRecording { active: true },
             UiToHost::ImeComposition { active: true },
             UiToHost::PreviewSheetSelect { index: 1 },
@@ -1817,9 +1853,14 @@ mod tests {
                 shortcut: "Alt+Space".to_string(),
                 conflict: None,
             }),
+            clipboard_hotkey_status: Some(HotKeyStatusView {
+                active: true,
+                shortcut: "Ctrl+Shift+V".to_string(),
+                conflict: None,
+            }),
             hotkey_modifiers: 0x0001,
-            clipboard_hotkey: None,
             hotkey_vk: 0x20,
+            hotkey_double_tap: None,
             hotkey_recording: false,
             folder_aliases: BTreeMap::from([(
                 "docs".to_string(),
@@ -1951,6 +1992,7 @@ mod tests {
             embedding_backend: "gemma".to_string(),
             local_openai_url: "http://127.0.0.1:11434/v1".to_string(),
             local_openai_model: "nomic-embed-text".to_string(),
+            allow_lan_http: false,
             gemma_mirror: "huggingface".to_string(),
             local_openai_test_result: Some("Connected (768 dims)".to_string()),
             auto_check_updates: true,
@@ -2170,11 +2212,24 @@ mod tests {
             decoded,
             UiToHost::SetHotKey {
                 modifiers: 1,
-                vk: 32
+                vk: 32,
+                double_tap: None,
             }
         );
         let encoded = serde_json::to_string(&decoded).expect("encode SetHotKey");
         assert!(encoded.contains(r#""type":"set_hotkey""#), "{encoded}");
+
+        let decoded_dt: UiToHost =
+            serde_json::from_str(r#"{"type":"set_hotkey","double_tap":"Double+Ctrl"}"#)
+                .expect("decode double_tap set_hotkey");
+        assert_eq!(
+            decoded_dt,
+            UiToHost::SetHotKey {
+                modifiers: 0,
+                vk: 0,
+                double_tap: Some("Double+Ctrl".to_string()),
+            }
+        );
     }
 
     #[test]
@@ -2279,6 +2334,7 @@ mod tests {
         let ui_msgs = vec![
             UiToHost::SetExplorerQuicklookEnabled { enabled: false },
             UiToHost::SetIndexingPaused { paused: true },
+            UiToHost::SetAllowHeavyOnBattery { allow: true },
             UiToHost::RestartWatcher,
             UiToHost::RequestContentScopePreview {
                 scope: IndexScopeView {
@@ -2426,8 +2482,8 @@ mod tests {
                 UiToHost::SetDefaultFileAction { .. } => "set_default_file_action",
                 UiToHost::SetFolderAlias { .. } => "set_folder_alias",
                 UiToHost::RemoveFolderAlias { .. } => "remove_folder_alias",
-                UiToHost::SetClipboardHotKey { .. } => "set_clipboard_hotkey",
                 UiToHost::SetHotKey { .. } => "set_hotkey",
+                UiToHost::SetClipboardHotKey { .. } => "set_clipboard_hotkey",
                 UiToHost::SetHotKeyRecording { .. } => "set_hotkey_recording",
                 UiToHost::SetPanelKeybindingRecording { .. } => "set_panel_keybinding_recording",
                 UiToHost::SetKeybinding { .. } => "set_keybinding",
@@ -2455,9 +2511,11 @@ mod tests {
                 UiToHost::SetClipDeleteConfirmation { .. } => "set_clip_delete_confirmation",
                 UiToHost::CountClips { .. } => "count_clips",
                 UiToHost::CleanClips { .. } => "clean_clips",
-                UiToHost::DeleteClips { .. } => "delete_clips",
                 UiToHost::PasteClips { .. } => "paste_clips",
                 UiToHost::ClipboardAction { .. } => "clipboard_action",
+                UiToHost::ClipboardEditText { .. } => "clipboard_edit_text",
+                UiToHost::ClipboardMerge { .. } => "clipboard_merge",
+                UiToHost::ClipboardDeleteMany { .. } => "clipboard_delete_many",
                 UiToHost::SetSelectionEnabled { .. } => "set_selection_enabled",
                 UiToHost::SetBookmarksEnabled { .. } => "set_bookmarks_enabled",
                 UiToHost::SetCurrencyAutoRefresh { .. } => "set_currency_auto_refresh",
@@ -2493,6 +2551,7 @@ mod tests {
                 UiToHost::OpenGemmaDir => "open_gemma_dir",
                 UiToHost::SetEmbeddingConfig { .. } => "set_embedding_config",
                 UiToHost::TestLocalOpenAiEmbedding { .. } => "test_local_openai_embedding",
+                UiToHost::SetAllowLanHttp { .. } => "set_allow_lan_http",
                 UiToHost::ImportOfflineGemmaFile => "import_offline_gemma_file",
                 UiToHost::SetAutoCheckUpdates { .. } => "set_auto_check_updates",
                 UiToHost::SetUpdateChannel { .. } => "set_update_channel",
@@ -2502,6 +2561,7 @@ mod tests {
                 UiToHost::LaunchVerifiedUpdate => "launch_verified_update",
                 UiToHost::SetExplorerQuicklookEnabled { .. } => "set_explorer_quicklook_enabled",
                 UiToHost::SetIndexingPaused { .. } => "set_indexing_paused",
+                UiToHost::SetAllowHeavyOnBattery { .. } => "set_allow_heavy_on_battery",
                 UiToHost::RestartWatcher => "restart_watcher",
                 UiToHost::RequestContentScopePreview { .. } => "request_content_scope_preview",
                 UiToHost::SubmitScriptArgument { .. } => "submit_script_argument",
@@ -2563,8 +2623,25 @@ mod tests {
             UiToHost::SetHotKey {
                 modifiers: 1,
                 vk: 0x20,
+                double_tap: None,
+            },
+            UiToHost::SetAllowLanHttp { enabled: true },
+            UiToHost::SetClipboardHotKey {
+                shortcut: Some("Ctrl+Shift+V".to_string()),
             },
             UiToHost::SetHotKeyRecording { active: true },
+            UiToHost::ClipboardEditText {
+                id: "clip-1".to_string(),
+                text: "edited".to_string(),
+            },
+            UiToHost::ClipboardMerge {
+                ids: vec!["clip-1".to_string(), "clip-2".to_string()],
+                separator: "\n".to_string(),
+                copy_after: true,
+            },
+            UiToHost::ClipboardDeleteMany {
+                ids: vec!["clip-1".to_string()],
+            },
             UiToHost::TestLocalOpenAiEmbedding {
                 url: "http://127.0.0.1:11434".to_string(),
                 model: "nomic".to_string(),
@@ -2636,6 +2713,7 @@ mod tests {
             "set_folder_alias",
             "remove_folder_alias",
             "set_hotkey",
+            "set_clipboard_hotkey",
             "set_hotkey_recording",
             "ime_composition",
             "preview_sheet_select",
@@ -2656,6 +2734,9 @@ mod tests {
             "set_clipboard_config",
             "resolve_clipboard_migration",
             "clipboard_action",
+            "clipboard_edit_text",
+            "clipboard_merge",
+            "clipboard_delete_many",
             "set_selection_enabled",
             "set_bookmarks_enabled",
             "set_currency_auto_refresh",
@@ -2690,6 +2771,7 @@ mod tests {
             "open_gemma_dir",
             "set_embedding_config",
             "test_local_openai_embedding",
+            "set_allow_lan_http",
             "import_offline_gemma_file",
             "set_auto_check_updates",
             "set_update_channel",
@@ -2751,5 +2833,36 @@ mod tests {
                 "windows/ui/protocol.d.ts missing `{needle}`"
             );
         }
+    }
+
+    #[test]
+    fn clipboard_enhanced_messages_and_snapshot_field_roundtrip() {
+        let msgs = [
+            UiToHost::SetClipboardHotKey {
+                shortcut: Some("Ctrl+Shift+V".to_string()),
+            },
+            UiToHost::SetClipboardHotKey { shortcut: None },
+            UiToHost::ClipboardEditText {
+                id: "clip-1".to_string(),
+                text: "edited body".to_string(),
+            },
+            UiToHost::ClipboardMerge {
+                ids: vec!["clip-2".to_string(), "clip-1".to_string()],
+                separator: "\n\n".to_string(),
+                copy_after: true,
+            },
+            UiToHost::ClipboardDeleteMany {
+                ids: vec!["clip-1".to_string(), "clip-3".to_string()],
+            },
+        ];
+        for msg in msgs {
+            let encoded = serde_json::to_string(&msg).unwrap();
+            let decoded: UiToHost = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, msg);
+        }
+
+        // Legacy SettingsSnapshot JSON without clipboard_hotkey_status deserializes to None.
+        let legacy_snap: SettingsSnapshot = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy_snap.clipboard_hotkey_status, None);
     }
 }

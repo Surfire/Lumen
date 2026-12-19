@@ -629,6 +629,7 @@ fn inspect_with_target(
             || scope
                 .filename_filter
                 .excludes_folder(path, false, &scope.roots)
+            || crate::filter_policy::has_cachedir_tag_ancestor(path, &scope.roots)
             || is_index_path(path, database, &sidecars)
         {
             Some(Reason::Excluded)

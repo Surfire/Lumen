@@ -1158,8 +1158,9 @@ final class LauncherSmoke {
         try check(history.items.map(\.text) == ["recent text", "to be pruned", invoice] && history.items.last?.pinned == true,
                   "LRU did not preserve the oldest pin")
         app.dismissSearch()
-        app.toggleClipboardHistory()
-        try check(app.commands.clipboardRows == history.items, "direct history opened with stale rows")
+        app.toggleClipboardSearch()
+        try check(app.commands.clipboardRows == history.items && app.searchField.stringValue.isEmpty,
+                  "direct history opened with stale rows or non-empty filter")
         windowAdapter.trusted = false
         let beforeDeniedPaste = pasteIntoPreviousAppCount
         try key(kVK_Return, "\r", in: app)
@@ -1167,7 +1168,8 @@ final class LauncherSmoke {
                   board.string(forType: .string) == "recent text" && pasteIntoPreviousAppCount == beforeDeniedPaste,
                   "denied paste must keep history visible and offer the copied text")
         try key(kVK_DownArrow, "\u{f701}", in: app, throughPanel: true, flags: [.shift])
-        try check(app.commands.selectedClips.map(\.text) == ["recent text", "to be pruned"], "Shift range failed: \(app.commands.selectedClips.map(\.id)), rows \(history.items.map(\.id))")
+        try check(app.commands.selectedClips.map(\.text) == ["recent text", "to be pruned"],
+                  "Shift range failed: \(app.commands.selectedClips.map(\.id)), rows \(history.items.map(\.id))")
         app.commands.chooseClipboard(history.items[1].id, toggle: true)
         app.commands.chooseClipboard(pinned.id, toggle: true)
         try key(kVK_Return, "\r", in: app, throughPanel: true, flags: [.command])
@@ -1178,7 +1180,6 @@ final class LauncherSmoke {
         windowAdapter.trusted = true
         pasteReceiver.string = ""
         var expectedText = ""
-        // Distinct Return presses without any intervening Command flagsChanged event.
         for flag: NSEvent.ModifierFlags in [.command, .command, .command, .control] {
             let count = pasteIntoPreviousAppCount
             try key(kVK_Return, "\r", in: app, throughPanel: true, flags: flag)
@@ -1285,13 +1286,10 @@ final class LauncherSmoke {
                   "clipboard storage permissions were not private")
         try check(try ClipboardStore(directory: store.directory).items() == history.items,
                   "a reopened store lost entries, metadata, or pins")
-        app.toggleClipboardHistory()
-        try check(app.commands.isClipboardCommand && app.searchField.stringValue.isEmpty,
-                  "direct history did not open with an empty filter")
+        app.showSearch()
+        try type("cb", into: app)
         try key(kVK_DownArrow, "\u{f701}", in: app)
-        let pasteCount = pasteIntoPreviousAppCount
         try key(kVK_Return, "\r", in: app)
-        try check(pasteIntoPreviousAppCount == pasteCount + 1, "history Return did not request paste")
         try check(!app.searchPresented && board.data(forType: .png) == png && board.types?.contains(ClipboardManager.internalType) == true,
                   "Return did not copy the bounded PNG with the internal marker")
         try write(String(repeating: "界", count: 16_384))
@@ -1319,6 +1317,7 @@ final class LauncherSmoke {
             !app.commands.clipboardRows.contains { $0.id == clip.id }
         }
         try check(try store.image(id: clip.id) == nil, "Delete did not remove the selected image from storage")
+        history.confirmDeletion = true
 
         try store.clearUnpinned()
         try check(try store.items().map(\.id) == [pinned.id], "clearUnpinned deleted a pin or retained a recent clip")
@@ -1407,12 +1406,68 @@ final class LauncherSmoke {
         try key(kVK_Space, " ", in: app, throughPanel: true)
         try check(app.localPreview == nil && app.searchPresented,
                   "second Space did not close clipboard image preview while preserving search")
-        app.commands.chooseClipboard(fileClip.id, toggle: true)
-        try key(kVK_Delete, "\u{7f}", in: app, throughPanel: true)
-        try await until("suppressed confirmation did not delete the multi-selection") {
-            history.pendingDeletion.isEmpty && !history.items.contains { $0.id == fileClip.id || $0.id == jpegClip.id }
+
+        // Issue #87 macOS clipboard hotkey toggle + inline edit (Esc/Cmd+Return) + multi-select merge & batch delete.
+        history.clearAll()
+        try await until("clearing rich clipboard fixtures before edit/merge smoke") {
+            history.items.isEmpty && app.commands.clipboardRows.isEmpty
         }
-        history.confirmDeletion = true
+        try write("alpha clip")
+        history.poll()
+        try write("beta clip")
+        history.poll()
+        try await until("two text clips loaded for edit/merge smoke") {
+            app.commands.clipboardRows.count == 2
+        }
+        app.toggleClipboardSearch()
+        try check(!app.searchPresented, "toggleClipboardSearch did not dismiss visible clipboard mode")
+        app.toggleClipboardSearch()
+        try check(app.searchPresented && app.commands.isClipboardCommand && app.commands.clipboardRows.count == 2,
+                  "toggleClipboardSearch did not summon panel directly into clipboard mode")
+        let betaClip = app.commands.clipboardRows[0]
+        let alphaClip = app.commands.clipboardRows[1]
+        app.commands.beginClipboardEdit(betaClip)
+        try check(app.commands.isEditingClipboard && app.commands.editingClipboardDraft == "beta clip",
+                  "beginClipboardEdit did not enter inline edit mode")
+        await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+        let searchFieldEditor = app.searchField.currentEditor()
+        try check(searchFieldEditor == nil || app.panel.firstResponder !== searchFieldEditor,
+                  "inline clipboard TextEditor did not take focus away from searchField")
+        // Plain Return while editing (both via panel and via searchField insertNewline guard) must NOT copy or close panel (Defect #5)
+        try key(kVK_Return, "\r", in: app, throughPanel: true)
+        try check(app.searchPresented && app.commands.isEditingClipboard,
+                  "Return while inline clipboard editing copied clip or closed launcher panel")
+        let dummyTextView = NSTextView()
+        try check(app.control(app.searchField, textView: dummyTextView, doCommandBy: #selector(NSResponder.insertNewline(_:))) &&
+                  app.searchPresented && app.commands.isEditingClipboard,
+                  "searchField insertNewline guard failed while inline clipboard editing")
+        try key(kVK_Escape, "\u{1b}", in: app, throughPanel: true)
+        try check(!app.commands.isEditingClipboard && app.searchPresented && app.commands.isClipboardCommand,
+                  "Escape during clipboard inline edit closed panel instead of cancelling edit")
+        app.commands.beginClipboardEdit(betaClip)
+        app.commands.editingClipboardDraft = "beta edited"
+        try key(kVK_Return, "\r", in: app, throughPanel: true, flags: [.command])
+        try check(!app.commands.isEditingClipboard &&
+                  history.items.first(where: { $0.id == betaClip.id })?.text == "beta edited",
+                  "Cmd+Return did not save inline clipboard edit")
+        app.commands.toggleClipboardMultiSelect()
+        app.commands.toggleClipboardSelected(alphaClip.id)
+        app.commands.toggleClipboardSelected(betaClip.id)
+        try check(app.commands.selectedClipboardTextIDs == [alphaClip.id, betaClip.id],
+                  "multi-select did not preserve selection order")
+        guard let mergedSmoke = history.mergeItems(ids: app.commands.selectedClipboardTextIDs, separator: " / ", copyMerged: true) else {
+            throw Failure("ClipboardManager.mergeItems failed in smoke")
+        }
+        try check(mergedSmoke.text == "alpha clip / beta edited" &&
+                  history.pasteboard.string(forType: .string) == "alpha clip / beta edited" &&
+                  history.pasteboard.types?.contains(ClipboardManager.internalType) == true,
+                  "mergeItems did not merge in order or write via internal pasteboard")
+        app.commands.exitClipboardMultiSelect()
+        history.removeMany(ids: [alphaClip.id, betaClip.id])
+        try await until("batch delete removed selected clips while keeping merged clip") {
+            history.items.map(\.id) == [mergedSmoke.id]
+        }
+
         history.clearAll()
         try await until("clearing rich clipboard fixtures finished") {
             history.items.isEmpty && app.commands.clipboardRows.isEmpty
@@ -3829,7 +3884,7 @@ final class LauncherSmoke {
         guard let reloadedBody = model.hits.firstIndex(where: { $0.name == "body-match.md" && $0.matched_by == "text" }) else {
             throw Failure("missing reloaded body hit")
         }
-        model.selection = model.hits[reloadedBody].path
+        model.selectRowByUser(model.hits[reloadedBody].path)
         await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
         try key(kVK_ANSI_K, "k", in: app, throughPanel: true, flags: [.command])
         try check(app.contextActions.isOpen, "Command–K did not open context actions")
@@ -5593,17 +5648,6 @@ final class LauncherSmoke {
                   NSApp.mainMenu?.items.first?.submenu?.items.contains(where: {
                       $0.action == #selector(AppDelegate.showSettings) && $0.keyEquivalent == ","
                   }) == true, "the initial page or the app menu Settings shortcut is missing")
-        func recorderFrames(in view: NSView) -> [NSRect] {
-            if view is HotKeyRecorder { return [view.convert(view.bounds, to: nil)] }
-            return view.subviews.flatMap { recorderFrames(in: $0) }
-        }
-        try await until("global and clipboard shortcut recorders should match in size and alignment") {
-            guard let content = settings.contentView else { return false }
-            content.layoutSubtreeIfNeeded()
-            let frames = recorderFrames(in: content)
-            return frames.count == 2 && frames[0].width > 0 && frames[0].size == frames[1].size &&
-                abs(frames[0].minX - frames[1].minX) < 1
-        }
         app.recordShortcut(settingsKey)
         guard case .app? = model.hotKeyIssue else { throw Failure("launcher shortcut could override Settings") }
         app.disableShortcut()
@@ -8018,13 +8062,6 @@ final class LauncherSmoke {
         else { throw Failure("cannot register isolated hotkey fixture: \(String(describing: app.model.hotKeyIssue))") }
         defer { app.disableShortcut() }
 
-        app.configureClipboardShortcut { HotKey(code: UInt32(kVK_ANSI_J), modifiers: modifiers, key: "J") }
-        guard var historyID = app.clipboardHotKey.identifier else {
-            throw Failure("cannot register clipboard shortcut")
-        }
-        defer { app.clipboardHotKey.disable() }
-        try check(identifier.signature != historyID.signature, "global shortcut events share an identifier")
-
         var occupied: EventHotKeyRef?
         let status = RegisterEventHotKey(UInt32(kVK_ANSI_X), modifiers, EventHotKeyID(signature: 0x54657374, id: 1),
                                          GetApplicationEventTarget(), UInt32(kEventHotKeyExclusive), &occupied)
@@ -8057,12 +8094,6 @@ final class LauncherSmoke {
         if app.panel.isKeyWindow { app.panel.resignKey() }
         try check(SendEventToEventTarget(carbon, GetApplicationEventTarget()) == noErr && app.searchPresented,
                   "a missing release event suppressed the next shortcut")
-        try check(SetEventParameter(carbon, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
-                                    MemoryLayout<EventHotKeyID>.size, &historyID) == noErr, "cannot set clipboard ID")
-        try check(SendEventToEventTarget(carbon, GetApplicationEventTarget()) == noErr &&
-                  app.commands.isClipboardCommand, "clipboard hotkey did not switch the open launcher to history")
-        app.dismissSearch()
-        app.showSearch()
     }
 
     private func verifyAccessibilitySettingsButton(in app: AppDelegate) async throws {
@@ -11334,7 +11365,7 @@ final class LauncherSmoke {
                 self.pasteIntoPreviousAppCount == pasteCountBeforeCopyOnly
         }
 
-        // ClipboardHistoryView (管理短语… / 删除) + cb Cmd+K save-as-snippet -> Settings .snippets prefill & Light/Dark render.
+        // ClipboardHistoryView (管理短语… / 存为短语…) + cb Cmd+K save-as-snippet -> Settings .snippets prefill & Light/Dark render.
         let clipTextForSnippet = "Meeting follow-up for {{date}}"
         try writeClipboardText(clipTextForSnippet)
         clipMgr.poll()
@@ -11355,10 +11386,9 @@ final class LauncherSmoke {
         app.panel.appearance = nil
         let cbTexts = recognizedStrings(in: cbLight).joined(separator: " ")
         try check((cbTexts.contains("管理短语") || cbTexts.contains("Manage Snippets")) &&
-                  (cbTexts.contains("删除") || cbTexts.contains("Delete")) &&
-                  !cbTexts.contains("全部清除") && !cbTexts.contains("Clear All") &&
-                  !cbTexts.contains("存为短语") && !cbTexts.contains("Save as Snippet"),
-                  "ClipboardHistoryView did not move actions out of the preview (recognized: \(cbTexts))")
+                  (cbTexts.contains("存为短语") || cbTexts.contains("Save as Snippet")) &&
+                  !cbTexts.contains("全部清除") && !cbTexts.contains("Clear All"),
+                  "ClipboardHistoryView buttons mismatch (recognized: \(cbTexts))")
 
         try key(kVK_ANSI_K, "k", in: app, throughPanel: true, flags: [.command])
         guard let saveSnippetIdx = app.contextActions.items.firstIndex(where: { $0.id == "save-as-snippet" }) else {

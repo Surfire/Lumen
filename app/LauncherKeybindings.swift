@@ -319,6 +319,46 @@ enum KeybindingEventCodec {
         }
         return (code, modifiers)
     }
+
+    /// Parses a macOS shortcut display label (e.g. `"⌃⇧V"`, `"⌥␣"`, `"F12"`) into Carbon `(code, modifiers)`.
+    static func carbonCodeAndModifiers(forHotKeyLabel label: String?) -> (code: UInt32, modifiers: UInt32)? {
+        guard let raw = label?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        var modifiers: UInt32 = 0
+        var rest = raw[...]
+        while let first = rest.first {
+            switch first {
+            case "⌃": modifiers |= UInt32(controlKey); rest = rest.dropFirst()
+            case "⌥": modifiers |= UInt32(optionKey); rest = rest.dropFirst()
+            case "⇧": modifiers |= UInt32(shiftKey); rest = rest.dropFirst()
+            case "⌘": modifiers |= UInt32(cmdKey); rest = rest.dropFirst()
+            default: break
+            }
+            if !"⌃⌥⇧⌘".contains(first) { break }
+        }
+        let keyStr = String(rest)
+        let token: String
+        if keyStr == "␣" || keyStr == "Space" { token = "Space" }
+        else if keyStr == "↩" || keyStr == "⏎" || keyStr == "Enter" { token = "Enter" }
+        else if keyStr == "⌫" || keyStr == "Backspace" { token = "Backspace" }
+        else if keyStr == "⌦" || keyStr == "Delete" { token = "Delete" }
+        else { token = keyStr.uppercased() }
+        guard let code = tokenToCarbonKeyCode[token] else { return nil }
+        return (code, modifiers)
+    }
+
+    static func carbonCodeAndModifiers(forAny specOrLabel: String?) -> (code: UInt32, modifiers: UInt32)? {
+        carbonCodeAndModifiers(forCanonical: specOrLabel) ?? carbonCodeAndModifiers(forHotKeyLabel: specOrLabel)
+    }
+
+    static func chordsMatch(_ lhs: String?, _ rhs: String?) -> Bool {
+        guard let a = carbonCodeAndModifiers(forAny: lhs),
+              let b = carbonCodeAndModifiers(forAny: rhs) else {
+            return false
+        }
+        return a.code == b.code && a.modifiers == b.modifiers
+    }
 }
 
 /// Config-time bridge to `lumen_domain_keybindings_json` + hot-path O(1) memory cache.
@@ -402,7 +442,7 @@ final class KeybindingStore: ObservableObject {
 
     // MARK: - 5% Config Path (Single Source of Truth via Rust lumen-domain FFI)
 
-    func refresh(globalHotKeyLabel: String?) {
+    func refresh(globalHotKeyLabel: String?, clipboardHotKeyLabel: String? = nil) {
         let payload = DomainRequest(
             op: "resolve",
             platform: "macos",
@@ -413,8 +453,36 @@ final class KeybindingStore: ObservableObject {
             conflict_mode: nil,
             candidate_global: nil
         )
-        guard let reply: ResolveEnvelope = Self.callDomain(payload), let result = reply.result else {
+        guard let reply: ResolveEnvelope = Self.callDomain(payload), var result = reply.result else {
             return
+        }
+        if let clipLabel = clipboardHotKeyLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !clipLabel.isEmpty {
+            let collidingIDs = result.resolved.compactMap { entry -> String? in
+                guard let canonical = entry.current_canonical,
+                      KeybindingEventCodec.chordsMatch(canonical, clipLabel) else { return nil }
+                return entry.action_id
+            }
+            if !collidingIDs.isEmpty {
+                var patched = result.overrides
+                for actionID in collidingIDs {
+                    patched[actionID] = Optional<String>.none
+                }
+                let retryPayload = DomainRequest(
+                    op: "resolve",
+                    platform: "macos",
+                    overrides: patched,
+                    global_hotkey: globalHotKeyLabel,
+                    action_id: nil,
+                    chord: nil,
+                    conflict_mode: nil,
+                    candidate_global: nil
+                )
+                if let retryReply: ResolveEnvelope = Self.callDomain(retryPayload),
+                   let retryResult = retryReply.result {
+                    result = retryResult
+                }
+            }
         }
         applyResolvedState(overrides: result.overrides, resolved: result.resolved, persistChanges: result.overrides != overrides)
     }
@@ -424,10 +492,24 @@ final class KeybindingStore: ObservableObject {
         action: PanelShortcutAction,
         chordSpec: String?,
         globalHotKeyLabel: String?,
+        clipboardHotKeyLabel: String? = nil,
         conflictMode: String = "reject"
     ) -> Result<Void, KeybindingIssue> {
         pendingConflict = nil
         lastError = nil
+        if let chordSpec,
+           let clipLabel = clipboardHotKeyLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !clipLabel.isEmpty,
+           KeybindingEventCodec.chordsMatch(chordSpec, clipLabel) {
+            return .failure(KeybindingIssue(
+                code: "conflicts_with_global_hot_key",
+                label: nil,
+                global_label: clipLabel,
+                existing_action_id: nil,
+                existing_label: nil,
+                action_id: action.rawValue
+            ))
+        }
         let payload = DomainRequest(
             op: "set",
             platform: "macos",
@@ -462,10 +544,16 @@ final class KeybindingStore: ObservableObject {
         return .failure(issue)
     }
 
-    func record(action: PanelShortcutAction, event: NSEvent, globalHotKeyLabel: String?, model: Launcher) {
+    func record(
+        action: PanelShortcutAction,
+        event: NSEvent,
+        globalHotKeyLabel: String?,
+        clipboardHotKeyLabel: String? = nil,
+        model: Launcher
+    ) {
         let relevantMods = event.modifierFlags.intersection([.command, .option, .control, .shift])
         if action == .toggleFloatingPreview, event.keyCode == kVK_Space, relevantMods.isEmpty {
-            resetOne(action: action, globalHotKeyLabel: globalHotKeyLabel, model: model)
+            resetOne(action: action, globalHotKeyLabel: globalHotKeyLabel, clipboardHotKeyLabel: clipboardHotKeyLabel, model: model)
             return
         }
         guard let spec = KeybindingEventCodec.canonicalSpec(for: event) else {
@@ -473,7 +561,12 @@ final class KeybindingStore: ObservableObject {
             lastError = KeybindingIssue(code: "invalid_spec", label: nil, global_label: nil, existing_action_id: nil, existing_label: nil, action_id: nil).message(model)
             return
         }
-        if case .failure(let issue) = set(action: action, chordSpec: spec, globalHotKeyLabel: globalHotKeyLabel) {
+        if case .failure(let issue) = set(
+            action: action,
+            chordSpec: spec,
+            globalHotKeyLabel: globalHotKeyLabel,
+            clipboardHotKeyLabel: clipboardHotKeyLabel
+        ) {
             if issue.code != "conflicts_with_action" {
                 lastError = issue.message(model)
             }
@@ -482,7 +575,7 @@ final class KeybindingStore: ObservableObject {
 
     /// Probes macOS system symbolic shortcuts and transient Carbon exclusive hotkeys once at
     /// Settings display/edit time (zero hot-path cost) so users can spot external interception.
-    func refreshExternalConflicts(globalHotKey: HotKey?) {
+    func refreshExternalConflicts(globalHotKey: HotKey?, clipboardHotKey: HotKey? = nil) {
         var candidates: [(id: String, code: UInt32, modifiers: UInt32)] = []
         candidates.reserveCapacity(resolved.count)
         for entry in resolved {
@@ -492,7 +585,11 @@ final class KeybindingStore: ObservableObject {
             }
             candidates.append((id: entry.action_id, code: carbon.code, modifiers: carbon.modifiers))
         }
-        let raw = HotKey.probeExternalConflicts(candidates: candidates, excludingGlobalHotKey: globalHotKey)
+        let raw = HotKey.probeExternalConflicts(
+            candidates: candidates,
+            excludingGlobalHotKey: globalHotKey,
+            excludingClipboardHotKey: clipboardHotKey
+        )
         var mapped: [PanelShortcutAction: ExternalHotKeyConflict] = [:]
         for (actionID, conflict) in raw {
             if let action = PanelShortcutAction(rawValue: actionID) {
@@ -504,7 +601,12 @@ final class KeybindingStore: ObservableObject {
         }
     }
 
-    func resolvePendingConflict(mode: String, globalHotKeyLabel: String?, model: Launcher) {
+    func resolvePendingConflict(
+        mode: String,
+        globalHotKeyLabel: String?,
+        clipboardHotKeyLabel: String? = nil,
+        model: Launcher
+    ) {
         guard let conflict = pendingConflict else { return }
         if mode == "cancel" {
             pendingConflict = nil
@@ -515,19 +617,40 @@ final class KeybindingStore: ObservableObject {
             action: conflict.targetAction,
             chordSpec: conflict.candidateCanonical,
             globalHotKeyLabel: globalHotKeyLabel,
+            clipboardHotKeyLabel: clipboardHotKeyLabel,
             conflictMode: mode
         ) {
             lastError = issue.message(model)
         }
     }
 
-    func clear(action: PanelShortcutAction, globalHotKeyLabel: String?) {
-        _ = set(action: action, chordSpec: nil, globalHotKeyLabel: globalHotKeyLabel)
+    func clear(action: PanelShortcutAction, globalHotKeyLabel: String?, clipboardHotKeyLabel: String? = nil) {
+        _ = set(action: action, chordSpec: nil, globalHotKeyLabel: globalHotKeyLabel, clipboardHotKeyLabel: clipboardHotKeyLabel)
     }
 
-    func resetOne(action: PanelShortcutAction, globalHotKeyLabel: String?, model: Launcher) {
+    func resetOne(
+        action: PanelShortcutAction,
+        globalHotKeyLabel: String?,
+        clipboardHotKeyLabel: String? = nil,
+        model: Launcher
+    ) {
         pendingConflict = nil
         lastError = nil
+        if let defaultCanonical = entry(for: action)?.default_canonical,
+           let clipLabel = clipboardHotKeyLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !clipLabel.isEmpty,
+           KeybindingEventCodec.chordsMatch(defaultCanonical, clipLabel) {
+            let issue = KeybindingIssue(
+                code: "conflicts_with_global_hot_key",
+                label: nil,
+                global_label: clipLabel,
+                existing_action_id: nil,
+                existing_label: nil,
+                action_id: action.rawValue
+            )
+            lastError = issue.message(model)
+            return
+        }
         let payload = DomainRequest(
             op: "reset_one",
             platform: "macos",
@@ -546,11 +669,11 @@ final class KeybindingStore: ObservableObject {
         }
     }
 
-    func resetAll(globalHotKeyLabel: String?) {
+    func resetAll(globalHotKeyLabel: String?, clipboardHotKeyLabel: String? = nil) {
         pendingConflict = nil
         lastError = nil
         overrides = [:]
-        refresh(globalHotKeyLabel: globalHotKeyLabel)
+        refresh(globalHotKeyLabel: globalHotKeyLabel, clipboardHotKeyLabel: clipboardHotKeyLabel)
         persist()
     }
 
@@ -571,14 +694,19 @@ final class KeybindingStore: ObservableObject {
     }
 
     @discardableResult
-    func importOverrides(_ imported: [String: String?], globalHotKeyLabel: String?) -> Int {
+    func importOverrides(_ imported: [String: String?], globalHotKeyLabel: String?, clipboardHotKeyLabel: String? = nil) -> Int {
+        let clipLabel = clipboardHotKeyLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
         var merged = overrides
         for (k, v) in imported {
+            if let v, let clipLabel, !clipLabel.isEmpty,
+               KeybindingEventCodec.chordsMatch(v, clipLabel) {
+                continue
+            }
             merged[k] = v
         }
         let before = overrides
         overrides = merged
-        refresh(globalHotKeyLabel: globalHotKeyLabel)
+        refresh(globalHotKeyLabel: globalHotKeyLabel, clipboardHotKeyLabel: clipboardHotKeyLabel)
         persist()
         return overrides.filter { before[$0.key] != $0.value }.count
     }
@@ -746,7 +874,7 @@ struct PanelKeybindingsSettingsSection: View {
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 8)
                     Button(model.t("全部恢复默认", "Reset All")) {
-                        store.resetAll(globalHotKeyLabel: model.hotKey?.label)
+                        store.resetAll(globalHotKeyLabel: model.hotKey?.label, clipboardHotKeyLabel: model.clipboardHotKey?.label)
                     }
                     .buttonStyle(LumenSecondaryButtonStyle())
                     .controlSize(.small)
@@ -849,16 +977,19 @@ struct PanelKeybindingsSettingsSection: View {
         }
         .accessibilityIdentifier("settings.keybindings.disclosure")
         .onAppear {
-            store.refreshExternalConflicts(globalHotKey: model.hotKey)
+            store.refreshExternalConflicts(globalHotKey: model.hotKey, clipboardHotKey: model.clipboardHotKey)
         }
         .onChange(of: expanded) { _, isOpen in
-            if isOpen { store.refreshExternalConflicts(globalHotKey: model.hotKey) }
+            if isOpen { store.refreshExternalConflicts(globalHotKey: model.hotKey, clipboardHotKey: model.clipboardHotKey) }
         }
         .onChange(of: store.resolved) { _, _ in
-            store.refreshExternalConflicts(globalHotKey: model.hotKey)
+            store.refreshExternalConflicts(globalHotKey: model.hotKey, clipboardHotKey: model.clipboardHotKey)
         }
         .onChange(of: model.hotKey) { _, nextHotKey in
-            store.refreshExternalConflicts(globalHotKey: nextHotKey)
+            store.refreshExternalConflicts(globalHotKey: nextHotKey, clipboardHotKey: model.clipboardHotKey)
+        }
+        .onChange(of: model.clipboardHotKey) { _, nextClipboardHotKey in
+            store.refreshExternalConflicts(globalHotKey: model.hotKey, clipboardHotKey: nextClipboardHotKey)
         }
     }
 
@@ -957,13 +1088,13 @@ struct PanelKeybindingsSettingsSection: View {
                 accessibilityID: "settings.keybinding.record.\(action.rawValue)",
                 onRecordingChanged: onRecordingChanged,
                 onRecord: { event in
-                    store.record(action: action, event: event, globalHotKeyLabel: model.hotKey?.label, model: model)
+                    store.record(action: action, event: event, globalHotKeyLabel: model.hotKey?.label, clipboardHotKeyLabel: model.clipboardHotKey?.label, model: model)
                 }
             )
             .fixedSize()
             if item.current_canonical != nil {
                 Button(model.t("清除", "Clear")) {
-                    store.clear(action: action, globalHotKeyLabel: model.hotKey?.label)
+                    store.clear(action: action, globalHotKeyLabel: model.hotKey?.label, clipboardHotKeyLabel: model.clipboardHotKey?.label)
                 }
                 .buttonStyle(LumenSecondaryButtonStyle())
                 .controlSize(.small)
@@ -971,7 +1102,7 @@ struct PanelKeybindingsSettingsSection: View {
             }
             if item.is_customized {
                 Button(model.t("复位", "Reset")) {
-                    store.resetOne(action: action, globalHotKeyLabel: model.hotKey?.label, model: model)
+                    store.resetOne(action: action, globalHotKeyLabel: model.hotKey?.label, clipboardHotKeyLabel: model.clipboardHotKey?.label, model: model)
                 }
                 .buttonStyle(LumenSecondaryButtonStyle())
                 .controlSize(.small)
@@ -997,18 +1128,18 @@ struct PanelKeybindingsSettingsSection: View {
                 HStack(spacing: 8) {
                     if conflict.canSwap {
                         Button(model.t("一键互换", "Swap")) {
-                            store.resolvePendingConflict(mode: "swap", globalHotKeyLabel: model.hotKey?.label, model: model)
+                            store.resolvePendingConflict(mode: "swap", globalHotKeyLabel: model.hotKey?.label, clipboardHotKeyLabel: model.clipboardHotKey?.label, model: model)
                         }
                         .buttonStyle(LumenPrimaryButtonStyle())
                         .controlSize(.small)
                     }
                     Button(model.t("覆盖（对方置空）", "Replace (Unbind Other)")) {
-                        store.resolvePendingConflict(mode: "replace", globalHotKeyLabel: model.hotKey?.label, model: model)
+                        store.resolvePendingConflict(mode: "replace", globalHotKeyLabel: model.hotKey?.label, clipboardHotKeyLabel: model.clipboardHotKey?.label, model: model)
                     }
                     .buttonStyle(LumenSecondaryButtonStyle())
                     .controlSize(.small)
                     Button(model.t("取消", "Cancel")) {
-                        store.resolvePendingConflict(mode: "cancel", globalHotKeyLabel: model.hotKey?.label, model: model)
+                        store.resolvePendingConflict(mode: "cancel", globalHotKeyLabel: model.hotKey?.label, clipboardHotKeyLabel: model.clipboardHotKey?.label, model: model)
                     }
                     .buttonStyle(LumenSecondaryButtonStyle())
                     .controlSize(.small)

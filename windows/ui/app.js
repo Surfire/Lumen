@@ -44,6 +44,12 @@
     multiSelectHint: document.getElementById("multi-select-hint"),
     multiSelectAskBtn: document.getElementById("multi-select-ask-btn"),
     multiSelectClearBtn: document.getElementById("multi-select-clear-btn"),
+    clipboardMultiBar: document.getElementById("clipboard-multi-bar"),
+    clipboardMultiCount: document.getElementById("clipboard-multi-count"),
+    clipboardMergeSep: document.getElementById("clipboard-merge-sep"),
+    clipboardMergeBtn: document.getElementById("clipboard-merge-btn"),
+    clipboardDeleteManyBtn: document.getElementById("clipboard-delete-many-btn"),
+    clipboardMultiDoneBtn: document.getElementById("clipboard-multi-done-btn"),
     onboardingCard: document.getElementById("onboarding-card"),
     onboardingStepBadge: document.getElementById("onboarding-step-badge"),
     onboardingTitle: document.getElementById("onboarding-title"),
@@ -108,12 +114,27 @@
     clipboardDetailTime: document.getElementById("clipboard-detail-time"),
     clipboardDetailBody: document.getElementById("clipboard-detail-body"),
     clipboardDetailText: document.getElementById("clipboard-detail-text"),
+    clipboardEditWrap: document.getElementById("clipboard-edit-wrap"),
+    clipboardEditTextarea: document.getElementById("clipboard-edit-textarea"),
+    clipboardEditHint: document.getElementById("clipboard-edit-hint"),
+    clipboardEditCancelBtn: document.getElementById("clipboard-edit-cancel-btn"),
+    clipboardEditSaveBtn: document.getElementById("clipboard-edit-save-btn"),
     clipboardDetailImageWrap: document.getElementById("clipboard-detail-image-wrap"),
     clipboardDetailImage: document.getElementById("clipboard-detail-image"),
     clipboardDetailFiles: document.getElementById("clipboard-detail-files"),
+    clipboardCopyBtn: document.getElementById("clipboard-copy-btn"),
+    clipboardEditBtn: document.getElementById("clipboard-edit-btn"),
+    clipboardSelectModeBtn: document.getElementById("clipboard-select-mode-btn"),
+    clipboardPreviewBtn: document.getElementById("clipboard-preview-btn"),
+    clipboardSaveSnippetBtn: document.getElementById("clipboard-save-snippet-btn"),
+    clipboardPinBtn: document.getElementById("clipboard-pin-btn"),
     clipboardDeleteBtn: document.getElementById("clipboard-delete-btn"),
+    clipboardFooterDeleteBtn: document.getElementById("clipboard-footer-delete-btn"),
+    clipboardClearUnpinnedBtn: document.getElementById("clipboard-clear-unpinned-btn"),
     deleteDialog: document.getElementById("clip-delete-dialog"),
+    deleteTitle: document.getElementById("clip-delete-title"),
     deleteSkip: document.getElementById("clip-delete-skip"),
+    deleteLabel: document.getElementById("clip-delete-label"),
     deleteAccept: document.getElementById("clip-delete-accept"),
     deleteCancel: document.getElementById("clip-delete-cancel"),
     previewPane: document.getElementById("preview-pane"),
@@ -193,6 +214,13 @@
     pinnedSnippets: [],
     clipboardItems: [],
     clipboardMigrationPending: false,
+    skipClipDeleteConfirmation: false,
+    directClipboard: false,
+    clipboardEditingId: null,
+    clipboardMultiSelect: false,
+    clipboardSelectedIds: [],
+    clipAnchor: null,
+    clipboardMergeSeparator: "\n",
     inlinePreview: { type: "hidden" },
     inlinePdfContinuousReady: false,
     currentPlaceholderPath: "",
@@ -606,26 +634,6 @@
     ];
   }
 
-  let clipSelection = null;
-  let clipAnchor = null;
-
-  function selectClip(index, event) {
-    const rows = state.results;
-    const id = rows[index].id;
-    const previous = rows[state.selectedIndex]?.id;
-    if (event.shiftKey) {
-      clipAnchor ??= previous;
-      const start = Math.max(0, rows.findIndex(r => r.id === clipAnchor));
-      clipSelection = new Set(rows.slice(Math.min(start, index), Math.max(start, index) + 1).map(r => r.id));
-    } else {
-      clipAnchor = id;
-      if (event.ctrlKey || event.metaKey) {
-        clipSelection ??= new Set([previous]);
-        if (!clipSelection.delete(id)) clipSelection.add(id);
-      } else clipSelection = null;
-    }
-  }
-
   function findSelectedClipboardItem(index = state.selectedIndex) {
     if (state.panelMode !== "clipboard" || state.results.length === 0) return null;
     const row = state.results[index];
@@ -655,6 +663,240 @@
       !isInlinePreviewOpen() &&
       Boolean(findSelectedClipboardItem())
     );
+  }
+
+  function isClipboardTextItem(item) {
+    return Boolean(item && String(item.kind || "").toLowerCase() === "text");
+  }
+
+  function isClipboardEditing() {
+    return Boolean(state.clipboardEditingId && state.panelMode === "clipboard");
+  }
+
+  function resolveClipboardSeparator(raw) {
+    const str = raw == null ? "\n" : String(raw);
+    if (str === "\\n" || str === "newline") return "\n";
+    if (str === "\\n\\n" || str === "blank_line") return "\n\n";
+    if (str === "space") return " ";
+    if (str === "comma") return ", ";
+    return str;
+  }
+
+  function getClipboardItemForRow(row) {
+    if (!row) return null;
+    const items = state.clipboardItems || [];
+    const rawId = String(row.id || "");
+    const strippedId = rawId.replace(/^clip(board)?:/i, "");
+    return (
+      items.find(
+        (it) =>
+          it &&
+          (it.id === rawId ||
+            it.id === strippedId ||
+            (row.path && it.id === row.path))
+      ) || null
+    );
+  }
+
+  function getClipboardIdForRow(row) {
+    const matched = getClipboardItemForRow(row);
+    if (matched && matched.id) return String(matched.id);
+    return String((row && row.id) || "").replace(/^clip(board)?:/i, "");
+  }
+
+  function resetClipboardInteractiveState() {
+    state.clipboardEditingId = null;
+    state.clipboardMultiSelect = false;
+    state.clipboardSelectedIds = [];
+    state.clipAnchor = null;
+  }
+
+  function pruneClipboardSelectedIds() {
+    if (!Array.isArray(state.clipboardSelectedIds) || state.clipboardSelectedIds.length === 0) {
+      return;
+    }
+    const valid = new Set();
+    for (const it of state.clipboardItems || []) {
+      if (it && it.id != null) valid.add(String(it.id));
+    }
+    for (const row of state.results || []) {
+      if (row && row.kind === "clipboard_item" && row.id != null) {
+        valid.add(String(getClipboardIdForRow(row)));
+      }
+    }
+    state.clipboardSelectedIds = state.clipboardSelectedIds.filter((id) => valid.has(String(id)));
+  }
+
+  function selectClip(index, ev) {
+    const rows = state.results;
+    const row = rows[index];
+    if (!row || row.kind !== "clipboard_item") return;
+    const id = getClipboardIdForRow(row);
+    const prevRow = rows[state.selectedIndex];
+    const previous = prevRow && prevRow.kind === "clipboard_item" ? getClipboardIdForRow(prevRow) : null;
+    if (ev && ev.shiftKey) {
+      if (state.clipAnchor == null) state.clipAnchor = previous;
+      const anchorIdx = rows.findIndex((r) => r && r.kind === "clipboard_item" && getClipboardIdForRow(r) === state.clipAnchor);
+      const start = Math.max(0, anchorIdx >= 0 ? anchorIdx : state.selectedIndex);
+      const lo = Math.min(start, index);
+      const hi = Math.max(start, index);
+      state.clipboardSelectedIds = rows
+        .slice(lo, hi + 1)
+        .filter((r) => r && r.kind === "clipboard_item")
+        .map((r) => getClipboardIdForRow(r));
+    } else if (ev && (ev.ctrlKey || ev.metaKey)) {
+      state.clipAnchor = id;
+      if (state.clipboardSelectedIds.length === 0 && previous) {
+        state.clipboardSelectedIds = [previous];
+      }
+      const existing = state.clipboardSelectedIds.indexOf(id);
+      if (existing >= 0) {
+        state.clipboardSelectedIds.splice(existing, 1);
+      } else {
+        state.clipboardSelectedIds.push(id);
+      }
+    } else {
+      state.clipAnchor = id;
+      if (!state.clipboardMultiSelect) {
+        state.clipboardSelectedIds = [];
+      }
+    }
+    renderClipboardMultiBar();
+  }
+
+  function selectedClipIdsInDisplayOrder() {
+    if (state.clipboardSelectedIds.length > 0) {
+      const selected = new Set(state.clipboardSelectedIds.map(String));
+      return state.results
+        .filter((row) => row && row.kind === "clipboard_item" && selected.has(String(getClipboardIdForRow(row))))
+        .map((row) => String(row.id));
+    }
+    const row = state.results[state.selectedIndex];
+    return row ? [String(row.id)] : [];
+  }
+
+  function startClipboardEdit(item) {
+    if (!isClipboardTextItem(item)) return;
+    if (state.clipboardMultiSelect) {
+      state.clipboardMultiSelect = false;
+      state.clipboardSelectedIds = [];
+      renderClipboardMultiBar();
+      renderResults();
+    }
+    state.clipboardEditingId = String(item.id);
+    if (dom.clipboardEditTextarea) {
+      dom.clipboardEditTextarea.value = item.text || item.preview || "";
+    }
+    renderClipboardDetailPane();
+    if (dom.clipboardEditTextarea && typeof dom.clipboardEditTextarea.focus === "function") {
+      dom.clipboardEditTextarea.focus();
+    }
+  }
+
+  function cancelClipboardEdit(options) {
+    const focusSearch = !options || options.focusSearch !== false;
+    if (!state.clipboardEditingId) return;
+    state.clipboardEditingId = null;
+    renderClipboardDetailPane();
+    if (focusSearch && dom.searchInput && typeof dom.searchInput.focus === "function") {
+      dom.searchInput.focus();
+    }
+  }
+
+  function saveClipboardEdit() {
+    if (!state.clipboardEditingId || !dom.clipboardEditTextarea) return;
+    const id = state.clipboardEditingId;
+    const text = String(dom.clipboardEditTextarea.value || "");
+    if (!text.trim()) {
+      showToast(t("剪贴板文本不能为空", "Clipboard text cannot be empty"), true);
+      return;
+    }
+    state.clipboardEditingId = null;
+    renderClipboardDetailPane();
+    postToHost({ type: "clipboard_edit_text", id, text });
+    if (dom.searchInput && typeof dom.searchInput.focus === "function") {
+      dom.searchInput.focus();
+    }
+  }
+
+  function toggleClipboardMultiSelect(force) {
+    const next = force === undefined ? !state.clipboardMultiSelect : Boolean(force);
+    if (next && state.panelMode !== "clipboard") return;
+    if (next && state.clipboardEditingId) {
+      state.clipboardEditingId = null;
+    }
+    state.clipboardMultiSelect = next;
+    if (!next) {
+      state.clipboardSelectedIds = [];
+    } else {
+      pruneClipboardSelectedIds();
+    }
+    renderClipboardMultiBar();
+    renderResults();
+    renderClipboardDetailPane();
+  }
+
+  function toggleClipboardSelectedId(clipId) {
+    if (!clipId) return;
+    const idx = state.clipboardSelectedIds.indexOf(clipId);
+    if (idx >= 0) {
+      state.clipboardSelectedIds.splice(idx, 1);
+    } else {
+      state.clipboardSelectedIds.push(clipId);
+    }
+    renderClipboardMultiBar();
+    renderResults();
+  }
+
+  function renderClipboardMultiBar() {
+    if (!dom.clipboardMultiBar) return;
+    const active =
+      state.panelMode === "clipboard" &&
+      (state.clipboardMultiSelect || state.clipboardSelectedIds.length > 1);
+    dom.clipboardMultiBar.hidden = !active;
+    if (!active) return;
+
+    pruneClipboardSelectedIds();
+    const itemsById = new Map(
+      (state.clipboardItems || []).filter(Boolean).map((it) => [String(it.id), it])
+    );
+    const selectedCount = state.clipboardSelectedIds.length;
+    const selectedTextCount = state.clipboardSelectedIds.filter((id) =>
+      isClipboardTextItem(itemsById.get(id))
+    ).length;
+
+    if (dom.clipboardMultiCount) {
+      dom.clipboardMultiCount.textContent = t(
+        `已选 ${selectedCount} 项（${selectedTextCount} 条文本）`,
+        `${selectedCount} selected (${selectedTextCount} text)`
+      );
+    }
+    if (dom.clipboardMergeSep) {
+      const sepLabels = [
+        { val: "\n", zh: "换行 (\\n)", en: "Newline (\\n)" },
+        { val: "\n\n", zh: "空行 (\\n\\n)", en: "Blank line (\\n\\n)" },
+        { val: " ", zh: "空格", en: "Space" },
+        { val: ", ", zh: "逗号 (, )", en: "Comma (, )" },
+      ];
+      const opts = dom.clipboardMergeSep.children || [];
+      for (let i = 0; i < opts.length && i < sepLabels.length; i++) {
+        opts[i].textContent = t(sepLabels[i].zh, sepLabels[i].en);
+      }
+      if (dom.clipboardMergeSep.value !== state.clipboardMergeSeparator) {
+        dom.clipboardMergeSep.value = state.clipboardMergeSeparator;
+      }
+    }
+    if (dom.clipboardMergeBtn) {
+      dom.clipboardMergeBtn.textContent = t("合并并复制", "Merge & Copy");
+      dom.clipboardMergeBtn.disabled = selectedTextCount < 2;
+    }
+    if (dom.clipboardDeleteManyBtn) {
+      dom.clipboardDeleteManyBtn.textContent = t("删除所选", "Delete Selected");
+      dom.clipboardDeleteManyBtn.disabled = selectedCount < 1;
+    }
+    if (dom.clipboardMultiDoneBtn) {
+      dom.clipboardMultiDoneBtn.textContent = t("完成", "Done");
+    }
   }
 
   function hasSelectedPreviewableRow() {
@@ -1881,13 +2123,27 @@
   }
 
   function createResultRowNode(row, index, selected, isQuickSwitchSynth) {
-    if (clipSelection && row.kind === "clipboard_item") selected = clipSelection.has(row.id);
     const iconUri = sanitizeIconUri(row.icon_data_uri);
     const isClipImg = isClipboardImageRow(row, iconUri);
     const isClipFiles = isClipboardFilesRow(row);
 
     const selectableFile = !isQuickSwitchSynth && isSelectableFileRow(row);
     const isMultiSelected = selectableFile && hasSelectedFilePath(row.path);
+    const isClipMultiRow =
+      !isQuickSwitchSynth &&
+      state.panelMode === "clipboard" &&
+      state.clipboardMultiSelect &&
+      row.kind === "clipboard_item";
+    const clipRowId = isClipMultiRow ? getClipboardIdForRow(row) : "";
+    const clipOrderIdx = isClipMultiRow ? state.clipboardSelectedIds.indexOf(clipRowId) : -1;
+    if (
+      !isQuickSwitchSynth &&
+      state.panelMode === "clipboard" &&
+      state.clipboardSelectedIds.length > 1 &&
+      row.kind === "clipboard_item"
+    ) {
+      selected = state.clipboardSelectedIds.includes(getClipboardIdForRow(row));
+    }
 
     const el = document.createElement("div");
     el.className = "result-row" +
@@ -1895,6 +2151,7 @@
       (isClipImg ? " is-clipboard-image" : "") +
       (isClipFiles ? " is-clipboard-files" : "") +
       (isMultiSelected ? " is-multi-selected" : "") +
+      (clipOrderIdx >= 0 ? " is-clip-multi-selected" : "") +
       (selected ? " is-selected" : "");
     el.setAttribute("role", "option");
     el.setAttribute("aria-selected", selected ? "true" : "false");
@@ -1904,6 +2161,26 @@
     }
     if (row.id !== undefined && row.id !== null) {
       el.dataset.rowId = String(row.id);
+    }
+
+    if (isClipMultiRow) {
+      const clipCheck = document.createElement("button");
+      clipCheck.type = "button";
+      clipCheck.className = "clip-check-badge" + (clipOrderIdx >= 0 ? " is-checked" : "");
+      clipCheck.textContent = clipOrderIdx >= 0 ? String(clipOrderIdx + 1) : "";
+      clipCheck.setAttribute("aria-pressed", clipOrderIdx >= 0 ? "true" : "false");
+      clipCheck.setAttribute(
+        "aria-label",
+        clipOrderIdx >= 0
+          ? t(`已选择第 ${clipOrderIdx + 1} 项`, `Selected #${clipOrderIdx + 1}`)
+          : t("选择剪贴板条目", "Select clipboard item")
+      );
+      clipCheck.addEventListener("mousedown", (ev) => ev.preventDefault());
+      clipCheck.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        toggleClipboardSelectedId(clipRowId);
+      });
+      el.appendChild(clipCheck);
     }
 
     const iconWrap = document.createElement("div");
@@ -2072,10 +2349,26 @@
         postToHost({ type: "quick_switch_select", path: row.path, is_dir: true });
         return;
       }
+      if (isClipMultiRow && clipRowId) {
+        toggleClipboardSelectedId(clipRowId);
+        const delta = index - state.selectedIndex;
+        if (delta !== 0) {
+          state.selectedIndex = index;
+          syncSelectedRowId();
+          updateSelectedRowHighlight();
+          renderHeaderControls();
+          renderClipboardDetailPane();
+          postToHost({ type: "move_selection", delta });
+        }
+        return;
+      }
       const prevIdx = state.selectedIndex;
-      if (row.kind === "clipboard_item") {
+      if (!isQuickSwitchSynth && row.kind === "clipboard_item" && !isClipboardEditing()) {
         selectClip(index, ev);
-        if (index === prevIdx) updateSelectedRowHighlight();
+        if (index === prevIdx) {
+          updateSelectedRowHighlight();
+          renderClipboardDetailPane();
+        }
       }
       if (selectableFile && ev && (ev.ctrlKey || ev.metaKey)) {
         ev.preventDefault();
@@ -2126,6 +2419,9 @@
           ev.metaKey ||
           (ev.target && ev.target.closest && ev.target.closest(".row-check-btn")))
       ) {
+        return;
+      }
+      if (isClipMultiRow) {
         return;
       }
       if (isQuickSwitchSynth) {
@@ -2252,10 +2548,18 @@
     scrollSelectedRowIntoView();
 
     const rows = dom.resultsList.querySelectorAll(".result-row");
+    const clipMultiSet =
+      !localQuickSwitch &&
+      state.panelMode === "clipboard" &&
+      state.clipboardSelectedIds.length > 1
+        ? new Set(state.clipboardSelectedIds.map(String))
+        : null;
     rows.forEach((rowEl) => {
       const idx = Number(rowEl.dataset.index);
-      const isSel = clipSelection && state.panelMode === "clipboard"
-        ? clipSelection.has(state.results[idx]?.id) : idx === targetIndex;
+      const row = state.results[idx];
+      const isSel = clipMultiSet && row && row.kind === "clipboard_item"
+        ? clipMultiSet.has(String(getClipboardIdForRow(row)))
+        : idx === targetIndex;
       rowEl.classList.toggle("is-selected", isSel);
       rowEl.setAttribute("aria-selected", isSel ? "true" : "false");
     });
@@ -3400,17 +3704,64 @@
 
   function renderClipboardDetailPane() {
     if (!dom.clipboardDetailPane) return;
+    const selectedSet =
+      state.clipboardSelectedIds.length > 1
+        ? new Set(state.clipboardSelectedIds.map(String))
+        : null;
     const selection = isClipboardSplitOpen()
-      ? clipSelection
-        ? state.results.flatMap((row, index) => clipSelection.has(row.id) ? [findSelectedClipboardItem(index)] : []).filter(Boolean)
-        : [findSelectedClipboardItem()]
+      ? selectedSet
+        ? state.results
+            .flatMap((row, index) =>
+              row && row.kind === "clipboard_item" && selectedSet.has(String(getClipboardIdForRow(row)))
+                ? [findSelectedClipboardItem(index)]
+                : []
+            )
+            .filter(Boolean)
+        : [findSelectedClipboardItem()].filter(Boolean)
       : [];
-    const item = selection[0];
+    const item = selection[0] || null;
     dom.clipboardDetailPane.hidden = !item;
     if (dom.resultsPane) {
       dom.resultsPane.classList.toggle("is-clipboard-split", Boolean(item));
     }
     if (!item) return;
+
+    dom.clipboardDetailText.hidden = true;
+    if (dom.clipboardEditWrap) {
+      dom.clipboardEditWrap.hidden = true;
+    }
+    dom.clipboardDetailImageWrap.hidden = true;
+    dom.clipboardDetailFiles.hidden = true;
+    dom.clipboardDetailFiles.textContent = "";
+
+    if (selection.length > 1) {
+      dom.clipboardDetailSource.textContent = t(
+        `已选 ${selection.length} 项`,
+        `${selection.length} selected`
+      );
+      dom.clipboardDetailTime.textContent = "";
+      dom.clipboardDetailAlias.hidden = true;
+      dom.clipboardDetailPinned.hidden = true;
+      dom.clipboardDetailText.hidden = false;
+      dom.clipboardDetailText.replaceChildren();
+      for (const clip of selection) {
+        const uri = sanitizeIconUri(clip.image_data_uri);
+        const node = document.createElement(uri ? "img" : "div");
+        if (uri) {
+          node.className = "clipboard-detail-image";
+          node.src = uri;
+          node.alt = clip.preview || t("图片", "Image");
+        } else {
+          node.textContent =
+            clip.text ||
+            (Array.isArray(clip.paths) ? clip.paths.join("\n") : "") ||
+            clip.preview ||
+            "";
+        }
+        dom.clipboardDetailText.appendChild(node);
+      }
+      return;
+    }
 
     const kindLower = String(item.kind || "").toLowerCase();
     const fallbackSource = kindLower.includes("img") || kindLower.includes("image")
@@ -3432,43 +3783,36 @@
 
     dom.clipboardDetailTime.textContent = formatClipboardTime(item.captured_at);
 
-    dom.clipboardDetailText.hidden = true;
-    dom.clipboardDetailImageWrap.hidden = true;
-    dom.clipboardDetailFiles.hidden = true;
-    dom.clipboardDetailFiles.textContent = "";
-
-    const multiple = selection.length > 1;
-    if (multiple) {
-      dom.clipboardDetailSource.textContent = t(`已选 ${selection.length} 项`, `${selection.length} selected`);
-      dom.clipboardDetailTime.textContent = "";
-      dom.clipboardDetailAlias.hidden = dom.clipboardDetailPinned.hidden = true;
-      const body = dom.clipboardDetailText;
-      body.hidden = false;
-      body.replaceChildren();
-      for (const clip of selection) {
-        const uri = sanitizeIconUri(clip.image_data_uri);
-        const node = document.createElement(uri ? "img" : "div");
-        if (uri) {
-          node.className = "clipboard-detail-image";
-          node.src = uri;
-          node.alt = clip.preview || t("图片", "Image");
-        } else {
-          node.textContent = clip.text || clip.paths?.join("\n") || clip.preview || "";
-        }
-        body.appendChild(node);
-      }
-      return;
-    }
-
     const imgUri = sanitizeIconUri(item.image_data_uri);
     const paths = Array.isArray(item.paths) ? item.paths.filter(Boolean) : [];
     const isImageKind = kindLower.includes("img") || kindLower.includes("image");
-    if (imgUri) {
+    const isFilesKind = paths.length > 0 || kindLower.includes("file");
+    const isTextKind = isClipboardTextItem(item);
+    if (state.clipboardEditingId && (state.clipboardEditingId !== item.id || !isTextKind)) {
+      state.clipboardEditingId = null;
+    }
+    const editingThis = isClipboardEditing() && state.clipboardEditingId === item.id && isTextKind;
+
+    if (editingThis && dom.clipboardEditWrap) {
+      dom.clipboardEditWrap.hidden = false;
+      if (dom.clipboardEditHint) {
+        dom.clipboardEditHint.textContent = t(
+          "Ctrl+Enter 保存 · Esc 取消",
+          "Ctrl+Enter Save · Esc Cancel"
+        );
+      }
+      if (dom.clipboardEditSaveBtn) {
+        dom.clipboardEditSaveBtn.textContent = t("保存", "Save");
+      }
+      if (dom.clipboardEditCancelBtn) {
+        dom.clipboardEditCancelBtn.textContent = t("取消", "Cancel");
+      }
+    } else if (imgUri) {
       dom.clipboardDetailImageWrap.hidden = false;
       dom.clipboardDetailImage.src = imgUri;
       dom.clipboardDetailImage.alt = item.preview || t("剪贴板图片预览", "Clipboard image preview");
     }
-    if (paths.length > 0) {
+    if (!editingThis && paths.length > 0) {
       dom.clipboardDetailFiles.hidden = false;
       for (const filePath of paths) {
         const li = document.createElement("li");
@@ -3485,16 +3829,49 @@
         li.appendChild(pathEl);
         dom.clipboardDetailFiles.appendChild(li);
       }
-    } else if (!imgUri) {
+    } else if (!editingThis && !imgUri) {
       dom.clipboardDetailText.hidden = false;
       const inlineClipKey = kbLabel("panel.toggle_inline_preview", "Ctrl+Y");
       dom.clipboardDetailText.textContent = isImageKind
         ? (inlineClipKey
-            ? t(`剪贴板图片已保存，按 ${inlineClipKey} 查看完整图像。`, `Clipboard image captured. Press ${inlineClipKey} for full view.`)
-            : t("剪贴板图片已保存，使用空格键查看完整图像。", "Clipboard image captured. Press Space for full view."))
+            ? t(`剪贴板图片已保存，按 ${inlineClipKey} 或点击下方「放大预览」查看完整图像。`, `Clipboard image captured. Press ${inlineClipKey} or click Preview below for full view.`)
+            : t("剪贴板图片已保存，点击下方「放大预览」查看完整图像。", "Clipboard image captured. Click Preview below for full view."))
         : (item.text || item.preview || "");
     }
 
+    const snippetContent =
+      item.text ||
+      (paths.length > 0 ? paths.join("\n") : "") ||
+      item.preview ||
+      "";
+    const clipCopyKey = kbLabel("panel.clipboard_quick_action", "Shift+↵");
+    const clipPreviewKey = kbLabel("panel.toggle_inline_preview", "Ctrl+Y");
+    dom.clipboardCopyBtn.textContent = clipCopyKey
+      ? t(`复制 (${clipCopyKey})`, `Copy (${clipCopyKey})`)
+      : t("复制", "Copy");
+    if (dom.clipboardEditBtn) {
+      dom.clipboardEditBtn.hidden = !isTextKind || editingThis;
+      dom.clipboardEditBtn.textContent = t("编辑", "Edit");
+    }
+    if (dom.clipboardSelectModeBtn) {
+      dom.clipboardSelectModeBtn.textContent = state.clipboardMultiSelect
+        ? t("完成多选", "Done")
+        : t("多选", "Select");
+      dom.clipboardSelectModeBtn.classList.toggle("is-active", state.clipboardMultiSelect);
+    }
+    if (dom.clipboardPreviewBtn) {
+      dom.clipboardPreviewBtn.hidden = !(Boolean(imgUri) || isImageKind || isFilesKind);
+      dom.clipboardPreviewBtn.textContent = clipPreviewKey
+        ? t(`放大预览 (${clipPreviewKey})`, `Preview (${clipPreviewKey})`)
+        : t("放大预览", "Preview");
+    }
+    dom.clipboardSaveSnippetBtn.textContent = t("存为短语…", "Save as Snippet…");
+    dom.clipboardSaveSnippetBtn.disabled = !snippetContent.trim();
+    dom.clipboardPinBtn.textContent = item.pinned
+      ? t("取消置顶", "Unpin")
+      : t("置顶", "Pin");
+    dom.clipboardDeleteBtn.textContent = t("删除", "Delete");
+    dom.clipboardClearUnpinnedBtn.textContent = t("清空未置顶", "Clear Unpinned");
   }
 
   function currentContextTargetPath() {
@@ -3747,9 +4124,13 @@
     const escActionLabel = emptyPanel ? t("关闭", "Close") : t("清空", "Clear");
     const kbSig = keybindings ? keybindings.signature() : "";
     const history = state.panelMode === "clipboard";
-    dom.clipboardDeleteBtn.hidden = !history || !state.results.length || isContextMenuOpen();
-    dom.clipboardDeleteBtn.textContent = t("删除 Del", "Delete Del");
-    const footerKey = history ? "history|" + state.locale : noResultsPanel
+    if (dom.clipboardFooterDeleteBtn) {
+      dom.clipboardFooterDeleteBtn.hidden = !history || !state.results.length || isContextMenuOpen();
+      dom.clipboardFooterDeleteBtn.textContent = t("删除 Del", "Delete Del");
+    }
+    const footerKey = history
+      ? `history|${state.locale || ""}`
+      : noResultsPanel
       ? `nores|${emptyPanel ? "empty" : "zero"}|${discoverLabel}|${escActionLabel}|${kbSig}`
       : `active|${state.locale || ""}|${scopeLabel}|${floatLabel}|${kbSig}`;
 
@@ -3915,7 +4296,9 @@
     state.capturedContext = msg.captured_context || null;
     state.pinnedSnippets = Array.isArray(msg.pinned_snippets) ? msg.pinned_snippets : [];
     state.clipboardMigrationPending = Boolean(msg.clipboard_migration_pending);
-    state.skipClipDeleteConfirmation = Boolean(msg.skip_clip_delete_confirmation);
+    if (typeof msg.skip_clip_delete_confirmation === "boolean") {
+      state.skipClipDeleteConfirmation = msg.skip_clip_delete_confirmation;
+    }
     if (typeof msg.show_onboarding === "boolean") {
       state.showOnboarding =
         Boolean(msg.show_onboarding) &&
@@ -3961,7 +4344,9 @@
     state.scopeStack = nextScopeStack;
     state.results = nextResults;
     state.panelMode = msg.panel_mode || "search";
-    if (forceSync) state.directClipboard = state.panelMode === "clipboard" && q === "";
+    if (forceSync) {
+      state.directClipboard = state.panelMode === "clipboard" && q === "";
+    }
     state.clipboardItems = Array.isArray(msg.clipboard_items) ? msg.clipboard_items : [];
     state.showOnboarding = Boolean(msg.show_onboarding);
     state.searchDiagnostic =
@@ -3985,11 +4370,15 @@
     if (forceSync || !sameActiveQuery || state.results.length === 0) {
       state.navigatedSelection = false;
       state.multiSelectAnchorIndex = -1;
-      clipSelection = clipAnchor = null;
-    } else if (clipSelection?.size) {
-      const remaining = selectedClipIds();
-      if (remaining.length === 0) clipSelection = clipAnchor = null;
-      else if (remaining.length !== clipSelection.size) clipSelection = new Set(remaining);
+      state.clipAnchor = null;
+      if (!state.clipboardMultiSelect) {
+        state.clipboardSelectedIds = [];
+      }
+    } else if (state.clipboardSelectedIds.length > 0) {
+      pruneClipboardSelectedIds();
+      if (state.clipboardSelectedIds.length === 0) {
+        state.clipAnchor = null;
+      }
     }
 
     const hostSelectedIndex = typeof msg.selected_index === "number" ? msg.selected_index : 0;
@@ -4024,6 +4413,12 @@
       state.selectedFilePaths = [];
     }
 
+    if (forceSync || state.panelMode !== "clipboard") {
+      resetClipboardInteractiveState();
+    } else {
+      pruneClipboardSelectedIds();
+    }
+
     if (forceSync) {
       syncQueryFromHost(q, true);
     }
@@ -4034,6 +4429,7 @@
     renderHeaderControls();
     renderContextQuickActions();
     renderMultiSelectBar();
+    renderClipboardMultiBar();
     renderPinnedSnippets();
     renderFilterHints();
     renderOnboardingCard();
@@ -4056,6 +4452,7 @@
     renderContextStrip();
     renderContextQuickActions();
     renderMultiSelectBar();
+    renderClipboardMultiBar();
     renderPinnedSnippets();
     renderFilterHints();
     renderOnboardingCard();
@@ -4497,6 +4894,14 @@
     }
     if (isScriptArgPromptOpen()) {
       closeScriptArgPrompt();
+      return;
+    }
+    if (isClipboardEditing()) {
+      cancelClipboardEdit({ focusSearch: true });
+      return;
+    }
+    if (state.clipboardMultiSelect) {
+      toggleClipboardMultiSelect(false);
       return;
     }
     if (isInlinePreviewOpen()) {
@@ -4963,43 +5368,194 @@
     });
   }
 
-  let pendingClipDeletion = null;
-
-  function selectedClipIds() {
-    const selected = clipSelection ?? new Set([state.results[state.selectedIndex]?.id]);
-    return state.results.filter(row => selected.has(row.id)).map(row => row.id);
+  if (dom.clipboardCopyBtn) {
+    dom.clipboardCopyBtn.addEventListener("click", () => {
+      const item = findSelectedClipboardItem();
+      if (!item) return;
+      postToHost({ type: "clipboard_action", action: "copy", id: item.id });
+    });
   }
 
-  function requestClipDeletion() {
-    const ids = selectedClipIds();
+  if (dom.clipboardEditBtn) {
+    dom.clipboardEditBtn.addEventListener("click", () => {
+      const item = findSelectedClipboardItem();
+      if (!isClipboardTextItem(item)) return;
+      startClipboardEdit(item);
+    });
+  }
+
+  if (dom.clipboardEditSaveBtn) {
+    dom.clipboardEditSaveBtn.addEventListener("click", () => {
+      saveClipboardEdit();
+    });
+  }
+
+  if (dom.clipboardEditCancelBtn) {
+    dom.clipboardEditCancelBtn.addEventListener("click", () => {
+      cancelClipboardEdit({ focusSearch: true });
+    });
+  }
+
+  if (dom.clipboardEditTextarea) {
+    dom.clipboardEditTextarea.addEventListener("keydown", (e) => {
+      if (isImeActive(e)) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        cancelClipboardEdit({ focusSearch: true });
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+        e.preventDefault();
+        e.stopPropagation();
+        saveClipboardEdit();
+      }
+    });
+  }
+
+  if (dom.clipboardSelectModeBtn) {
+    dom.clipboardSelectModeBtn.addEventListener("click", () => {
+      toggleClipboardMultiSelect();
+    });
+  }
+
+  if (dom.clipboardMergeSep) {
+    dom.clipboardMergeSep.addEventListener("change", () => {
+      state.clipboardMergeSeparator = resolveClipboardSeparator(dom.clipboardMergeSep.value);
+    });
+  }
+
+  if (dom.clipboardMergeBtn) {
+    dom.clipboardMergeBtn.addEventListener("click", () => {
+      pruneClipboardSelectedIds();
+      const itemsById = new Map(
+        (state.clipboardItems || []).filter(Boolean).map((it) => [String(it.id), it])
+      );
+      const textIds = state.clipboardSelectedIds.filter((id) =>
+        isClipboardTextItem(itemsById.get(id))
+      );
+      if (textIds.length < 2) return;
+      const separator = resolveClipboardSeparator(
+        dom.clipboardMergeSep ? dom.clipboardMergeSep.value : state.clipboardMergeSeparator
+      );
+      state.clipboardMergeSeparator = separator;
+      postToHost({
+        type: "clipboard_merge",
+        ids: textIds,
+        separator,
+        copy_after: true,
+      });
+      toggleClipboardMultiSelect(false);
+    });
+  }
+
+  if (dom.clipboardDeleteManyBtn) {
+    dom.clipboardDeleteManyBtn.addEventListener("click", () => {
+      pruneClipboardSelectedIds();
+      if (state.clipboardSelectedIds.length === 0) return;
+      postToHost({
+        type: "clipboard_delete_many",
+        ids: state.clipboardSelectedIds.slice(),
+      });
+      toggleClipboardMultiSelect(false);
+    });
+  }
+
+  if (dom.clipboardMultiDoneBtn) {
+    dom.clipboardMultiDoneBtn.addEventListener("click", () => {
+      toggleClipboardMultiSelect(false);
+    });
+  }
+
+  if (dom.clipboardPreviewBtn) {
+    dom.clipboardPreviewBtn.addEventListener("click", () => {
+      postToHost({ type: "toggle_inline_preview" });
+    });
+  }
+
+  if (dom.clipboardSaveSnippetBtn) {
+    dom.clipboardSaveSnippetBtn.addEventListener("click", () => {
+      const item = findSelectedClipboardItem();
+      if (!item) return;
+      const paths = Array.isArray(item.paths) ? item.paths.filter(Boolean) : [];
+      const content = item.text || (paths.length > 0 ? paths.join("\n") : "") || item.preview || "";
+      if (!content.trim()) return;
+      postToHost({ type: "open_snippets_with_prefill", content });
+    });
+  }
+
+  if (dom.clipboardPinBtn) {
+    dom.clipboardPinBtn.addEventListener("click", () => {
+      const item = findSelectedClipboardItem();
+      if (!item) return;
+      postToHost({ type: "clipboard_action", action: "toggle_pin", id: item.id });
+    });
+  }
+
+  let pendingClipDeletion = null;
+
+  function requestClipDeletion(explicitIds) {
+    const ids = Array.isArray(explicitIds) ? explicitIds : selectedClipIdsInDisplayOrder();
     if (!ids.length || hasPendingQueryAck()) return;
-    if (state.skipClipDeleteConfirmation) {
-      postToHost({ type: "delete_clips", ids });
+    if (state.skipClipDeleteConfirmation || !dom.deleteDialog || typeof dom.deleteDialog.showModal !== "function") {
+      postToHost({ type: "clipboard_delete_many", ids });
+      if (state.clipboardMultiSelect) toggleClipboardMultiSelect(false);
       return;
     }
     pendingClipDeletion = ids;
-    dom.deleteSkip.checked = false;
-    document.getElementById("clip-delete-title").textContent =
-      t(`删除选中的 ${ids.length} 条记录？`, `Delete ${ids.length} selected clip(s)?`);
-    document.getElementById("clip-delete-label").textContent = t("下次不再提示", "Don’t ask again");
-    dom.deleteAccept.textContent = t("删除", "Delete");
-    dom.deleteCancel.textContent = t("取消", "Cancel");
+    if (dom.deleteSkip) dom.deleteSkip.checked = false;
+    if (dom.deleteTitle) {
+      dom.deleteTitle.textContent = t(
+        `删除选中的 ${ids.length} 条记录？`,
+        `Delete ${ids.length} selected clip(s)?`
+      );
+    }
+    if (dom.deleteLabel) dom.deleteLabel.textContent = t("下次不再提示", "Don’t ask again");
+    if (dom.deleteAccept) dom.deleteAccept.textContent = t("删除", "Delete");
+    if (dom.deleteCancel) dom.deleteCancel.textContent = t("取消", "Cancel");
     dom.deleteDialog.showModal();
   }
 
   function finishClipDeletion(confirm) {
     const ids = pendingClipDeletion;
     pendingClipDeletion = null;
-    dom.deleteDialog.close();
-    if (!confirm || !ids) return;
-    if (dom.deleteSkip.checked) postToHost({ type: "set_clip_delete_confirmation", enabled: false });
-    postToHost({ type: "delete_clips", ids });
+    if (dom.deleteDialog && typeof dom.deleteDialog.close === "function") {
+      dom.deleteDialog.close();
+    }
+    if (!confirm || !ids || !ids.length) return;
+    if (dom.deleteSkip && dom.deleteSkip.checked) {
+      postToHost({ type: "set_clip_delete_confirmation", enabled: false });
+    }
+    postToHost({ type: "clipboard_delete_many", ids });
+    if (state.clipboardMultiSelect) toggleClipboardMultiSelect(false);
   }
 
-  dom.clipboardDeleteBtn.addEventListener("click", requestClipDeletion);
-  dom.deleteAccept.addEventListener("click", () => finishClipDeletion(true));
-  dom.deleteCancel.addEventListener("click", () => finishClipDeletion(false));
-  dom.deleteDialog.addEventListener("cancel", () => finishClipDeletion(false));
+  if (dom.clipboardFooterDeleteBtn) {
+    dom.clipboardFooterDeleteBtn.addEventListener("click", () => requestClipDeletion());
+  }
+  if (dom.deleteAccept) {
+    dom.deleteAccept.addEventListener("click", () => finishClipDeletion(true));
+  }
+  if (dom.deleteCancel) {
+    dom.deleteCancel.addEventListener("click", () => finishClipDeletion(false));
+  }
+  if (dom.deleteDialog) {
+    dom.deleteDialog.addEventListener("cancel", () => finishClipDeletion(false));
+  }
+
+  if (dom.clipboardDeleteBtn) {
+    dom.clipboardDeleteBtn.addEventListener("click", () => {
+      const item = findSelectedClipboardItem();
+      if (!item) return;
+      requestClipDeletion([String(item.id)]);
+    });
+  }
+
+  if (dom.clipboardClearUnpinnedBtn) {
+    dom.clipboardClearUnpinnedBtn.addEventListener("click", () => {
+      postToHost({ type: "clipboard_action", action: "clear_unpinned", id: null });
+    });
+  }
 
   dom.openSettingsBtn.addEventListener("click", () => {
     postToHost({ type: "open_settings", tab: null });
@@ -5028,10 +5584,17 @@
       }
       return;
     }
-    if (state.panelMode === "clipboard" && !isContextMenuOpen() &&
-        !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey &&
-        (key === "Delete" || key === "Backspace") &&
-        (state.navigatedSelection || !dom.searchInput.value)) {
+    if (
+      state.panelMode === "clipboard" &&
+      !isContextMenuOpen() &&
+      !isClipboardEditing() &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      !e.metaKey &&
+      !e.shiftKey &&
+      (key === "Delete" || key === "Backspace") &&
+      (state.navigatedSelection || !(dom.searchInput && dom.searchInput.value))
+    ) {
       e.preventDefault();
       if (!e.repeat) requestClipDeletion();
       return;
@@ -5179,6 +5742,23 @@
       return;
     }
 
+    // Clipboard inline edit keyboard guard (Esc cancels edit without hiding launcher; Ctrl+Enter saves)
+    if (isClipboardEditing()) {
+      if (key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        cancelClipboardEdit({ focusSearch: true });
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && key === "Enter") {
+        e.preventDefault();
+        e.stopPropagation();
+        saveClipboardEdit();
+        return;
+      }
+      return;
+    }
+
     // AI / Translation card & Script output card keyboard shortcuts and scrolling
     if (isAiStreamOpen() && dom.aiStreamCard && !dom.aiStreamCard.hidden) {
       if (key === "PageDown" || key === "PageUp") {
@@ -5278,8 +5858,12 @@
     const isSpaceKey = e.code === "Space" || key === " ";
     const inputFocused = document.activeElement === dom.searchInput;
     const noModifiers = !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey;
-    if (state.panelMode === "clipboard" && clipSelection?.size > 1 &&
-        ((isSpaceKey && noModifiers && state.navigatedSelection) || matchedAction === "panel.toggle_floating_preview")) {
+    if (
+      state.panelMode === "clipboard" &&
+      state.clipboardSelectedIds.length > 1 &&
+      ((isSpaceKey && noModifiers && state.navigatedSelection) ||
+        matchedAction === "panel.toggle_floating_preview")
+    ) {
       e.preventDefault();
       return;
     }
@@ -5448,20 +6032,32 @@
       return;
     }
 
-    if (state.panelMode === "clipboard" && state.results.length) {
-      const reopen = e.ctrlKey || e.metaKey;
-      if (key === "Enter" && !e.altKey && !e.shiftKey && (reopen || clipSelection)) {
+    if (state.panelMode === "clipboard" && !isClipboardEditing() && state.results.length > 0) {
+      const reopen = Boolean(e.ctrlKey || e.metaKey);
+      if (key === "Enter" && !e.altKey && !e.shiftKey && (reopen || state.clipboardSelectedIds.length > 1)) {
         e.preventDefault();
-        const ids = selectedClipIds();
-        if (!e.repeat && ids.length && !hasPendingQueryAck()) postToHost({ type: "paste_clips", ids, results_gen: state.resultsGen, reopen });
+        const ids = selectedClipIdsInDisplayOrder();
+        if (!e.repeat && ids.length > 0 && !hasPendingQueryAck()) {
+          postToHost({ type: "paste_clips", ids, results_gen: state.resultsGen, reopen });
+        }
         return;
       }
-      if (e.shiftKey && (key === "ArrowDown" || key === "ArrowUp")) {
-        const next = state.selectedIndex + (key === "ArrowDown" ? 1 : -1);
-        if (!state.results[next]) { e.preventDefault(); return; }
+      if (e.shiftKey && (isArrowDown || isArrowUp) && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        const next = state.selectedIndex + (isArrowDown ? 1 : -1);
+        if (!state.results[next]) {
+          e.preventDefault();
+          return;
+        }
         selectClip(next, e);
-      } else if (["ArrowDown", "ArrowUp", "PageUp", "PageDown", "Home", "End"].includes(key)) {
-        clipSelection = clipAnchor = null;
+      } else if (
+        !e.shiftKey &&
+        !state.clipboardMultiSelect &&
+        ["ArrowDown", "ArrowUp", "PageUp", "PageDown", "Home", "End"].includes(key) &&
+        state.clipboardSelectedIds.length > 0
+      ) {
+        state.clipboardSelectedIds = [];
+        state.clipAnchor = null;
+        renderClipboardMultiBar();
       }
     }
 
@@ -5698,6 +6294,10 @@
       dom.scriptArgInput.focus();
       return;
     }
+    if (isClipboardEditing() && dom.clipboardEditTextarea) {
+      dom.clipboardEditTextarea.focus();
+      return;
+    }
     if (
       dom.searchInput &&
       !isContextMenuOpen() &&
@@ -5705,6 +6305,14 @@
       !isScriptOutputOpen()
     ) {
       dom.searchInput.focus();
+    }
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden && (state.clipboardEditingId || state.clipboardMultiSelect)) {
+      resetClipboardInteractiveState();
+      renderClipboardMultiBar();
+      renderClipboardDetailPane();
     }
   });
 
@@ -5739,6 +6347,14 @@
       scheduleQaMarkdownRender,
       selectFileRange,
       clearSelectedFilePaths,
+      startClipboardEdit,
+      cancelClipboardEdit,
+      saveClipboardEdit,
+      toggleClipboardMultiSelect,
+      toggleClipboardSelectedId,
+      renderClipboardDetailPane,
+      renderClipboardMultiBar,
+      handleEscape,
       emitQueryChanged,
       handleHostMessage,
       syncQueryFromHost,

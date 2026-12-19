@@ -371,6 +371,7 @@ fn bug_4a021cd_stored_local_openai_coverage_when_unix_socket_offline() {
     let cfg = LocalOpenAiConfig {
         url: format!("unix://{}", guard.path.join("missing.sock").display()),
         model: "embed-upgrade".to_owned(),
+        allow_lan_http: false,
     };
     let status = status_with_local_openai(&conn, &cfg).unwrap();
     assert_eq!(status["local_openai"]["model_id"], model_id);
@@ -1007,6 +1008,7 @@ fn bug_e4cc68b_ubatch_http_500_bisect_skips_only_poison_chunk() {
     let cfg = LocalOpenAiConfig {
         url,
         model: "test-ubatch".to_owned(),
+        allow_lan_http: false,
     };
     let batch = embed_batch(&db, ModelBackend::LocalOpenAi(&cfg), 10).unwrap();
     drop(handle);
@@ -1201,6 +1203,7 @@ fn bug_4b51e5f_poison_pill_skip_reporting_and_streaming_embed() {
     let cfg = LocalOpenAiConfig {
         url,
         model: "stream-test".to_owned(),
+        allow_lan_http: false,
     };
     let stop = AtomicBool::new(false);
     let mut total_embedded = 0usize;
@@ -1934,6 +1937,7 @@ fn local_openai_ssrf_model_id_and_chunked_http_fuzzing() {
     let cfg = LocalOpenAiConfig {
         url: url.clone(),
         model: "m1".to_owned(),
+        allow_lan_http: false,
     };
     let batch = embed_batch(&db, ModelBackend::LocalOpenAi(&cfg), 5).unwrap();
     assert_eq!(batch.new_embeddings, 1);
@@ -1941,6 +1945,7 @@ fn local_openai_ssrf_model_id_and_chunked_http_fuzzing() {
     let bad_worker = lumen::LocalOpenAiWorker::new(&LocalOpenAiConfig {
         url: url.clone(),
         model: "BAD_HEX".to_owned(),
+        allow_lan_http: false,
     })
     .unwrap();
     assert!(bad_worker.encode_passage("BAD_HEX").is_err());

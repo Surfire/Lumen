@@ -70,8 +70,10 @@ final class ClipboardManager: ObservableObject {
         case pruned(Set<Int64>)
     }
 
-    @Published private(set) var enabled: Bool
     private static let skipDeleteKey = "clipboard.skipDeleteConfirmation"
+    private static let maxRichSelectionImageBytes = 32 * 1024 * 1024
+
+    @Published private(set) var enabled: Bool
     @Published var confirmDeletion: Bool {
         didSet { defaults.set(!confirmDeletion, forKey: Self.skipDeleteKey) }
     }
@@ -241,6 +243,109 @@ final class ClipboardManager: ObservableObject {
         }
     }
 
+    @discardableResult
+    func updateText(id: Int64, text: String) -> Bool {
+        let store = self.store
+        let needsFullLoad = !self.loaded || self.failed
+        let outcome: Result<(result: ClipboardStore.UpsertResult?, reloaded: [ClipboardItem]?), Error> = storeQueue.sync {
+            Result {
+                let updated = try store.updateTextReturningEvicted(id: id, text: text)
+                let records = (updated != nil && needsFullLoad) ? try store.items() : nil
+                return (updated, records)
+            }
+        }
+        switch outcome {
+        case .success(let value):
+            guard let updated = value.result else { return false }
+            if let records = value.reloaded {
+                if items != records { items = records }
+            } else {
+                var next = items
+                if !updated.evictedIDs.isEmpty {
+                    next.removeAll { updated.evictedIDs.contains($0.id) }
+                }
+                if let idx = next.firstIndex(where: { $0.id == updated.item.id }) {
+                    next[idx] = updated.item
+                } else {
+                    next.insert(updated.item, at: 0)
+                }
+                if next != items { items = next }
+            }
+            evictThumbnails(ids: updated.evictedIDs)
+            if failed { failed = false }
+            loaded = true
+            return true
+        case .failure:
+            failed = true
+            return false
+        }
+    }
+
+    @discardableResult
+    func mergeItems(ids: [Int64], separator: String, copyMerged: Bool = true) -> ClipboardItem? {
+        let store = self.store
+        let needsFullLoad = !self.loaded || self.failed
+        let outcome: Result<(result: ClipboardStore.UpsertResult?, reloaded: [ClipboardItem]?), Error> = storeQueue.sync {
+            Result {
+                let merged = try store.mergeTextsReturningEvicted(ids: ids, separator: separator)
+                let records = (merged != nil && needsFullLoad) ? try store.items() : nil
+                return (merged, records)
+            }
+        }
+        switch outcome {
+        case .success(let value):
+            guard let merged = value.result else { return nil }
+            if copyMerged, let mergedText = merged.item.text {
+                _ = Self.writeInternalString(mergedText, to: pasteboard)
+            }
+            if let records = value.reloaded {
+                if items != records { items = records }
+            } else {
+                var next = items
+                next.removeAll { $0.id == merged.item.id || merged.evictedIDs.contains($0.id) }
+                next.insert(merged.item, at: 0)
+                if next != items { items = next }
+            }
+            evictThumbnails(ids: merged.evictedIDs)
+            if failed { failed = false }
+            loaded = true
+            return merged.item
+        case .failure:
+            failed = true
+            return nil
+        }
+    }
+
+    func removeMany(ids: [Int64]) {
+        var seen = Set<Int64>()
+        let uniqueIDs = ids.filter { seen.insert($0).inserted }
+        guard !uniqueIDs.isEmpty else { return }
+        let store = self.store
+        let expectedGeneration = self.clearGeneration
+        let needsFullLoad = !self.loaded || self.failed
+        performStoreWork({ () throws -> (deleted: [Int64], reloaded: [ClipboardItem]?) in
+            let deleted = try store.removeMany(ids: uniqueIDs)
+            let records = needsFullLoad ? try store.items() : nil
+            return (deleted, records)
+        }) { manager, result in
+            guard manager.clearGeneration == expectedGeneration else { return }
+            switch result {
+            case .success(let payload):
+                let deletedSet = Set(payload.deleted)
+                if let records = payload.reloaded {
+                    if manager.items != records { manager.items = records }
+                } else if !deletedSet.isEmpty {
+                    manager.items.removeAll { deletedSet.contains($0.id) }
+                }
+                manager.evictThumbnails(ids: deletedSet)
+                if manager.failed { manager.failed = false }
+                manager.loaded = true
+            case .failure:
+                manager.failed = true
+            }
+        }
+    }
+
     func requestDeletion(_ ids: Set<Int64>) {
         guard !ids.isEmpty else { return }
         skipNextConfirmation = false
@@ -284,17 +389,56 @@ final class ClipboardManager: ObservableObject {
 
     private func removeMatching(completion: ((Int?) -> Void)? = nil, _ work: @escaping @Sendable (ClipboardStore) throws -> Set<Int64>) {
         let store = self.store
-        let generation = clearGeneration
-        performStoreWork({ try work(store) }) { manager, result in
-            guard manager.clearGeneration == generation else { completion?(nil); return }
+        let expectedGeneration = self.clearGeneration
+        let needsFullLoad = !self.loaded || self.failed
+        performStoreWork({ () throws -> (removed: Set<Int64>, reloaded: [ClipboardItem]?) in
+            let removed = try work(store)
+            let records = needsFullLoad ? try store.items() : nil
+            return (removed, records)
+        }) { manager, result in
+            guard manager.clearGeneration == expectedGeneration else { completion?(nil); return }
             switch result {
-            case .success(let ids):
-                manager.items.removeAll { ids.contains($0.id) }
-                manager.evictThumbnails(ids: ids)
-                completion?(ids.count)
+            case .success(let payload):
+                if let records = payload.reloaded {
+                    if manager.items != records { manager.items = records }
+                } else if !payload.removed.isEmpty {
+                    manager.items.removeAll { payload.removed.contains($0.id) }
+                }
+                manager.evictThumbnails(ids: payload.removed)
+                if manager.failed { manager.failed = false }
+                manager.loaded = true
+                completion?(payload.removed.count)
             case .failure:
                 manager.failed = true
                 completion?(nil)
+            }
+        }
+    }
+
+    func remove(id: Int64) {
+        let store = self.store
+        let expectedGeneration = self.clearGeneration
+        let needsFullLoad = !self.loaded || self.failed
+        performStoreWork({ () throws -> [ClipboardItem]? in
+            try store.remove(id: id)
+            return needsFullLoad ? try store.items() : nil
+        }) { manager, result in
+            guard manager.clearGeneration == expectedGeneration else { return }
+            switch result {
+            case .success(let records):
+                if let records {
+                    if manager.items != records { manager.items = records }
+                    manager.loaded = true
+                } else {
+                    if manager.items.contains(where: { $0.id == id }) {
+                        manager.items.removeAll { $0.id == id }
+                    }
+                    manager.loaded = true
+                }
+                manager.evictThumbnails(ids: [id])
+                if manager.failed { manager.failed = false }
+            case .failure:
+                manager.failed = true
             }
         }
     }
@@ -394,12 +538,11 @@ final class ClipboardManager: ObservableObject {
         if clips.allSatisfy({ $0.text != nil }) {
             return Self.writeInternalString(clips.compactMap(\.text).joined(separator: "\n"), to: pasteboard)
         }
-        if clips.contains(where: \.isImage), clips.contains(where: { $0.text != nil }) {
+        if clips.contains(where: \.isImage) {
             return copyRichSelection(clips)
         }
-        // Preserve native file references and images for apps supporting multiple pasteboard items.
+        // Preserve native file references and text for apps supporting multiple pasteboard items.
         var payload: [NSPasteboardItem] = []
-        let store = self.store
         for clip in clips {
             let item = NSPasteboardItem()
             guard item.setData(Data(), forType: Self.internalType) else { return false }
@@ -408,8 +551,7 @@ final class ClipboardManager: ObservableObject {
             } else if let text = clip.text {
                 guard item.setString(text, forType: .string) else { return false }
             } else {
-                guard let data = try? storeQueue.sync(execute: { try store.image(id: clip.id) }),
-                      item.setData(data, forType: .png) else { return false }
+                return false
             }
             payload.append(item)
         }
@@ -419,10 +561,24 @@ final class ClipboardManager: ObservableObject {
 
     // A receiver may choose only one pasteboard item. Offer the entire selection in each format.
     private func copyRichSelection(_ clips: [ClipboardItem]) -> Bool {
+        let imageIDs = clips.filter(\.isImage).map(\.id)
+        let store = self.store
+        let loadedImages: [Int64: Data]? = storeQueue.sync {
+            var map: [Int64: Data] = [:]
+            var totalBytes = 0
+            for id in imageIDs {
+                guard let png = try? store.image(id: id) else { return nil }
+                totalBytes += png.count
+                guard totalBytes <= Self.maxRichSelectionImageBytes else { return nil }
+                map[id] = png
+            }
+            return map
+        }
+        guard let loadedImages else { return false }
+
         let rich = NSMutableAttributedString()
         var html = "<meta charset='utf-8'><div style='white-space:pre-wrap'>"
         var plain: [String] = []
-        let store = self.store
         for (index, clip) in clips.enumerated() {
             if index > 0 {
                 rich.append(NSAttributedString(string: "\n"))
@@ -435,7 +591,7 @@ final class ClipboardManager: ObservableObject {
                     .replacingOccurrences(of: "<", with: "&lt;")
                     .replacingOccurrences(of: ">", with: "&gt;")
             } else {
-                guard let png = try? storeQueue.sync(execute: { try store.image(id: clip.id) }) else { return false }
+                guard let png = loadedImages[clip.id] else { return false }
                 let file = FileWrapper(regularFileWithContents: png)
                 file.preferredFilename = "image-\(index).png"
                 rich.append(NSAttributedString(attachment: NSTextAttachment(fileWrapper: file)))

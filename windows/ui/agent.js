@@ -1,13 +1,16 @@
 (function () {
   "use strict";
 
+  let standalonePendingApproval = null;
+  let standaloneTerminalHandoffOpened = false;
+
   const state = {
     locale: "en",
     darkMode: false,
     backdropActive: false,
     sessions: [],
     activeSessionId: null,
-    activeRunSessionId: null,
+    draftToken: 1,
     messages: [],
     toolRuns: [],
     workspaceDir: "",
@@ -15,22 +18,43 @@
     skills: [],
     memoryContent: "",
     memoryMaxBytes: 12288,
-    activeRunId: null,
-    streamingText: "",
-    streamingThinking: "",
-    liveTools: [],
+    runsById: new Map(),
+    pendingStarts: [],
     thinkingLevel: "auto",
     providers: [],
     selectedProviderId: null,
     selectedModelOverride: null,
-    pendingApproval: null,
-    terminalHandoffOpened: false,
     nextRpcId: 1,
     pendingRpcs: new Map(),
+    get pendingApproval() {
+      const visibleRun = getVisibleRun();
+      return (visibleRun && visibleRun.pendingApproval) || standalonePendingApproval;
+    },
+    set pendingApproval(val) {
+      if (val) {
+        const targetRun =
+          (val.run_id && state.runsById.get(val.run_id)) || getVisibleRun();
+        if (targetRun) {
+          targetRun.pendingApproval = val;
+        } else {
+          standalonePendingApproval = val;
+        }
+      } else {
+        standalonePendingApproval = null;
+        standaloneTerminalHandoffOpened = false;
+        const visibleRun = getVisibleRun();
+        if (visibleRun) {
+          visibleRun.pendingApproval = null;
+          visibleRun.terminalHandoffOpened = false;
+        }
+      }
+    },
   };
 
   let lastAppliedLocale = "";
+  let selectSessionSeq = 0;
   let liveRenderRafId = null;
+  let renderedLiveRunId = null;
   let timelineFrozenLayer = null;
   let timelineLiveLayer = null;
   let liveProcessDetails = null;
@@ -99,6 +123,28 @@
     } else if (kind === "sparkle") {
       add("path", {
         d: "M8 1.5l1.4 4.1 4.1 1.4-4.1 1.4L8 12.5l-1.4-4.1L2.5 7l4.1-1.4L8 1.5Z",
+        fill: "currentColor",
+      });
+    } else if (kind === "alert") {
+      add("circle", {
+        cx: "8",
+        cy: "8",
+        r: "6",
+        fill: "none",
+        stroke: "currentColor",
+        "stroke-width": "1.45",
+      });
+      add("path", {
+        d: "M8 4.8v3.7",
+        fill: "none",
+        stroke: "currentColor",
+        "stroke-width": "1.55",
+        "stroke-linecap": "round",
+      });
+      add("circle", {
+        cx: "8",
+        cy: "11.1",
+        r: "0.9",
         fill: "currentColor",
       });
     }
@@ -196,17 +242,135 @@
     }
   }
 
-  async function refreshSessions() {
-    const q = dom.sessionSearch.value.trim();
-    const res = await callRpc(
-      q ? { op: "search_sessions", query: q, limit: 50 } : { op: "list_sessions", limit: 80 }
+  function createLiveRunState(runId, sessionId, draftToken) {
+    return {
+      runId,
+      sessionId: sessionId || null,
+      draftToken: draftToken !== undefined ? draftToken : null,
+      streamingText: "",
+      streamingThinking: "",
+      liveTools: [],
+      pendingApproval: null,
+      terminalHandoffOpened: false,
+    };
+  }
+
+  function getRunForSession(sessionId) {
+    if (!sessionId) return null;
+    let match = null;
+    for (const run of state.runsById.values()) {
+      if (run.sessionId === sessionId) {
+        if (run.pendingApproval) return run;
+        if (!match) match = run;
+      }
+    }
+    return match;
+  }
+
+  function getVisibleRun() {
+    if (state.activeSessionId !== null) {
+      return getRunForSession(state.activeSessionId);
+    }
+    for (const run of state.runsById.values()) {
+      if (run.sessionId === null && run.draftToken === state.draftToken) {
+        return run;
+      }
+    }
+    return null;
+  }
+
+  function isRunVisible(run) {
+    if (!run) return false;
+    if (state.activeSessionId !== null) {
+      return run.sessionId === state.activeSessionId;
+    }
+    return run.sessionId === null && run.draftToken === state.draftToken;
+  }
+
+  function findPendingStartIndexForCurrentView() {
+    if (state.activeSessionId !== null) {
+      return state.pendingStarts.findIndex((p) => p.sessionId === state.activeSessionId);
+    }
+    return state.pendingStarts.findIndex(
+      (p) => p.sessionId === null && p.draftToken === state.draftToken
     );
-    state.sessions = (res && res.sessions) || [];
-    renderSessions();
+  }
+
+  function isCurrentViewStarting() {
+    return findPendingStartIndexForCurrentView() >= 0;
+  }
+
+  function isCurrentViewBusy() {
+    return Boolean(getVisibleRun()) || isCurrentViewStarting();
+  }
+
+  function consumePendingStart(sessionId) {
+    if (sessionId) {
+      const exactIdx = state.pendingStarts.findIndex((p) => p.sessionId === sessionId);
+      if (exactIdx >= 0) {
+        return state.pendingStarts.splice(exactIdx, 1)[0];
+      }
+    }
+    const draftIdx = state.pendingStarts.findIndex((p) => p.sessionId === null);
+    if (draftIdx >= 0) {
+      return state.pendingStarts.splice(draftIdx, 1)[0];
+    }
+    return null;
+  }
+
+  function consumePendingStartForPreRunError(sessionId) {
+    if (sessionId) {
+      const exactIdx = state.pendingStarts.findIndex((p) => p.sessionId === sessionId);
+      if (exactIdx >= 0) {
+        return state.pendingStarts.splice(exactIdx, 1)[0];
+      }
+      return null;
+    }
+    const draftIdx = state.pendingStarts.findIndex((p) => p.sessionId === null);
+    if (draftIdx >= 0) {
+      return state.pendingStarts.splice(draftIdx, 1)[0];
+    }
+    return null;
+  }
+
+  function clearPendingStartForError(sessionId) {
+    if (sessionId) {
+      const exactIdx = state.pendingStarts.findIndex((p) => p.sessionId === sessionId);
+      if (exactIdx >= 0) {
+        state.pendingStarts.splice(exactIdx, 1);
+        return;
+      }
+    }
+    const curIdx = findPendingStartIndexForCurrentView();
+    if (curIdx >= 0) {
+      state.pendingStarts.splice(curIdx, 1);
+      return;
+    }
+    if (state.pendingStarts.length > 0) {
+      state.pendingStarts.shift();
+    }
+  }
+
+  async function refreshSessions() {
+    try {
+      const q = dom.sessionSearch.value.trim();
+      const res = await callRpc(
+        q ? { op: "search_sessions", query: q, limit: 50 } : { op: "list_sessions", limit: 80 }
+      );
+      state.sessions = (res && res.sessions) || [];
+      renderSessions();
+    } catch (_) {}
   }
 
   async function selectSession(id) {
-    const res = await callRpc({ op: "get_session", session_id: id });
+    const reqSeq = ++selectSessionSeq;
+    let res = null;
+    try {
+      res = await callRpc({ op: "get_session", session_id: id });
+    } catch (_) {
+      return;
+    }
+    if (reqSeq !== selectSessionSeq) return;
     if (!res || !res.detail) return;
     state.activeSessionId = res.detail.session.id;
     state.messages = res.detail.messages || [];
@@ -217,6 +381,8 @@
     }
     renderSessions();
     renderTimeline();
+    updateRunControls();
+    renderApproval();
   }
 
   async function refreshMemory() {
@@ -249,8 +415,15 @@
       return;
     }
     for (const s of state.sessions) {
+      const sessionRun = getRunForSession(s.id);
+      const hasApproval = Boolean(sessionRun && sessionRun.pendingApproval);
       const item = document.createElement("div");
-      item.className = "session-item" + (s.id === state.activeSessionId ? " active" : "");
+      item.className =
+        "session-item" +
+        (s.id === state.activeSessionId ? " active" : "") +
+        (sessionRun ? " is-running" : "") +
+        (hasApproval ? " has-approval" : "");
+      item.dataset.sessionId = s.id;
 
       const top = document.createElement("div");
       top.className = "session-item-top";
@@ -263,6 +436,27 @@
       titleText.textContent = s.title;
       name.appendChild(titleText);
       top.appendChild(name);
+
+      if (sessionRun) {
+        const badge = document.createElement("span");
+        if (hasApproval) {
+          badge.className = "session-status-badge session-status-badge--approval";
+          const tip =
+            sessionRun.pendingApproval.title ||
+            sessionRun.pendingApproval.tool_name ||
+            tKey("agent.policy_ask");
+          badge.title = tip;
+          badge.setAttribute("aria-label", tip);
+          badge.appendChild(createIconSvg("alert", "ui-icon--sm"));
+        } else {
+          badge.className = "session-status-badge session-status-badge--running";
+          const tip = tKey("agent.working_live");
+          badge.title = tip;
+          badge.setAttribute("aria-label", tip);
+          badge.appendChild(createIconSvg("spinner", "ui-icon--sm ui-icon--spin"));
+        }
+        top.appendChild(badge);
+      }
 
       const actions = document.createElement("div");
       actions.className = "session-item-actions";
@@ -287,12 +481,27 @@
       delBtn.setAttribute("aria-label", delBtn.title);
       delBtn.addEventListener("click", async (e) => {
         e.stopPropagation();
+        for (const [runId, run] of Array.from(state.runsById.entries())) {
+          if (run.sessionId === s.id) {
+            postToHost({ type: "agent_cancel", run_id: runId });
+            state.runsById.delete(runId);
+          }
+        }
+        state.pendingStarts = state.pendingStarts.filter((p) => p.sessionId !== s.id);
         await callRpc({ op: "delete_session", session_id: s.id });
         if (state.activeSessionId === s.id) {
+          selectSessionSeq++;
           state.activeSessionId = null;
+          state.draftToken++;
           state.messages = [];
           state.toolRuns = [];
+          cancelPendingLiveRender();
+          resetLiveNodes();
           renderTimeline();
+          updateRunControls();
+          renderApproval();
+        } else {
+          renderSessions();
         }
         refreshSessions();
       });
@@ -984,6 +1193,7 @@
     if (timelineLiveLayer) {
       timelineLiveLayer.textContent = "";
     }
+    renderedLiveRunId = null;
     liveProcessDetails = null;
     liveProcessSummary = null;
     liveProcessBody = null;
@@ -993,16 +1203,10 @@
   }
 
   function isLiveVisibleForCurrentSession() {
-    if (
-      state.activeRunId &&
-      state.activeRunSessionId &&
-      state.activeSessionId &&
-      state.activeRunSessionId !== state.activeSessionId
-    ) {
-      return false;
-    }
+    const run = getVisibleRun();
+    if (!run) return false;
     return Boolean(
-      state.streamingText || state.streamingThinking || state.liveTools.length || state.activeRunId
+      run.streamingText || run.streamingThinking || run.liveTools.length || run.runId
     );
   }
 
@@ -1028,9 +1232,15 @@
   function patchLiveLayer() {
     ensureTimelineLayers();
     const shouldStick = isNearTimelineBottom();
-    const showLive = isLiveVisibleForCurrentSession();
+    const run = getVisibleRun();
+    const nextRunId = run ? run.runId : null;
 
-    if (!showLive) {
+    if (nextRunId !== renderedLiveRunId) {
+      resetLiveNodes();
+      renderedLiveRunId = nextRunId;
+    }
+
+    if (!run) {
       resetLiveNodes();
       if (!timelineFrozenLayer.childNodes.length) {
         renderFrozenTimeline();
@@ -1045,10 +1255,10 @@
     }
 
     const needProcess = Boolean(
-      state.streamingThinking || state.liveTools.length || (state.activeRunId && !state.streamingText)
+      run.streamingThinking || run.liveTools.length || (run.runId && !run.streamingText)
     );
     if (needProcess) {
-      const liveThink = state.streamingThinking.trim() ? [state.streamingThinking.trim()] : [];
+      const liveThink = run.streamingThinking.trim() ? [run.streamingThinking.trim()] : [];
       if (!liveProcessDetails) {
         liveProcessDetails = document.createElement("details");
         liveProcessDetails.className = "process-card";
@@ -1060,7 +1270,7 @@
         liveProcessDetails.appendChild(liveProcessBody);
         timelineLiveLayer.insertBefore(liveProcessDetails, timelineLiveLayer.firstChild);
       }
-      fillProcessSummary(liveProcessSummary, liveThink, state.liveTools, Boolean(state.activeRunId));
+      fillProcessSummary(liveProcessSummary, liveThink, run.liveTools, Boolean(run.runId));
 
       // Incrementally patch thinking text & tool cards inside liveProcessBody (preserving <details open>)
       let thinkBox = liveProcessBody.querySelector(".thinking-box");
@@ -1076,15 +1286,15 @@
       }
 
       const existingToolCards = Array.from(liveProcessBody.querySelectorAll(".tool-card"));
-      for (let i = 0; i < state.liveTools.length; i++) {
-        const nextCard = buildToolCard(state.liveTools[i]);
+      for (let i = 0; i < run.liveTools.length; i++) {
+        const nextCard = buildToolCard(run.liveTools[i]);
         if (i < existingToolCards.length) {
           liveProcessBody.replaceChild(nextCard, existingToolCards[i]);
         } else {
           liveProcessBody.appendChild(nextCard);
         }
       }
-      for (let i = state.liveTools.length; i < existingToolCards.length; i++) {
+      for (let i = run.liveTools.length; i < existingToolCards.length; i++) {
         existingToolCards[i].remove();
       }
     } else if (liveProcessDetails) {
@@ -1094,7 +1304,7 @@
       liveProcessBody = null;
     }
 
-    if (state.streamingText) {
+    if (run.streamingText) {
       if (!liveAssistantBubble) {
         liveAssistantBubble = buildAssistantBubble("", true);
         liveAssistantContent = liveAssistantBubble.querySelector(".md-body");
@@ -1109,7 +1319,7 @@
       if (!liveMarkdownCache) {
         liveMarkdownCache = createStreamingMarkdownCache();
       }
-      patchStreamingMarkdown(liveAssistantContent, state.streamingText, liveMarkdownCache);
+      patchStreamingMarkdown(liveAssistantContent, run.streamingText, liveMarkdownCache);
     } else if (liveAssistantBubble) {
       liveAssistantBubble.remove();
       liveAssistantBubble = null;
@@ -1261,7 +1471,12 @@
   }
 
   function renderApproval() {
-    const p = state.pendingApproval;
+    const visibleRun = getVisibleRun();
+    const p = (visibleRun && visibleRun.pendingApproval) || standalonePendingApproval;
+    const handoffOpened =
+      visibleRun && visibleRun.pendingApproval
+        ? Boolean(visibleRun.terminalHandoffOpened)
+        : standaloneTerminalHandoffOpened;
     dom.approvalCard.hidden = !p;
     if (!p) return;
     dom.approvalRisk.textContent = p.risk_level || "L2";
@@ -1283,138 +1498,271 @@
     }
     const isShell = p.tool_name === "run_shell";
     dom.btnOpenTerminal.hidden = !isShell;
-    dom.btnRanTerminal.hidden = !(isShell && (p.requires_terminal_handoff || state.terminalHandoffOpened));
+    dom.btnRanTerminal.hidden = !(isShell && (p.requires_terminal_handoff || handoffOpened));
     if (dom.btnAllowSession) {
       dom.btnAllowSession.hidden = Boolean(p.requires_terminal_handoff);
     }
   }
 
   function updateRunControls() {
-    const running = Boolean(state.activeRunId);
+    const running = Boolean(getVisibleRun());
+    const starting = !running && isCurrentViewStarting();
     dom.btnSend.hidden = running;
+    dom.btnSend.disabled = starting;
     dom.btnStop.hidden = !running;
   }
 
   function sendPrompt(overrideText) {
     const text = (overrideText !== undefined ? overrideText : dom.composerInput.value).trim();
-    if (!text || state.activeRunId) return;
+    if (!text || isCurrentViewBusy()) return;
     if (overrideText === undefined) dom.composerInput.value = "";
     showError("");
     showStatus("");
-    state.streamingText = "";
-    state.streamingThinking = "";
-    state.liveTools = [];
-    state.pendingApproval = null;
+    const targetSessionId = state.activeSessionId;
+    state.pendingStarts.push({
+      sessionId: targetSessionId,
+      draftToken: targetSessionId === null ? state.draftToken : null,
+    });
     state.messages.push({
       id: -Date.now(),
       role: "user",
       content: text,
     });
     renderTimeline();
+    updateRunControls();
     renderApproval();
     postToHost({
       type: "agent_start_run",
-      session_id: state.activeSessionId,
+      session_id: targetSessionId,
       prompt: text,
       workspace_dir: state.workspaceDir || null,
       active_skill: state.activeSkill,
     });
   }
 
-  function isEventForActiveRun(ev) {
-    if (!ev) return false;
-    if (ev.run_id) {
-      if (!state.activeRunId || ev.run_id !== state.activeRunId) {
-        return false;
-      }
+  function submitApprovalDecision(decision) {
+    const visibleRun = getVisibleRun();
+    const p = (visibleRun && visibleRun.pendingApproval) || standalonePendingApproval;
+    if (!p) return;
+    if (p.run_id && state.runsById.has(p.run_id)) {
+      const targetRun = state.runsById.get(p.run_id);
+      targetRun.pendingApproval = null;
+      targetRun.terminalHandoffOpened = false;
     }
-    if (
-      ev.session_id &&
-      state.activeRunSessionId &&
-      ev.session_id !== state.activeRunSessionId
-    ) {
-      return false;
+    if (visibleRun && visibleRun.pendingApproval === p) {
+      visibleRun.pendingApproval = null;
+      visibleRun.terminalHandoffOpened = false;
     }
-    return true;
+    if (standalonePendingApproval === p) {
+      standalonePendingApproval = null;
+      standaloneTerminalHandoffOpened = false;
+    }
+    renderApproval();
+    renderSessions();
+    postToHost({
+      type: "agent_approve",
+      run_id: p.run_id,
+      approval_id: p.approval_id,
+      decision,
+      note: null,
+    });
   }
 
   function handleAgentEvent(ev) {
     if (!ev || !ev.type) return;
     switch (ev.type) {
-      case "run_started":
-        state.activeRunId = ev.run_id;
-        if (ev.session_id) {
-          state.activeSessionId = ev.session_id;
-          state.activeRunSessionId = ev.session_id;
+      case "run_started": {
+        if (!ev.run_id) return;
+        const matchedPending = consumePendingStart(ev.session_id || null);
+        const sessionId = ev.session_id || (matchedPending ? matchedPending.sessionId : null);
+        const draftToken = matchedPending
+          ? matchedPending.draftToken
+          : state.activeSessionId === null && !sessionId
+            ? state.draftToken
+            : null;
+        const existing = state.runsById.get(ev.run_id);
+        const run = existing || createLiveRunState(ev.run_id, sessionId, draftToken);
+        if (sessionId) run.sessionId = sessionId;
+        if (draftToken !== null && run.draftToken === null) run.draftToken = draftToken;
+        state.runsById.set(ev.run_id, run);
+
+        if (sessionId) {
+          if (matchedPending) {
+            if (
+              matchedPending.sessionId === null &&
+              state.activeSessionId === null &&
+              state.draftToken === matchedPending.draftToken
+            ) {
+              state.activeSessionId = sessionId;
+            }
+          } else if (
+            state.activeSessionId === null &&
+            state.messages.length === 0 &&
+            !isCurrentViewStarting()
+          ) {
+            state.activeSessionId = sessionId;
+          }
         }
-        updateRunControls();
-        scheduleLiveRender();
+
+        if (isRunVisible(run)) {
+          updateRunControls();
+          renderApproval();
+          scheduleLiveRender();
+        }
+        renderSessions();
         refreshSessions();
         break;
-      case "escalated_to_window":
-        state.activeRunId = ev.run_id;
-        state.activeSessionId = ev.session_id;
-        state.activeRunSessionId = ev.session_id;
-        state.streamingText = "";
-        state.streamingThinking = "";
-        state.liveTools = [];
+      }
+      case "escalated_to_window": {
+        if (!ev.run_id) return;
+        const existing = state.runsById.get(ev.run_id);
+        const run = existing || createLiveRunState(ev.run_id, ev.session_id || null, null);
+        if (ev.session_id) run.sessionId = ev.session_id;
+        state.runsById.set(ev.run_id, run);
+        state.activeSessionId = ev.session_id || state.activeSessionId;
+        cancelPendingLiveRender();
         resetLiveNodes();
         updateRunControls();
-        selectSession(ev.session_id);
+        renderApproval();
+        renderSessions();
+        if (ev.session_id) {
+          selectSession(ev.session_id);
+        }
         refreshSessions();
         break;
-      case "text_delta":
-        if (!isEventForActiveRun(ev)) return;
-        state.streamingText += ev.delta || "";
-        scheduleLiveRender();
-        break;
-      case "thinking_delta":
-        if (!isEventForActiveRun(ev)) return;
-        state.streamingThinking += ev.delta || "";
-        scheduleLiveRender();
-        break;
-      case "tool_start":
-        if (!isEventForActiveRun(ev)) return;
-        if (state.streamingText.trim()) {
-          if (state.streamingThinking && !state.streamingThinking.endsWith("\n")) {
-            state.streamingThinking += "\n\n";
+      }
+      case "text_delta": {
+        const run = ev.run_id ? state.runsById.get(ev.run_id) : null;
+        if (!run) return;
+        if (ev.session_id && !run.sessionId) {
+          run.sessionId = ev.session_id;
+          if (
+            state.activeSessionId === null &&
+            run.draftToken !== null &&
+            run.draftToken === state.draftToken
+          ) {
+            state.activeSessionId = ev.session_id;
           }
-          state.streamingThinking += state.streamingText.trim();
-          state.streamingText = "";
         }
-        state.liveTools.push({
+        run.streamingText += ev.delta || "";
+        if (isRunVisible(run)) {
+          scheduleLiveRender();
+        }
+        break;
+      }
+      case "thinking_delta": {
+        const run = ev.run_id ? state.runsById.get(ev.run_id) : null;
+        if (!run) return;
+        run.streamingThinking += ev.delta || "";
+        if (isRunVisible(run)) {
+          scheduleLiveRender();
+        }
+        break;
+      }
+      case "tool_start": {
+        const run = ev.run_id ? state.runsById.get(ev.run_id) : null;
+        if (!run) return;
+        if (run.streamingText.trim()) {
+          if (run.streamingThinking && !run.streamingThinking.endsWith("\n")) {
+            run.streamingThinking += "\n\n";
+          }
+          run.streamingThinking += run.streamingText.trim();
+          run.streamingText = "";
+        }
+        run.liveTools.push({
           id: ev.tool_call_id,
+          tool_call_id: ev.tool_call_id,
           tool_name: ev.tool_name,
           risk_level: ev.risk_level,
           status: "running",
           output_summary: ev.summary || "",
         });
-        scheduleLiveRender();
-        break;
-      case "tool_output_delta": {
-        if (!isEventForActiveRun(ev)) return;
-        const t = state.liveTools.find((x) => x.id === ev.tool_call_id);
-        if (t) {
-          t.output_summary = (t.output_summary ? t.output_summary + "\n" : "") + (ev.chunk || "");
+        if (isRunVisible(run)) {
           scheduleLiveRender();
         }
         break;
       }
-      case "approval_required":
-        if (ev.prompt && ev.prompt.run_id && state.activeRunId && ev.prompt.run_id !== state.activeRunId) {
-          return;
+      case "tool_output_delta": {
+        const run = ev.run_id ? state.runsById.get(ev.run_id) : null;
+        if (!run) return;
+        const t = run.liveTools.find(
+          (x) => x.id === ev.tool_call_id || x.tool_call_id === ev.tool_call_id
+        );
+        if (t) {
+          t.output_summary = (t.output_summary ? t.output_summary + "\n" : "") + (ev.chunk || "");
+          if (isRunVisible(run)) {
+            scheduleLiveRender();
+          }
         }
-        state.pendingApproval = ev.prompt;
-        state.terminalHandoffOpened = false;
-        renderApproval();
         break;
-      case "tool_done": {
-        if (!isEventForActiveRun(ev)) return;
-        const idx = state.liveTools.findIndex((x) => x.tool_name === ev.tool_run.tool_name && x.status === "running");
-        if (idx >= 0) {
-          state.liveTools[idx] = ev.tool_run;
+      }
+      case "approval_required": {
+        const prompt = ev.prompt;
+        if (!prompt) return;
+        const runId = prompt.run_id ? String(prompt.run_id).trim() : "";
+        let run = runId ? state.runsById.get(runId) : null;
+        if (!run && runId) {
+          run = createLiveRunState(runId, prompt.session_id || null, null);
+          state.runsById.set(runId, run);
         }
-        scheduleLiveRender();
+        if (run) {
+          if (prompt.session_id && !run.sessionId) {
+            run.sessionId = prompt.session_id;
+          }
+          run.pendingApproval = prompt;
+          run.terminalHandoffOpened = false;
+        } else {
+          standalonePendingApproval = prompt;
+          standaloneTerminalHandoffOpened = false;
+        }
+        if (!run || isRunVisible(run)) {
+          renderApproval();
+          renderSessions();
+        } else if (prompt.session_id) {
+          renderSessions();
+          selectSession(prompt.session_id);
+        } else {
+          renderSessions();
+        }
+        break;
+      }
+      case "tool_done": {
+        const run = ev.run_id ? state.runsById.get(ev.run_id) : null;
+        if (!run || !ev.tool_run) return;
+        let idx = -1;
+        if (ev.tool_call_id) {
+          idx = run.liveTools.findIndex(
+            (x) => x.id === ev.tool_call_id || x.tool_call_id === ev.tool_call_id
+          );
+        }
+        if (idx < 0 && ev.tool_run.id) {
+          idx = run.liveTools.findIndex((x) => x.id && x.id === ev.tool_run.id);
+        }
+        if (idx < 0) {
+          for (let i = run.liveTools.length - 1; i >= 0; i--) {
+            if (
+              run.liveTools[i].tool_name === ev.tool_run.tool_name &&
+              run.liveTools[i].status === "running"
+            ) {
+              idx = i;
+              break;
+            }
+          }
+        }
+        if (idx >= 0) {
+          const prev = run.liveTools[idx];
+          const merged = Object.assign({}, ev.tool_run);
+          if (!merged.output_summary && prev.output_summary) {
+            merged.output_summary = prev.output_summary;
+          }
+          if (ev.tool_call_id || prev.tool_call_id) {
+            merged.tool_call_id = ev.tool_call_id || prev.tool_call_id;
+          }
+          run.liveTools[idx] = merged;
+        }
+        if (isRunVisible(run)) {
+          scheduleLiveRender();
+        }
         break;
       }
       case "memory_updated":
@@ -1424,33 +1772,72 @@
         refreshSkills();
         showStatus(tKey("agent.workflow_saved", { name: ev.name || "" }));
         break;
-      case "turn_done":
-        if (!isEventForActiveRun(ev)) return;
-        cancelPendingLiveRender();
-        state.activeRunId = null;
-        state.activeRunSessionId = null;
-        state.streamingText = "";
-        state.streamingThinking = "";
-        state.liveTools = [];
-        state.pendingApproval = null;
-        resetLiveNodes();
-        updateRunControls();
-        renderApproval();
-        if (ev.session_id || state.activeSessionId) {
-          selectSession(ev.session_id || state.activeSessionId);
+      case "turn_done": {
+        const finished = ev.run_id ? state.runsById.get(ev.run_id) : null;
+        if (!finished) return;
+        const wasVisible = isRunVisible(finished);
+        const targetSessionId = ev.session_id || finished.sessionId;
+        state.runsById.delete(ev.run_id);
+        if (wasVisible || (targetSessionId && targetSessionId === state.activeSessionId)) {
+          cancelPendingLiveRender();
+          resetLiveNodes();
+          updateRunControls();
+          renderApproval();
+          if (targetSessionId) {
+            selectSession(targetSessionId);
+          }
         }
+        renderSessions();
         refreshSessions();
         break;
-      case "error":
-        if (ev.run_id && state.activeRunId && ev.run_id !== state.activeRunId) return;
-        cancelPendingLiveRender();
-        state.activeRunId = null;
-        state.activeRunSessionId = null;
-        state.pendingApproval = null;
-        updateRunControls();
-        renderApproval();
-        showError(ev.message || "Agent error");
+      }
+      case "error": {
+        const runId = ev.run_id ? String(ev.run_id).trim() : "";
+        if (!runId) {
+          clearPendingStartForError(ev.session_id || null);
+          updateRunControls();
+          renderApproval();
+          showError(ev.message || "Agent error");
+          renderSessions();
+          break;
+        }
+        const failed = state.runsById.get(runId);
+        if (!failed) {
+          const evSessionId = ev.session_id || null;
+          const matchedPending = consumePendingStartForPreRunError(evSessionId);
+          const isVisiblePending = Boolean(
+            matchedPending &&
+              (matchedPending.sessionId !== null
+                ? matchedPending.sessionId === state.activeSessionId
+                : state.activeSessionId === null && matchedPending.draftToken === state.draftToken)
+          );
+          const isVisibleSession = Boolean(evSessionId && evSessionId === state.activeSessionId);
+          if (matchedPending || isVisibleSession) {
+            updateRunControls();
+            renderSessions();
+          }
+          if (isVisiblePending || isVisibleSession) {
+            showError(ev.message || "Agent error");
+          }
+          break;
+        }
+        const wasVisible = isRunVisible(failed);
+        const targetSessionId = ev.session_id || failed.sessionId;
+        state.runsById.delete(runId);
+        if (wasVisible || (targetSessionId && targetSessionId === state.activeSessionId)) {
+          cancelPendingLiveRender();
+          resetLiveNodes();
+          updateRunControls();
+          renderApproval();
+          showError(ev.message || "Agent error");
+          if (targetSessionId) {
+            selectSession(targetSessionId);
+          }
+        }
+        renderSessions();
+        refreshSessions();
         break;
+      }
       default:
         break;
     }
@@ -1558,14 +1945,19 @@
     dom.sidebar.hidden = !dom.sidebar.hidden;
   });
   dom.btnNewSession.addEventListener("click", () => {
+    selectSessionSeq++;
     state.activeSessionId = null;
+    state.draftToken++;
     state.messages = [];
     state.toolRuns = [];
-    state.streamingText = "";
-    state.streamingThinking = "";
-    state.liveTools = [];
+    cancelPendingLiveRender();
+    resetLiveNodes();
+    showError("");
+    showStatus("");
     renderSessions();
     renderTimeline();
+    updateRunControls();
+    renderApproval();
   });
   dom.sessionSearch.addEventListener("input", () => refreshSessions());
   dom.memoryEditor.addEventListener("input", updateMemoryBytes);
@@ -1613,8 +2005,9 @@
   dom.btnErrorSettings.addEventListener("click", () => postToHost({ type: "open_settings", tab: "ai" }));
   dom.btnSend.addEventListener("click", () => sendPrompt());
   dom.btnStop.addEventListener("click", () => {
-    if (state.activeRunId) {
-      postToHost({ type: "agent_cancel", run_id: state.activeRunId });
+    const visibleRun = getVisibleRun();
+    if (visibleRun) {
+      postToHost({ type: "agent_cancel", run_id: visibleRun.runId });
     }
   });
   dom.composerInput.addEventListener("keydown", (e) => {
@@ -1624,46 +2017,30 @@
     }
   });
 
-  dom.btnAllow.addEventListener("click", () => {
-    if (!state.pendingApproval) return;
-    const p = state.pendingApproval;
-    state.pendingApproval = null;
-    renderApproval();
-    postToHost({ type: "agent_approve", run_id: p.run_id, approval_id: p.approval_id, decision: "allow_once", note: null });
-  });
+  dom.btnAllow.addEventListener("click", () => submitApprovalDecision("allow_once"));
   if (dom.btnAllowSession) {
-    dom.btnAllowSession.addEventListener("click", () => {
-      if (!state.pendingApproval) return;
-      const p = state.pendingApproval;
-      state.pendingApproval = null;
-      renderApproval();
-      postToHost({ type: "agent_approve", run_id: p.run_id, approval_id: p.approval_id, decision: "allow_session", note: null });
-    });
+    dom.btnAllowSession.addEventListener("click", () => submitApprovalDecision("allow_session"));
   }
-  dom.btnDeny.addEventListener("click", () => {
-    if (!state.pendingApproval) return;
-    const p = state.pendingApproval;
-    state.pendingApproval = null;
-    renderApproval();
-    postToHost({ type: "agent_approve", run_id: p.run_id, approval_id: p.approval_id, decision: "deny", note: null });
-  });
+  dom.btnDeny.addEventListener("click", () => submitApprovalDecision("deny"));
   dom.btnOpenTerminal.addEventListener("click", () => {
-    if (!state.pendingApproval) return;
-    state.terminalHandoffOpened = true;
+    const visibleRun = getVisibleRun();
+    const p = (visibleRun && visibleRun.pendingApproval) || standalonePendingApproval;
+    if (!p) return;
+    if (p.run_id && state.runsById.has(p.run_id)) {
+      state.runsById.get(p.run_id).terminalHandoffOpened = true;
+    } else if (visibleRun) {
+      visibleRun.terminalHandoffOpened = true;
+    } else {
+      standaloneTerminalHandoffOpened = true;
+    }
     renderApproval();
     postToHost({
       type: "agent_open_terminal",
-      command: state.pendingApproval.command_preview || "",
-      cwd: state.pendingApproval.cwd || null,
+      command: p.command_preview || "",
+      cwd: p.cwd || null,
     });
   });
-  dom.btnRanTerminal.addEventListener("click", () => {
-    if (!state.pendingApproval) return;
-    const p = state.pendingApproval;
-    state.pendingApproval = null;
-    renderApproval();
-    postToHost({ type: "agent_approve", run_id: p.run_id, approval_id: p.approval_id, decision: "ran_in_terminal", note: null });
-  });
+  dom.btnRanTerminal.addEventListener("click", () => submitApprovalDecision("ran_in_terminal"));
 
   if (window.chrome && window.chrome.webview) {
     window.chrome.webview.addEventListener("message", (event) => handleHostMessage(event.data));
@@ -1674,6 +2051,12 @@
       createStreamingMarkdownCache,
       patchStreamingMarkdown,
       handleHostMessage,
+      handleAgentEvent,
+      selectSession,
+      sendPrompt,
+      getVisibleRun,
+      getRunForSession,
+      runsById: state.runsById,
       state,
       dom,
     };

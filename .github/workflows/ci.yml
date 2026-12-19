@@ -28,12 +28,15 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  scope:
+  preflight:
     if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.warm_only) }}
     runs-on: ubuntu-latest
     outputs:
       run_macos_rust: ${{ steps.scope.outputs.run_macos_rust }}
       run_macos_app: ${{ steps.scope.outputs.run_macos_app }}
+      run_macos_intel: ${{ steps.scope.outputs.run_macos_intel }}
+      run_macos_packaging: ${{ steps.scope.outputs.run_macos_packaging }}
+      run_macos_universal: ${{ steps.scope.outputs.run_macos_universal }}
       run_win_root: ${{ steps.scope.outputs.run_win_root }}
       run_win_app: ${{ steps.scope.outputs.run_win_app }}
     steps:
@@ -44,52 +47,78 @@ jobs:
         id: scope
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: python3 -B scripts/check-verified-ci.py ci-scope --pr "${{ github.event.pull_request.number }}"
+        run: |
+          python3 -B scripts/check-verified-ci.py ci-scope \
+            --pr "${{ github.event.pull_request.number }}" \
+            --force-intel "${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'verify-intel') }}"
+
+      - name: Verify shell scripts, Python checks, and release readiness
+        run: |
+          for f in scripts/build-app.sh scripts/build-swift-core.sh scripts/package-release.sh scripts/run-swift-properties.sh scripts/sync-wiki.sh; do
+            sh -n "$f"
+          done
+          python3 -B -m py_compile scripts/*.py
+          python3 -B -m unittest discover -s scripts -p 'test_*.py' -v
+          python3 -B scripts/check-release-readiness.py
+
+      - name: Run Windows UI JS behavior tests
+        if: steps.scope.outputs.run_win_app == 'true'
+        run: node --test windows/ui/tests/*.test.mjs
+
+      - name: Setup Rust toolchain for formatting
+        if: steps.scope.outputs.run_macos_rust == 'true' || steps.scope.outputs.run_win_root == 'true' || steps.scope.outputs.run_win_app == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Check Rust formatting
+        if: steps.scope.outputs.run_macos_rust == 'true' || steps.scope.outputs.run_win_root == 'true'
+        run: cargo fmt --all --check
+
+      - name: Check Windows launcher formatting
+        if: steps.scope.outputs.run_win_app == 'true'
+        run: cargo fmt --manifest-path windows/Cargo.toml --check
 
   verify:
-    needs: scope
-    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.warm_only) }}
+    needs: preflight
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.warm_only) && (needs.preflight.outputs.run_macos_rust == 'true' || needs.preflight.outputs.run_macos_app == 'true') }}
     runs-on: macos-15
+    env:
+      CFLAGS_aarch64_apple_darwin: -mmacosx-version-min=14.0
+      CFLAGS_x86_64_apple_darwin: -mmacosx-version-min=14.0
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify shell and Python scripts
-        run: |
-          for f in scripts/build-app.sh scripts/package-release.sh scripts/run-swift-properties.sh scripts/sync-wiki.sh; do
-            sh -n "$f"
-          done
-          python3 -B -m py_compile scripts/*.py
-          python3 -B scripts/check-release-readiness.py
-
-      - name: Run Windows UI JS behavior tests
-        if: needs.scope.outputs.run_win_app == 'true'
-        run: node --test windows/ui/tests/*.test.mjs
-
       - name: Setup Rust toolchain
-        if: needs.scope.outputs.run_macos_rust == 'true' || needs.scope.outputs.run_macos_app == 'true'
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-          targets: x86_64-apple-darwin
+          targets: ${{ needs.preflight.outputs.run_macos_universal == 'true' && 'x86_64-apple-darwin' || 'aarch64-apple-darwin' }}
+
+      - name: Install cargo-nextest
+        if: needs.preflight.outputs.run_macos_rust == 'true'
+        uses: taiki-e/install-action@nextest
 
       - name: Cache Cargo dependencies
-        if: needs.scope.outputs.run_macos_rust == 'true' || needs.scope.outputs.run_macos_app == 'true'
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: lumen-cargo
+          key: ${{ github.event_name == 'pull_request' && 'pr-ci-fast' || '' }}
 
       - name: Verify Rust formatting, lints, and tests
-        if: needs.scope.outputs.run_macos_rust == 'true'
+        if: needs.preflight.outputs.run_macos_rust == 'true'
         run: |
           cargo fmt --all --check
           cargo clippy --workspace --locked --all-targets -- -D warnings
-          cargo test --workspace --locked
+          cargo nextest run --workspace --locked --no-fail-fast
+          cargo test --workspace --locked --doc
 
       - name: Build release app bundle and run headless smoke
-        if: needs.scope.outputs.run_macos_app == 'true'
+        if: needs.preflight.outputs.run_macos_app == 'true'
         env:
-          LUMEN_ARCH: universal
+          LUMEN_ARCH: ${{ needs.preflight.outputs.run_macos_universal == 'true' && 'universal' || 'arm64' }}
+          LUMEN_CARGO_PROFILE: ${{ github.event_name == 'pull_request' && 'ci-fast' || 'release' }}
           LUMEN_SWIFT_OPT: -Onone
         run: |
           scripts/build-app.sh
@@ -97,22 +126,26 @@ jobs:
           python3 -B scripts/smoke-app.py
 
       - name: Run Swift property tests
-        if: needs.scope.outputs.run_macos_app == 'true'
+        if: needs.preflight.outputs.run_macos_app == 'true'
         env:
+          LUMEN_ARCH: arm64
+          LUMEN_CARGO_PROFILE: ${{ github.event_name == 'pull_request' && 'ci-fast' || 'release' }}
           LUMEN_SWIFT_OPT: -Onone
         run: sh scripts/run-swift-properties.sh
 
       - name: Verify community DMG/ZIP/SHA256 packaging pipeline
-        if: needs.scope.outputs.run_macos_app == 'true'
+        if: needs.preflight.outputs.run_macos_app == 'true' && needs.preflight.outputs.run_macos_packaging == 'true'
         run: |
           printf 'CI packaging dry-run\n' > /tmp/lumen-ci-notes.txt
           LUMEN_ALLOW_UNSIGNED=1 LUMEN_PREBUILT_APP=target/Lumen.app scripts/package-release.sh /tmp/lumen-ci-dist /tmp/lumen-ci-notes.txt
           (cd /tmp/lumen-ci-dist && shasum -a 256 -c SHA256SUMS.txt)
 
   verify-macos-intel:
-    needs: scope
-    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.warm_only) && (needs.scope.outputs.run_macos_rust == 'true' || needs.scope.outputs.run_macos_app == 'true') }}
+    needs: preflight
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.warm_only) && (needs.preflight.outputs.run_macos_rust == 'true' || needs.preflight.outputs.run_macos_app == 'true') && needs.preflight.outputs.run_macos_intel == 'true' }}
     runs-on: macos-15-intel
+    env:
+      CFLAGS_x86_64_apple_darwin: -mmacosx-version-min=14.0
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -120,18 +153,26 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Install cargo-nextest
+        if: needs.preflight.outputs.run_macos_rust == 'true'
+        uses: taiki-e/install-action@nextest
+
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: lumen-cargo-intel
+          key: ${{ github.event_name == 'pull_request' && 'pr-ci-fast' || '' }}
 
       - name: Run Rust tests on Intel macOS
-        if: needs.scope.outputs.run_macos_rust == 'true'
-        run: cargo test --workspace --locked
+        if: needs.preflight.outputs.run_macos_rust == 'true'
+        run: |
+          cargo nextest run --workspace --locked --no-fail-fast
+          cargo test --workspace --locked --doc
 
       - name: Build Intel app bundle and run headless smoke
-        if: needs.scope.outputs.run_macos_app == 'true'
+        if: needs.preflight.outputs.run_macos_app == 'true'
         env:
+          LUMEN_CARGO_PROFILE: ${{ github.event_name == 'pull_request' && 'ci-fast' || 'release' }}
           LUMEN_SWIFT_OPT: -Onone
         run: |
           scripts/build-app.sh
@@ -139,32 +180,30 @@ jobs:
           python3 -B scripts/smoke-app.py
 
       - name: Run Swift property tests on Intel macOS
-        if: needs.scope.outputs.run_macos_app == 'true'
+        if: needs.preflight.outputs.run_macos_app == 'true'
         env:
+          LUMEN_CARGO_PROFILE: ${{ github.event_name == 'pull_request' && 'ci-fast' || 'release' }}
           LUMEN_SWIFT_OPT: -Onone
         run: sh scripts/run-swift-properties.sh
 
   verify-windows:
-    needs: scope
-    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.warm_only) }}
+    needs: preflight
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.warm_only) && (needs.preflight.outputs.run_win_root == 'true' || needs.preflight.outputs.run_win_app == 'true') }}
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Run Windows UI JS behavior tests
-        if: needs.scope.outputs.run_win_app == 'true'
-        shell: pwsh
-        run: node --test windows/ui/tests/*.test.mjs
-
       - name: Setup Rust toolchain
-        if: needs.scope.outputs.run_win_root == 'true' || needs.scope.outputs.run_win_app == 'true'
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: clippy
+
+      - name: Install cargo-nextest
+        if: needs.preflight.outputs.run_win_root == 'true'
+        uses: taiki-e/install-action@nextest
 
       - name: Cache Cargo dependencies
-        if: needs.scope.outputs.run_win_root == 'true' || needs.scope.outputs.run_win_app == 'true'
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: lumen-cargo
@@ -172,28 +211,25 @@ jobs:
             . -> target
             windows -> target
 
-      - name: Check Rust formatting
-        if: needs.scope.outputs.run_win_root == 'true'
-        run: cargo fmt --all --check
-
-      - name: Check Windows launcher formatting
-        if: needs.scope.outputs.run_win_app == 'true'
-        run: cargo fmt --manifest-path windows/Cargo.toml --check
-
       - name: Run Clippy lints
-        if: needs.scope.outputs.run_win_root == 'true'
+        if: needs.preflight.outputs.run_win_root == 'true'
         run: cargo clippy --workspace --locked --all-targets -- -D warnings
 
       - name: Run Windows launcher Clippy lints
-        if: needs.scope.outputs.run_win_app == 'true'
+        if: needs.preflight.outputs.run_win_app == 'true'
         run: cargo clippy --manifest-path windows/Cargo.toml --locked --all-targets -- -D warnings
 
       - name: Run Rust tests
-        if: needs.scope.outputs.run_win_root == 'true'
-        run: cargo test --workspace --locked
+        if: needs.preflight.outputs.run_win_root == 'true'
+        shell: pwsh
+        run: |
+          cargo nextest run --workspace --locked --no-fail-fast
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --workspace --locked --doc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run Windows launcher tests
-        if: needs.scope.outputs.run_win_app == 'true'
+        if: needs.preflight.outputs.run_win_app == 'true'
         run: cargo test --manifest-path windows/Cargo.toml --locked
 
   warm-windows-release-cache:
@@ -218,3 +254,35 @@ jobs:
         if: steps.rust-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: cargo build --manifest-path windows/Cargo.toml --locked --release
+
+  ci-gate:
+    needs: [preflight, verify, verify-macos-intel, verify-windows]
+    if: ${{ always() && !(github.event_name == 'workflow_dispatch' && inputs.warm_only) }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Evaluate CI gate status
+        env:
+          PREFLIGHT_RESULT: ${{ needs.preflight.result }}
+          VERIFY_RESULT: ${{ needs.verify.result }}
+          VERIFY_INTEL_RESULT: ${{ needs.verify-macos-intel.result }}
+          VERIFY_WINDOWS_RESULT: ${{ needs.verify-windows.result }}
+        run: |
+          echo "preflight=$PREFLIGHT_RESULT"
+          echo "verify=$VERIFY_RESULT"
+          echo "verify-macos-intel=$VERIFY_INTEL_RESULT"
+          echo "verify-windows=$VERIFY_WINDOWS_RESULT"
+          if [ "$PREFLIGHT_RESULT" != "success" ]; then
+            echo "::error::preflight job did not succeed (result=$PREFLIGHT_RESULT)"
+            exit 1
+          fi
+          for pair in \
+            "verify:$VERIFY_RESULT" \
+            "verify-macos-intel:$VERIFY_INTEL_RESULT" \
+            "verify-windows:$VERIFY_WINDOWS_RESULT"; do
+            name="${pair%%:*}"
+            res="${pair#*:}"
+            if [ "$res" != "success" ] && [ "$res" != "skipped" ]; then
+              echo "::error::job '$name' did not pass (result=$res)"
+              exit 1
+            fi
+          done

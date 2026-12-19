@@ -216,6 +216,10 @@ html, body {
   background: var(--accent-soft);
   border-color: var(--accent);
 }
+.session-item.has-approval {
+  border-color: var(--accent);
+  background: var(--warn-bg);
+}
 
 .session-item-top {
   display: flex;
@@ -224,9 +228,37 @@ html, body {
   gap: 6px;
 }
 
-.session-name { font-weight: 600; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.session-name { font-weight: 600; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+.session-status-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  flex: 0 0 auto;
+  height: 18px;
+  min-width: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+}
+.session-status-badge--running {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.session-status-badge--approval {
+  background: var(--warn-bg);
+  color: var(--accent);
+  border: 1px solid var(--accent);
+  animation: lumen-approval-pulse 1.8s ease-in-out infinite;
+}
+@keyframes lumen-approval-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.62; }
+}
 .session-preview { color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.session-item-actions { display: flex; gap: 4px; opacity: 0.75; }
+.session-item-actions { display: flex; gap: 4px; opacity: 0.75; flex: 0 0 auto; }
 .mini-btn { border: none; background: transparent; color: var(--muted); cursor: pointer; padding: 1px 4px; font-size: 11px; }
 .mini-btn:hover { color: var(--text); }
 

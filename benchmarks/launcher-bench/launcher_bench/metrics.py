@@ -120,7 +120,7 @@ def match_processes_from_rows(
     for row in all_rows:
         base_lower = row["basename"].lower()
         comm_lower = row["comm"].lower()
-        is_nested_helper_path = "/frameworks/" in comm_lower or "/helpers/" in comm_lower
+        is_nested_helper_path = ".app/contents/frameworks/" in comm_lower or ".app/contents/helpers/" in comm_lower
         in_app_bundle = any(f"/{t}.app/" in comm_lower for t in targets)
         matches_helper_prefix = any(base_lower.startswith(p) for p in helper_prefixes)
 

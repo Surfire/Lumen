@@ -287,6 +287,7 @@ def run_benchmark(
     fps: int = 60,
     hotkey_override: str | None = None,
     prefix_override: str | None = None,
+    roi_norm: tuple[float, float, float, float] | None = None,
     app_path_override: Path | None = None,
     dmg_path: Path | None = None,
     icloud_dir: Path | None = None,
@@ -316,6 +317,14 @@ def run_benchmark(
 
     hotkey = hotkey_override or profile.default_hotkey
     prefix = profile.query_prefix if prefix_override is None else prefix_override
+    active_roi = roi_norm or profile.default_roi_norm
+    preflight_meta = preflight.get("app_metadata") or {}
+    if tool_id == "alfred" and str(preflight_meta.get("version") or "").startswith("6."):
+        display_name = "Alfred 6"
+        short_label = "Alfred 6"
+    else:
+        display_name = profile.display_name
+        short_label = profile.short_label
     app_overrides = {tool_id: app_path_override} if app_path_override else None
     env_doc = collect_environment(app_overrides=app_overrides, repo_root=Path(__file__).resolve().parent.parent)
     env_path = out_dir / "environment.json"
@@ -329,10 +338,11 @@ def run_benchmark(
                 "status": "dry_run",
                 "synthetic_fixture": False,
                 "tool": tool_id,
-                "display_name": profile.display_name,
+                "display_name": display_name,
                 "hotkey": hotkey,
                 "mode_switch_command": profile.mode_switch_command,
                 "query_prefix": prefix,
+                "roi_norm": list(active_roi),
                 "fps": fps,
                 "corpus_entries": manifest.get("entries"),
                 "corpus_paths_sha256": manifest.get("corpus_paths_sha256"),
@@ -373,7 +383,7 @@ def run_benchmark(
         prefix,
     ]
     if profile.mode_switch_command:
-        record_cmd.extend(["--mode-switch", profile.mode_switch_command])
+        record_cmd.extend(["--mode-switch", profile.mode_switch_command, "--dismiss-escapes", "3"])
 
     subprocess.run(record_cmd, check=True)
 
@@ -381,7 +391,7 @@ def run_benchmark(
         events_path=events_path,
         tool_id=tool_id,
         video_path=video_path,
-        roi_norm=profile.default_roi_norm,
+        roi_norm=active_roi,
     )
 
     tts_result = measure_time_to_searchable(
@@ -390,7 +400,7 @@ def run_benchmark(
         hotkey=hotkey,
         mode_switch=profile.mode_switch_command,
         prefix=prefix,
-        roi_norm=profile.default_roi_norm,
+        roi_norm=active_roi,
         count=tts_count,
         spacing_s=tts_spacing_s,
         keep_probes=keep_probes,
@@ -446,13 +456,14 @@ def run_benchmark(
             "status": "measured",
             "synthetic_fixture": False,
             "tool": tool_id,
-            "display_name": profile.display_name,
-            "short_label": profile.short_label,
+            "display_name": display_name,
+            "short_label": short_label,
             "tool_metadata": app_meta,
             "config": {
                 "hotkey": hotkey,
                 "mode_switch_command": profile.mode_switch_command,
                 "query_prefix": prefix,
+                "roi_norm": list(active_roi),
                 "fps": fps,
                 "uses_spotlight_mds": profile.uses_spotlight_mds,
             },

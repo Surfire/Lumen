@@ -236,11 +236,17 @@ private final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate, 
             try FileManager.default.removeItem(at: outputURL)
         }
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        guard let display = content.displays.first else {
+        let mainID = CGMainDisplayID()
+        guard let display = content.displays.first(where: { $0.displayID == mainID }) ?? content.displays.first else {
             throw NSError(domain: "LauncherBench", code: 10, userInfo: [NSLocalizedDescriptionKey: "No active display found"])
         }
 
-        let scale = await MainActor.run { Int(NSScreen.main?.backingScaleFactor ?? 1.0) }
+        let mainScale = await MainActor.run { () -> CGFloat in
+            NSScreen.screens.first {
+                ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID) == mainID
+            }?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1.0
+        }
+        let scale = Int(mainScale)
         let clampedScale = max(1, min(scale, 2))
         let width = Int(display.width) * clampedScale
         let height = Int(display.height) * clampedScale
@@ -485,7 +491,11 @@ private func runPreflight() throws {
     let height = CGDisplayPixelsHigh(mainID)
     let mode = CGDisplayCopyDisplayMode(mainID)
     let refresh = mode?.refreshRate ?? 60.0
-    let scale = Double(NSScreen.main?.backingScaleFactor ?? 1.0)
+    let scale = Double(
+        NSScreen.screens.first {
+            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID) == mainID
+        }?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1.0
+    )
 
     var instructions: [String] = []
     if !screenOK {
@@ -587,6 +597,9 @@ private func runRecordAndDrive(args: [String]) async throws {
     try await recorder.start(outputURL: URL(fileURLWithPath: videoOutPath), fps: fps)
     try await Task.sleep(nanoseconds: 500_000_000)
 
+    let mainBounds = CGDisplayBounds(CGMainDisplayID())
+    CGWarpMouseCursorPosition(CGPoint(x: mainBounds.minX + 24, y: mainBounds.minY + 80))
+
     var recordedEvents: [RecordedTrialEvent] = []
     func elapsedMs() -> Int {
         Int((DispatchTime.now().uptimeNanoseconds &- originNs) / 1_000_000)
@@ -676,15 +689,24 @@ private func runPollNewFile(args: [String]) async throws {
     let (hotkeyFlags, hotkeyCode) = try KeyInjection.parseHotkey(hotkeySpec)
 
     let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-    guard let display = content.displays.first else {
+    let mainID = CGMainDisplayID()
+    guard let display = content.displays.first(where: { $0.displayID == mainID }) ?? content.displays.first else {
         throw NSError(domain: "LauncherBench", code: 41, userInfo: [NSLocalizedDescriptionKey: "No active display"])
     }
     let filter = SCContentFilter(display: display, excludingWindows: [])
     let config = SCStreamConfiguration()
-    let scale = await MainActor.run { Int(NSScreen.main?.backingScaleFactor ?? 1.0) }
+    let mainScale = await MainActor.run { () -> CGFloat in
+        NSScreen.screens.first {
+            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID) == mainID
+        }?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1.0
+    }
+    let scale = Int(mainScale)
     config.width = Int(display.width) * max(1, min(scale, 2))
     config.height = Int(display.height) * max(1, min(scale, 2))
     config.showsCursor = false
+
+    let mainBounds = CGDisplayBounds(mainID)
+    CGWarpMouseCursorPosition(CGPoint(x: mainBounds.minX + 24, y: mainBounds.minY + 80))
 
     let expectedLower = expected.lowercased()
     let stemLower = URL(fileURLWithPath: expected).deletingPathExtension().lastPathComponent.lowercased()
@@ -713,14 +735,19 @@ private func runPollNewFile(args: [String]) async throws {
         let shot = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
         let lines = try runVisionOCR(on: shot, roiNorm: roi)
         let typedLower = (prefix + query).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let fallbackMarkers = ["search google", "search web", "search bing", "open link", "搜索 google", "打开链接", "http://", "https://", "ask ai"]
+        let queryLower = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let fallbackMarkers = ["search google", "search web", "search bing", "open link", "搜索 google", "打开链接", "http://", "https://", "ask ai", "in finder", "search amazon", "search wikipedia", "search duckduckgo", "search spotlight"]
         var strippedInputBar = false
         var candidates: [OCRLine] = []
         for line in lines {
             let low = line.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if low.isEmpty { continue }
             let y = line.bbox.count >= 2 ? line.bbox[1] : 1.0
-            if y < 0.12 && !typedLower.isEmpty && (low.contains(typedLower) || (!stemLower.isEmpty && low.contains(stemLower))) {
+            if y < 0.12 && (!typedLower.isEmpty || !queryLower.isEmpty) && (
+                (!typedLower.isEmpty && low.contains(typedLower))
+                || (!queryLower.isEmpty && low.contains(queryLower))
+                || (!stemLower.isEmpty && low.contains(stemLower))
+            ) {
                 strippedInputBar = true
                 continue
             }
@@ -729,11 +756,14 @@ private func runPollNewFile(args: [String]) async throws {
         if !strippedInputBar, let first = candidates.first {
             let low = first.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let y = first.bbox.count >= 2 ? first.bbox[1] : 1.0
-            if y < 0.25 && !typedLower.isEmpty && low.contains(typedLower) {
+            if y < 0.25 && (
+                (!typedLower.isEmpty && low.contains(typedLower))
+                || (!queryLower.isEmpty && low.contains(queryLower) && low.count <= queryLower.count + 2)
+            ) {
                 candidates.removeFirst()
             }
         }
-        let topCandidates = Array(candidates.prefix(5))
+        let topCandidates = Array(candidates.prefix(10))
         var topLines: [String] = []
         var hit = false
         for idx in 0..<topCandidates.count {
@@ -754,6 +784,10 @@ private func runPollNewFile(args: [String]) async throws {
         KeyInjection.postKey(code: 53)
         try await Task.sleep(nanoseconds: 60_000_000)
         KeyInjection.postKey(code: 53)
+        if let modeSwitch, !modeSwitch.isEmpty {
+            try await Task.sleep(nanoseconds: 60_000_000)
+            KeyInjection.postKey(code: 53)
+        }
 
         if hit {
             let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000.0

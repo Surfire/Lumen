@@ -156,7 +156,7 @@ def iter_frames_from_video(video_path: Path) -> Iterator[tuple[int, float, int, 
         ],
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=240,
         check=True,
     )
     pts_frames = json.loads(pts_probe.stdout).get("frames", [])
@@ -217,6 +217,9 @@ def _crop_roi(rgb_arr: np.ndarray, roi_norm: tuple[float, float, float, float]) 
 def _mean_abs_diff(a: np.ndarray, b: np.ndarray) -> float:
     if a.shape != b.shape:
         return 255.0
+    if a.shape[0] >= 32 and a.shape[1] >= 32:
+        a = a[::4, ::4]
+        b = b[::4, ::4]
     return float(np.mean(np.abs(a.astype(np.int16) - b.astype(np.int16))))
 
 
@@ -310,7 +313,12 @@ def analyze_frame_stream(
 
         if t0 < frame_t_ms <= t2:
             if state["t1_wake_ms"] is None and state["_baseline_roi"] is not None:
-                if _mean_abs_diff(roi_arr, state["_baseline_roi"]) >= wake_diff_threshold:
+                strip_h = max(1, roi_arr.shape[0] // 5)
+                wake_diff = max(
+                    _mean_abs_diff(roi_arr, state["_baseline_roi"]),
+                    _mean_abs_diff(roi_arr[:strip_h], state["_baseline_roi"][:strip_h]),
+                )
+                if wake_diff >= wake_diff_threshold:
                     state["t1_wake_ms"] = round(frame_t_ms, 2)
                     state["wake_ms"] = round(frame_t_ms - t0, 2)
             continue
@@ -328,7 +336,7 @@ def analyze_frame_stream(
                     expected_filename=state["expected_filename"],
                     query=state["query"],
                     prefix=prefix,
-                    top_k=5,
+                    top_k=10,
                     strip_input_echo=strip_input_echo,
                 )
                 state["top5_lines"] = top5

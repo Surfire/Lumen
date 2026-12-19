@@ -261,6 +261,139 @@ class AnalyzerTests(unittest.TestCase):
         self.assertTrue(info["probe_indexed"])
         self.assertTrue(any(c == ["mdutil", "-s", "/System/Volumes/Data"] for c in calls))
 
+    def test_alfred_finder_fallback_rejected_and_prefix_dropped_echo_stripped(self) -> None:
+        # Finder fallback row must never count as a real file hit.
+        finder_fallback = [
+            {"text": "bench-0400081-alpha.pdf", "confidence": 0.99, "bbox": [0.1, 0.05, 0.5, 0.04]},
+            {"text": "Search for 'bench-0400081-alpha.pdf' in Finder", "confidence": 0.99, "bbox": [0.1, 0.25, 0.6, 0.04]},
+        ]
+        hit_fb, _ = match_expected_in_top5(
+            finder_fallback,
+            expected_filename="bench-0400081-alpha.pdf",
+            query="bench-0400081-alpha.pdf",
+            prefix="'",
+            top_k=10,
+            strip_input_echo=True,
+        )
+        self.assertFalse(hit_fb)
+
+        # Leading "'" dropped by OCR at y=0.05 is stripped; real result at y=0.25 hits.
+        real_hit = [
+            {"text": "bench-0400081-alpha.pdf", "confidence": 0.99, "bbox": [0.1, 0.05, 0.5, 0.04]},
+            {"text": "bench-0400081-alpha.pdf", "confidence": 0.99, "bbox": [0.1, 0.25, 0.5, 0.04]},
+            {"text": "~/LauncherBenchCorpus/shard-040/bench-0400081-alpha.pdf", "confidence": 0.98, "bbox": [0.1, 0.30, 0.7, 0.03]},
+        ]
+        hit_ok, top_lines = match_expected_in_top5(
+            real_hit,
+            expected_filename="bench-0400081-alpha.pdf",
+            query="bench-0400081-alpha.pdf",
+            prefix="'",
+            top_k=10,
+            strip_input_echo=True,
+        )
+        self.assertTrue(hit_ok)
+        self.assertEqual(top_lines[0], "bench-0400081-alpha.pdf")
+        self.assertIn("LauncherBenchCorpus", top_lines[1])
+
+    def test_cli_run_accepts_roi_override(self) -> None:
+        from launcher_bench.cli import _parse_roi, build_parser
+
+        ns = build_parser().parse_args(
+            [
+                "run",
+                "--tool",
+                "lumen",
+                "--corpus",
+                "/tmp/corpus",
+                "--out-dir",
+                "/tmp/out",
+                "--roi",
+                "0.31,0.33,0.38,0.42",
+            ]
+        )
+        self.assertEqual(_parse_roi(ns.roi), (0.31, 0.33, 0.38, 0.42))
+
+    def test_match_processes_includes_mds_system_framework_and_keeps_app_helper_role(self) -> None:
+        from launcher_bench.metrics import match_processes_from_rows
+
+        rows = [
+            {
+                "pid": 132,
+                "ppid": 1,
+                "rss_kib": 100000,
+                "cpu_pct": 0.2,
+                "comm": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/Metadata.framework/Versions/A/Support/mds",
+                "basename": "mds",
+            },
+            {
+                "pid": 78719,
+                "ppid": 1,
+                "rss_kib": 200000,
+                "cpu_pct": 1.5,
+                "comm": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/Metadata.framework/Versions/A/Support/mds_stores",
+                "basename": "mds_stores",
+            },
+            {
+                "pid": 500,
+                "ppid": 1,
+                "rss_kib": 150000,
+                "cpu_pct": 0.0,
+                "comm": "/Applications/Ueli.app/Contents/MacOS/Ueli",
+                "basename": "Ueli",
+            },
+            {
+                "pid": 501,
+                "ppid": 500,
+                "rss_kib": 80000,
+                "cpu_pct": 0.0,
+                "comm": "/Applications/Ueli.app/Contents/Frameworks/Ueli Helper.app/Contents/MacOS/Ueli Helper",
+                "basename": "Ueli Helper",
+            },
+        ]
+        mds_matched = match_processes_from_rows(rows, process_names=("mds", "mds_stores"))
+        self.assertEqual({p["basename"]: p["role"] for p in mds_matched}, {"mds": "main", "mds_stores": "main"})
+
+        ueli_matched = match_processes_from_rows(rows, process_names=("Ueli",), helper_process_prefixes=("Ueli Helper",))
+        self.assertEqual({p["basename"]: p["role"] for p in ueli_matched}, {"Ueli": "main", "Ueli Helper": "helper"})
+
+    def test_wake_detection_triggers_on_top_strip_paint(self) -> None:
+        from launcher_bench.analyzer import analyze_frame_stream
+
+        w, h = 200, 200
+        base = bytearray([20, 20, 24] * (w * h))
+        # Paint only top 15% of ROI (y: 14%..29% of frame) with delta=30 -> full ROI mean < 6, top-20% strip mean >= 6.
+        painted = bytearray(base)
+        y0, y1 = int(0.14 * h), int(0.24 * h)
+        x0, x1 = int(0.20 * w), int(0.80 * w)
+        for y in range(y0, y1):
+            for x in range(x0, x1):
+                idx = (y * w + x) * 3
+                painted[idx : idx + 3] = b"\x50\x50\x54"
+
+        stamp_sync_bar_rgb(base, w, h, t_ms=90, scale=1)
+        stamp_sync_bar_rgb(painted, w, h, t_ms=132, scale=1)
+        frames = [(0, 90.0, w, h, bytes(base)), (1, 132.0, w, h, bytes(painted))]
+        events_doc = {
+            "fps": 60,
+            "prefix": "",
+            "events": [
+                {
+                    "trial_index": 1,
+                    "round": 1,
+                    "query_id": "q1",
+                    "category": "exact_ascii",
+                    "query": "bench-1.txt",
+                    "expected_filename": "bench-1.txt",
+                    "capability_check": False,
+                    "t0_hotkey_ms": 100,
+                    "t2_last_key_ms": 200,
+                    "t_dismiss_ms": 500,
+                }
+            ],
+        }
+        report = analyze_frame_stream(frames, events_doc, tool_id="lumen", ocr_fn=lambda _a, _r: [])
+        self.assertEqual(report["trials"][0]["wake_ms"], 32.0)
+
 
 if __name__ == "__main__":
     unittest.main()

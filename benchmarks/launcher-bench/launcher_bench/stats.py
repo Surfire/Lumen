@@ -74,6 +74,11 @@ _WEB_FALLBACK_MARKERS = (
     "在 microsoft edge 中搜索",
     "搜索 web",
     "open in default browser",
+    "in finder",
+    "search amazon",
+    "search wikipedia",
+    "ask ai",
+    "search duckduckgo",
 )
 
 
@@ -98,6 +103,9 @@ def _is_web_fallback_row(line_text: str, next_line_text: str = "") -> bool:
         "搜索web",
         "打开链接",
         "openlink",
+        "infinder",
+        "searchamazon",
+        "searchwikipedia",
     )
     if any(marker in cur_compact or marker in nxt_compact for marker in fallback_compact):
         return True
@@ -134,6 +142,7 @@ def match_expected_in_top5(
     if strip_input_echo and entries:
         typed = _normalize_text(f"{prefix}{query}")
         typed_norm = _normalize_ocr_match_text(typed)
+        query_only_norm = _normalize_ocr_match_text(query) if prefix else ""
         typed_prefix = typed_norm[:-1] if len(typed_norm) >= 6 else ""
         query_types_stem = bool(stem_norm and len(stem_norm) >= 5 and stem_norm in typed_norm)
         stripped_input_bar = False
@@ -147,6 +156,7 @@ def match_expected_in_top5(
                     ocr_norm = _normalize_ocr_match_text(txt)
                     if (
                         typed_norm in ocr_norm
+                        or (query_only_norm and query_only_norm in ocr_norm)
                         or (typed_prefix and typed_prefix in ocr_norm)
                         or (query_types_stem and stem_norm in ocr_norm)
                     ):

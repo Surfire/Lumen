@@ -61,6 +61,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--fps", type=int, choices=(60, 120), default=60, help="ScreenCaptureKit FPS (60 or 120)")
     p_run.add_argument("--hotkey", type=str, default=None, help="Override launcher hotkey (e.g. option+space, command+space)")
     p_run.add_argument("--prefix", type=str, default=None, help="Override query prefix (e.g. \"'\")")
+    p_run.add_argument("--roi", type=str, default=None, help="Normalized ROI override: x,y,w,h")
     p_run.add_argument("--app-path", type=Path, default=None, help="Explicit .app bundle path override")
     p_run.add_argument("--dmg", type=Path, default=None, help="Optional official .dmg path to record installer size")
     p_run.add_argument("--icloud-dir", type=Path, default=None, help="Optional iCloud Drive test dir containing SF_DATALESS placeholders")
@@ -122,6 +123,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             fps=ns.fps,
             hotkey_override=ns.hotkey,
             prefix_override=ns.prefix,
+            roi_norm=_parse_roi(ns.roi),
             app_path_override=ns.app_path,
             dmg_path=ns.dmg,
             icloud_dir=ns.icloud_dir,

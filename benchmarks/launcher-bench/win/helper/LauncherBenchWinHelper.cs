@@ -856,7 +856,7 @@ namespace LumenBenchWin
                                 }
                             }
 
-                            int lowCut = ComputeHistogramPercentile(grayHist, totalPixels, 0.01);
+                            int lowCut = ComputeHistogramPercentile(grayHist, totalPixels, 0.002);
                             int pHigh = ComputeHistogramPercentile(grayHist, totalPixels, 0.80);
                             int highCut;
                             if (pHigh - lowCut < 24)
@@ -871,7 +871,7 @@ namespace LumenBenchWin
                             }
                             else
                             {
-                                highCut = Math.Max(lowCut + 24, pHigh - 16);
+                                highCut = Math.Max(lowCut + 24, pHigh - 12);
                             }
 
                             double span = (double)(highCut - lowCut);
@@ -889,7 +889,7 @@ namespace LumenBenchWin
                                 else
                                 {
                                     double t = (i - lowCut) / span;
-                                    int mapped = (int)Math.Round(Math.Pow(t, 1.25) * 255.0);
+                                    int mapped = (int)Math.Round(t * 255.0);
                                     if (mapped < 0) mapped = 0;
                                     if (mapped > 255) mapped = 255;
                                     lut[i] = (byte)mapped;
@@ -946,45 +946,6 @@ namespace LumenBenchWin
                                 g.DrawImage(srcBmp, new Rectangle(0, 0, dstW, dstH), new Rectangle(0, 0, srcW, srcH), GraphicsUnit.Pixel);
                             }
 
-                            // Mild 4-neighbor unsharp mask (amount = 0.4) to sharpen thin CJK strokes
-                            // while leaving uniform 255 white backgrounds untouched.
-                            if (dstW >= 3 && dstH >= 3)
-                            {
-                                Rectangle dstRect = new Rectangle(0, 0, dstW, dstH);
-                                BitmapData dstData = scaled.LockBits(dstRect, ImageLockMode.ReadWrite, PixelFormat.Format24bppRgb);
-                                try
-                                {
-                                    int dstStride = Math.Abs(dstData.Stride);
-                                    byte[] srcScaled = new byte[dstStride * dstH];
-                                    byte[] outScaled = new byte[dstStride * dstH];
-                                    Marshal.Copy(dstData.Scan0, srcScaled, 0, srcScaled.Length);
-                                    Buffer.BlockCopy(srcScaled, 0, outScaled, 0, srcScaled.Length);
-                                    for (int y = 1; y < dstH - 1; y++)
-                                    {
-                                        int row = y * dstStride;
-                                        int rowUp = (y - 1) * dstStride;
-                                        int rowDn = (y + 1) * dstStride;
-                                        for (int x = 1; x < dstW - 1; x++)
-                                        {
-                                            int idx = row + x * 3;
-                                            int c = srcScaled[idx];
-                                            int blur = (srcScaled[rowUp + x * 3] + srcScaled[rowDn + x * 3] + srcScaled[idx - 3] + srcScaled[idx + 3]) / 4;
-                                            int sharp = c + (int)Math.Round(0.4 * (c - blur));
-                                            if (sharp < 0) sharp = 0;
-                                            if (sharp > 255) sharp = 255;
-                                            byte sv = (byte)sharp;
-                                            outScaled[idx] = sv;
-                                            outScaled[idx + 1] = sv;
-                                            outScaled[idx + 2] = sv;
-                                        }
-                                    }
-                                    Marshal.Copy(outScaled, 0, dstData.Scan0, outScaled.Length);
-                                }
-                                finally
-                                {
-                                    scaled.UnlockBits(dstData);
-                                }
-                            }
                             scaled.Save(dstPngPath, ImageFormat.Png);
                         }
                     }
@@ -1213,6 +1174,7 @@ namespace LumenBenchWin
             Thread.Sleep(250);
 
             int frameSeq = 0;
+            bool uiaWarmedUp = false;
             List<TrialRecord> records = new List<TrialRecord>();
             int rx0 = Math.Max(0, Math.Min(width - 1, (int)(roiX * width)));
             int ry0 = Math.Max(0, Math.Min(height - 1, (int)(roiY * height)));
@@ -1277,6 +1239,20 @@ namespace LumenBenchWin
                                 wakePending.Phase = "wake";
                                 wakePending.RoiBgra = curRoi;
                                 pending.Add(wakePending);
+                                // One-time blind UIA warm-up after T1 is stamped so lazy AX trees
+                                // (e.g. WebView2/WPF) are initialized during settle before T2 typing.
+                                if (!uiaWarmedUp && uiaProvider != null)
+                                {
+                                    uiaWarmedUp = true;
+                                    try
+                                    {
+                                        uiaProvider.CaptureForegroundRoi(rx0, ry0, roiPixW, roiPixH, 240, 80);
+                                    }
+                                    catch
+                                    {
+                                        // Best-effort warm-up only.
+                                    }
+                                }
                             }
                             if (pollIntervalMs > 4)
                             {
@@ -1327,7 +1303,7 @@ namespace LumenBenchWin
                                     lastUiaMs = tNow;
                                     try
                                     {
-                                        List<UiaLine> uiaRows = uiaProvider.CaptureForegroundRoi(rx0, ry0, roiPixW, roiPixH, 64, 35);
+                                        List<UiaLine> uiaRows = uiaProvider.CaptureForegroundRoi(rx0, ry0, roiPixW, roiPixH, 240, 45);
                                         if (uiaRows != null && uiaRows.Count > 0)
                                         {
                                             // Stamp honestly AFTER UIA traversal returns (never backdated to tNow).

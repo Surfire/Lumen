@@ -43,10 +43,10 @@ def detect_dark_polarity_rgb(rgb: bytes, width: int, height: int) -> tuple[bool,
 def compute_percentile_lut(
     hist: list[int],
     total_pixels: int,
-    low_pct: float = 0.01,
+    low_pct: float = 0.002,
     high_pct: float = 0.80,
-    bg_margin: int = 16,
-    gamma: float = 1.25,
+    bg_margin: int = 12,
+    gamma: float = 1.0,
 ) -> list[int]:
     """Compute a 256-entry contrast-stretching LUT matching LauncherBenchWinHelper.cs.
 
@@ -112,10 +112,10 @@ def normalize_rgb_for_ocr(
     rgb: bytes,
     width: int,
     height: int,
-    low_pct: float = 0.01,
+    low_pct: float = 0.002,
     high_pct: float = 0.80,
-    bg_margin: int = 16,
-    gamma: float = 1.25,
+    bg_margin: int = 12,
+    gamma: float = 1.0,
 ) -> tuple[bytes, dict[str, Any]]:
     """Normalize dark- or light-theme RGB24 crop into crisp dark-ink-on-white grayscale RGB24."""
     expected = width * height * 3

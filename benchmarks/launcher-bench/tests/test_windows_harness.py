@@ -646,6 +646,8 @@ class WindowsHarnessTests(unittest.TestCase):
         self.assertNotIn("-ExpectedFilename", ps_text)
         self.assertIn("SaveContrastNormalizedOcrPng", ps_text)
         self.assertIn("ForegroundUiaProvider", ps_text)
+        self.assertIn("OutputAssembly", ps_text)
+        self.assertIn("Merge-VisualRowLines", ps_text)
         cs_match = re.search(r'\$uiaSource = @"\n(.*?)\n"@', ps_text, flags=re.DOTALL)
         self.assertIsNotNone(cs_match)
         embedded_code = "\n".join(
@@ -768,12 +770,23 @@ class WindowsHarnessTests(unittest.TestCase):
         out_dim = dark_norm[999 * 3]
         self.assertEqual(out_card, 255)
         self.assertGreaterEqual(out_pill, 230)
-        self.assertLessEqual(out_white, 10)
-        self.assertLessEqual(out_cyan, 45)
-        self.assertGreaterEqual(out_pill - out_cyan, 190)
-        self.assertGreaterEqual(out_card - out_cyan, 210)
+        self.assertLessEqual(out_white, 15)
+        self.assertLessEqual(out_cyan, 55)
+        self.assertGreaterEqual(out_pill - out_cyan, 180)
+        self.assertGreaterEqual(out_card - out_cyan, 200)
         self.assertGreater(out_dim, 60)
-        self.assertLess(out_dim, 140)
+        self.assertLess(out_dim, 150)
+
+        # Sparse dark-mode text with 1.5% bright top chrome must keep low_cut on text luminance, not mid-tone bg.
+        bright_chrome = bytes((240, 240, 240))
+        sparse_text = bytes((225, 228, 232))
+        sparse_bg = bytes((32, 36, 42))
+        sparse_rgb = bright_chrome * 15 + sparse_text * 5 + sparse_bg * 980
+        sparse_norm, sparse_meta = normalize_rgb_for_ocr(sparse_rgb, 40, 25)
+        self.assertTrue(sparse_meta["is_dark"])
+        self.assertLessEqual(sparse_meta["low_cut"], 30)
+        self.assertEqual(sparse_norm[20 * 3], 255)
+        self.assertLessEqual(sparse_norm[15 * 3], 25)
 
         # 2. Light-mode crop: 75% bg, 20% selected pill, 2.5% charcoal, 2.5% blue accent.
         l_bg = bytes((245, 246, 248))
@@ -789,8 +802,8 @@ class WindowsHarnessTests(unittest.TestCase):
         self.assertFalse(light_meta["is_dark"])
         self.assertEqual(light_norm[0], 255)
         self.assertGreaterEqual(light_norm[750 * 3], 245)
-        self.assertLessEqual(light_norm[950 * 3], 10)
-        self.assertLessEqual(light_norm[975 * 3], 40)
+        self.assertLessEqual(light_norm[950 * 3], 15)
+        self.assertLessEqual(light_norm[975 * 3], 55)
 
         # 3. WinRT OcrEngine.MaxImageDimension clamping.
         clamped_w, clamped_h, eff_scale = compute_clamped_scale(1228, 1252, 3, 2600)

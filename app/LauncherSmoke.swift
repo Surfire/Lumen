@@ -1083,12 +1083,20 @@ final class LauncherSmoke {
         let fm = FileManager.default
         func write(_ text: String) throws { try writeClipboardText(text) }
 
+        // Isolate exact exclusion from whatever host app (e.g. com.apple.finder -> c...a...f) is frontmost.
+        let rankFixture = ["A café receipt", "Côté açai frais", "Frequently asked cases"].enumerated().map { idx, text in
+            ClipboardItem(id: Int64(idx + 1), text: text, capturedAt: .now, sourceBundleID: nil, sourceAppName: nil, pinned: false)
+        }
+        try check(ClipboardItem.filtered(rankFixture, for: "cÁf").map(\.text) == ["A café receipt", "Côté açai frais"],
+                  "history search did not rank substrings over ordered fuzzy matches or ignored case/diacritics")
         for text in ["A café receipt", "Côté açai frais", "Frequently asked cases"] {
             try write(text)
             history.poll()
         }
         try type("cb cÁf", into: app)
-        try check(app.commands.clipboardRows.map(\.text) == ["A café receipt", "Côté açai frais"] && app.model.query.isEmpty,
+        try check(app.commands.clipboardRows.first?.text == "A café receipt" &&
+                  app.commands.clipboardRows.contains(where: { $0.text == "Côté açai frais" }) &&
+                  app.model.query.isEmpty,
                   "history search did not rank substrings over ordered fuzzy matches or ignored case/diacritics")
         history.clearAll()
 
@@ -1467,6 +1475,102 @@ final class LauncherSmoke {
         try await until("batch delete removed selected clips while keeping merged clip") {
             history.items.map(\.id) == [mergedSmoke.id]
         }
+
+        // Regression coverage for multi-select normalization, Esc handling, empty multi-select Delete guard,
+        // cancel-preserving batch deletion, and multi-image rich paste.
+        try write("ms-one")
+        history.poll()
+        try write("ms-two")
+        history.poll()
+        try write("ms-three")
+        history.poll()
+        try await until("multi-select regression rows loaded") {
+            app.commands.clipboardRows.count == 3
+        }
+        let msRows = app.commands.clipboardRows
+        app.commands.chooseClipboard(msRows[0].id)
+        try key(kVK_DownArrow, "\u{f701}", in: app, throughPanel: true, flags: [.shift])
+        try check(app.commands.clipboardSelectedIDs == [msRows[0].id, msRows[1].id],
+                  "Shift+Down did not select contiguous clipboard pair")
+        // Toggling multi-select on while 2+ items are already selected preserves the selection.
+        app.commands.toggleClipboardMultiSelect()
+        try check(app.commands.clipboardMultiSelect &&
+                  app.commands.clipboardSelectedIDs == [msRows[0].id, msRows[1].id],
+                  "entering multi-select cleared an existing 2+ selection")
+        app.commands.exitClipboardMultiSelect()
+        // Shift+Down then Shift+Up collapses back to clean single-select.
+        app.commands.chooseClipboard(msRows[0].id)
+        try key(kVK_DownArrow, "\u{f701}", in: app, throughPanel: true, flags: [.shift])
+        try key(kVK_UpArrow, "\u{f700}", in: app, throughPanel: true, flags: [.shift])
+        try check(app.commands.clipboardSelectedIDs.isEmpty && app.commands.clipboardSelection == msRows[0].id,
+                  "collapsing Shift range did not normalize back to single-select")
+        // Cmd+Click toggle add and deselect down to 1 item normalizes to the remaining item.
+        app.commands.chooseClipboard(msRows[2].id, toggle: true)
+        try check(app.commands.clipboardSelectedIDs == [msRows[0].id, msRows[2].id],
+                  "Cmd+Click did not add non-adjacent clipboard item")
+        app.commands.chooseClipboard(msRows[0].id, toggle: true)
+        try check(app.commands.clipboardSelectedIDs.isEmpty && app.commands.clipboardSelection == msRows[2].id,
+                  "deselecting original item down to 1 did not normalize to remaining item")
+        // Esc after Shift/Cmd multi-select clears multi-select without dismissing panel.
+        app.commands.chooseClipboard(msRows[0].id)
+        try key(kVK_DownArrow, "\u{f701}", in: app, throughPanel: true, flags: [.shift])
+        try check(app.commands.clipboardSelectedIDs.count == 2, "expected 2 selected before Esc")
+        try key(kVK_Escape, "\u{1b}", in: app, throughPanel: true)
+        try check(app.searchPresented && app.commands.clipboardSelectedIDs.isEmpty,
+                  "Esc after Shift multi-select dismissed panel instead of clearing selection")
+        // Entering multi-select with 0/1 selected leaves effectiveSelectedClipIDs empty while keeping focus item.
+        app.commands.toggleClipboardMultiSelect()
+        try check(app.commands.clipboardMultiSelect &&
+                  app.commands.effectiveSelectedClipIDs.isEmpty &&
+                  app.commands.selectedClipboardItem != nil,
+                  "multi-select with 0 checked must have empty effective selection and keep focused item")
+        try key(kVK_Delete, "\u{7f}", in: app, throughPanel: true)
+        try check(history.pendingDeletion.isEmpty && app.commands.clipboardRows.count == 3,
+                  "Delete in multi-select with 0 checked targeted an unchecked row")
+        // Cancelling batch delete preserves multi-select; confirming exits multi-select and deletes.
+        app.commands.toggleClipboardSelected(msRows[0].id)
+        app.commands.toggleClipboardSelected(msRows[1].id)
+        history.confirmDeletion = true
+        history.requestDeletion(app.commands.effectiveSelectedClipIDs)
+        try check(history.pendingDeletion == Set([msRows[0].id, msRows[1].id]),
+                  "batch delete confirmation did not target checked items")
+        try key(kVK_Escape, "\u{1b}", in: app, throughPanel: true)
+        try check(app.commands.clipboardMultiSelect &&
+                  app.commands.clipboardSelectedIDs == [msRows[0].id, msRows[1].id],
+                  "cancelling delete confirmation did not preserve multi-select")
+        history.requestDeletion(app.commands.effectiveSelectedClipIDs)
+        try key(kVK_Return, "\r", in: app, throughPanel: true)
+        try check(!app.commands.clipboardMultiSelect && app.commands.clipboardSelectedIDs.isEmpty,
+                  "confirming batch delete did not exit multi-select")
+        try await until("confirmed batch delete removed ms-two and ms-three") {
+            !app.commands.clipboardRows.contains { $0.id == msRows[0].id || $0.id == msRows[1].id }
+        }
+        // Multi-image rich paste produces RTFD + HTML + internal marker without leaking paths.
+        try writeImage()
+        await history.poll()?.value
+        guard let img1 = history.items.first, img1.isImage else {
+            throw Failure("could not capture first image for multi-image regression")
+        }
+        let img2Obj = NSImage(size: NSSize(width: 64, height: 64), flipped: false) { rect in
+            NSColor.systemBlue.setFill()
+            rect.fill()
+            return true
+        }
+        guard let img2Tiff = img2Obj.tiffRepresentation else {
+            throw Failure("could not encode second TIFF fixture")
+        }
+        board.clearContents()
+        try check(board.setData(img2Tiff, forType: .tiff), "could not write second TIFF fixture")
+        await history.poll()?.value
+        guard let img2 = history.items.first, img2.isImage, img2.id != img1.id else {
+            throw Failure("could not capture second image for multi-image regression")
+        }
+        try check(history.copySelection([img1, img2]) &&
+                  board.data(forType: .rtfd) != nil &&
+                  board.string(forType: .html)?.contains("data:image/png;base64,") == true &&
+                  board.types?.contains(ClipboardManager.internalType) == true &&
+                  (board.string(forType: .string) ?? "").isEmpty,
+                  "multi-image copySelection did not produce rich RTFD/HTML without file paths")
 
         history.clearAll()
         try await until("clearing rich clipboard fixtures finished") {

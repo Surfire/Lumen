@@ -17,6 +17,7 @@ struct SearchWindow: View {
     @ObservedObject var imageSearch: LauncherImageSearch
     @ObservedObject var clipboard: ClipboardManager
     let selectClipboard: (Int64) -> Void
+    var onClipboardRowClick: ((Int64, Int, NSEvent.ModifierFlags) -> Void)? = nil
     let previewClipboard: (ClipboardItem) -> Void
     let deleteClipboard: () -> Void
     let activateCommand: () -> Void
@@ -137,7 +138,8 @@ struct SearchWindow: View {
                 contextRows
             case (.clipboard, _):
                 ClipboardHistoryView(commands: commands, clipboard: clipboard, chinese: model.zh,
-                                     select: selectClipboard, copy: activateCommand, openSettings: showSettings,
+                                     select: selectClipboard, onRowClick: onClipboardRowClick,
+                                     copy: activateCommand, openSettings: showSettings,
                                      onOpenPreview: previewClipboard, onOpenSnippets: openSnippets)
             case (.window, _):
                 windowRowsView

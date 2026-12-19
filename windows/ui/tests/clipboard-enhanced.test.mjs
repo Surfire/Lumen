@@ -144,6 +144,22 @@ function createFakeNode(tagName, id = "") {
       this.childNodes.push(child);
       return child;
     },
+    replaceChildren(...items) {
+      for (const old of this.childNodes) {
+        old.parentNode = null;
+      }
+      this.childNodes = [];
+      this._text = "";
+      for (const item of items) {
+        if (typeof item === "string") {
+          const textNode = createFakeNode("#text");
+          textNode._text = item;
+          this.appendChild(textNode);
+        } else if (item) {
+          this.appendChild(item);
+        }
+      }
+    },
     remove() {
       if (!this.parentNode) return;
       const idx = this.parentNode.childNodes.indexOf(this);
@@ -666,4 +682,127 @@ test("Settings UI clipboard hotkey renders status, records shortcut, cancels on 
     type: "set_clipboard_hotkey",
     shortcut: null,
   });
+});
+
+test("Clipboard Ctrl+Click deselect normalizes to remaining item and Esc clears multi-select", () => {
+  const { sandbox, document, postedMessages, runScript } = createAppSandbox();
+  runScript("i18n.js");
+  runScript("keybindings.js");
+  runScript("app.js");
+
+  const app = sandbox.window.__LUMEN_TEST__.app;
+  const items = [
+    { id: "clip-1", kind: "text", preview: "Alpha", text: "Alpha", pinned: false, captured_at: 3000 },
+    { id: "clip-2", kind: "text", preview: "Beta", text: "Beta", pinned: false, captured_at: 2000 },
+    { id: "clip-3", kind: "text", preview: "Gamma", text: "Gamma", pinned: false, captured_at: 1000 },
+  ];
+  app.handleHostMessage(makeClipboardStateUpdate(items, 0));
+  postedMessages.length = 0;
+
+  const rowNodes = () => app.dom.resultsList.querySelectorAll(".result-row");
+  // Ctrl+Click row 2 -> selects [clip-1, clip-3], moves focus to index 2.
+  rowNodes()[2].dispatchEvent({ type: "click", ctrlKey: true });
+  assert.deepEqual(Array.from(app.state.clipboardSelectedIds), ["clip-1", "clip-3"]);
+  assert.equal(app.state.selectedIndex, 2);
+  assert.equal(app.dom.clipboardDetailActions.hidden, true);
+
+  // Ctrl+Click row 2 again (deselecting clicked row) -> normalizes to clip-1 at index 0.
+  rowNodes()[2].dispatchEvent({ type: "click", ctrlKey: true });
+  assert.deepEqual(Array.from(app.state.clipboardSelectedIds), []);
+  assert.equal(app.state.selectedIndex, 0);
+  assert.equal(app.dom.clipboardDetailActions.hidden, false);
+  assert.equal(app.dom.clipboardDetailText.textContent, "Alpha");
+
+  // Ctrl+Click row 2 again, then deselect original row 0 -> normalizes to clip-3 at index 2.
+  rowNodes()[2].dispatchEvent({ type: "click", ctrlKey: true });
+  assert.deepEqual(Array.from(app.state.clipboardSelectedIds), ["clip-1", "clip-3"]);
+  rowNodes()[0].dispatchEvent({ type: "click", ctrlKey: true });
+  assert.deepEqual(Array.from(app.state.clipboardSelectedIds), []);
+  assert.equal(app.state.selectedIndex, 2);
+  assert.equal(app.dom.clipboardDetailText.textContent, "Gamma");
+
+  // Pressing Enter now activates the remaining item (index 2).
+  postedMessages.length = 0;
+  document.dispatchDocEvent("keydown", { key: "Enter", code: "Enter" });
+  const activate = postedMessages.find((m) => m.type === "activate");
+  assert.ok(activate, "Enter after deselect must activate remaining item");
+  assert.equal(activate.index, 2);
+
+  // Shift+Down then Esc clears multi-select without closing panel.
+  postedMessages.length = 0;
+  rowNodes()[0].dispatchEvent({ type: "click" });
+  document.dispatchDocEvent("keydown", { key: "ArrowDown", code: "ArrowDown", shiftKey: true });
+  assert.equal(app.state.clipboardSelectedIds.length, 2);
+  document.dispatchDocEvent("keydown", { key: "Escape", code: "Escape" });
+  assert.equal(app.state.clipboardSelectedIds.length, 0);
+  assert.equal(
+    postedMessages.some((m) => m.type === "close_panel"),
+    false,
+    "Esc after Shift multi-select must clear selection instead of closing panel"
+  );
+});
+
+test("Clipboard check-badge updates detail pane in click order, empty multi-select ignores Delete, and modal Delete Cancel preserves selection", () => {
+  const { sandbox, document, postedMessages, runScript } = createAppSandbox();
+  runScript("i18n.js");
+  runScript("keybindings.js");
+  runScript("app.js");
+
+  const app = sandbox.window.__LUMEN_TEST__.app;
+  const items = [
+    { id: "clip-1", kind: "text", preview: "First", text: "First", pinned: false, captured_at: 3000 },
+    { id: "clip-2", kind: "text", preview: "Second", text: "Second", pinned: false, captured_at: 2000 },
+    { id: "clip-3", kind: "text", preview: "Third", text: "Third", pinned: false, captured_at: 1000 },
+  ];
+  let dialogOpen = false;
+  app.dom.deleteDialog.showModal = () => {
+    dialogOpen = true;
+  };
+  app.dom.deleteDialog.close = () => {
+    dialogOpen = false;
+  };
+
+  app.handleHostMessage(makeClipboardStateUpdate(items, 0));
+  postedMessages.length = 0;
+
+  // Enter multi-select mode with 0 checked items -> Delete key must be a no-op.
+  app.dom.clipboardSelectModeBtn.click();
+  assert.equal(app.state.clipboardMultiSelect, true);
+  document.dispatchDocEvent("keydown", { key: "Delete", code: "Delete" });
+  assert.equal(dialogOpen, false);
+  assert.equal(postedMessages.some((m) => m.type === "clipboard_delete_many"), false);
+
+  // Clicking check badges in reverse order (clip-3, then clip-1) updates right detail pane in click order
+  // and hides single-item actions while selection.length > 1.
+  const badges = () => app.dom.resultsList.querySelectorAll(".clip-check-badge");
+  badges()[2].click();
+  assert.equal(app.dom.clipboardDetailActions.hidden, false);
+  badges()[0].click();
+  assert.deepEqual(Array.from(app.state.clipboardSelectedIds), ["clip-3", "clip-1"]);
+  assert.equal(app.dom.clipboardDetailActions.hidden, true);
+  const previewTexts = app.dom.clipboardDetailText.childNodes.map((n) => n.textContent);
+  assert.deepEqual(previewTexts, ["Third", "First"]);
+
+  // Clicking Delete Selected opens modal confirmation; Cancel preserves selection.
+  app.dom.clipboardDeleteManyBtn.click();
+  assert.equal(dialogOpen, true);
+  assert.equal(app.state.clipboardMultiSelect, true);
+  assert.deepEqual(Array.from(app.state.clipboardSelectedIds), ["clip-3", "clip-1"]);
+  app.dom.deleteCancel.click();
+  assert.equal(dialogOpen, false);
+  assert.equal(app.state.clipboardMultiSelect, true);
+  assert.deepEqual(Array.from(app.state.clipboardSelectedIds), ["clip-3", "clip-1"]);
+  assert.equal(postedMessages.some((m) => m.type === "clipboard_delete_many"), false);
+
+  // Re-open Delete Selected and confirm -> posts clipboard_delete_many and exits multi-select.
+  app.dom.clipboardDeleteManyBtn.click();
+  assert.equal(dialogOpen, true);
+  app.dom.deleteAccept.click();
+  assert.equal(dialogOpen, false);
+  assert.deepEqual(postedMessages[postedMessages.length - 1], {
+    type: "clipboard_delete_many",
+    ids: ["clip-3", "clip-1"],
+  });
+  assert.equal(app.state.clipboardMultiSelect, false);
+  assert.deepEqual(Array.from(app.state.clipboardSelectedIds), []);
 });

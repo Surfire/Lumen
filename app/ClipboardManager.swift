@@ -100,6 +100,7 @@ final class ClipboardManager: ObservableObject {
     private var lastChangeCount: Int?
     var onPasteboardChanged: ((NSPasteboard) -> Void)?
     var onPollingActiveChanged: ((Bool) -> Void)?
+    var onDeletionConfirmed: ((Set<Int64>) -> Void)?
     var isPollingActive: Bool { timer != nil }
     private var imageWork: Task<Void, Never>?
     private var loaded = false
@@ -358,6 +359,7 @@ final class ClipboardManager: ObservableObject {
         pendingDeletion = []
         guard confirm, !ids.isEmpty else { return }
         if skipNextConfirmation { confirmDeletion = false }
+        onDeletionConfirmed?(ids)
         removeMatching { store in
             try store.remove(ids: ids)
             return ids

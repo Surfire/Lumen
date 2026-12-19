@@ -2,11 +2,10 @@ import AppKit
 import QuartzCore
 
 /// Cohesive controller for SearchPanel positioning, per-screen persistence,
-/// screen clamping, and Reduce-Motion-gated `NSAnimationContext` choreography.
+/// screen clamping, and instant presentation/resize transitions.
 @MainActor
 final class PanelGeometryController {
     private static let savedPanelTopLeftByScreenKey = "searchPanel.savedTopLeftByScreen"
-    private static let cubicOut = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
 
     private let defaults: UserDefaults?
     private var ephemeralSavedPanelTopLeftByScreen: [String: [String: Double]] = [:]
@@ -164,37 +163,13 @@ final class PanelGeometryController {
         activeDisplayIsPortrait = portrait
     }
 
-    // MARK: - Reduce-Motion-Gated Choreography
-
-    private var shouldAnimate: Bool {
-        !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-    }
+    // MARK: - Instant Presentation & Geometry Choreography
 
     func present(_ panel: NSWindow, firstShow: Bool, instant: Bool) {
-        if instant || !shouldAnimate || !firstShow {
-            panel.contentView?.layer?.transform = CATransform3DIdentity
-            panel.alphaValue = 1
-            if !instant {
-                panel.makeKeyAndOrderFront(nil)
-            }
-            return
-        }
-        panel.alphaValue = 0
-        if let layer = panel.contentView?.layer {
-            let bounds = layer.bounds
-            var t = CATransform3DIdentity
-            t = CATransform3DTranslate(t, bounds.midX, bounds.midY, 0)
-            t = CATransform3DScale(t, 0.985, 0.985, 1)
-            t = CATransform3DTranslate(t, -bounds.midX, -bounds.midY, 0)
-            layer.transform = t
-        }
-        panel.makeKeyAndOrderFront(nil)
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.14
-            ctx.timingFunction = Self.cubicOut
-            ctx.allowsImplicitAnimation = true
-            panel.animator().alphaValue = 1
-            panel.contentView?.layer?.transform = CATransform3DIdentity
+        panel.contentView?.layer?.transform = CATransform3DIdentity
+        if panel.alphaValue != 1 { panel.alphaValue = 1 }
+        if !instant {
+            panel.makeKeyAndOrderFront(nil)
         }
     }
 
@@ -204,25 +179,11 @@ final class PanelGeometryController {
         isStillDismissed: @escaping () -> Bool,
         afterOrderOut: @escaping () -> Void
     ) {
-        if instant || !shouldAnimate || !panel.isVisible {
+        if panel.isVisible {
             panel.orderOut(nil)
-            panel.alphaValue = 1
-            afterOrderOut()
-            return
         }
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.12
-            ctx.timingFunction = Self.cubicOut
-            ctx.allowsImplicitAnimation = true
-            panel.animator().alphaValue = 0
-        }, completionHandler: { [weak panel] in
-            Task { @MainActor in
-                guard isStillDismissed() else { return }
-                panel?.orderOut(nil)
-                panel?.alphaValue = 1
-                afterOrderOut()
-            }
-        })
+        if panel.alphaValue != 1 { panel.alphaValue = 1 }
+        afterOrderOut()
     }
 
     func applyTargetSize(_ target: CGSize, to panel: NSWindow, instant: Bool) {
@@ -239,17 +200,19 @@ final class PanelGeometryController {
         guard frame != panel.frame else { return }
         isPositioningProgrammatically = true
         defer { isPositioningProgrammatically = false }
+        panel.setFrame(frame, display: panel.isVisible)
+    }
 
-        if instant || !shouldAnimate || !panel.isVisible {
-            panel.setFrame(frame, display: true)
-            return
-        }
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.14
-            ctx.timingFunction = Self.cubicOut
-            ctx.allowsImplicitAnimation = false
-            panel.animator().setFrame(frame, display: true)
-        }
+    func resetHiddenPanelToCompactSize(_ compactSize: CGSize, on panel: NSWindow) {
+        guard !panel.isVisible else { return }
+        var frame = panel.frame
+        guard frame.size != compactSize else { return }
+        frame.origin.x += (frame.width - compactSize.width) / 2
+        frame.origin.y += frame.height - compactSize.height
+        frame.size = compactSize
+        isPositioningProgrammatically = true
+        defer { isPositioningProgrammatically = false }
+        panel.setFrame(frame, display: false)
     }
 
     private func defaultTopLeft(for panel: NSWindow, in visible: NSRect) -> NSPoint {

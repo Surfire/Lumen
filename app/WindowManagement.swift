@@ -682,7 +682,11 @@ final class WindowManagement: ObservableObject {
     func activeDisplayIsPortrait(for targetPID: pid_t?) -> Bool { detectPortrait(targetPID) }
 
     func captureTarget() {
-        targetPID = frontmostPID().flatMap { $0 == ProcessInfo.processInfo.processIdentifier ? nil : $0 }
+        captureTarget(pid: frontmostPID())
+    }
+
+    func captureTarget(pid: pid_t?) {
+        targetPID = pid.flatMap { $0 == ProcessInfo.processInfo.processIdentifier ? nil : $0 }
     }
 
     nonisolated static func promptSystemAccessibilityTrust() -> Bool {

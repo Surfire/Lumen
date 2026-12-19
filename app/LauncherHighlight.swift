@@ -90,6 +90,10 @@ struct LauncherHighlight {
     }
 
     func text(_ value: String, size: CGFloat, colorScheme: ColorScheme, mode: Mode = .literal, selected: Bool = false) -> AttributedString {
+        let terms = mode == .action ? actionTerms : fileTerms
+        if terms.isEmpty && (mode != .action || fuzzyTerm.isEmpty) {
+            return AttributedString(value)
+        }
         // These rows truncate to a single line. Keep the full value, but only search and style its prefix.
         let splitIndex = value.index(value.startIndex, offsetBy: Self.maxCharacters, limitedBy: value.endIndex) ?? value.endIndex
         let scanned = String(value[..<splitIndex])
@@ -123,10 +127,15 @@ struct LauncherHighlight {
         let terms = mode == .action ? actionTerms : fileTerms
         guard !terms.isEmpty else { return [] }
         var matches: [Range<String.Index>] = []
-        let nsValue = value as NSString
+        let valueIsPrintableASCII = Self.isPrintableASCII(value)
+        lazy var nsValue = value as NSString
         // Paths and excerpts stay literal; only display names need transliteration.
-        lazy var pinyin = mode == .literal ? nil : Self.pinyin(for: value)
+        lazy var pinyin = mode == .literal || valueIsPrintableASCII ? nil : Self.pinyin(for: value)
         for term in terms {
+            if valueIsPrintableASCII && Self.isPrintableASCII(term) {
+                matches += Self.asciiCaseInsensitiveRanges(of: term, in: value)
+                continue
+            }
             let literal = Self.occurrences(of: term, in: nsValue)
             if !literal.isEmpty {
                 // Foundation search can match a scalar inside an extended grapheme (e.g. a ZWJ emoji).
@@ -357,6 +366,45 @@ struct LauncherHighlight {
 
     private static func isHan(_ scalar: Unicode.Scalar) -> Bool {
         (0x3400...0x9fff).contains(scalar.value) || (0x20000...0x2ffff).contains(scalar.value)
+    }
+
+    private static func isPrintableASCII(_ value: String) -> Bool {
+        value.utf8.allSatisfy { $0 >= 0x20 && $0 <= 0x7E }
+    }
+
+    private static func asciiLower(_ byte: UInt8) -> UInt8 {
+        (byte >= 65 && byte <= 90) ? (byte + 32) : byte
+    }
+
+    private static func asciiCaseInsensitiveRanges(of term: String, in value: String) -> [Range<String.Index>] {
+        let needle = Array(term.utf8.map(asciiLower))
+        let haystack = Array(value.utf8)
+        let n = needle.count
+        guard n > 0, haystack.count >= n else { return [] }
+        var result: [Range<String.Index>] = []
+        var idx = 0
+        let limit = haystack.count - n
+        let utf8 = value.utf8
+        while idx <= limit {
+            var matched = true
+            for j in 0..<n where asciiLower(haystack[idx + j]) != needle[j] {
+                matched = false
+                break
+            }
+            if matched {
+                let start = utf8.index(utf8.startIndex, offsetBy: idx)
+                let end = utf8.index(start, offsetBy: n)
+                if let last = result.last, last.upperBound == start {
+                    result[result.count - 1] = last.lowerBound..<end
+                } else {
+                    result.append(start..<end)
+                }
+                idx += n
+            } else {
+                idx += 1
+            }
+        }
+        return result
     }
 
     private static func isASCIILetterOrDigit(_ byte: UInt8) -> Bool {

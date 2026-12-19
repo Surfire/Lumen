@@ -162,6 +162,9 @@ final class Launcher: ObservableObject {
     @Published private(set) var isImageSearch = false
     @Published private(set) var hits: [SearchHit] = []
     @Published private(set) var visibleResults: [LauncherResult] = []
+    private(set) var disambiguatedParents: [String: String] = [:]
+    private var lastDisambiguatedFilePaths: [String] = []
+    var onSearchResultsUpdated: (() -> Void)?
     @Published private(set) var launchMatches: [ActionMatch] = []
     private var executableMatches: [ActionMatch] = []
     @Published private(set) var calculation: CalculationResult?
@@ -561,7 +564,17 @@ final class Launcher: ObservableObject {
     }
 
     private func rebuildVisibleResults() {
-        set(\.visibleResults, to: computeVisibleResults())
+        let next = computeVisibleResults()
+        let fileHits = next.compactMap { result -> SearchHit? in
+            if case .file(let hit) = result { return hit }
+            return nil
+        }
+        let filePaths = fileHits.map(\.path)
+        if filePaths != lastDisambiguatedFilePaths {
+            lastDisambiguatedFilePaths = filePaths
+            disambiguatedParents = SearchWindow.disambiguatedParentMap(for: fileHits)
+        }
+        set(\.visibleResults, to: next)
     }
 
     var hasQuery: Bool {
@@ -756,15 +769,22 @@ final class Launcher: ObservableObject {
         }
     }
 
-    func setSearchPresented(_ presented: Bool) {
+    func setSearchPresented(_ presented: Bool, deferSourceRefresh: Bool = false) {
         guard !closed, isSearchPresented != presented else { return }
         isSearchPresented = presented
         if presented {
-            refreshSourcesOnOpen()
-            refreshRecentFiles()
+            if !deferSourceRefresh {
+                refreshSourcesAfterShow()
+            }
         } else {
             cancelSilentRefresh()
         }
+    }
+
+    func refreshSourcesAfterShow() {
+        guard !closed, isSearchPresented else { return }
+        refreshSourcesOnOpen()
+        refreshRecentFiles()
     }
 
     func setSettingsPresented(_ presented: Bool) {
@@ -930,12 +950,23 @@ final class Launcher: ObservableObject {
         }
     }
 
-    func loadApplications(roots: [URL], extraApps: [URL]) {
-        guard !closed, !loadingApplications,
-              applicationsLoadedAt.map({ $0.duration(to: .now) >= .seconds(20) }) ?? true else { return }
+    var needsApplicationCatalogRefresh: Bool {
+        !closed && !loadingApplications &&
+            (applicationsLoadedAt.map({ $0.duration(to: .now) >= .seconds(20) }) ?? true)
+    }
+
+    func loadApplications(roots: [URL], extraApps: [URL], knownSystemBundleIDs: [String] = []) {
+        guard needsApplicationCatalogRefresh else { return }
         loadingApplications = true
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let registered = LaunchCatalog.discoverApplications(roots: roots, extraApps: extraApps)
+            var resolvedExtras = extraApps
+            for identifier in knownSystemBundleIDs {
+                if let path = NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier)?.resolvingSymlinksInPath(),
+                   path.path.hasPrefix("/System/") {
+                    resolvedExtras.append(path)
+                }
+            }
+            let registered = LaunchCatalog.discoverApplications(roots: roots, extraApps: resolvedExtras)
             DispatchQueue.main.async { [weak self] in
                 guard let self, !self.closed else { return }
                 self.loadingApplications = false
@@ -1017,7 +1048,7 @@ final class Launcher: ObservableObject {
         guard text != query || leavingImages || aliasChanged else { return }
         set(\.query, to: text)
         selectionPinnedByUser = false
-        scrollResetToken &+= 1
+        if !visibleResults.isEmpty { scrollResetToken &+= 1 }
         syncScopedAliasAndAuxiliaryResults(for: text)
         scheduleSearch(clearRows: leavingImages || aliasChanged)
         rebuildVisibleResults()
@@ -1157,7 +1188,7 @@ final class Launcher: ObservableObject {
         }
     }
 
-    private func invalidateSearch(clearRows: Bool = true, keepAction: Bool = false) {
+    private func invalidateSearch(clearRows: Bool = true, keepAction: Bool = false, nextSearching: Bool = false) {
         revision &+= 1
         cancelSilentRefresh()
         rejectedPaths.removeAll()
@@ -1169,7 +1200,7 @@ final class Launcher: ObservableObject {
             actionIntent &+= 1
             actionValidating = false
         }
-        set(\.searching, to: false)
+        set(\.searching, to: nextSearching)
         if clearRows {
             presentedQuery = ""
             presentedScope = nil
@@ -1183,9 +1214,8 @@ final class Launcher: ObservableObject {
         let shouldSearch = !closed && hasQuery && canSearch && (!isImageSearch || !scopePending)
         // Keep the result surface intact while a replacement is pending. Old
         // rows are visual only until the current revision has been validated.
-        invalidateSearch(clearRows: clearRows || !shouldSearch, keepAction: keepAction && shouldSearch)
+        invalidateSearch(clearRows: clearRows || !shouldSearch, keepAction: keepAction && shouldSearch, nextSearching: shouldSearch)
         guard shouldSearch else { return }
-        set(\.searching, to: true)
         let current = revision
         search(revision: current, watchRefresh: keepAction)
     }
@@ -1398,6 +1428,7 @@ final class Launcher: ObservableObject {
         set(\.hits, to: visible)
         rebuildVisibleResults()
         reconcileSelection()
+        onSearchResultsUpdated?()
     }
 
     func selectRowByUser(_ id: String?) {
@@ -1407,7 +1438,7 @@ final class Launcher: ObservableObject {
 
     func resetSelectionToFirst() {
         selectionPinnedByUser = false
-        scrollResetToken &+= 1
+        if !visibleResults.isEmpty { scrollResetToken &+= 1 }
         reconcileSelection()
     }
 

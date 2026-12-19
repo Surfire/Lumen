@@ -5,6 +5,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import ImageIO
+import QuartzCore
 import SQLite3
 import SwiftUI
 import UniformTypeIdentifiers
@@ -4176,6 +4177,386 @@ private func testDoubleTapModifierHotKeyAndFFI() throws {
     try propCheck(!ghk.hasActiveDoubleTapMonitors && ghk.shortcut == nil, "disable() did not tear down double-tap state")
 }
 
+// MARK: - P0 Hover/Layout Loop Regression & Wake/Render Perf Suite
+
+private func hoverLoopTestThreadCPUMs() -> Double {
+    var info = thread_basic_info()
+    var count = mach_msg_type_number_t(MemoryLayout<thread_basic_info>.size / MemoryLayout<natural_t>.size)
+    let kr = withUnsafeMutablePointer(to: &info) { ptr in
+        ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
+            thread_info(mach_thread_self(), thread_flavor_t(THREAD_BASIC_INFO), intPtr, &count)
+        }
+    }
+    guard kr == KERN_SUCCESS else { return -1 }
+    let userMs = Double(info.user_time.seconds) * 1000.0 + Double(info.user_time.microseconds) / 1000.0
+    let sysMs = Double(info.system_time.seconds) * 1000.0 + Double(info.system_time.microseconds) / 1000.0
+    return userMs + sysMs
+}
+
+private func hoverLoopPercentile(_ values: [Double], _ p: Double) -> Double {
+    guard !values.isEmpty else { return 0 }
+    let sorted = values.sorted()
+    let idx = min(sorted.count - 1, max(0, Int((Double(sorted.count - 1) * p).rounded())))
+    return sorted[idx]
+}
+
+@MainActor
+private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
+    // 1. Static regression guards against reintroducing the macOS 26/27 SwiftUI hover/layout loop or wake animations.
+    let viewsSource = try String(contentsOfFile: "app/LauncherViews.swift", encoding: .utf8)
+    try propCheck(!viewsSource.contains(".onHover"),
+                  "app/LauncherViews.swift must not attach .onHover inside LazyVStack rows (triggers EventBindingManager hover/layout loop)")
+    try propCheck(!viewsSource.contains("matchedGeometryEffect"),
+                  "app/LauncherViews.swift must not use matchedGeometryEffect on LazyVStack rows (triggers AttributeGraph layout thrash)")
+    try propCheck(!viewsSource.contains("selectionSpring"),
+                  "app/LauncherViews.swift must not animate selection changes on LazyVStack")
+    try propCheck(viewsSource.components(separatedBy: ".scrollIndicators(").count - 1 >= 3,
+                  "SearchWindow scroll views must stabilize indicator visibility with .scrollIndicators(...)")
+    try propCheck(!viewsSource.contains("LauncherAITools.discoverInstalled()"),
+                  "app/LauncherViews.swift must not call LauncherAITools.discoverInstalled() synchronously inside SwiftUI row builders")
+
+    let settingsSearchSource = try String(contentsOfFile: "app/LauncherSettingsSearch.swift", encoding: .utf8)
+    try propCheck(settingsSearchSource.contains("if hovering != $0"),
+                  "SettingsHelpButton.onHover must guard redundant hovering state writes")
+
+    let panelGeoSource = try String(contentsOfFile: "app/PanelGeometryController.swift", encoding: .utf8)
+    try propCheck(!panelGeoSource.contains("NSAnimationContext"),
+                  "PanelGeometryController must not block wake/resize/dismiss on NSAnimationContext animations")
+    try propCheck(!panelGeoSource.contains(".animator()"),
+                  "PanelGeometryController must not use .animator() for panel presentation or resize")
+
+    let lumenAppSource = try String(contentsOfFile: "app/LumenApp.swift", encoding: .utf8)
+    try propCheck(!lumenAppSource.contains("continuousMaskLayer"),
+                  "SearchBackdrop must rely on hardware cornerRadius/cornerCurve instead of an offscreen CAShapeLayer mask")
+    try propCheck(!lumenAppSource.contains("layer?.mask ="),
+                  "SearchBackdrop must not assign an offscreen CALayer mask")
+    try propCheck(lumenAppSource.contains("windowManagement.issue != nil"),
+                  "searchFieldAction must guard windowManagement.issue reset to avoid per-keystroke objectWillChange")
+
+    // 2. Zero redundant ObservableObject / callback invalidation invariants.
+    let ctx = ContextActions()
+    var ctxEmits = 0
+    let ctxCancellable = ctx.objectWillChange.sink { _ in ctxEmits += 1 }
+    ctx.close()
+    ctx.close()
+    try propCheck(ctxEmits == 0, "ContextActions.close() must not emit objectWillChange when already empty (got \(ctxEmits))")
+    ctx.show([ContextActions.Item(id: "a", title: "Open", symbol: "doc", perform: {})])
+    ctx.move(1)
+    let beforeNonEmptyClose = ctxEmits
+    ctx.close()
+    try propCheck(ctxEmits > beforeNonEmptyClose && ctx.selected == 0 && ctx.items.isEmpty,
+                  "ContextActions.close() must clear items and reset selected when non-empty")
+    ctxCancellable.cancel()
+
+    let cmds = LauncherCommands()
+    var cmdEmits = 0
+    var cancelQuickCalls = 0
+    cmds.onCancelQuickAgent = { cancelQuickCalls += 1 }
+    let cmdCancellable = cmds.objectWillChange.sink { _ in cmdEmits += 1 }
+    cmds.invalidateAnswer()
+    cmds.invalidateAnswer()
+    cmdCancellable.cancel()
+    try propCheck(cmdEmits == 0 && cancelQuickCalls == 0,
+                  "LauncherCommands.invalidateAnswer() must be a no-op when idle (emits=\(cmdEmits), cancels=\(cancelQuickCalls))")
+
+    let idlePreview = LauncherInlinePreview()
+    var previewEmits = 0
+    let previewCancellable = idlePreview.objectWillChange.sink { _ in previewEmits += 1 }
+    let closedIdlePreview = idlePreview.close(clearPin: true)
+    previewCancellable.cancel()
+    try propCheck(!closedIdlePreview && previewEmits == 0,
+                  "LauncherInlinePreview.close(clearPin: true) must not emit objectWillChange when idle (emits=\(previewEmits))")
+
+    let freshTools = LauncherAITools.discoverAndCacheInstalled()
+    let cacheT0 = CFAbsoluteTimeGetCurrent()
+    let cachedTools = LauncherAITools.cachedInstalled()
+    let cacheMs = (CFAbsoluteTimeGetCurrent() - cacheT0) * 1000.0
+    try propCheck(cachedTools == freshTools && cacheMs < 2.0,
+                  "LauncherAITools.cachedInstalled() must return cached entries in O(1) (got \(String(format: "%.3f", cacheMs)) ms)")
+
+    let emptyHighlight = LauncherHighlight("")
+    try propCheck(emptyHighlight.text("Q4SummaryReport.md", size: 13, colorScheme: .dark) == AttributedString("Q4SummaryReport.md"),
+                  "LauncherHighlight fast-path must preserve exact string when terms are empty")
+
+    // 3. PanelGeometryController instant present/resize/dismiss/compact-reset invariants.
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("lumen-hover-wake-test-\(UUID().uuidString)", isDirectory: true)
+    let corpusDir = tempDir.appendingPathComponent("corpus", isDirectory: true)
+    try FileManager.default.createDirectory(at: corpusDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let suite = "io.github.surfire.lumen.hover-wake.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+
+    let controller = PanelGeometryController(defaults: defaults)
+    let panel = NSPanel(
+        contentRect: NSRect(x: -4000, y: -4000, width: 680, height: 84),
+        styleMask: [.borderless, .nonactivatingPanel],
+        backing: .buffered,
+        defer: false
+    )
+    panel.contentView = NSView(frame: NSRect(x: 0, y: 0, width: 680, height: 84))
+    panel.contentView?.wantsLayer = true
+    let presentT0 = CFAbsoluteTimeGetCurrent()
+    controller.present(panel, firstShow: true, instant: true)
+    CATransaction.flush()
+    let presentMs = (CFAbsoluteTimeGetCurrent() - presentT0) * 1000.0
+    try propCheck(panel.alphaValue == 1.0 && !panel.isVisible,
+                  "Instant smoke present must keep alphaValue==1 and panel hidden")
+    let t = panel.contentView?.layer?.transform ?? CATransform3DIdentity
+    try propCheck(CATransform3DIsIdentity(t), "Panel layer transform must remain identity on present")
+
+    panel.alphaValue = 0
+    panel.orderBack(nil)
+    let expandedSize = CGSize(width: 680, height: 84 + 8 * 44)
+    let priorFrame = panel.frame
+    var expectedExpanded = priorFrame
+    expectedExpanded.origin.y -= expandedSize.height - priorFrame.height
+    expectedExpanded.size = expandedSize
+    if let visible = controller.screen(for: panel)?.visibleFrame {
+        expectedExpanded = PanelGeometryController.clampedSearchPanelFrame(expectedExpanded, visibleFrame: visible)
+    }
+    let resizeT0 = CFAbsoluteTimeGetCurrent()
+    controller.applyTargetSize(expandedSize, to: panel, instant: false)
+    let resizeMs = (CFAbsoluteTimeGetCurrent() - resizeT0) * 1000.0
+    try propCheck(panel.frame.size == expandedSize,
+                  "applyTargetSize must synchronously reach target size without 140ms animation (got \(panel.frame.size))")
+    try propCheck(abs(panel.frame.maxY - expectedExpanded.maxY) <= 0.5,
+                  "applyTargetSize must match expected clamped top edge (got \(panel.frame.maxY), expected \(expectedExpanded.maxY))")
+
+    var orderOutInvoked = false
+    let dismissT0 = CFAbsoluteTimeGetCurrent()
+    controller.dismiss(panel, instant: false, isStillDismissed: { true }, afterOrderOut: { orderOutInvoked = true })
+    let dismissMs = (CFAbsoluteTimeGetCurrent() - dismissT0) * 1000.0
+    try propCheck(orderOutInvoked && !panel.isVisible && panel.alphaValue == 1.0,
+                  "dismiss must order out synchronously with alphaValue==1")
+
+    let compactSize = CGSize(width: PanelGeometry.defaultWidth, height: PanelGeometry.headerHeight + PanelGeometry.footerHeight)
+    let expandedTopY = panel.frame.maxY
+    controller.resetHiddenPanelToCompactSize(compactSize, on: panel)
+    try propCheck(panel.frame.size == compactSize && abs(panel.frame.maxY - expandedTopY) <= 0.5,
+                  "resetHiddenPanelToCompactSize must restore compact size while preserving top edge")
+
+    // 4. Live offscreen SearchWindow hover/layout stability & search-to-render timing proof against a real indexed SQLite DB.
+    let lumenCandidates = [
+        "target/Lumen.app/Contents/Resources/lumen",
+        "target/ci-fast/lumen",
+        "target/release/lumen",
+        "target/debug/lumen",
+    ]
+    let lumenCandidate = lumenCandidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) })
+    try propCheck(lumenCandidate != nil, "No built lumen binary found in \(lumenCandidates) for hover/search regression test")
+    let lumenRel = lumenCandidate!
+    let lumenBin = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(lumenRel)
+    for i in 0..<24 {
+        let shard = corpusDir.appendingPathComponent(String(format: "shard-%03d", i), isDirectory: true)
+        try FileManager.default.createDirectory(at: shard, withIntermediateDirectories: true)
+        let name = i % 2 == 0 ? "Q4SummaryReport.md" : "Q4SummaryReport-\(i).txt"
+        try "report \(i)".write(to: shard.appendingPathComponent(name), atomically: true, encoding: .utf8)
+    }
+    let dbURL = tempDir.appendingPathComponent("index.sqlite")
+    let idx = Process()
+    idx.executableURL = lumenBin
+    idx.arguments = ["--db", dbURL.path, "index", "--root", corpusDir.path]
+    idx.standardOutput = Pipe()
+    idx.standardError = Pipe()
+    try idx.run()
+    idx.waitUntilExit()
+    try propCheck(idx.terminationStatus == 0, "Failed to index temporary corpus for hover/render test")
+
+    let engine = LauncherEngine(executable: lumenBin, database: dbURL, useCoreLibrary: true)
+    try propCheck(engine.usesCoreLibrary, "Perf regression test must exercise in-process CoreSearchConnection")
+    let model = Launcher(engine: engine, defaults: defaults, locale: "en")
+    defer { model.close() }
+    model.start(automaticallyIndex: false)
+    let startDeadline = ContinuousClock.now + .seconds(3)
+    while !model.canSearch && ContinuousClock.now < startDeadline {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    try propCheck(model.canSearch, "Launcher model did not become searchable on temp corpus (phase=\(model.indexPhase), watch=\(model.watchState))")
+    model.warmNameSearch()
+    try await Task.sleep(for: .milliseconds(30))
+
+    // Consecutive queries must not bounce searching true -> false -> true.
+    var searchingTransitions: [Bool] = []
+    let searchSub = model.$searching.dropFirst().sink { searchingTransitions.append($0) }
+    model.setQuery("Q4S")
+    model.setQuery("Q4Su")
+    model.setQuery("Q4Sum")
+    searchSub.cancel()
+    try propCheck(!searchingTransitions.contains(false),
+                  "Consecutive setQuery calls must not bounce searching false mid-typing: \(searchingTransitions)")
+
+    let translationModel = TranslationPanelModel()
+    let inlinePreviewModel = LauncherInlinePreview()
+    let hostView = NSHostingView(rootView: SearchWindow(
+        model: model,
+        applicationIcons: ResultIconDisplay(),
+        contextActions: ctx,
+        translation: translationModel,
+        commands: cmds,
+        windowManagement: WindowManagement(),
+        inlinePreview: inlinePreviewModel,
+        imageSearch: LauncherImageSearch(engine: engine, defaults: defaults),
+        clipboard: ClipboardManager(defaults: defaults, pasteboard: NSPasteboard(name: .init("hover-wake-\(UUID().uuidString)"))),
+        selectClipboard: { _ in },
+        previewClipboard: { _ in },
+        deleteClipboard: {},
+        activateCommand: {},
+        activateExecution: {},
+        copyOutput: {},
+        cancelExecution: {},
+        copyDefinition: {},
+        closeDefinition: {},
+        searchCommandAsFiles: {},
+        closeInlinePreview: {},
+        activateTranslation: {},
+        toggleContextActions: {},
+        showSettings: {},
+        openSnippets: { _ in },
+        beginIndex: {},
+        open: { _ in },
+        selectRow: { _, _ in },
+        moveSelection: { _ in },
+        fileAction: { _, _ in },
+        contextItemsForResult: { _ in [] },
+        dismissFileDialog: {},
+        dismissContext: {},
+        replaceTranslationSelection: {}
+    ))
+    hostView.sizingOptions = []
+    panel.contentView = hostView
+    panel.alphaValue = 0
+    panel.setFrame(NSRect(x: -4000, y: -4000, width: 680, height: 84), display: false)
+    panel.orderBack(nil)
+    defer { panel.orderOut(nil) }
+
+    var pendingSearchContinuation: CheckedContinuation<Void, Never>?
+    model.onSearchResultsUpdated = {
+        let target = PanelGeometry.size(
+            for: PanelState.resolve(model: model, commands: cmds, translation: translationModel,
+                                    contextActions: ctx, inlinePreview: inlinePreviewModel),
+            rows: model.visibleResults,
+            showsResults: model.showsResults
+        )
+        controller.applyTargetSize(target, to: panel, instant: false)
+        if let cont = pendingSearchContinuation {
+            pendingSearchContinuation = nil
+            cont.resume()
+        }
+    }
+
+    let queries = ["Q4Summary", "SummaryReport", "Q4SummaryReport", "report", "Q4"]
+    // Measure one-time cold process graph/icon hydration separately from steady-state resident search.
+    let coldT0 = CFAbsoluteTimeGetCurrent()
+    await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+        pendingSearchContinuation = cont
+        model.setQuery("Q4Summary")
+    }
+    hostView.frame = NSRect(x: 0, y: 0, width: panel.frame.width, height: max(0, panel.frame.height - 56))
+    hostView.needsLayout = true
+    hostView.layoutSubtreeIfNeeded()
+    CATransaction.flush()
+    let cold0Ms = (CFAbsoluteTimeGetCurrent() - coldT0) * 1000.0
+    try propCheck(!model.hits.isEmpty, "Expected hits for cold warm-up query")
+    await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+        pendingSearchContinuation = cont
+        model.setQuery("SummaryReport")
+    }
+    hostView.frame = NSRect(x: 0, y: 0, width: panel.frame.width, height: max(0, panel.frame.height - 56))
+    hostView.needsLayout = true
+    hostView.layoutSubtreeIfNeeded()
+    CATransaction.flush()
+    try await Task.sleep(for: .milliseconds(30))
+
+    var searchSamplesMs: [Double] = []
+    var layoutSamplesMs: [Double] = []
+    var totalSamplesMs: [Double] = []
+    for iter in 0..<20 {
+        let q = queries[iter % queries.count]
+        let t0 = CFAbsoluteTimeGetCurrent()
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            pendingSearchContinuation = cont
+            model.setQuery(q)
+        }
+        let t1 = CFAbsoluteTimeGetCurrent()
+        try propCheck(!model.hits.isEmpty, "Expected hits for query '\(q)'")
+        hostView.frame = NSRect(x: 0, y: 0, width: panel.frame.width, height: max(0, panel.frame.height - 56))
+        hostView.needsLayout = true
+        hostView.layoutSubtreeIfNeeded()
+        CATransaction.flush()
+        let t2 = CFAbsoluteTimeGetCurrent()
+        searchSamplesMs.append((t1 - t0) * 1000.0)
+        layoutSamplesMs.append((t2 - t1) * 1000.0)
+        totalSamplesMs.append((t2 - t0) * 1000.0)
+    }
+
+    // Verify cached disambiguatedParents matches canonical static computation.
+    let fileHits = model.visibleResults.compactMap { row -> SearchHit? in
+        if case .file(let hit) = row { return hit }
+        return nil
+    }
+    try propCheck(!fileHits.isEmpty, "Expected non-empty indexed fileHits")
+    try propCheck(model.disambiguatedParents == SearchWindow.disambiguatedParentMap(for: fileHits),
+                  "Cached Launcher.disambiguatedParents must match SearchWindow.disambiguatedParentMap(for:)")
+
+    // Exercise pointer movement events & rapid selection churn across row bounds (strictly inside offscreen window).
+    for step in 0..<16 {
+        model.moveSelection(step % 2 == 0 ? 1 : -1)
+        let y = CGFloat(40 + (step % 8) * 44)
+        if let moveEvent = NSEvent.mouseEvent(
+            with: .mouseMoved,
+            location: NSPoint(x: 200, y: min(max(10, y), max(10, hostView.frame.height - 10))),
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: panel.windowNumber,
+            context: nil,
+            eventNumber: step,
+            clickCount: 0,
+            pressure: 0
+        ) {
+            panel.sendEvent(moveEvent)
+        }
+        try await Task.sleep(for: .milliseconds(2))
+    }
+
+    // Verify main thread settles cleanly with near-zero CPU (no EventBindingManager hover/layout spin loop).
+    let cpuBefore = hoverLoopTestThreadCPUMs()
+    try await Task.sleep(for: .milliseconds(250))
+    let cpuAfter = hoverLoopTestThreadCPUMs()
+    let settleCPUMs = cpuAfter - cpuBefore
+    let totalP95 = hoverLoopPercentile(totalSamplesMs, 0.95)
+
+    // Verify deferred source refresh gating on setSearchPresented.
+    model.setSearchPresented(false)
+    model.setSearchPresented(true, deferSourceRefresh: true)
+    try propCheck(model.isSearchPresented, "setSearchPresented(true, deferSourceRefresh: true) must mark model presented")
+    model.refreshSourcesAfterShow()
+
+    print(String(format: "  [perf] present=%.2fms resize=%.2fms dismiss=%.2fms cold0=%.2fms search(p50=%.2fms p95=%.2fms) layout(p50=%.2fms p95=%.2fms) searchToRender(p50=%.2fms p95=%.2fms max=%.2fms) settle250msCPU=%.2fms aiCache=%.3fms hits=%d",
+                 presentMs, resizeMs, dismissMs,
+                 cold0Ms,
+                 hoverLoopPercentile(searchSamplesMs, 0.50),
+                 hoverLoopPercentile(searchSamplesMs, 0.95),
+                 hoverLoopPercentile(layoutSamplesMs, 0.50),
+                 hoverLoopPercentile(layoutSamplesMs, 0.95),
+                 hoverLoopPercentile(totalSamplesMs, 0.50),
+                 totalP95,
+                 totalSamplesMs.max() ?? 0,
+                 settleCPUMs,
+                 cacheMs,
+                 fileHits.count))
+    try propCheck(totalP95 < 250.0,
+                  "searchToRender p95 regressed severely (\(String(format: "%.2f", totalP95)) ms)")
+    #if !LUMEN_SWIFT_UNOPTIMIZED
+    try propCheck(totalP95 < 15.0,
+                  "Optimized searchToRender p95 exceeded 15ms target (\(String(format: "%.2f", totalP95)) ms)")
+    #endif
+    try propCheck(settleCPUMs < 100.0,
+                  "Main thread CPU spiked during 250ms post-hover settle window (\(String(format: "%.2f", settleCPUMs)) ms) — possible SwiftUI layout loop")
+}
+
 // MARK: - Entry Point
 
 @main
@@ -4278,6 +4659,9 @@ struct SwiftPropertyRunner {
         }
         try runSuite("Issue #94 Double-Tap Modifier HotKey Codable, Rust C FFI & Lifecycle") {
             try testDoubleTapModifierHotKeyAndFFI()
+        }
+        try await runAsyncSuite("macOS P0 Hover/Layout Loop Fix, Instant Wake & Search-to-Render Invariants") {
+            try await testMacOSHoverLoopFixAndWakeRenderPerf()
         }
 
         print("ALL SWIFT PROPERTY SUITES PASSED: suites=\(gSuitesPassed) assertions=\(gChecksPassed)")

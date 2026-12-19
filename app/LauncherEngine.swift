@@ -476,7 +476,8 @@ final class LauncherEngine {
     }
 
     init(executable: URL, database: URL, syntheticRoot: URL? = nil, gemmaHome: URL? = nil,
-         requestTimeout: Duration = .seconds(20), supportsStreamingBatches: Bool? = nil) {
+         requestTimeout: Duration = .seconds(20), supportsStreamingBatches: Bool? = nil,
+         useCoreLibrary: Bool? = nil) {
         self.executable = executable
         self.database = database
         self.root = syntheticRoot
@@ -485,9 +486,10 @@ final class LauncherEngine {
         let resources = Bundle.main.resourceURL ?? Bundle.main.bundleURL.appendingPathComponent("Contents/Resources")
         let bundled = resources.appendingPathComponent("lumen")
         let isBundled = executable.standardizedFileURL.path == bundled.standardizedFileURL.path
-        self.usesCoreLibrary = isBundled
+        let useCore = useCoreLibrary ?? isBundled
+        self.usesCoreLibrary = useCore
         self.supportsStreamingBatches = supportsStreamingBatches ?? (isBundled && Self.streamIndexingEnabled)
-        self.core = isBundled ? CoreSearchConnection(database: database, root: syntheticRoot) : nil
+        self.core = useCore ? CoreSearchConnection(database: database, root: syntheticRoot) : nil
     }
 
     var hasDatabase: Bool {
@@ -1789,7 +1791,7 @@ final class CoreSearchConnection {
     var isBusy: Bool { nameLane.isBusy || textLane.isBusy }
 
     init(database: URL, root: URL?) {
-        nameLane = CoreSearchLane(label: "lumen.core.name", database: database, root: root, withNameIndex: true)
+        nameLane = CoreSearchLane(label: "lumen.core.name", database: database, root: root, withNameIndex: true, qos: .userInteractive)
         textLane = CoreSearchLane(label: "lumen.core.text", database: database, root: root, withNameIndex: false)
         statusLane = CoreSearchLane(label: "lumen.core.status", database: database, root: root, withNameIndex: false, qos: .utility)
     }

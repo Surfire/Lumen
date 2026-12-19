@@ -133,15 +133,20 @@ fn parse_system_drive_letter(value: Option<&str>) -> u8 {
     b'C'
 }
 
+#[cfg(test)]
 fn is_system_drive_with_env(drive: u8, system_drive_env: Option<&str>) -> bool {
     drive.is_ascii_alphabetic()
         && drive.to_ascii_uppercase() == parse_system_drive_letter(system_drive_env)
 }
 
-fn system_drive_env() -> Option<String> {
-    std::env::var_os("SystemDrive")
-        .or_else(|| std::env::var_os("SYSTEMDRIVE"))
-        .and_then(|v| v.into_string().ok())
+fn cached_system_drive_letter() -> u8 {
+    static SYSTEM_DRIVE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *SYSTEM_DRIVE.get_or_init(|| {
+        let env = std::env::var_os("SystemDrive")
+            .or_else(|| std::env::var_os("SYSTEMDRIVE"))
+            .and_then(|v| v.into_string().ok());
+        parse_system_drive_letter(env.as_deref())
+    })
 }
 
 fn parse_storage_bus_type(descriptor: &[u8]) -> Option<u32> {
@@ -163,6 +168,7 @@ fn is_external_bus_type(bus_type: u32) -> bool {
     )
 }
 
+#[cfg(test)]
 fn classify_fixed_drive(
     drive: u8,
     system_drive_env: Option<&str>,
@@ -229,8 +235,10 @@ fn probe_drive_bus_type(drive: u8) -> Option<u32> {
 }
 
 fn is_external_fixed_drive(drive: u8) -> bool {
-    let env = system_drive_env();
-    classify_fixed_drive(drive, env.as_deref(), probe_drive_bus_type)
+    if !drive.is_ascii_alphabetic() || drive.to_ascii_uppercase() == cached_system_drive_letter() {
+        return false;
+    }
+    probe_drive_bus_type(drive).is_some_and(is_external_bus_type)
 }
 
 fn drive_letter_from_wide(root_w: &[u16]) -> Option<u8> {

@@ -61,8 +61,8 @@ impl HostCore {
                 self.dismiss_transient_state();
                 vec![
                     HostEffect::HideFloatingPreview,
-                    HostEffect::HidePanel,
                     self.state_update_effect(),
+                    HostEffect::HidePanel,
                 ]
             }
             UiToHost::DismissCard => {

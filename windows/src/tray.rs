@@ -35,6 +35,8 @@ pub struct TrayController {
     owned_icon_raw: Option<isize>,
     #[cfg(windows)]
     installed: bool,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    last_tooltip: std::cell::RefCell<String>,
 }
 
 impl TrayController {
@@ -84,12 +86,24 @@ impl TrayController {
         self.hwnd_raw = Some(hwnd.0 as isize);
         self.owned_icon_raw = owned_icon_raw;
         self.installed = true;
+        *self.last_tooltip.borrow_mut() = "Lumen".to_string();
         Ok(())
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn should_update_tooltip(&self, tooltip: &str) -> bool {
+        let mut last = self.last_tooltip.borrow_mut();
+        if last.as_str() == tooltip {
+            return false;
+        }
+        last.clear();
+        last.push_str(tooltip);
+        true
     }
 
     #[cfg(windows)]
     pub fn update_tooltip(&self, tooltip: &str) {
-        if !self.installed {
+        if !self.installed || !self.should_update_tooltip(tooltip) {
             return;
         }
         let Some(hwnd) = self.hwnd() else {
@@ -310,6 +324,7 @@ impl TrayController {
         }
         self.installed = false;
         self.hwnd_raw = None;
+        self.last_tooltip.borrow_mut().clear();
     }
 
     #[cfg(windows)]
@@ -594,5 +609,14 @@ mod tests {
         let bounded = encode_utf16_fixed::<16>(&long_text);
         assert_eq!(bounded[15], 0);
         assert_eq!(bounded[14], 'A' as u16);
+    }
+
+    #[test]
+    fn tray_tooltip_deduplicates_identical_updates() {
+        let tray = TrayController::new();
+        assert!(tray.should_update_tooltip("Lumen (500000 items)"));
+        assert!(!tray.should_update_tooltip("Lumen (500000 items)"));
+        assert!(tray.should_update_tooltip("Lumen (500001 items)"));
+        assert!(!tray.should_update_tooltip("Lumen (500001 items)"));
     }
 }

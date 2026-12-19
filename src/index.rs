@@ -461,10 +461,7 @@ impl Coverage {
     }
 
     pub fn allows(&self, path: &Path) -> bool {
-        self.external.as_ref().map_or_else(
-            || !crate::external::is_external(path),
-            |boundary| boundary.allows(path),
-        ) && self.scope.allows(path)
+        self.scope.allows(path)
             && !is_index_path(path, &self.database, &self.sidecars)
             && self
                 .scope
@@ -479,6 +476,10 @@ impl Coverage {
                         .take_while(|parent| parent.starts_with(root))
                         .any(opaque_package)
                 })
+            && self.external.as_ref().map_or_else(
+                || !crate::external::is_external(path),
+                |boundary| boundary.allows(path),
+            )
     }
 }
 

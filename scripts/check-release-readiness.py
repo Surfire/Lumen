@@ -4,6 +4,7 @@
 Usage:
   python3 -B scripts/check-release-readiness.py
   python3 -B scripts/check-release-readiness.py --version 0.9.0
+  python3 -B scripts/check-release-readiness.py --version 0.9.0 --assets-dir release-assets
   python3 -B scripts/check-release-readiness.py --version 0.9.0 --post-release
 """
 
@@ -11,11 +12,13 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import importlib.util
 import json
 import os
 import pathlib
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -120,6 +123,164 @@ def check_update_signing_contract(
         errors.append(".github/workflows/release.yml must not force-push update-feed (use parented commit-tree -p without --force)")
     if "Refusing to publish unsigned update manifests" not in wf_src:
         errors.append(".github/workflows/release.yml must fail fast when LUMEN_UPDATE_SIGNING_KEY_PEM is unset on release publishes")
+
+    top_section = wf_src.split("\njobs:", 1)[0]
+    m_top_perm = re.search(r"(?ms)^permissions:\s*\n((?:[ \t]+.*\n?)*)", top_section)
+    top_perm_block = m_top_perm.group(1) if m_top_perm else ""
+    if not re.search(r"(?m)^\s*contents:\s*read\s*$", top_perm_block) or re.search(
+        r"(?m)^\s*contents:\s*write\s*$", top_perm_block
+    ):
+        errors.append(".github/workflows/release.yml top-level permissions must keep contents: read")
+
+    m_publish = re.search(r"(?ms)^  publish:\s*\n(.*)", wf_src)
+    if not m_publish:
+        errors.append(".github/workflows/release.yml is missing publish job")
+    else:
+        pub_block = m_publish.group(1)
+        pub_header = pub_block.split("\n    steps:", 1)[0]
+        expected_if = "if: ${{ github.event_name != 'workflow_dispatch' || !inputs.allow_unsigned_update_feed }}"
+        if expected_if not in pub_header:
+            errors.append(
+                ".github/workflows/release.yml publish job must guard entry with "
+                "dry-run exclusion condition"
+            )
+        m_pub_perm = re.search(r"(?ms)^    permissions:\s*\n((?:      .*\n?)*)", pub_header)
+        pub_perm_block = m_pub_perm.group(1) if m_pub_perm else ""
+        if not re.search(r"(?m)^\s*contents:\s*write\s*$", pub_perm_block):
+            errors.append(".github/workflows/release.yml publish job must declare permissions: { contents: write }")
+        if "allow_unsigned_update_feed" in pub_block.split("\n    steps:", 1)[-1]:
+            errors.append(".github/workflows/release.yml publish steps must not reference allow_unsigned_update_feed")
+        if "skipping ECDSA P-256 update manifest signing" in pub_block or "skipping update-feed branch publish" in pub_block:
+            errors.append(".github/workflows/release.yml publish job must not allow exit-0 unsigned skips")
+        verify_idx = pub_block.find("check-release-readiness.py")
+        assets_flag_idx = pub_block.find("--assets-dir")
+        gh_release_idx = pub_block.find("gh release ")
+        if verify_idx < 0 or assets_flag_idx < 0 or gh_release_idx < 0 or verify_idx > gh_release_idx:
+            errors.append(
+                ".github/workflows/release.yml publish job must run check-release-readiness.py --assets-dir "
+                "before the first gh release write"
+            )
+        elif "continue-on-error" in pub_block[max(0, verify_idx - 250) : verify_idx + 250]:
+            errors.append(
+                ".github/workflows/release.yml manifest verification step must not set continue-on-error"
+            )
+
+    return errors
+
+
+def _read_nonempty_regular_file(path: pathlib.Path, label: str) -> tuple[bytes | None, str | None]:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None, f"{label}: file missing"
+    except OSError as exc:
+        return None, f"{label}: unable to stat file: {exc}"
+    if not stat.S_ISREG(st.st_mode):
+        return None, f"{label}: must be a regular file (not a symlink or directory)"
+    if st.st_size <= 0:
+        return None, f"{label}: file is empty"
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as exc:
+        return None, f"{label}: unable to open regular file: {exc}"
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            return None, f"{label}: must be a regular file"
+        if fst.st_size <= 0:
+            return None, f"{label}: file is empty"
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            data = fh.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if not data:
+        return None, f"{label}: file is empty"
+    return data, None
+
+
+def check_release_assets_dir(
+    assets_dir: pathlib.Path,
+    version: str,
+    *,
+    pubkey_pem: str | None = None,
+) -> list[str]:
+    errors: list[str] = []
+    if not assets_dir.is_dir():
+        return [f"assets-dir does not exist or is not a directory: {assets_dir}"]
+
+    feed_mod = load_publish_feed_module()
+    effective_pubkey = feed_mod.CONTRACT_SPKI_PEM if pubkey_pem is None else pubkey_pem
+    required_files: list[str] = []
+    disk_bytes: dict[str, bytes] = {}
+
+    for manifest_name in ("lumen-update.json", "lumen-update-windows.json"):
+        sig_name = f"{manifest_name}.sig"
+        required_files.extend([manifest_name, sig_name])
+
+        manifest_bytes, m_err = _read_nonempty_regular_file(assets_dir / manifest_name, f"assets/{manifest_name}")
+        if m_err:
+            errors.append(m_err)
+        elif manifest_bytes is not None:
+            disk_bytes[manifest_name] = manifest_bytes
+
+        sig_bytes, s_err = _read_nonempty_regular_file(assets_dir / sig_name, f"assets/{sig_name}")
+        sig_text: str | None = None
+        if s_err:
+            errors.append(s_err)
+        elif sig_bytes is not None:
+            disk_bytes[sig_name] = sig_bytes
+            try:
+                sig_text = sig_bytes.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                errors.append(f"assets/{sig_name}: detached .sig is not valid UTF-8: {exc}")
+
+        if manifest_bytes is not None and sig_text is not None:
+            errors.extend(
+                verify_signed_manifest_pair(
+                    f"assets/{manifest_name}",
+                    manifest_bytes,
+                    sig_text,
+                    effective_pubkey,
+                    expected_version=version,
+                )
+            )
+
+    sums_bytes, sums_err = _read_nonempty_regular_file(assets_dir / "SHA256SUMS.txt", "assets/SHA256SUMS.txt")
+    if sums_err:
+        errors.append(sums_err)
+        return errors
+    assert sums_bytes is not None
+    try:
+        sums_text = sums_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        errors.append(f"assets/SHA256SUMS.txt: file is not valid UTF-8: {exc}")
+        return errors
+
+    sha_map: dict[str, str] = {}
+    for line_no, line in enumerate(sums_text.splitlines(), 1):
+        match = re.fullmatch(r"([0-9a-fA-F]{64})  (.+)", line)
+        if not match:
+            errors.append(f"assets/SHA256SUMS.txt:{line_no}: malformed checksum line")
+            continue
+        digest, fname = match.group(1).lower(), match.group(2)
+        if fname in sha_map:
+            errors.append(f"assets/SHA256SUMS.txt:{line_no}: duplicate entry for '{fname}'")
+            continue
+        sha_map[fname] = digest
+
+    for fname in required_files:
+        recorded = sha_map.get(fname)
+        if recorded is None:
+            errors.append(f"assets/SHA256SUMS.txt: missing required entry for '{fname}'")
+        elif fname in disk_bytes:
+            actual = hashlib.sha256(disk_bytes[fname]).hexdigest().lower()
+            if actual != recorded:
+                errors.append(
+                    f"assets/SHA256SUMS.txt: digest mismatch for '{fname}' (recorded {recorded}, actual {actual})"
+                )
 
     return errors
 
@@ -600,6 +761,10 @@ def main() -> int:
     parser.add_argument("--version", help="Expected semantic version (defaults to Cargo.toml package version)")
     parser.add_argument("--build", help="Expected numeric build number (optional)")
     parser.add_argument(
+        "--assets-dir",
+        help="Verify a local release assets directory (non-empty regular dual manifests + .sig against CONTRACT_SPKI_PEM, version match, and SHA256SUMS.txt)",
+    )
+    parser.add_argument(
         "--post-release",
         action="store_true",
         help="Also verify live GitHub Release assets, cryptographic .sig signatures, update-feed branch, Homebrew tap, Winget SHA-256, GitHub Pages, and GitHub Wiki sync",
@@ -614,12 +779,26 @@ def main() -> int:
     if args.self_test:
         return run_self_test()
 
+    if args.assets_dir and args.post_release:
+        print("ERROR: --assets-dir and --post-release cannot be used together", file=sys.stderr)
+        return 2
+
     version = args.version or parse_cargo_pkg_version("Cargo.toml")
     if not SEMVER_RE.match(version):
         print(f"ERROR: invalid semantic version '{version}'", file=sys.stderr)
         return 2
 
     mode = "prerelease" if "-" in version else "GA"
+    if args.assets_dir:
+        errors = check_release_assets_dir(pathlib.Path(args.assets_dir), version)
+        if errors:
+            print(f"FAIL: Lumen release assets check ({version}, {mode}) found {len(errors)} issue(s):", file=sys.stderr)
+            for idx, err in enumerate(errors, 1):
+                print(f"  {idx}. {err}", file=sys.stderr)
+            return 1
+        print(f"OK: Lumen release assets check passed ({version}, {mode}, assets-dir).")
+        return 0
+
     errors = check_preflight(version, args.build)
     if args.post_release:
         errors.extend(check_post_release(version))

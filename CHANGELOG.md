@@ -1,5 +1,20 @@
 # 更新记录
 
+## 0.14.0-rc.1（build 87）
+
+> Pre-release 候选版本：聚焦 Windows 启动唤醒、文件预览/快速切换体验、中文输入与拼音高亮、便携更新信任链以及 NTFS MFT 初始索引。真机 Win11 性能横评与交互复测待本 RC 发布后执行。
+
+- **Windows 空闲 WebView2 预热与 5 段唤醒计时遥测（PR #109，Windows）**：
+  - 复用 `WebViewIdleLifecycle` 与 `show_generation` 为 `--background` / `--hidden` 启动新增单次空闲预热定时器（`PREWARM_TIMER_ID`，初始 10s），结合 `GetLastInputInfo` 空闲检测、无可见窗口检查与低内存压力监听异步初始化隐藏 WebView2 控制器，零抢焦点且不触发隐藏态搜索。
+  - 完善热键抢占晋升、重复唤醒去重、失败降级重试与 60s 驻留窗口；新增零 PII 五段唤醒计时环形缓冲（`cold` / `prewarmed` / `warm` / `resumed` × `search` / `clipboard`，Rust `Instant` 与 JS `performance.now()` 时钟域分离，支持 P50/P95/P99 汇总）。
+- **Windows QuickLook 连续浏览、Open/Save 终态验证、混合 HiDPI/IME/拼音高亮与便携 ZIP 更新链（PR #110，Windows）**：
+  - **QuickLook 与 Quick Switch**：`HostCore` 新增轻量 `PreviewSession`，移除 `WM_APP_QUICKLOOK_TRIGGER` 在窗口线程同步解析 Explorer 选区，复用既有 `lumen-win-show-probe` STA 线程独立 1-slot 异步队列；支持多选快照与 `NavigateFloatingPreview` 上下键连续浏览（PDF 保留左右/翻页不冲突，连续浏览/自动预览/历史候选严格 `allow_cloud_download=false`，Space/Esc 取消渲染与水合并校验前台/owner 防抢焦点）。`DialogAdapter` 扩展 `read_current_folder()` 与 `HWND+PID` 身份校验、800ms 有界导航确认、Save 原文件名保留复读及仅在成功回执后写入 frecency 与会话 MRU（≤8）；候选严格按「置顶 → Explorer 已打开 → 会话 MRU → 安全新鲜剪贴板目录」去重（≤12 项，零剪贴板写入）。
+  - **混合 HiDPI、中文 IME 与拼音汉字高亮**：`SavedPanelPosition` 兼容旧 `{x,y}` 并升级为相对 `rcWork` 逻辑 DIP 锚点与显示标识（支持负坐标多屏跨 DPI）；统一主窗/悬浮窗/Agent/设置页的 `WM_DPICHANGED`/`WM_DISPLAYCHANGE`/`WM_MOVE` 与 `NotifyParentWindowPositionChanged`；修复 `agent.js` 中文 IME 组合态 Enter 误提交并收紧 `preview.js` 守卫；`src/pinyin.rs` 新增 `offline_pinyin_with_spans`（导出 `lumen::pinyin_key_map`）并在 `windows/src/search.rs` 回映 UTF-16 高亮区间（如 `ht → 合同`），保持字面优先与原排序。
+  - **WebView2 引导、便携 ZIP 双制品更新与 Authenticode 门禁**：安装器（全部 8 语言，静默安装不弹窗）与启动失败弹窗提供微软官方 WebView2 Evergreen 下载入口；签名清单支持可选 `portable:{url,sha256,size}`（兼容旧 setup-only 清单），按 `paths::is_portable()` 强类型分流并拒绝便携模式启动安装器；便携 ZIP 严格校验路径穿越/绝对路径/驱动器前缀/`data/` 覆盖/符号链接/展开尺寸与根 `lumen-win.exe`，保留 `data/` 与便携标记并支持失败回滚；新增 `AuthenticodeStatus` / `verify_authenticode_signature` 与发布门禁，区分 `SignedValid` / `DevUnsigned` / `Invalid`。
+- **Windows 生产 NTFS MFT 首建索引与原子 USN 检查点交接（PR #111，Windows）**：
+  - 在共享核心层导出 `MftVolumeProvider`、`WindowsInitialIndexPolicy`、`VolumeInitialScanTelemetry`、`scan_with_policy`、`watch_with_policy` 与 `index_is_complete`，将 NTFS MFT 初始索引接入生产索引与监听生命周期，提供运行时开关 `mft_enabled`、零 UAC 逐卷优雅回退、有界内存 FRN 重建及原子 USN 检查点交接。
+  - 复用既有过滤、云占位（`FILE_FLAG_OPEN_NO_RECALL`）、重解析点与目录 ACL 安全边界，并在设置页与脱敏诊断报告中展示纯本地逐卷 MFT 状态遥测（零敏感路径泄漏）。
+
 ## 0.13.1（build 86）
 
 - **macOS P0 悬停死循环修复与唤起/渲染提速（#105，macOS）**：

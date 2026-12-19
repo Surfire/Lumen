@@ -1,5 +1,24 @@
 # 更新记录
 
+## 0.13.1（build 86）
+
+- **macOS P0 悬停死循环修复与唤起/渲染提速（#105，macOS）**：
+  - 修复 `v0.13.0` 悬停搜索结果触发的 SwiftUI 布局/悬停死循环（曾导致 `11.2–11.8 GiB` 内存飙升与 `99.5%` CPU）：移除 `ResultRowChrome` / `SearchWindow` 中的 `.onHover`、`@State hovered`、`@Namespace`/`.matchedGeometryEffect` 与 `selectionSpring`，稳定 `.scrollIndicators` 并为 `SettingsHelpButton.onHover` 加保护。
+  - 面板弹出/缩放/收起改为同步直出并移除离屏 `continuousMaskLayer` 遮罩；探针与刷新延后至首帧 `CATransaction.flush()` 之后；右键菜单 AI 工具探测新增 60s TTL 缓存；`nameLane` 提升至 `.userInteractive` 并增加 ASCII 高亮快路径与 `disambiguatedParents` 缓存。
+  - `-O` 基准实测：面板弹出 `87.62 ms → 1.49 ms`（约 58×），缩放 `102.19 ms → 0.26 ms`，收起 `119.06 ms → 7.67 ms`，`searchToRender` p50/p95 `13.60/69.56 ms → 8.16/12.85 ms`（`aiCache = 0.000 ms`）。
+- **Windows WebView2 空闲内存与稳态 CPU 大幅下降（#103，Windows）**：
+  - 精简 `CoreWebView2EnvironmentOptions` 参数并收紧 `ICoreWebView2Settings4/5/6/8`，关闭未使用的后台渲染器、缓存、组件更新、同步、扩展与防跟踪子系统。
+  - 新增纯 Rust `WebViewIdleLifecycle` 状态机（8s 空闲延迟、隐藏期 IPC 抑制、带唤醒竞态保护的异步 `TrySuspend` 有界重试、自动释放隐藏设置窗/悬浮预览/空闲 Agent 窗并执行单次工作集回收）。
+  - 调整 `ClosePanel` 副作用顺序（先 `StateUpdate` 后 `HidePanel`），用 Win32 单次 `SetTimer` 替代轮询线程，托盘提示去重，`Scope`/`Coverage` 先短路再判外置盘并缓存 `SystemDrive`（`OnceLock<u8>`）。实测 `SURFIRE-SERVER`（Windows 11）空闲内存较 `v0.13.0` 下降 `95.1%`（降至 `75.3 MiB`），稳态空闲 CPU 降至 `0.00%`。
+- **Windows OneDrive 钻取、静默失败消除与 `D:\` 索引修复（#104，P0/P1，Windows）**：
+  - **OneDrive / Cloud Files 目录遍历**：`can_descend_windows_directory` 与 `inspect_directory_for_walk` 改用 `is_disallowed_windows_reparse`，正常进入已水化的 Windows 11 OneDrive / `cldflt.sys` 目录（含已知文件夹桌面/文档/图片），同时继续拦截 NTFS 联接、符号链接、未知重解析标签与云端占位符。
+  - **消除静默吞错与草稿回滚**：`ShellRuntime` 以位标志汇总 `EngineEvent` 并将 `ReindexFailed` 显示为本地化提示；失败时保留 `scopeDirty` 与用户未保存草稿、清理 `scan_progress` 且 `resume_watcher()` 不再冲掉错误状态；本地化卷根目录校验文案并消除 `--content-root` 原始参数泄漏。
+  - **重索引按钮一致性与外置固定盘筛选**：顶部 `#index-reindex-btn` 在有未保存草稿时高亮并先应用当前草稿；主快速添加按钮过滤 `is_external` USB/SD/MMC 固定盘，引导至外置卷卡片。
+  - **`D:\` 排序权重与冷扫描可取消**：用户显式添加的非系统固定盘（如 `D:\`）及子目录提升为 `USER_AREA`（仍排除 `Program Files`/`Windows`/`$Recycle.Bin` 及未配置的 `C:\` 系统子目录），`NameIndex::refresh_scope` 同步刷新；新增 `lumen::scan_with_control` 支持 `WatchStop` 取消长耗时冷扫描。
+- **一键安全卸载本地 AI 模型（#100 / #106，macOS & Windows 双端）**：
+  - **macOS**：在设置页内置 Gemma 2 模型行（含残留/孤立运行时）新增「卸载」操作与破坏性确认弹窗（显示预估回收空间与依赖级联提示）；异步停止 helper 与语义/图像工作进程，经 `lstat` 校验归属并拒绝符号链接后清理托管目录，保留外部 `localOpenAI` 配置。
+  - **Windows**：新增 `uninstall_gemma_assets`（校验重解析点/符号链接、清除只读位、锁定文件有界重试）、`EngineHandle::begin_gemma_uninstall()` + RAII 守卫与「已安装本地模型」卡片内联二次确认，保留外部 `local_openai` 配置；补齐全部 8 套语言包 17 个 `gemma.*` 词条。
+
 ## 0.13.0（build 85）
 
 - **电池功耗治理、统一过滤策略（`scope_policy_v7`）与 Schema v6 存储/状态瘦身（macOS & Windows 双端）**：

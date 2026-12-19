@@ -45,17 +45,20 @@ Preview expanded output live in the right pane as you type:
 
 ---
 
-## 2. Private Clipboard History: `cb` / `clip`
+## 2. Private Clipboard History: `cb` / `clip` (Enhanced in `v0.13.0`)
 
 Local clipboard history is **off by default**. Turn it on under **Settings → General → Clipboard History**, pick your retention cap (macOS: `50 / 100 / 200 / 500`; Windows: `20–1000`, default `200`), or clear everything in one click.
 
-- Open with **`cb`** or **`clip`**, or filter directly with **`cb invoice`**.
-- Supports text, images, and copied file lists (Windows generates local image thumbnails for visual browsing in both the list and preview pane).
-- **Shortcuts**:
-  - `↩`: Paste / copy the selected item
-  - `Space`: Preview images or non-text items
-  - `⌘K` (macOS) / `Ctrl+K` (Windows) or `⇧↩` (macOS): Open item actions (copy, paste, save as snippet, delete); on Windows `Shift+↩` copies without pasting
-- **Privacy**: Automatically ignores concealed/transient clipboard entries from password managers.
+- **Dedicated Global Hotkey & Prefix-Free Search**: Bind a dedicated clipboard shortcut under Settings (with reverse conflict detection vs. the main hotkey; double-tap modifiers disallowed). Summoning opens an empty filter box ready for direct typing. Typing **`image`** or **`图片`** filters strictly to image clips (never mixing in files whose names contain "image"). `cb` / `clip` continue to work from the main bar.
+- **Native & Numbered Multi-Select**: Use **`Shift+↑↓`** range select, **`⌘/Ctrl+Click`** toggle select, or the **Select** button for numbered order. The right pane shows the combined multi-clip preview and hides single-item action buttons automatically.
+- **Inline Editing & Merge & Copy**: Edit text clips inline (**`⌘/Ctrl+↵`** saves; **`Esc`** cancels without closing the panel), or merge 2+ selected text clips in click order with a chosen separator (newline / blank line / space / comma).
+- **Mixed Rich Paste & Paste-and-Return**:
+  - `↩`: Paste/copy the selection; mixed text+image and multi-image selections write rich formats (macOS RTFD/HTML/plain, Windows `CF_HTML`/plain, 32 MiB image budget) without leaking internal media paths.
+  - `⌘/Ctrl+↵`: **Paste and return** to history preserving your filter and selection (macOS keeps selection and prompts manual `⌘V` if Accessibility is revoked).
+  - `Space`: Preview a single image or file clip (suppressed during multi-select without inserting a space).
+  - `⌘K` (macOS) / `Ctrl+K` (Windows) or `⇧↩` (macOS): Open item actions; on Windows `Shift+↩` copies without pasting.
+- **Delete Confirmation & Age × Type Cleanup**: Deleting prompts for confirmation (with synced "Don't ask again" toggle; Cancel preserves multi-select). Settings includes manual cleanup by age (7d / 15d / 1m / All) × type (All / Images / Text / Files) tracked by persisted `last_pasted`—always keeping pinned clips and original disk files intact.
+- **Privacy**: Automatically ignores 5 password-manager concealed/transient markers and skips remote-desktop clipboard bridges (`rdpclip.exe`, Microsoft Remote Desktop).
 
 ---
 

@@ -11,6 +11,7 @@ struct ClipboardHistoryView: View {
     @ObservedObject var clipboard: ClipboardManager
     let chinese: Bool
     let select: (Int64) -> Void
+    var onRowClick: ((Int64, Int, NSEvent.ModifierFlags) -> Void)? = nil
     let copy: () -> Void
     let openSettings: () -> Void
     /// Optional hook for opening a full-size preview of an image or file clip.
@@ -97,7 +98,7 @@ struct ClipboardHistoryView: View {
                         }
                         .padding(12)
                         .frame(width: 330)
-                    } else if let item = selection.first {
+                    } else if let item = selection.first ?? commands.selectedClipboardItem {
                         ClipboardItemPreview(item: item, commands: commands, clipboard: clipboard, chinese: chinese,
                                              select: select, copy: copy,
                                              onOpenPreview: onOpenPreview,
@@ -127,6 +128,7 @@ struct ClipboardHistoryView: View {
                 LazyVStack(spacing: 2) {
                     ForEach(commands.clipboardRows) { item in
                         let selected = commands.effectiveSelectedClipIDs.contains(item.id)
+                        let focused = commands.clipboardSelection == item.id
                         let order = commands.clipboardMultiSelect ? commands.selectionOrder(for: item.id) : nil
                         HStack(spacing: 9) {
                             if commands.clipboardMultiSelect {
@@ -169,11 +171,16 @@ struct ClipboardHistoryView: View {
                         .background(
                             (order != nil || selected)
                                 ? LumenTheme.amber.opacity(order != nil ? 0.22 : 0.17)
-                                : .clear,
+                                : ((commands.clipboardMultiSelect && focused) ? Color.primary.opacity(0.06) : .clear),
                             in: RoundedRectangle(cornerRadius: LumenTheme.cornerSM, style: .continuous)
                         )
                         .contentShape(Rectangle())
-                        .onTapGesture { clickRow(item.id) }
+                        .overlay {
+                            ClipboardRowClickView { clickCount, modifiers in
+                                clickRow(item.id, clickCount: clickCount, modifiers: modifiers)
+                            }
+                            .accessibilityHidden(true)
+                        }
                         .accessibilityElement(children: .combine)
                         .accessibilityAddTraits(selected ? .isSelected : [])
                         .accessibilityAction { select(item.id) }
@@ -238,7 +245,6 @@ struct ClipboardHistoryView: View {
 
             Button(t("删除所选", "Delete Selected"), role: .destructive) {
                 let ids = commands.effectiveSelectedClipIDs
-                commands.exitClipboardMultiSelect()
                 clipboard.requestDeletion(ids)
             }
             .buttonStyle(.bordered)
@@ -257,19 +263,43 @@ struct ClipboardHistoryView: View {
         .padding(.vertical, 7)
     }
 
-    private func clickRow(_ id: Int64) {
-        if commands.clipboardMultiSelect {
+    private func clickRow(_ id: Int64, clickCount: Int, modifiers: NSEvent.ModifierFlags) {
+        if let onRowClick {
+            onRowClick(id, clickCount, modifiers)
+        } else if commands.clipboardMultiSelect {
             commands.toggleClipboardSelected(id)
-            return
+        } else {
+            select(id)
         }
-        select(id)
-        // Select on mouseUp without waiting to see if it becomes a double click.
-        let event = NSApp.currentEvent
-        if event?.modifierFlags.intersection([.control, .command, .shift]).isEmpty == true,
-           event?.type == .leftMouseUp, event?.clickCount == 2 { copy() }
+        if !commands.clipboardMultiSelect,
+           modifiers.intersection([.control, .command, .shift]).isEmpty,
+           clickCount == 2 {
+            copy()
+        }
     }
 
     private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en, chinese: chinese) }
+}
+
+@MainActor
+private struct ClipboardRowClickView: NSViewRepresentable {
+    let onClick: (Int, NSEvent.ModifierFlags) -> Void
+
+    func makeNSView(context: Context) -> ClipboardRowClickTarget { ClipboardRowClickTarget() }
+    func updateNSView(_ view: ClipboardRowClickTarget, context: Context) { view.onClick = onClick }
+}
+
+final class ClipboardRowClickTarget: NSView {
+    var onClick: ((Int, NSEvent.ModifierFlags) -> Void)?
+
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) {}
+    override func mouseUp(with event: NSEvent) {
+        if bounds.contains(convert(event.locationInWindow, from: nil)) {
+            onClick?(event.clickCount, event.modifierFlags)
+        }
+    }
 }
 
 @MainActor

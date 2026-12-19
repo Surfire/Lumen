@@ -13,7 +13,8 @@ Bookmark this page as a compact daily cheat sheet for both **macOS** and **Windo
 ### Summon, Navigation & Window Control
 | Action | macOS | Windows | Notes |
 | :--- | :--- | :--- | :--- |
-| **Summon / Hide Lumen** | `⌥Space` (default; customizable e.g. `⌘Space`) | `Alt+Space` (default; supports standalone `Win` / `RWin`, `Ctrl+Space`, etc.) | Record any custom shortcut in Settings → General; standalone `Win` preserves all `Win+*` combos |
+| **Summon / Hide Lumen** | `⌥Space` (default; supports `⌘Space` or double-tap `Ctrl`/`Option`/`Shift`/`Cmd`) | `Alt+Space` (default; supports standalone `Win`/`RWin` or double-tap `Ctrl`/`Alt`/`Shift`/`Win`) | Customize under Settings → General; tap state machines preserve all OS chords |
+| **Direct Clipboard History (Prefix-Free)** | Dedicated clipboard hotkey (unset by default) | Dedicated clipboard hotkey (unset by default) | Opens empty filter box for direct typing; reverse conflict detection vs. main hotkey |
 | **Open Settings** | `⌘,` (customizable) | `Ctrl+,` (customizable) | Opens contextually to the relevant tab; macOS syncs menu bar key equivalent |
 | **Focus & Select Search Input** | `⌘L` (customizable) | `Ctrl+L` (customizable) | Quickly start a new query |
 | **Move Selection** | `↑` / `↓` | `↑` / `↓` | Fully IME-safe during CJK composition |
@@ -42,7 +43,7 @@ Bookmark this page as a compact daily cheat sheet for both **macOS** and **Windo
 | **Strip Attached Context Banner** | `⌘⇧⌫` | `Ctrl+Shift+Backspace` | Preserves typed text; suppresses that clipboard copy from resurrecting |
 | **Copy File Name** | `⌘⇧C` | `Ctrl+Shift+C` | Copies selected item filename |
 | **Copy Full Path** | `⌘⌥C` | `Ctrl+Alt+C` | Copies selected item path |
-| **Clipboard / Snippet Alternate** | `⇧↩` (opens actions in `cb`) | `Shift+↩` (copy clipboard/snippet without pasting) | Fast reuse without auto-paste |
+| **Clipboard / Snippet Actions** | `⇧↩` (actions menu in `cb`); `Shift+↑↓`/`⌘+Click` multi-select; `⌘/Ctrl+↩` paste & return; `⌫` delete confirm | `Shift+↩` (copy without paste); `Shift+↑↓`/`Ctrl+Click` multi-select; `Ctrl+↩` paste & return; `Delete` confirm | Supports inline edit, custom-separator merge, mixed RTFD/`CF_HTML` paste & age×type cleanup |
 
 ---
 
@@ -69,27 +70,27 @@ Bookmark this page as a compact daily cheat sheet for both **macOS** and **Windo
 
 ---
 
-## 3. macOS vs. Windows Feature Parity (v0.12.1)
+## 3. macOS vs. Windows Feature Parity (v0.13.0)
 
-| Feature | macOS (`v0.12.1`) | Windows (`v0.12.1`) |
+| Feature | macOS (`v0.13.0`) | Windows (`v0.13.0`) |
 | :--- | :--- | :--- |
 | Rust `mmap` cold start, O(1) recent files, 2-char CJK bigram & non-blocking wake | ✅ `<db>-names.soa` + binary FFI + unified fusion + interruptible text search | ✅ `<db>-names.soa` + unified fusion + `query_gen`/`expected_id` safety + standalone `Win`/`RWin` |
-| Personal Agent 2.0 (`ai` window, approval-first Quick Ask writes, MCP) | ✅ Native SwiftUI + MRU streaming Markdown + approval-first Quick Ask writes | ✅ Shared WebView2 + O(1) streaming Markdown + auto-surface approvals & MCP pool |
+| Personal Agent 2.0 (`ai` window, parallel sessions, approvals, MCP) | ✅ Native SwiftUI + MRU streaming Markdown + approval-first Quick Ask writes | ✅ Shared WebView2 + **parallel multi-session runs** + O(1) streaming Markdown + MCP pool |
 | Active `CoarseIvf` ANN hybrid RRF RAG & multi-file AI | ✅ `872 B/vec` shortlist + `<5ms` 1..=5 file pre-assembly + `⌘1`–`⌘4` | ✅ `872 B/vec` shortlist + `Ctrl/Shift+Click`/`Ctrl+Shift+A` + `Ctrl+1`–`4` |
 | 3-step first-run onboarding, micro-motion & native surfaces | ✅ `LumenTheme`/`LumenMotion` + `960pt` 40/60 glass preview | ✅ `tokens.css` motion + Win11 Acrylic/Mica + 5s idle suspend |
 | Open in AI Tools (Desktop & CLI) & File Drag-Out | ✅ Lazy submenu + `.onDrag` resident file drag | ✅ Lazy submenu (`-EncodedCommand`) + OLE `DoDragDrop` |
 | Custom Web Quicklinks, Pinned Apps & Migration | ✅ Supported + preview-confirmed import | ✅ **Full parity** + cross-platform `quicklinks` bundle sync |
 | Multi-level `Tab` scope, live `s:`/`m:` autocomplete & aliases | ✅ Supported (`0.28–0.42 ms`) | ✅ Supported (`0.28–0.42 ms`) |
 | Live 8-Language UI & ECDSA P-256 Signed Mirror Updates | ✅ Live `LumenLocaleState` hot-switch + `CryptoKit.P256` + `setup-local-signing.sh` | ✅ `windows/ui/i18n.js` + Win32 CNG `BCryptVerifySignature` + 8-lang zero-UAC installer |
-| Battery-Quiet Power Mode (`0%` steady idle CPU) | ✅ Zero-polling `PowerStateMonitor` (~265× lower idle CPU) | ✅ `WM_POWERBROADCAST` + `EcoQoS` (`0%` steady idle) |
+| Battery-First Power Mode & Schema v6 | ✅ `PowerPolicy` + E-core QoS + external `content_fts` + O(1) coverage (`0%` steady) | ✅ `PowerPolicy` + `EcoQoS` + external `content_fts` + O(1) coverage (`0%` steady) |
 | Inline (`⌘Y`/`Ctrl+Y`) & Floating previews | ✅ `960pt` jitter-free glass split + shared `lumen_preview_*` / PDFKit | ✅ Sandboxed WebView2 + async MTA PDF rasterization + LRU + zero-copy media |
 | File Explorer Spacebar QuickLook | Native macOS feature | ✅ **Windows-exclusive** (incl. Win11 tabs & RDP support) |
 | Open/Save Dialog Quick Switch | ✅ Supported (incl. sandboxed sheets) | ✅ Supported (`IFileDialog` / `#32770` + Win11 tabs) |
 | Selection Pass-Through (incl. Electron/AGY), 60s clipboard & replace | ✅ Dual AX wake + `SystemWide` + deep BFS + `⌘↩` replace | ✅ UIA 64-hop + `FindAll` nested WebView docs + `Ctrl+↩` replace |
 | Dedicated Permanent Snippets (`{{date}}`, `{{clipboard}}`) | ✅ Supported | ✅ Supported |
-| Private Clipboard History (`cb`, off by default) | ✅ Opt-in default off | ✅ Opt-in default off + lossless upgrade banner + async writer |
+| Private Clipboard History (`cb`, off by default, v0.13.0 enhanced) | ✅ Direct hotkey + multi-select + inline edit/merge + RTFD/HTML paste + `⌘↵` return + confirm/cleanup | ✅ Direct hotkey + multi-select + inline edit/merge + `CF_HTML` paste + `Ctrl+↵` return + confirm/cleanup |
 | Adaptive Window Tiling `win` & custom ratios | ✅ Supported | ✅ Supported (per-monitor DPI + UIPI-safe skip) |
-| `tr` / Built-In Gemma 2 & local `oMLX`/`Ollama` | ✅ Metal GPU + thermal pacing + region-aware mirror | ✅ Vulkan GPU / CPU AVX2 + hardware advice + offline import |
+| `tr` / Gemma 2 & `oMLX`/`Ollama` / opt-in LAN HTTP | ✅ Metal GPU + thermal pacing + opt-in LAN HTTP (`#93`) | ✅ Vulkan GPU / CPU AVX2 + opt-in LAN HTTP (`#93`) |
 | Local Offline Image OCR | ✅ Apple Vision OCR (persistent `--batch` pool) | ✅ WinRT `Windows.Media.Ocr` |
 | Multi-Browser Bookmarks | Chrome / Canary / Edge / Brave / Arc / Vivaldi / Dia / **Safari** | Chrome / Canary / Edge / Brave / Arc / Vivaldi / **Firefox** |
 | Local Executable Scripts (`@lumen.*`) | ✅ Any executable script | ✅ `.ps1` / `.cmd` / `.bat` |

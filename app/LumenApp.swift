@@ -408,10 +408,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             clipboard: clipboard,
             selectClipboard: { [weak self] id in
                 self?.panel.browsing = true
-                let flags = NSApp.currentEvent?.modifierFlags ?? []
-                self?.commands.chooseClipboard(id, toggle: !flags.isDisjoint(with: [.control, .command]),
-                                               extend: flags.contains(.shift))
+                self?.commands.chooseClipboard(id)
                 self?.focusSearch()
+            },
+            onClipboardRowClick: { [weak self] id, _, flags in
+                guard let self else { return }
+                self.panel.browsing = true
+                let extend = flags.contains(.shift)
+                let toggle = self.commands.clipboardMultiSelect || !flags.isDisjoint(with: [.control, .command])
+                self.commands.chooseClipboard(id, toggle: toggle, extend: extend)
+                self.focusSearch()
             },
             previewClipboard: { [weak self] item in
                 self?.previewClipboardItem(item)
@@ -671,6 +677,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             }
             clipboard.onPollingActiveChanged = { [weak self] active in
                 self?.selectionContextBridge.setExternalPollingActive(active)
+            }
+        }
+        clipboard.onDeletionConfirmed = { [weak self] _ in
+            if self?.commands.clipboardMultiSelect == true {
+                self?.commands.exitClipboardMultiSelect()
             }
         }
         clipboard.start()
@@ -1818,7 +1829,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 focusSearch()
                 return
             }
-            if commands.clipboardMultiSelect {
+            if commands.clipboardMultiSelect || commands.clipboardSelectedIDs.count > 1 {
                 commands.exitClipboardMultiSelect()
                 return
             }
@@ -1945,7 +1956,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         guard target.isActive, searchPresentationGeneration == generation,
               targetPasteboard.changeCount == change else { return false }
         let sent = Self.postPaste(to: pid)
-        await Task.yield()
+        try? await Task.sleep(for: .milliseconds(60))
         return sent
     }
 
@@ -1961,8 +1972,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
 
     private func deleteSelectedClips() {
+        let ids = commands.effectiveSelectedClipIDs
+        guard !ids.isEmpty else { return }
         closeLocalPreview()
-        clipboard.requestDeletion(commands.effectiveSelectedClipIDs)
+        clipboard.requestDeletion(ids)
     }
 
     private func showClipboardActions() {

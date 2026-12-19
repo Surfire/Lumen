@@ -346,19 +346,8 @@ fn tombstone_threshold_triggers_background_compaction_and_preserves_exact_visibi
 #[test]
 fn acronym_subsequence_and_myers_typo_match_and_rank_strictly_below_exact_and_prefix() {
     let cat = TempCatalog::new("fuzzy-rank");
-    let root = cat.dir.join("src");
+    let root = cat.dir.join("seed");
     fs::create_dir_all(&root).unwrap();
-    for file in [
-        "NameFast.rs",
-        "LauncherFileActions.swift",
-        "name_soa.rs",
-        "burst-coalescer.rs",
-        "document.pdf",
-        "nf.txt",
-        "README.md",
-    ] {
-        fs::write(root.join(file), "fixture").unwrap();
-    }
     let db = cat.db();
     scan(
         &db,
@@ -368,6 +357,30 @@ fn acronym_subsequence_and_myers_typo_match_and_rank_strictly_below_exact_and_pr
         },
     )
     .unwrap();
+
+    // Insert fixtures under a deterministic `/fixture/src/...` path so host
+    // `TMPDIR` random characters cannot accidentally match `nf` in `searchable_path`.
+    let writer = Connection::open(&db).unwrap();
+    for (idx, file) in [
+        "NameFast.rs",
+        "LauncherFileActions.swift",
+        "name_soa.rs",
+        "burst-coalescer.rs",
+        "document.pdf",
+        "nf.txt",
+        "README.md",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        insert_row(
+            &writer,
+            1001 + idx as i64,
+            &format!("/fixture/src/{file}"),
+            file,
+            1_700_000_000,
+        );
+    }
 
     let mut session = SearchSession::open(&db).unwrap();
     wait_ready(&mut session, "NameFast");
@@ -436,12 +449,10 @@ fn acronym_subsequence_and_myers_typo_match_and_rank_strictly_below_exact_and_pr
     );
 
     // Adding an exact/prefix `docment_exact.txt` must strictly outrank 1-edit `document.pdf`.
-    let writer = Connection::open(&db).unwrap();
-    let exact_path = format!("{}/docment_exact.txt", root.display());
     insert_row(
         &writer,
         9001,
-        &exact_path,
+        "/fixture/src/docment_exact.txt",
         "docment_exact.txt",
         1_700_000_000,
     );

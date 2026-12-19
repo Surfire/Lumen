@@ -11,7 +11,7 @@
     navBenchmarks: "Benchmarks",
     navPrivacy: "Privacy",
     navDocs: "Docs",
-    heroBadge: "v0.12.1 · macOS 14+ Universal & Windows 10/11 · MIT Open Source",
+    heroBadge: "v0.13.0 · macOS 14+ Universal & Windows 10/11 · MIT Open Source",
     benchRankBadge: "Benchmarked #1 fastest Mac file launcher →",
     heroTitle: "Zero-subscription whole-disk search, Open/Save Quick Switch & offline AI.",
     heroSubtitle: "Spotlight lags. Raycast paywalls AI. Everything skips macOS and previews. Lumen unifies them in native Rust—0.79 ms across 1.67M files, $0 forever.",
@@ -35,8 +35,9 @@
     simPresetSize: "Size Filter",
     simPresetQa: "Local RAG",
     simPresetTr: "Translate",
+    simPresetCb: "Clipboard",
     simPresetWin: "Window Tile",
-    simPlaceholder: "Type xm, s:>10mb, qa 总结, tr, or win 21…",
+    simPlaceholder: "Type xm, s:>10mb, qa 总结, tr, cb, or win 21…",
     simKeyOpen: "Open",
     simKeyPreview: "Preview",
     simKeyMove: "Select",
@@ -75,12 +76,12 @@
     privacyLead: "Anchored in OS kernel flags, private file modes, and explicit user triggers—not promises in a terms-of-service page.",
     priv1Tag: "01 · Zero Telemetry & SHA-256 Affinity",
     priv1Title: "No accounts, tracking, or query history uploads",
-    priv1Body: "Zero analytics or background telemetry. Frecency is stored locally as irreversible SHA-256 hashes—never plaintext paths. AI requests leave your machine only when you press Return on tr or ai toward an endpoint you configured.",
+    priv1Body: "Zero analytics or background telemetry. Frecency is stored locally as irreversible SHA-256 hashes—never plaintext paths. AI requests leave your machine only when you press Return on tr or ai toward an endpoint you configured (loopback-only by default; private LAN HTTP requires explicit opt-in).",
     priv2Title: "Zero silent cloud hydration",
     priv2Body: "Online-only placeholders in iCloud Drive and OneDrive (SF_DATALESS + O_NOFOLLOW_ANY on macOS; FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS on Windows) are indexed strictly by metadata without triggering downloads.",
     priv3Tag: "03 · Password Hard-Abort · Clipboard Opt-In",
     priv3Title: "Password-field abort & clipboard off by default",
-    priv3Body: "Focused password fields and 5 password-manager markers hard-abort before touching selection or clipboard. Clipboard history ships off by default on both OSes, skips remote-desktop bridges (rdpclip.exe), and isolates 60s quick-pick from disk.",
+    priv3Body: "Focused password fields and 5 password-manager markers hard-abort before touching selection or clipboard. Clipboard history ships off by default on both OSes, skips remote-desktop bridges (rdpclip.exe), enforces delete confirmation & age×type cleanup, and isolates 60s quick-pick from disk.",
     priv4Tag: "04 · ECDSA P-256 · Redacted Export",
     priv4Title: "Minimal permissions, signed updates & redacted diagnostics",
     priv4Body: "Search, previews, Snippets, Dictionary, and FX math require zero Accessibility prompts. Auto-updates verify ECDSA P-256 + SHA-256 envelopes against rollback, and v0.12.1+ adds 1-click redacted diagnostic export stripping usernames, tokens, and paths.",
@@ -90,14 +91,14 @@
     wf1Body: "Fuses filenames, pinyin/initials, camelCase, typos, CJK bigrams, and semantic vectors via RRF. Preview Markdown, Word/RTF, multi-sheet Excel, code, and amber-highlighted PDFs via ⌘Y / Ctrl+Y or Space.",
     wf2Title: "Quick Switch & Tab Breadcrumbs",
     wf2Body: "Pin active Finder/Explorer folders or jump across disk inside Open/Save panels without wiping your filename. Press Tab on any directory for space-safe drilling or ⌘K / Ctrl+K for AI tools, Terminal, and Admin launch.",
-    wf3Title: "Single-Key Win & Custom Keybindings",
-    wf3Body: "Bind single-tap Win / RWin wake on Windows without breaking Win+E/D/Shift+S, and customize panel action shortcuts (v0.12.1+) with live conflict detection and one-click reset.",
-    wf4Title: "Selection Pass-Through & Snippets",
-    wf4Body: "Grab selected text or up to 32 files across native apps, browsers, and Electron/VS Code. Type tr + ⌘↵ / Ctrl+↵ to replace in place; keep {{date}} / {{clipboard}} templates in permanent Snippets.",
-    wf5Title: "Personal Agent 2.0 & Offline RAG",
-    wf5Body: "Inline ai / qa answers cite clickable [1] file.pdf · P.12 pages; file edits stop at interactive approval diffs with Auto Safe backups. Supports 1-click Gemma 2, local oMLX/Ollama, MEMORY.md, SKILL.md, and Rust MCP.",
-    wf6Title: "1-Click Migration, Tiling & 8 Languages",
-    wf6Body: "Preview-import Alfred (.alfredsnippets / Web Searches) and Raycast Snippets/Quicklinks/Scripts without copying secrets; tile windows (win 21), convert currencies offline ($100 to cny), and switch across 8 UI languages.",
+    wf3Title: "Double-Tap Modifiers, Win Key & Custom Shortcuts",
+    wf3Body: "Bind double-tap Ctrl/Option/Shift/Cmd (macOS) or Ctrl/Alt/Shift/Win (Windows) via a shared pure-Rust state machine, single-tap Win / RWin wake, and full custom panel shortcuts with live conflict detection and one-click reset.",
+    wf4Title: "Selection, Snippets & Rich Clipboard",
+    wf4Body: "Grab selected text or up to 32 files (tr + ⌘↵ / Ctrl+↵ replace in place); keep {{date}} / {{clipboard}} templates in Snippets. Enhanced clipboard adds a dedicated hotkey with prefix-free search, Shift/⌘/Ctrl & numbered multi-select, inline edit/merge, mixed RTFD/CF_HTML paste, and ⌘/Ctrl+↵ paste-and-return.",
+    wf5Title: "Personal Agent 2.0, Parallel Runs & LAN AI",
+    wf5Body: "Inline ai / qa answers cite clickable [1] file.pdf · P.12 pages with diff approval cards and Auto Safe backups. Windows now runs parallel multi-session Agent tasks. Supports Gemma 2, oMLX/Ollama, opt-in LAN HTTP (192.168.x.x / *.local), MEMORY.md, SKILL.md, and Rust MCP.",
+    wf6Title: "Battery-First Schema v6, Migration & 8 Languages",
+    wf6Body: "PowerPolicy + E-core / EcoQoS defers heavy embedding on battery while Schema v6 external-content FTS5 & scope_policy_v7 cut duplicate text storage with O(1) coverage. Includes Alfred/Raycast import, win 21 tiling, offline FX math, and 8 UI languages.",
     compareTitle: "Honest comparison & coexistence",
     compareLead: "Keep Raycast or Alfred on ⌘Space for SaaS extensions and run Lumen on ⌥Space (or single-tap Win on Windows).",
     cmpColCap: "Capability",
@@ -123,8 +124,11 @@
     cmpLumQs: "Built-in",
     cmpNo: "No",
     cmpEvQs: "Via Listary/3rd-party",
-    cmpRowAi: "Offline Local AI & PDF RAG",
-    cmpLumAi: "Built-in (Gemma 2 / Ollama)",
+    cmpRowAi: "Offline Local / LAN AI & PDF RAG",
+    cmpLumAi: "Built-in (Gemma 2 / Ollama / LAN)",
+    cmpRowClip: "Rich Multi-Select Clipboard",
+    cmpLumClip: "Built-in (Opt-in · RTFD/CF_HTML)",
+    cmpRayClip: "Basic / Pro history",
     cmpSpotAi: "Cloud/OS-tied",
     cmpRayAi: "Paid subscription / BYOK",
     cmpAlfAi: "Workflows only",
@@ -158,10 +162,10 @@
     faq4A: "Never. Lumen checks OS kernel attributes before touching content: SF_DATALESS + O_NOFOLLOW_ANY on macOS and FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS / RECALL_ON_OPEN on Windows. Online-only placeholders stay metadata-only unless you explicitly open or fetch them.",
     faq5Q: "Does Lumen work on Intel Macs?",
     faq5A: "Yes, starting in v0.12.1+. Release builds ship Universal arm64 + x86_64 binaries (Apple Silicon primary, Intel x86_64 CI-verified community support) with CPU/Accelerate fallback for local Gemma 2 inference and OCR.",
-    surfireTag: "Also from Surfire · MIT Open Source",
-    surfireDesc: "Open-source (MIT) non-blackout 120Hz second display & zero-VPN remote desktop across macOS, Windows & Android (including a native Desktop Viewer), with adaptive HiDPI virtual displays, Chinese IME Unicode bridge, biometric unlock, and QUIC/iroh P2P + USB-C transport.",
+    surfireTag: "Also from Surfire · AGPL-3.0 + MIT Protocol",
+    surfireDesc: "Open-source (AGPL-3.0 + MIT Protocol) non-blackout 120Hz second display & zero-VPN remote desktop across macOS, Windows & Android (including a native Desktop Viewer), with adaptive HiDPI virtual displays, Chinese IME Unicode bridge, biometric unlock, and QUIC/iroh P2P + USB-C transport.",
     surfireBtn: "Explore Vela on GitHub ↗",
-    footerBrand: "Lumen v0.12.1 · MIT License · Zero Telemetry",
+    footerBrand: "Lumen v0.13.0 · MIT License · Zero Telemetry",
     footReleases: "Releases",
     footWiki: "Wiki Docs",
     footDiscussions: "Discussions",
@@ -180,7 +184,7 @@
     navBenchmarks: "实测",
     navPrivacy: "隐私",
     navDocs: "文档",
-    heroBadge: "v0.12.1 · macOS 14+ 通用版 & Windows 10/11 · MIT 开源",
+    heroBadge: "v0.13.0 · macOS 14+ 通用版 & Windows 10/11 · MIT 开源",
     benchRankBadge: "实测 Mac 文件启动器第一 →",
     heroTitle: "零订阅全盘毫秒搜、文件弹窗秒切与离线本地 AI。",
     heroSubtitle: "Spotlight 漏搜卡顿，Raycast 将 AI 锁进订阅，Everything 缺少 macOS 与预览。Lumen 用原生 Rust 一次打通——167 万文件 0.79 ms，永久 $0。",
@@ -204,8 +208,9 @@
     simPresetSize: "大小过滤",
     simPresetQa: "本地 RAG",
     simPresetTr: "划词翻译",
+    simPresetCb: "剪贴板多选",
     simPresetWin: "窗口分屏",
-    simPlaceholder: "输入 xm、s:>10mb、qa 总结、tr 或 win 21…",
+    simPlaceholder: "输入 xm、s:>10mb、qa 总结、tr、cb 或 win 21…",
     simKeyOpen: "打开",
     simKeyPreview: "预览",
     simKeyMove: "切换",
@@ -244,12 +249,12 @@
     privacyLead: "直接锚定在系统内核属性、私有目录权限与显式用户触发上，而非一纸空文。",
     priv1Tag: "01 · 零遥测与 SHA-256 偏好哈希",
     priv1Title: "无账号、无埋点、不上传搜索记录",
-    priv1Body: "没有任何分析遥测；常用偏好仅以不可逆 SHA-256 哈希保存于本地；AI 请求仅在你主动回车提交 tr 或 ai 时发往你指定的端点。",
+    priv1Body: "没有任何分析遥测；常用偏好仅以不可逆 SHA-256 哈希保存于本地；AI 请求仅在你主动回车提交 tr 或 ai 时发往你指定的端点（默认仅限本机回环，局域网/私网 HTTP 需显式开启）。",
     priv2Title: "云盘占位文件零静默下载",
     priv2Body: "对 iCloud Drive 与 OneDrive 中的仅在线占位文件（macOS SF_DATALESS + O_NOFOLLOW_ANY；Windows FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS）严格仅索引元数据，绝不触发拉取。",
     priv3Tag: "03 · 密码框硬中止 · 剪贴板默认关闭",
     priv3Title: "敏感焦点立即退避，剪贴板历史默认关闭",
-    priv3Body: "焦点命中密码框或 5 类密码管理器标记时立即硬中止。双端剪贴板历史默认关闭、跳过远程桌面剪贴板桥（rdpclip.exe），并将 60 秒临时速选与落盘隔离。",
+    priv3Body: "焦点命中密码框或 5 类密码管理器标记时立即硬中止。双端剪贴板历史默认关闭、跳过远程桌面剪贴板桥（rdpclip.exe），支持删除确认与按时间×类型清理，并将 60 秒临时速选与落盘隔离。",
     priv4Tag: "04 · ECDSA P-256 验签 · 一键脱敏导出",
     priv4Title: "最小权限、防回滚更新与一键脱敏诊断",
     priv4Body: "搜索、预览、短语、词典与汇率无需辅助功能授权；自动更新校验 ECDSA P-256 + SHA-256 与版本号防回滚；v0.12.1+ 支持一键导出自动剥离用户名/Token/路径的诊断报告。",
@@ -259,14 +264,14 @@
     wf1Body: "通过 RRF 融合文件名、全拼/首字母、驼峰、容错、中文双字与语义向量。按 ⌘Y / Ctrl+Y 或空格秒看 Markdown、Word/RTF、多表 Excel、代码与高亮 PDF。",
     wf2Title: "弹窗 Quick Switch 与 Tab 面包屑",
     wf2Body: "在打开/保存弹窗内直接切换访达/资源管理器路径并完整保留文件名。选中文件夹按 Tab 稳定下钻，或按 ⌘K / Ctrl+K 直达 AI 工具、终端与管理员启动。",
-    wf3Title: "单键 Win 唤醒与全自定义面板快捷键",
-    wf3Body: "支持 Windows 单键 Win / RWin 唤醒而不影响 Win+E/D/Shift+S，并支持自定义面板动作快捷键（v0.12.1+）与实时冲突检测/一键恢复默认。",
-    wf4Title: "划词直通与永久短语库",
-    wf4Body: "跨原生应用、浏览器与 Electron / VS Code 抓取选中文字或最多 32 个文件，输入 tr + ⌘↵ / Ctrl+↵ 原位替换；常用 {{date}} / {{clipboard}} 模板独立永久保存。",
-    wf5Title: "Personal Agent 2.0 与离线本地 RAG",
-    wf5Body: "行内 ai / qa 附带可点击 [1] file.pdf · P.12 跳页引用；涉及改写文件先经交互式 Diff 审批（带 Auto Safe 自动备份）。支持一键部署 Gemma 2、本机 oMLX/Ollama、MEMORY.md、SKILL.md 与 Rust MCP。",
-    wf6Title: "一键搬家、智能分屏与 8 语原生界面",
-    wf6Body: "从 Alfred 与 Raycast 预览确认后一键导入短语/快链/脚本且不复制凭据；支持横竖屏自适应分屏（win 21）、离线汇率换算与 8 国语言切换。",
+    wf3Title: "双击修饰键唤醒、单键 Win 与全自定义快捷键",
+    wf3Body: "共享纯 Rust 状态机支持 macOS 双击 Ctrl/Option/Shift/Cmd、Windows 双击 Ctrl/Alt/Shift/Win 与单键 Win / RWin 唤醒，以及全量面板快捷键自定义、实时冲突检测与一键恢复默认。",
+    wf4Title: "划词直通、永久短语与剪贴板增强",
+    wf4Body: "跨应用抓取选区或最多 32 个文件（tr + ⌘↵ / Ctrl+↵ 原位替换），永久保存 {{date}} / {{clipboard}} 短语。剪贴板新增独立热键无前缀直达、Shift/⌘/Ctrl 与序号多选、行内编辑合并、图文混选富文本粘贴（RTFD/CF_HTML）与 ⌘/Ctrl+↵ 粘贴并返回。",
+    wf5Title: "Personal Agent 2.0、并行会话与可选局域网 AI",
+    wf5Body: "行内 ai / qa 附带可点击 [1] file.pdf · P.12 跳页引用与 Diff 审批卡（含 Auto Safe 备份）；Windows 新增并行多会话 Agent。支持 Gemma 2、oMLX/Ollama、可选局域网 HTTP（192.168.x.x / *.local）、MEMORY.md、SKILL.md 与 Rust MCP。",
+    wf6Title: "电池优先 Schema v6、一键搬家与 8 语界面",
+    wf6Body: "PowerPolicy + E-core / EcoQoS 在电池模式下自动延后重型向量构建，Schema v6 外置 content_fts 与 scope_policy_v7 消除双倍正文存储并提供 O(1) 覆盖率；集成 Alfred/Raycast 预览导入、win 21 分屏、离线汇率与 8 国语言切换。",
     compareTitle: "诚实对比与生态共存",
     compareLead: "完全不必舍弃 Raycast 或 Alfred——把它们留在 ⌘Space 处理 SaaS 扩展，将 Lumen 绑到 ⌥Space（或 Windows 单键 Win）。",
     cmpColCap: "能力维度",
@@ -292,8 +297,11 @@
     cmpLumQs: "原生内置",
     cmpNo: "无",
     cmpEvQs: "需借助 Listary 等第三方",
-    cmpRowAi: "离线本地 AI 与 PDF RAG",
-    cmpLumAi: "内置（Gemma 2 / Ollama）",
+    cmpRowAi: "离线本地 / 局域网 AI 与 PDF RAG",
+    cmpLumAi: "内置（Gemma 2 / Ollama / LAN）",
+    cmpRowClip: "图文多选剪贴板历史",
+    cmpLumClip: "内置（默认关闭 · RTFD/CF_HTML）",
+    cmpRayClip: "基础 / Pro 历史",
     cmpSpotAi: "绑定系统/云端",
     cmpRayAi: "付费订阅 / 自备 Key",
     cmpAlfAi: "仅依赖工作流",
@@ -327,10 +335,10 @@
     faq4A: "绝不。macOS 严格检查 SF_DATALESS + O_NOFOLLOW_ANY，Windows 检查 FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS / RECALL_ON_OPEN，仅在线占位文件只读元数据，除非你主动打开或确认预览。",
     faq5Q: "Intel 芯片的 Mac 可以使用吗？",
     faq5A: "可以，从 v0.12.1+ 起发布包提供 Universal（arm64 + x86_64）通用二进制（Apple Silicon 为主力支持，Intel x86_64 通过 CI 社区兼容测试），本地 Gemma 2 与 OCR 会自动走 CPU / Accelerate 回退。",
-    surfireTag: "Surfire 同系列 MIT 开源项目",
-    surfireDesc: "开源（MIT）不黑屏 120Hz 第二屏幕与零 VPN 远程桌面，覆盖 macOS、Windows 与 Android（含原生桌面客户端），具备自适应 HiDPI 虚拟屏、中文输入法 Unicode 桥接、生物识别解锁与 QUIC/iroh P2P + USB-C 传输。",
+    surfireTag: "Also from Surfire · AGPL-3.0 + MIT Protocol",
+    surfireDesc: "开源（AGPL-3.0 + MIT Protocol）不黑屏 120Hz 第二屏幕与零 VPN 远程桌面，覆盖 macOS、Windows 与 Android（含原生桌面客户端），具备自适应 HiDPI 虚拟屏、中文输入法 Unicode 桥接、生物识别解锁与 QUIC/iroh P2P + USB-C 传输。",
     surfireBtn: "在 GitHub 查看 Vela ↗",
-    footerBrand: "Lumen v0.12.1 · MIT 开源 · 零遥测",
+    footerBrand: "Lumen v0.13.0 · MIT 开源 · 零遥测",
     footReleases: "下载 Releases",
     footWiki: "Wiki 文档",
     footDiscussions: "社区讨论",
@@ -782,11 +790,11 @@
       keywords: "s:>10mb size 大小 视频 demo mp4 mov",
       sizeMb: 84,
       icon: "MOV",
-      title: { zh: "Lumen_v0.12_实机录屏_4K.mov", en: "Lumen_v0.12_Desktop_Capture_4K.mov" },
+      title: { zh: "Lumen_v0.13_实机录屏_4K.mov", en: "Lumen_v0.13_Desktop_Capture_4K.mov" },
       sub: { zh: "~/Movies/Releases · 84.2 MB", en: "~/Movies/Releases · 84.2 MB" },
       badge: { zh: "84.2 MB", en: "84.2 MB" },
       tag: { zh: "s:>10mb · 0.31 ms", en: "s:>10mb · 0.31 ms" },
-      previewTitle: { zh: "Lumen_v0.12_实机录屏_4K.mov", en: "Lumen_v0.12_Desktop_Capture_4K.mov" },
+      previewTitle: { zh: "Lumen_v0.13_实机录屏_4K.mov", en: "Lumen_v0.13_Desktop_Capture_4K.mov" },
       previewHtml: {
         zh: "<h4>结构化大小过滤命中</h4><p>通过 <code>s:&gt;10mb</code> 亚毫秒筛选大体积素材，支持叠加 <code>m:7d</code>（最近 7 天）与 <code>kind:video</code>。</p>",
         en: "<h4>Sub-Millisecond Size Filter</h4><p>Filtered instantly via <code>s:&gt;10mb</code>. Combine with <code>m:7d</code> (modified in 7 days) or <code>kind:video</code>.</p>"
@@ -798,11 +806,11 @@
       keywords: "s:>10mb size dmg universal installer 安装包",
       sizeMb: 28,
       icon: "DMG",
-      title: { zh: "Lumen-0.12.1-macos-universal.dmg", en: "Lumen-0.12.1-macos-universal.dmg" },
+      title: { zh: "Lumen-0.13.0-macos-universal.dmg", en: "Lumen-0.13.0-macos-universal.dmg" },
       sub: { zh: "~/Downloads · 28.4 MB", en: "~/Downloads · 28.4 MB" },
       badge: { zh: "28.4 MB", en: "28.4 MB" },
       tag: { zh: "s:>10mb · Universal", en: "s:>10mb · Universal" },
-      previewTitle: { zh: "Lumen-0.12.1-macos-universal.dmg", en: "Lumen-0.12.1-macos-universal.dmg" },
+      previewTitle: { zh: "Lumen-0.13.0-macos-universal.dmg", en: "Lumen-0.13.0-macos-universal.dmg" },
       previewHtml: {
         zh: "<h4>原生通用二进制体积</h4><p>Rust + AppKit/SwiftUI Universal 原生安装包仅 <strong>28.4 MB</strong>，Windows 安装版仅 <strong>6.37 MB</strong>。</p>",
         en: "<h4>Native Universal Footprint</h4><p>Rust + AppKit/SwiftUI Universal disk image weighs just <strong>28.4 MB</strong> (Windows setup is <strong>6.37 MB</strong>)—no bloated Electron runtime.</p>"
@@ -834,7 +842,7 @@
   function highlightText(text, query) {
     var safe = escapeHtml(text);
     var clean = query.trim();
-    if (!clean || clean.indexOf(":") !== -1 || /^(qa|tr|win)\b/i.test(clean)) return safe;
+    if (!clean || clean.indexOf(":") !== -1 || /^(qa|tr|cb|win)\b/i.test(clean)) return safe;
     var parts = clean.split(/\s+/).filter(function (p) { return p.length >= 1; });
     if (!parts.length) return safe;
     if (clean.toLowerCase() === "xm") {
@@ -898,6 +906,38 @@
               ? "<h4>原文（来自当前应用选区）</h4><p>" + escapeHtml(customText || "Zero silent cloud pulls, sub-millisecond local search.") + "</p><h4>译文</h4><p><strong>" + (customText ? "（本机模型实时翻译）" + escapeHtml(customText) : "零云端静默拉取，亚毫秒级本地全盘检索。") + "</strong></p>"
               : "<h4>Source (Active App Selection)</h4><p>" + escapeHtml(customText || "零云端静默拉取，亚毫秒级本地全盘检索。") + "</p><h4>Translation</h4><p><strong>" + (customText ? "(Local model live translation) " + escapeHtml(customText) : "Zero silent cloud pulls, sub-millisecond local whole-disk search.") + "</strong></p>",
             meta: ["↵ Copy", "⌘↵ Replace in Place", "Password-field safe"]
+          }
+        ]
+      };
+    }
+
+    if (/^cb(\s|$)/i.test(lower)) {
+      return {
+        latency: "0.18 ms local",
+        items: [
+          {
+            icon: "1",
+            title: lang === "zh" ? "Q3 架构评审要点（已多选 #1）" : "Q3 Architecture Notes (Selected #1)",
+            sub: lang === "zh" ? "独立热键无前缀直达 · 文本条目 · Shift/⌘/Ctrl 多选" : "Dedicated hotkey, prefix-free · Text · Shift/⌘/Ctrl multi-select",
+            badge: "#1 Text",
+            tag: lang === "zh" ? "多选合并 · ⌘/Ctrl+↵" : "Merge & Paste · ⌘/Ctrl+↵",
+            previewTitle: lang === "zh" ? "已选 2 项 · 图文混选富文本预览" : "2 Selected · Mixed Rich Preview",
+            previewHtml: lang === "zh"
+              ? "<h4>① 文本条目</h4><p class=\"sim-preview-excerpt\">Q3 架构评审要点：Schema v6 外置 FTS5、双击修饰键唤醒、可选局域网 HTTP。</p><h4>② 截图条目（精确筛选 <code>图片</code> / <code>image</code>）</h4><p>按 <code>Enter</code> 以 RTFD / <code>CF_HTML</code> 富文本混贴；按 <code>⌘/Ctrl+↵</code> 连续粘贴并返回保留筛选与选区。</p>"
+              : "<h4>① Text Clip</h4><p class=\"sim-preview-excerpt\">Q3 notes: Schema v6 external FTS5, double-tap modifier wake, opt-in LAN HTTP.</p><h4>② Screenshot (exact <code>image</code> / <code>图片</code> filter)</h4><p>Press <code>Enter</code> to paste mixed RTFD / <code>CF_HTML</code>; press <code>⌘/Ctrl+↵</code> to paste and return keeping filter &amp; selection.</p>",
+            meta: ["Inline Edit & Merge", "Delete Confirm", "Age × Type Cleanup"]
+          },
+          {
+            icon: "2",
+            title: lang === "zh" ? "剪贴板截图 1280×720（已多选 #2）" : "Clipboard Screenshot 1280×720 (Selected #2)",
+            sub: lang === "zh" ? "图片条目 · 32 MiB 预算保护 · 不泄漏内部文件路径" : "Image clip · 32 MiB budget guard · Never leaks media paths",
+            badge: "#2 IMG",
+            tag: lang === "zh" ? "RTFD / CF_HTML" : "RTFD / CF_HTML",
+            previewTitle: lang === "zh" ? "安全与清理边界" : "Safety & Cleanup Guardrails",
+            previewHtml: lang === "zh"
+              ? "<p>默认关闭、跳过 <code>rdpclip.exe</code> 远程桌面桥与 5 类密码管理器标记；支持删除二次确认与按 <code>last_pasted</code> 年龄×类型清理（保留固定项，不删原文件）。</p>"
+              : "<p>Off by default, skips <code>rdpclip.exe</code> and 5 password-manager markers; delete confirmation dialog plus age×type cleanup using <code>last_pasted</code> (keeps pins &amp; original files).</p>",
+            meta: ["Opt-in Default Off", "last_pasted Tracked", "Zero Orig Delete"]
           }
         ]
       };

@@ -23,7 +23,7 @@ Lumen cleanly separates **whole-disk filename indexing**, **opt-in document cont
 
 ---
 
-## 2. Smart Default Scope Policy (`scope_policy_v6`) & Hidden Folders
+## 2. Unified Filter Policy (`src/filter_policy.rs` · `scope_policy_v7`), Schema v6 & Hidden Folders
 
 ### Automatic Noise Exclusions
 Lumen skips churn and build junk out of the box:
@@ -32,7 +32,7 @@ Lumen skips churn and build junk out of the box:
 - Transient write files: `-wal`, `-shm`, `-journal`, `.heartbeat`, `.part`, `.crdownload`, `~$*`.
 
 ### Zero-Config Coverage: IM Downloads & Coding Harness Outputs
-Need to find files received in chat apps or artifacts created by AI coding tools tucked inside hidden directories? `scope_policy_v6` covers them selectively while blocking secrets:
+Need to find files received in chat apps or artifacts created by AI coding tools tucked inside hidden directories? `scope_policy_v7` (unified across scan, index, and diagnostics via `src/filter_policy.rs`, paired with Schema v6 external-content `content_fts` and trigger-maintained O(1) semantic coverage) covers them selectively while blocking secrets:
 - **IM Received Files**: WeChat 4.x (`xwechat_files`) / 3.x, WeCom (WeWork), QQ, DingTalk, and Feishu / Lark received-file folders (internal `db_storage` databases remain strictly blocked).
 - **14 Coding Harness Artifact Directories**: Curated non-sensitive subdirectories under `~/.codex`, `~/.claude`, `~/.gemini`, `~/.cursor`, `~/.windsurf` (`~/.codeium/windsurf`), `~/.continue`, `~/.roo`, `~/.kiro`, `~/.config/opencode`, `~/.orca/bots`, `~/.dsh`, `~/.agents/skills`, and `~/.openclaw/skills`.
 - **Manual Hidden Folders**: Add any non-sensitive hidden directory or `~/Library` subfolder manually under **Settings → Index** to trigger immediate incremental indexing.

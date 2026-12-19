@@ -271,6 +271,7 @@ final class LauncherCommands: ObservableObject {
     var selectedWindowAction: LaunchAction? { windowRows.indices.contains(windowSelection) ? windowRows[windowSelection] : nil }
     var selectedClipboardItem: ClipboardItem? { clipboardRows.first { $0.id == clipboardSelection } }
     var effectiveSelectedClipIDs: Set<Int64> {
+        if clipboardMultiSelect { return Set(clipboardSelectedIDs) }
         if !clipboardSelectedIDs.isEmpty { return Set(clipboardSelectedIDs) }
         if let clipboardSelection, clipboardRows.contains(where: { $0.id == clipboardSelection }) {
             return [clipboardSelection]
@@ -424,7 +425,13 @@ final class LauncherCommands: ObservableObject {
             if resetSelection { clipAnchor = clipboardSelection }
         }
         let validIDs = Set(rows.map(\.id))
-        let prunedSelected = resetSelection ? [] : clipboardSelectedIDs.filter { validIDs.contains($0) }
+        var prunedSelected = resetSelection ? [] : clipboardSelectedIDs.filter { validIDs.contains($0) }
+        if !clipboardMultiSelect, prunedSelected.count == 1 {
+            let only = prunedSelected[0]
+            prunedSelected = []
+            if clipboardSelection != only { clipboardSelection = only }
+            if clipAnchor != only { clipAnchor = only }
+        }
         if prunedSelected != clipboardSelectedIDs { clipboardSelectedIDs = prunedSelected }
         if !clipboardMultiSelect, !prunedSelected.isEmpty,
            let current = clipboardSelection, !prunedSelected.contains(current),
@@ -456,32 +463,61 @@ final class LauncherCommands: ObservableObject {
         }
         if extend {
             let start = clipboardRows.firstIndex { $0.id == (clipAnchor ?? clipboardSelection) } ?? 0
-            clipboardSelectedIDs = clipboardRows[min(start, end)...max(start, end)].map(\.id)
+            let rangeIDs = clipboardRows[min(start, end)...max(start, end)].map(\.id)
+            if clipboardMultiSelect {
+                for rid in rangeIDs where !clipboardSelectedIDs.contains(rid) {
+                    clipboardSelectedIDs.append(rid)
+                }
+            } else {
+                clipboardSelectedIDs = rangeIDs.count > 1 ? rangeIDs : []
+            }
             clipboardSelection = id
             return
         }
-        clipAnchor = id
         if toggle {
-            if clipboardSelectedIDs.isEmpty && !clipboardMultiSelect,
-               let previous = clipboardSelection,
-               clipboardRows.contains(where: { $0.id == previous }) {
-                clipboardSelectedIDs = [previous]
+            if clipboardMultiSelect {
+                toggleClipboardSelected(id)
+                return
+            }
+            if clipboardSelectedIDs.isEmpty {
+                if let previous = clipboardSelection,
+                   clipboardRows.contains(where: { $0.id == previous }) {
+                    if previous == id {
+                        clipAnchor = id
+                        clipboardSelection = id
+                        return
+                    }
+                    clipboardSelectedIDs = [previous, id]
+                    clipboardSelection = id
+                    clipAnchor = id
+                    return
+                }
             }
             if let idx = clipboardSelectedIDs.firstIndex(of: id) {
                 clipboardSelectedIDs.remove(at: idx)
+                if clipboardSelectedIDs.count == 1 {
+                    let only = clipboardSelectedIDs[0]
+                    clipboardSelectedIDs = []
+                    clipboardSelection = only
+                    clipAnchor = only
+                } else if !clipboardSelectedIDs.isEmpty {
+                    if clipboardSelection == id,
+                       let remaining = clipboardRows.first(where: { clipboardSelectedIDs.contains($0.id) })?.id {
+                        clipboardSelection = remaining
+                    }
+                    clipAnchor = clipboardSelection
+                } else {
+                    clipboardSelection = id
+                    clipAnchor = id
+                }
             } else {
                 clipboardSelectedIDs.append(id)
-            }
-            if !clipboardMultiSelect,
-               !clipboardSelectedIDs.isEmpty,
-               !clipboardSelectedIDs.contains(id),
-               let remaining = clipboardRows.first(where: { clipboardSelectedIDs.contains($0.id) })?.id {
-                clipboardSelection = remaining
-            } else {
                 clipboardSelection = id
+                clipAnchor = id
             }
             return
         }
+        clipAnchor = id
         if !clipboardMultiSelect && !clipboardSelectedIDs.isEmpty {
             clipboardSelectedIDs = []
         }
@@ -512,7 +548,9 @@ final class LauncherCommands: ObservableObject {
         } else {
             cancelClipboardEdit()
             clipboardMultiSelect = true
-            clipboardSelectedIDs = []
+            if clipboardSelectedIDs.count <= 1 {
+                clipboardSelectedIDs = []
+            }
         }
     }
 
@@ -529,6 +567,7 @@ final class LauncherCommands: ObservableObject {
             clipboardSelectedIDs.append(id)
         }
         clipboardSelection = id
+        clipAnchor = id
     }
 
     func selectionOrder(for id: Int64) -> Int? {

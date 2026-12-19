@@ -122,6 +122,7 @@
     clipboardDetailImageWrap: document.getElementById("clipboard-detail-image-wrap"),
     clipboardDetailImage: document.getElementById("clipboard-detail-image"),
     clipboardDetailFiles: document.getElementById("clipboard-detail-files"),
+    clipboardDetailActions: document.getElementById("clipboard-detail-actions"),
     clipboardCopyBtn: document.getElementById("clipboard-copy-btn"),
     clipboardEditBtn: document.getElementById("clipboard-edit-btn"),
     clipboardSelectModeBtn: document.getElementById("clipboard-select-mode-btn"),
@@ -730,30 +731,76 @@
   function selectClip(index, ev) {
     const rows = state.results;
     const row = rows[index];
-    if (!row || row.kind !== "clipboard_item") return;
+    if (!row || row.kind !== "clipboard_item") return { targetIndex: index };
     const id = getClipboardIdForRow(row);
     const prevRow = rows[state.selectedIndex];
     const previous = prevRow && prevRow.kind === "clipboard_item" ? getClipboardIdForRow(prevRow) : null;
+    let targetIndex = index;
     if (ev && ev.shiftKey) {
       if (state.clipAnchor == null) state.clipAnchor = previous;
       const anchorIdx = rows.findIndex((r) => r && r.kind === "clipboard_item" && getClipboardIdForRow(r) === state.clipAnchor);
       const start = Math.max(0, anchorIdx >= 0 ? anchorIdx : state.selectedIndex);
       const lo = Math.min(start, index);
       const hi = Math.max(start, index);
-      state.clipboardSelectedIds = rows
+      const rangeIds = rows
         .slice(lo, hi + 1)
         .filter((r) => r && r.kind === "clipboard_item")
         .map((r) => getClipboardIdForRow(r));
-    } else if (ev && (ev.ctrlKey || ev.metaKey)) {
-      state.clipAnchor = id;
-      if (state.clipboardSelectedIds.length === 0 && previous) {
-        state.clipboardSelectedIds = [previous];
-      }
-      const existing = state.clipboardSelectedIds.indexOf(id);
-      if (existing >= 0) {
-        state.clipboardSelectedIds.splice(existing, 1);
+      if (state.clipboardMultiSelect) {
+        for (const rid of rangeIds) {
+          if (!state.clipboardSelectedIds.includes(rid)) {
+            state.clipboardSelectedIds.push(rid);
+          }
+        }
       } else {
-        state.clipboardSelectedIds.push(id);
+        state.clipboardSelectedIds = rangeIds.length > 1 ? rangeIds : [];
+      }
+    } else if (ev && (ev.ctrlKey || ev.metaKey)) {
+      if (state.clipboardMultiSelect) {
+        const existing = state.clipboardSelectedIds.indexOf(id);
+        if (existing >= 0) {
+          state.clipboardSelectedIds.splice(existing, 1);
+        } else {
+          state.clipboardSelectedIds.push(id);
+        }
+        state.clipAnchor = id;
+      } else if (state.clipboardSelectedIds.length === 0 && previous) {
+        state.clipAnchor = id;
+        if (previous !== id) {
+          state.clipboardSelectedIds = [previous, id];
+        }
+      } else {
+        const existing = state.clipboardSelectedIds.indexOf(id);
+        if (existing >= 0) {
+          state.clipboardSelectedIds.splice(existing, 1);
+          if (state.clipboardSelectedIds.length === 1) {
+            const only = state.clipboardSelectedIds[0];
+            const onlyIdx = rows.findIndex(
+              (r) => r && r.kind === "clipboard_item" && getClipboardIdForRow(r) === only
+            );
+            state.clipboardSelectedIds = [];
+            state.clipAnchor = only;
+            if (onlyIdx >= 0) targetIndex = onlyIdx;
+          } else if (state.clipboardSelectedIds.length > 1) {
+            const remainingSet = new Set(state.clipboardSelectedIds.map(String));
+            const firstRemainingIdx = rows.findIndex(
+              (r) => r && r.kind === "clipboard_item" && remainingSet.has(String(getClipboardIdForRow(r)))
+            );
+            if (index === state.selectedIndex && firstRemainingIdx >= 0) {
+              targetIndex = firstRemainingIdx;
+            }
+            const focusRow = rows[targetIndex];
+            const focusId = focusRow && focusRow.kind === "clipboard_item" ? getClipboardIdForRow(focusRow) : null;
+            state.clipAnchor = focusId && remainingSet.has(String(focusId))
+              ? focusId
+              : (firstRemainingIdx >= 0 ? getClipboardIdForRow(rows[firstRemainingIdx]) : state.clipboardSelectedIds[0]);
+          } else {
+            state.clipAnchor = id;
+          }
+        } else {
+          state.clipboardSelectedIds.push(id);
+          state.clipAnchor = id;
+        }
       }
     } else {
       state.clipAnchor = id;
@@ -762,9 +809,13 @@
       }
     }
     renderClipboardMultiBar();
+    return { targetIndex };
   }
 
   function selectedClipIdsInDisplayOrder() {
+    if (state.clipboardMultiSelect && state.clipboardSelectedIds.length === 0) {
+      return [];
+    }
     if (state.clipboardSelectedIds.length > 0) {
       const selected = new Set(state.clipboardSelectedIds.map(String));
       return state.results
@@ -844,8 +895,10 @@
     } else {
       state.clipboardSelectedIds.push(clipId);
     }
+    state.clipAnchor = clipId;
     renderClipboardMultiBar();
     renderResults();
+    renderClipboardDetailPane();
   }
 
   function renderClipboardMultiBar() {
@@ -2350,22 +2403,30 @@
         return;
       }
       if (isClipMultiRow && clipRowId) {
-        toggleClipboardSelectedId(clipRowId);
+        if (ev && ev.shiftKey) {
+          selectClip(index, ev);
+        } else {
+          toggleClipboardSelectedId(clipRowId);
+        }
         const delta = index - state.selectedIndex;
         if (delta !== 0) {
           state.selectedIndex = index;
           syncSelectedRowId();
           updateSelectedRowHighlight();
           renderHeaderControls();
-          renderClipboardDetailPane();
           postToHost({ type: "move_selection", delta });
         }
+        renderClipboardDetailPane();
         return;
       }
       const prevIdx = state.selectedIndex;
+      let targetIndex = index;
       if (!isQuickSwitchSynth && row.kind === "clipboard_item" && !isClipboardEditing()) {
-        selectClip(index, ev);
-        if (index === prevIdx) {
+        const clipResult = selectClip(index, ev);
+        if (clipResult && typeof clipResult.targetIndex === "number") {
+          targetIndex = clipResult.targetIndex;
+        }
+        if (targetIndex === prevIdx) {
           updateSelectedRowHighlight();
           renderClipboardDetailPane();
         }
@@ -2383,9 +2444,9 @@
       } else {
         state.multiSelectAnchorIndex = index;
       }
-      const delta = index - state.selectedIndex;
+      const delta = targetIndex - state.selectedIndex;
       if (delta !== 0) {
-        state.selectedIndex = index;
+        state.selectedIndex = targetIndex;
         syncSelectedRowId();
         updateSelectedRowHighlight();
         renderHeaderControls();
@@ -3710,13 +3771,27 @@
         : null;
     const selection = isClipboardSplitOpen()
       ? selectedSet
-        ? state.results
-            .flatMap((row, index) =>
-              row && row.kind === "clipboard_item" && selectedSet.has(String(getClipboardIdForRow(row)))
-                ? [findSelectedClipboardItem(index)]
-                : []
-            )
-            .filter(Boolean)
+        ? state.clipboardMultiSelect
+          ? (() => {
+              const byClipId = new Map();
+              for (let index = 0; index < state.results.length; index++) {
+                const row = state.results[index];
+                if (row && row.kind === "clipboard_item") {
+                  const found = findSelectedClipboardItem(index);
+                  if (found) byClipId.set(String(getClipboardIdForRow(row)), found);
+                }
+              }
+              return state.clipboardSelectedIds
+                .map((id) => byClipId.get(String(id)))
+                .filter(Boolean);
+            })()
+          : state.results
+              .flatMap((row, index) =>
+                row && row.kind === "clipboard_item" && selectedSet.has(String(getClipboardIdForRow(row)))
+                  ? [findSelectedClipboardItem(index)]
+                  : []
+              )
+              .filter(Boolean)
         : [findSelectedClipboardItem()].filter(Boolean)
       : [];
     const item = selection[0] || null;
@@ -3725,6 +3800,15 @@
       dom.resultsPane.classList.toggle("is-clipboard-split", Boolean(item));
     }
     if (!item) return;
+
+    const actionsEl =
+      dom.clipboardDetailActions ||
+      (dom.clipboardDetailPane.querySelector
+        ? dom.clipboardDetailPane.querySelector(".clipboard-detail-actions")
+        : null);
+    if (actionsEl) {
+      actionsEl.hidden = selection.length > 1;
+    }
 
     dom.clipboardDetailText.hidden = true;
     if (dom.clipboardEditWrap) {
@@ -4900,7 +4984,7 @@
       cancelClipboardEdit({ focusSearch: true });
       return;
     }
-    if (state.clipboardMultiSelect) {
+    if (state.clipboardMultiSelect || state.clipboardSelectedIds.length > 1) {
       toggleClipboardMultiSelect(false);
       return;
     }
@@ -5453,11 +5537,7 @@
     dom.clipboardDeleteManyBtn.addEventListener("click", () => {
       pruneClipboardSelectedIds();
       if (state.clipboardSelectedIds.length === 0) return;
-      postToHost({
-        type: "clipboard_delete_many",
-        ids: state.clipboardSelectedIds.slice(),
-      });
-      toggleClipboardMultiSelect(false);
+      requestClipDeletion(state.clipboardSelectedIds.slice());
     });
   }
 
@@ -5527,7 +5607,15 @@
       postToHost({ type: "set_clip_delete_confirmation", enabled: false });
     }
     postToHost({ type: "clipboard_delete_many", ids });
-    if (state.clipboardMultiSelect) toggleClipboardMultiSelect(false);
+    if (state.clipboardMultiSelect) {
+      toggleClipboardMultiSelect(false);
+    } else if (state.clipboardSelectedIds.length > 0) {
+      state.clipboardSelectedIds = [];
+      state.clipAnchor = null;
+      renderClipboardMultiBar();
+      renderResults();
+      renderClipboardDetailPane();
+    }
   }
 
   if (dom.clipboardFooterDeleteBtn) {
@@ -6034,8 +6122,16 @@
 
     if (state.panelMode === "clipboard" && !isClipboardEditing() && state.results.length > 0) {
       const reopen = Boolean(e.ctrlKey || e.metaKey);
-      if (key === "Enter" && !e.altKey && !e.shiftKey && (reopen || state.clipboardSelectedIds.length > 1)) {
+      if (
+        key === "Enter" &&
+        !e.altKey &&
+        !e.shiftKey &&
+        (reopen || state.clipboardSelectedIds.length > 1 || state.clipboardMultiSelect)
+      ) {
         e.preventDefault();
+        if (state.clipboardMultiSelect && state.clipboardSelectedIds.length === 0) {
+          return;
+        }
         const ids = selectedClipIdsInDisplayOrder();
         if (!e.repeat && ids.length > 0 && !hasPendingQueryAck()) {
           postToHost({ type: "paste_clips", ids, results_gen: state.resultsGen, reopen });

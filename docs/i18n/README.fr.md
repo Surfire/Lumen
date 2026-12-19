@@ -192,10 +192,10 @@ python3 scripts/benchmark.py --entries 500000 --profile 8gb
 
 - **01 · Recherche Rust globale &amp; aperçus universels** : `crates/lumen-domain` fusionne nom de fichier, pinyin, acronymes camelCase, fautes de frappe (1 car.), `content_cjk_bigram` et vecteurs sémantiques par RRF sans laisser les noms de dossiers éclipser une correspondance exacte de contenu. Affichez Markdown, Word/RTF, Excel multi-feuilles, code et PDF surlignés via `⌘Y` / `Ctrl+Y` ou `Space`.
 - **02 · Quick Switch Ouvrir/Enregistrer &amp; navigation `Tab`** : Épinglez les dossiers Finder/Explorateur ouverts ou sautez sur le disque depuis n'importe quelle boîte Enregistrer tout en gardant le nom de fichier intact. Appuyez sur `Tab` sur un dossier pour naviguer dans l'arborescence, ou `⌘K` / `Ctrl+K` pour ouvrir dans un outil IA, un Terminal, copier le fichier ou lancer en administrateur (`Ctrl+Shift+Enter`).
-- **03 · Réveil par touche `Win` seule &amp; raccourcis personnalisables** : L'appui court sur `Win` / `RWin` sous Windows (né d'un retour utilisateur réel) s'accompagne dès `v0.12.1+` de raccourcis de panneau entièrement personnalisables avec détection en direct des conflits système.
-- **04 · Passage de sélection &amp; extraits permanents** : Capturez du texte ou jusqu'à 32 fichiers dans les apps natives, navigateurs et Electron/VS Code ; tapez `tr` + `⌘↵` / `Ctrl+↵` pour remplacer sur place, et stockez vos modèles (`{{date}}`, `{{time}}`, `{{datetime}}`, `{{clipboard}}`) hors de l'éviction du presse-papiers.
-- **05 · Personal Agent 2.0 &amp; RAG local hors ligne** : Les réponses `ai` / `qa` citent des liens cliquables `[1] file.pdf · P.12` vers la page exacte du PDF ; toute écriture ou commande demandée depuis Quick Ask s'arrête sur une carte d'approbation par diff (sauvegarde auto + restauration en un clic). Compatible **Gemma 2**, **oMLX / Ollama** (`127.0.0.1`), `MEMORY.md`, `SKILL.md` et MCP pur Rust.
-- **06 · Migration en 1 clic, pavage adaptatif &amp; 8 langues natives** : Importez avec aperçu depuis Alfred (`.alfredsnippets` / Web Searches) et Raycast (Snippets / Quicklinks / Scripts) sans copier de clés privées ; arrangez vos fenêtres (`win 21`, `win restore`), convertissez vos devises hors ligne (`$100 to cny`) et profitez de 8 langues natives.
+- **03 · Double-appui modificateur, touche `Win` &amp; raccourcis personnalisables (`v0.13.0`)** : La machine d'état Rust `DoubleTapState` active le double-appui sur macOS (`Ctrl`/`Option`/`Shift`/`Cmd`) et Windows (`Ctrl`/`Alt`/`Shift`/`Win`), plus l'appui simple `Win`/`RWin`, avec détection en direct des conflits système.
+- **04 · Sélection inter-apps, extraits &amp; presse-papiers enrichi (`v0.13.0`)** : Capturez du texte ou jusqu'à 32 fichiers (`tr` + `⌘↵`/`Ctrl+↵` pour remplacer) et vos modèles (`{{date}}`/`{{clipboard}}`). L'historique enrichi (`#87` / PR `#98`) ajoute raccourci dédié sans préfixe, filtre exact `image`/`图片`, multi-sélection `Shift`/`⌘`/`Ctrl` et numérotée, édition/fusion en ligne, collage riche mixte texte+image (RTFD/`CF_HTML`), `⌘/Ctrl+↵` coller-et-revenir, confirmation de suppression et nettoyage par âge×type.
+- **05 · Personal Agent 2.0, sessions parallèles &amp; HTTP LAN opt-in (`v0.13.0`)** : Réponses `ai`/`qa` avec liens cliquables `[1] file.pdf · P.12` et cartes de diff (sauvegarde auto). Windows gère désormais les **sessions Agent parallèles** comme macOS. Compatible **Gemma 2**, **oMLX/Ollama**, **HTTP LAN/privé opt-in** (loopback par défaut, `#93`), `MEMORY.md`, `SKILL.md` et MCP pur Rust.
+- **06 · Schema v6 batterie, migration &amp; 8 langues (`v0.13.0`)** : `PowerPolicy` + E-core/EcoQoS diffère l'indexation lourde sur batterie ; Schema v6 (`content_fts` externe, `scope_policy_v7`) supprime le stockage dupliqué avec couverture O(1). Import Alfred/Raycast sans secrets, `win 21`, devises hors ligne et 8 langues natives.
 
 ---
 
@@ -208,7 +208,8 @@ python3 scripts/benchmark.py --entries 500000 --profile 8gb
 | **Licence &amp; Coût** | **MIT · $0 à vie** | Intégré à l'OS | Base gratuite / Pro &amp; IA payants | Powerpack payant | Freeware (fermé) |
 | **Vitesse &amp; RAM** | **0.36–0.93 ms** (`42.6–70.1 MiB` @ 500k) | Souvent lent sur fichiers neufs/CJK | Index Spotlight/basique | Basé sur Spotlight | **NTFS MFT sous la ms** |
 | **Quick Switch Ouvrir/Enregistrer** | **Intégré** | Non | Non | Non | Via Listary / tiers |
-| **IA hors ligne &amp; RAG PDF** | **Intégré (Gemma 2 / Ollama)** | Lié OS/Cloud | Abonnement payant ou BYOK | Workflows uniquement | Non |
+| **IA locale / LAN hors ligne &amp; RAG PDF** | **Intégré (Gemma 2 / Ollama / LAN)** | Lié OS/Cloud | Abonnement payant ou BYOK | Workflows uniquement | Non |
+| **Presse-papiers multi-sélection riche** | **Intégré (Opt-in · RTFD/`CF_HTML`)** | Non | Historique base / Pro | Powerpack payant | Non |
 | **QuickLook `Space` Explorateur** | **Intégré (Windows)** | macOS Finder uniquement | Non | Non | QuickLook externe requis |
 | **500+ extensions SaaS** | **Non** (MCP &amp; Quicklinks) | Non | **Référence du marché** | **Riches workflows** | Non |
 
@@ -222,7 +223,7 @@ python3 scripts/benchmark.py --entries 500000 --profile 8gb
 <a id="also-from-surfire"></a>
 ## Aussi chez Surfire
 
-- **[Surfire/Vela](https://github.com/Surfire/Vela)** — Logiciel open source (MIT) d'écran secondaire natif 120 Hz sans mise au noir de l'écran principal et de bureau à distance sans VPN sur **macOS, Windows et Android** (avec Desktop Viewer natif), incluant affichages virtuels HiDPI adaptatifs, pont Unicode pour méthodes de saisie chinoises, déverrouillage biométrique et transport QUIC/`iroh` P2P + USB-C.
+- **[Surfire/Vela](https://github.com/Surfire/Vela)** — Logiciel open source (AGPL-3.0 + MIT Protocol) d'écran secondaire natif 120 Hz sans mise au noir de l'écran principal et de bureau à distance sans VPN sur **macOS, Windows et Android** (avec Desktop Viewer natif), incluant affichages virtuels HiDPI adaptatifs, pont Unicode pour méthodes de saisie chinoises, déverrouillage biométrique et transport QUIC/`iroh` P2P + USB-C.
 
 ---
 

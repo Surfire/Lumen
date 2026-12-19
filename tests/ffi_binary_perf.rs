@@ -13,7 +13,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 // Mirror `include/lumen_core.h` verbatim so this integration test proves real C ABI linkage.
@@ -559,7 +559,10 @@ fn binary_search_and_recent_match_json_byte_for_byte_and_benchmark_speedup() {
     assert_hits_equal(&recent_bin_hits, &recent_json_hits);
 
     // 5. Latency benchmark: binary zero-JSON hot path vs JSON+CString marshaling.
-    const ITERS: usize = 400;
+    // Interleave rounds in alternating order and compare medians so a transient
+    // CPU spike on a shared CI runner cannot skew one side of a single block.
+    const ROUNDS: usize = 9;
+    const ITERS_PER_ROUND: usize = 50;
     let bench_query = "quarterly";
     // Warm up both paths.
     for _ in 0..20 {
@@ -581,49 +584,70 @@ fn binary_search_and_recent_match_json_byte_for_byte_and_benchmark_speedup() {
         assert_eq!(st, LUMEN_BIN_OK);
     }
 
-    let t_json = Instant::now();
+    let mut json_rounds = Vec::with_capacity(ROUNDS);
+    let mut bin_rounds = Vec::with_capacity(ROUNDS);
     let mut json_total_hits = 0usize;
-    for i in 0..ITERS {
-        let req = cjson(&json!({"id": i, "query": bench_query, "mode": "name", "limit": 20}));
-        let parsed = take_json_reply(unsafe { lumen_session_search_json(handle, req.as_ptr()) });
-        json_total_hits += parsed["hits"].as_array().unwrap().len();
-    }
-    let json_elapsed = t_json.elapsed();
-
-    let t_bin = Instant::now();
     let mut bin_total_hits = 0usize;
-    for _ in 0..ITERS {
-        let st = unsafe {
-            lumen_session_search_bin(
-                handle,
-                bench_query.as_ptr(),
-                bench_query.len(),
-                LUMEN_MODE_NAME,
-                20,
-                false,
-                reuse_buf.as_mut_ptr(),
-                reuse_buf.len(),
-                &mut required,
-            )
+    for round in 0..ROUNDS {
+        let run_json = |total_hits: &mut usize| -> Duration {
+            let t = Instant::now();
+            for i in 0..ITERS_PER_ROUND {
+                let id = round * ITERS_PER_ROUND + i;
+                let req =
+                    cjson(&json!({"id": id, "query": bench_query, "mode": "name", "limit": 20}));
+                let parsed =
+                    take_json_reply(unsafe { lumen_session_search_json(handle, req.as_ptr()) });
+                *total_hits += parsed["hits"].as_array().unwrap().len();
+            }
+            t.elapsed()
         };
-        assert_eq!(st, LUMEN_BIN_OK);
-        let header: LumenBinHitsHeader =
-            unsafe { ptr::read_unaligned(reuse_buf.as_ptr().cast::<LumenBinHitsHeader>()) };
-        bin_total_hits += header.hit_count as usize;
+        let run_bin = |buf: &mut [u8], req_out: &mut usize, total_hits: &mut usize| -> Duration {
+            let t = Instant::now();
+            for _ in 0..ITERS_PER_ROUND {
+                let st = unsafe {
+                    lumen_session_search_bin(
+                        handle,
+                        bench_query.as_ptr(),
+                        bench_query.len(),
+                        LUMEN_MODE_NAME,
+                        20,
+                        false,
+                        buf.as_mut_ptr(),
+                        buf.len(),
+                        req_out,
+                    )
+                };
+                assert_eq!(st, LUMEN_BIN_OK);
+                let header: LumenBinHitsHeader =
+                    unsafe { ptr::read_unaligned(buf.as_ptr().cast::<LumenBinHitsHeader>()) };
+                *total_hits += header.hit_count as usize;
+            }
+            t.elapsed()
+        };
+        if round % 2 == 0 {
+            json_rounds.push(run_json(&mut json_total_hits));
+            bin_rounds.push(run_bin(&mut reuse_buf, &mut required, &mut bin_total_hits));
+        } else {
+            bin_rounds.push(run_bin(&mut reuse_buf, &mut required, &mut bin_total_hits));
+            json_rounds.push(run_json(&mut json_total_hits));
+        }
     }
-    let bin_elapsed = t_bin.elapsed();
 
     assert_eq!(json_total_hits, bin_total_hits);
-    let speedup = json_elapsed.as_secs_f64() / bin_elapsed.as_secs_f64().max(1e-9);
+    json_rounds.sort();
+    bin_rounds.sort();
+    let json_median = json_rounds[ROUNDS / 2];
+    let bin_median = bin_rounds[ROUNDS / 2];
+    let speedup = json_median.as_secs_f64() / bin_median.as_secs_f64().max(1e-9);
     eprintln!(
-        "[ffi_binary_perf] {ITERS}x search(limit=20): json={:.2}ms bin={:.2}ms speedup={:.2}x",
-        json_elapsed.as_secs_f64() * 1000.0,
-        bin_elapsed.as_secs_f64() * 1000.0,
+        "[ffi_binary_perf] {ROUNDS}x{ITERS_PER_ROUND} search(limit=20) median: json={:.2}ms bin={:.2}ms speedup={:.2}x",
+        json_median.as_secs_f64() * 1000.0,
+        bin_median.as_secs_f64() * 1000.0,
         speedup
     );
     assert!(
-        bin_elapsed < json_elapsed,
-        "expected binary FFI hot path ({bin_elapsed:?}) to beat JSON+CString ({json_elapsed:?})"
+        bin_median < json_median,
+        "expected binary FFI hot path median ({bin_median:?}) to beat JSON+CString median ({json_median:?})"
     );
 
     unsafe { lumen_session_close(handle) };

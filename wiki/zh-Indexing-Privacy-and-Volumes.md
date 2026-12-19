@@ -23,7 +23,7 @@ Lumen 把**文件名秒搜**、**正文全文/语义索引**、**外置盘/网�
 
 ---
 
-## 二、默认智能范围策略（`scope_policy_v6`）与隐藏目录
+## 二、统一过滤策略（`src/filter_policy.rs` · `scope_policy_v7`）、Schema v6 与隐藏目录
 
 ### 1. 自动排除的开发与瞬态噪音
 Lumen 默认跳过以下目录与临时文件，防止磁盘爆刷或搜索结果被垃圾淹没：
@@ -32,7 +32,7 @@ Lumen 默认跳过以下目录与临时文件，防止磁盘爆刷或搜索结�
 - 瞬态临时文件：`-wal`、`-shm`、`-journal`、`.heartbeat`、`.part`、`.crdownload`、`~$*` 等。
 
 ### 2. 默认免配置覆盖：主流 IM 接收文件 & Coding Harness 产物
-平时微信、钉钉、飞书收到的合同，或者 AI 编程工具生成的文档和技能文件藏在隐藏目录/`Library` 里很难找？Lumen `scope_policy_v6` 默认精准纳入：
+平时微信、钉钉、飞书收到的合同，或者 AI 编程工具生成的文档和技能文件藏在隐藏目录/`Library` 里很难找？Lumen `scope_policy_v7`（通过 `src/filter_policy.rs` 统一扫描、索引与诊断逻辑，并配合 Schema v6 外置 `content_fts` 消除双倍正文存储与触发器 O(1) 语义覆盖率查询）默认精准纳入：
 - **主流 IM 接收文件目录**：微信 4.x（`xwechat_files`）/ 3.x、企业微信、QQ、钉钉、飞书（Lark）的接收文档目录（同时**硬阻断**内部 `db_storage` 数据库目录）。
 - **14 类 Coding Harness 精准产物目录**：`~/.codex`、`~/.claude`、`~/.gemini`、`~/.cursor`、`~/.windsurf`（含 `~/.codeium/windsurf`）、`~/.continue`、`~/.roo`、`~/.kiro`、`~/.config/opencode`、`~/.orca/bots`、`~/.dsh`、`~/.agents/skills`、`~/.openclaw/skills` 等非敏感产物子目录。
 - **手动添加隐藏目录**：你也可以在 **设置 → 索引** 中手动把非敏感的隐藏目录或 `~/Library` 子目录加入检索或正文范围，添加后立即触发增量扫描。

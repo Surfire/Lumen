@@ -51,7 +51,7 @@
 
 > Spotlight 对刚新建的文件经常搜不到，也不懂中文拼音首字母和文档正文；Raycast 把 AI 锁在按月订阅里；Everything 只能在 Windows 上跑，还不带文件预览和本地问答。
 >
-> **Lumen 把这些高频操作收进一个纯原生 Rust 启动器**（Windows 安装包仅 `6.37 MB`，MIT 开源 `$0`，零遥测）。如果平时已经用惯 Raycast 或 Alfred，不用卸载——把它们留在 `⌘Space` 跑 SaaS 插件，把 Lumen 绑成 `⌥Space`，Windows 端还支持单按 `Win` 键唤醒。
+> **Lumen 把这些高频操作收进一个纯原生 Rust 启动器**（`v0.13.0` · Windows 安装包仅 `6.37 MB`，MIT 开源 `$0`，零遥测）。如果平时已经用惯 Raycast 或 Alfred，不用卸载——把它们留在 `⌘Space` 跑 SaaS 插件，把 Lumen 绑成 `⌥Space`，或使用双击修饰键 / Windows 单按 `Win` 唤醒。
 
 ---
 
@@ -192,10 +192,10 @@ python3 scripts/benchmark.py --entries 500000 --profile 8gb
 
 - **01 · 全盘 Rust 秒搜与通用预览**：共享 `crates/lumen-domain` 将文件名、拼音全拼/首字母、驼峰缩写、1 字符拼写容错、`content_cjk_bigram` 与语义向量通过 RRF 统一融合，防止目录名把唯一正文命中挤出前排。按 `⌘Y` / `Ctrl+Y` 或 `Space` 预览 Markdown、Word/RTF、多表 Excel、代码与高亮页码 PDF。
 - **02 · 文件弹窗 Quick Switch 与 `Tab` 路径钻取**：在「打开/保存」弹窗里置顶当前访达/资源管理器文件夹或模糊跳转全盘，保留保存文件名；对目录按 `Tab` 进入面包屑子目录筛选，按 `⌘K` / `Ctrl+K` 直达 AI 工具打开、终端、复制文件或 Windows 管理员运行（`Ctrl+Shift+Enter`）。
-- **03 · 单键 `Win` 唤醒与全量自定义面板快捷键**：根据社区真实用户反馈在 Windows 上实现单敲 `Win` / `RWin` 唤醒，`v0.12.1+` 进一步开放全量面板动作快捷键自定义、实时系统冲突检测与一键互换/重置。
-- **04 · 跨应用划词直通与独立常用短语**：抓取原生应用、浏览器及 Electron/VS Code 中的选区文本或最多 32 个文件，敲 `tr` + `⌘↵` / `Ctrl+↵` 原位替换；常用短语支持 `{{date}}`、`{{time}}`、`{{datetime}}`、`{{clipboard}}`，独立存放不受剪贴板滚动淘汰影响。
-- **05 · Personal Agent 2.0 与离线本地 RAG**：`ai` / `qa` 快答给出带 `[1] file.pdf · P.12` 点击跳转的引文；从搜索框快答触发的任何写文件或命令都会先停在 Diff 审批卡片（自动备份且可一键回退）。支持一键部署 **Gemma 2**、本地 **oMLX / Ollama**（`127.0.0.1`）、`MEMORY.md`、`SKILL.md` 及纯 Rust MCP 工具。
-- **06 · 一键迁移、智能分屏与 8 国原生界面**：从 Alfred（`.alfredsnippets` / Web Searches）和 Raycast（Snippets / Quicklinks / Scripts）预览导入且不碰密钥；支持 `win 21` / `win restore` 自适应分屏、`$100 to cny` 离线汇率换算与 8 国母语界面。
+- **03 · 双击修饰键唤醒、单键 `Win` 与全量自定义快捷键（`v0.13.0`）**：共享纯 Rust `DoubleTapState` 状态机，支持 macOS 双击 `Ctrl`/`Option`/`Shift`/`Cmd` 与 Windows 双击 `Ctrl`/`Alt`/`Shift`/`Win`（以及单敲 `Win`/`RWin`），并开放全量面板动作快捷键自定义、实时系统冲突检测与一键互换/重置。
+- **04 · 划词直通、永久短语与剪贴板历史增强（`v0.13.0`）**：跨原生应用、浏览器及 Electron/VS Code 抓取选区文本或最多 32 个文件（`tr` + `⌘↵` / `Ctrl+↵` 原位替换）；永久短语支持 `{{date}}`/`{{clipboard}}` 模板变量。剪贴板历史增强（`#87` / PR `#98`）新增独立热键无前缀直达、精确 `图片`/`image` 筛选、原生 `Shift`/`⌘`/`Ctrl` 与带序号多选、行内编辑与自定义分隔符合并、图文混选富文本粘贴（RTFD/`CF_HTML`）、`⌘/Ctrl+↵` 粘贴并返回、删除确认弹窗及按时间×类型清理。
+- **05 · Personal Agent 2.0、并行多会话与可选局域网 HTTP（`v0.13.0`）**：`ai` / `qa` 快答附带 `[1] file.pdf · P.12` 点击跳页与 Diff 审批卡（自动备份一键回退）。Windows 新增**并行多会话 Agent** 对齐 macOS。支持一键部署 **Gemma 2**、本地 **oMLX / Ollama**（`127.0.0.1`）以及**默认关闭、按需开启的局域网/私网 HTTP**（`192.168.x.x` / `*.local`，`#93`）、`MEMORY.md`、`SKILL.md` 及纯 Rust MCP。
+- **06 · 电池优先 Schema v6、一键迁移与 8 国原生界面（`v0.13.0`）**：`PowerPolicy` + E-core / EcoQoS 在电池模式下自动延后重型向量/图像构建，Schema v6 外置 `content_fts` 与 `scope_policy_v7` 消除双倍正文存储并实现 O(1) 语义覆盖率查询；支持从 Alfred/Raycast 无密钥预览导入、`win 21` 自适应分屏、`$100 to cny` 离线汇率换算与 8 国母语界面。
 
 ---
 
@@ -208,7 +208,8 @@ python3 scripts/benchmark.py --entries 500000 --profile 8gb
 | **协议与费用** | **MIT · 永久免费 $0** | 系统内置 | 基础免费 / Pro &amp; AI 付费 | Powerpack 付费 | 闭源免费软件 |
 | **全盘速度与内存** | **0.36–0.93 ms**（50 万文件 `42.6–70.1 MiB`） | 新建/中文索引常偏慢 | 依赖 Spotlight/基础索引 | 依赖 Spotlight | **亚毫秒 NTFS MFT** |
 | **打开/保存弹窗秒切** | **原生内置** | 无 | 无 | 无 | 需配 Listary 等第三方 |
-| **离线本地 AI 与 PDF RAG** | **内置（Gemma 2 / Ollama）** | 绑定系统/云端 | 需付费订阅或 BYOK | 仅靠工作流扩展 | 无 |
+| **离线本地 / 局域网 AI 与 PDF RAG** | **内置（Gemma 2 / Ollama / 可选 LAN）** | 绑定系统/云端 | 需付费订阅或 BYOK | 仅靠工作流扩展 | 无 |
+| **图文多选剪贴板历史** | **内置（默认关闭 · RTFD/`CF_HTML`）** | 无 | 基础 / Pro 历史 | Powerpack 付费 | 无 |
 | **资源管理器空格 QuickLook** | **原生内置（Windows）** | 仅 macOS 访达 | 无 | 无 | 需装第三方 QuickLook |
 | **原生中文拼音/双字加速** | **原生内置** | 部分支持 | 基础支持 | 需装扩展 | 需装外挂插件 |
 | **500+ SaaS 插件商店** | **无**（支持 MCP 与快链） | 无 | **生态最全** | **海量工作流** | 无 |
@@ -223,7 +224,7 @@ python3 scripts/benchmark.py --entries 500000 --profile 8gb
 <a id="also-from-surfire"></a>
 ## 同系列开源项目（Also from Surfire）
 
-- **[Surfire/Vela](https://github.com/Surfire/Vela)** — 开源（MIT）不黑屏 120Hz 原生虚拟副屏与零 VPN 远程桌面，覆盖 **macOS、Windows 与 Android**（含原生 Desktop Viewer 桌面查看端），支持自适应 HiDPI 虚拟副屏、中文输入法 Unicode 桥接、生物识别远程解锁，以及 QUIC/`iroh` P2P 与 USB-C 直连。
+- **[Surfire/Vela](https://github.com/Surfire/Vela)** — 开源（AGPL-3.0 + MIT Protocol）不黑屏 120Hz 原生虚拟副屏与零 VPN 远程桌面，覆盖 **macOS、Windows 与 Android**（含原生 Desktop Viewer 桌面查看端），支持自适应 HiDPI 虚拟副屏、中文输入法 Unicode 桥接、生物识别远程解锁，以及 QUIC/`iroh` P2P 与 USB-C 直连。
 
 ---
 

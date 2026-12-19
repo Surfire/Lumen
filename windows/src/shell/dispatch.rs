@@ -6,11 +6,29 @@ impl HostCore {
     pub fn handle_ui_message(&mut self, msg: UiToHost) -> Vec<HostEffect> {
         match msg {
             UiToHost::Ready => {
+                self.main_dom_ready = true;
                 self.client_query_gen = 0;
                 self.pending_force_query_sync
                     .store(false, Ordering::Release);
                 self.refresh_results();
                 vec![self.state_update_effect(), HostEffect::ResizePanel]
+            }
+            UiToHost::WakeMetric {
+                wake_id,
+                input_ready_us,
+                first_results_us,
+                first_frame_proxy_us,
+                result_count,
+            } => {
+                self.wake_telemetry.record_ui_receipt(
+                    wake_id,
+                    Instant::now(),
+                    input_ready_us,
+                    first_results_us,
+                    first_frame_proxy_us,
+                    result_count,
+                );
+                Vec::new()
             }
             UiToHost::QueryChanged {
                 query,

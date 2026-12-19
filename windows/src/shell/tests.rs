@@ -6250,3 +6250,82 @@ fn delete_gemma_assets_state_machine_respects_download_guard_and_backend() {
     );
     assert!(core.settings.gemma_semantic_enabled);
 }
+
+#[test]
+fn hidden_prewarm_dom_ready_defers_refresh_and_wake_metric_commits_once() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+
+    // Seed a non-zero results_gen and query_gen, then simulate hidden prewarm Ready.
+    let _ = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "draft".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+        query_gen: 3,
+    });
+    let prev_results_gen = core.results_gen;
+    core.mark_main_dom_ready_hidden();
+    assert!(core.is_main_dom_ready());
+    assert_eq!(core.client_query_gen, 0);
+    // mark_main_dom_ready_hidden must NOT call refresh_results().
+    assert_eq!(core.results_gen, prev_results_gen);
+    assert!(core.pending_force_query_sync.load(Ordering::Acquire));
+
+    // Real show consumes force_query_sync and attaches wake_id once (not on subsequent ambient updates).
+    let t0 = Instant::now();
+    let wake_id = core.wake_telemetry_mut().begin_wake(
+        crate::webview::WakeStartMode::Prewarmed,
+        crate::webview::WakeTriggerKind::Search,
+        t0,
+    );
+    core.set_pending_wake_id(Some(wake_id));
+    let HostToUi::StateUpdate {
+        force_query_sync,
+        wake_id: msg_wake_id,
+        ..
+    } = core.state_update_message()
+    else {
+        panic!("expected StateUpdate");
+    };
+    assert!(force_query_sync);
+    assert_eq!(msg_wake_id, Some(wake_id));
+
+    let HostToUi::StateUpdate {
+        wake_id: ambient_wake_id,
+        ..
+    } = core.state_update_message()
+    else {
+        panic!("expected ambient StateUpdate");
+    };
+    assert_eq!(ambient_wake_id, None);
+
+    // Host records wake_metric receipt with zero emitted effects; duplicate receipt is ignored.
+    core.wake_telemetry_mut()
+        .record_host_state_sent(wake_id, t0 + Duration::from_millis(1));
+    core.wake_telemetry_mut()
+        .record_hwnd_visible(wake_id, t0 + Duration::from_millis(2));
+    let eff = core.handle_ui_message(UiToHost::WakeMetric {
+        wake_id,
+        input_ready_us: Some(450),
+        first_results_us: Some(300),
+        first_frame_proxy_us: Some(16_200),
+        result_count: 4,
+    });
+    assert!(eff.is_empty());
+    assert_eq!(core.wake_telemetry().len(), 1);
+    let _ = core.handle_ui_message(UiToHost::WakeMetric {
+        wake_id,
+        input_ready_us: Some(999),
+        first_results_us: Some(999),
+        first_frame_proxy_us: Some(99_999),
+        result_count: 99,
+    });
+    assert_eq!(core.wake_telemetry().len(), 1);
+    let summary = core.wake_telemetry().summary(
+        Some(crate::webview::WakeStartMode::Prewarmed),
+        Some(crate::webview::WakeTriggerKind::Search),
+    );
+    assert_eq!(summary.total_samples, 1);
+    assert_eq!(summary.js_input_ready.p50_us, 450);
+    assert_eq!(summary.js_first_frame_proxy.p99_us, 16_200);
+}

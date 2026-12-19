@@ -4413,6 +4413,103 @@
     }
   }
 
+  // Wake timing telemetry strictly in the JS performance.now() clock domain (zero PII).
+  // Double requestAnimationFrame is used purely as a paint proxy, never vsync ground truth.
+  let activeWake = null;
+  let lastTrackedWakeId = 0;
+
+  function perfNow() {
+    if (window.performance && typeof window.performance.now === "function") {
+      return window.performance.now();
+    }
+    return Date.now();
+  }
+
+  function perfDeltaUs(start) {
+    const deltaMs = perfNow() - start;
+    if (!Number.isFinite(deltaMs) || deltaMs < 0) return null;
+    return Math.min(0xffffffff, Math.round(deltaMs * 1000));
+  }
+
+  function cancelActiveWake() {
+    if (!activeWake) return;
+    if (activeWake.raf1 !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(activeWake.raf1);
+    }
+    if (activeWake.raf2 !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(activeWake.raf2);
+    }
+    activeWake = null;
+  }
+
+  function isWakeInputReady() {
+    return (
+      Boolean(dom.searchInput) &&
+      !isComposing &&
+      !isScriptArgPromptOpen() &&
+      !isClipboardEditing() &&
+      !isContextMenuOpen() &&
+      !isAiStreamOpen() &&
+      !isScriptOutputOpen() &&
+      document.activeElement === dom.searchInput
+    );
+  }
+
+  function beginWakeTracking(wakeId, tRecv, resultCount) {
+    if (typeof wakeId !== "number" || !Number.isFinite(wakeId) || wakeId <= 0) {
+      return;
+    }
+    if (wakeId <= lastTrackedWakeId) {
+      return;
+    }
+    cancelActiveWake();
+    lastTrackedWakeId = wakeId;
+    const entry = {
+      id: wakeId,
+      tRecv,
+      inputReadyUs: isWakeInputReady() ? perfDeltaUs(tRecv) : null,
+      firstResultsUs: perfDeltaUs(tRecv),
+      resultCount: typeof resultCount === "number" && resultCount >= 0 ? Math.floor(resultCount) : 0,
+      raf1: null,
+      raf2: null,
+    };
+    activeWake = entry;
+    if (document.hidden || typeof requestAnimationFrame !== "function") {
+      cancelActiveWake();
+      return;
+    }
+    entry.raf1 = requestAnimationFrame(() => {
+      if (!activeWake || activeWake.id !== wakeId || document.hidden) {
+        if (activeWake && activeWake.id === wakeId) cancelActiveWake();
+        return;
+      }
+      entry.raf1 = null;
+      if (entry.inputReadyUs === null && isWakeInputReady()) {
+        entry.inputReadyUs = perfDeltaUs(entry.tRecv);
+      }
+      entry.raf2 = requestAnimationFrame(() => {
+        if (!activeWake || activeWake.id !== wakeId || document.hidden) {
+          if (activeWake && activeWake.id === wakeId) cancelActiveWake();
+          return;
+        }
+        entry.raf2 = null;
+        if (entry.inputReadyUs === null && isWakeInputReady()) {
+          entry.inputReadyUs = perfDeltaUs(entry.tRecv);
+        }
+        const firstFrameProxyUs = perfDeltaUs(entry.tRecv);
+        activeWake = null;
+        postToHost({
+          type: "wake_metric",
+          wake_id: entry.id,
+          input_ready_us: entry.inputReadyUs,
+          first_results_us: entry.firstResultsUs,
+          first_frame_proxy_us: firstFrameProxyUs,
+          result_count: entry.resultCount,
+        });
+      });
+    });
+  }
+
   function applyAcceptedQueryPayload(msg, forceSync) {
     const prevQuery = state.query;
     const prevScopeStack = state.scopeStack;
@@ -4566,13 +4663,24 @@
         const forceSync = msg.force_query_sync === true;
         const msgQueryGen = typeof msg.query_gen === "number" ? msg.query_gen : 0;
         const msgResultsGen = typeof msg.results_gen === "number" ? msg.results_gen : 0;
+        const wakeId = typeof msg.wake_id === "number" && msg.wake_id > 0 ? msg.wake_id : 0;
+        const wakeRecvAt = wakeId > 0 ? perfNow() : 0;
         const q = String(msg.query || "");
 
         applyAmbientStateFields(msg);
         if (forceSync) {
           if (pendingClipDeletion) finishClipDeletion(false);
+          if (wakeId > 0 && isComposing) {
+            // Never wipe an active IME composition or flash ambient results during a wake update.
+            renderAll();
+            beginWakeTracking(wakeId, wakeRecvAt, state.results.length);
+            break;
+          }
           applyAcceptedQueryPayload(msg, true);
           renderAll();
+          if (wakeId > 0) {
+            beginWakeTracking(wakeId, wakeRecvAt, state.results.length);
+          }
           break;
         }
 
@@ -4588,6 +4696,9 @@
 
         applyAcceptedQueryPayload(msg, false);
         renderAll();
+        if (wakeId > 0) {
+          beginWakeTracking(wakeId, wakeRecvAt, state.results.length);
+        }
         break;
       }
 
@@ -6404,7 +6515,18 @@
     }
   });
 
+  if (dom.searchInput && typeof dom.searchInput.addEventListener === "function") {
+    dom.searchInput.addEventListener("focus", () => {
+      if (activeWake && activeWake.inputReadyUs === null && isWakeInputReady()) {
+        activeWake.inputReadyUs = perfDeltaUs(activeWake.tRecv);
+      }
+    });
+  }
+
   document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      cancelActiveWake();
+    }
     if (document.hidden && (state.clipboardEditingId || state.clipboardMultiSelect)) {
       resetClipboardInteractiveState();
       renderClipboardMultiBar();
@@ -6454,6 +6576,8 @@
       emitQueryChanged,
       handleHostMessage,
       syncQueryFromHost,
+      cancelActiveWake,
+      getActiveWakeId: () => (activeWake ? activeWake.id : 0),
       getQueryGenState: () => ({
         clientQueryGen,
         lastAckedQueryGen,

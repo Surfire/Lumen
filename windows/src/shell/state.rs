@@ -58,6 +58,9 @@ pub struct HostCore {
     pub(super) client_query_gen: u64,
     pub(super) results_gen: u64,
     pub(super) pending_force_query_sync: AtomicBool,
+    pub(super) main_dom_ready: bool,
+    pub(super) pending_wake_id: std::cell::Cell<Option<u64>>,
+    pub(super) wake_telemetry: crate::webview::WakeTelemetry,
     pub(super) preview_render_gen: Arc<AtomicU64>,
     pub(super) preview_hydration_gen: u64,
     pub(super) preview_hydration_cancel: Arc<AtomicBool>,
@@ -269,6 +272,9 @@ impl HostCore {
             client_query_gen: 0,
             results_gen: 0,
             pending_force_query_sync: AtomicBool::new(false),
+            main_dom_ready: false,
+            pending_wake_id: std::cell::Cell::new(None),
+            wake_telemetry: crate::webview::WakeTelemetry::new(),
             preview_render_gen: Arc::new(AtomicU64::new(0)),
             preview_hydration_gen: 0,
             preview_hydration_cancel: Arc::new(AtomicBool::new(false)),
@@ -1381,6 +1387,7 @@ impl HostCore {
 
     pub fn state_update_message(&self) -> HostToUi {
         let force_query_sync = self.pending_force_query_sync.swap(false, Ordering::AcqRel);
+        let wake_id = self.pending_wake_id.take();
         let (panel_mode, clipboard_items) = self.resolve_panel_mode_and_clipboard_items();
         let is_zh = self.is_zh();
         let results = self.clone_results_with_virtual_icons();
@@ -1411,7 +1418,37 @@ impl HostCore {
             force_query_sync,
             search_diagnostic: self.search_diagnostic.clone(),
             keybindings: self.settings.resolved_keybindings(),
+            wake_id,
         }
+    }
+
+    /// Marks the prewarmed hidden WebView2 DOM ready without running `refresh_results()`
+    /// or emitting IPC. The next real show forces a fresh state sync.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(super) fn mark_main_dom_ready_hidden(&mut self) {
+        self.main_dom_ready = true;
+        self.client_query_gen = 0;
+        self.pending_force_query_sync.store(true, Ordering::Release);
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn is_main_dom_ready(&self) -> bool {
+        self.main_dom_ready
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(super) fn set_pending_wake_id(&self, wake_id: Option<u64>) {
+        self.pending_wake_id.set(wake_id);
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn wake_telemetry(&self) -> &crate::webview::WakeTelemetry {
+        &self.wake_telemetry
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(super) fn wake_telemetry_mut(&mut self) -> &mut crate::webview::WakeTelemetry {
+        &mut self.wake_telemetry
     }
 
     pub(super) fn gemma_home_dir(&self) -> PathBuf {

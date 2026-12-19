@@ -260,6 +260,7 @@ function bootApp() {
   const windowListeners = new Map();
   let rafSeq = 1;
   const rafQueue = new Map();
+  let fakeNowMs = 100;
 
   const documentElement = createFakeNode("HTML");
   const head = createFakeNode("HEAD");
@@ -271,6 +272,7 @@ function bootApp() {
     documentElement,
     head,
     body,
+    hidden: false,
     activeElement: null,
     getElementById(id) {
       if (!byId.has(id)) {
@@ -358,6 +360,9 @@ function bootApp() {
     location: { hash: "", href: "https://lumen-local.invalid/" },
     matchMedia: () => ({ matches: false, addEventListener() {} }),
     getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    performance: {
+      now: () => fakeNowMs,
+    },
     requestAnimationFrame(cb) {
       const id = rafSeq++;
       rafQueue.set(id, cb);
@@ -430,7 +435,34 @@ function bootApp() {
     }
   }
 
-  return { app, document, postedMessages, typeText, pressKey, sendHost };
+  function flushRaf(stepMs = 8) {
+    fakeNowMs += stepMs;
+    const callbacks = Array.from(rafQueue.values());
+    rafQueue.clear();
+    for (const cb of callbacks) cb(fakeNowMs);
+  }
+
+  function setHidden(hidden) {
+    document.hidden = Boolean(hidden);
+    document.dispatchEvent({ type: "visibilitychange" });
+  }
+
+  function advancePerfNow(ms) {
+    fakeNowMs += ms;
+  }
+
+  return {
+    app,
+    document,
+    postedMessages,
+    typeText,
+    pressKey,
+    sendHost,
+    flushRaf,
+    setHidden,
+    advancePerfNow,
+    rafQueue,
+  };
 }
 
 function makeFileRow(id, title, filePath) {
@@ -1353,4 +1385,168 @@ test("Delete confirms exactly the selected clips, Escape cancels and Enter honor
   assert.equal(app.dom.clipboardDetailText.textContent, "remaining");
   pressKey("Delete");
   assert.deepEqual(postedMessages.at(-1), { type: "clipboard_delete_many", ids: ["c"] });
+});
+
+test("wake_metric ignores stale generation and cancels superseded double-rAF", () => {
+  const { app, document, postedMessages, typeText, sendHost, flushRaf } = bootApp();
+  document.activeElement = app.dom.searchInput;
+
+  typeText("alpha");
+  sendHost({
+    type: "results_update",
+    query: "alpha",
+    scope_stack: [],
+    results: [makeFileRow("f1", "alpha.txt", "C:\\alpha.txt")],
+    selected_index: 0,
+    panel_mode: "search",
+    query_gen: 1,
+    results_gen: 10,
+    force_query_sync: false,
+  });
+
+  // Newer unacked query_gen makes older state_update stale -> must not emit wake_metric.
+  typeText("alpha2");
+  sendHost(
+    baseStateUpdate({
+      query: "alpha",
+      query_gen: 1,
+      results_gen: 9,
+      force_query_sync: false,
+      wake_id: 1,
+    })
+  );
+  flushRaf(8);
+  flushRaf(8);
+  assert.equal(postedMessages.filter((m) => m.type === "wake_metric").length, 0);
+
+  // Valid wake_id 2 starts double-rAF, then wake_id 3 supersedes it before frame 2 completes.
+  sendHost(
+    baseStateUpdate({
+      query: "",
+      results: [makeFileRow("f2", "beta.txt", "C:\\beta.txt")],
+      query_gen: 2,
+      results_gen: 11,
+      force_query_sync: true,
+      wake_id: 2,
+    })
+  );
+  flushRaf(4);
+  sendHost(
+    baseStateUpdate({
+      query: "",
+      results: [makeFileRow("f3", "gamma.txt", "C:\\gamma.txt")],
+      query_gen: 2,
+      results_gen: 12,
+      force_query_sync: true,
+      wake_id: 3,
+    })
+  );
+  flushRaf(8);
+  flushRaf(8);
+  const metrics = postedMessages.filter((m) => m.type === "wake_metric");
+  assert.equal(metrics.length, 1);
+  assert.equal(metrics[0].wake_id, 3);
+  assert.equal(metrics[0].result_count, 1);
+  assert.ok(metrics[0].first_frame_proxy_us >= 16000);
+});
+
+test("wake_metric reports empty results cleanly with zero PII fields", () => {
+  const { app, document, postedMessages, sendHost, flushRaf } = bootApp();
+  document.activeElement = app.dom.searchInput;
+
+  sendHost(
+    baseStateUpdate({
+      query: "secret query",
+      results: [],
+      query_gen: 0,
+      results_gen: 5,
+      force_query_sync: true,
+      wake_id: 10,
+    })
+  );
+  flushRaf(6);
+  flushRaf(6);
+  const metrics = postedMessages.filter((m) => m.type === "wake_metric");
+  assert.equal(metrics.length, 1);
+  assert.deepEqual(Object.keys(metrics[0]).sort(), [
+    "first_frame_proxy_us",
+    "first_results_us",
+    "input_ready_us",
+    "result_count",
+    "type",
+    "wake_id",
+  ]);
+  assert.equal(metrics[0].wake_id, 10);
+  assert.equal(metrics[0].result_count, 0);
+  assert.equal(metrics[0].input_ready_us, 0);
+  assert.equal(metrics[0].first_frame_proxy_us, 12000);
+});
+
+test("wake_metric respects focus transfer and does not steal focus or fake input_ready_us", () => {
+  const { app, document, postedMessages, sendHost, flushRaf } = bootApp();
+  // Simulate focus staying on a secondary dialog/input instead of searchInput.
+  const otherEl = document.createElement("INPUT");
+  document.activeElement = otherEl;
+
+  sendHost(
+    baseStateUpdate({
+      query: "",
+      results: [],
+      force_query_sync: true,
+      wake_id: 20,
+    })
+  );
+  flushRaf(5);
+  flushRaf(5);
+  assert.equal(document.activeElement, otherEl);
+  const metrics = postedMessages.filter((m) => m.type === "wake_metric");
+  assert.equal(metrics.length, 1);
+  assert.equal(metrics[0].wake_id, 20);
+  assert.equal(metrics[0].input_ready_us, null);
+});
+
+test("wake_metric cancels pending double-rAF when hidden via visibilitychange", () => {
+  const { app, document, postedMessages, sendHost, flushRaf, setHidden } = bootApp();
+  document.activeElement = app.dom.searchInput;
+
+  sendHost(
+    baseStateUpdate({
+      query: "",
+      results: [makeFileRow("f1", "a.txt", "C:\\a.txt")],
+      force_query_sync: true,
+      wake_id: 30,
+    })
+  );
+  flushRaf(5);
+  setHidden(true);
+  flushRaf(5);
+  assert.equal(app.getActiveWakeId(), 0);
+  assert.equal(postedMessages.filter((m) => m.type === "wake_metric").length, 0);
+});
+
+test("wake state_update never resets active IME composition", () => {
+  const { app, document, postedMessages, sendHost, flushRaf } = bootApp();
+  document.activeElement = app.dom.searchInput;
+
+  app.dom.searchInput.dispatchEvent({ type: "compositionstart" });
+  app.dom.searchInput.value = "zhongw";
+  app.dom.searchInput.dispatchEvent({ type: "input", isComposing: true });
+
+  sendHost(
+    baseStateUpdate({
+      query: "",
+      results: [makeFileRow("f1", "ambient.txt", "C:\\ambient.txt")],
+      force_query_sync: true,
+      wake_id: 40,
+    })
+  );
+  assert.equal(app.dom.searchInput.value, "zhongw");
+  assert.equal(app.getQueryGenState().isComposing, true);
+
+  flushRaf(5);
+  flushRaf(5);
+  const metrics = postedMessages.filter((m) => m.type === "wake_metric");
+  assert.equal(metrics.length, 1);
+  assert.equal(metrics[0].wake_id, 40);
+  assert.equal(metrics[0].input_ready_us, null);
 });

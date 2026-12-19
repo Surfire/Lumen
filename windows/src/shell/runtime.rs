@@ -30,7 +30,8 @@ use std::sync::atomic::{AtomicIsize, AtomicU8};
 use std::sync::mpsc::{self, Receiver, Sender};
 use windows::Win32::Foundation::{
     COLORREF, CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, HANDLE, HINSTANCE,
-    HWND, LPARAM, LRESULT, POINT, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, WPARAM,
+    HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, POINT, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
+    WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMSBT_TRANSIENTWINDOW, DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -49,10 +50,15 @@ use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, GetClipboardSequenceNumber, RemoveClipboardFormatListener,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{
+    CreateMemoryResourceNotification, LowMemoryResourceNotification,
+    QueryMemoryResourceNotification,
+};
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    INFINITE, OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW, RegisterWaitForSingleObject, UnregisterWaitEx, WT_EXECUTEONLYONCE,
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::{
@@ -60,10 +66,10 @@ use windows::Win32::UI::HiDpi::{
     MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-    KEYEVENTF_KEYUP, ReleaseCapture, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_ESCAPE,
-    VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
-    VK_SHIFT, VK_SPACE, VK_UP, VK_V,
+    GetAsyncKeyState, GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS,
+    KEYBDINPUT, KEYEVENTF_KEYUP, LASTINPUTINFO, ReleaseCapture, SendInput, VIRTUAL_KEY, VK_CONTROL,
+    VK_DOWN, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU,
+    VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_UP, VK_V,
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
@@ -104,6 +110,7 @@ const CLIPBOARD_DEBOUNCE_TIMER_ID: usize = 0x4C58;
 const CLIPBOARD_DEBOUNCE_MS: u32 = 120;
 const AUTO_UPDATE_TIMER_ID: usize = 0x4C59;
 const AUTO_UPDATE_DELAY_MS: u32 = 5_000;
+const PREWARM_TIMER_ID: usize = 0x4C5A;
 const WM_APP_TRAY: u32 = WM_APP + 1;
 const WM_APP_WEB_MESSAGE: u32 = WM_APP + 2;
 const WM_APP_ENGINE_EVENT: u32 = WM_APP + 3;
@@ -120,6 +127,7 @@ const WM_APP_WIN_TAP_HOTKEY: u32 = WM_APP + 13;
 const WM_APP_WIN_TAP_RECORDED: u32 = WM_APP + 14;
 const WM_APP_AUX_WINDOW_HIDDEN: u32 = WM_APP + 15;
 const WM_APP_SUSPEND_RESULT: u32 = WM_APP + 16;
+const WM_APP_LOW_MEMORY: u32 = WM_APP + 17;
 
 const MAIN_CLASS_NAME: PCWSTR = w!("LumenWinLauncherHost");
 const MAIN_WINDOW_TITLE: PCWSTR = w!("Lumen");
@@ -135,6 +143,118 @@ unsafe extern "system" {
         lp_name: PCWSTR,
     ) -> *mut core::ffi::c_void;
     fn GetUserDefaultLocaleName(lp_locale_name: *mut u16, cch_locale_name: i32) -> i32;
+    fn GetTickCount() -> u32;
+}
+
+unsafe extern "system" fn low_memory_wait_callback(
+    ctx: *mut core::ffi::c_void,
+    timer_or_wait_fired: bool,
+) {
+    if timer_or_wait_fired {
+        return;
+    }
+    let hwnd_raw = ctx as isize;
+    if hwnd_raw != 0 {
+        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_APP_LOW_MEMORY, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// One-shot OS low-memory resource notification watcher posting `WM_APP_LOW_MEMORY` to the UI
+/// HWND without moving any `ShellRuntime` pointer or COM object onto threadpool threads.
+pub(super) struct LowMemoryWatcher {
+    notify_handle: HANDLE,
+    wait_handle: HANDLE,
+    hwnd_raw: isize,
+}
+
+impl LowMemoryWatcher {
+    fn register(hwnd_raw: isize) -> Option<Self> {
+        if hwnd_raw == 0 {
+            return None;
+        }
+        let notify_handle =
+            unsafe { CreateMemoryResourceNotification(LowMemoryResourceNotification) }.ok()?;
+        if notify_handle.is_invalid() {
+            return None;
+        }
+        let mut watcher = Self {
+            notify_handle,
+            wait_handle: HANDLE::default(),
+            hwnd_raw,
+        };
+        watcher.rearm_if_normal();
+        Some(watcher)
+    }
+
+    fn is_low_memory(&self) -> bool {
+        let mut state = windows::core::BOOL(0);
+        unsafe { QueryMemoryResourceNotification(self.notify_handle, &mut state) }.is_ok()
+            && state.as_bool()
+    }
+
+    fn unregister_wait(&mut self) {
+        if !self.wait_handle.is_invalid() {
+            let handle = std::mem::take(&mut self.wait_handle);
+            unsafe {
+                let _ = UnregisterWaitEx(handle, Some(INVALID_HANDLE_VALUE));
+            }
+        }
+    }
+
+    fn rearm_if_normal(&mut self) {
+        if self.is_low_memory() || self.hwnd_raw == 0 {
+            return;
+        }
+        if !self.wait_handle.is_invalid() {
+            return;
+        }
+        let mut wait_handle = HANDLE::default();
+        if unsafe {
+            RegisterWaitForSingleObject(
+                &mut wait_handle,
+                self.notify_handle,
+                Some(low_memory_wait_callback),
+                Some(self.hwnd_raw as *const core::ffi::c_void),
+                INFINITE,
+                WT_EXECUTEONLYONCE,
+            )
+        }
+        .is_ok()
+        {
+            self.wait_handle = wait_handle;
+        }
+    }
+
+    fn on_notified(&mut self) {
+        self.unregister_wait();
+    }
+}
+
+impl Drop for LowMemoryWatcher {
+    fn drop(&mut self) {
+        self.unregister_wait();
+        if !self.notify_handle.is_invalid() {
+            let handle = std::mem::take(&mut self.notify_handle);
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+}
+
+fn user_idle_duration_ms() -> u32 {
+    let mut lii = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    if !unsafe { GetLastInputInfo(&mut lii) }.as_bool() {
+        return 0;
+    }
+    let now = unsafe { GetTickCount() };
+    now.wrapping_sub(lii.dwTime)
 }
 
 pub(super) enum ShowProbeJob {
@@ -852,6 +972,8 @@ pub(super) struct ShellRuntime {
     pub(super) main_webview: RefCell<Option<WebViewHost>>,
     pub(super) floating_webview: RefCell<Option<WebViewHost>>,
     pub(super) webview_idle: RefCell<crate::webview::WebViewIdleLifecycle>,
+    pub(super) low_memory_watcher: RefCell<Option<LowMemoryWatcher>>,
+    pub(super) pending_wake_id: Cell<Option<u64>>,
     pub(super) settings_window: SettingsWindow,
     pub(super) agent_window: AgentWindow,
     pub(super) agent_rx: Receiver<AgentUiMsg>,
@@ -920,6 +1042,20 @@ impl ShellRuntime {
         None
     }
 
+    fn main_webview_config(&self, hwnd: HWND) -> WebViewConfig {
+        let registry = self.core.borrow().preview_registry();
+        WebViewConfig {
+            parent_hwnd: hwnd,
+            user_data_dir: self.user_data_dir.clone(),
+            initial_url: UI_ORIGIN.to_string(),
+            enable_web_messages: true,
+            transparent_background: self.main_backdrop_active.get(),
+            registry,
+            inbound_tx: self.inbound_tx.clone(),
+            notify_msg: WM_APP_WEB_MESSAGE,
+        }
+    }
+
     pub(super) fn ensure_main_webview(&self) -> Result<()> {
         if self.main_webview.borrow().is_some() {
             return Ok(());
@@ -927,24 +1063,244 @@ impl ShellRuntime {
         let Some(hwnd) = self.main_hwnd() else {
             anyhow::bail!("main launcher window unavailable");
         };
-        let registry = self.core.borrow().preview_registry();
         let shared_env = self.ensure_shared_webview_env();
-        let host = WebViewHost::create_with_env(
-            WebViewConfig {
-                parent_hwnd: hwnd,
-                user_data_dir: self.user_data_dir.clone(),
-                initial_url: UI_ORIGIN.to_string(),
-                enable_web_messages: true,
-                transparent_background: self.main_backdrop_active.get(),
-                registry,
-                inbound_tx: self.inbound_tx.clone(),
-                notify_msg: WM_APP_WEB_MESSAGE,
-            },
-            shared_env.as_ref(),
-        )
-        .context("create launcher WebView2 host")?;
+        let host =
+            WebViewHost::create_with_env(self.main_webview_config(hwnd), shared_env.as_ref())
+                .context("create launcher WebView2 host")?;
         *self.main_webview.borrow_mut() = Some(host);
         Ok(())
+    }
+
+    fn is_main_visible(&self) -> bool {
+        self.main_hwnd()
+            .is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() })
+    }
+
+    fn is_low_memory(&self) -> bool {
+        self.low_memory_watcher
+            .borrow()
+            .as_ref()
+            .is_some_and(LowMemoryWatcher::is_low_memory)
+    }
+
+    fn arm_prewarm_timer(&self, delay_ms: u32) {
+        if let Some(hwnd) = self.main_hwnd() {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), PREWARM_TIMER_ID);
+                let _ = SetTimer(Some(hwnd), PREWARM_TIMER_ID, delay_ms, None);
+            }
+        }
+    }
+
+    fn cancel_prewarm_timer(&self) {
+        if let Some(hwnd) = self.main_hwnd() {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), PREWARM_TIMER_ID);
+            }
+        }
+    }
+
+    fn schedule_background_prewarm(&self) {
+        let snap = self.visibility_snapshot();
+        let low_memory = self.is_low_memory();
+        if let Some(delay_ms) = self
+            .webview_idle
+            .borrow_mut()
+            .schedule_prewarm(true, snap, low_memory)
+        {
+            self.arm_prewarm_timer(delay_ms);
+        }
+    }
+
+    fn start_async_main_webview_init(self: &Rc<Self>, generation: u64) {
+        let Some(hwnd) = self.main_hwnd() else {
+            self.finish_async_main_webview_init(generation, false);
+            return;
+        };
+        if self.main_webview.borrow().is_some() {
+            self.finish_async_main_webview_init(generation, true);
+            return;
+        }
+        let existing_env = self.shared_webview_env.borrow().as_ref().cloned();
+        if let Some(env) = existing_env {
+            self.start_async_main_controller_init(generation, hwnd, &env);
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        let user_data_dir = self.user_data_dir.clone();
+        SharedWebViewEnvironment::create_async(&user_data_dir, move |res| {
+            let Some(rt) = weak.upgrade() else {
+                return;
+            };
+            if rt.shutting_down.get()
+                || !rt
+                    .webview_idle
+                    .borrow()
+                    .matches_inflight_generation(generation)
+            {
+                return;
+            }
+            match res {
+                Ok(env) => {
+                    *rt.shared_webview_env.borrow_mut() = Some(env.clone());
+                    let Some(cur_hwnd) = rt.main_hwnd() else {
+                        rt.finish_async_main_webview_init(generation, false);
+                        return;
+                    };
+                    rt.start_async_main_controller_init(generation, cur_hwnd, &env);
+                }
+                Err(_) => {
+                    rt.finish_async_main_webview_init(generation, false);
+                }
+            }
+        });
+    }
+
+    fn start_async_main_controller_init(
+        self: &Rc<Self>,
+        generation: u64,
+        hwnd: HWND,
+        env: &SharedWebViewEnvironment,
+    ) {
+        let config = self.main_webview_config(hwnd);
+        let weak = Rc::downgrade(self);
+        WebViewHost::create_controller_async(env, config, false, move |res| {
+            let Some(rt) = weak.upgrade() else {
+                if let Ok(mut wv) = res {
+                    wv.close();
+                }
+                return;
+            };
+            if rt.shutting_down.get()
+                || !rt
+                    .webview_idle
+                    .borrow()
+                    .matches_inflight_generation(generation)
+            {
+                if let Ok(mut wv) = res {
+                    wv.close();
+                }
+                return;
+            }
+            match res {
+                Ok(mut host) => {
+                    {
+                        let mut slot = rt.main_webview.borrow_mut();
+                        if slot.is_none() {
+                            *slot = Some(host);
+                        } else {
+                            host.close();
+                        }
+                    }
+                    rt.finish_async_main_webview_init(generation, true);
+                }
+                Err(_) => {
+                    rt.finish_async_main_webview_init(generation, false);
+                }
+            }
+        });
+    }
+
+    fn finish_async_main_webview_init(self: &Rc<Self>, generation: u64, succeeded: bool) {
+        let completion = self.webview_idle.borrow_mut().on_async_init_finished(
+            generation,
+            succeeded,
+            self.shutting_down.get(),
+            self.is_low_memory(),
+        );
+        match completion {
+            crate::webview::AsyncInitCompletion::Discard
+            | crate::webview::AsyncInitCompletion::PrewarmFailedSilent => {}
+            crate::webview::AsyncInitCompletion::HiddenReadyHotResidency { timer_ms } => {
+                // Keep hidden prewarmed controller warm for one bounded 60s window;
+                // never call ShowWindow, MoveFocus, or refresh_results().
+                self.arm_idle_timer(timer_ms);
+            }
+            crate::webview::AsyncInitCompletion::HiddenReadyLowMemory => {
+                if let Some(wv) = self.main_webview.borrow().as_ref() {
+                    let _ = wv.set_low_memory_target();
+                }
+                if let Some(hwnd) = self.main_hwnd() {
+                    self.run_idle_suspend_actions(hwnd);
+                }
+            }
+            crate::webview::AsyncInitCompletion::ShowReady { wake_kind } => {
+                let wake_id = self.pending_wake_id.take();
+                match wake_kind {
+                    crate::webview::WakeTriggerKind::Search => {
+                        self.show_panel_ready(wake_id, None);
+                    }
+                    crate::webview::WakeTriggerKind::Clipboard => {
+                        self.show_clipboard_panel_ready(false, wake_id, None);
+                    }
+                }
+            }
+            crate::webview::AsyncInitCompletion::ShowFailed {
+                wake_kind,
+                allow_controlled_retry,
+            } => {
+                let wake_id = self.pending_wake_id.take();
+                if allow_controlled_retry && self.ensure_main_webview().is_ok() {
+                    match wake_kind {
+                        crate::webview::WakeTriggerKind::Search => {
+                            self.show_panel_ready(wake_id, None);
+                        }
+                        crate::webview::WakeTriggerKind::Clipboard => {
+                            self.show_clipboard_panel_ready(false, wake_id, None);
+                        }
+                    }
+                    return;
+                }
+                if let Some(wake_id) = wake_id {
+                    self.core
+                        .borrow_mut()
+                        .wake_telemetry_mut()
+                        .cancel_pending(Some(wake_id));
+                }
+                if let Some(hwnd) = self.main_hwnd() {
+                    let is_zh = self.core.borrow().is_zh();
+                    let err = anyhow::anyhow!("WebView2 initialization failed");
+                    show_fatal_error_dialog(Some(hwnd), is_zh, &err);
+                }
+            }
+        }
+    }
+
+    fn run_idle_suspend_actions(&self, hwnd: HWND) {
+        if self.shutting_down.get() {
+            return;
+        }
+        let snap = self.visibility_snapshot();
+        let actions = self.webview_idle.borrow_mut().on_idle_timer(snap);
+        if actions.release_settings_webview {
+            let _ = self.settings_window.release_webview_if_hidden();
+        }
+        if actions.release_floating_webview
+            && let Some(mut wv) = self.floating_webview.borrow_mut().take()
+        {
+            wv.close();
+        }
+        if actions.release_agent_webview {
+            let _ = self.agent_window.release_webview_if_idle_hidden();
+        }
+        if actions.clear_preview_buffers
+            && let Ok(mut reg) = self.core.borrow().preview_registry().lock()
+        {
+            reg.clear();
+        }
+        if actions.try_suspend_main
+            && let Some(wv) = self.main_webview.borrow().as_ref()
+        {
+            let hwnd_raw = hwnd.0 as isize;
+            let _ = wv.try_suspend_with_callback(move |ok| {
+                post_suspend_result(hwnd_raw, ok);
+            });
+        }
+        if actions.trim_webview_working_sets
+            && let Some(env) = self.shared_webview_env.borrow().as_ref()
+        {
+            let _ = env.trim_process_working_sets();
+        }
     }
 
     pub(super) fn cancel_active_quick_agent_run(&self) {
@@ -1724,18 +2080,88 @@ impl ShellRuntime {
     }
 
     fn show_panel(self: &Rc<Self>) {
+        self.show_panel_with_t0(Instant::now());
+    }
+
+    fn show_panel_with_t0(self: &Rc<Self>, t0: Instant) {
+        if self.main_hwnd().is_none() {
+            return;
+        }
+        let main_exists = self.main_webview.borrow().is_some();
+        if !main_exists {
+            let mode = self.webview_idle.borrow().classify_wake_start(false);
+            let action = self
+                .webview_idle
+                .borrow_mut()
+                .on_wake_requested(false, crate::webview::WakeTriggerKind::Search);
+            match action {
+                crate::webview::WakeInitAction::PromoteInFlight { .. } => {
+                    if self.pending_wake_id.get().is_none() {
+                        let wake_id = self.core.borrow_mut().wake_telemetry_mut().begin_wake(
+                            mode,
+                            crate::webview::WakeTriggerKind::Search,
+                            t0,
+                        );
+                        self.pending_wake_id.set(Some(wake_id));
+                    }
+                    return;
+                }
+                crate::webview::WakeInitAction::CancelPendingShow => {
+                    if let Some(wake_id) = self.pending_wake_id.take() {
+                        self.core
+                            .borrow_mut()
+                            .wake_telemetry_mut()
+                            .cancel_pending(Some(wake_id));
+                    }
+                    return;
+                }
+                crate::webview::WakeInitAction::StartForegroundAsync {
+                    generation,
+                    cancel_prewarm_timer,
+                } => {
+                    if cancel_prewarm_timer {
+                        self.cancel_prewarm_timer();
+                    }
+                    let wake_id = self.core.borrow_mut().wake_telemetry_mut().begin_wake(
+                        crate::webview::WakeStartMode::Cold,
+                        crate::webview::WakeTriggerKind::Search,
+                        t0,
+                    );
+                    self.pending_wake_id.set(Some(wake_id));
+                    self.start_async_main_webview_init(generation);
+                    return;
+                }
+                crate::webview::WakeInitAction::AlreadyReady => {}
+            }
+        }
+        self.show_panel_ready(None, Some(t0));
+    }
+
+    fn show_panel_ready(self: &Rc<Self>, existing_wake_id: Option<u64>, t0_opt: Option<Instant>) {
         let Some(hwnd) = self.main_hwnd() else {
             return;
         };
         // Fast (<1ms) foreground HWND snapshot only — zero synchronous UIA/COM/dialog probing before ShowWindow.
         let prev_isize = self.resolve_target_foreground_hwnd();
 
+        let main_exists = self.main_webview.borrow().is_some();
+        let wake_mode = self.webview_idle.borrow().classify_wake_start(main_exists);
         let wake = self.webview_idle.borrow_mut().on_main_shown();
         if wake.cancel_idle_timer {
             self.cancel_idle_timer();
         }
+        self.cancel_prewarm_timer();
+        if let Some(watcher) = self.low_memory_watcher.borrow_mut().as_mut() {
+            watcher.rearm_if_normal();
+        }
         if let Err(err) = self.ensure_main_webview() {
             let _ = self.webview_idle.borrow_mut().on_main_hidden();
+            if let Some(wake_id) = existing_wake_id {
+                self.core
+                    .borrow_mut()
+                    .wake_telemetry_mut()
+                    .cancel_pending(Some(wake_id));
+            }
             let is_zh = self.core.borrow().is_zh();
             show_fatal_error_dialog(Some(hwnd), is_zh, &err);
             return;
@@ -1745,8 +2171,22 @@ impl ShellRuntime {
         {
             let _ = wv.resume();
         }
+        let wake_id = existing_wake_id.unwrap_or_else(|| {
+            let t0 = t0_opt.unwrap_or_else(Instant::now);
+            self.core.borrow_mut().wake_telemetry_mut().begin_wake(
+                wake_mode,
+                crate::webview::WakeTriggerKind::Search,
+                t0,
+            )
+        });
+        let dom_ready = self.webview_idle.borrow().is_main_dom_ready();
         let (show_generation, selection_enabled, tracker_handle, recent_files_engine, effects) = {
             let mut core = self.core.borrow_mut();
+            if dom_ready {
+                core.set_pending_wake_id(Some(wake_id));
+            } else {
+                self.pending_wake_id.set(Some(wake_id));
+            }
             let (show_gen, effects) = core.prepare_for_instant_show(prev_isize, None);
             let recent_files_engine = core
                 .recent_files_pending_in_show()
@@ -1767,6 +2207,10 @@ impl ShellRuntime {
             .filter(|e| !matches!(e, HostEffect::ResizePanel))
             .collect();
         self.execute_effects(effects);
+        self.core
+            .borrow_mut()
+            .wake_telemetry_mut()
+            .record_host_state_sent(wake_id, Instant::now());
         if let Some(wv) = self.main_webview.borrow().as_ref() {
             let _ = wv.set_visible(true);
         }
@@ -1774,6 +2218,10 @@ impl ShellRuntime {
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
         }
+        self.core
+            .borrow_mut()
+            .wake_telemetry_mut()
+            .record_hwnd_visible(wake_id, Instant::now());
         if let Some(wv) = self.main_webview.borrow().as_ref() {
             let _ = wv.focus();
             if wake.restore_normal_memory {
@@ -1809,8 +2257,15 @@ impl ShellRuntime {
         let was_visible = self
             .main_hwnd()
             .is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() });
+        if let Some(wake_id) = self.pending_wake_id.take() {
+            self.core
+                .borrow_mut()
+                .wake_telemetry_mut()
+                .cancel_pending(Some(wake_id));
+        }
         self.cancel_active_quick_agent_run();
         let state_msg = self.core.try_borrow_mut().ok().map(|mut core| {
+            core.set_pending_wake_id(None);
             core.dismiss_transient_state();
             core.state_update_message()
         });
@@ -1827,6 +2282,9 @@ impl ShellRuntime {
                 let _ = wv.set_low_memory_target();
             }
         }
+        if let Some(watcher) = self.low_memory_watcher.borrow_mut().as_mut() {
+            watcher.rearm_if_normal();
+        }
         if let Some(hwnd) = self.main_hwnd() {
             unsafe {
                 let _ = ShowWindow(hwnd, SW_HIDE);
@@ -1837,18 +2295,18 @@ impl ShellRuntime {
         }
     }
 
-    fn toggle_panel(self: &Rc<Self>) {
+    fn toggle_panel_with_t0(self: &Rc<Self>, t0: Instant) {
         let Some(hwnd) = self.main_hwnd() else {
             return;
         };
         if unsafe { IsWindowVisible(hwnd).as_bool() } {
             self.hide_panel();
         } else {
-            self.show_panel();
+            self.show_panel_with_t0(t0);
         }
     }
 
-    fn toggle_clipboard_panel(self: &Rc<Self>) {
+    fn toggle_clipboard_panel_with_t0(self: &Rc<Self>, t0: Instant) {
         let Some(hwnd) = self.main_hwnd() else {
             return;
         };
@@ -1857,10 +2315,69 @@ impl ShellRuntime {
             self.hide_panel();
             return;
         }
-        self.show_clipboard_panel(visible);
+        self.show_clipboard_panel_with_t0(visible, t0);
     }
 
-    fn show_clipboard_panel(self: &Rc<Self>, already_visible: bool) {
+    fn show_clipboard_panel_with_t0(self: &Rc<Self>, already_visible: bool, t0: Instant) {
+        if self.main_hwnd().is_none() {
+            return;
+        }
+        let main_exists = self.main_webview.borrow().is_some();
+        if !main_exists {
+            let mode = self.webview_idle.borrow().classify_wake_start(false);
+            let action = self
+                .webview_idle
+                .borrow_mut()
+                .on_wake_requested(false, crate::webview::WakeTriggerKind::Clipboard);
+            match action {
+                crate::webview::WakeInitAction::PromoteInFlight { .. } => {
+                    if self.pending_wake_id.get().is_none() {
+                        let wake_id = self.core.borrow_mut().wake_telemetry_mut().begin_wake(
+                            mode,
+                            crate::webview::WakeTriggerKind::Clipboard,
+                            t0,
+                        );
+                        self.pending_wake_id.set(Some(wake_id));
+                    }
+                    return;
+                }
+                crate::webview::WakeInitAction::CancelPendingShow => {
+                    if let Some(wake_id) = self.pending_wake_id.take() {
+                        self.core
+                            .borrow_mut()
+                            .wake_telemetry_mut()
+                            .cancel_pending(Some(wake_id));
+                    }
+                    return;
+                }
+                crate::webview::WakeInitAction::StartForegroundAsync {
+                    generation,
+                    cancel_prewarm_timer,
+                } => {
+                    if cancel_prewarm_timer {
+                        self.cancel_prewarm_timer();
+                    }
+                    let wake_id = self.core.borrow_mut().wake_telemetry_mut().begin_wake(
+                        crate::webview::WakeStartMode::Cold,
+                        crate::webview::WakeTriggerKind::Clipboard,
+                        t0,
+                    );
+                    self.pending_wake_id.set(Some(wake_id));
+                    self.start_async_main_webview_init(generation);
+                    return;
+                }
+                crate::webview::WakeInitAction::AlreadyReady => {}
+            }
+        }
+        self.show_clipboard_panel_ready(already_visible, None, Some(t0));
+    }
+
+    fn show_clipboard_panel_ready(
+        self: &Rc<Self>,
+        already_visible: bool,
+        existing_wake_id: Option<u64>,
+        t0_opt: Option<Instant>,
+    ) {
         let Some(hwnd) = self.main_hwnd() else {
             return;
         };
@@ -1870,12 +2387,24 @@ impl ShellRuntime {
             self.resolve_target_foreground_hwnd()
         };
 
+        let main_exists = self.main_webview.borrow().is_some();
+        let wake_mode = self.webview_idle.borrow().classify_wake_start(main_exists);
         let wake = self.webview_idle.borrow_mut().on_main_shown();
         if wake.cancel_idle_timer {
             self.cancel_idle_timer();
         }
+        self.cancel_prewarm_timer();
+        if let Some(watcher) = self.low_memory_watcher.borrow_mut().as_mut() {
+            watcher.rearm_if_normal();
+        }
         if let Err(err) = self.ensure_main_webview() {
             let _ = self.webview_idle.borrow_mut().on_main_hidden();
+            if let Some(wake_id) = existing_wake_id {
+                self.core
+                    .borrow_mut()
+                    .wake_telemetry_mut()
+                    .cancel_pending(Some(wake_id));
+            }
             let is_zh = self.core.borrow().is_zh();
             show_fatal_error_dialog(Some(hwnd), is_zh, &err);
             return;
@@ -1889,8 +2418,22 @@ impl ShellRuntime {
             self.cancel_active_quick_agent_run();
             self.hide_floating_preview(false);
         }
+        let wake_id = existing_wake_id.unwrap_or_else(|| {
+            let t0 = t0_opt.unwrap_or_else(Instant::now);
+            self.core.borrow_mut().wake_telemetry_mut().begin_wake(
+                wake_mode,
+                crate::webview::WakeTriggerKind::Clipboard,
+                t0,
+            )
+        });
+        let dom_ready = self.webview_idle.borrow().is_main_dom_ready();
         let effects = {
             let mut core = self.core.borrow_mut();
+            if dom_ready {
+                core.set_pending_wake_id(Some(wake_id));
+            } else {
+                self.pending_wake_id.set(Some(wake_id));
+            }
             let target_hwnd = if already_visible && core.last_foreground_hwnd != 0 {
                 core.last_foreground_hwnd
             } else {
@@ -1905,6 +2448,10 @@ impl ShellRuntime {
             .filter(|e| !matches!(e, HostEffect::ResizePanel))
             .collect();
         self.execute_effects(effects);
+        self.core
+            .borrow_mut()
+            .wake_telemetry_mut()
+            .record_host_state_sent(wake_id, Instant::now());
         if let Some(wv) = self.main_webview.borrow().as_ref() {
             let _ = wv.set_visible(true);
         }
@@ -1912,6 +2459,10 @@ impl ShellRuntime {
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
         }
+        self.core
+            .borrow_mut()
+            .wake_telemetry_mut()
+            .record_hwnd_visible(wake_id, Instant::now());
         if let Some(wv) = self.main_webview.borrow().as_ref() {
             let _ = wv.focus();
             if wake.restore_normal_memory {
@@ -2456,7 +3007,20 @@ impl ShellRuntime {
 
     fn drain_inbound_messages(self: &Rc<Self>) {
         while let Ok(msg) = self.inbound_rx.try_recv() {
-            if matches!(msg, UiToHost::AgentWindowReady) {
+            if matches!(msg, UiToHost::Ready) {
+                self.webview_idle.borrow_mut().on_main_dom_ready();
+                let is_hidden_prewarm =
+                    !self.is_main_visible() && !self.webview_idle.borrow().has_promoted_init();
+                if is_hidden_prewarm {
+                    // Hidden prewarm Ready only marks DOM availability; skip refresh_results()
+                    // and hidden IPC until the first real show forces a fresh state sync.
+                    self.core.borrow_mut().mark_main_dom_ready_hidden();
+                    continue;
+                }
+                if let Some(wake_id) = self.pending_wake_id.take() {
+                    self.core.borrow_mut().set_pending_wake_id(Some(wake_id));
+                }
+            } else if matches!(msg, UiToHost::AgentWindowReady) {
                 let _ = self.agent_window.mark_ready();
             } else if matches!(msg, UiToHost::CancelAiPrompt) {
                 self.cancel_active_quick_agent_run();
@@ -3463,6 +4027,15 @@ impl ShellRuntime {
             return;
         }
         self.shutdown_flag.store(true, Ordering::Release);
+        self.webview_idle.borrow_mut().on_shutdown();
+        self.cancel_prewarm_timer();
+        if let Some(wake_id) = self.pending_wake_id.take() {
+            self.core
+                .borrow_mut()
+                .wake_telemetry_mut()
+                .cancel_pending(Some(wake_id));
+        }
+        *self.low_memory_watcher.borrow_mut() = None;
         self.pending_search.1.notify_all();
         self.pending_preview_render.1.notify_all();
         self.pending_show_probe.1.notify_all();
@@ -3514,6 +4087,7 @@ impl ShellRuntime {
                 let _ = KillTimer(Some(mh), IDLE_SUSPEND_TIMER_ID);
                 let _ = KillTimer(Some(mh), CLIPBOARD_DEBOUNCE_TIMER_ID);
                 let _ = KillTimer(Some(mh), AUTO_UPDATE_TIMER_ID);
+                let _ = KillTimer(Some(mh), PREWARM_TIMER_ID);
                 let _ = RemoveClipboardFormatListener(mh);
                 let _ = DestroyWindow(mh);
             }
@@ -3632,6 +4206,8 @@ pub fn run_desktop_shell(start_hidden: bool) -> Result<()> {
         main_webview: RefCell::new(None),
         floating_webview: RefCell::new(None),
         webview_idle: RefCell::new(crate::webview::WebViewIdleLifecycle::new()),
+        low_memory_watcher: RefCell::new(None),
+        pending_wake_id: Cell::new(None),
         settings_window: SettingsWindow::new(),
         agent_window: AgentWindow::new(),
         agent_rx,
@@ -3701,6 +4277,7 @@ pub fn run_desktop_shell(start_hidden: bool) -> Result<()> {
         )?
     };
     runtime.hwnd.set(hwnd.0 as isize);
+    *runtime.low_memory_watcher.borrow_mut() = LowMemoryWatcher::register(hwnd.0 as isize);
     runtime
         .settings_window
         .set_aux_hidden_msg(WM_APP_AUX_WINDOW_HIDDEN);
@@ -3831,7 +4408,11 @@ pub fn run_desktop_shell(start_hidden: bool) -> Result<()> {
     }
 
     // Show panel initially unless launched with `--background` / `--hidden`.
-    if !start_hidden {
+    // In background mode, arm a single delayed idle prewarm timer so login stays lightweight
+    // while avoiding a cold WebView2 creation wait on the first hotkey wake.
+    if start_hidden {
+        runtime.schedule_background_prewarm();
+    } else {
         runtime.show_panel();
     }
 
@@ -3928,15 +4509,16 @@ fn handle_main_message(
 ) -> LRESULT {
     match msg {
         WM_HOTKEY => {
+            let t0 = Instant::now();
             if wparam.0 == HOTKEY_ID as usize {
-                runtime.toggle_panel();
+                runtime.toggle_panel_with_t0(t0);
             } else if wparam.0 == CLIPBOARD_HOTKEY_ID as usize {
-                runtime.toggle_clipboard_panel();
+                runtime.toggle_clipboard_panel_with_t0(t0);
             }
             LRESULT(0)
         }
         WM_APP_WIN_TAP_HOTKEY => {
-            runtime.toggle_panel();
+            runtime.toggle_panel_with_t0(Instant::now());
             LRESULT(0)
         }
         WM_APP_WIN_TAP_RECORDED => {
@@ -3965,8 +4547,29 @@ fn handle_main_message(
             runtime.schedule_clipboard_update(hwnd);
             LRESULT(0)
         }
+        WM_APP_LOW_MEMORY => {
+            if let Some(watcher) = runtime.low_memory_watcher.borrow_mut().as_mut() {
+                watcher.on_notified();
+            }
+            if !runtime.shutting_down.get() {
+                let snap = runtime.visibility_snapshot();
+                let plan = runtime.webview_idle.borrow_mut().on_low_memory(snap);
+                if plan.cancel_prewarm_timer {
+                    runtime.cancel_prewarm_timer();
+                }
+                if plan.set_low_memory
+                    && let Some(wv) = runtime.main_webview.borrow().as_ref()
+                {
+                    let _ = wv.set_low_memory_target();
+                }
+                if plan.trigger_suspend_now {
+                    runtime.run_idle_suspend_actions(hwnd);
+                }
+            }
+            LRESULT(0)
+        }
         WM_APP_SHOW_EXISTING => {
-            runtime.show_panel();
+            runtime.show_panel_with_t0(Instant::now());
             LRESULT(0)
         }
         WM_APP_TRAY => {
@@ -4387,43 +4990,36 @@ fn handle_main_message(
                 }
                 return LRESULT(0);
             }
+            if wparam.0 == PREWARM_TIMER_ID {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), PREWARM_TIMER_ID);
+                }
+                if !runtime.shutting_down.get() {
+                    let snap = runtime.visibility_snapshot();
+                    let idle_ms = user_idle_duration_ms();
+                    let low_memory = runtime.is_low_memory();
+                    let action = runtime
+                        .webview_idle
+                        .borrow_mut()
+                        .on_prewarm_timer(snap, idle_ms, low_memory, false);
+                    match action {
+                        crate::webview::PrewarmTimerAction::Start { generation } => {
+                            runtime.start_async_main_webview_init(generation);
+                        }
+                        crate::webview::PrewarmTimerAction::Reschedule { delay_ms } => {
+                            runtime.arm_prewarm_timer(delay_ms);
+                        }
+                        crate::webview::PrewarmTimerAction::Cancel
+                        | crate::webview::PrewarmTimerAction::Noop => {}
+                    }
+                }
+                return LRESULT(0);
+            }
             if wparam.0 == IDLE_SUSPEND_TIMER_ID {
                 unsafe {
                     let _ = KillTimer(Some(hwnd), IDLE_SUSPEND_TIMER_ID);
                 }
-                if !runtime.shutting_down.get() {
-                    let snap = runtime.visibility_snapshot();
-                    let actions = runtime.webview_idle.borrow_mut().on_idle_timer(snap);
-                    if actions.release_settings_webview {
-                        let _ = runtime.settings_window.release_webview_if_hidden();
-                    }
-                    if actions.release_floating_webview
-                        && let Some(mut wv) = runtime.floating_webview.borrow_mut().take()
-                    {
-                        wv.close();
-                    }
-                    if actions.release_agent_webview {
-                        let _ = runtime.agent_window.release_webview_if_idle_hidden();
-                    }
-                    if actions.clear_preview_buffers
-                        && let Ok(mut reg) = runtime.core.borrow().preview_registry().lock()
-                    {
-                        reg.clear();
-                    }
-                    if actions.try_suspend_main
-                        && let Some(wv) = runtime.main_webview.borrow().as_ref()
-                    {
-                        let hwnd_raw = hwnd.0 as isize;
-                        let _ = wv.try_suspend_with_callback(move |ok| {
-                            post_suspend_result(hwnd_raw, ok);
-                        });
-                    }
-                    if actions.trim_webview_working_sets
-                        && let Some(env) = runtime.shared_webview_env.borrow().as_ref()
-                    {
-                        let _ = env.trim_process_working_sets();
-                    }
-                }
+                runtime.run_idle_suspend_actions(hwnd);
                 return LRESULT(0);
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }

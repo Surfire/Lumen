@@ -12,7 +12,7 @@ from .analyzer import analyze_recording
 from .compare import compare_results
 from .corpus import prepare_corpus
 from .profiles import CANONICAL_TOOL_ORDER
-from .runner import run_benchmark
+from .runner import run_benchmark, run_preflight
 
 
 def _parse_roi(raw: str | None) -> tuple[float, float, float, float] | None:
@@ -46,6 +46,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_prep.add_argument("--rounds", type=int, default=DEFAULT_ROUNDS, help=f"Shuffled trial rounds (default: {DEFAULT_ROUNDS})")
     p_prep.add_argument("--force", action="store_true", help="Clean and regenerate existing corpus directory")
 
+    # preflight
+    p_pre = sub.add_parser("preflight", help="Check installed app, running processes, Spotlight status, and permissions")
+    p_pre.add_argument("--tool", choices=CANONICAL_TOOL_ORDER, required=True, help="Launcher profile to inspect")
+    p_pre.add_argument("--corpus", type=Path, required=True, help="Prepared corpus directory")
+    p_pre.add_argument("--app-path", type=Path, default=None, help="Explicit .app bundle path override")
+
     # run
     p_run = sub.add_parser("run", help="Run black-box ScreenCaptureKit + CGEvent benchmark for one launcher")
     p_run.add_argument("--tool", choices=CANONICAL_TOOL_ORDER, required=True, help="Launcher profile to benchmark")
@@ -55,6 +61,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--fps", type=int, choices=(60, 120), default=60, help="ScreenCaptureKit FPS (60 or 120)")
     p_run.add_argument("--hotkey", type=str, default=None, help="Override launcher hotkey (e.g. option+space, command+space)")
     p_run.add_argument("--prefix", type=str, default=None, help="Override query prefix (e.g. \"'\")")
+    p_run.add_argument("--roi", type=str, default=None, help="Normalized ROI override: x,y,w,h")
     p_run.add_argument("--app-path", type=Path, default=None, help="Explicit .app bundle path override")
     p_run.add_argument("--dmg", type=Path, default=None, help="Optional official .dmg path to record installer size")
     p_run.add_argument("--icloud-dir", type=Path, default=None, help="Optional iCloud Drive test dir containing SF_DATALESS placeholders")
@@ -100,6 +107,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             rounds=ns.rounds,
             force=ns.force,
         )
+    elif ns.command == "preflight":
+        out = run_preflight(
+            tool_id=ns.tool,
+            corpus_dir=ns.corpus,
+            app_path_override=ns.app_path,
+            dry_run=True,
+        )
     elif ns.command == "run":
         out = run_benchmark(
             tool_id=ns.tool,
@@ -109,6 +123,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             fps=ns.fps,
             hotkey_override=ns.hotkey,
             prefix_override=ns.prefix,
+            roi_norm=_parse_roi(ns.roi),
             app_path_override=ns.app_path,
             dmg_path=ns.dmg,
             icloud_dir=ns.icloud_dir,

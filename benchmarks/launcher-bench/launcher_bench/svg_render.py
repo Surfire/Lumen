@@ -397,11 +397,15 @@ def render_shootout_svg(summary: dict[str, Any], theme: str = "dark") -> str:
         card_w=card_w,
         card_h=card_h,
         title="3. App Process-Group Footprint (MiB, lower is better)",
-        subtitle="Physical footprint after warmup + 10s idle (shared mds excluded)",
+        subtitle="Main + helper/Electron physical footprint (shared mds excluded)",
         rows=rows,
         value_getter=lambda r: r.get("app_footprint_mib"),
         text_getter=lambda r: (
-            f"{r['app_footprint_mib']:.1f} MiB"
+            (
+                f"{r['app_footprint_mib']:.1f} MiB ({int(r['app_process_count'])}p)"
+                if int(r.get("app_process_count") or 0) > 1
+                else f"{r['app_footprint_mib']:.1f} MiB"
+            )
             if r.get("app_footprint_mib") is not None
             else "TBD"
         ),

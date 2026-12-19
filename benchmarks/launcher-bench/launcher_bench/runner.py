@@ -17,7 +17,12 @@ from .corpus import load_corpus_metadata
 from .evidence import collect_environment, sanitize_obj, sanitize_text, write_sha256sums
 from .helper import ensure_helper_compiled, run_preflight_helper
 from .icloud import evaluate_hydration_audit, snapshot_icloud_dir
-from .metrics import measure_idle_cpu, measure_package_sizes, measure_process_group_footprint
+from .metrics import (
+    find_matching_processes,
+    measure_idle_cpu,
+    measure_package_sizes,
+    measure_process_group_footprint,
+)
 from .profiles import get_tool_profile, read_app_metadata, resolve_installed_app
 
 
@@ -35,7 +40,32 @@ def _check_spotlight_readiness(corpus_dir: Path, probe_filename: str | None = No
     )
     out = (res.stdout + "\n" + res.stderr).strip()
     lower = out.lower()
-    indexing_enabled = "indexing enabled" in lower and "indexing disabled" not in lower
+    if "unknown indexing state" in lower:
+        # On macOS 27 APFS SSV, `mdutil -s <subdir>` reports unknown state even when
+        # the backing data volume is enabled; fall back to the authoritative volume mount.
+        vol_path = Path("/")
+        if Path("/System/Volumes/Data").exists() and not str(corpus_dir).startswith("/Volumes/"):
+            vol_path = Path("/System/Volumes/Data")
+        else:
+            cand = corpus_dir
+            while cand != cand.parent:
+                if os.path.ismount(cand):
+                    vol_path = cand
+                    break
+                cand = cand.parent
+        vol_res = subprocess.run(
+            ["mdutil", "-s", str(vol_path)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        vol_out = (vol_res.stdout + "\n" + vol_res.stderr).strip()
+        vol_lower = vol_out.lower()
+        indexing_enabled = "indexing enabled" in vol_lower and "indexing disabled" not in vol_lower
+        out = f"{out}\n{vol_out}".strip()
+    else:
+        indexing_enabled = "indexing enabled" in lower and "indexing disabled" not in lower
 
     probe_indexed: bool | None = None
     if probe_filename and indexing_enabled:
@@ -97,7 +127,7 @@ def run_preflight(
         if not manifest.get("spotlight_indexable_hint", True):
             msg = (
                 f"Corpus {corpus_dir} appears excluded from Spotlight (e.g. under /tmp). "
-                "Place corpus under ~/LauncherBenchCorpus for Spotlight/Raycast/Alfred indexing."
+                "Place corpus under ~/LauncherBenchCorpus for Spotlight/Raycast/Alfred/Ueli indexing."
             )
             if dry_run:
                 warnings.append(msg)
@@ -110,6 +140,25 @@ def run_preflight(
                 f"Spotlight probe file {probe_name!r} was not yet returned by `mdfind -onlyin`; "
                 "ensure mds/mds_stores has finished indexing before trusting real results."
             )
+
+    running_procs = find_matching_processes(
+        profile.process_names,
+        helper_process_prefixes=profile.helper_process_prefixes,
+    )
+    running_summary = {
+        "total": len(running_procs),
+        "main": sum(1 for p in running_procs if p.get("role", "main") == "main"),
+        "helpers": sum(1 for p in running_procs if p.get("role") == "helper"),
+        "rss_mib": round(sum(p["rss_kib"] for p in running_procs) / 1024.0, 2),
+    }
+    if running_summary["total"] == 0:
+        if tool_id == "ueli":
+            warnings.append(
+                "Ueli is not currently running. Launch Ueli 9, enable its File Search extension "
+                "(Spotlight/mdfind backend), and verify its global hotkey before running."
+            )
+        else:
+            warnings.append(f"{profile.display_name} is not currently running; launch it and verify its hotkey before running.")
 
     if platform.system() == "Darwin":
         if helper_error:
@@ -136,6 +185,7 @@ def run_preflight(
             "corpus_seed": manifest.get("seed"),
             "corpus_paths_sha256": manifest.get("corpus_paths_sha256"),
             "spotlight": spotlight_info,
+            "running_processes": running_summary,
             "permissions": helper_preflight,
             "warnings": warnings,
             "blockers": blockers,
@@ -237,6 +287,7 @@ def run_benchmark(
     fps: int = 60,
     hotkey_override: str | None = None,
     prefix_override: str | None = None,
+    roi_norm: tuple[float, float, float, float] | None = None,
     app_path_override: Path | None = None,
     dmg_path: Path | None = None,
     icloud_dir: Path | None = None,
@@ -266,6 +317,14 @@ def run_benchmark(
 
     hotkey = hotkey_override or profile.default_hotkey
     prefix = profile.query_prefix if prefix_override is None else prefix_override
+    active_roi = roi_norm or profile.default_roi_norm
+    preflight_meta = preflight.get("app_metadata") or {}
+    if tool_id == "alfred" and str(preflight_meta.get("version") or "").startswith("6."):
+        display_name = "Alfred 6"
+        short_label = "Alfred 6"
+    else:
+        display_name = profile.display_name
+        short_label = profile.short_label
     app_overrides = {tool_id: app_path_override} if app_path_override else None
     env_doc = collect_environment(app_overrides=app_overrides, repo_root=Path(__file__).resolve().parent.parent)
     env_path = out_dir / "environment.json"
@@ -275,13 +334,15 @@ def run_benchmark(
         dry_doc = sanitize_obj(
             {
                 "schema_version": SCHEMA_VERSION,
+                "platform": "macos",
                 "status": "dry_run",
                 "synthetic_fixture": False,
                 "tool": tool_id,
-                "display_name": profile.display_name,
+                "display_name": display_name,
                 "hotkey": hotkey,
                 "mode_switch_command": profile.mode_switch_command,
                 "query_prefix": prefix,
+                "roi_norm": list(active_roi),
                 "fps": fps,
                 "corpus_entries": manifest.get("entries"),
                 "corpus_paths_sha256": manifest.get("corpus_paths_sha256"),
@@ -322,7 +383,7 @@ def run_benchmark(
         prefix,
     ]
     if profile.mode_switch_command:
-        record_cmd.extend(["--mode-switch", profile.mode_switch_command])
+        record_cmd.extend(["--mode-switch", profile.mode_switch_command, "--dismiss-escapes", "3"])
 
     subprocess.run(record_cmd, check=True)
 
@@ -330,7 +391,7 @@ def run_benchmark(
         events_path=events_path,
         tool_id=tool_id,
         video_path=video_path,
-        roi_norm=profile.default_roi_norm,
+        roi_norm=active_roi,
     )
 
     tts_result = measure_time_to_searchable(
@@ -339,7 +400,7 @@ def run_benchmark(
         hotkey=hotkey,
         mode_switch=profile.mode_switch_command,
         prefix=prefix,
-        roi_norm=profile.default_roi_norm,
+        roi_norm=active_roi,
         count=tts_count,
         spacing_s=tts_spacing_s,
         keep_probes=keep_probes,
@@ -349,9 +410,16 @@ def run_benchmark(
         time.sleep(cooldown_before_footprint_s)
 
     resolved_app = resolve_installed_app(profile, explicit_app_path=app_path_override)
-    footprint_info = measure_process_group_footprint(profile.process_names)
+    footprint_info = measure_process_group_footprint(
+        profile.process_names,
+        helper_process_prefixes=profile.helper_process_prefixes,
+    )
     package_info = measure_package_sizes(resolved_app, dmg_path=dmg_path)
-    idle_cpu = measure_idle_cpu(profile.process_names, duration_s=idle_seconds)
+    idle_cpu = measure_idle_cpu(
+        profile.process_names,
+        duration_s=idle_seconds,
+        helper_process_prefixes=profile.helper_process_prefixes,
+    )
 
     if icloud_dir is not None:
         icloud_after = snapshot_icloud_dir(icloud_dir)
@@ -384,16 +452,18 @@ def run_benchmark(
     result_doc = sanitize_obj(
         {
             "schema_version": SCHEMA_VERSION,
+            "platform": "macos",
             "status": "measured",
             "synthetic_fixture": False,
             "tool": tool_id,
-            "display_name": profile.display_name,
-            "short_label": profile.short_label,
+            "display_name": display_name,
+            "short_label": short_label,
             "tool_metadata": app_meta,
             "config": {
                 "hotkey": hotkey,
                 "mode_switch_command": profile.mode_switch_command,
                 "query_prefix": prefix,
+                "roi_norm": list(active_roi),
                 "fps": fps,
                 "uses_spotlight_mds": profile.uses_spotlight_mds,
             },

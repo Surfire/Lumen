@@ -18,16 +18,27 @@ from .profiles import CANONICAL_TOOL_ORDER, TOOL_PROFILES, read_app_metadata, re
 
 _USERS_RE = re.compile(r"(/Users/)(?!(?:<redacted>|Shared)(?:/|$))([^/\s\"']+)")
 _HOME_RE = re.compile(r"(/home/)(?!(?:<redacted>)(?:/|$))([^/\s\"']+)")
+_WIN_USERS_RE = re.compile(
+    r"([A-Za-z]:[/\\]Users[/\\])(?!(?:<redacted>|Public|Default|Default User|All Users)(?:[/\\]|$))([^/\\\s\"']+)",
+    re.IGNORECASE,
+)
 
 
 def sanitize_text(text: str, username: str | None = None, hostname: str | None = None) -> str:
-    """Redact local usernames and optional hostname from paths and text."""
+    """Redact local usernames and optional hostname from macOS/Linux/Windows paths and text."""
     out = _USERS_RE.sub(r"\1<redacted>", text)
     out = _HOME_RE.sub(r"\1<redacted>", out)
-    active_user = username or os.environ.get("USER") or getpass.getuser()
-    if active_user and active_user not in {"root", "<redacted>", "Shared"}:
+    out = _WIN_USERS_RE.sub(r"\1<redacted>", out)
+    active_user = username or os.environ.get("USER") or os.environ.get("USERNAME") or getpass.getuser()
+    if active_user and active_user not in {"root", "<redacted>", "Shared", "Public", "Default"}:
         out = out.replace(f"/Users/{active_user}", "/Users/<redacted>")
         out = out.replace(f"/home/{active_user}", "/home/<redacted>")
+        out = re.sub(
+            rf"([A-Za-z]:[/\\]Users[/\\]){re.escape(active_user)}(?=[/\\\s\"']|$)",
+            r"\1<redacted>",
+            out,
+            flags=re.IGNORECASE,
+        )
     if hostname:
         out = out.replace(hostname, "<host>")
     return out

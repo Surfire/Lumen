@@ -5,8 +5,6 @@ import UniformTypeIdentifiers
 struct SearchWindow: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Namespace private var selectionNamespace
     @ObservedObject var model: Launcher
     @ObservedObject var applicationIcons: ResultIconDisplay
     @ObservedObject var contextActions: ContextActions
@@ -540,11 +538,9 @@ struct SearchWindow: View {
     private var results: some View {
         let highlight = LauncherHighlight(model.activeHighlightQuery)
         let selection = model.selectedID
-        let fileHits = model.visibleResults.compactMap { result -> SearchHit? in
-            if case .file(let hit) = result { return hit }
-            return nil
-        }
-        let disambiguatedParents = Self.disambiguatedParentMap(for: fileHits)
+        let disambiguatedParents = model.disambiguatedParents
+        let installedAITools = LauncherAITools.cachedInstalled()
+        let showScrollIndicators = model.visibleResults.count > Self.maximumVisibleRows
         return ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 0) {
@@ -552,7 +548,7 @@ struct SearchWindow: View {
                         let selected = selection == result.id
                         switch result {
                         case .file(let hit):
-                            resultRow(hit, parentLabel: disambiguatedParents[hit.path], highlight: highlight, selected: selected).id(result.id)
+                            resultRow(hit, parentLabel: disambiguatedParents[hit.path], highlight: highlight, selected: selected, installedAITools: installedAITools).id(result.id)
                         case .action(let action): actionRow(action, highlight: highlight, selected: selected).id(result.id)
                         case .shortcut(let shortcut):
                             utilityRow(result, title: shortcut.title, detail: shortcut.detail, symbol: shortcut.symbol,
@@ -608,8 +604,8 @@ struct SearchWindow: View {
                     }
                 }
                 .padding(.horizontal, 10)
-                .animation(LumenMotion.selectionSpring(reduceMotion: reduceMotion), value: selection)
             }
+            .scrollIndicators(showScrollIndicators ? .automatic : .hidden)
             .onChange(of: selection) { _, value in
                 guard let value else { return }
                 if value == model.visibleResults.first?.id {
@@ -642,6 +638,7 @@ struct SearchWindow: View {
         }()
         let highlight = LauncherHighlight(filterQuery)
         let selection = commands.windowSelection
+        let showScrollIndicators = commands.windowRows.count > Self.maximumVisibleRows
         return ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 0) {
@@ -651,8 +648,8 @@ struct SearchWindow: View {
                     }
                 }
                 .padding(.horizontal, 10)
-                .animation(LumenMotion.selectionSpring(reduceMotion: reduceMotion), value: selection)
             }
+            .scrollIndicators(showScrollIndicators ? .automatic : .hidden)
             .onChange(of: selection) { _, index in
                 if commands.windowRows.indices.contains(index) {
                     proxy.scrollTo(commands.windowRows[index].id)
@@ -662,7 +659,8 @@ struct SearchWindow: View {
     }
 
     private var contextRows: some View {
-        ScrollView {
+        let showScrollIndicators = contextActions.items.count > Self.maximumVisibleRows
+        return ScrollView {
             LazyVStack(spacing: 0) {
                 ForEach(Array(contextActions.items.enumerated()), id: \.element.id) { index, item in
                     Button {
@@ -671,14 +669,14 @@ struct SearchWindow: View {
                         Label(item.title, systemImage: item.symbol)
                             .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 10)
                             .frame(height: 44)
-                            .modifier(ResultRowChrome(selected: contextActions.selected == index,
-                                                      namespace: selectionNamespace, groupID: "context"))
+                            .modifier(ResultRowChrome(selected: contextActions.selected == index))
                     }
                     .buttonStyle(.plain)
                     .accessibilityAddTraits(contextActions.selected == index ? .isSelected : [])
                 }
             }.padding(.horizontal, 8)
         }
+        .scrollIndicators(showScrollIndicators ? .automatic : .hidden)
     }
 
     private func snippetRow(_ snippet: SavedSnippet, highlight: LauncherHighlight, selected: Bool) -> some View {
@@ -735,7 +733,7 @@ struct SearchWindow: View {
         }
         .padding(.horizontal, 8)
         .frame(height: 44)
-        .modifier(ResultRowChrome(selected: selected, namespace: selectionNamespace))
+        .modifier(ResultRowChrome(selected: selected))
         .overlay { ActionRowClickView { selectRow(.snippet(snippet), $0 == 2) }.accessibilityHidden(true) }
         .contextMenu {
             ForEach(contextItemsForResult(.snippet(snippet))) { actionItem in
@@ -779,7 +777,7 @@ struct SearchWindow: View {
         }
         .padding(.horizontal, 8)
         .frame(height: 44)
-        .modifier(ResultRowChrome(selected: selected, namespace: selectionNamespace))
+        .modifier(ResultRowChrome(selected: selected))
         .overlay { ActionRowClickView { selectRow(result, $0 == 2) }.accessibilityHidden(true) }
         .contextMenu {
             ForEach(contextItemsForResult(result)) { item in
@@ -872,7 +870,7 @@ struct SearchWindow: View {
         }
         .padding(.horizontal, 8)
         .frame(height: 44)
-        .modifier(ResultRowChrome(selected: selected, namespace: selectionNamespace))
+        .modifier(ResultRowChrome(selected: selected))
         .overlay { ActionRowClickView { selectRow(.action(action), $0 == 2) }.accessibilityHidden(true) }
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -921,8 +919,8 @@ struct SearchWindow: View {
         return result
     }
 
-    private func resultRow(_ hit: SearchHit, parentLabel: String? = nil, highlight: LauncherHighlight, selected: Bool) -> some View {
-        fileRow(hit, parentLabel: parentLabel, highlight: highlight, selected: selected).onDrag {
+    private func resultRow(_ hit: SearchHit, parentLabel: String? = nil, highlight: LauncherHighlight, selected: Bool, installedAITools: [LauncherAITool] = []) -> some View {
+        fileRow(hit, parentLabel: parentLabel, highlight: highlight, selected: selected, installedAITools: installedAITools).onDrag {
             guard hit.isResident, model.containsCurrentFile(hit), let url = LocalFile.dragURL(for: hit) else {
                 return NSItemProvider()
             }
@@ -930,7 +928,7 @@ struct SearchWindow: View {
         }
     }
 
-    private func fileRow(_ hit: SearchHit, parentLabel: String? = nil, highlight: LauncherHighlight, selected: Bool) -> some View {
+    private func fileRow(_ hit: SearchHit, parentLabel: String? = nil, highlight: LauncherHighlight, selected: Bool, installedAITools: [LauncherAITool] = []) -> some View {
         let folder = hit.kind == "directory"
         let isMultiSelected = model.isFileSelected(hit.path)
         return HStack(spacing: 10) {
@@ -979,7 +977,7 @@ struct SearchWindow: View {
         }
         .padding(.horizontal, 8)
         .frame(height: Self.rowHeight(hit))
-        .modifier(ResultRowChrome(selected: selected, namespace: selectionNamespace))
+        .modifier(ResultRowChrome(selected: selected))
         .onTapGesture { selectRow(.file(hit), false) }
         .simultaneousGesture(TapGesture(count: 2).onEnded { selectRow(.file(hit), true) })
         .accessibilityElement(children: .contain)
@@ -1014,7 +1012,7 @@ struct SearchWindow: View {
             Button(fileActionTitle(.copyFile)) { fileAction(.copyFile, hit) }
             Button(fileActionTitle(.openInTerminal)) { fileAction(.openInTerminal, hit) }
             Menu(model.t("在 AI 工具中打开", "Open in AI Tool")) {
-                let aiTools = LauncherAITools.discoverInstalled()
+                let aiTools = installedAITools
                 if aiTools.isEmpty {
                     Text(model.t("未检测到已安装的 AI 工具", "No AI tools detected"))
                 } else {
@@ -1095,44 +1093,30 @@ private struct ResultCategory: View {
     }
 }
 
-private struct ResultRowChrome: ViewModifier {
+struct ResultRowChrome: ViewModifier {
     let selected: Bool
-    var namespace: Namespace.ID? = nil
-    var groupID: String = "results"
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var hovered = false
 
     func body(content: Content) -> some View {
         content
             .background {
-                let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
-                ZStack {
-                    if selected {
-                        let pill = shape
-                            .fill(Color.accentColor.opacity(colorScheme == .dark ? 0.17 : 0.13))
-                            .overlay(
-                                shape.strokeBorder(
-                                    Color.accentColor.opacity(
-                                        contrast == .increased ? 0.55 : (colorScheme == .dark ? 0.30 : 0.18)
-                                    ),
-                                    lineWidth: contrast == .increased ? 1.25 : 1
-                                )
+                if selected {
+                    let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    shape
+                        .fill(Color.accentColor.opacity(colorScheme == .dark ? 0.17 : 0.13))
+                        .overlay(
+                            shape.strokeBorder(
+                                Color.accentColor.opacity(
+                                    contrast == .increased ? 0.55 : (colorScheme == .dark ? 0.30 : 0.18)
+                                ),
+                                lineWidth: contrast == .increased ? 1.25 : 1
                             )
-                        if let namespace, !reduceMotion {
-                            pill.matchedGeometryEffect(id: groupID, in: namespace)
-                        } else {
-                            pill
-                        }
-                    } else if hovered {
-                        shape.fill(.primary.opacity(0.06))
-                    }
+                        )
+                        .padding(.vertical, 1)
                 }
-                .padding(.vertical, 1)
             }
             .contentShape(Rectangle())
-            .onHover { hovered = $0 }
     }
 }
 

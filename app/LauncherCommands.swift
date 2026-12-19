@@ -718,8 +718,10 @@ final class LauncherCommands: ObservableObject {
     }
 
     func invalidateAnswer() {
-        onCancelQuickAgent?()
-        if answer != .idle { request.invalidate() }
+        if answer != .idle {
+            onCancelQuickAgent?()
+            request.invalidate()
+        }
         if !partialAnswer.isEmpty { partialAnswer = "" }
         if answer != .idle { answer = .idle }
         if agentToolHint != nil { agentToolHint = nil }

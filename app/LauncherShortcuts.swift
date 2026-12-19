@@ -318,7 +318,11 @@ final class ContextActions: ObservableObject {
         self.items = items
     }
 
-    func close() { items = [] }
+    func close() {
+        guard !items.isEmpty else { return }
+        items = []
+        selected = 0
+    }
     func move(_ delta: Int) {
         guard !items.isEmpty, delta != 0 else { return }
         if delta == 1 {

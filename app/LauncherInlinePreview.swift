@@ -92,7 +92,7 @@ final class LauncherInlinePreview: ObservableObject {
     }
 
     @discardableResult func close(clearPin: Bool = true) -> Bool {
-        if clearPin { isPinned = false }
+        if clearPin, isPinned { isPinned = false }
         guard hit != nil else { return false }
         hit = nil
         activeWebContainer = nil

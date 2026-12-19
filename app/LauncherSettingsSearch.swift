@@ -242,7 +242,7 @@ struct SettingsHelpButton: View {
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
-            .onHover { hovering = $0 }
+            .onHover { if hovering != $0 { hovering = $0 } }
             .help(topic.title(zh: zh))
             .accessibilityLabel(zh ? "说明：\(topic.title(zh: true))" : "Help: \(topic.title(zh: false))")
             .accessibilityIdentifier("settings.help.\(helpID)")

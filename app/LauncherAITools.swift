@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import os
 
 struct LauncherAITool: Equatable, Identifiable, Sendable {
     enum Kind: Equatable, Sendable {
@@ -132,6 +133,58 @@ enum LauncherAITools {
             arguments: ["tui"]
         ),
     ]
+
+    private struct DiscoveryCacheState {
+        var tools: [LauncherAITool]?
+        var refreshedAt: CFAbsoluteTime = 0
+        var refreshInFlight = false
+    }
+
+    private static let discoveryCache = OSAllocatedUnfairLock(initialState: DiscoveryCacheState())
+    private static let discoveryCacheTTLSeconds: CFAbsoluteTime = 60
+
+    /// O(1) non-blocking read for SwiftUI row builders. Refreshes off the main thread when cold or stale.
+    static func cachedInstalled() -> [LauncherAITool] {
+        let now = CFAbsoluteTimeGetCurrent()
+        let (cached, shouldRefresh): ([LauncherAITool], Bool) = discoveryCache.withLock { state in
+            let fresh = state.tools != nil && (now - state.refreshedAt) < discoveryCacheTTLSeconds
+            if fresh || state.refreshInFlight {
+                return (state.tools ?? [], false)
+            }
+            state.refreshInFlight = true
+            return (state.tools ?? [], true)
+        }
+        if shouldRefresh {
+            DispatchQueue.global(qos: .utility).async {
+                let discovered = discoverInstalled()
+                let finishedAt = CFAbsoluteTimeGetCurrent()
+                discoveryCache.withLock { state in
+                    state.tools = discovered
+                    state.refreshedAt = finishedAt
+                    state.refreshInFlight = false
+                }
+            }
+        }
+        return cached
+    }
+
+    /// Pre-warms the background AI-tool discovery cache (called post-wake off the hot path).
+    static func warmInstalledCache() {
+        _ = cachedInstalled()
+    }
+
+    /// Performs synchronous discovery for explicit user-triggered menus (⌘K -> Open in AI Tool)
+    /// and updates the shared cache so right-click menus reflect fresh state immediately.
+    static func discoverAndCacheInstalled() -> [LauncherAITool] {
+        let discovered = discoverInstalled()
+        let now = CFAbsoluteTimeGetCurrent()
+        discoveryCache.withLock { state in
+            state.tools = discovered
+            state.refreshedAt = now
+            state.refreshInFlight = false
+        }
+        return discovered
+    }
 
     /// Lazy discovery called only when opening the "Open in AI Tool" submenu.
     /// Never called on the search hot path.

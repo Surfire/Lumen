@@ -86,7 +86,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     private var buildIndexItem: NSMenuItem?
     private var updateItem: NSMenuItem?
     private var presentationScheduled = false
+    private var searchPresentationScheduled = false
     private var statusMenuUpdateScheduled = false
+    private var lastSearchFieldPlaceholder: String?
+    private var lastSearchFieldAccessibilityLabel: String?
+    private var lastHeaderScopeState: (breadcrumbs: [String], zh: Bool)?
+    private var lastHeaderAliasState: (title: String, alias: String)?
     let externalVolumes: ExternalVolumeCatalog
     let translation: TranslationPanelModel
     private lazy var agentBridge: AgentBridge = {
@@ -629,8 +634,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             DispatchQueue.main.async { [weak self] in self?.updateLanguage() }
         }.store(in: &cancellables)
         model.objectWillChange.sink { [weak self] _ in
-            self?.schedulePresentationUpdate()
+            self?.scheduleSearchPresentationUpdate()
         }.store(in: &cancellables)
+        model.onSearchResultsUpdated = { [weak self] in
+            self?.updateSearchPresentation()
+        }
         model.indexStatus.objectWillChange.sink { [weak self] _ in
             self?.scheduleStatusMenuUpdate()
         }.store(in: &cancellables)
@@ -638,14 +646,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 if self.contextActions.isOpen, self.panelState.mode == .search { self.contextActions.close() }
-                self.updatePresentation()
+                self.updateSearchPresentation()
             }
         }.store(in: &cancellables)
         commands.$clipboardSelection.removeDuplicates().dropFirst().sink { [weak self] _ in
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 if self.contextActions.isOpen, self.panelState.mode == .clipboard { self.contextActions.close() }
-                self.updatePresentation()
+                self.updateSearchPresentation()
             }
         }.store(in: &cancellables)
         commands.$editingClipboardID.removeDuplicates().dropFirst().sink { [weak self] editID in
@@ -660,7 +668,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }.store(in: &cancellables)
         commands.$windowSelection.removeDuplicates().dropFirst().sink { [weak self] _ in
             DispatchQueue.main.async { [weak self] in
-                self?.schedulePresentationUpdate()
+                self?.scheduleSearchPresentationUpdate()
             }
         }.store(in: &cancellables)
         clipboard.$items.dropFirst().sink { [weak self] items in
@@ -702,26 +710,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }.store(in: &cancellables)
         model.snippets.migrateLegacyClipboardTemplates(from: clipboard.store)
         windowManagement.$issue.removeDuplicates().dropFirst().sink { [weak self] _ in
-            self?.schedulePresentationUpdate()
+            self?.scheduleSearchPresentationUpdate()
         }.store(in: &cancellables)
         contextActions.$items.dropFirst().sink { [weak self] items in
             if items.isEmpty { self?.contextActionsBackAction = nil }
-            self?.schedulePresentationUpdate()
+            self?.scheduleSearchPresentationUpdate()
         }.store(in: &cancellables)
         commands.$execution.dropFirst().sink { [weak self] _ in
-            self?.schedulePresentationUpdate()
+            self?.scheduleSearchPresentationUpdate()
+            self?.scheduleStatusMenuUpdate()
         }.store(in: &cancellables)
         commands.$answer.dropFirst().sink { [weak self] _ in
-            self?.schedulePresentationUpdate()
+            self?.scheduleSearchPresentationUpdate()
         }.store(in: &cancellables)
         commands.$definition.dropFirst().sink { [weak self] _ in
-            self?.schedulePresentationUpdate()
+            self?.scheduleSearchPresentationUpdate()
         }.store(in: &cancellables)
         inlinePreview.$state.dropFirst().sink { [weak self] _ in
-            self?.schedulePresentationUpdate()
+            self?.scheduleSearchPresentationUpdate()
         }.store(in: &cancellables)
         translation.$output.dropFirst().sink { [weak self] _ in
-            self?.schedulePresentationUpdate()
+            self?.scheduleSearchPresentationUpdate()
         }.store(in: &cancellables)
         translation.$providers.combineLatest(translation.$selected)
             .map { providers, selected in providers.first { $0.id == selected } }
@@ -874,6 +883,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }
     }
 
+    private func scheduleSearchPresentationUpdate() {
+        guard searchPresented, !searchPresentationScheduled else { return }
+        searchPresentationScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.searchPresentationScheduled = false
+            self.updateSearchPresentation()
+        }
+    }
+
     private func scheduleStatusMenuUpdate() {
         guard !statusMenuUpdateScheduled else { return }
         statusMenuUpdateScheduled = true
@@ -891,12 +910,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             return
         }
         #endif
+        guard model.needsApplicationCatalogRefresh else { return }
         let home = FileManager.default.homeDirectoryForCurrentUser
-        let knownSystemApps = ["com.apple.finder", "com.apple.Safari"].compactMap { identifier -> URL? in
-            let path = NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier)?.resolvingSymlinksInPath()
-            return path?.path.hasPrefix("/System/") == true ? path : nil
-        }
-        model.loadApplications(roots: LaunchCatalog.applicationRoots(home: home), extraApps: knownSystemApps)
+        model.loadApplications(
+            roots: LaunchCatalog.applicationRoots(home: home),
+            extraApps: [],
+            knownSystemBundleIDs: ["com.apple.finder", "com.apple.Safari"]
+        )
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
@@ -1001,15 +1021,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         let frontmostSnapshot: FrontmostAppSnapshot?
         let shouldCaptureSelection: Bool
         if firstShow {
-            windowManagement.captureTarget()
             #if LUMEN_SMOKE
-            let rawFrontmostApp = smoke?.simulatedFrontmostApp ?? (smoke == nil ? NSWorkspace.shared.frontmostApplication : nil)
+            let rawFrontmostApp: NSRunningApplication?
+            if let smoke {
+                windowManagement.captureTarget()
+                rawFrontmostApp = smoke.simulatedFrontmostApp
+                shouldCaptureSelection = smoke.contextCaptureEnabled
+            } else {
+                rawFrontmostApp = NSWorkspace.shared.frontmostApplication
+                windowManagement.captureTarget(pid: rawFrontmostApp?.processIdentifier)
+                shouldCaptureSelection = true
+            }
             let frontmostApp = (smoke == nil && rawFrontmostApp?.processIdentifier == ProcessInfo.processInfo.processIdentifier)
                 ? nil
                 : rawFrontmostApp
-            shouldCaptureSelection = smoke == nil || smoke?.contextCaptureEnabled == true
             #else
             let rawFrontmostApp = NSWorkspace.shared.frontmostApplication
+            windowManagement.captureTarget(pid: rawFrontmostApp?.processIdentifier)
             let frontmostApp = rawFrontmostApp?.processIdentifier == ProcessInfo.processInfo.processIdentifier
                 ? nil
                 : rawFrontmostApp
@@ -1026,25 +1054,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         searchPresentationGeneration &+= 1
         let generation = searchPresentationGeneration
         searchPresented = true
-        model.setSearchPresented(true)
+        model.setSearchPresented(true, deferSourceRefresh: true)
         if firstShow {
             model.resetSelectionToFirst()
             geometryController.positionOnShow(panel)
         }
-        updatePresentation()
-        (panel.contentView as? SearchBackdrop)?.refreshTransparency()
+        updateSearchPresentation()
         geometryController.present(panel, firstShow: firstShow, instant: isSmokeRun)
         focusSearch()
+        if !isSmokeRun {
+            CATransaction.flush()
+        }
         if firstShow && !browsingHistory {
-            scheduleAsyncContextProbe(
-                frontmost: frontmostSnapshot,
-                shouldCaptureSelection: shouldCaptureSelection,
-                generation: generation
-            )
-            loadApplicationCatalog()
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.searchPresented else { return }
+                guard let self,
+                      self.searchPresented,
+                      self.searchPresentationGeneration == generation else { return }
+                self.model.refreshSourcesAfterShow()
+                self.scheduleAsyncContextProbe(
+                    frontmost: frontmostSnapshot,
+                    shouldCaptureSelection: shouldCaptureSelection,
+                    generation: generation
+                )
+                self.loadApplicationCatalog()
                 self.model.warmNameSearch()
+                LauncherAITools.warmInstalledCache()
+            }
+        } else if firstShow {
+            DispatchQueue.main.async { [weak self] in
+                guard let self,
+                      self.searchPresented,
+                      self.searchPresentationGeneration == generation else { return }
+                self.model.refreshSourcesAfterShow()
             }
         }
     }
@@ -1255,6 +1296,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
 
     private func focusSearch() {
+        let editor = searchField.currentEditor()
+        if panel.firstResponder === searchField || (editor != nil && panel.firstResponder === editor) {
+            return
+        }
         panel.makeFirstResponder(searchField)
         searchField.refreshTextColor()
     }
@@ -1313,7 +1358,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 guard let self else { return false }
                 return !self.searchPresented && self.searchPresentationGeneration == dismissGeneration
             },
-            afterOrderOut: {
+            afterOrderOut: { [weak self] in
+                if let self {
+                    self.geometryController.resetHiddenPanelToCompactSize(
+                        CGSize(width: PanelGeometry.defaultWidth,
+                               height: PanelGeometry.headerHeight + PanelGeometry.footerHeight),
+                        on: self.panel
+                    )
+                }
                 if allowDeactivate, NSApp.isActive, !NSApp.windows.contains(where: { $0.isVisible && $0.canBecomeKey }) {
                     NSApp.deactivate()
                 }
@@ -1340,7 +1392,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
 
     @objc private func searchFieldAction() {
         let text = searchText
-        if text != commands.raw { windowManagement.issue = nil }
+        if text != commands.raw, windowManagement.issue != nil { windowManagement.issue = nil }
         if (searchField.currentEditor() as? NSTextView)?.hasMarkedText() == true {
             if text != commands.raw {
                 if commands.answer == .loading { commands.invalidateAnswer() }
@@ -1422,7 +1474,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             model.clear(preserveDirectoryScope: routed.preservesDirectoryScope)
         }
         if panelState != previousState || priorRaw != text || previousCommand != next {
-            updatePresentation()
+            updateSearchPresentation()
         }
     }
 
@@ -1708,13 +1760,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     func selectRow(_ result: LauncherResult, doubleClick: Bool) {
         if panelState.mode == .window, case .action(let action) = result {
             commands.chooseWindowAction(action.id)
-            updatePresentation()
+            updateSearchPresentation()
             if doubleClick { open(result) }
             return
         }
         panel.browsing = true
         model.selectRowByUser(result.id)
-        updatePresentation()
+        updateSearchPresentation()
         if doubleClick { open(result) }
     }
 
@@ -1754,7 +1806,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             guard !model.visibleResults.isEmpty else { return false }
             panel.browsing = true
             model.moveSelection(delta)
-            updatePresentation()
+            updateSearchPresentation()
             return true
         }
     }
@@ -2958,9 +3010,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     private func showOpenInAIActions(for hit: SearchHit) {
         guard searchPresented, model.containsCurrentFile(hit) else { return }
         #if LUMEN_SMOKE
-        let tools = smoke?.openInAIToolsOverride?() ?? LauncherAITools.discoverInstalled()
+        let tools = smoke?.openInAIToolsOverride?() ?? LauncherAITools.discoverAndCacheInstalled()
         #else
-        let tools = LauncherAITools.discoverInstalled()
+        let tools = LauncherAITools.discoverAndCacheInstalled()
         #endif
         var submenu: [ContextActions.Item] = [
             .init(id: "open-in-ai-back", title: model.t("← 返回", "← Back"), symbol: "chevron.left") { [weak self] in
@@ -2995,9 +3047,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     private func showOpenInAIActions(forDirectoryPath path: String) {
         guard searchPresented else { return }
         #if LUMEN_SMOKE
-        let tools = smoke?.openInAIToolsOverride?() ?? LauncherAITools.discoverInstalled()
+        let tools = smoke?.openInAIToolsOverride?() ?? LauncherAITools.discoverAndCacheInstalled()
         #else
-        let tools = LauncherAITools.discoverInstalled()
+        let tools = LauncherAITools.discoverAndCacheInstalled()
         #endif
         var submenu: [ContextActions.Item] = [
             .init(id: "open-in-ai-back", title: model.t("← 返回", "← Back"), symbol: "chevron.left") { [weak self] in
@@ -3988,12 +4040,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
 
     private func updateSearchField() {
+        let placeholder: String
         if let currentFolder = model.activeScopeBreadcrumbs.last {
-            searchField.placeholderString = model.t("在「\(currentFolder)」中搜索", "Search in “\(currentFolder)”")
+            placeholder = model.t("在「\(currentFolder)」中搜索", "Search in “\(currentFolder)”")
         } else {
-            searchField.placeholderString = model.t("搜索文件、应用和系统设置", "Search files, apps, and system settings")
+            placeholder = model.t("搜索文件、应用和系统设置", "Search files, apps, and system settings")
         }
-        searchField.setAccessibilityLabel(model.t("搜索", "Search"))
+        if lastSearchFieldPlaceholder != placeholder {
+            searchField.placeholderString = placeholder
+            lastSearchFieldPlaceholder = placeholder
+        }
+        let accessibilityLabel = model.t("搜索", "Search")
+        if lastSearchFieldAccessibilityLabel != accessibilityLabel {
+            searchField.setAccessibilityLabel(accessibilityLabel)
+            lastSearchFieldAccessibilityLabel = accessibilityLabel
+        }
     }
 
     private func updateHeaderScopeUI() {
@@ -4002,29 +4063,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         let hasScope = !breadcrumbs.isEmpty
         if let scopeChipHost {
             if hasScope {
-                scopeChipHost.rootView = DirectoryScopeHeaderChip(breadcrumbs: breadcrumbs, chinese: model.zh) { [weak self] in
-                    self?.clearDirectoryScopeFromChip()
+                let nextState = (breadcrumbs: breadcrumbs, zh: model.zh)
+                if lastHeaderScopeState?.breadcrumbs != nextState.breadcrumbs || lastHeaderScopeState?.zh != nextState.zh {
+                    scopeChipHost.rootView = DirectoryScopeHeaderChip(breadcrumbs: breadcrumbs, chinese: model.zh) { [weak self] in
+                        self?.clearDirectoryScopeFromChip()
+                    }
+                    scopeChipHost.invalidateIntrinsicContentSize()
+                    lastHeaderScopeState = nextState
                 }
-                scopeChipHost.isHidden = false
-                scopeChipHost.invalidateIntrinsicContentSize()
+                if scopeChipHost.isHidden { scopeChipHost.isHidden = false }
             } else {
-                scopeChipHost.isHidden = true
+                if !scopeChipHost.isHidden { scopeChipHost.isHidden = true }
+                lastHeaderScopeState = nil
             }
-            searchFieldLeadingDefault?.isActive = !hasScope
-            searchFieldLeadingAfterScope?.isActive = hasScope
+            if searchFieldLeadingDefault?.isActive != !hasScope { searchFieldLeadingDefault?.isActive = !hasScope }
+            if searchFieldLeadingAfterScope?.isActive != hasScope { searchFieldLeadingAfterScope?.isActive = hasScope }
         }
         let aliasFolder = hasScope ? nil : model.activeAliasFolder
         let hasAlias = aliasFolder != nil
         if let aliasPillHost {
             if let aliasFolder {
-                aliasPillHost.rootView = FolderAliasHeaderPill(title: aliasFolder.title, alias: aliasFolder.alias)
-                aliasPillHost.isHidden = false
-                aliasPillHost.invalidateIntrinsicContentSize()
+                let nextAlias = (title: aliasFolder.title, alias: aliasFolder.alias)
+                if lastHeaderAliasState?.title != nextAlias.title || lastHeaderAliasState?.alias != nextAlias.alias {
+                    aliasPillHost.rootView = FolderAliasHeaderPill(title: aliasFolder.title, alias: aliasFolder.alias)
+                    aliasPillHost.invalidateIntrinsicContentSize()
+                    lastHeaderAliasState = nextAlias
+                }
+                if aliasPillHost.isHidden { aliasPillHost.isHidden = false }
             } else {
-                aliasPillHost.isHidden = true
+                if !aliasPillHost.isHidden { aliasPillHost.isHidden = true }
+                lastHeaderAliasState = nil
             }
-            searchFieldTrailingDefault?.isActive = !hasAlias
-            searchFieldTrailingBeforeAlias?.isActive = hasAlias
+            if searchFieldTrailingDefault?.isActive != !hasAlias { searchFieldTrailingDefault?.isActive = !hasAlias }
+            if searchFieldTrailingBeforeAlias?.isActive != hasAlias { searchFieldTrailingBeforeAlias?.isActive = hasAlias }
         }
     }
 
@@ -4155,6 +4226,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
 
     private func updateSearchPresentation() {
+        searchPresentationScheduled = false
         guard searchPresented else { return }
         updateHeaderScopeUI()
         let pinnedApps = model.visibleResults.prefix(SearchWindow.maximumVisibleRows).compactMap { row -> ActionMatch? in
@@ -4260,8 +4332,8 @@ final class SearchField: NSTextField {
 final class SearchBackdrop: NSView {
     static let cornerRadius: CGFloat = 16
     let effect = NSVisualEffectView()
-    private let continuousMaskLayer = CAShapeLayer()
-    private let specularRimLayer = CAShapeLayer()
+    private let specularRimLayer = CALayer()
+    private var lastLayoutBounds: NSRect = .zero
     private var transparencyChange: AnyCancellable?
     var appearanceChanged: (() -> Void)?
 
@@ -4271,7 +4343,6 @@ final class SearchBackdrop: NSView {
         layer?.cornerRadius = Self.cornerRadius
         layer?.cornerCurve = .continuous
         layer?.masksToBounds = true
-        layer?.mask = continuousMaskLayer
         effect.material = .popover
         effect.blendingMode = .behindWindow
         effect.state = .active
@@ -4280,8 +4351,10 @@ final class SearchBackdrop: NSView {
         effect.frame = bounds
         addSubview(effect)
 
-        specularRimLayer.fillColor = nil
-        specularRimLayer.lineWidth = 0.5
+        specularRimLayer.backgroundColor = nil
+        specularRimLayer.cornerRadius = Self.cornerRadius
+        specularRimLayer.cornerCurve = .continuous
+        specularRimLayer.borderWidth = 0.5
         specularRimLayer.zPosition = 100
         layer?.addSublayer(specularRimLayer)
         updateSpecularRimColor()
@@ -4291,14 +4364,12 @@ final class SearchBackdrop: NSView {
 
     override func layout() {
         super.layout()
+        guard bounds != lastLayoutBounds else { return }
+        lastLayoutBounds = bounds
         effect.frame = bounds
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        continuousMaskLayer.frame = bounds
-        continuousMaskLayer.path = Self.continuousRoundedPath(in: bounds, radius: Self.cornerRadius)
-        let insetRect = bounds.insetBy(dx: 0.25, dy: 0.25)
         specularRimLayer.frame = bounds
-        specularRimLayer.path = Self.continuousRoundedPath(in: insetRect, radius: max(0, Self.cornerRadius - 0.25))
         CATransaction.commit()
     }
 
@@ -4323,11 +4394,11 @@ final class SearchBackdrop: NSView {
     private func updateSpecularRimColor() {
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let highContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
-        specularRimLayer.lineWidth = highContrast ? 1.0 : 0.5
+        specularRimLayer.borderWidth = highContrast ? 1.0 : 0.5
         if isDark {
-            specularRimLayer.strokeColor = NSColor(srgbRed: 1, green: 1, blue: 1, alpha: highContrast ? 0.34 : 0.18).cgColor
+            specularRimLayer.borderColor = NSColor(srgbRed: 1, green: 1, blue: 1, alpha: highContrast ? 0.34 : 0.18).cgColor
         } else {
-            specularRimLayer.strokeColor = NSColor(srgbRed: 0.11, green: 0.10, blue: 0.09, alpha: highContrast ? 0.28 : 0.12).cgColor
+            specularRimLayer.borderColor = NSColor(srgbRed: 0.11, green: 0.10, blue: 0.09, alpha: highContrast ? 0.28 : 0.12).cgColor
         }
     }
 
@@ -4341,12 +4412,6 @@ final class SearchBackdrop: NSView {
         effect.blendingMode = blending
         effect.maskImage = Self.roundedMask(radius: Self.cornerRadius)
         window?.invalidateShadow()
-    }
-
-    private static func continuousRoundedPath(in rect: CGRect, radius: CGFloat) -> CGPath {
-        guard rect.width > 0 && rect.height > 0 else { return CGPath(rect: rect, transform: nil) }
-        let clamped = min(radius, min(rect.width, rect.height) / 2)
-        return CGPath(roundedRect: rect, cornerWidth: clamped, cornerHeight: clamped, transform: nil)
     }
 
     private static func roundedMask(radius: CGFloat) -> NSImage {

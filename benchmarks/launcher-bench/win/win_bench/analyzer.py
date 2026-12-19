@@ -102,7 +102,7 @@ def iter_win_frames_from_dir(
     meta_path = frames_dir / "frames_meta.json"
     meta_by_name: dict[str, dict[str, Any]] = {}
     if meta_path.is_file():
-        meta_doc = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta_doc = json.loads(meta_path.read_text(encoding="utf-8-sig"))
         for entry in meta_doc.get("frames", []):
             fname = str(entry.get("filename", ""))
             if fname:
@@ -253,7 +253,7 @@ def analyze_win_frame_stream(
                 expected_filename=state["expected_filename"],
                 query=state["query"],
                 prefix=prefix,
-                top_k=5,
+                top_k=10,
                 strip_input_echo=strip_input_echo,
             )
             state["top5_lines"] = top5
@@ -317,7 +317,7 @@ def analyze_win_observations(
                 expected_filename=str(ev["expected_filename"]),
                 query=str(ev["query"]),
                 prefix=prefix,
-                top_k=5,
+                top_k=10,
                 strip_input_echo=strip_input_echo,
             )
             top5 = candidate_top5
@@ -368,7 +368,7 @@ def analyze_win_recording(
     strip_input_echo: bool = True,
 ) -> dict[str, Any]:
     """Analyze a Windows recording directory (PPM keyframes + frames_meta.json) or events.json."""
-    events_doc = json.loads(Path(events_path).read_text(encoding="utf-8"))
+    events_doc = json.loads(Path(events_path).read_text(encoding="utf-8-sig"))
     if frames_dir is not None and frames_dir.is_dir() and any(frames_dir.glob("*.ppm")):
         default_fps = float(events_doc.get("fps", 60.0))
         return analyze_win_frame_stream(

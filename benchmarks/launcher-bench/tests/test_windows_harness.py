@@ -636,6 +636,38 @@ class WindowsHarnessTests(unittest.TestCase):
         self.assertIn("KEYEVENTF_UNICODE", code)
         self.assertIn("SetProcessDpiAwarenessContext", code)
 
+    def test_cjk_spaced_ocr_and_input_chrome_echo_stripping(self) -> None:
+        from launcher_bench.stats import match_expected_in_top5
+
+        # Input bar echo with trailing UI chrome must be stripped and never count as a hit.
+        echo_only = [
+            {"text": "Q bench-0400081-alpha.pdf Ctrl+Y Ctrl+K", "bbox": [0.05, 0.04, 0.85, 0.03]},
+        ]
+        hit_echo, _ = match_expected_in_top5(
+            echo_only,
+            expected_filename="bench-0400081-alpha.pdf",
+            query="bench-0400081-alpha.pdf",
+            top_k=10,
+            strip_input_echo=True,
+        )
+        self.assertFalse(hit_echo)
+
+        # Spaced dark-mode zh-Hans-CN OCR output ("财 务 报 告 · 5019 ． t") matches exact stem.
+        pinyin_lines = [
+            {"text": "Q cwbg 501 Ctrl+Y", "bbox": [0.05, 0.04, 0.85, 0.03]},
+            {"text": "财 务 报 告 · 5019 ． t", "bbox": [0.08, 0.14, 0.40, 0.03]},
+            {"text": r"C:\Users\chenm\LauncherBenchCorpus\shard-056", "bbox": [0.08, 0.18, 0.50, 0.02]},
+        ]
+        hit_cjk, top_lines = match_expected_in_top5(
+            pinyin_lines,
+            expected_filename="财务报告-5019.txt",
+            query="cwbg 5019",
+            top_k=10,
+            strip_input_echo=True,
+        )
+        self.assertTrue(hit_cjk)
+        self.assertEqual(top_lines[0], "财 务 报 告 · 5019 ． t")
+
 
 if __name__ == "__main__":
     unittest.main()

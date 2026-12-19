@@ -44,6 +44,22 @@ def _normalize_text(text: str) -> str:
     return re.sub(r"\s+", " ", text.strip().lower())
 
 
+def _normalize_ocr_match_text(text: str) -> str:
+    """Normalize OCR-introduced CJK inter-character spaces and fullwidth dash/dot punctuation."""
+    out = _normalize_text(text)
+    out = out.replace("．", ".").replace("·", "-").replace("–", "-").replace("—", "-")
+    # Collapse spaces between CJK glyphs emitted by Windows zh-Hans-CN OCR (e.g. "财 务 报 告 - 5019").
+    prev = None
+    while prev != out:
+        prev = out
+        out = re.sub(r"([\u4e00-\u9fff])\s+([\u4e00-\u9fff])", r"\1\2", out)
+    out = re.sub(r"([\u4e00-\u9fff])\s*-\s*([0-9a-zA-Z])", r"\1-\2", out)
+    out = re.sub(r"([\u4e00-\u9fff])\s+([0-9a-zA-Z])", r"\1\2", out)
+    out = re.sub(r"([\u4e00-\u9fff])一([0-9])", r"\1-\2", out)
+    out = re.sub(r"\s*\.\s*", ".", out)
+    return out
+
+
 def match_expected_in_top5(
     ocr_lines: list[dict[str, Any] | str],
     expected_filename: str,
@@ -66,25 +82,41 @@ def match_expected_in_top5(
 
     if strip_input_echo and entries:
         typed = _normalize_text(f"{prefix}{query}")
-        first_norm = _normalize_text(entries[0][0])
-        first_bbox = entries[0][1]
-        in_top_band = (
-            True
-            if not (isinstance(first_bbox, list) and len(first_bbox) >= 2)
-            else float(first_bbox[1]) < 0.25
-        )
-        looks_like_echo = bool(typed) and in_top_band and (
-            first_norm == typed or (typed in first_norm and len(first_norm) <= len(typed) + 4)
-        )
-        if looks_like_echo:
-            entries = entries[1:]
+        typed_norm = _normalize_ocr_match_text(typed)
+        typed_prefix = typed_norm[:-1] if len(typed_norm) >= 6 else ""
+        # Strip leading input-bar lines (bbox[1] < 0.10) carrying query echo + trailing UI chrome.
+        while entries:
+            head_text, head_bbox = entries[0]
+            head_norm = _normalize_text(head_text)
+            head_ocr_norm = _normalize_ocr_match_text(head_text)
+            has_bbox = isinstance(head_bbox, list) and len(head_bbox) >= 2
+            bbox_y = float(head_bbox[1]) if has_bbox else 0.0
+            in_input_band = bbox_y < 0.10
+            in_top_band = True if not has_bbox else bbox_y < 0.25
+            exact_or_near_echo = bool(typed) and in_top_band and (
+                head_norm == typed or (typed in head_norm and len(head_norm) <= len(typed) + 4)
+            )
+            chrome_echo = bool(typed_norm) and in_input_band and (
+                typed_norm in head_ocr_norm or (typed_prefix and typed_prefix in head_ocr_norm)
+            )
+            if exact_or_near_echo or chrome_echo:
+                entries = entries[1:]
+                if not in_input_band:
+                    break
+            else:
+                break
 
     top_texts = [text for text, _ in entries[:top_k]]
     expected_low = expected_filename.lower()
     stem_low = Path(expected_filename).stem.lower()
+    expected_norm = _normalize_ocr_match_text(expected_low)
+    stem_norm = _normalize_ocr_match_text(stem_low)
     for line in top_texts:
         low = line.lower()
+        norm = _normalize_ocr_match_text(line)
         if expected_low in low or (stem_low and stem_low in low):
+            return True, top_texts
+        if expected_norm in norm or (stem_norm and stem_norm in norm):
             return True, top_texts
     return False, top_texts
 

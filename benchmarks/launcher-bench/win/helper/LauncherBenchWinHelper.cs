@@ -593,24 +593,29 @@ namespace LumenBenchWin
             int cropW;
             int cropH;
             byte[] crop = CropRgb(rgb, width, height, rx, ry, rw, rh, out cropW, out cropH);
-            using (Bitmap bmp = new Bitmap(cropW, cropH, PixelFormat.Format24bppRgb))
+            SaveRgbPng(path, cropW, cropH, crop);
+        }
+
+        public static void SaveRgbPng(string path, int width, int height, byte[] rgb)
+        {
+            using (Bitmap bmp = new Bitmap(width, height, PixelFormat.Format24bppRgb))
             {
-                Rectangle rect = new Rectangle(0, 0, cropW, cropH);
+                Rectangle rect = new Rectangle(0, 0, width, height);
                 BitmapData data = bmp.LockBits(rect, ImageLockMode.WriteOnly, PixelFormat.Format24bppRgb);
                 try
                 {
                     int dstStride = data.Stride;
-                    byte[] bgrRow = new byte[cropW * 3];
-                    for (int y = 0; y < cropH; y++)
+                    byte[] bgrRow = new byte[width * 3];
+                    for (int y = 0; y < height; y++)
                     {
-                        int srcRow = y * cropW * 3;
-                        for (int x = 0; x < cropW; x++)
+                        int srcRow = y * width * 3;
+                        for (int x = 0; x < width; x++)
                         {
                             int s = srcRow + x * 3;
                             int d = x * 3;
-                            bgrRow[d] = crop[s + 2];
-                            bgrRow[d + 1] = crop[s + 1];
-                            bgrRow[d + 2] = crop[s];
+                            bgrRow[d] = rgb[s + 2];
+                            bgrRow[d + 1] = rgb[s + 1];
+                            bgrRow[d + 2] = rgb[s];
                         }
                         IntPtr dstPtr = new IntPtr(data.Scan0.ToInt64() + (long)y * dstStride);
                         Marshal.Copy(bgrRow, 0, dstPtr, bgrRow.Length);
@@ -623,6 +628,207 @@ namespace LumenBenchWin
                 bmp.Save(path, ImageFormat.Png);
             }
         }
+
+        // Fast reusable ROI BitBlt capturer — locks to DWM frame pacing (~33ms/30fps on 4K headless)
+        // instead of dropping frames on full 3840x2160 readback.
+        public sealed class RoiCapturer : IDisposable
+        {
+            private readonly int _srcX;
+            private readonly int _srcY;
+            public readonly int Width;
+            public readonly int Height;
+            private IntPtr _screenDc;
+            private IntPtr _memDc;
+            private IntPtr _hBmp;
+            private IntPtr _oldObj;
+            private BITMAPINFO _bmi;
+            private byte[] _bgra;
+
+            public RoiCapturer(int srcX, int srcY, int width, int height)
+            {
+                _srcX = srcX;
+                _srcY = srcY;
+                Width = Math.Max(1, width);
+                Height = Math.Max(1, height);
+                _screenDc = GetDC(IntPtr.Zero);
+                if (_screenDc == IntPtr.Zero)
+                {
+                    throw new InvalidOperationException("GetDC(NULL) failed");
+                }
+                _memDc = CreateCompatibleDC(_screenDc);
+                _hBmp = CreateCompatibleBitmap(_screenDc, Width, Height);
+                _oldObj = SelectObject(_memDc, _hBmp);
+                _bmi = new BITMAPINFO();
+                _bmi.bmiHeader.biSize = (uint)Marshal.SizeOf(typeof(BITMAPINFOHEADER));
+                _bmi.bmiHeader.biWidth = Width;
+                _bmi.bmiHeader.biHeight = -Height;
+                _bmi.bmiHeader.biPlanes = 1;
+                _bmi.bmiHeader.biBitCount = 32;
+                _bmi.bmiHeader.biCompression = BI_RGB;
+                _bgra = new byte[Width * Height * 4];
+            }
+
+            public byte[] CaptureBgraCopy()
+            {
+                BitBlt(_memDc, 0, 0, Width, Height, _screenDc, _srcX, _srcY, SRCCOPY);
+                int lines = GetDIBits(_memDc, _hBmp, 0u, (uint)Height, _bgra, ref _bmi, DIB_RGB_COLORS);
+                if (lines == 0)
+                {
+                    throw new InvalidOperationException("GetDIBits failed");
+                }
+                byte[] copy = new byte[_bgra.Length];
+                Buffer.BlockCopy(_bgra, 0, copy, 0, _bgra.Length);
+                return copy;
+            }
+
+            public static double MeanAbsDiffBgraSampled(byte[] a, byte[] b, int stridePixels)
+            {
+                if (a == null || b == null || a.Length != b.Length || a.Length == 0)
+                {
+                    return 255.0;
+                }
+                int step = Math.Max(4, stridePixels * 4);
+                long total = 0;
+                long count = 0;
+                for (int i = 0; i + 2 < a.Length; i += step)
+                {
+                    int d0 = a[i] - b[i];
+                    int d1 = a[i + 1] - b[i + 1];
+                    int d2 = a[i + 2] - b[i + 2];
+                    total += (d0 >= 0 ? d0 : -d0) + (d1 >= 0 ? d1 : -d1) + (d2 >= 0 ? d2 : -d2);
+                    count += 3;
+                }
+                return count > 0 ? (double)total / (double)count : 0.0;
+            }
+
+            public static double ChangedPixelFractionBgraSampled(byte[] a, byte[] b, int stridePixels, int channelDelta)
+            {
+                if (a == null || b == null || a.Length != b.Length || a.Length == 0)
+                {
+                    return 1.0;
+                }
+                int step = Math.Max(4, stridePixels * 4);
+                long changed = 0;
+                long total = 0;
+                for (int i = 0; i + 2 < a.Length; i += step)
+                {
+                    int d0 = a[i] - b[i];
+                    int d1 = a[i + 1] - b[i + 1];
+                    int d2 = a[i + 2] - b[i + 2];
+                    if (d0 < 0) d0 = -d0;
+                    if (d1 < 0) d1 = -d1;
+                    if (d2 < 0) d2 = -d2;
+                    if (d0 >= channelDelta || d1 >= channelDelta || d2 >= channelDelta)
+                    {
+                        changed++;
+                    }
+                    total++;
+                }
+                return total > 0 ? (double)changed / (double)total : 0.0;
+            }
+
+            public static void SaveInvertedGray2xPng(string srcPngPath, string dstPngPath, int maxSrcHeight)
+            {
+                using (Bitmap srcBmp = new Bitmap(srcPngPath))
+                {
+                    int h = maxSrcHeight > 0 ? Math.Min(srcBmp.Height, maxSrcHeight) : srcBmp.Height;
+                    int dstW = srcBmp.Width * 2;
+                    int dstH = h * 2;
+                    using (Bitmap scaled = new Bitmap(dstW, dstH, PixelFormat.Format24bppRgb))
+                    {
+                        using (Graphics g = Graphics.FromImage(scaled))
+                        {
+                            g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                            g.DrawImage(srcBmp, new Rectangle(0, 0, dstW, dstH), new Rectangle(0, 0, srcBmp.Width, h), GraphicsUnit.Pixel);
+                        }
+                        Rectangle rect = new Rectangle(0, 0, dstW, dstH);
+                        BitmapData data = scaled.LockBits(rect, ImageLockMode.ReadWrite, PixelFormat.Format24bppRgb);
+                        try
+                        {
+                            int absStride = Math.Abs(data.Stride);
+                            byte[] buf = new byte[absStride * dstH];
+                            Marshal.Copy(data.Scan0, buf, 0, buf.Length);
+                            for (int y = 0; y < dstH; y++)
+                            {
+                                int row = y * absStride;
+                                for (int x = 0; x < dstW; x++)
+                                {
+                                    int idx = row + x * 3;
+                                    int lum = (buf[idx + 2] * 30 + buf[idx + 1] * 59 + buf[idx] * 11) / 100;
+                                    int inv = 255 - lum;
+                                    if (inv < 0) inv = 0;
+                                    if (inv > 255) inv = 255;
+                                    byte v = (byte)inv;
+                                    buf[idx] = v;
+                                    buf[idx + 1] = v;
+                                    buf[idx + 2] = v;
+                                }
+                            }
+                            Marshal.Copy(buf, 0, data.Scan0, buf.Length);
+                        }
+                        finally
+                        {
+                            scaled.UnlockBits(data);
+                        }
+                        scaled.Save(dstPngPath, ImageFormat.Png);
+                    }
+                }
+            }
+
+            public static void SaveBgraPng(string path, int width, int height, byte[] bgra)
+            {
+                using (Bitmap bmp = new Bitmap(width, height, PixelFormat.Format32bppRgb))
+                {
+                    Rectangle rect = new Rectangle(0, 0, width, height);
+                    BitmapData data = bmp.LockBits(rect, ImageLockMode.WriteOnly, PixelFormat.Format32bppRgb);
+                    try
+                    {
+                        int rowBytes = width * 4;
+                        if (data.Stride == rowBytes)
+                        {
+                            Marshal.Copy(bgra, 0, data.Scan0, bgra.Length);
+                        }
+                        else
+                        {
+                            for (int y = 0; y < height; y++)
+                            {
+                                IntPtr dstPtr = new IntPtr(data.Scan0.ToInt64() + (long)y * data.Stride);
+                                Marshal.Copy(bgra, y * rowBytes, dstPtr, rowBytes);
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        bmp.UnlockBits(data);
+                    }
+                    bmp.Save(path, ImageFormat.Png);
+                }
+            }
+
+            public void Dispose()
+            {
+                if (_oldObj != IntPtr.Zero && _memDc != IntPtr.Zero)
+                {
+                    SelectObject(_memDc, _oldObj);
+                    _oldObj = IntPtr.Zero;
+                }
+                if (_hBmp != IntPtr.Zero)
+                {
+                    DeleteObject(_hBmp);
+                    _hBmp = IntPtr.Zero;
+                }
+                if (_memDc != IntPtr.Zero)
+                {
+                    DeleteDC(_memDc);
+                    _memDc = IntPtr.Zero;
+                }
+                if (_screenDc != IntPtr.Zero)
+                {
+                    ReleaseDC(IntPtr.Zero, _screenDc);
+                    _screenDc = IntPtr.Zero;
+                }
+            }
+        }
     }
 
     internal sealed class PendingFrame
@@ -632,7 +838,7 @@ namespace LumenBenchWin
         public double PtsMs;
         public int TrialIndex;
         public string Phase;
-        public byte[] FullRgb;
+        public byte[] RoiBgra;
     }
 
     public sealed class TrialInput
@@ -665,6 +871,7 @@ namespace LumenBenchWin
         public string ExpectedFilename { get; set; }
         public bool CapabilityCheck { get; set; }
         public double T0HotkeyMs { get; set; }
+        public double? T1WakeMs { get; set; }
         public double T2LastKeyMs { get; set; }
         public double TDismissMs { get; set; }
         public List<FrameRecord> Frames { get; set; }
@@ -729,149 +936,160 @@ namespace LumenBenchWin
 
             int frameSeq = 0;
             List<TrialRecord> records = new List<TrialRecord>();
+            int rx0 = Math.Max(0, Math.Min(width - 1, (int)(roiX * width)));
+            int ry0 = Math.Max(0, Math.Min(height - 1, (int)(roiY * height)));
+            int rx1 = Math.Max(rx0 + 1, Math.Min(width, (int)((roiX + roiW) * width)));
+            int ry1 = Math.Max(ry0 + 1, Math.Min(height, (int)((roiY + roiH) * height)));
+            int roiPixW = rx1 - rx0;
+            int roiPixH = ry1 - ry0;
 
             try
             {
-                for (int i = 0; i < trials.Length; i++)
+                using (ScreenCapture.RoiCapturer capturer = new ScreenCapture.RoiCapturer(rx0, ry0, roiPixW, roiPixH))
                 {
-                    TrialInput item = trials[i];
-                    TrialRecord rec = new TrialRecord();
-                    rec.TrialIndex = item.TrialIndex;
-                    rec.Round = item.Round;
-                    rec.QueryId = item.QueryId;
-                    rec.Category = item.Category;
-                    rec.Query = item.Query;
-                    rec.ExpectedFilename = item.ExpectedFilename;
-                    rec.CapabilityCheck = item.CapabilityCheck;
-                    rec.Frames = new List<FrameRecord>();
-
-                    int cropW;
-                    int cropH;
-                    List<PendingFrame> pending = new List<PendingFrame>();
-
-                    // 1. Capture pre-hotkey baseline frame (buffered in RAM to eliminate disk I/O jitter).
-                    double tBase = clock.Elapsed.TotalMilliseconds;
-                    byte[] baseFull = ScreenCapture.CaptureScreenRgb24(width, height);
-                    byte[] baseRoi = ScreenCapture.CropRgb(baseFull, width, height, roiX, roiY, roiW, roiH, out cropW, out cropH);
-                    PendingFrame basePending = new PendingFrame();
-                    basePending.Filename = string.Format("frame_{0:D6}.ppm", frameSeq++);
-                    basePending.CropPngFilename = null;
-                    basePending.PtsMs = Math.Round(tBase, 2);
-                    basePending.TrialIndex = item.TrialIndex;
-                    basePending.Phase = "baseline";
-                    basePending.FullRgb = baseFull;
-                    pending.Add(basePending);
-
-                    // 2. Inject global hotkey (T0) and poll for visible wake frame (T1).
-                    rec.T0HotkeyMs = Math.Round(clock.Elapsed.TotalMilliseconds, 2);
-                    InputInjector.SendHotkey(hotkey);
-
-                    bool wakeCaptured = false;
-                    double wakeDeadline = rec.T0HotkeyMs + Math.Max(150, settleMs);
-                    while (clock.Elapsed.TotalMilliseconds < wakeDeadline)
+                    for (int i = 0; i < trials.Length; i++)
                     {
-                        double tNow = clock.Elapsed.TotalMilliseconds;
-                        byte[] curFull = ScreenCapture.CaptureScreenRgb24(width, height);
-                        byte[] curRoi = ScreenCapture.CropRgb(curFull, width, height, roiX, roiY, roiW, roiH, out cropW, out cropH);
-                        if (!wakeCaptured && ScreenCapture.MeanAbsDiff(curRoi, baseRoi) >= wakeDiffThreshold)
-                        {
-                            wakeCaptured = true;
-                            PendingFrame wakePending = new PendingFrame();
-                            wakePending.Filename = string.Format("frame_{0:D6}.ppm", frameSeq++);
-                            wakePending.CropPngFilename = null;
-                            wakePending.PtsMs = Math.Round(tNow, 2);
-                            wakePending.TrialIndex = item.TrialIndex;
-                            wakePending.Phase = "wake";
-                            wakePending.FullRgb = curFull;
-                            pending.Add(wakePending);
-                        }
-                        Thread.Sleep(pollIntervalMs);
-                    }
+                        TrialInput item = trials[i];
+                        TrialRecord rec = new TrialRecord();
+                        rec.TrialIndex = item.TrialIndex;
+                        rec.Round = item.Round;
+                        rec.QueryId = item.QueryId;
+                        rec.Category = item.Category;
+                        rec.Query = item.Query;
+                        rec.ExpectedFilename = item.ExpectedFilename;
+                        rec.CapabilityCheck = item.CapabilityCheck;
+                        rec.Frames = new List<FrameRecord>();
 
-                    // 3. Clear stale query on toggle-hotkey apps (e.g. Everything), type prefix + query; mark T2.
-                    if (string.Equals(dismissMode, "hotkey", StringComparison.OrdinalIgnoreCase))
-                    {
-                        InputInjector.SendSelectAllAndBackspace();
-                        Thread.Sleep(25);
-                    }
-                    if (!string.IsNullOrEmpty(prefix))
-                    {
-                        InputInjector.TypeUnicode(prefix, charDelayMs);
-                        Thread.Sleep(40);
-                    }
-                    InputInjector.TypeUnicode(item.Query, charDelayMs);
-                    rec.T2LastKeyMs = Math.Round(clock.Elapsed.TotalMilliseconds, 2);
+                        List<PendingFrame> pending = new List<PendingFrame>();
 
-                    // 4. Poll post-keystroke frames for result list updates up to captureMs (buffered in RAM).
-                    byte[] lastSavedRoi = null;
-                    double capDeadline = rec.T2LastKeyMs + Math.Max(200, captureMs);
-                    while (clock.Elapsed.TotalMilliseconds < capDeadline)
-                    {
-                        double tNow = clock.Elapsed.TotalMilliseconds;
-                        byte[] curFull = ScreenCapture.CaptureScreenRgb24(width, height);
-                        byte[] curRoi = ScreenCapture.CropRgb(curFull, width, height, roiX, roiY, roiW, roiH, out cropW, out cropH);
-                        if (lastSavedRoi == null || ScreenCapture.MeanAbsDiff(curRoi, lastSavedRoi) >= resultsDiffThreshold)
-                        {
-                            lastSavedRoi = curRoi;
-                            string resName = string.Format("frame_{0:D6}.ppm", frameSeq++);
-                            PendingFrame resPending = new PendingFrame();
-                            resPending.Filename = resName;
-                            resPending.CropPngFilename = Path.ChangeExtension(resName, ".png");
-                            resPending.PtsMs = Math.Round(tNow, 2);
-                            resPending.TrialIndex = item.TrialIndex;
-                            resPending.Phase = "results";
-                            resPending.FullRgb = curFull;
-                            pending.Add(resPending);
-                        }
-                        Thread.Sleep(pollIntervalMs);
-                    }
+                        // 1. Capture pre-hotkey ROI baseline (warm DWM & zero disk I/O jitter).
+                        double tBase = clock.Elapsed.TotalMilliseconds;
+                        byte[] baseRoi = capturer.CaptureBgraCopy();
+                        string baseName = string.Format("frame_{0:D6}.png", frameSeq++);
+                        PendingFrame basePending = new PendingFrame();
+                        basePending.Filename = baseName;
+                        basePending.CropPngFilename = baseName;
+                        basePending.PtsMs = Math.Round(tBase, 2);
+                        basePending.TrialIndex = item.TrialIndex;
+                        basePending.Phase = "baseline";
+                        basePending.RoiBgra = baseRoi;
+                        pending.Add(basePending);
 
-                    // 5. Dismiss launcher window cleanly (Escape x2 or toggle hotkey).
-                    rec.TDismissMs = Math.Round(clock.Elapsed.TotalMilliseconds, 2);
-                    if (string.Equals(dismissMode, "hotkey", StringComparison.OrdinalIgnoreCase))
-                    {
+                        // 2. Inject global hotkey (T0) and poll ROI BitBlt for visible wake frame (T1).
+                        rec.T0HotkeyMs = Math.Round(clock.Elapsed.TotalMilliseconds, 2);
                         InputInjector.SendHotkey(hotkey);
-                    }
-                    else
-                    {
-                        InputInjector.SendEscape();
-                        Thread.Sleep(80);
-                        InputInjector.SendEscape();
-                    }
 
-                    // 6. Flush buffered frames to disk AFTER dismiss so zero disk I/O disturbs timing.
-                    double flushStart = clock.Elapsed.TotalMilliseconds;
-                    for (int p = 0; p < pending.Count; p++)
-                    {
-                        PendingFrame pf = pending[p];
-                        ScreenCapture.SavePpm(Path.Combine(framesDir, pf.Filename), width, height, pf.FullRgb);
-                        if (pf.CropPngFilename != null)
+                        bool wakeCaptured = false;
+                        double wakeDeadline = rec.T0HotkeyMs + Math.Max(150, settleMs);
+                        while (clock.Elapsed.TotalMilliseconds < wakeDeadline)
                         {
-                            ScreenCapture.SaveCroppedPng(
-                                Path.Combine(framesDir, pf.CropPngFilename),
-                                pf.FullRgb,
-                                width,
-                                height,
-                                roiX,
-                                roiY,
-                                roiW,
-                                roiH);
+                            double tNow = clock.Elapsed.TotalMilliseconds;
+                            byte[] curRoi = capturer.CaptureBgraCopy();
+                            if (!wakeCaptured && ScreenCapture.RoiCapturer.ChangedPixelFractionBgraSampled(curRoi, baseRoi, 4, 14) >= 0.015)
+                            {
+                                wakeCaptured = true;
+                                double tWake = Math.Round(tNow, 2);
+                                rec.T1WakeMs = tWake;
+                                string wakeName = string.Format("frame_{0:D6}.png", frameSeq++);
+                                PendingFrame wakePending = new PendingFrame();
+                                wakePending.Filename = wakeName;
+                                wakePending.CropPngFilename = wakeName;
+                                wakePending.PtsMs = tWake;
+                                wakePending.TrialIndex = item.TrialIndex;
+                                wakePending.Phase = "wake";
+                                wakePending.RoiBgra = curRoi;
+                                pending.Add(wakePending);
+                            }
+                            if (pollIntervalMs > 4)
+                            {
+                                Thread.Sleep(1);
+                            }
                         }
-                        FrameRecord fr = new FrameRecord();
-                        fr.Filename = pf.Filename;
-                        fr.CropPngFilename = pf.CropPngFilename;
-                        fr.PtsMs = pf.PtsMs;
-                        fr.TrialIndex = pf.TrialIndex;
-                        fr.Phase = pf.Phase;
-                        rec.Frames.Add(fr);
-                        pf.FullRgb = null;
-                    }
-                    pending.Clear();
 
-                    int flushedMs = (int)(clock.Elapsed.TotalMilliseconds - flushStart);
-                    int remainingCooldown = Math.Max(100, cooldownMs - flushedMs);
-                    Thread.Sleep(remainingCooldown);
-                    records.Add(rec);
+                        // 3. Clear stale query on toggle-hotkey apps (e.g. Everything), type prefix + query; mark T2.
+                        if (string.Equals(dismissMode, "hotkey", StringComparison.OrdinalIgnoreCase))
+                        {
+                            InputInjector.SendSelectAllAndBackspace();
+                            Thread.Sleep(25);
+                        }
+                        if (!string.IsNullOrEmpty(prefix))
+                        {
+                            InputInjector.TypeUnicode(prefix, charDelayMs);
+                            Thread.Sleep(40);
+                        }
+                        InputInjector.TypeUnicode(item.Query, charDelayMs);
+                        rec.T2LastKeyMs = Math.Round(clock.Elapsed.TotalMilliseconds, 2);
+
+                        // 4. Poll post-keystroke ROI frames for result list updates up to captureMs (buffered in RAM).
+                        byte[] lastSavedRoi = null;
+                        double lastSavedMs = 0.0;
+                        double capDeadline = rec.T2LastKeyMs + Math.Max(200, captureMs);
+                        while (clock.Elapsed.TotalMilliseconds < capDeadline)
+                        {
+                            double tNow = clock.Elapsed.TotalMilliseconds;
+                            byte[] curRoi = capturer.CaptureBgraCopy();
+                            bool isChanged = (lastSavedRoi == null) ||
+                                (ScreenCapture.RoiCapturer.ChangedPixelFractionBgraSampled(curRoi, lastSavedRoi, 4, 14) >= 0.0012);
+                            bool forceLate = (lastSavedRoi != null) && (tNow >= capDeadline - 80.0) && (tNow - lastSavedMs >= 150.0);
+                            if (isChanged || forceLate)
+                            {
+                                lastSavedRoi = curRoi;
+                                lastSavedMs = tNow;
+                                string resName = string.Format("frame_{0:D6}.png", frameSeq++);
+                                PendingFrame resPending = new PendingFrame();
+                                resPending.Filename = resName;
+                                resPending.CropPngFilename = resName;
+                                resPending.PtsMs = Math.Round(tNow, 2);
+                                resPending.TrialIndex = item.TrialIndex;
+                                resPending.Phase = "results";
+                                resPending.RoiBgra = curRoi;
+                                pending.Add(resPending);
+                            }
+                            if (pollIntervalMs > 4)
+                            {
+                                Thread.Sleep(1);
+                            }
+                        }
+
+                        // 5. Dismiss launcher window cleanly (Escape x2 or toggle hotkey).
+                        rec.TDismissMs = Math.Round(clock.Elapsed.TotalMilliseconds, 2);
+                        if (string.Equals(dismissMode, "hotkey", StringComparison.OrdinalIgnoreCase))
+                        {
+                            InputInjector.SendHotkey(hotkey);
+                        }
+                        else
+                        {
+                            InputInjector.SendEscape();
+                            Thread.Sleep(80);
+                            InputInjector.SendEscape();
+                        }
+
+                        // 6. Flush buffered cropped ROI PNGs to disk AFTER dismiss so zero disk I/O disturbs timing.
+                        double flushStart = clock.Elapsed.TotalMilliseconds;
+                        for (int p = 0; p < pending.Count; p++)
+                        {
+                            PendingFrame pf = pending[p];
+                            ScreenCapture.RoiCapturer.SaveBgraPng(
+                                Path.Combine(framesDir, pf.CropPngFilename),
+                                roiPixW,
+                                roiPixH,
+                                pf.RoiBgra);
+                            FrameRecord fr = new FrameRecord();
+                            fr.Filename = pf.Filename;
+                            fr.CropPngFilename = pf.CropPngFilename;
+                            fr.PtsMs = pf.PtsMs;
+                            fr.TrialIndex = pf.TrialIndex;
+                            fr.Phase = pf.Phase;
+                            rec.Frames.Add(fr);
+                            pf.RoiBgra = null;
+                        }
+                        pending.Clear();
+
+                        int flushedMs = (int)(clock.Elapsed.TotalMilliseconds - flushStart);
+                        int remainingCooldown = Math.Max(100, cooldownMs - flushedMs);
+                        Thread.Sleep(remainingCooldown);
+                        records.Add(rec);
+                    }
                 }
             }
             finally

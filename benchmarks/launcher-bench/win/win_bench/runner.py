@@ -49,7 +49,15 @@ def _run_ps_json(action: str, extra_args: list[str] | None = None, timeout: int 
     cmd = [ps_bin, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(WIN_DRIVER_PS1), "-Action", action]
     if extra_args:
         cmd.extend(extra_args)
-    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", timeout=timeout, check=False)
+    res = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        check=False,
+    )
     if res.returncode != 0:
         raise RuntimeError(f"win-driver.ps1 ({action}) failed:\n{res.stderr.strip()}\n{res.stdout.strip()}")
     raw = res.stdout.strip()

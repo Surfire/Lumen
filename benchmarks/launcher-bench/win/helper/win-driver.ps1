@@ -22,6 +22,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
 $HelperCs = Join-Path $PSScriptRoot "LauncherBenchWinHelper.cs"
 
 function Get-ProcessSnapshot {
@@ -135,14 +137,36 @@ function Initialize-WinRtOcrEngines {
     return $engines
 }
 
+function Test-OcrLinesContainStem {
+    param(
+        [array]$Lines,
+        [string]$ExpectedFilename
+    )
+    if (-not $Lines -or -not $ExpectedFilename) { return $false }
+    $stem = [System.IO.Path]::GetFileNameWithoutExtension($ExpectedFilename).ToLowerInvariant()
+    $stemNorm = ($stem -replace '[\s·–—一]+', '-') -replace '．', '.'
+    foreach ($item in $Lines) {
+        $t = ([string]$item.text).Trim().ToLowerInvariant()
+        if (-not $t) { continue }
+        $tn = ($t -replace '．', '.' -replace '[·–—]', '-')
+        $tn = $tn -replace '(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])', ''
+        $tn = $tn -replace '(?<=[\u4e00-\u9fff])一(?=[0-9])', '-'
+        if ($t.Contains($stem) -or $tn.Contains($stemNorm)) {
+            return $true
+        }
+    }
+    return $false
+}
+
 function Invoke-WinRtOcrOnPng {
     param(
         [string]$PngPath,
-        [array]$Engines
+        [array]$Engines,
+        [string]$ExpectedFilename = ""
     )
     if (-not (Test-Path $PngPath) -or $Engines.Count -eq 0) { return @() }
     $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
-        $_.Name -eq "AsTask" -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq "IAsyncOperation`1"
+        $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
     })[0]
     function Await-WinRt($op, $resultType) {
         $task = $asTaskGeneric.MakeGenericMethod($resultType).Invoke($null, @($op))
@@ -150,39 +174,111 @@ function Invoke-WinRtOcrOnPng {
         return $task.Result
     }
 
-    $stream = $null
-    try {
-        $file = Await-WinRt ([Windows.Storage.StorageFile]::GetFileFromPathAsync($PngPath)) ([Windows.Storage.StorageFile])
-        $stream = Await-WinRt ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
-        $decoder = Await-WinRt ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
-        $softBmp = Await-WinRt ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
-        $ch = [double]$softBmp.PixelHeight
-
-        $seen = @{}
-        $lines = @()
-        foreach ($entry in $Engines) {
-            $ocrResult = Await-WinRt ($entry.Engine.RecognizeAsync($softBmp)) ([Windows.Media.Ocr.OcrResult])
-            foreach ($ln in $ocrResult.Lines) {
-                $txt = [string]$ln.Text
-                $norm = $txt.Trim().ToLowerInvariant()
-                if (-not $norm -or $seen.ContainsKey($norm)) { continue }
-                $seen[$norm] = $true
-                $topY = 0.5
-                if ($ln.Words.Count -gt 0 -and $ch -gt 0) {
-                    $topY = [math]::Round(($ln.Words[0].BoundingRect.Y / $ch), 4)
-                }
-                $lines += [ordered]@{
-                    text = $txt
-                    confidence = 1.0
-                    bbox = @(0.0, $topY, 1.0, 0.05)
-                    lang = $entry.Tag
+    function Run-OcrPass([string]$TargetPath, [hashtable]$Seen, [ref]$LinesRef) {
+        $stream = $null
+        try {
+            $file = Await-WinRt ([Windows.Storage.StorageFile]::GetFileFromPathAsync($TargetPath)) ([Windows.Storage.StorageFile])
+            $stream = Await-WinRt ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+            $decoder = Await-WinRt ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+            $softBmp = Await-WinRt ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+            $ch = [double]$softBmp.PixelHeight
+            foreach ($entry in $Engines) {
+                $ocrResult = Await-WinRt ($entry.Engine.RecognizeAsync($softBmp)) ([Windows.Media.Ocr.OcrResult])
+                foreach ($ln in $ocrResult.Lines) {
+                    $txt = [string]$ln.Text
+                    $norm = $txt.Trim().ToLowerInvariant()
+                    if (-not $norm -or $Seen.ContainsKey($norm)) { continue }
+                    $Seen[$norm] = $true
+                    $topY = 0.5
+                    $leftX = 0.0
+                    $rightX = 1.0
+                    $boxH = 0.05
+                    if ($ln.Words.Count -gt 0 -and $ch -gt 0) {
+                        $cw = [double]$softBmp.PixelWidth
+                        $topY = [math]::Round(($ln.Words[0].BoundingRect.Y / $ch), 4)
+                        if ($cw -gt 0) {
+                            $leftX = [math]::Round(($ln.Words[0].BoundingRect.X / $cw), 4)
+                            $lastW = $ln.Words[$ln.Words.Count - 1]
+                            $rightX = [math]::Round((($lastW.BoundingRect.X + $lastW.BoundingRect.Width) / $cw), 4)
+                        }
+                        $boxH = [math]::Round(($ln.Words[0].BoundingRect.Height / $ch), 4)
+                    }
+                    $LinesRef.Value += [ordered]@{
+                        text = $txt
+                        confidence = 1.0
+                        bbox = @($leftX, $topY, [math]::Round([math]::Max(0.01, $rightX - $leftX), 4), $boxH)
+                        lang = $entry.Tag
+                    }
                 }
             }
+        } finally {
+            if ($null -ne $stream) { $stream.Dispose() }
         }
-        return $lines
-    } finally {
-        if ($null -ne $stream) { $stream.Dispose() }
     }
+
+    $seen = @{}
+    $lines = @()
+    Run-OcrPass -TargetPath $PngPath -Seen $seen -LinesRef ([ref]$lines)
+
+    # Dark/translucent UI fallback: run WinRT OCR on inverted 2x grayscale copy (black text on white).
+    if (-not (Test-OcrLinesContainStem -Lines $lines -ExpectedFilename $ExpectedFilename)) {
+        $tmpInv = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), ("lumen_inv_" + [guid]::NewGuid().ToString("N") + ".png"))
+        try {
+            [LumenBenchWin.ScreenCapture+RoiCapturer]::SaveInvertedGray2xPng($PngPath, $tmpInv, 0)
+            Run-OcrPass -TargetPath $tmpInv -Seen $seen -LinesRef ([ref]$lines)
+        } finally {
+            if (Test-Path $tmpInv) { Remove-Item -Path $tmpInv -Force -ErrorAction SilentlyContinue }
+        }
+    }
+    function Merge-OcrRowGroup([array]$Group) {
+        $orderedRow = @($Group | Sort-Object { [double]$_.bbox[0] })
+        $rowSeen = @{}
+        $rowParts = @()
+        $minX = 1.0; $maxRight = 0.0; $sumY = 0.0; $maxH = 0.01
+        foreach ($gItem in $orderedRow) {
+            $gt = ([string]$gItem.text).Trim()
+            $gn = $gt.ToLowerInvariant()
+            if ($gt -and -not $rowSeen.ContainsKey($gn)) {
+                $rowSeen[$gn] = $true
+                $rowParts += $gt
+            }
+            $bx = [double]$gItem.bbox[0]; $by = [double]$gItem.bbox[1]; $bw = [double]$gItem.bbox[2]; $bh = [double]$gItem.bbox[3]
+            if ($bx -lt $minX) { $minX = $bx }
+            if (($bx + $bw) -gt $maxRight) { $maxRight = ($bx + $bw) }
+            $sumY += $by
+            if ($bh -gt $maxH) { $maxH = $bh }
+        }
+        return [ordered]@{
+            text = ($rowParts -join " ")
+            confidence = 1.0
+            bbox = @([math]::Round($minX, 4), [math]::Round($sumY / $orderedRow.Count, 4), [math]::Round([math]::Max(0.01, $maxRight - $minX), 4), [math]::Round($maxH, 4))
+        }
+    }
+
+    # Merge fragments sharing the same visual row (|y1 - y2| <= 0.018) left-to-right,
+    # then sort strictly top-to-bottom by bbox[1] so UI chrome on the input bar never consumes Top-5 slots.
+    if ($lines.Count -gt 1) {
+        $sorted = @($lines | Sort-Object { [double]$_.bbox[1] }, { [double]$_.bbox[0] })
+        $merged = @()
+        $curGroup = @()
+        foreach ($ln in $sorted) {
+            if ($curGroup.Count -eq 0) {
+                $curGroup = @($ln)
+                continue
+            }
+            if ([math]::Abs([double]$ln.bbox[1] - [double]$curGroup[0].bbox[1]) -le 0.018) {
+                $curGroup += $ln
+            } else {
+                $merged += (Merge-OcrRowGroup $curGroup)
+                $curGroup = @($ln)
+            }
+        }
+        if ($curGroup.Count -gt 0) {
+            $merged += (Merge-OcrRowGroup $curGroup)
+        }
+        $lines = @($merged | Sort-Object { [double]$_.bbox[1] })
+    }
+    return $lines
 }
 
 if ($Action -eq "sample-processes") {
@@ -298,7 +394,7 @@ if ($Action -eq "record-and-drive") {
             if ($useOcr -and $fr.Phase -eq "results" -and $fr.CropPngFilename) {
                 try {
                     $pngPath = Join-Path $FramesDir $fr.CropPngFilename
-                    $ocrLines = Invoke-WinRtOcrOnPng -PngPath $pngPath -Engines $ocrEngines
+                    $ocrLines = Invoke-WinRtOcrOnPng -PngPath $pngPath -Engines $ocrEngines -ExpectedFilename $tr.ExpectedFilename
                 } catch {
                     $ocrLines = @()
                 }
@@ -330,17 +426,20 @@ if ($Action -eq "record-and-drive") {
             expected_filename = $tr.ExpectedFilename
             capability_check = $tr.CapabilityCheck
             t0_hotkey_ms = $tr.T0HotkeyMs
+            t1_wake_ms = $tr.T1WakeMs
             t2_last_key_ms = $tr.T2LastKeyMs
             t_dismiss_ms = $tr.TDismissMs
             post_t2_observations = $postObs
         }
     }
 
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     $metaOutPath = Join-Path $FramesDir "frames_meta.json"
-    [ordered]@{ frames = $framesMeta } | ConvertTo-Json -Depth 8 | Set-Content -Path $metaOutPath -Encoding UTF8
+    [System.IO.File]::WriteAllText($metaOutPath, ([ordered]@{ frames = $framesMeta } | ConvertTo-Json -Depth 8), $utf8NoBom)
 
     $eventsDoc = [ordered]@{
         fps = $Fps
+        timing_source = "stopwatch_roi_bitblt"
         screen_width = $runOut.ScreenWidth
         screen_height = $runOut.ScreenHeight
         dpi_scale_percent = $runOut.DpiScalePercent
@@ -350,6 +449,6 @@ if ($Action -eq "record-and-drive") {
         dismiss_mode = $DismissMode
         events = $eventsOutList
     }
-    $eventsDoc | ConvertTo-Json -Depth 10 | Set-Content -Path $EventsOut -Encoding UTF8
+    [System.IO.File]::WriteAllText($EventsOut, ($eventsDoc | ConvertTo-Json -Depth 10), $utf8NoBom)
     exit 0
 }

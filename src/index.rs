@@ -1184,7 +1184,13 @@ pub(super) fn reconcile_roots_tracked(
     walk.need_retire = coverage.scope.documents || has_docs_or_jobs;
     walk.existing = Some(existing);
     walk.progress = progress;
-    walk_reconcile_parallel(&mut walk, target_roots, legacy_doc_stamps.as_ref(), true)?;
+    walk_reconcile_parallel(
+        &mut walk,
+        target_roots,
+        legacy_doc_stamps.as_ref(),
+        true,
+        None,
+    )?;
     walk.flush()?;
 
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;

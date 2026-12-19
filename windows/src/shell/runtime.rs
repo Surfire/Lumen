@@ -100,9 +100,10 @@ const CLIPBOARD_HOTKEY_ID: i32 = crate::hotkey::CLIPBOARD_HOTKEY_ID;
 const DEVICE_CHANGE_TIMER_ID: usize = 0x4C56;
 const DEVICE_CHANGE_DEBOUNCE_MS: u32 = 450;
 const IDLE_SUSPEND_TIMER_ID: usize = 0x4C57;
-const IDLE_SUSPEND_DELAY_MS: u32 = 5_000;
 const CLIPBOARD_DEBOUNCE_TIMER_ID: usize = 0x4C58;
 const CLIPBOARD_DEBOUNCE_MS: u32 = 120;
+const AUTO_UPDATE_TIMER_ID: usize = 0x4C59;
+const AUTO_UPDATE_DELAY_MS: u32 = 5_000;
 const WM_APP_TRAY: u32 = WM_APP + 1;
 const WM_APP_WEB_MESSAGE: u32 = WM_APP + 2;
 const WM_APP_ENGINE_EVENT: u32 = WM_APP + 3;
@@ -117,6 +118,8 @@ pub(super) const WM_APP_AGENT_EVENT: u32 = WM_APP + 11;
 pub(super) const WM_APP_SHOW_PROBE_EVENT: u32 = WM_APP + 12;
 const WM_APP_WIN_TAP_HOTKEY: u32 = WM_APP + 13;
 const WM_APP_WIN_TAP_RECORDED: u32 = WM_APP + 14;
+const WM_APP_AUX_WINDOW_HIDDEN: u32 = WM_APP + 15;
+const WM_APP_SUSPEND_RESULT: u32 = WM_APP + 16;
 
 const MAIN_CLASS_NAME: PCWSTR = w!("LumenWinLauncherHost");
 const MAIN_WINDOW_TITLE: PCWSTR = w!("Lumen");
@@ -632,6 +635,21 @@ pub(super) fn post_engine_event(pending: &Arc<AtomicBool>, hwnd_raw: isize) {
     }
 }
 
+pub(super) fn post_suspend_result(hwnd_raw: isize, succeeded: bool) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    let target = HWND(hwnd_raw as *mut core::ffi::c_void);
+    unsafe {
+        let _ = PostMessageW(
+            Some(target),
+            WM_APP_SUSPEND_RESULT,
+            WPARAM(usize::from(succeeded)),
+            LPARAM(0),
+        );
+    }
+}
+
 fn foreground_app_name() -> Option<String> {
     let hwnd = unsafe { GetForegroundWindow() };
     if hwnd.0.is_null() {
@@ -811,6 +829,7 @@ pub(super) struct ShellRuntime {
     pub(super) shared_webview_env: RefCell<Option<SharedWebViewEnvironment>>,
     pub(super) main_webview: RefCell<Option<WebViewHost>>,
     pub(super) floating_webview: RefCell<Option<WebViewHost>>,
+    pub(super) webview_idle: RefCell<crate::webview::WebViewIdleLifecycle>,
     pub(super) settings_window: SettingsWindow,
     pub(super) agent_window: AgentWindow,
     pub(super) agent_rx: Receiver<AgentUiMsg>,
@@ -1161,17 +1180,74 @@ impl ShellRuntime {
         }
     }
 
+    pub(super) fn visibility_snapshot(&self) -> crate::webview::WindowsVisibilitySnapshot {
+        let main_hwnd = self.main_hwnd();
+        let main_visible = main_hwnd.is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() });
+        let floating_visible = self
+            .floating_hwnd()
+            .is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() });
+        crate::webview::WindowsVisibilitySnapshot {
+            main_visible,
+            main_exists: self.main_webview.borrow().is_some(),
+            settings_visible: self.settings_window.is_visible(),
+            settings_has_webview: self.settings_window.has_webview(),
+            floating_visible,
+            floating_has_webview: self.floating_webview.borrow().is_some(),
+            agent_visible: self.agent_window.is_visible(),
+            agent_has_webview: self.agent_window.has_webview(),
+            agent_has_active_run: self.agent_window.has_active_run(),
+        }
+    }
+
+    pub(super) fn arm_idle_timer(&self, delay_ms: u32) {
+        if let Some(hwnd) = self.main_hwnd() {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), IDLE_SUSPEND_TIMER_ID);
+                let _ = SetTimer(Some(hwnd), IDLE_SUSPEND_TIMER_ID, delay_ms, None);
+            }
+        }
+    }
+
+    pub(super) fn cancel_idle_timer(&self) {
+        if let Some(hwnd) = self.main_hwnd() {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), IDLE_SUSPEND_TIMER_ID);
+            }
+        }
+    }
+
+    fn note_aux_window_hidden(&self) {
+        if let Ok(mut core) = self.core.try_borrow_mut() {
+            core.set_settings_window_visible(self.settings_window.is_visible());
+        }
+        let any_aux_wv = self.settings_window.has_webview()
+            || self.floating_webview.borrow().is_some()
+            || self.agent_window.has_webview();
+        if let Some(delay_ms) = self
+            .webview_idle
+            .borrow_mut()
+            .on_aux_window_hidden(any_aux_wv)
+        {
+            self.arm_idle_timer(delay_ms);
+        }
+    }
+
     pub(super) fn send_to_ui(&self, msg: HostToUi) {
-        if matches!(msg, HostToUi::Toast { .. }) {
+        if matches!(msg, HostToUi::Toast { .. }) && self.settings_window.is_visible() {
             self.settings_window.send_to_ui(&msg);
         }
         if matches!(msg, HostToUi::FloatingPreviewUpdate { .. }) {
-            if let Some(wv) = self.floating_webview.borrow().as_ref() {
+            let floating_visible = self
+                .floating_hwnd()
+                .is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() });
+            if floating_visible && let Some(wv) = self.floating_webview.borrow().as_ref() {
                 let _ = wv.post_message(&msg);
             }
             return;
         }
-        if let Some(wv) = self.main_webview.borrow().as_ref() {
+        if self.webview_idle.borrow_mut().can_deliver_main_ipc()
+            && let Some(wv) = self.main_webview.borrow().as_ref()
+        {
             let _ = wv.post_message(&msg);
         }
     }
@@ -1231,6 +1307,7 @@ impl ShellRuntime {
                 derived_ws,
             )
         };
+        self.webview_idle.borrow_mut().on_aux_window_shown();
         self.agent_window
             .set_title(crate::i18n::t(&locale, "agent.window_title"));
         let shared_env = self.ensure_shared_webview_env();
@@ -1378,6 +1455,7 @@ impl ShellRuntime {
                 core.preview_registry(),
             )
         };
+        self.webview_idle.borrow_mut().on_aux_window_shown();
         self.settings_window
             .set_title(settings_window_title_for_locale(&locale));
         let shared_env = self.ensure_shared_webview_env();
@@ -1629,13 +1707,20 @@ impl ShellRuntime {
         // Fast (<1ms) foreground HWND snapshot only — zero synchronous UIA/COM/dialog probing before ShowWindow.
         let prev_isize = self.resolve_target_foreground_hwnd();
 
-        unsafe {
-            let _ = KillTimer(Some(hwnd), IDLE_SUSPEND_TIMER_ID);
+        let wake = self.webview_idle.borrow_mut().on_main_shown();
+        if wake.cancel_idle_timer {
+            self.cancel_idle_timer();
         }
         if let Err(err) = self.ensure_main_webview() {
+            let _ = self.webview_idle.borrow_mut().on_main_hidden();
             let is_zh = self.core.borrow().is_zh();
             show_fatal_error_dialog(Some(hwnd), is_zh, &err);
             return;
+        }
+        if wake.resume_main
+            && let Some(wv) = self.main_webview.borrow().as_ref()
+        {
+            let _ = wv.resume();
         }
         let (show_generation, selection_enabled, tracker_handle, recent_files_engine, effects) = {
             let mut core = self.core.borrow_mut();
@@ -1668,8 +1753,10 @@ impl ShellRuntime {
         }
         if let Some(wv) = self.main_webview.borrow().as_ref() {
             let _ = wv.focus();
-            // Restore normal WebView2 memory target after ShowWindow so the visible frame paints first.
-            let _ = wv.set_normal_memory_target();
+            if wake.restore_normal_memory {
+                // Restore normal WebView2 memory target after ShowWindow so the visible frame paints first.
+                let _ = wv.set_normal_memory_target();
+            }
         }
 
         // Offload foreground selection, Explorer selected files, and Quick Switch file-dialog probing
@@ -1696,28 +1783,33 @@ impl ShellRuntime {
     }
 
     fn hide_panel(&self) {
+        let was_visible = self
+            .main_hwnd()
+            .is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() });
         self.cancel_active_quick_agent_run();
         let state_msg = self.core.try_borrow_mut().ok().map(|mut core| {
             core.dismiss_transient_state();
             core.state_update_message()
         });
         self.hide_floating_preview(false);
-        if let Some(msg) = state_msg {
+        if was_visible && let Some(msg) = state_msg {
             self.send_to_ui(msg);
         }
+        let hide_plan = self.webview_idle.borrow_mut().on_main_hidden();
         if let Some(wv) = self.main_webview.borrow().as_ref() {
-            let _ = wv.set_visible(false);
-            let _ = wv.set_low_memory_target();
+            if was_visible {
+                let _ = wv.set_visible(false);
+            }
+            if hide_plan.set_low_memory {
+                let _ = wv.set_low_memory_target();
+            }
         }
         if let Some(hwnd) = self.main_hwnd() {
             unsafe {
                 let _ = ShowWindow(hwnd, SW_HIDE);
-                let _ = SetTimer(
-                    Some(hwnd),
-                    IDLE_SUSPEND_TIMER_ID,
-                    IDLE_SUSPEND_DELAY_MS,
-                    None,
-                );
+            }
+            if let Some(delay_ms) = hide_plan.arm_idle_timer_ms {
+                self.arm_idle_timer(delay_ms);
             }
         }
     }
@@ -1755,13 +1847,20 @@ impl ShellRuntime {
             self.resolve_target_foreground_hwnd()
         };
 
-        unsafe {
-            let _ = KillTimer(Some(hwnd), IDLE_SUSPEND_TIMER_ID);
+        let wake = self.webview_idle.borrow_mut().on_main_shown();
+        if wake.cancel_idle_timer {
+            self.cancel_idle_timer();
         }
         if let Err(err) = self.ensure_main_webview() {
+            let _ = self.webview_idle.borrow_mut().on_main_hidden();
             let is_zh = self.core.borrow().is_zh();
             show_fatal_error_dialog(Some(hwnd), is_zh, &err);
             return;
+        }
+        if wake.resume_main
+            && let Some(wv) = self.main_webview.borrow().as_ref()
+        {
+            let _ = wv.resume();
         }
         if already_visible {
             self.cancel_active_quick_agent_run();
@@ -1792,7 +1891,9 @@ impl ShellRuntime {
         }
         if let Some(wv) = self.main_webview.borrow().as_ref() {
             let _ = wv.focus();
-            let _ = wv.set_normal_memory_target();
+            if wake.restore_normal_memory {
+                let _ = wv.set_normal_memory_target();
+            }
         }
     }
 
@@ -1991,6 +2092,7 @@ impl ShellRuntime {
             let _ = SetWindowPos(floating_hwnd, insert_after, x, y, w, h, flags);
         }
 
+        self.webview_idle.borrow_mut().on_aux_window_shown();
         let needs_create = self.floating_webview.borrow().is_none();
         if needs_create {
             let registry = self.core.borrow().preview_registry();
@@ -2067,6 +2169,7 @@ impl ShellRuntime {
             core.set_floating_preview_state(PreviewUiState::Hidden);
             core.set_floating_preview_from_explorer(false);
         }
+        let had_floating_wv = self.floating_webview.borrow().is_some();
         if let Some(wv) = self.floating_webview.borrow().as_ref() {
             let _ = wv.set_visible(false);
             let _ = wv.set_low_memory_target();
@@ -2076,6 +2179,9 @@ impl ShellRuntime {
             unsafe {
                 let _ = ShowWindow(floating_hwnd, SW_HIDE);
             }
+        }
+        if had_floating_wv {
+            self.note_aux_window_hidden();
         }
         if restore_focus {
             if (from_explorer || owner_raw != 0) && owner_raw != 0 {
@@ -2385,6 +2491,7 @@ impl ShellRuntime {
                         && (!self.agent_window.is_visible() || self.agent_window.is_minimized())
                     {
                         if self.agent_window.hwnd().is_some() {
+                            self.webview_idle.borrow_mut().on_aux_window_shown();
                             let (dark_mode, registry) = {
                                 let core = self.core.borrow();
                                 (core.effective_dark_mode(), core.preview_registry())
@@ -2410,6 +2517,12 @@ impl ShellRuntime {
                     }
                     self.agent_window
                         .send_to_ui(&HostToUi::AgentEvent { event_json });
+                    if !self.agent_window.is_visible()
+                        && !self.agent_window.has_active_run()
+                        && self.agent_window.has_webview()
+                    {
+                        self.note_aux_window_hidden();
+                    }
                 }
                 AgentUiMsg::Escalate {
                     session_id,
@@ -3349,6 +3462,7 @@ impl ShellRuntime {
                 let _ = KillTimer(Some(mh), DEVICE_CHANGE_TIMER_ID);
                 let _ = KillTimer(Some(mh), IDLE_SUSPEND_TIMER_ID);
                 let _ = KillTimer(Some(mh), CLIPBOARD_DEBOUNCE_TIMER_ID);
+                let _ = KillTimer(Some(mh), AUTO_UPDATE_TIMER_ID);
                 let _ = RemoveClipboardFormatListener(mh);
                 let _ = DestroyWindow(mh);
             }
@@ -3466,6 +3580,7 @@ pub fn run_desktop_shell(start_hidden: bool) -> Result<()> {
         shared_webview_env: RefCell::new(None),
         main_webview: RefCell::new(None),
         floating_webview: RefCell::new(None),
+        webview_idle: RefCell::new(crate::webview::WebViewIdleLifecycle::new()),
         settings_window: SettingsWindow::new(),
         agent_window: AgentWindow::new(),
         agent_rx,
@@ -3534,6 +3649,12 @@ pub fn run_desktop_shell(start_hidden: bool) -> Result<()> {
         )?
     };
     runtime.hwnd.set(hwnd.0 as isize);
+    runtime
+        .settings_window
+        .set_aux_hidden_msg(WM_APP_AUX_WINDOW_HIDDEN);
+    runtime
+        .agent_window
+        .set_aux_hidden_msg(WM_APP_AUX_WINDOW_HIDDEN);
     let backdrop_active = apply_window_theme_and_corners(hwnd, effective_dark);
     runtime.main_backdrop_active.set(backdrop_active);
     runtime
@@ -3661,36 +3782,13 @@ pub fn run_desktop_shell(start_hidden: bool) -> Result<()> {
         runtime.show_panel();
     }
 
-    // Schedule a single delayed (~5s) silent update check when `auto_check_updates` is enabled.
-    let (auto_check_updates, update_channel) = {
-        let core = runtime.core.borrow();
-        let s = core.settings();
-        (s.auto_check_updates, s.update_channel)
-    };
+    // Schedule a single delayed (~5s) silent update check via a zero-wakeup Win32 one-shot timer
+    // instead of keeping a background thread sleeping in a polling loop.
+    let auto_check_updates = runtime.core.borrow().settings().auto_check_updates;
     if auto_check_updates {
-        let tx = runtime.aux_tx.clone();
-        let stop = Arc::clone(&runtime.shutdown_flag);
-        let _ = std::thread::Builder::new()
-            .name("lumen-win-auto-update".to_string())
-            .spawn(move || {
-                for _ in 0..50 {
-                    if stop.load(Ordering::Acquire) {
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                if stop.load(Ordering::Acquire) {
-                    return;
-                }
-                let outcome = check_for_updates_for_channel(
-                    None,
-                    env!("CARGO_PKG_VERSION"),
-                    update_channel,
-                    false,
-                );
-                let _ = tx.send(AuxHostEvent::AutoUpdateCheckCompleted(outcome));
-                post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
-            });
+        unsafe {
+            let _ = SetTimer(Some(hwnd), AUTO_UPDATE_TIMER_ID, AUTO_UPDATE_DELAY_MS, None);
+        }
     }
 
     let mut msg = MSG::default();
@@ -3904,6 +4002,37 @@ fn handle_main_message(
         }
         WM_APP_AUX_EVENT => {
             runtime.drain_aux_events();
+            LRESULT(0)
+        }
+        WM_APP_AUX_WINDOW_HIDDEN => {
+            runtime.note_aux_window_hidden();
+            LRESULT(0)
+        }
+        WM_APP_SUSPEND_RESULT => {
+            let succeeded = wparam.0 != 0;
+            if !runtime.shutting_down.get() {
+                let snap = runtime.visibility_snapshot();
+                let actions = runtime
+                    .webview_idle
+                    .borrow_mut()
+                    .on_try_suspend_completed(succeeded, snap);
+                if actions.resume_main_immediately
+                    && let Some(wv) = runtime.main_webview.borrow().as_ref()
+                {
+                    let _ = wv.resume();
+                    let _ = wv.set_visible(true);
+                    let _ = wv.set_normal_memory_target();
+                    let _ = wv.focus();
+                }
+                if actions.trim_webview_working_sets
+                    && let Some(env) = runtime.shared_webview_env.borrow().as_ref()
+                {
+                    let _ = env.trim_process_working_sets();
+                }
+                if let Some(delay_ms) = actions.rearm_timer_ms {
+                    runtime.arm_idle_timer(delay_ms);
+                }
+            }
             LRESULT(0)
         }
         WM_APP_SEARCH_EVENT => {
@@ -4157,16 +4286,76 @@ fn handle_main_message(
                 runtime.handle_clipboard_update();
                 return LRESULT(0);
             }
+            if wparam.0 == AUTO_UPDATE_TIMER_ID {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), AUTO_UPDATE_TIMER_ID);
+                }
+                let (enabled, update_channel) = {
+                    let core = runtime.core.borrow();
+                    let s = core.settings();
+                    (s.auto_check_updates, s.update_channel)
+                };
+                if enabled && !runtime.shutdown_flag.load(Ordering::Acquire) {
+                    let tx = runtime.aux_tx.clone();
+                    let stop = Arc::clone(&runtime.shutdown_flag);
+                    let hwnd_raw = hwnd.0 as isize;
+                    let _ = std::thread::Builder::new()
+                        .name("lumen-win-auto-update".to_string())
+                        .spawn(move || {
+                            if stop.load(Ordering::Acquire) {
+                                return;
+                            }
+                            let outcome = check_for_updates_for_channel(
+                                None,
+                                env!("CARGO_PKG_VERSION"),
+                                update_channel,
+                                false,
+                            );
+                            if !stop.load(Ordering::Acquire) {
+                                let _ = tx.send(AuxHostEvent::AutoUpdateCheckCompleted(outcome));
+                                post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
+                            }
+                        });
+                }
+                return LRESULT(0);
+            }
             if wparam.0 == IDLE_SUSPEND_TIMER_ID {
                 unsafe {
                     let _ = KillTimer(Some(hwnd), IDLE_SUSPEND_TIMER_ID);
                 }
-                if !unsafe { IsWindowVisible(hwnd).as_bool() }
-                    && let Some(wv) = runtime.main_webview.borrow().as_ref()
-                {
-                    let _ = wv.try_suspend();
+                if !runtime.shutting_down.get() {
+                    let snap = runtime.visibility_snapshot();
+                    let actions = runtime.webview_idle.borrow_mut().on_idle_timer(snap);
+                    if actions.release_settings_webview {
+                        let _ = runtime.settings_window.release_webview_if_hidden();
+                    }
+                    if actions.release_floating_webview
+                        && let Some(mut wv) = runtime.floating_webview.borrow_mut().take()
+                    {
+                        wv.close();
+                    }
+                    if actions.release_agent_webview {
+                        let _ = runtime.agent_window.release_webview_if_idle_hidden();
+                    }
+                    if actions.clear_preview_buffers
+                        && let Ok(mut reg) = runtime.core.borrow().preview_registry().lock()
+                    {
+                        reg.clear();
+                    }
+                    if actions.try_suspend_main
+                        && let Some(wv) = runtime.main_webview.borrow().as_ref()
+                    {
+                        let hwnd_raw = hwnd.0 as isize;
+                        let _ = wv.try_suspend_with_callback(move |ok| {
+                            post_suspend_result(hwnd_raw, ok);
+                        });
+                    }
+                    if actions.trim_webview_working_sets
+                        && let Some(env) = runtime.shared_webview_env.borrow().as_ref()
+                    {
+                        let _ = env.trim_process_working_sets();
+                    }
                 }
-                let _ = runtime.agent_window.suspend_if_hidden();
                 return LRESULT(0);
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }

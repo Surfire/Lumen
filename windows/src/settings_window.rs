@@ -71,6 +71,8 @@ struct SettingsWindowInner {
     owner_hwnd: Cell<isize>,
     #[cfg_attr(not(windows), allow(dead_code))]
     notify_msg: Cell<u32>,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    aux_hidden_msg: Cell<u32>,
     #[cfg(windows)]
     webview: RefCell<Option<crate::webview::WebViewHost>>,
     #[cfg(windows)]
@@ -94,6 +96,35 @@ pub struct SettingsWindow {
 impl SettingsWindow {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Configures the host message posted when the Settings window hides on `WM_CLOSE`.
+    pub fn set_aux_hidden_msg(&self, msg: u32) {
+        self.inner.aux_hidden_msg.set(msg);
+    }
+
+    /// Returns whether the lazy Settings WebView2 controller is currently resident.
+    pub fn has_webview(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.inner
+                .webview
+                .try_borrow()
+                .is_ok_and(|guard| guard.is_some())
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    /// Releases the Settings WebView2 controller and window if currently hidden.
+    pub fn release_webview_if_hidden(&self) -> bool {
+        if !self.is_visible() && self.has_webview() {
+            self.close_and_destroy();
+            return true;
+        }
+        false
     }
 
     /// Returns whether the Settings window is currently visible on screen.
@@ -687,12 +718,15 @@ mod windows_impl {
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
             WM_CLOSE => {
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
                 // Ensure any in-progress hotkey recording hook is released before WebView2 suspends.
+                let owner_raw = inner.owner_hwnd.get();
                 if let Ok(tx_guard) = inner.inbound_tx.try_borrow()
                     && let Some(tx) = tx_guard.as_ref()
                 {
                     let _ = tx.send(UiToHost::SetHotKeyRecording { active: false });
-                    let owner_raw = inner.owner_hwnd.get();
                     let notify_msg = inner.notify_msg.get();
                     if owner_raw != 0 && notify_msg != 0 {
                         unsafe {
@@ -712,8 +746,16 @@ mod windows_impl {
                     let _ = wv.set_low_memory_target();
                     let _ = wv.try_suspend();
                 }
-                unsafe {
-                    let _ = ShowWindow(hwnd, SW_HIDE);
+                let aux_hidden_msg = inner.aux_hidden_msg.get();
+                if owner_raw != 0 && aux_hidden_msg != 0 {
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(owner_raw as *mut core::ffi::c_void)),
+                            aux_hidden_msg,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
                 }
                 LRESULT(0)
             }

@@ -4677,15 +4677,28 @@ fn force_query_sync_true_only_on_host_driven_resets_and_never_on_ambient_updates
         }
     ));
 
-    // 5. ClosePanel emits force_query_sync: true and does not stick.
+    // 5. ClosePanel emits force_query_sync: true BEFORE HidePanel so it never wakes a hidden WebView2.
     let close_effs = core.handle_ui_message(UiToHost::ClosePanel);
-    assert!(close_effs.iter().any(|e| matches!(
-        e,
-        HostEffect::SendToUi(HostToUi::StateUpdate {
-            force_query_sync: true,
-            ..
+    let sync_pos = close_effs
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                HostEffect::SendToUi(HostToUi::StateUpdate {
+                    force_query_sync: true,
+                    ..
+                })
+            )
         })
-    )));
+        .expect("ClosePanel must emit StateUpdate with force_query_sync: true");
+    let hide_pos = close_effs
+        .iter()
+        .position(|e| matches!(e, HostEffect::HidePanel))
+        .expect("ClosePanel must emit HidePanel");
+    assert!(
+        sync_pos < hide_pos,
+        "StateUpdate must be sent before HidePanel hides WebView2"
+    );
     assert!(matches!(
         core.state_update_message(),
         HostToUi::StateUpdate {

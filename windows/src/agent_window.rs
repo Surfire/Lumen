@@ -107,6 +107,8 @@ struct AgentWindowInner {
     owner_hwnd: Cell<isize>,
     #[cfg_attr(not(windows), allow(dead_code))]
     notify_msg: Cell<u32>,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    aux_hidden_msg: Cell<u32>,
     #[cfg(windows)]
     webview: RefCell<Option<crate::webview::WebViewHost>>,
     #[cfg(windows)]
@@ -155,6 +157,42 @@ pub struct AgentWindow {
 impl AgentWindow {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Configures the host message posted when the Agent window hides on `WM_CLOSE`.
+    pub fn set_aux_hidden_msg(&self, msg: u32) {
+        self.inner.aux_hidden_msg.set(msg);
+    }
+
+    /// Returns whether the lazy Agent WebView2 controller is currently resident.
+    pub fn has_webview(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.inner
+                .webview
+                .try_borrow()
+                .is_ok_and(|guard| guard.is_some())
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    /// Returns `true` when the Agent window is hidden with no active runs and no pending UI queue.
+    pub fn can_release_webview_if_hidden(&self) -> bool {
+        !self.is_visible()
+            && self.should_suspend_on_hide()
+            && self.inner.pending_messages.borrow().is_empty()
+    }
+
+    /// Releases the Agent WebView2 controller and window if hidden, idle, and drained.
+    pub fn release_webview_if_idle_hidden(&self) -> bool {
+        if self.can_release_webview_if_hidden() && self.has_webview() {
+            self.close_and_destroy();
+            return true;
+        }
+        false
     }
 
     pub fn is_visible(&self) -> bool {
@@ -745,6 +783,9 @@ mod windows_impl {
                 LRESULT(0)
             }
             WM_CLOSE => {
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
                 if let Ok(guard) = inner.webview.try_borrow()
                     && let Some(wv) = guard.as_ref()
                 {
@@ -754,8 +795,17 @@ mod windows_impl {
                         let _ = wv.try_suspend();
                     }
                 }
-                unsafe {
-                    let _ = ShowWindow(hwnd, SW_HIDE);
+                let owner_raw = inner.owner_hwnd.get();
+                let aux_hidden_msg = inner.aux_hidden_msg.get();
+                if owner_raw != 0 && aux_hidden_msg != 0 {
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(owner_raw as *mut core::ffi::c_void)),
+                            aux_hidden_msg,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
                 }
                 LRESULT(0)
             }
@@ -962,5 +1012,37 @@ mod tests {
         );
         assert!(!win.has_active_run());
         assert!(win.should_suspend_on_hide());
+    }
+
+    #[test]
+    fn agent_window_release_requires_idle_and_drained_message_queue() {
+        let win = AgentWindow::new();
+        assert!(win.can_release_webview_if_hidden());
+
+        // Active run blocks idle teardown.
+        win.mark_run_started("run-release-1");
+        assert!(!win.can_release_webview_if_hidden());
+
+        // Pending outbound messages before AgentWindowReady also block teardown.
+        win.note_agent_event(
+            &serde_json::json!({
+                "type": "turn_done",
+                "run_id": "run-release-1",
+                "session_id": "sess-1",
+                "answer": "ok",
+                "cancelled": false
+            })
+            .to_string(),
+        );
+        assert!(win.can_release_webview_if_hidden());
+        win.send_to_ui(&HostToUi::Toast {
+            message: "queued".to_string(),
+            is_error: false,
+        });
+        assert!(!win.can_release_webview_if_hidden());
+
+        // Flushing readiness drains the queue and re-enables teardown.
+        assert_eq!(win.mark_ready().len(), 1);
+        assert!(win.can_release_webview_if_hidden());
     }
 }

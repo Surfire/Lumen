@@ -306,32 +306,33 @@ impl Scope {
                     .any(|p| path.starts_with(p) || p.starts_with(path)))
     }
 
+    fn is_external_excluded(&self, path: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            external::is_external(path)
+                && !self
+                    .roots
+                    .iter()
+                    .any(|root| external::is_external(root) && path.starts_with(root))
+        }
+        #[cfg(not(windows))]
+        {
+            path.starts_with("/Volumes")
+                && !self
+                    .roots
+                    .iter()
+                    .any(|root| root.starts_with("/Volumes") && path.starts_with(root))
+        }
+    }
+
     fn excludes(&self, path: &Path) -> bool {
-        let external_excluded = {
-            #[cfg(windows)]
-            {
-                external::is_external(path)
-                    && !self
-                        .roots
-                        .iter()
-                        .any(|root| external::is_external(root) && path.starts_with(root))
-            }
-            #[cfg(not(windows))]
-            {
-                path.starts_with("/Volumes")
-                    && !self
-                        .roots
-                        .iter()
-                        .any(|root| root.starts_with("/Volumes") && path.starts_with(root))
-            }
-        };
         self.deny.iter().any(|p| platform::denied_by(path, p))
             || self.is_sensitive_excluded(path)
             || transient_noise_file(path)
             || development_noise(path, &self.roots)
             || self.is_system_excluded(path)
             || is_sensitive_credential_file(path)
-            || external_excluded
+            || self.is_external_excluded(path)
     }
 
     fn explicit_anchors(&self) -> impl Iterator<Item = &PathBuf> {

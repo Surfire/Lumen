@@ -11,9 +11,7 @@ use crate::engine::EngineEvent;
 use crate::hotkey::{HotKeyRegistration, WinTapRecorderGuard};
 use crate::icons::load_embedded_app_icon;
 use crate::protocol::{IndexStatusView, ScriptOutputView};
-use crate::quicklook::{
-    QuickLookHook, resolve_quicklook_selected_path_for_tab, set_quicklook_floating_preview_state,
-};
+use crate::quicklook::{QuickLookHook, set_quicklook_floating_preview_state};
 use crate::security::ensure_private_dir;
 use crate::selection::Win32SelectionAdapter;
 use crate::settings_window::SettingsWindow;
@@ -83,7 +81,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW, GetTopWindow, GetWindow,
     GetWindowLongPtrW, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, HTCAPTION, HWND_TOPMOST, IDC_ARROW, IDOK, IsChild, IsIconic,
-    IsWindow, IsWindowVisible, KillTimer, LoadCursorW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK,
+    IsWindow, IsWindowVisible, KillTimer, LoadCursorW, MB_ICONERROR, MB_ICONINFORMATION,
     MB_OKCANCEL, MSG, MessageBoxW, OBJID_WINDOW, PostMessageW, PostQuitMessage, RegisterClassExW,
     SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
@@ -2906,7 +2904,12 @@ impl ShellRuntime {
         }
         let adapter = crate::quick_switch::Win32DialogAdapter::new();
         match crate::quick_switch::execute_quick_switch(&adapter, dialog, path, is_dir) {
-            Ok(outcome) if outcome.is_switched() => {
+            Ok(
+                outcome @ (SwitchOutcome::Switched
+                | SwitchOutcome::SwitchedFolder
+                | SwitchOutcome::SelectedFile
+                | SwitchOutcome::SwitchedDirectoryPreservingName),
+            ) => {
                 self.core
                     .borrow_mut()
                     .handle_quick_switch_completed(path, is_dir, &outcome);

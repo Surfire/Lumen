@@ -59,14 +59,15 @@ impl HostCore {
             UiToHost::CloseInlinePreview => self.handle_close_inline_preview(),
             UiToHost::OpenFloatingPreview => self.handle_open_floating_preview(),
             UiToHost::CloseFloatingPreview => {
-                self.floating_preview_open = false;
-                self.floating_preview_state = PreviewUiState::Hidden;
-                self.floating_preview_from_explorer = false;
+                self.cancel_preview_render();
+                self.cancel_preview_hydration();
+                self.reset_preview_session();
                 if !matches!(self.overlay, OverlayState::InlinePreview { .. }) {
                     self.preview_state = PreviewUiState::Hidden;
                 }
                 vec![HostEffect::HideFloatingPreview]
             }
+            UiToHost::NavigateFloatingPreview { delta } => self.navigate_floating_preview(delta),
             UiToHost::FloatingPreviewReady => {
                 vec![HostEffect::SendToUi(HostToUi::FloatingPreviewUpdate {
                     state: self.floating_preview_state.clone(),
@@ -102,7 +103,6 @@ impl HostCore {
             }
             UiToHost::QuickSwitchSelect { path, is_dir } => {
                 if let Some(dialog) = self.active_dialog.clone() {
-                    self.record_frecency_key(&path);
                     self.execute_quick_switch_target(dialog, &path, is_dir)
                 } else {
                     vec![toast_error(
@@ -1125,15 +1125,32 @@ impl HostCore {
                         "Check for updates first before downloading",
                     ))];
                 };
+                let (artifact_kind, scoped_manifest) =
+                    match crate::updater::manifest_for_artifact_mode(
+                        &manifest,
+                        crate::paths::is_portable(),
+                    ) {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            let msg = crate::updater::localize_updater_error(
+                                &err.to_string(),
+                                self.is_zh(),
+                            );
+                            self.update_status.state = "error".to_string();
+                            self.update_status.error = Some(msg.clone());
+                            return vec![self.settings_snapshot_effect(), toast_error(msg)];
+                        }
+                    };
                 self.update_status.state = "downloading".to_string();
                 self.update_status.error = None;
                 self.update_status.sha256_verified = false;
                 self.update_status.installer_path = None;
+                self.update_status.artifact_kind = Some(artifact_kind.as_str().to_string());
                 self.update_cancel = Arc::new(AtomicBool::new(false));
                 vec![
                     self.settings_snapshot_effect(),
                     HostEffect::DownloadVerifiedUpdate {
-                        manifest,
+                        manifest: scoped_manifest,
                         dest_dir: self.data_dir.join("Updates"),
                         cancel: Arc::clone(&self.update_cancel),
                     },
@@ -1160,6 +1177,19 @@ impl HostCore {
                         "安装包 SHA-256 尚未校验通过",
                         "Installer SHA-256 has not been verified",
                     ))];
+                }
+                if crate::paths::is_portable()
+                    || self.update_status.artifact_kind.as_deref() == Some("portable_zip")
+                {
+                    let install_dir = std::env::current_exe()
+                        .ok()
+                        .and_then(|p| p.parent().map(Path::to_path_buf))
+                        .unwrap_or_else(|| self.data_dir.clone());
+                    return vec![HostEffect::ApplyPortableUpdate {
+                        zip_path: PathBuf::from(path),
+                        install_dir,
+                        expected_sha256,
+                    }];
                 }
                 vec![HostEffect::LaunchVerifiedUpdate {
                     path: PathBuf::from(path),
@@ -1800,9 +1830,8 @@ impl HostCore {
                 effects.extend(self.open_floating_preview_with_debounce(path, false, false, 75));
             } else {
                 self.cancel_preview_render();
-                self.floating_preview_open = false;
-                self.floating_preview_state = PreviewUiState::Hidden;
-                self.floating_preview_from_explorer = false;
+                self.cancel_preview_hydration();
+                self.reset_preview_session();
                 effects.push(HostEffect::HideFloatingPreview);
             }
         }
@@ -2479,9 +2508,9 @@ impl HostCore {
 
     pub(super) fn handle_open_floating_preview(&mut self) -> Vec<HostEffect> {
         if self.floating_preview_open {
-            self.floating_preview_open = false;
-            self.floating_preview_state = PreviewUiState::Hidden;
-            self.floating_preview_from_explorer = false;
+            self.cancel_preview_render();
+            self.cancel_preview_hydration();
+            self.reset_preview_session();
             return vec![HostEffect::HideFloatingPreview];
         }
         let Some(path) = self.active_or_selected_preview_path() else {

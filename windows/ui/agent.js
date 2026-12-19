@@ -53,6 +53,14 @@
 
   let lastAppliedLocale = "";
   let selectSessionSeq = 0;
+  let isComposerComposing = false;
+
+  function isImeComposingEvent(e) {
+    return (
+      isComposerComposing ||
+      Boolean(e && (e.isComposing || e.key === "Process" || e.keyCode === 229 || e.which === 229))
+    );
+  }
   let liveRenderRafId = null;
   let renderedLiveRunId = null;
   let timelineFrozenLayer = null;
@@ -2010,7 +2018,19 @@
       postToHost({ type: "agent_cancel", run_id: visibleRun.runId });
     }
   });
+  dom.composerInput.addEventListener("compositionstart", () => {
+    isComposerComposing = true;
+  });
+  dom.composerInput.addEventListener("compositionend", () => {
+    isComposerComposing = false;
+  });
+  dom.composerInput.addEventListener("blur", () => {
+    isComposerComposing = false;
+  });
   dom.composerInput.addEventListener("keydown", (e) => {
+    if (isImeComposingEvent(e)) {
+      return;
+    }
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       sendPrompt();

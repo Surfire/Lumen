@@ -52,7 +52,17 @@ impl ShellRuntime {
             Ok(g) => g,
             Err(poison) => poison.into_inner(),
         };
-        *guard = Some(job);
+        guard.show = Some(job);
+        cvar.notify_all();
+    }
+
+    pub(super) fn schedule_quicklook_probe(&self, job: QuickLookProbeJob) {
+        let (lock, cvar) = &*self.pending_show_probe;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(poison) => poison.into_inner(),
+        };
+        guard.quicklook = Some(job);
         cvar.notify_all();
     }
 
@@ -66,8 +76,12 @@ impl ShellRuntime {
             .name("lumen-win-show-probe".to_string())
             .spawn(move || {
                 let _com = ComStaGuard::enter().ok();
+                enum NextProbe {
+                    QuickLook(QuickLookProbeJob),
+                    Show(Box<ShowProbeJob>),
+                }
                 loop {
-                    let job = {
+                    let next = {
                         let (lock, cvar) = &*pending;
                         let mut guard = match lock.lock() {
                             Ok(g) => g,
@@ -77,8 +91,11 @@ impl ShellRuntime {
                             if shutdown_flag.load(Ordering::Acquire) {
                                 return;
                             }
-                            if let Some(next) = guard.take() {
-                                break next;
+                            if let Some(ql) = guard.quicklook.take() {
+                                break NextProbe::QuickLook(ql);
+                            }
+                            if let Some(show) = guard.show.take() {
+                                break NextProbe::Show(Box::new(show));
                             }
                             guard = match cvar.wait(guard) {
                                 Ok(g) => g,
@@ -89,6 +106,24 @@ impl ShellRuntime {
                     if shutdown_flag.load(Ordering::Acquire) {
                         return;
                     }
+                    let job = match next {
+                        NextProbe::QuickLook(ql) => {
+                            let paths = crate::quicklook::resolve_quicklook_selected_paths_for_tab(
+                                ql.fg_hwnd,
+                                ql.active_tab_hwnd,
+                            );
+                            if !shutdown_flag.load(Ordering::Acquire) {
+                                let _ = tx.send(ShowProbeResult::QuickLookSelection {
+                                    generation: ql.generation,
+                                    fg_hwnd: ql.fg_hwnd,
+                                    paths,
+                                });
+                                post_wakeup(hwnd_raw, WM_APP_SHOW_PROBE_EVENT);
+                            }
+                            continue;
+                        }
+                        NextProbe::Show(show) => *show,
+                    };
                     match job {
                         ShowProbeJob::PassiveShow {
                             generation,

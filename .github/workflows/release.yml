@@ -360,6 +360,7 @@ jobs:
             }
           }
           $sumLines = Get-Content -LiteralPath (Join-Path $distDir 'SHA256SUMS.txt')
+          $hashByFile = @{}
           foreach ($line in $sumLines) {
             if ($line -match '^([0-9a-f]{64})  (.+)$') {
               $expectedHash = $Matches[1]
@@ -368,9 +369,34 @@ jobs:
               if ($actualHash -ne $expectedHash) {
                 throw "SHA256 mismatch for ${fileName}: expected $expectedHash, got $actualHash"
               }
+              $hashByFile[$fileName] = $actualHash
             } else {
               throw "Malformed SHA256SUMS.txt line: $line"
             }
+          }
+          $manifest = Get-Content -Raw -LiteralPath (Join-Path $distDir 'lumen-update-windows.json') | ConvertFrom-Json
+          if (-not $manifest.portable) {
+            throw "lumen-update-windows.json is missing dual-artifact 'portable' ZIP metadata."
+          }
+          $expectedPortableName = "Lumen-$version-win64-portable.zip"
+          if ($manifest.portable.sha256.ToLowerInvariant() -ne $hashByFile[$expectedPortableName]) {
+            throw "portable.sha256 mismatch for $expectedPortableName"
+          }
+          $portableItem = Get-Item -LiteralPath $portableZip
+          if ([int64]$manifest.portable.size -ne [int64]$portableItem.Length) {
+            throw "portable.size mismatch for $expectedPortableName"
+          }
+          if (-not $manifest.portable.url.EndsWith("/$expectedPortableName")) {
+            throw "portable.url does not reference $expectedPortableName"
+          }
+          $setupExe = Join-Path $distDir "Lumen-$version-win64-setup.exe"
+          $sig = Get-AuthenticodeSignature -LiteralPath $setupExe
+          if ($sig.Status -eq 'Valid') {
+            Write-Host "Authenticode VALID: $setupExe"
+          } elseif ($sig.Status -eq 'NotSigned') {
+            Write-Warning "Authenticode DEV_UNSIGNED: $setupExe (formal code-signing certificate not configured)"
+          } else {
+            throw "Authenticode INVALID ($($sig.Status)) for ${setupExe}: $($sig.StatusMessage)"
           }
           Get-ChildItem -LiteralPath $distDir | Format-Table Name, Length
 

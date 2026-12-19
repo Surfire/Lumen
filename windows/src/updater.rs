@@ -70,6 +70,53 @@ pub const EMBEDDED_UPDATE_PUBKEY_X963: [u8; 65] = [
     0xea,
 ];
 
+/// Optional portable ZIP artifact metadata embedded inside signed `lumen-update-windows.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortableArtifactManifest {
+    pub url: String,
+    pub sha256: String,
+    pub size: u64,
+}
+
+/// Strongly typed Windows update artifact kind selected from `paths::is_portable()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateArtifactKind {
+    Setup,
+    PortableZip,
+}
+
+impl UpdateArtifactKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Setup => "setup",
+            Self::PortableZip => "portable_zip",
+        }
+    }
+}
+
+/// Maximum expanded total bytes accepted when extracting a portable update ZIP (`512 MiB`).
+pub const MAX_PORTABLE_UNCOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum file entries accepted inside a portable update ZIP.
+pub const MAX_PORTABLE_ZIP_ENTRIES: usize = 256;
+
+/// Outcome of checking Windows Authenticode signature trust on a release binary.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthenticodeStatus {
+    SignedValid { signer: Option<String> },
+    DevUnsigned { reason: String },
+    Invalid { status: String, reason: String },
+}
+
+/// Summary returned after staging and swapping a verified portable ZIP update.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PortableUpdateReport {
+    pub install_dir: PathBuf,
+    pub updated_files: Vec<String>,
+    pub preserved_marker: String,
+}
+
 /// Windows release manifest published alongside GitHub Release artifacts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowsReleaseManifest {
@@ -79,6 +126,57 @@ pub struct WindowsReleaseManifest {
     pub sha256: String,
     pub size: u64,
     pub notes: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portable: Option<PortableArtifactManifest>,
+}
+
+/// Resolves the exact artifact `(kind, url, sha256, size)` for the active install mode.
+/// Portable mode NEVER falls back to launching the Inno Setup installer.
+pub fn resolve_update_artifact(
+    manifest: &WindowsReleaseManifest,
+    is_portable: bool,
+) -> Result<(UpdateArtifactKind, String, String, u64)> {
+    if !is_portable {
+        return Ok((
+            UpdateArtifactKind::Setup,
+            manifest.url.clone(),
+            manifest.sha256.clone(),
+            manifest.size,
+        ));
+    }
+    let Some(ref portable) = manifest.portable else {
+        bail!("portable update package is not available in this release manifest");
+    };
+    let lower_url = portable.url.to_ascii_lowercase();
+    ensure!(
+        lower_url.ends_with(".zip"),
+        "portable update URL must reference a .zip archive: {}",
+        portable.url
+    );
+    Ok((
+        UpdateArtifactKind::PortableZip,
+        portable.url.clone(),
+        portable.sha256.clone(),
+        portable.size,
+    ))
+}
+
+/// Builds a manifest scoped strictly to the selected artifact for reuse with the verified downloader.
+pub fn manifest_for_artifact_mode(
+    manifest: &WindowsReleaseManifest,
+    is_portable: bool,
+) -> Result<(UpdateArtifactKind, WindowsReleaseManifest)> {
+    let (kind, url, sha256, size) = resolve_update_artifact(manifest, is_portable)?;
+    let scoped = WindowsReleaseManifest {
+        version: manifest.version.clone(),
+        build: manifest.build.clone(),
+        url,
+        sha256,
+        size,
+        notes: manifest.notes.clone(),
+        portable: manifest.portable.clone(),
+    };
+    Ok((kind, scoped))
 }
 
 /// Outcome of checking the Windows update feed against the running version.
@@ -147,6 +245,12 @@ pub fn localize_updater_error(err: &str, is_zh: bool) -> String {
         "检测到更新回滚或重放异常，已拒绝使用".to_string()
     } else if lower.contains("missing installer") {
         "找不到已下载的安装包".to_string()
+    } else if lower.contains("portable update package is not available") {
+        "此版本更新清单未包含便携 ZIP 包，请前往发布页手动下载".to_string()
+    } else if lower.contains("refusing to launch setup installer in portable mode") {
+        "便携模式下已阻止启动安装程序，请使用便携 ZIP 更新".to_string()
+    } else if lower.contains("authenticode") {
+        format!("Windows 数字签名校验未通过：{err}")
     } else if lower.contains("symlinked")
         || lower.contains("reparse")
         || lower.contains("cloud placeholder")
@@ -679,6 +783,28 @@ fn parse_release_manifest_with_policy(
         );
     }
     extract_safe_installer_filename(&parsed_url)?;
+    if let Some(ref mut portable) = manifest.portable {
+        portable.sha256 = normalize_sha256_hex(&portable.sha256)
+            .context("manifest portable.sha256 must be 64 hexadecimal characters")?;
+        ensure!(
+            portable.size > 0 && portable.size <= MAX_INSTALLER_BYTES,
+            "manifest portable.size ({}) is outside allowed bounds (1..={MAX_INSTALLER_BYTES})",
+            portable.size
+        );
+        let parsed_portable = validate_download_url(&portable.url, allow_loopback_http)
+            .context("manifest portable download URL failed security validation")?;
+        if require_pinned_release_url && (!allow_loopback_http || parsed_portable.is_https) {
+            ensure!(
+                is_pinned_github_releases_url(&parsed_portable.original),
+                "manifest portable download URL failed security validation: fallback manifest must pin to {GITHUB_RELEASES_URL_PREFIX}"
+            );
+        }
+        let portable_name = extract_safe_installer_filename(&parsed_portable)?;
+        ensure!(
+            portable_name.to_ascii_lowercase().ends_with(".zip"),
+            "manifest portable download URL must end with .zip: {portable_name}"
+        );
+    }
     Ok(manifest)
 }
 
@@ -1053,6 +1179,7 @@ fn try_decode_signed_envelope_manifest(
                 .context("manifest sha256 must be 64 hexadecimal characters")?,
             size: payload.size,
             notes: payload.notes,
+            portable: None,
         };
         Ok((manifest, payload.seq))
     })();
@@ -1582,7 +1709,12 @@ pub fn download_verified_installer(
 }
 
 /// Re-verifies `path` against `expected_sha256` immediately before launching via `ShellExecuteExW`.
+/// Explicitly refuses to execute setup installers when running in portable mode.
 pub fn launch_verified_installer(path: &Path, expected_sha256: &str) -> Result<()> {
+    ensure!(
+        !crate::paths::is_portable(),
+        "refusing to launch setup installer in portable mode"
+    );
     let meta = fs::symlink_metadata(path)
         .with_context(|| format!("missing installer {}", path.display()))?;
     ensure!(
@@ -1611,6 +1743,345 @@ pub fn launch_verified_installer(path: &Path, expected_sha256: &str) -> Result<(
     #[cfg(not(windows))]
     {
         anyhow::bail!("launching Windows installer is only supported on Windows")
+    }
+}
+
+/// Validates a portable ZIP entry name against path traversal, absolute paths, drive prefixes,
+/// NUL bytes, and nested directory escapes.
+pub fn validate_portable_zip_entry_name(raw_name: &str) -> Result<PathBuf> {
+    ensure!(
+        !raw_name.is_empty() && !raw_name.contains('\0'),
+        "invalid empty or NUL-containing zip entry name"
+    );
+    ensure!(
+        !raw_name.starts_with('/') && !raw_name.starts_with('\\'),
+        "refusing absolute zip entry '{raw_name}'"
+    );
+    let normalized = raw_name.replace('\\', "/");
+    let trimmed = normalized.trim_end_matches('/');
+    ensure!(
+        !trimmed.is_empty(),
+        "refusing empty zip directory entry '{raw_name}'"
+    );
+    ensure!(
+        !trimmed.contains(':'),
+        "refusing drive/ADS zip entry '{raw_name}'"
+    );
+    let mut clean = PathBuf::new();
+    for segment in trimmed.split('/') {
+        ensure!(
+            !segment.is_empty() && segment != "." && segment != "..",
+            "refusing path traversal zip entry '{raw_name}'"
+        );
+        clean.push(segment);
+    }
+    ensure!(
+        !clean.components().any(|c| matches!(
+            c,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )),
+        "refusing unsafe zip entry '{raw_name}'"
+    );
+    Ok(clean)
+}
+
+/// Validates a portable update ZIP archive (no traversal, no symlinks, bounded expanded size,
+/// required `lumen-win.exe` entry) without modifying `install_dir`.
+pub fn validate_portable_zip_archive(
+    zip_path: &Path,
+    max_uncompressed_bytes: u64,
+) -> Result<Vec<PathBuf>> {
+    let meta = fs::symlink_metadata(zip_path)
+        .with_context(|| format!("missing portable zip {}", zip_path.display()))?;
+    ensure!(
+        !meta.file_type().is_symlink() && meta.is_file() && !is_non_resident_or_reparse(&meta),
+        "refusing symlinked, non-regular, or cloud placeholder portable zip {}",
+        zip_path.display()
+    );
+    let file = fs::File::open(zip_path)?;
+    let mut archive = zip::ZipArchive::new(file).context("invalid portable update ZIP archive")?;
+    ensure!(
+        !archive.is_empty() && archive.len() <= MAX_PORTABLE_ZIP_ENTRIES,
+        "portable zip entry count ({}) is outside allowed bounds (1..={MAX_PORTABLE_ZIP_ENTRIES})",
+        archive.len()
+    );
+
+    let mut total_uncompressed = 0u64;
+    let mut entries = Vec::new();
+    let mut has_exe = false;
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i)?;
+        let raw_name = entry
+            .name()
+            .context("invalid non-UTF8 zip entry name")?
+            .into_owned();
+        if entry.is_dir() {
+            let _ = validate_portable_zip_entry_name(&raw_name)?;
+            continue;
+        }
+        ensure!(
+            !entry.is_symlink() && entry.unix_mode().is_none_or(|m| (m & 0o170000) != 0o120000),
+            "refusing symlink entry '{raw_name}' inside portable zip"
+        );
+        let rel = validate_portable_zip_entry_name(&raw_name)?;
+        // Never allow an update archive to overwrite user data/ directory contents.
+        if let Some(first) = rel.components().next() {
+            let seg = first.as_os_str().to_string_lossy();
+            ensure!(
+                !seg.eq_ignore_ascii_case("data"),
+                "refusing portable zip entry targeting protected data/ directory: '{raw_name}'"
+            );
+        }
+        total_uncompressed = total_uncompressed
+            .checked_add(entry.size())
+            .context("portable zip expanded size overflow")?;
+        ensure!(
+            total_uncompressed <= max_uncompressed_bytes,
+            "portable zip expanded size ({total_uncompressed}) exceeds limit ({max_uncompressed_bytes})"
+        );
+        if rel == Path::new("lumen-win.exe") {
+            has_exe = true;
+        }
+        entries.push(rel);
+    }
+    ensure!(
+        has_exe,
+        "portable update ZIP is missing required lumen-win.exe at archive root"
+    );
+    Ok(entries)
+}
+
+/// Stages, verifies, and atomically applies a portable ZIP update inside `install_dir`.
+/// Strictly preserves `data/` and portable marker files (`portable.flag` / `lumen.portable`),
+/// and rolls back every replaced file if any swap step fails.
+pub fn stage_and_apply_portable_update(
+    zip_path: &Path,
+    install_dir: &Path,
+    expected_sha256: &str,
+) -> Result<PortableUpdateReport> {
+    let marker_name =
+        if crate::paths::is_regular_non_reparse_file(&install_dir.join("portable.flag")) {
+            "portable.flag"
+        } else if crate::paths::is_regular_non_reparse_file(&install_dir.join("lumen.portable")) {
+            "lumen.portable"
+        } else {
+            bail!(
+                "refusing portable ZIP apply: target directory '{}' is missing portable marker",
+                install_dir.display()
+            );
+        };
+
+    verify_file_sha256(zip_path, expected_sha256)?;
+    let _validated = validate_portable_zip_archive(zip_path, MAX_PORTABLE_UNCOMPRESSED_BYTES)?;
+
+    let pid = std::process::id();
+    let stage_dir = install_dir.join(format!(".lumen-update-stage-{pid}"));
+    let _ = fs::remove_dir_all(&stage_dir);
+    fs::create_dir_all(&stage_dir)?;
+
+    let result = (|| -> Result<PortableUpdateReport> {
+        let file = fs::File::open(zip_path)?;
+        let mut archive = zip::ZipArchive::new(file)?;
+        let mut staged_rel_paths: Vec<PathBuf> = Vec::new();
+        let mut total_written = 0u64;
+
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i)?;
+            if entry.is_dir() {
+                continue;
+            }
+            let entry_name = entry
+                .name()
+                .context("invalid non-UTF8 zip entry name")?
+                .into_owned();
+            let rel = validate_portable_zip_entry_name(&entry_name)?;
+            let name_lower = rel.to_string_lossy().to_ascii_lowercase();
+            // Preserve existing portable marker unconditionally.
+            if name_lower == "portable.flag" || name_lower == "lumen.portable" {
+                continue;
+            }
+            let out_path = stage_dir.join(&rel);
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut out = fs::File::create(&out_path)?;
+            let copied = std::io::copy(&mut entry, &mut out)?;
+            total_written = total_written
+                .checked_add(copied)
+                .context("portable zip write size overflow")?;
+            ensure!(
+                total_written <= MAX_PORTABLE_UNCOMPRESSED_BYTES,
+                "portable zip extracted payload exceeded max allowed size"
+            );
+            drop(out);
+            staged_rel_paths.push(rel);
+        }
+
+        // Swap staged files in with rollback tracking.
+        let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut created: Vec<PathBuf> = Vec::new();
+        let mut updated_names: Vec<String> = Vec::new();
+
+        for rel in &staged_rel_paths {
+            let src = stage_dir.join(rel);
+            let dst = install_dir.join(rel);
+            if let Some(parent) = dst.parent()
+                && let Err(err) = fs::create_dir_all(parent)
+            {
+                rollback_portable_swap(&backups, &created);
+                return Err(err.into());
+            }
+            if dst.exists() {
+                let bak = install_dir.join(format!(
+                    ".lumen-bak-{pid}-{}",
+                    rel.to_string_lossy().replace(['/', '\\'], "_")
+                ));
+                let _ = fs::remove_file(&bak);
+                if let Err(err) = fs::rename(&dst, &bak) {
+                    rollback_portable_swap(&backups, &created);
+                    return Err(err.into());
+                }
+                backups.push((dst.clone(), bak));
+            } else {
+                created.push(dst.clone());
+            }
+            if let Err(err) = fs::rename(&src, &dst) {
+                rollback_portable_swap(&backups, &created);
+                return Err(err.into());
+            }
+            updated_names.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+
+        for (_dst, bak) in backups {
+            let _ = fs::remove_file(bak);
+        }
+
+        Ok(PortableUpdateReport {
+            install_dir: install_dir.to_path_buf(),
+            updated_files: updated_names,
+            preserved_marker: marker_name.to_string(),
+        })
+    })();
+
+    let _ = fs::remove_dir_all(&stage_dir);
+    result
+}
+
+fn rollback_portable_swap(backups: &[(PathBuf, PathBuf)], created: &[PathBuf]) {
+    for path in created.iter().rev() {
+        let _ = fs::remove_file(path);
+    }
+    for (dst, bak) in backups.iter().rev() {
+        if bak.exists() {
+            let _ = fs::remove_file(dst);
+            let _ = fs::rename(bak, dst);
+        }
+    }
+}
+
+/// Parses structured JSON output from `Get-AuthenticodeSignature`.
+pub fn parse_authenticode_json(raw: &str) -> AuthenticodeStatus {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw.trim()) else {
+        return AuthenticodeStatus::Invalid {
+            status: "ParseError".to_string(),
+            reason: "malformed Authenticode verification output".to_string(),
+        };
+    };
+    let status = val
+        .get("Status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Unknown");
+    let reason = val
+        .get("StatusMessage")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let signer = val
+        .get("Subject")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    match status {
+        "Valid" => AuthenticodeStatus::SignedValid { signer },
+        "NotSigned" => AuthenticodeStatus::DevUnsigned {
+            reason: if reason.is_empty() {
+                "binary is unsigned (development build)".to_string()
+            } else {
+                reason
+            },
+        },
+        other => AuthenticodeStatus::Invalid {
+            status: other.to_string(),
+            reason: if reason.is_empty() {
+                format!("Authenticode status: {other}")
+            } else {
+                reason
+            },
+        },
+    }
+}
+
+/// Checks Windows Authenticode signature trust on `path` without faking validity.
+/// - `SignedValid`: valid OS-trusted signature.
+/// - `DevUnsigned`: unsigned build (accepted only when `require_signed == false`).
+/// - `Invalid`: tampered/untrusted/unknown status (always rejected).
+pub fn verify_authenticode_signature(
+    path: &Path,
+    require_signed: bool,
+) -> Result<AuthenticodeStatus> {
+    let meta = fs::symlink_metadata(path)
+        .with_context(|| format!("missing artifact {}", path.display()))?;
+    ensure!(
+        !meta.file_type().is_symlink() && meta.is_file() && !is_non_resident_or_reparse(&meta),
+        "refusing non-regular, symlinked, or cloud placeholder artifact {}",
+        path.display()
+    );
+
+    #[cfg(windows)]
+    {
+        let output = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$s = Get-AuthenticodeSignature -LiteralPath $env:LUMEN_SIG_TARGET; \
+                 @{ Status = $s.Status.ToString(); StatusMessage = $s.StatusMessage; \
+                 Subject = if ($s.SignerCertificate) { $s.SignerCertificate.Subject } else { $null } } \
+                 | ConvertTo-Json -Compress",
+            ])
+            .env("LUMEN_SIG_TARGET", path)
+            .output()
+            .context("failed to invoke PowerShell Get-AuthenticodeSignature")?;
+        ensure!(
+            output.status.success(),
+            "Get-AuthenticodeSignature failed (exit {:?})",
+            output.status.code()
+        );
+        let parsed = parse_authenticode_json(&String::from_utf8_lossy(&output.stdout));
+        match &parsed {
+            AuthenticodeStatus::SignedValid { .. } => Ok(parsed),
+            AuthenticodeStatus::DevUnsigned { reason } => {
+                if require_signed {
+                    bail!("Authenticode signature required but missing: {reason}");
+                }
+                Ok(parsed)
+            }
+            AuthenticodeStatus::Invalid { status, reason } => {
+                bail!("Authenticode signature invalid ({status}): {reason}");
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        if require_signed {
+            bail!("Authenticode signature verification requires Windows");
+        }
+        Ok(AuthenticodeStatus::DevUnsigned {
+            reason: "Authenticode verification unavailable on non-Windows host".to_string(),
+        })
     }
 }
 
@@ -1806,6 +2277,7 @@ mod tests {
             sha256: sha.clone(),
             size: payload.len() as u64,
             notes: "test".to_string(),
+            portable: None,
         };
 
         verify_file_sha256(&installer_path, &sha).expect("sha256 passes");
@@ -1848,6 +2320,7 @@ mod tests {
             sha256: "d".repeat(64),
             size: 1024,
             notes: String::new(),
+            portable: None,
         };
         let cancel = AtomicBool::new(true);
         let err = download_verified_installer(&manifest, &dir, &cancel, false)
@@ -2587,6 +3060,7 @@ mod tests {
             sha256: sha256_hex(valid_payload),
             size: valid_payload.len() as u64,
             notes: "test fallback".to_string(),
+            portable: None,
         };
 
         // 1) Primary fails -> resolve verified mirrors from CDN -> mirror1 serves tampered bytes
@@ -3208,5 +3682,220 @@ mod tests {
         assert_eq!(load_highest_seen_seq(&state_path), 10);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dual_artifact_manifest_routes_portable_vs_setup_strictly() {
+        let legacy_json = serde_json::json!({
+            "version": "1.2.0",
+            "build": "120",
+            "url": "https://github.com/Surfire/Lumen/releases/download/v1.2.0/Lumen-1.2.0-win64-setup.exe",
+            "sha256": "a".repeat(64),
+            "size": 1024,
+            "notes": "legacy"
+        });
+        let legacy = parse_release_manifest(legacy_json.to_string().as_bytes(), false)
+            .expect("legacy parses");
+        assert!(legacy.portable.is_none());
+        let (setup_kind, setup_url, _, _) = resolve_update_artifact(&legacy, false).unwrap();
+        assert_eq!(setup_kind, UpdateArtifactKind::Setup);
+        assert!(setup_url.ends_with(".exe"));
+        // Portable mode MUST refuse falling back to setup .exe when manifest lacks portable ZIP.
+        let err = resolve_update_artifact(&legacy, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("portable update package is not available"));
+
+        let dual_json = serde_json::json!({
+            "version": "1.2.0",
+            "build": "120",
+            "url": "https://github.com/Surfire/Lumen/releases/download/v1.2.0/Lumen-1.2.0-win64-setup.exe",
+            "sha256": "a".repeat(64),
+            "size": 1024,
+            "notes": "dual",
+            "portable": {
+                "url": "https://github.com/Surfire/Lumen/releases/download/v1.2.0/Lumen-1.2.0-win64-portable.zip",
+                "sha256": "b".repeat(64),
+                "size": 2048
+            }
+        });
+        let dual =
+            parse_release_manifest(dual_json.to_string().as_bytes(), false).expect("dual parses");
+        let (port_kind, port_url, port_sha, port_size) =
+            resolve_update_artifact(&dual, true).unwrap();
+        assert_eq!(port_kind, UpdateArtifactKind::PortableZip);
+        assert!(port_url.ends_with(".zip"));
+        assert_eq!(port_sha, "b".repeat(64));
+        assert_eq!(port_size, 2048);
+
+        let bad_portable_ext = serde_json::json!({
+            "version": "1.2.0",
+            "build": "120",
+            "url": "https://github.com/Surfire/Lumen/releases/download/v1.2.0/Lumen-1.2.0-win64-setup.exe",
+            "sha256": "a".repeat(64),
+            "size": 1024,
+            "notes": "bad",
+            "portable": {
+                "url": "https://github.com/Surfire/Lumen/releases/download/v1.2.0/Lumen-1.2.0-win64-setup.exe",
+                "sha256": "b".repeat(64),
+                "size": 2048
+            }
+        });
+        assert!(parse_release_manifest(bad_portable_ext.to_string().as_bytes(), false).is_err());
+    }
+
+    fn write_test_zip(path: &Path, entries: &[(&str, &[u8], Option<u32>)]) -> String {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        let file = fs::File::create(path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        for (name, content, mode) in entries {
+            let opts = SimpleFileOptions::default();
+            if mode.is_some_and(|m| (m & 0o170000) == 0o120000) {
+                writer
+                    .add_symlink(*name, String::from_utf8_lossy(content), opts)
+                    .unwrap();
+            } else {
+                let opts = if let Some(m) = mode {
+                    opts.unix_permissions(*m)
+                } else {
+                    opts
+                };
+                writer.start_file(*name, opts).unwrap();
+                writer.write_all(content).unwrap();
+            }
+        }
+        writer.finish().unwrap();
+        sha256_file_stream(path).unwrap().1
+    }
+
+    #[test]
+    fn portable_zip_validation_and_apply_preserve_data_and_marker() {
+        let root = unique_temp_dir("portable-zip");
+        let install_dir = root.join("app");
+        let data_dir = install_dir.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(install_dir.join("portable.flag"), b"keep-me\n").unwrap();
+        fs::write(install_dir.join("lumen-win.exe"), b"old-exe-v1").unwrap();
+        fs::write(install_dir.join("gemma-assets.json"), b"old-assets").unwrap();
+        fs::write(data_dir.join("index.sqlite"), b"user-db").unwrap();
+
+        // Bad archives: traversal, absolute, data/ overwrite, symlink, missing exe, size cap.
+        let bad_trav = root.join("trav.zip");
+        write_test_zip(
+            &bad_trav,
+            &[("lumen-win.exe", b"x", None), ("../evil.exe", b"y", None)],
+        );
+        assert!(validate_portable_zip_archive(&bad_trav, MAX_PORTABLE_UNCOMPRESSED_BYTES).is_err());
+
+        let bad_abs = root.join("abs.zip");
+        write_test_zip(&bad_abs, &[("/etc/passwd", b"x", None)]);
+        assert!(validate_portable_zip_archive(&bad_abs, MAX_PORTABLE_UNCOMPRESSED_BYTES).is_err());
+
+        let bad_data = root.join("data.zip");
+        write_test_zip(
+            &bad_data,
+            &[
+                ("lumen-win.exe", b"x", None),
+                ("data/index.sqlite", b"wipe", None),
+            ],
+        );
+        assert!(validate_portable_zip_archive(&bad_data, MAX_PORTABLE_UNCOMPRESSED_BYTES).is_err());
+
+        let bad_sym = root.join("sym.zip");
+        write_test_zip(&bad_sym, &[("lumen-win.exe", b"x", Some(0o120777))]);
+        assert!(validate_portable_zip_archive(&bad_sym, MAX_PORTABLE_UNCOMPRESSED_BYTES).is_err());
+
+        let bad_missing = root.join("missing.zip");
+        write_test_zip(&bad_missing, &[("gemma-assets.json", b"{}", None)]);
+        assert!(
+            validate_portable_zip_archive(&bad_missing, MAX_PORTABLE_UNCOMPRESSED_BYTES).is_err()
+        );
+
+        let good_zip = root.join("good.zip");
+        let good_sha = write_test_zip(
+            &good_zip,
+            &[
+                ("lumen-win.exe", b"new-exe-v2", None),
+                ("gemma-assets.json", b"new-assets-v2", None),
+                ("portable.flag", b"overwrite-attempt", None),
+            ],
+        );
+        assert!(
+            validate_portable_zip_archive(&good_zip, 4).is_err(),
+            "size cap enforced"
+        );
+
+        // Wrong SHA-256 fails without touching existing files.
+        assert!(stage_and_apply_portable_update(&good_zip, &install_dir, &"0".repeat(64)).is_err());
+        assert_eq!(
+            fs::read(install_dir.join("lumen-win.exe")).unwrap(),
+            b"old-exe-v1"
+        );
+
+        // Non-portable target dir is rejected.
+        let non_portable = root.join("standard");
+        fs::create_dir_all(&non_portable).unwrap();
+        assert!(stage_and_apply_portable_update(&good_zip, &non_portable, &good_sha).is_err());
+
+        // Valid apply updates binaries, preserves data/ and original portable.flag byte-for-byte.
+        let report =
+            stage_and_apply_portable_update(&good_zip, &install_dir, &good_sha).expect("apply ok");
+        assert_eq!(report.preserved_marker, "portable.flag");
+        assert_eq!(
+            fs::read(install_dir.join("lumen-win.exe")).unwrap(),
+            b"new-exe-v2"
+        );
+        assert_eq!(
+            fs::read(install_dir.join("gemma-assets.json")).unwrap(),
+            b"new-assets-v2"
+        );
+        assert_eq!(
+            fs::read(install_dir.join("portable.flag")).unwrap(),
+            b"keep-me\n"
+        );
+        assert_eq!(fs::read(data_dir.join("index.sqlite")).unwrap(), b"user-db");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn authenticode_parser_distinguishes_signed_dev_unsigned_and_invalid() {
+        let valid = parse_authenticode_json(
+            r#"{"Status":"Valid","StatusMessage":"Signature verified.","Subject":"CN=Lumen"}"#,
+        );
+        assert_eq!(
+            valid,
+            AuthenticodeStatus::SignedValid {
+                signer: Some("CN=Lumen".to_string())
+            }
+        );
+        let unsigned =
+            parse_authenticode_json(r#"{"Status":"NotSigned","StatusMessage":"Not signed."}"#);
+        assert!(matches!(unsigned, AuthenticodeStatus::DevUnsigned { .. }));
+        let invalid =
+            parse_authenticode_json(r#"{"Status":"HashMismatch","StatusMessage":"File altered."}"#);
+        assert!(matches!(
+            invalid,
+            AuthenticodeStatus::Invalid { status, .. } if status == "HashMismatch"
+        ));
+        assert!(matches!(
+            parse_authenticode_json("not-json"),
+            AuthenticodeStatus::Invalid { .. }
+        ));
+
+        #[cfg(not(windows))]
+        {
+            let dir = unique_temp_dir("auth-nonwin");
+            fs::create_dir_all(&dir).unwrap();
+            let bin = dir.join("dummy.exe");
+            fs::write(&bin, b"MZ").unwrap();
+            assert!(matches!(
+                verify_authenticode_signature(&bin, false).unwrap(),
+                AuthenticodeStatus::DevUnsigned { .. }
+            ));
+            assert!(verify_authenticode_signature(&bin, true).is_err());
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

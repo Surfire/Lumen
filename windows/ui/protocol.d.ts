@@ -200,6 +200,7 @@ export type UiToHost =
   | { type: "close_inline_preview" }
   | { type: "open_floating_preview" }
   | { type: "close_floating_preview" }
+  | { type: "navigate_floating_preview"; delta: number }
   | { type: "close_panel" }
   | { type: "dismiss_card" }
   | { type: "quick_switch_select"; path: string; is_dir: boolean }

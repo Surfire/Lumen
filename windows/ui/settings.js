@@ -472,6 +472,7 @@
       installer_path: null,
       sha256_verified: false,
       error: null,
+      artifact_kind: null,
     },
     ai_providers: [],
     translation_target_lang: "simplified_chinese",
@@ -3869,10 +3870,17 @@
       if (dom.updateErrorActions) dom.updateErrorActions.hidden = true;
     }
 
+    const isPortableMode = Boolean(snapshot.is_portable) || upd.artifact_kind === "portable_zip";
     dom.updateCheckBtn.disabled = st === "checking" || st === "downloading";
     const canDownload = (st === "available" || (st === "error" && Boolean(upd.download_url))) && st !== "downloading";
     dom.updateDownloadBtn.hidden = !canDownload;
+    dom.updateDownloadBtn.textContent = isPortableMode
+      ? t("下载便携更新包", "Download Portable ZIP")
+      : t("下载更新", "Download Update");
     dom.updateInstallBtn.hidden = !(upd.sha256_verified && upd.installer_path);
+    dom.updateInstallBtn.textContent = isPortableMode
+      ? t("应用便携更新", "Apply Portable Update")
+      : t("安装更新", "Install Update");
   }
 
   function renderAboutTab() {

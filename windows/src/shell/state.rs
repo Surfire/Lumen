@@ -40,6 +40,7 @@ pub struct HostCore {
     pub(super) floating_preview_open: bool,
     pub(super) floating_preview_state: PreviewUiState,
     pub(super) floating_preview_from_explorer: bool,
+    pub(super) preview_session: PreviewSession,
     pub(super) ai_card_open: bool,
     pub(super) script_card_open: bool,
     pub(super) script_arg_prompt_open: bool,
@@ -54,6 +55,8 @@ pub struct HostCore {
     pub(super) locale: String,
     pub(super) active_dialog: Option<DialogContext>,
     pub(super) quick_switch_folders: Vec<QuickSwitchFolder>,
+    pub(super) quick_switch_mru: Vec<QuickSwitchFolder>,
+    pub(super) quick_switch_clipboard_dir: Option<QuickSwitchFolder>,
     pub(super) search_gen: Arc<AtomicU64>,
     pub(super) client_query_gen: u64,
     pub(super) results_gen: u64,
@@ -254,6 +257,7 @@ impl HostCore {
             floating_preview_open: false,
             floating_preview_state: PreviewUiState::Hidden,
             floating_preview_from_explorer: false,
+            preview_session: PreviewSession::default(),
             ai_card_open: false,
             script_card_open: false,
             script_arg_prompt_open: false,
@@ -268,6 +272,8 @@ impl HostCore {
             locale: resolved_locale,
             active_dialog: None,
             quick_switch_folders: Vec::new(),
+            quick_switch_mru: Vec::new(),
+            quick_switch_clipboard_dir: None,
             search_gen: Arc::new(AtomicU64::new(0)),
             client_query_gen: 0,
             results_gen: 0,
@@ -455,13 +461,49 @@ impl HostCore {
             .map(|p| (p.x, p.y))
     }
 
+    pub fn saved_panel_position_for_work_area(
+        &self,
+        monitor_key: &str,
+        work_area: (i32, i32, i32, i32),
+        dpi: u32,
+    ) -> Option<(i32, i32)> {
+        self.settings
+            .saved_panel_positions
+            .get(monitor_key)
+            .map(|p| p.resolve_phys_origin(work_area, dpi))
+    }
+
     pub fn save_panel_position(&mut self, monitor_key: &str, x: i32, y: i32) -> Vec<HostEffect> {
         if monitor_key.trim().is_empty() {
             return Vec::new();
         }
         self.settings_mut()
             .saved_panel_positions
-            .insert(monitor_key.to_string(), SavedPanelPosition { x, y });
+            .insert(monitor_key.to_string(), SavedPanelPosition::legacy(x, y));
+        self.persist_settings()
+    }
+
+    pub fn save_panel_position_anchor(
+        &mut self,
+        monitor_key: &str,
+        phys_x: i32,
+        phys_y: i32,
+        work_area: (i32, i32, i32, i32),
+        dpi: u32,
+    ) -> Vec<HostEffect> {
+        if monitor_key.trim().is_empty() {
+            return Vec::new();
+        }
+        self.settings_mut().saved_panel_positions.insert(
+            monitor_key.to_string(),
+            SavedPanelPosition::from_work_area(
+                phys_x,
+                phys_y,
+                work_area,
+                dpi,
+                Some(monitor_key.to_string()),
+            ),
+        );
         self.persist_settings()
     }
 
@@ -571,6 +613,21 @@ impl HostCore {
 
     pub fn set_floating_preview_from_explorer(&mut self, from_explorer: bool) {
         self.floating_preview_from_explorer = from_explorer;
+        self.preview_session.from_explorer = from_explorer;
+        if !from_explorer {
+            self.preview_session.owner_hwnd = 0;
+        }
+    }
+
+    pub fn preview_session(&self) -> &PreviewSession {
+        &self.preview_session
+    }
+
+    pub fn reset_preview_session(&mut self) {
+        self.floating_preview_open = false;
+        self.floating_preview_state = PreviewUiState::Hidden;
+        self.floating_preview_from_explorer = false;
+        self.preview_session.reset();
     }
 
     pub fn set_floating_preview_state(&mut self, state: PreviewUiState) {
@@ -584,9 +641,92 @@ impl HostCore {
     /// Opens the floating QuickLook window for an Explorer/Desktop selected item (`from_explorer = true`)
     /// with explicit cloud download permission (`allow_cloud_download = true`).
     pub fn open_explorer_quicklook_preview(&mut self, path: String) -> Vec<HostEffect> {
+        self.open_explorer_quicklook_snapshot(vec![path], 0)
+    }
+
+    /// Opens the floating QuickLook window from an ordered Explorer/Desktop selection snapshot.
+    /// The initial single-item open permits explicit preview hydration (`allow_cloud_download = true`),
+    /// while subsequent Up/Down browsing strictly enforces `allow_cloud_download = false`.
+    pub fn open_explorer_quicklook_snapshot(
+        &mut self,
+        paths: Vec<String>,
+        owner_hwnd: isize,
+    ) -> Vec<HostEffect> {
+        let cleaned: Vec<String> = paths.into_iter().filter(|p| !p.trim().is_empty()).collect();
+        let Some(first) = cleaned.first().cloned() else {
+            return Vec::new();
+        };
         self.preview_sheet_index = 0;
         self.preview_pdf_page = 0;
-        self.open_floating_preview_with_options(path, true, true)
+        self.preview_session.from_explorer = true;
+        self.preview_session.owner_hwnd = owner_hwnd;
+        self.preview_session.snapshot_paths = cleaned;
+        self.preview_session.snapshot_index = 0;
+        let effects = self.open_floating_preview_with_options(first, true, true);
+        self.preview_session.generation = self.preview_render_gen.load(Ordering::Acquire);
+        effects
+    }
+
+    /// Navigates within the active floating preview session (`Up`/`Down`), never triggering
+    /// cloud downloads during continuous browsing.
+    pub fn navigate_floating_preview(&mut self, delta: i32) -> Vec<HostEffect> {
+        if !self.floating_preview_open || delta == 0 {
+            return Vec::new();
+        }
+        if self.preview_session.from_explorer {
+            let Some(next_path) = self.preview_session.navigate(delta) else {
+                return Vec::new();
+            };
+            self.preview_sheet_index = 0;
+            self.preview_pdf_page = 0;
+            let effects = self.open_floating_preview_with_debounce(next_path, false, true, 75);
+            self.preview_session.generation = self.preview_render_gen.load(Ordering::Acquire);
+            return effects;
+        }
+        self.handle_ui_message(UiToHost::MoveSelection { delta })
+    }
+
+    /// Records Quick Switch frecency and session MRU (≤8) strictly after a verified switch receipt.
+    pub fn handle_quick_switch_completed(
+        &mut self,
+        target: &Path,
+        is_dir: bool,
+        outcome: &SwitchOutcome,
+    ) {
+        if !outcome.is_switched() {
+            return;
+        }
+        let target_str = target.to_string_lossy();
+        self.record_frecency_key(&target_str);
+        let dir_path = if is_dir {
+            Some(target.to_path_buf())
+        } else {
+            target
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+        };
+        if let Some(dir) = dir_path {
+            let dir_str = dir.to_string_lossy().into_owned();
+            let key = quick_switch_dedupe_key(&dir_str);
+            if !key.is_empty() {
+                self.quick_switch_mru
+                    .retain(|item| quick_switch_dedupe_key(&item.path) != key);
+                self.quick_switch_mru.insert(
+                    0,
+                    QuickSwitchFolder {
+                        name: folder_display_name(&dir_str),
+                        path: dir_str,
+                        pinned: false,
+                    },
+                );
+                self.quick_switch_mru.truncate(MAX_QUICK_SWITCH_MRU);
+            }
+        }
+    }
+
+    pub fn quick_switch_mru(&self) -> &[QuickSwitchFolder] {
+        &self.quick_switch_mru
     }
 
     pub(super) fn floating_preview_update_effect(&self) -> HostEffect {
@@ -1035,8 +1175,20 @@ impl HostCore {
             changed = true;
         }
         if !self.dialog_dismissed_in_show && active_dialog.is_some() {
-            let merged =
-                merge_quick_switch_folders(&self.settings.quick_switch_folders, explorer_folders);
+            if let Some(clip_dir) = self
+                .captured_context
+                .as_deref()
+                .and_then(|ctx| ctx.text_payload())
+                .and_then(safe_clipboard_folder_candidate)
+            {
+                self.quick_switch_clipboard_dir = Some(clip_dir);
+            }
+            let merged = merge_quick_switch_folders_with_mru(
+                &self.settings.quick_switch_folders,
+                explorer_folders,
+                &self.quick_switch_mru,
+                self.quick_switch_clipboard_dir.as_ref(),
+            );
             if self.active_dialog != active_dialog || self.quick_switch_folders != merged {
                 self.active_dialog = active_dialog;
                 self.quick_switch_folders = merged;
@@ -1101,6 +1253,11 @@ impl HostCore {
         self.script_card_open = false;
 
         self.active_dialog = self.dialog_adapter.active_dialog_for_hwnd(foreground_hwnd);
+        self.quick_switch_clipboard_dir = self
+            .captured_context
+            .as_deref()
+            .and_then(|ctx| ctx.text_payload())
+            .and_then(safe_clipboard_folder_candidate);
         self.quick_switch_folders = if self.active_dialog.is_some() {
             let explorer = {
                 let adapter_folders = self.dialog_adapter.open_explorer_folders();
@@ -1110,7 +1267,12 @@ impl HostCore {
                     adapter_folders
                 }
             };
-            merge_quick_switch_folders(&self.settings.quick_switch_folders, explorer)
+            merge_quick_switch_folders_with_mru(
+                &self.settings.quick_switch_folders,
+                explorer,
+                &self.quick_switch_mru,
+                self.quick_switch_clipboard_dir.as_ref(),
+            )
         } else {
             Vec::new()
         };

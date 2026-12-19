@@ -48,6 +48,73 @@ impl SwitchOutcome {
     }
 }
 
+/// Default bounded wait timeout when verifying final dialog directory navigation (`800 ms`).
+pub const DIALOG_NAV_TIMEOUT_MS: u64 = 800;
+
+/// Returns `true` when `live` matches both the HWND and owning process ID of `expected`.
+pub fn verify_dialog_identity(expected: &DialogContext, live: &DialogContext) -> bool {
+    expected.hwnd != 0 && expected.hwnd == live.hwnd && expected.process_id == live.process_id
+}
+
+/// Normalizes a folder path into a comparable lowercase key without trailing separators.
+pub fn normalize_dialog_folder_key(path: &Path) -> String {
+    let normalized = normalize_folder_display_path(path);
+    if normalized.is_empty() {
+        return String::new();
+    }
+    normalized.replace('/', "\\").to_ascii_lowercase()
+}
+
+/// Bounded verification loop confirming a file dialog reached `expected_folder` while retaining foreground focus.
+pub fn wait_for_dialog_folder_confirmation<FFolder, FFg, FSleep>(
+    expected_folder: &Path,
+    timeout_ms: u64,
+    poll_interval_ms: u64,
+    mut read_folder: FFolder,
+    mut is_fg: FFg,
+    mut sleep_ms: FSleep,
+) -> DialogFolderConfirm
+where
+    FFolder: FnMut() -> Option<PathBuf>,
+    FFg: FnMut() -> bool,
+    FSleep: FnMut(u64),
+{
+    let target_key = normalize_dialog_folder_key(expected_folder);
+    let step = poll_interval_ms.max(1);
+    let mut elapsed = 0u64;
+    let mut saw_any_folder = false;
+    loop {
+        if !is_fg() {
+            return DialogFolderConfirm::FocusLost;
+        }
+        if let Some(current) = read_folder() {
+            saw_any_folder = true;
+            if normalize_dialog_folder_key(&current) == target_key {
+                return DialogFolderConfirm::Confirmed(current);
+            }
+        }
+        if elapsed >= timeout_ms {
+            return if saw_any_folder {
+                DialogFolderConfirm::TimedOutMismatch
+            } else {
+                DialogFolderConfirm::Unreadable
+            };
+        }
+        let wait = step.min(timeout_ms.saturating_sub(elapsed));
+        sleep_ms(wait);
+        elapsed = elapsed.saturating_add(wait);
+    }
+}
+
+/// Terminal result of polling a dialog's current folder after navigation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DialogFolderConfirm {
+    Confirmed(PathBuf),
+    FocusLost,
+    TimedOutMismatch,
+    Unreadable,
+}
+
 /// Narrow adapter over Win32 / Shell COM file dialog and Explorer controls.
 pub trait DialogAdapter {
     fn active_dialog(&self) -> Option<DialogContext>;
@@ -60,10 +127,15 @@ pub trait DialogAdapter {
 
     fn is_foreground(&self, dialog: &DialogContext) -> bool {
         self.active_dialog()
-            .is_some_and(|active| active.hwnd == dialog.hwnd)
+            .is_some_and(|active| verify_dialog_identity(dialog, &active))
     }
 
     fn read_filename(&self, _dialog: &DialogContext) -> Option<String> {
+        None
+    }
+
+    /// Reads the dialog's actual current directory (e.g. from its address breadcrumb/toolbar or Shell view).
+    fn read_current_folder(&self, _dialog: &DialogContext) -> Option<PathBuf> {
         None
     }
 
@@ -89,6 +161,11 @@ pub fn execute_quick_switch(
     is_dir: bool,
 ) -> Result<SwitchOutcome> {
     if !adapter.is_foreground(dialog) {
+        return Ok(SwitchOutcome::AbortedFocusLost);
+    }
+    if let Some(live) = adapter.active_dialog_for_hwnd(dialog.hwnd)
+        && !verify_dialog_identity(dialog, &live)
+    {
         return Ok(SwitchOutcome::AbortedFocusLost);
     }
 
@@ -117,8 +194,30 @@ pub fn execute_quick_switch(
             {
                 return Ok(SwitchOutcome::Unsupported(err.to_string()));
             }
-            let _preserved = adapter.read_filename(dialog);
-            adapter.navigate_folder(dialog, folder)
+            let preserved_before = adapter.read_filename(dialog);
+            let outcome = adapter.navigate_folder(dialog, folder)?;
+            if !outcome.is_switched() {
+                return Ok(outcome);
+            }
+            if let Some(actual) = adapter.read_current_folder(dialog)
+                && normalize_dialog_folder_key(&actual) != normalize_dialog_folder_key(folder)
+            {
+                return Ok(SwitchOutcome::Unsupported(format!(
+                    "Save dialog did not confirm destination folder (at {})",
+                    actual.display()
+                )));
+            }
+            if let Some(ref before) = preserved_before
+                && !before.is_empty()
+                && let Some(after) = adapter.read_filename(dialog)
+                && after != *before
+            {
+                return Ok(SwitchOutcome::Unsupported(
+                    "Save dialog filename changed unexpectedly during folder navigation"
+                        .to_string(),
+                ));
+            }
+            Ok(outcome)
         }
         DialogKind::Open => {
             if is_dir {
@@ -127,7 +226,17 @@ pub fn execute_quick_switch(
                 {
                     return Ok(SwitchOutcome::Unsupported(err.to_string()));
                 }
-                adapter.navigate_folder(dialog, target)
+                let outcome = adapter.navigate_folder(dialog, target)?;
+                if outcome.is_switched()
+                    && let Some(actual) = adapter.read_current_folder(dialog)
+                    && normalize_dialog_folder_key(&actual) != normalize_dialog_folder_key(target)
+                {
+                    return Ok(SwitchOutcome::Unsupported(format!(
+                        "Open dialog did not confirm destination folder (at {})",
+                        actual.display()
+                    )));
+                }
+                Ok(outcome)
             } else {
                 if fs::symlink_metadata(target).is_ok()
                     && let Err(err) = verify_local_file_target(target)
@@ -371,11 +480,15 @@ impl DialogAdapter for Win32DialogAdapter {
     }
 
     fn is_foreground(&self, dialog: &DialogContext) -> bool {
-        win32::is_dialog_foreground(dialog.hwnd)
+        win32::is_dialog_foreground(dialog.hwnd, dialog.process_id)
     }
 
     fn read_filename(&self, dialog: &DialogContext) -> Option<String> {
         win32::read_dialog_filename(dialog.hwnd)
+    }
+
+    fn read_current_folder(&self, dialog: &DialogContext) -> Option<PathBuf> {
+        win32::read_dialog_current_folder(dialog.hwnd)
     }
 
     fn navigate_folder(&self, dialog: &DialogContext, folder: &Path) -> Result<SwitchOutcome> {
@@ -694,7 +807,7 @@ mod win32 {
         }
         hide_launcher();
         for _ in 0..12 {
-            if is_dialog_foreground(dialog.hwnd) {
+            if is_dialog_foreground(dialog.hwnd, dialog.process_id) {
                 return true;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -702,17 +815,29 @@ mod win32 {
                 let _ = SetForegroundWindow(hwnd);
             }
         }
-        is_dialog_foreground(dialog.hwnd)
+        is_dialog_foreground(dialog.hwnd, dialog.process_id)
     }
 
-    pub(super) fn is_dialog_foreground(dialog_hwnd_raw: isize) -> bool {
+    pub(super) fn is_dialog_foreground(dialog_hwnd_raw: isize, expected_pid: u32) -> bool {
         let fg = unsafe { GetForegroundWindow() };
         if fg.is_invalid() {
             return false;
         }
         let root = unsafe { GetAncestor(fg, GA_ROOT) };
         let active = if root.is_invalid() { fg } else { root };
-        active.0 as isize == dialog_hwnd_raw
+        if active.0 as isize != dialog_hwnd_raw {
+            return false;
+        }
+        if expected_pid != 0 {
+            let mut live_pid = 0u32;
+            unsafe {
+                GetWindowThreadProcessId(active, Some(&mut live_pid));
+            }
+            if live_pid != expected_pid {
+                return false;
+            }
+        }
+        true
     }
 
     pub(super) fn read_dialog_filename(dialog_hwnd_raw: isize) -> Option<String> {
@@ -720,6 +845,60 @@ mod win32 {
         let scan = scan_dialog_children(hwnd);
         let edit = scan.filename_edit.or(scan.fallback_edit)?;
         Some(edit_text(edit))
+    }
+
+    pub(super) fn read_dialog_current_folder(dialog_hwnd_raw: isize) -> Option<PathBuf> {
+        let hwnd = HWND(dialog_hwnd_raw as *mut _);
+        if hwnd.0.is_null() || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+            return None;
+        }
+        let mut found: Option<PathBuf> = None;
+        unsafe extern "system" fn find_address_proc(child: HWND, lparam: LPARAM) -> BOOL {
+            let out = unsafe { &mut *(lparam.0 as *mut Option<PathBuf>) };
+            if out.is_some() {
+                return BOOL(0);
+            }
+            let class = window_class_name(child);
+            if class == "ToolbarWindow32" {
+                let text = window_text(child);
+                if let Some(parsed) = parse_address_toolbar_path(&text) {
+                    *out = Some(parsed);
+                    return BOOL(0);
+                }
+            }
+            BOOL(1)
+        }
+        unsafe {
+            let _ = EnumChildWindows(
+                Some(hwnd),
+                Some(find_address_proc),
+                LPARAM((&mut found as *mut Option<PathBuf>) as isize),
+            );
+        }
+        found
+    }
+
+    pub(super) fn parse_address_toolbar_path(text: &str) -> Option<PathBuf> {
+        let trimmed = text.trim();
+        for prefix in [
+            "Address:",
+            "地址:",
+            "地址：",
+            "Adresse:",
+            "Dirección:",
+            "アドレス:",
+            "주소:",
+        ] {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                let path_str = rest.trim();
+                if !path_str.is_empty()
+                    && (path_str.contains('\\') || path_str.contains('/') || path_str.contains(':'))
+                {
+                    return Some(PathBuf::from(path_str));
+                }
+            }
+        }
+        None
     }
 
     pub(super) fn navigate_dialog_folder(
@@ -740,7 +919,7 @@ mod win32 {
             None
         };
 
-        if !is_dialog_foreground(dialog.hwnd) {
+        if !is_dialog_foreground(dialog.hwnd, dialog.process_id) {
             return Ok(SwitchOutcome::AbortedFocusLost);
         }
 
@@ -774,11 +953,46 @@ mod win32 {
             );
         }
 
-        // Wait briefly for the common file dialog to process directory navigation without clicking Save.
-        for _ in 0..10 {
-            std::thread::sleep(Duration::from_millis(25));
-            if edit_text(edit) != folder_str {
-                break;
+        let confirm = wait_for_dialog_folder_confirmation(
+            folder,
+            DIALOG_NAV_TIMEOUT_MS,
+            25,
+            || read_dialog_current_folder(dialog.hwnd),
+            || is_dialog_foreground(dialog.hwnd, dialog.process_id),
+            |ms| std::thread::sleep(Duration::from_millis(ms)),
+        );
+        match confirm {
+            DialogFolderConfirm::FocusLost => return Ok(SwitchOutcome::AbortedFocusLost),
+            DialogFolderConfirm::TimedOutMismatch => {
+                if let Some(ref name) = saved_name {
+                    let wide_name = encode_wide_null(name);
+                    unsafe {
+                        SendMessageW(
+                            edit,
+                            WM_SETTEXT,
+                            None,
+                            Some(LPARAM(wide_name.as_ptr() as isize)),
+                        );
+                    }
+                }
+                return Ok(SwitchOutcome::Unsupported(format!(
+                    "File dialog did not confirm navigation to {}",
+                    folder.display()
+                )));
+            }
+            DialogFolderConfirm::Confirmed(_) => {}
+            DialogFolderConfirm::Unreadable => {
+                // Fallback for dialogs without an Address ToolbarWindow32: verify edit box settled away from raw path.
+                let start = std::time::Instant::now();
+                while start.elapsed() < Duration::from_millis(DIALOG_NAV_TIMEOUT_MS) {
+                    if !is_dialog_foreground(dialog.hwnd, dialog.process_id) {
+                        return Ok(SwitchOutcome::AbortedFocusLost);
+                    }
+                    if edit_text(edit) != folder_str {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
             }
         }
 
@@ -791,6 +1005,12 @@ mod win32 {
                     None,
                     Some(LPARAM(wide_name.as_ptr() as isize)),
                 );
+            }
+            let restored = edit_text(edit);
+            if restored != name {
+                return Ok(SwitchOutcome::Unsupported(
+                    "Save dialog failed to restore original filename".to_string(),
+                ));
             }
             return Ok(SwitchOutcome::SwitchedDirectoryPreservingName);
         }
@@ -812,7 +1032,7 @@ mod win32 {
             ));
         };
 
-        if !is_dialog_foreground(dialog.hwnd) {
+        if !is_dialog_foreground(dialog.hwnd, dialog.process_id) {
             return Ok(SwitchOutcome::AbortedFocusLost);
         }
 
@@ -1267,5 +1487,124 @@ mod tests {
             classify_dialog_kind("Select Workspace", "Choose", &[]),
             DialogKind::Open
         );
+    }
+
+    #[test]
+    fn verify_dialog_identity_and_folder_confirmation_enforce_terminal_state() {
+        let dialog = DialogContext {
+            hwnd: 5005,
+            process_id: 777,
+            app_name: "Word".to_string(),
+            kind: DialogKind::Save,
+        };
+        let same = dialog.clone();
+        let reused_hwnd = DialogContext {
+            process_id: 888,
+            ..dialog.clone()
+        };
+        assert!(verify_dialog_identity(&dialog, &same));
+        assert!(!verify_dialog_identity(&dialog, &reused_hwnd));
+
+        let mut reads = 0usize;
+        let confirmed = wait_for_dialog_folder_confirmation(
+            Path::new(r"D:\Reports\2026"),
+            800,
+            25,
+            || {
+                reads += 1;
+                if reads >= 3 {
+                    Some(PathBuf::from(r"d:/reports/2026/"))
+                } else {
+                    Some(PathBuf::from(r"C:\Initial"))
+                }
+            },
+            || true,
+            |_| {},
+        );
+        assert!(matches!(confirmed, DialogFolderConfirm::Confirmed(_)));
+
+        let focus_lost = wait_for_dialog_folder_confirmation(
+            Path::new(r"D:\Reports\2026"),
+            800,
+            25,
+            || Some(PathBuf::from(r"C:\Initial")),
+            || false,
+            |_| {},
+        );
+        assert_eq!(focus_lost, DialogFolderConfirm::FocusLost);
+
+        let timeout = wait_for_dialog_folder_confirmation(
+            Path::new(r"D:\Reports\2026"),
+            100,
+            25,
+            || Some(PathBuf::from(r"C:\Stuck")),
+            || true,
+            |_| {},
+        );
+        assert_eq!(timeout, DialogFolderConfirm::TimedOutMismatch);
+
+        let unreadable = wait_for_dialog_folder_confirmation(
+            Path::new(r"D:\Reports\2026"),
+            50,
+            25,
+            || None,
+            || true,
+            |_| {},
+        );
+        assert_eq!(unreadable, DialogFolderConfirm::Unreadable);
+    }
+
+    #[test]
+    fn execute_quick_switch_rejects_unconfirmed_folder_and_mutated_save_filename() {
+        struct MismatchAdapter {
+            dialog: DialogContext,
+            actual_folder: PathBuf,
+            filename_seq: RefCell<Vec<String>>,
+        }
+        impl DialogAdapter for MismatchAdapter {
+            fn active_dialog(&self) -> Option<DialogContext> {
+                Some(self.dialog.clone())
+            }
+            fn switch_folder(&self, _d: &DialogContext, _f: &Path) -> Result<SwitchOutcome> {
+                Ok(SwitchOutcome::SwitchedDirectoryPreservingName)
+            }
+            fn select_file(&self, _d: &DialogContext, _f: &Path) -> Result<SwitchOutcome> {
+                Ok(SwitchOutcome::SwitchedDirectoryPreservingName)
+            }
+            fn read_current_folder(&self, _d: &DialogContext) -> Option<PathBuf> {
+                Some(self.actual_folder.clone())
+            }
+            fn read_filename(&self, _d: &DialogContext) -> Option<String> {
+                let mut seq = self.filename_seq.borrow_mut();
+                if seq.is_empty() {
+                    None
+                } else {
+                    Some(seq.remove(0))
+                }
+            }
+        }
+
+        let dialog = DialogContext {
+            hwnd: 6006,
+            process_id: 901,
+            app_name: "Notepad".to_string(),
+            kind: DialogKind::Save,
+        };
+        let wrong_dir = MismatchAdapter {
+            dialog: dialog.clone(),
+            actual_folder: PathBuf::from(r"C:\StillHere"),
+            filename_seq: RefCell::new(vec!["doc.txt".into(), "doc.txt".into()]),
+        };
+        let res = execute_quick_switch(&wrong_dir, &dialog, Path::new(r"D:\Wanted"), true).unwrap();
+        assert!(matches!(res, SwitchOutcome::Unsupported(_)));
+
+        let mutated_name = MismatchAdapter {
+            dialog: dialog.clone(),
+            actual_folder: PathBuf::from(r"D:\Wanted"),
+            filename_seq: RefCell::new(vec!["doc.txt".into(), "D:\\Wanted".into()]),
+        };
+        let res2 =
+            execute_quick_switch(&mutated_name, &dialog, Path::new(r"D:\Wanted"), true).unwrap();
+        assert!(matches!(res2, SwitchOutcome::Unsupported(_)));
     }
 }

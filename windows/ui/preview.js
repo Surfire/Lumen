@@ -403,7 +403,7 @@
   });
 
   window.addEventListener("keydown", (e) => {
-    if (e.isComposing || e.keyCode === 229) return;
+    if (e.isComposing || e.key === "Process" || e.keyCode === 229 || e.which === 229) return;
     const tag = e.target && e.target.tagName ? e.target.tagName.toUpperCase() : "";
     const inEditable = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
 
@@ -460,6 +460,18 @@
 
     if (
       !inEditable &&
+      (e.key === "ArrowUp" || e.key === "ArrowDown")
+    ) {
+      e.preventDefault();
+      postToHost({
+        type: "navigate_floating_preview",
+        delta: e.key === "ArrowUp" ? -1 : 1,
+      });
+      return;
+    }
+
+    if (
+      !inEditable &&
       (e.key === "ArrowLeft" || e.key === "PageUp")
     ) {
       const info = currentPdfInfo();
@@ -501,6 +513,11 @@
     } else if (msg.type === "lumen-preview-key") {
       if (msg.key === "Escape" || msg.code === "Space" || msg.key === " ") {
         postToHost({ type: "close_floating_preview" });
+      } else if (msg.key === "ArrowUp" || msg.key === "ArrowDown") {
+        postToHost({
+          type: "navigate_floating_preview",
+          delta: msg.key === "ArrowUp" ? -1 : 1,
+        });
       }
     }
   });

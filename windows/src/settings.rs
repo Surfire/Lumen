@@ -13,12 +13,87 @@ pub const MIN_CLIPBOARD_LIMIT: usize = 20;
 pub const MAX_CLIPBOARD_LIMIT: usize = 1000;
 pub const DEFAULT_CLIPBOARD_LIMIT: usize = 200;
 
-/// Persisted top-left launcher position for a single monitor key.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Persisted launcher position for a single monitor key.
+/// Backward-compatible with legacy `{ x, y }` entries while storing work-area-relative
+/// logical DIP anchors and stable display identifiers for mixed-DPI multi-monitor setups.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SavedPanelPosition {
     pub x: i32,
     pub y: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_x_dip: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_y_dip: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_dpi: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_id: Option<String>,
+}
+
+impl SavedPanelPosition {
+    /// Creates a legacy physical-only position entry (retained for compatibility tests/helpers).
+    pub fn legacy(x: i32, y: i32) -> Self {
+        Self {
+            x,
+            y,
+            anchor_x_dip: None,
+            anchor_y_dip: None,
+            anchor_dpi: None,
+            display_id: None,
+        }
+    }
+
+    /// Captures a work-area-relative logical DIP anchor supporting negative monitor coordinates
+    /// and mixed-DPI scaling changes.
+    pub fn from_work_area(
+        phys_x: i32,
+        phys_y: i32,
+        work_area: (i32, i32, i32, i32),
+        dpi: u32,
+        display_id: Option<String>,
+    ) -> Self {
+        let effective_dpi = dpi.max(96) as i64;
+        let dx_phys = (phys_x as i64) - (work_area.0 as i64);
+        let dy_phys = (phys_y as i64) - (work_area.1 as i64);
+        let round_dip = |delta: i64| -> i32 {
+            if delta >= 0 {
+                ((delta * 96 + effective_dpi / 2) / effective_dpi) as i32
+            } else {
+                ((delta * 96 - effective_dpi / 2) / effective_dpi) as i32
+            }
+        };
+        Self {
+            x: phys_x,
+            y: phys_y,
+            anchor_x_dip: Some(round_dip(dx_phys)),
+            anchor_y_dip: Some(round_dip(dy_phys)),
+            anchor_dpi: Some(dpi.max(96)),
+            display_id: display_id.filter(|s| !s.trim().is_empty()),
+        }
+    }
+
+    /// Resolves this saved position into physical screen coordinates inside `work_area` at `dpi`.
+    /// Prefers relative logical DIP anchors when present, falling back to legacy `{ x, y }`.
+    pub fn resolve_phys_origin(&self, work_area: (i32, i32, i32, i32), dpi: u32) -> (i32, i32) {
+        if let (Some(ax), Some(ay)) = (self.anchor_x_dip, self.anchor_y_dip) {
+            let eff = dpi.max(96) as i64;
+            let scale = |dip: i32| -> i32 {
+                let v = dip as i64 * eff;
+                if v >= 0 {
+                    ((v + 48) / 96) as i32
+                } else {
+                    ((v - 48) / 96) as i32
+                }
+            };
+            (
+                work_area.0.saturating_add(scale(ax)),
+                work_area.1.saturating_add(scale(ay)),
+            )
+        } else {
+            (self.x, self.y)
+        }
+    }
 }
 
 /// User-defined custom web quicklink (`keyword <query>` or `keyword`).
@@ -1647,11 +1722,11 @@ mod tests {
 
         loaded.saved_panel_positions.insert(
             r"display:\\.\DISPLAY1".to_string(),
-            SavedPanelPosition { x: 240, y: 180 },
+            SavedPanelPosition::legacy(240, 180),
         );
         loaded.saved_panel_positions.insert(
             r"display:\\.\DISPLAY2".to_string(),
-            SavedPanelPosition { x: 2100, y: 140 },
+            SavedPanelPosition::legacy(2100, 140),
         );
         loaded.save(&path).expect("save panel positions");
 
@@ -1659,14 +1734,42 @@ mod tests {
         assert_eq!(reloaded.saved_panel_positions.len(), 2);
         assert_eq!(
             reloaded.saved_panel_positions.get(r"display:\\.\DISPLAY1"),
-            Some(&SavedPanelPosition { x: 240, y: 180 })
+            Some(&SavedPanelPosition::legacy(240, 180))
         );
         assert_eq!(
             reloaded.saved_panel_positions.get(r"display:\\.\DISPLAY2"),
-            Some(&SavedPanelPosition { x: 2100, y: 140 })
+            Some(&SavedPanelPosition::legacy(2100, 140))
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_panel_position_supports_legacy_json_and_negative_dpi_anchors() {
+        let legacy: SavedPanelPosition = serde_json::from_str(r#"{"x":240,"y":180}"#).unwrap();
+        assert_eq!(legacy, SavedPanelPosition::legacy(240, 180));
+        assert_eq!(
+            legacy.resolve_phys_origin((0, 0, 1920, 1080), 144),
+            (240, 180)
+        );
+
+        // Secondary monitor to the left with negative coordinates at 150% DPI (144).
+        let work_left_150 = (-1920, -200, 0, 880);
+        let anchor = SavedPanelPosition::from_work_area(
+            -1620, // +300px = +200 DIP from work.left
+            -50,   // +150px = +100 DIP from work.top
+            work_left_150,
+            144,
+            Some(r"display:\\.\DISPLAY2".to_string()),
+        );
+        assert_eq!(anchor.anchor_x_dip, Some(200));
+        assert_eq!(anchor.anchor_y_dip, Some(100));
+        assert_eq!(anchor.anchor_dpi, Some(144));
+        assert_eq!(anchor.resolve_phys_origin(work_left_150, 144), (-1620, -50));
+        // Same monitor switched to 100% DPI (96) preserves logical DIP offsets!
+        assert_eq!(anchor.resolve_phys_origin(work_left_150, 96), (-1720, -100));
+        // Switched to 200% DPI (192) doubles logical DIP offsets!
+        assert_eq!(anchor.resolve_phys_origin(work_left_150, 192), (-1520, 0));
     }
 
     #[test]

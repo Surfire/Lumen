@@ -99,90 +99,89 @@ function Get-UiaAvailability {
     }
 }
 
-function Invoke-WinRtOcrOnPpm {
-    param(
-        [string]$PpmPath,
-        [double[]]$RoiNorm
-    )
-    # Minimal WinRT OCR bridge via System.Drawing BMP conversion on Windows 10/11.
-    $bytes = [System.IO.File]::ReadAllBytes($PpmPath)
-    if ($bytes.Length -lt 11) { return @() }
-    $idx = 2
-    $tokens = New-Object System.Collections.Generic.List[string]
-    while ($tokens.Count -lt 3 -and $idx -lt $bytes.Length) {
-        while ($idx -lt $bytes.Length -and ($bytes[$idx] -eq 32 -or $bytes[$idx] -eq 9 -or $bytes[$idx] -eq 10 -or $bytes[$idx] -eq 13)) { $idx++ }
-        if ($idx -lt $bytes.Length -and $bytes[$idx] -eq 35) {
-            while ($idx -lt $bytes.Length -and $bytes[$idx] -ne 10 -and $bytes[$idx] -ne 13) { $idx++ }
-            continue
-        }
-        $start = $idx
-        while ($idx -lt $bytes.Length -and $bytes[$idx] -ne 32 -and $bytes[$idx] -ne 9 -and $bytes[$idx] -ne 10 -and $bytes[$idx] -ne 13 -and $bytes[$idx] -ne 35) { $idx++ }
-        if ($idx -gt $start) {
-            $tokens.Add([System.Text.Encoding]::ASCII.GetString($bytes, $start, $idx - $start))
-        }
+function Initialize-WinRtOcrEngines {
+    Add-Type -AssemblyName System.Runtime.WindowsRuntime -ErrorAction Stop
+    $null = [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]
+    $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType = WindowsRuntime]
+    $null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics.Imaging, ContentType = WindowsRuntime]
+    $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
+    $null = [Windows.Globalization.Language, Windows.Globalization, ContentType = WindowsRuntime]
+
+    $engines = @()
+    foreach ($tag in @("en-US", "zh-Hans-CN", "zh-Hans")) {
+        try {
+            $lang = New-Object Windows.Globalization.Language($tag)
+            $eng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang)
+            if ($null -ne $eng) {
+                $existingTags = @($engines | ForEach-Object { $_.Tag })
+                if ($existingTags -notcontains $eng.RecognizerLanguage.LanguageTag) {
+                    $engines += [pscustomobject]@{
+                        Tag = [string]$eng.RecognizerLanguage.LanguageTag
+                        Engine = $eng
+                    }
+                }
+            }
+        } catch { }
     }
-    if ($tokens.Count -ne 3) { return @() }
-    $w = [int]$tokens[0]
-    $h = [int]$tokens[1]
-    if ($idx -lt $bytes.Length) { $idx++ }
-
-    $x0 = [math]::Max(0, [math]::Min($w - 1, [int]($RoiNorm[0] * $w)))
-    $y0 = [math]::Max(0, [math]::Min($h - 1, [int]($RoiNorm[1] * $h)))
-    $x1 = [math]::Max($x0 + 1, [math]::Min($w, [int](($RoiNorm[0] + $RoiNorm[2]) * $w)))
-    $y1 = [math]::Max($y0 + 1, [math]::Min($h, [int](($RoiNorm[1] + $RoiNorm[3]) * $h)))
-    $cw = $x1 - $x0
-    $ch = $y1 - $y0
-
-    $bmp = New-Object System.Drawing.Bitmap($cw, $ch, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
-    $tmpPng = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), ("lumen_ocr_" + [guid]::NewGuid().ToString("N") + ".png"))
-    try {
-        for ($y = 0; $y -lt $ch; $y++) {
-            $rowBase = $idx + (($y0 + $y) * $w + $x0) * 3
-            for ($x = 0; $x -lt $cw; $x++) {
-                $p = $rowBase + $x * 3
-                $bmp.SetPixel($x, $y, [System.Drawing.Color]::FromArgb($bytes[$p], $bytes[$p + 1], $bytes[$p + 2]))
+    if ($engines.Count -eq 0) {
+        $fallback = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+        if ($null -ne $fallback) {
+            $engines += [pscustomobject]@{
+                Tag = [string]$fallback.RecognizerLanguage.LanguageTag
+                Engine = $fallback
             }
         }
-        $bmp.Save($tmpPng, [System.Drawing.Imaging.ImageFormat]::Png)
+    }
+    return $engines
+}
 
-        $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
-            $_.Name -eq "AsTask" -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq "IAsyncOperation`1"
-        })[0]
-        function Await-WinRt($op, $resultType) {
-            $task = $asTaskGeneric.MakeGenericMethod($resultType).Invoke($null, @($op))
-            $task.Wait() | Out-Null
-            return $task.Result
-        }
+function Invoke-WinRtOcrOnPng {
+    param(
+        [string]$PngPath,
+        [array]$Engines
+    )
+    if (-not (Test-Path $PngPath) -or $Engines.Count -eq 0) { return @() }
+    $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+        $_.Name -eq "AsTask" -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq "IAsyncOperation`1"
+    })[0]
+    function Await-WinRt($op, $resultType) {
+        $task = $asTaskGeneric.MakeGenericMethod($resultType).Invoke($null, @($op))
+        $task.Wait() | Out-Null
+        return $task.Result
+    }
 
-        $null = [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]
-        $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType = WindowsRuntime]
-        $null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics.Imaging, ContentType = WindowsRuntime]
-        $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
-
-        $file = Await-WinRt ([Windows.Storage.StorageFile]::GetFileFromPathAsync($tmpPng)) ([Windows.Storage.StorageFile])
+    $stream = $null
+    try {
+        $file = Await-WinRt ([Windows.Storage.StorageFile]::GetFileFromPathAsync($PngPath)) ([Windows.Storage.StorageFile])
         $stream = Await-WinRt ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
         $decoder = Await-WinRt ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
         $softBmp = Await-WinRt ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
-        $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
-        if ($null -eq $engine) { return @() }
-        $ocrResult = Await-WinRt ($engine.RecognizeAsync($softBmp)) ([Windows.Media.Ocr.OcrResult])
+        $ch = [double]$softBmp.PixelHeight
 
+        $seen = @{}
         $lines = @()
-        foreach ($ln in $ocrResult.Lines) {
-            $topY = 0.5
-            if ($ln.Words.Count -gt 0 -and $ch -gt 0) {
-                $topY = [math]::Round(($ln.Words[0].BoundingRect.Y / $ch), 4)
-            }
-            $lines += [ordered]@{
-                text = [string]$ln.Text
-                confidence = 1.0
-                bbox = @(0.0, $topY, 1.0, 0.05)
+        foreach ($entry in $Engines) {
+            $ocrResult = Await-WinRt ($entry.Engine.RecognizeAsync($softBmp)) ([Windows.Media.Ocr.OcrResult])
+            foreach ($ln in $ocrResult.Lines) {
+                $txt = [string]$ln.Text
+                $norm = $txt.Trim().ToLowerInvariant()
+                if (-not $norm -or $seen.ContainsKey($norm)) { continue }
+                $seen[$norm] = $true
+                $topY = 0.5
+                if ($ln.Words.Count -gt 0 -and $ch -gt 0) {
+                    $topY = [math]::Round(($ln.Words[0].BoundingRect.Y / $ch), 4)
+                }
+                $lines += [ordered]@{
+                    text = $txt
+                    confidence = 1.0
+                    bbox = @(0.0, $topY, 1.0, 0.05)
+                    lang = $entry.Tag
+                }
             }
         }
         return $lines
     } finally {
-        $bmp.Dispose()
-        if (Test-Path $tmpPng) { Remove-Item -Path $tmpPng -Force -ErrorAction SilentlyContinue }
+        if ($null -ne $stream) { $stream.Dispose() }
     }
 }
 
@@ -281,6 +280,14 @@ if ($Action -eq "record-and-drive") {
     )
 
     $useOcr = ($OcrMode -eq "ocr" -or $OcrMode -eq "both")
+    $ocrEngines = @()
+    if ($useOcr) {
+        try {
+            $ocrEngines = Initialize-WinRtOcrEngines
+        } catch {
+            $ocrEngines = @()
+        }
+    }
     $framesMeta = @()
     $eventsOutList = @()
 
@@ -288,16 +295,17 @@ if ($Action -eq "record-and-drive") {
         $postObs = @()
         foreach ($fr in $tr.Frames) {
             $ocrLines = $null
-            if ($useOcr -and $fr.Phase -eq "results") {
+            if ($useOcr -and $fr.Phase -eq "results" -and $fr.CropPngFilename) {
                 try {
-                    $fullPpm = Join-Path $FramesDir $fr.Filename
-                    $ocrLines = Invoke-WinRtOcrOnPpm -PpmPath $fullPpm -RoiNorm $roiParts
+                    $pngPath = Join-Path $FramesDir $fr.CropPngFilename
+                    $ocrLines = Invoke-WinRtOcrOnPng -PngPath $pngPath -Engines $ocrEngines
                 } catch {
                     $ocrLines = @()
                 }
             }
             $metaItem = [ordered]@{
                 filename = $fr.Filename
+                crop_png = $fr.CropPngFilename
                 pts_ms = $fr.PtsMs
                 trial_index = $fr.TrialIndex
                 phase = $fr.Phase

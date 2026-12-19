@@ -254,6 +254,9 @@ def run_win_benchmark(
     cooldown_seconds: float = 10.0,
     ocr_mode: str = "both",
     roi_norm: tuple[float, float, float, float] | None = None,
+    settle_ms: int = 450,
+    capture_ms: int = 900,
+    cooldown_ms: int = 400,
 ) -> dict[str, Any]:
     """Run Windows preflight dry-run or full black-box SendInput + BitBlt benchmark."""
     profile = get_win_tool_profile(launcher_id)
@@ -336,6 +339,9 @@ def run_win_benchmark(
             "-DismissMode", effective_dismiss,
             "-Roi", roi_str,
             "-Fps", str(fps),
+            "-SettleMs", str(settle_ms),
+            "-CaptureMs", str(capture_ms),
+            "-CooldownMs", str(cooldown_ms),
             "-OcrMode", ocr_mode,
         ],
         timeout=max(600, len(queries_doc.get("schedule", [])) * 10),

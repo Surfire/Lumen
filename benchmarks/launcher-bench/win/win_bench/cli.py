@@ -69,6 +69,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--cooldown-seconds", type=float, default=10.0, help="Settle seconds before Private WS snapshot")
     p_run.add_argument("--ocr-mode", choices=("ocr", "uia", "both", "none"), default="both", help="Top-5 verification backend")
     p_run.add_argument("--roi", type=str, default=None, help="Normalized ROI override: x,y,w,h")
+    p_run.add_argument("--settle-ms", type=int, default=450, help="Hotkey wake settle/poll window ms (default: 450)")
+    p_run.add_argument("--capture-ms", type=int, default=900, help="Post-keystroke capture window ms (default: 900)")
+    p_run.add_argument("--cooldown-ms", type=int, default=400, help="Cooldown ms between trials (default: 400)")
 
     # compare
     p_cmp = sub.add_parser("compare", help="Build Windows Markdown report and dark/light Surfire SVGs")
@@ -121,6 +124,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             cooldown_seconds=ns.cooldown_seconds,
             ocr_mode=ns.ocr_mode,
             roi_norm=_parse_roi(ns.roi),
+            settle_ms=ns.settle_ms,
+            capture_ms=ns.capture_ms,
+            cooldown_ms=ns.cooldown_ms,
         )
     elif ns.command == "compare":
         out = compare_win_results(

@@ -6,6 +6,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -377,6 +378,18 @@ namespace LumenBenchWin
             Dispatch(new INPUT[] { MakeVkInput(VK_ESCAPE, false), MakeVkInput(VK_ESCAPE, true) });
         }
 
+        public static void SendSelectAllAndBackspace()
+        {
+            Dispatch(new INPUT[] {
+                MakeVkInput(VK_CONTROL, false),
+                MakeVkInput((ushort)'A', false),
+                MakeVkInput((ushort)'A', true),
+                MakeVkInput(VK_CONTROL, true),
+                MakeVkInput(VK_BACK, false),
+                MakeVkInput(VK_BACK, true)
+            });
+        }
+
         public static void TypeUnicode(string text, int charDelayMs)
         {
             if (string.IsNullOrEmpty(text))
@@ -574,6 +587,52 @@ namespace LumenBenchWin
                 fs.Write(rgb, 0, rgb.Length);
             }
         }
+
+        public static void SaveCroppedPng(string path, byte[] rgb, int width, int height, double rx, double ry, double rw, double rh)
+        {
+            int cropW;
+            int cropH;
+            byte[] crop = CropRgb(rgb, width, height, rx, ry, rw, rh, out cropW, out cropH);
+            using (Bitmap bmp = new Bitmap(cropW, cropH, PixelFormat.Format24bppRgb))
+            {
+                Rectangle rect = new Rectangle(0, 0, cropW, cropH);
+                BitmapData data = bmp.LockBits(rect, ImageLockMode.WriteOnly, PixelFormat.Format24bppRgb);
+                try
+                {
+                    int dstStride = data.Stride;
+                    byte[] bgrRow = new byte[cropW * 3];
+                    for (int y = 0; y < cropH; y++)
+                    {
+                        int srcRow = y * cropW * 3;
+                        for (int x = 0; x < cropW; x++)
+                        {
+                            int s = srcRow + x * 3;
+                            int d = x * 3;
+                            bgrRow[d] = crop[s + 2];
+                            bgrRow[d + 1] = crop[s + 1];
+                            bgrRow[d + 2] = crop[s];
+                        }
+                        IntPtr dstPtr = new IntPtr(data.Scan0.ToInt64() + (long)y * dstStride);
+                        Marshal.Copy(bgrRow, 0, dstPtr, bgrRow.Length);
+                    }
+                }
+                finally
+                {
+                    bmp.UnlockBits(data);
+                }
+                bmp.Save(path, ImageFormat.Png);
+            }
+        }
+    }
+
+    internal sealed class PendingFrame
+    {
+        public string Filename;
+        public string CropPngFilename;
+        public double PtsMs;
+        public int TrialIndex;
+        public string Phase;
+        public byte[] FullRgb;
     }
 
     public sealed class TrialInput
@@ -590,6 +649,7 @@ namespace LumenBenchWin
     public sealed class FrameRecord
     {
         public string Filename { get; set; }
+        public string CropPngFilename { get; set; }
         public double PtsMs { get; set; }
         public int TrialIndex { get; set; }
         public string Phase { get; set; }
@@ -687,19 +747,20 @@ namespace LumenBenchWin
 
                     int cropW;
                     int cropH;
+                    List<PendingFrame> pending = new List<PendingFrame>();
 
-                    // 1. Capture pre-hotkey baseline frame.
+                    // 1. Capture pre-hotkey baseline frame (buffered in RAM to eliminate disk I/O jitter).
                     double tBase = clock.Elapsed.TotalMilliseconds;
                     byte[] baseFull = ScreenCapture.CaptureScreenRgb24(width, height);
                     byte[] baseRoi = ScreenCapture.CropRgb(baseFull, width, height, roiX, roiY, roiW, roiH, out cropW, out cropH);
-                    string baseName = string.Format("frame_{0:D6}.ppm", frameSeq++);
-                    ScreenCapture.SavePpm(Path.Combine(framesDir, baseName), width, height, baseFull);
-                    FrameRecord baseFrame = new FrameRecord();
-                    baseFrame.Filename = baseName;
-                    baseFrame.PtsMs = Math.Round(tBase, 2);
-                    baseFrame.TrialIndex = item.TrialIndex;
-                    baseFrame.Phase = "baseline";
-                    rec.Frames.Add(baseFrame);
+                    PendingFrame basePending = new PendingFrame();
+                    basePending.Filename = string.Format("frame_{0:D6}.ppm", frameSeq++);
+                    basePending.CropPngFilename = null;
+                    basePending.PtsMs = Math.Round(tBase, 2);
+                    basePending.TrialIndex = item.TrialIndex;
+                    basePending.Phase = "baseline";
+                    basePending.FullRgb = baseFull;
+                    pending.Add(basePending);
 
                     // 2. Inject global hotkey (T0) and poll for visible wake frame (T1).
                     rec.T0HotkeyMs = Math.Round(clock.Elapsed.TotalMilliseconds, 2);
@@ -715,19 +776,24 @@ namespace LumenBenchWin
                         if (!wakeCaptured && ScreenCapture.MeanAbsDiff(curRoi, baseRoi) >= wakeDiffThreshold)
                         {
                             wakeCaptured = true;
-                            string wakeName = string.Format("frame_{0:D6}.ppm", frameSeq++);
-                            ScreenCapture.SavePpm(Path.Combine(framesDir, wakeName), width, height, curFull);
-                            FrameRecord wakeFrame = new FrameRecord();
-                            wakeFrame.Filename = wakeName;
-                            wakeFrame.PtsMs = Math.Round(tNow, 2);
-                            wakeFrame.TrialIndex = item.TrialIndex;
-                            wakeFrame.Phase = "wake";
-                            rec.Frames.Add(wakeFrame);
+                            PendingFrame wakePending = new PendingFrame();
+                            wakePending.Filename = string.Format("frame_{0:D6}.ppm", frameSeq++);
+                            wakePending.CropPngFilename = null;
+                            wakePending.PtsMs = Math.Round(tNow, 2);
+                            wakePending.TrialIndex = item.TrialIndex;
+                            wakePending.Phase = "wake";
+                            wakePending.FullRgb = curFull;
+                            pending.Add(wakePending);
                         }
                         Thread.Sleep(pollIntervalMs);
                     }
 
-                    // 3. Type optional prefix and query string; mark T2.
+                    // 3. Clear stale query on toggle-hotkey apps (e.g. Everything), type prefix + query; mark T2.
+                    if (string.Equals(dismissMode, "hotkey", StringComparison.OrdinalIgnoreCase))
+                    {
+                        InputInjector.SendSelectAllAndBackspace();
+                        Thread.Sleep(25);
+                    }
                     if (!string.IsNullOrEmpty(prefix))
                     {
                         InputInjector.TypeUnicode(prefix, charDelayMs);
@@ -736,7 +802,7 @@ namespace LumenBenchWin
                     InputInjector.TypeUnicode(item.Query, charDelayMs);
                     rec.T2LastKeyMs = Math.Round(clock.Elapsed.TotalMilliseconds, 2);
 
-                    // 4. Poll post-keystroke frames for result list updates up to captureMs.
+                    // 4. Poll post-keystroke frames for result list updates up to captureMs (buffered in RAM).
                     byte[] lastSavedRoi = null;
                     double capDeadline = rec.T2LastKeyMs + Math.Max(200, captureMs);
                     while (clock.Elapsed.TotalMilliseconds < capDeadline)
@@ -748,13 +814,14 @@ namespace LumenBenchWin
                         {
                             lastSavedRoi = curRoi;
                             string resName = string.Format("frame_{0:D6}.ppm", frameSeq++);
-                            ScreenCapture.SavePpm(Path.Combine(framesDir, resName), width, height, curFull);
-                            FrameRecord resFrame = new FrameRecord();
-                            resFrame.Filename = resName;
-                            resFrame.PtsMs = Math.Round(tNow, 2);
-                            resFrame.TrialIndex = item.TrialIndex;
-                            resFrame.Phase = "results";
-                            rec.Frames.Add(resFrame);
+                            PendingFrame resPending = new PendingFrame();
+                            resPending.Filename = resName;
+                            resPending.CropPngFilename = Path.ChangeExtension(resName, ".png");
+                            resPending.PtsMs = Math.Round(tNow, 2);
+                            resPending.TrialIndex = item.TrialIndex;
+                            resPending.Phase = "results";
+                            resPending.FullRgb = curFull;
+                            pending.Add(resPending);
                         }
                         Thread.Sleep(pollIntervalMs);
                     }
@@ -772,7 +839,38 @@ namespace LumenBenchWin
                         InputInjector.SendEscape();
                     }
 
-                    Thread.Sleep(Math.Max(100, cooldownMs));
+                    // 6. Flush buffered frames to disk AFTER dismiss so zero disk I/O disturbs timing.
+                    double flushStart = clock.Elapsed.TotalMilliseconds;
+                    for (int p = 0; p < pending.Count; p++)
+                    {
+                        PendingFrame pf = pending[p];
+                        ScreenCapture.SavePpm(Path.Combine(framesDir, pf.Filename), width, height, pf.FullRgb);
+                        if (pf.CropPngFilename != null)
+                        {
+                            ScreenCapture.SaveCroppedPng(
+                                Path.Combine(framesDir, pf.CropPngFilename),
+                                pf.FullRgb,
+                                width,
+                                height,
+                                roiX,
+                                roiY,
+                                roiW,
+                                roiH);
+                        }
+                        FrameRecord fr = new FrameRecord();
+                        fr.Filename = pf.Filename;
+                        fr.CropPngFilename = pf.CropPngFilename;
+                        fr.PtsMs = pf.PtsMs;
+                        fr.TrialIndex = pf.TrialIndex;
+                        fr.Phase = pf.Phase;
+                        rec.Frames.Add(fr);
+                        pf.FullRgb = null;
+                    }
+                    pending.Clear();
+
+                    int flushedMs = (int)(clock.Elapsed.TotalMilliseconds - flushStart);
+                    int remainingCooldown = Math.Max(100, cooldownMs - flushedMs);
+                    Thread.Sleep(remainingCooldown);
                     records.Add(rec);
                 }
             }

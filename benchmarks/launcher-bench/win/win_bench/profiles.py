@@ -111,6 +111,7 @@ WIN_TOOL_PROFILES: dict[str, WinToolProfile] = {
         license="Proprietary (Freeware)",
         reference_only=True,
         exe_paths=(
+            r"%USERPROFILE%\scoop\apps\everything\current\everything.exe",
             r"C:\Program Files\Everything\Everything.exe",
             r"C:\Program Files\Everything 1.5a\Everything64.exe",
             r"C:\Program Files\Everything 1.5a\Everything.exe",

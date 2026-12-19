@@ -26,6 +26,17 @@ pub struct ScopeBreadcrumb {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum UiToHost {
     Ready,
+    WakeMetric {
+        wake_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_ready_us: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        first_results_us: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        first_frame_proxy_us: Option<u32>,
+        #[serde(default)]
+        result_count: usize,
+    },
     QueryChanged {
         query: String,
         #[serde(default)]
@@ -509,6 +520,8 @@ pub enum HostToUi {
         search_diagnostic: Option<SearchDiagnostic>,
         #[serde(default)]
         keybindings: Vec<lumen_domain::keybindings::ResolvedKeybinding>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wake_id: Option<u64>,
     },
     /// Lightweight hot-path search results update avoiding cloning `captured_context`,
     /// `pinned_snippets`, and static shell chrome on every keystroke.
@@ -1817,6 +1830,7 @@ mod tests {
             force_query_sync: false,
             search_diagnostic: None,
             keybindings: Vec::new(),
+            wake_id: None,
         };
 
         let preview_states = vec![
@@ -2489,6 +2503,7 @@ mod tests {
         fn ui_to_host_wire_type(msg: &UiToHost) -> &'static str {
             match msg {
                 UiToHost::Ready => "ready",
+                UiToHost::WakeMetric { .. } => "wake_metric",
                 UiToHost::QueryChanged { .. } => "query_changed",
                 UiToHost::MoveSelection { .. } => "move_selection",
                 UiToHost::Activate { .. } => "activate",
@@ -2647,6 +2662,13 @@ mod tests {
         // Cross-check serde wire tags against the exhaustive matchers & protocol.d.ts.
         let sample_ui = [
             UiToHost::Ready,
+            UiToHost::WakeMetric {
+                wake_id: 7,
+                input_ready_us: Some(1_250),
+                first_results_us: Some(980),
+                first_frame_proxy_us: Some(16_400),
+                result_count: 5,
+            },
             UiToHost::SetHotKey {
                 modifiers: 1,
                 vk: 0x20,

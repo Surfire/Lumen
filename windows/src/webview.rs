@@ -638,6 +638,130 @@ pub const SUSPEND_RETRY_DELAY_MS: u32 = 3_000;
 /// Maximum bounded `TrySuspend` attempts before falling back to one-shot working-set trim.
 pub const MAX_SUSPEND_RETRIES: u8 = 3;
 
+/// Delay after background (`--background` / `--hidden`) launch before attempting idle prewarm.
+pub const PREWARM_INITIAL_DELAY_MS: u32 = 10_000;
+
+/// Retry interval when background prewarm is deferred because the user is actively interacting.
+pub const PREWARM_RETRY_DELAY_MS: u32 = 5_000;
+
+/// Minimum user input idle duration (`GetLastInputInfo`) required before background prewarm starts.
+pub const PREWARM_USER_IDLE_MS: u32 = 2_000;
+
+/// Maximum bounded prewarm scheduling attempts while waiting for user idle.
+pub const PREWARM_MAX_ATTEMPTS: u8 = 3;
+
+/// Single hot-residency grace window after a hidden prewarm completes without being shown.
+/// After this window expires, the existing `IDLE_SUSPEND_TIMER_ID` suspend path takes over.
+pub const PREWARM_HOT_RESIDENCY_MS: u32 = 60_000;
+
+/// Fixed capacity for in-memory wake latency telemetry samples (zero PII, zero disk I/O).
+pub const WAKE_TELEMETRY_CAPACITY: usize = 128;
+
+/// How the WebView2 surface was prepared prior to a user wake request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WakeStartMode {
+    Cold,
+    Prewarmed,
+    Warm,
+    Resumed,
+}
+
+impl WakeStartMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cold => "cold",
+            Self::Prewarmed => "prewarmed",
+            Self::Warm => "warm",
+            Self::Resumed => "resumed",
+        }
+    }
+}
+
+/// Which launcher entry mode was requested by the wake trigger.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WakeTriggerKind {
+    Search,
+    Clipboard,
+}
+
+impl WakeTriggerKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Search => "search",
+            Self::Clipboard => "clipboard",
+        }
+    }
+}
+
+/// Background idle-prewarm lifecycle tracked inside [`WebViewIdleLifecycle`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrewarmStatus {
+    NotStarted,
+    Scheduled {
+        attempt: u8,
+    },
+    InFlight {
+        generation: u64,
+        promoted: bool,
+        wake_kind: WakeTriggerKind,
+        is_prewarm: bool,
+    },
+    CompletedHidden,
+    SkippedLowMemory,
+    Failed,
+    Cancelled,
+}
+
+/// Action returned when the one-shot background prewarm timer fires.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrewarmTimerAction {
+    Start { generation: u64 },
+    Reschedule { delay_ms: u32 },
+    Cancel,
+    Noop,
+}
+
+/// Action returned when a hotkey or tray wake requests the main launcher window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WakeInitAction {
+    AlreadyReady,
+    PromoteInFlight {
+        generation: u64,
+        wake_kind: WakeTriggerKind,
+    },
+    CancelPendingShow,
+    StartForegroundAsync {
+        generation: u64,
+        cancel_prewarm_timer: bool,
+    },
+}
+
+/// Action returned when staged async environment/controller creation settles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AsyncInitCompletion {
+    Discard,
+    PrewarmFailedSilent,
+    HiddenReadyHotResidency {
+        timer_ms: u32,
+    },
+    HiddenReadyLowMemory,
+    ShowReady {
+        wake_kind: WakeTriggerKind,
+    },
+    ShowFailed {
+        wake_kind: WakeTriggerKind,
+        allow_controlled_retry: bool,
+    },
+}
+
+/// Side effects requested when Windows signals a low-memory resource notification.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LowMemoryPlan {
+    pub cancel_prewarm_timer: bool,
+    pub set_low_memory: bool,
+    pub trigger_suspend_now: bool,
+}
+
 /// Snapshot of live window visibility and WebView2 residency across all Lumen desktop hosts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WindowsVisibilitySnapshot {
@@ -710,6 +834,12 @@ pub struct WebViewIdleLifecycle {
     state: MainWebViewIdleState,
     main_state_dirty: bool,
     aux_only_trimmed: bool,
+    prewarm: PrewarmStatus,
+    init_generation: u64,
+    has_ever_shown: bool,
+    prewarm_hot_residency: bool,
+    main_dom_ready: bool,
+    fg_retry_used: bool,
 }
 
 impl Default for WebViewIdleLifecycle {
@@ -724,6 +854,12 @@ impl WebViewIdleLifecycle {
             state: MainWebViewIdleState::HiddenWarm,
             main_state_dirty: false,
             aux_only_trimmed: false,
+            prewarm: PrewarmStatus::NotStarted,
+            init_generation: 0,
+            has_ever_shown: false,
+            prewarm_hot_residency: false,
+            main_dom_ready: false,
+            fg_retry_used: false,
         }
     }
 
@@ -735,12 +871,314 @@ impl WebViewIdleLifecycle {
         self.main_state_dirty
     }
 
+    pub const fn prewarm_status(&self) -> PrewarmStatus {
+        self.prewarm
+    }
+
+    pub const fn is_main_dom_ready(&self) -> bool {
+        self.main_dom_ready
+    }
+
+    pub const fn prewarm_hot_residency_active(&self) -> bool {
+        self.prewarm_hot_residency
+    }
+
+    pub const fn has_promoted_init(&self) -> bool {
+        matches!(self.prewarm, PrewarmStatus::InFlight { promoted: true, .. })
+    }
+
+    pub const fn matches_inflight_generation(&self, generation: u64) -> bool {
+        matches!(
+            self.prewarm,
+            PrewarmStatus::InFlight { generation: cur, .. } if cur == generation
+        )
+    }
+
+    pub fn on_main_dom_ready(&mut self) {
+        self.main_dom_ready = true;
+    }
+
+    fn next_init_generation(&mut self) -> u64 {
+        self.init_generation = self.init_generation.wrapping_add(1).max(1);
+        self.init_generation
+    }
+
+    /// Schedules a single delayed idle prewarm strictly for background (`--hidden` / `--background`)
+    /// launches when no window is visible and the system is not under low-memory pressure.
+    pub fn schedule_prewarm(
+        &mut self,
+        start_hidden: bool,
+        snap: WindowsVisibilitySnapshot,
+        low_memory: bool,
+    ) -> Option<u32> {
+        if !start_hidden || snap.main_exists || snap.any_visible() {
+            return None;
+        }
+        if low_memory {
+            self.prewarm = PrewarmStatus::SkippedLowMemory;
+            return None;
+        }
+        if self.prewarm != PrewarmStatus::NotStarted {
+            return None;
+        }
+        self.prewarm = PrewarmStatus::Scheduled { attempt: 1 };
+        Some(PREWARM_INITIAL_DELAY_MS)
+    }
+
+    /// Evaluates the one-shot prewarm timer against user idle duration, visibility, low memory,
+    /// and shutdown state. Never initiates synchronous WebView2 creation.
+    pub fn on_prewarm_timer(
+        &mut self,
+        snap: WindowsVisibilitySnapshot,
+        user_idle_ms: u32,
+        low_memory: bool,
+        shutting_down: bool,
+    ) -> PrewarmTimerAction {
+        if shutting_down {
+            if matches!(
+                self.prewarm,
+                PrewarmStatus::Scheduled { .. } | PrewarmStatus::InFlight { .. }
+            ) {
+                self.prewarm = PrewarmStatus::Cancelled;
+            }
+            return PrewarmTimerAction::Cancel;
+        }
+        let PrewarmStatus::Scheduled { attempt } = self.prewarm else {
+            return PrewarmTimerAction::Noop;
+        };
+        if snap.main_exists || snap.any_visible() {
+            self.prewarm = PrewarmStatus::Cancelled;
+            return PrewarmTimerAction::Cancel;
+        }
+        if low_memory {
+            self.prewarm = PrewarmStatus::SkippedLowMemory;
+            return PrewarmTimerAction::Cancel;
+        }
+        if user_idle_ms < PREWARM_USER_IDLE_MS {
+            if attempt < PREWARM_MAX_ATTEMPTS {
+                self.prewarm = PrewarmStatus::Scheduled {
+                    attempt: attempt.saturating_add(1),
+                };
+                return PrewarmTimerAction::Reschedule {
+                    delay_ms: PREWARM_RETRY_DELAY_MS,
+                };
+            }
+            self.prewarm = PrewarmStatus::Cancelled;
+            return PrewarmTimerAction::Cancel;
+        }
+        let generation = self.next_init_generation();
+        self.prewarm = PrewarmStatus::InFlight {
+            generation,
+            promoted: false,
+            wake_kind: WakeTriggerKind::Search,
+            is_prewarm: true,
+        };
+        PrewarmTimerAction::Start { generation }
+    }
+
+    /// Coordinates a user wake request against any scheduled or in-flight async initialization.
+    /// Reuses an in-flight prewarm (promoting it to foreground), cancels pending show on duplicate
+    /// same-kind hotkey presses, and never permits duplicate controller creation.
+    pub fn on_wake_requested(
+        &mut self,
+        main_exists: bool,
+        wake_kind: WakeTriggerKind,
+    ) -> WakeInitAction {
+        if main_exists {
+            return WakeInitAction::AlreadyReady;
+        }
+        match self.prewarm {
+            PrewarmStatus::InFlight {
+                generation,
+                promoted,
+                wake_kind: current_kind,
+                is_prewarm,
+            } => {
+                if promoted && current_kind == wake_kind {
+                    self.prewarm = PrewarmStatus::InFlight {
+                        generation,
+                        promoted: false,
+                        wake_kind: current_kind,
+                        is_prewarm,
+                    };
+                    WakeInitAction::CancelPendingShow
+                } else {
+                    self.prewarm = PrewarmStatus::InFlight {
+                        generation,
+                        promoted: true,
+                        wake_kind,
+                        is_prewarm,
+                    };
+                    WakeInitAction::PromoteInFlight {
+                        generation,
+                        wake_kind,
+                    }
+                }
+            }
+            PrewarmStatus::Scheduled { .. } => {
+                let generation = self.next_init_generation();
+                self.fg_retry_used = true;
+                self.prewarm = PrewarmStatus::InFlight {
+                    generation,
+                    promoted: true,
+                    wake_kind,
+                    is_prewarm: false,
+                };
+                WakeInitAction::StartForegroundAsync {
+                    generation,
+                    cancel_prewarm_timer: true,
+                }
+            }
+            PrewarmStatus::NotStarted
+            | PrewarmStatus::CompletedHidden
+            | PrewarmStatus::SkippedLowMemory
+            | PrewarmStatus::Failed
+            | PrewarmStatus::Cancelled => {
+                let generation = self.next_init_generation();
+                self.fg_retry_used = true;
+                self.prewarm = PrewarmStatus::InFlight {
+                    generation,
+                    promoted: true,
+                    wake_kind,
+                    is_prewarm: false,
+                };
+                WakeInitAction::StartForegroundAsync {
+                    generation,
+                    cancel_prewarm_timer: false,
+                }
+            }
+        }
+    }
+
+    /// Handles completion of staged async environment/controller creation, discarding stale
+    /// generations or callbacks arriving after shutdown.
+    pub fn on_async_init_finished(
+        &mut self,
+        generation: u64,
+        succeeded: bool,
+        shutting_down: bool,
+        low_memory: bool,
+    ) -> AsyncInitCompletion {
+        if shutting_down {
+            self.prewarm = PrewarmStatus::Cancelled;
+            return AsyncInitCompletion::Discard;
+        }
+        let PrewarmStatus::InFlight {
+            generation: cur_gen,
+            promoted,
+            wake_kind,
+            is_prewarm,
+        } = self.prewarm
+        else {
+            return AsyncInitCompletion::Discard;
+        };
+        if cur_gen != generation {
+            return AsyncInitCompletion::Discard;
+        }
+        if !succeeded {
+            self.prewarm = PrewarmStatus::Failed;
+            self.main_dom_ready = false;
+            if !promoted {
+                self.fg_retry_used = false;
+                return AsyncInitCompletion::PrewarmFailedSilent;
+            }
+            let allow_controlled_retry = is_prewarm && !self.fg_retry_used;
+            if allow_controlled_retry {
+                self.fg_retry_used = true;
+            }
+            return AsyncInitCompletion::ShowFailed {
+                wake_kind,
+                allow_controlled_retry,
+            };
+        }
+
+        self.fg_retry_used = false;
+        self.prewarm = PrewarmStatus::CompletedHidden;
+        if promoted {
+            self.prewarm_hot_residency = false;
+            return AsyncInitCompletion::ShowReady { wake_kind };
+        }
+        self.main_state_dirty = true;
+        if low_memory {
+            self.prewarm_hot_residency = false;
+            AsyncInitCompletion::HiddenReadyLowMemory
+        } else {
+            self.prewarm_hot_residency = true;
+            AsyncInitCompletion::HiddenReadyHotResidency {
+                timer_ms: PREWARM_HOT_RESIDENCY_MS,
+            }
+        }
+    }
+
+    /// Reacts to a Windows low-memory notification by skipping unstarted prewarm and nudging
+    /// hidden instances directly into the existing low-memory + `TrySuspend` path.
+    pub fn on_low_memory(&mut self, snap: WindowsVisibilitySnapshot) -> LowMemoryPlan {
+        let mut cancel_prewarm_timer = false;
+        if matches!(self.prewarm, PrewarmStatus::Scheduled { .. }) {
+            self.prewarm = PrewarmStatus::SkippedLowMemory;
+            cancel_prewarm_timer = true;
+        }
+        if !snap.main_visible && snap.main_exists {
+            self.prewarm_hot_residency = false;
+            let trigger_suspend_now = matches!(self.state, MainWebViewIdleState::HiddenWarm);
+            let set_low_memory = !matches!(self.state, MainWebViewIdleState::Suspended { .. });
+            LowMemoryPlan {
+                cancel_prewarm_timer,
+                set_low_memory,
+                trigger_suspend_now,
+            }
+        } else {
+            LowMemoryPlan {
+                cancel_prewarm_timer,
+                set_low_memory: false,
+                trigger_suspend_now: false,
+            }
+        }
+    }
+
+    /// Classifies how the main WebView2 surface is entering this wake before transitioning to `Visible`.
+    pub const fn classify_wake_start(&self, main_exists: bool) -> WakeStartMode {
+        if !main_exists {
+            if matches!(
+                self.prewarm,
+                PrewarmStatus::InFlight {
+                    is_prewarm: true,
+                    ..
+                }
+            ) {
+                WakeStartMode::Prewarmed
+            } else {
+                WakeStartMode::Cold
+            }
+        } else if matches!(
+            self.state,
+            MainWebViewIdleState::Suspending { .. }
+                | MainWebViewIdleState::Suspended { .. }
+                | MainWebViewIdleState::SuspendExhausted { .. }
+        ) {
+            WakeStartMode::Resumed
+        } else if !self.has_ever_shown && matches!(self.prewarm, PrewarmStatus::CompletedHidden) {
+            WakeStartMode::Prewarmed
+        } else {
+            WakeStartMode::Warm
+        }
+    }
+
+    /// Marks the lifecycle as shutting down so late async callbacks are discarded cleanly.
+    pub fn on_shutdown(&mut self) {
+        self.prewarm = PrewarmStatus::Cancelled;
+        self.prewarm_hot_residency = false;
+        self.main_dom_ready = false;
+    }
+
     pub fn on_main_shown(&mut self) -> WakePlan {
         let prev = self.state;
         let had_dirty_state = self.main_state_dirty;
         self.state = MainWebViewIdleState::Visible;
         self.main_state_dirty = false;
         self.aux_only_trimmed = false;
+        self.has_ever_shown = true;
+        self.prewarm_hot_residency = false;
         WakePlan {
             cancel_idle_timer: true,
             resume_main: matches!(
@@ -753,6 +1191,7 @@ impl WebViewIdleLifecycle {
     }
 
     pub fn on_main_hidden(&mut self) -> HidePlan {
+        self.prewarm_hot_residency = false;
         match self.state {
             MainWebViewIdleState::Suspended { .. }
             | MainWebViewIdleState::SuspendExhausted { .. } => HidePlan {
@@ -914,6 +1353,270 @@ impl WebViewIdleLifecycle {
     }
 }
 
+/// Completed five-stage wake timing sample containing strictly numeric durations and enums.
+/// Host stages (`hwnd_visible_us`, `host_state_us`, `host_receipt_us`) are measured solely in
+/// Rust `std::time::Instant`; UI stages (`js_input_ready_us`, `js_first_results_us`,
+/// `js_first_frame_proxy_us`) are measured solely in JS `performance.now()`. The two clock
+/// domains are never subtracted from each other.
+///
+/// Zero PII: query strings, file paths, and clipboard payloads cannot be represented here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WakeSample {
+    pub wake_id: u64,
+    pub mode: WakeStartMode,
+    pub kind: WakeTriggerKind,
+    /// T0 (hotkey/wake request) -> T1 (HWND visible via `ShowWindow`), Rust `Instant` domain.
+    pub hwnd_visible_us: Option<u32>,
+    /// T0 -> initial wake `StateUpdate` handed to WebView2 IPC, Rust `Instant` domain.
+    pub host_state_us: Option<u32>,
+    /// T0 -> async `wake_metric` receipt processed by host, Rust `Instant` domain.
+    pub host_receipt_us: Option<u32>,
+    /// UI receipt -> T2 (search input focused and ready), JS `performance.now()` domain.
+    pub js_input_ready_us: Option<u32>,
+    /// UI receipt -> T3 (initial wake results rendered to DOM), JS `performance.now()` domain.
+    pub js_first_results_us: Option<u32>,
+    /// UI receipt -> T4 (double-`requestAnimationFrame` paint proxy), JS `performance.now()` domain.
+    pub js_first_frame_proxy_us: Option<u32>,
+    /// Number of rendered rows (never their content).
+    pub result_count: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StagePercentiles {
+    pub count: usize,
+    pub p50_us: u32,
+    pub p95_us: u32,
+    pub p99_us: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WakeStatsSummary {
+    pub total_samples: usize,
+    pub hwnd_visible: StagePercentiles,
+    pub host_state: StagePercentiles,
+    pub host_receipt: StagePercentiles,
+    pub js_input_ready: StagePercentiles,
+    pub js_first_results: StagePercentiles,
+    pub js_first_frame_proxy: StagePercentiles,
+}
+
+struct PendingWake {
+    wake_id: u64,
+    mode: WakeStartMode,
+    kind: WakeTriggerKind,
+    t0: std::time::Instant,
+    hwnd_visible_us: Option<u32>,
+    host_state_us: Option<u32>,
+}
+
+fn duration_to_u32_us(d: std::time::Duration) -> u32 {
+    d.as_micros().min(u32::MAX as u128) as u32
+}
+
+fn compute_percentiles(mut values: Vec<u32>) -> StagePercentiles {
+    if values.is_empty() {
+        return StagePercentiles::default();
+    }
+    values.sort_unstable();
+    let n = values.len();
+    let pick = |num: usize, den: usize| -> u32 {
+        let idx = (n * num).div_ceil(den).saturating_sub(1).min(n - 1);
+        values[idx]
+    };
+    StagePercentiles {
+        count: n,
+        p50_us: pick(50, 100),
+        p95_us: pick(95, 100),
+        p99_us: pick(99, 100),
+    }
+}
+
+/// Fixed-capacity ring buffer aggregating wake telemetry across `cold / prewarmed / warm / resumed`
+/// and `search / clipboard` without allocating unbounded history or performing disk/network I/O.
+pub struct WakeTelemetry {
+    next_id: u64,
+    pending: Option<PendingWake>,
+    samples: std::collections::VecDeque<WakeSample>,
+    capacity: usize,
+}
+
+impl Default for WakeTelemetry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WakeTelemetry {
+    pub fn new() -> Self {
+        Self::with_capacity(WAKE_TELEMETRY_CAPACITY)
+    }
+
+    pub fn with_capacity(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            next_id: 0,
+            pending: None,
+            samples: std::collections::VecDeque::with_capacity(cap),
+            capacity: cap,
+        }
+    }
+
+    pub fn begin_wake(
+        &mut self,
+        mode: WakeStartMode,
+        kind: WakeTriggerKind,
+        t0: std::time::Instant,
+    ) -> u64 {
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let wake_id = self.next_id;
+        self.pending = Some(PendingWake {
+            wake_id,
+            mode,
+            kind,
+            t0,
+            hwnd_visible_us: None,
+            host_state_us: None,
+        });
+        wake_id
+    }
+
+    pub fn record_hwnd_visible(&mut self, wake_id: u64, t1: std::time::Instant) {
+        if let Some(pending) = self.pending.as_mut()
+            && pending.wake_id == wake_id
+        {
+            pending.hwnd_visible_us =
+                Some(duration_to_u32_us(t1.saturating_duration_since(pending.t0)));
+        }
+    }
+
+    pub fn record_host_state_sent(&mut self, wake_id: u64, t_sent: std::time::Instant) {
+        if let Some(pending) = self.pending.as_mut()
+            && pending.wake_id == wake_id
+        {
+            pending.host_state_us = Some(duration_to_u32_us(
+                t_sent.saturating_duration_since(pending.t0),
+            ));
+        }
+    }
+
+    pub fn cancel_pending(&mut self, wake_id: Option<u64>) {
+        if let Some(target) = wake_id {
+            if self.pending.as_ref().is_some_and(|p| p.wake_id == target) {
+                self.pending = None;
+            }
+        } else {
+            self.pending = None;
+        }
+    }
+
+    /// Commits an async UI `wake_metric` receipt matching the active `wake_id`.
+    /// Stale, duplicate, or unknown `wake_id` receipts are silently ignored.
+    pub fn record_ui_receipt(
+        &mut self,
+        wake_id: u64,
+        t_receipt: std::time::Instant,
+        js_input_ready_us: Option<u32>,
+        js_first_results_us: Option<u32>,
+        js_first_frame_proxy_us: Option<u32>,
+        result_count: usize,
+    ) -> bool {
+        let Some(pending) = self.pending.as_ref() else {
+            return false;
+        };
+        if pending.wake_id != wake_id {
+            return false;
+        }
+        let pending = self.pending.take().unwrap();
+        let host_receipt_us = Some(duration_to_u32_us(
+            t_receipt.saturating_duration_since(pending.t0),
+        ));
+        if self.samples.len() == self.capacity {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(WakeSample {
+            wake_id: pending.wake_id,
+            mode: pending.mode,
+            kind: pending.kind,
+            hwnd_visible_us: pending.hwnd_visible_us,
+            host_state_us: pending.host_state_us,
+            host_receipt_us,
+            js_input_ready_us,
+            js_first_results_us,
+            js_first_frame_proxy_us,
+            result_count,
+        });
+        true
+    }
+
+    pub fn len(&self) -> usize {
+        self.samples.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
+
+    pub fn samples(&self) -> &std::collections::VecDeque<WakeSample> {
+        &self.samples
+    }
+
+    pub fn summary(
+        &self,
+        filter_mode: Option<WakeStartMode>,
+        filter_kind: Option<WakeTriggerKind>,
+    ) -> WakeStatsSummary {
+        let mut total = 0usize;
+        let mut hwnd_visible = Vec::new();
+        let mut host_state = Vec::new();
+        let mut host_receipt = Vec::new();
+        let mut js_input_ready = Vec::new();
+        let mut js_first_results = Vec::new();
+        let mut js_first_frame_proxy = Vec::new();
+
+        for s in &self.samples {
+            if let Some(m) = filter_mode
+                && s.mode != m
+            {
+                continue;
+            }
+            if let Some(k) = filter_kind
+                && s.kind != k
+            {
+                continue;
+            }
+            total += 1;
+            if let Some(v) = s.hwnd_visible_us {
+                hwnd_visible.push(v);
+            }
+            if let Some(v) = s.host_state_us {
+                host_state.push(v);
+            }
+            if let Some(v) = s.host_receipt_us {
+                host_receipt.push(v);
+            }
+            if let Some(v) = s.js_input_ready_us {
+                js_input_ready.push(v);
+            }
+            if let Some(v) = s.js_first_results_us {
+                js_first_results.push(v);
+            }
+            if let Some(v) = s.js_first_frame_proxy_us {
+                js_first_frame_proxy.push(v);
+            }
+        }
+
+        WakeStatsSummary {
+            total_samples: total,
+            hwnd_visible: compute_percentiles(hwnd_visible),
+            host_state: compute_percentiles(host_state),
+            host_receipt: compute_percentiles(host_receipt),
+            js_input_ready: compute_percentiles(js_input_ready),
+            js_first_results: compute_percentiles(js_first_results),
+            js_first_frame_proxy: compute_percentiles(js_first_frame_proxy),
+        }
+    }
+}
+
 #[cfg(windows)]
 fn build_environment_options()
 -> webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2EnvironmentOptions {
@@ -1030,6 +1733,56 @@ impl SharedWebViewEnvironment {
             .take()
             .ok_or_else(|| anyhow::anyhow!("WebView2 environment unavailable"))?;
         Ok(Self(env))
+    }
+
+    /// Creates a shared `ICoreWebView2Environment` asynchronously on the current UI STA thread
+    /// without blocking or spinning a nested modal message loop.
+    pub fn create_async<F: FnOnce(Result<Self>) + 'static>(user_data_dir: &Path, on_complete: F) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use webview2_com::CreateCoreWebView2EnvironmentCompletedHandler;
+        use webview2_com::Microsoft::Web::WebView2::Win32::CreateCoreWebView2EnvironmentWithOptions;
+        use windows::core::{HSTRING, PCWSTR};
+
+        if let Err(err) = std::fs::create_dir_all(user_data_dir) {
+            on_complete(Err(err.into()));
+            return;
+        }
+        let user_data_wide = HSTRING::from(user_data_dir.as_os_str());
+        let env_options = build_environment_options();
+        let callback = Rc::new(RefCell::new(Some(on_complete)));
+        let cb_for_handler = Rc::clone(&callback);
+        let handler =
+            CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |result, env| {
+                if let Some(cb) = cb_for_handler.borrow_mut().take() {
+                    match (result, env) {
+                        (Ok(()), Some(environment)) => cb(Ok(Self(environment))),
+                        (Err(err), _) => {
+                            cb(Err(anyhow::anyhow!(
+                                "WebView2 environment creation failed: {err}"
+                            )));
+                        }
+                        (Ok(()), None) => {
+                            cb(Err(anyhow::anyhow!("WebView2 environment unavailable")));
+                        }
+                    }
+                }
+                Ok(())
+            }));
+
+        if let Err(err) = unsafe {
+            CreateCoreWebView2EnvironmentWithOptions(
+                PCWSTR::null(),
+                &user_data_wide,
+                Some(&env_options),
+                &handler,
+            )
+        } && let Some(cb) = callback.borrow_mut().take()
+        {
+            cb(Err(anyhow::anyhow!(
+                "CreateCoreWebView2EnvironmentWithOptions failed: {err}"
+            )));
+        }
     }
 
     /// Requests the OS to trim idle working-set pages across every WebView2 child process
@@ -1377,21 +2130,8 @@ impl WebViewHost {
     ) -> Result<Self> {
         use std::cell::RefCell;
         use std::rc::Rc;
-        use webview2_com::Microsoft::Web::WebView2::Win32::{
-            COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
-            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-            COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL, ICoreWebView2_22,
-            ICoreWebView2Controller, ICoreWebView2Settings3, ICoreWebView2Settings4,
-            ICoreWebView2Settings5, ICoreWebView2Settings6, ICoreWebView2Settings8,
-        };
-        use webview2_com::{
-            AcceleratorKeyPressedEventHandler, CreateCoreWebView2ControllerCompletedHandler,
-            NavigationStartingEventHandler, NewWindowRequestedEventHandler,
-            WebMessageReceivedEventHandler, WebResourceRequestedEventHandler, take_pwstr,
-        };
-        use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
-        use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, PostMessageW, WM_CLOSE};
-        use windows::core::{HSTRING, Interface, PWSTR, w};
+        use webview2_com::CreateCoreWebView2ControllerCompletedHandler;
+        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller;
 
         if !is_allowed_webview_url(&config.initial_url) {
             anyhow::bail!(
@@ -1429,6 +2169,102 @@ impl WebViewHost {
             .borrow_mut()
             .take()
             .ok_or_else(|| anyhow::anyhow!("WebView2 controller unavailable"))?;
+        Self::finalize_controller(environment, controller, config, true)
+    }
+
+    /// Creates an embedded WebView2 controller asynchronously on the current UI STA thread
+    /// using an already-created `shared_env`, without blocking or pumping a nested modal loop.
+    pub fn create_controller_async<F: FnOnce(Result<Self>) + 'static>(
+        shared_env: &SharedWebViewEnvironment,
+        config: WebViewConfig,
+        initially_visible: bool,
+        on_complete: F,
+    ) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use webview2_com::CreateCoreWebView2ControllerCompletedHandler;
+
+        if !is_allowed_webview_url(&config.initial_url) {
+            on_complete(Err(anyhow::anyhow!(
+                "refused disallowed initial WebView2 URL: {}",
+                config.initial_url
+            )));
+            return;
+        }
+
+        let environment = shared_env.0.clone();
+        let parent_hwnd = config.parent_hwnd;
+        let callback = Rc::new(RefCell::new(Some(on_complete)));
+        let cfg_slot = Rc::new(RefCell::new(Some(config)));
+        let cb_for_handler = Rc::clone(&callback);
+        let cfg_for_handler = Rc::clone(&cfg_slot);
+        let env_for_handler = environment.clone();
+
+        let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+            move |result, controller| {
+                let cb_opt = cb_for_handler.borrow_mut().take();
+                let cfg_opt = cfg_for_handler.borrow_mut().take();
+                if let Some(cb) = cb_opt {
+                    match (result, controller, cfg_opt) {
+                        (Ok(()), Some(ctrl), Some(cfg)) => {
+                            let built = Self::finalize_controller(
+                                env_for_handler.clone(),
+                                ctrl,
+                                cfg,
+                                initially_visible,
+                            );
+                            cb(built);
+                        }
+                        (Err(err), _, _) => {
+                            cb(Err(anyhow::anyhow!(
+                                "WebView2 controller creation failed: {err}"
+                            )));
+                        }
+                        (Ok(()), None, _) => {
+                            cb(Err(anyhow::anyhow!("WebView2 controller unavailable")));
+                        }
+                        (Ok(()), Some(_), None) => {
+                            cb(Err(anyhow::anyhow!("WebView2 config consumed")));
+                        }
+                    }
+                }
+                Ok(())
+            },
+        ));
+
+        if let Err(err) = unsafe { environment.CreateCoreWebView2Controller(parent_hwnd, &handler) }
+            && let Some(cb) = callback.borrow_mut().take()
+        {
+            let _ = cfg_slot.borrow_mut().take();
+            cb(Err(anyhow::anyhow!(
+                "CreateCoreWebView2Controller failed: {err}"
+            )));
+        }
+    }
+
+    fn finalize_controller(
+        environment: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment,
+        controller: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller,
+        config: WebViewConfig,
+        initially_visible: bool,
+    ) -> Result<Self> {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+            COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL, ICoreWebView2_22,
+            ICoreWebView2Settings3, ICoreWebView2Settings4, ICoreWebView2Settings5,
+            ICoreWebView2Settings6, ICoreWebView2Settings8,
+        };
+        use webview2_com::{
+            AcceleratorKeyPressedEventHandler, NavigationStartingEventHandler,
+            NewWindowRequestedEventHandler, WebMessageReceivedEventHandler,
+            WebResourceRequestedEventHandler, take_pwstr,
+        };
+        use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, PostMessageW, WM_CLOSE};
+        use windows::core::{HSTRING, Interface, PWSTR, w};
+
+        let parent_hwnd = config.parent_hwnd;
         let webview = unsafe { controller.CoreWebView2() }?;
         if config.transparent_background {
             apply_transparent_background(&controller, true);
@@ -1864,7 +2700,7 @@ impl WebViewHost {
                 right: rect.right.max(1),
                 bottom: rect.bottom.max(1),
             })?;
-            controller.SetIsVisible(true)?;
+            controller.SetIsVisible(initially_visible)?;
             webview.Navigate(&HSTRING::from(config.initial_url.as_str()))?;
         }
 
@@ -2696,5 +3532,316 @@ mod tests {
         assert!(bg_first.trim_webview_working_sets);
         let bg_second = bg_lc.on_idle_timer(bg_snap);
         assert!(!bg_second.trim_webview_working_sets);
+    }
+
+    fn bg_empty_snapshot() -> WindowsVisibilitySnapshot {
+        WindowsVisibilitySnapshot {
+            main_visible: false,
+            main_exists: false,
+            ..WindowsVisibilitySnapshot::default()
+        }
+    }
+
+    #[test]
+    fn prewarm_scheduling_respects_background_mode_dedup_and_busy_retries() {
+        let mut lc = WebViewIdleLifecycle::new();
+        // Normal foreground launch skips idle prewarm wait.
+        assert_eq!(lc.schedule_prewarm(false, bg_empty_snapshot(), false), None);
+        assert_eq!(lc.prewarm_status(), PrewarmStatus::NotStarted);
+
+        // Background launch schedules once; duplicate calls are no-ops.
+        assert_eq!(
+            lc.schedule_prewarm(true, bg_empty_snapshot(), false),
+            Some(PREWARM_INITIAL_DELAY_MS)
+        );
+        assert_eq!(lc.schedule_prewarm(true, bg_empty_snapshot(), false), None);
+        assert_eq!(lc.prewarm_status(), PrewarmStatus::Scheduled { attempt: 1 });
+
+        // Active user input (<2s idle) defers up to PREWARM_MAX_ATTEMPTS, then cancels.
+        assert_eq!(
+            lc.on_prewarm_timer(bg_empty_snapshot(), 500, false, false),
+            PrewarmTimerAction::Reschedule {
+                delay_ms: PREWARM_RETRY_DELAY_MS
+            }
+        );
+        assert_eq!(
+            lc.on_prewarm_timer(bg_empty_snapshot(), 1_999, false, false),
+            PrewarmTimerAction::Reschedule {
+                delay_ms: PREWARM_RETRY_DELAY_MS
+            }
+        );
+        assert_eq!(
+            lc.on_prewarm_timer(bg_empty_snapshot(), 0, false, false),
+            PrewarmTimerAction::Cancel
+        );
+        assert_eq!(lc.prewarm_status(), PrewarmStatus::Cancelled);
+
+        // Idle user on fresh lifecycle starts async prewarm with generation >= 1.
+        let mut lc_idle = WebViewIdleLifecycle::new();
+        assert_eq!(
+            lc_idle.schedule_prewarm(true, bg_empty_snapshot(), false),
+            Some(PREWARM_INITIAL_DELAY_MS)
+        );
+        let start =
+            lc_idle.on_prewarm_timer(bg_empty_snapshot(), PREWARM_USER_IDLE_MS, false, false);
+        let generation = match start {
+            PrewarmTimerAction::Start { generation } => generation,
+            other => panic!("expected Start, got {other:?}"),
+        };
+        assert!(generation >= 1);
+        assert_eq!(lc_idle.classify_wake_start(false), WakeStartMode::Prewarmed);
+    }
+
+    #[test]
+    fn prewarm_hotkey_preemption_and_duplicate_hotkey_reuse_single_inflight_task() {
+        let mut lc = WebViewIdleLifecycle::new();
+        let _ = lc.schedule_prewarm(true, bg_empty_snapshot(), false);
+        let PrewarmTimerAction::Start { generation } =
+            lc.on_prewarm_timer(bg_empty_snapshot(), PREWARM_USER_IDLE_MS, false, false)
+        else {
+            panic!("expected prewarm start");
+        };
+
+        // First hotkey promotes the in-flight prewarm instead of creating a second controller.
+        assert_eq!(
+            lc.on_wake_requested(false, WakeTriggerKind::Search),
+            WakeInitAction::PromoteInFlight {
+                generation,
+                wake_kind: WakeTriggerKind::Search
+            }
+        );
+        assert!(lc.has_promoted_init());
+
+        // Switching to clipboard while still creating updates the promoted wake kind in place.
+        assert_eq!(
+            lc.on_wake_requested(false, WakeTriggerKind::Clipboard),
+            WakeInitAction::PromoteInFlight {
+                generation,
+                wake_kind: WakeTriggerKind::Clipboard
+            }
+        );
+
+        // Pressing the same hotkey again cancels the pending show while keeping creation single.
+        assert_eq!(
+            lc.on_wake_requested(false, WakeTriggerKind::Clipboard),
+            WakeInitAction::CancelPendingShow
+        );
+        assert!(!lc.has_promoted_init());
+        assert!(lc.matches_inflight_generation(generation));
+
+        // Finishing unpromoted prewarm grants a single 60s hot residency and marks state dirty.
+        assert_eq!(
+            lc.on_async_init_finished(generation, true, false, false),
+            AsyncInitCompletion::HiddenReadyHotResidency {
+                timer_ms: PREWARM_HOT_RESIDENCY_MS
+            }
+        );
+        assert!(lc.prewarm_hot_residency_active());
+        assert!(lc.is_main_dirty());
+        assert_eq!(lc.classify_wake_start(true), WakeStartMode::Prewarmed);
+
+        // First show clears hot-residency flag; subsequent hide returns to normal 8s suspend delay.
+        let wake = lc.on_main_shown();
+        assert!(wake.had_dirty_state);
+        assert!(!lc.prewarm_hot_residency_active());
+        let hide = lc.on_main_hidden();
+        assert_eq!(hide.arm_idle_timer_ms, Some(MAIN_IDLE_SUSPEND_DELAY_MS));
+        assert_eq!(lc.classify_wake_start(true), WakeStartMode::Warm);
+    }
+
+    #[test]
+    fn prewarm_failure_degrades_silently_and_promoted_wake_allows_one_controlled_retry() {
+        let mut lc = WebViewIdleLifecycle::new();
+        let _ = lc.schedule_prewarm(true, bg_empty_snapshot(), false);
+        let PrewarmTimerAction::Start { generation } =
+            lc.on_prewarm_timer(bg_empty_snapshot(), PREWARM_USER_IDLE_MS, false, false)
+        else {
+            panic!("expected prewarm start");
+        };
+
+        // Background failure degrades silently without disturbing the user.
+        assert_eq!(
+            lc.on_async_init_finished(generation, false, false, false),
+            AsyncInitCompletion::PrewarmFailedSilent
+        );
+        assert_eq!(lc.prewarm_status(), PrewarmStatus::Failed);
+        assert_eq!(lc.classify_wake_start(false), WakeStartMode::Cold);
+
+        // Promoted prewarm failure allows exactly one controlled retry.
+        let mut lc2 = WebViewIdleLifecycle::new();
+        let _ = lc2.schedule_prewarm(true, bg_empty_snapshot(), false);
+        let PrewarmTimerAction::Start { generation: gen2 } =
+            lc2.on_prewarm_timer(bg_empty_snapshot(), PREWARM_USER_IDLE_MS, false, false)
+        else {
+            panic!("expected prewarm start");
+        };
+        assert_eq!(
+            lc2.on_wake_requested(false, WakeTriggerKind::Search),
+            WakeInitAction::PromoteInFlight {
+                generation: gen2,
+                wake_kind: WakeTriggerKind::Search
+            }
+        );
+        assert_eq!(
+            lc2.on_async_init_finished(gen2, false, false, false),
+            AsyncInitCompletion::ShowFailed {
+                wake_kind: WakeTriggerKind::Search,
+                allow_controlled_retry: true
+            }
+        );
+
+        // Direct foreground async init failure does not loop retries.
+        let WakeInitAction::StartForegroundAsync {
+            generation: gen3, ..
+        } = lc2.on_wake_requested(false, WakeTriggerKind::Search)
+        else {
+            panic!("expected foreground async start");
+        };
+        assert_eq!(
+            lc2.on_async_init_finished(gen3, false, false, false),
+            AsyncInitCompletion::ShowFailed {
+                wake_kind: WakeTriggerKind::Search,
+                allow_controlled_retry: false
+            }
+        );
+    }
+
+    #[test]
+    fn prewarm_discards_shutdown_and_stale_callbacks_and_honors_low_memory() {
+        // Low memory skips unstarted prewarm and cancels timer.
+        let mut lc_mem = WebViewIdleLifecycle::new();
+        assert_eq!(
+            lc_mem.schedule_prewarm(true, bg_empty_snapshot(), false),
+            Some(PREWARM_INITIAL_DELAY_MS)
+        );
+        assert_eq!(
+            lc_mem.on_low_memory(bg_empty_snapshot()),
+            LowMemoryPlan {
+                cancel_prewarm_timer: true,
+                set_low_memory: false,
+                trigger_suspend_now: false
+            }
+        );
+        assert_eq!(lc_mem.prewarm_status(), PrewarmStatus::SkippedLowMemory);
+        assert_eq!(
+            lc_mem.on_prewarm_timer(bg_empty_snapshot(), PREWARM_USER_IDLE_MS, false, false),
+            PrewarmTimerAction::Noop
+        );
+
+        // Low memory on hidden warm instance immediately lowers memory and enters existing suspend path.
+        let mut lc_hidden = WebViewIdleLifecycle::new();
+        assert_eq!(
+            lc_hidden.on_low_memory(hidden_main_snapshot()),
+            LowMemoryPlan {
+                cancel_prewarm_timer: false,
+                set_low_memory: true,
+                trigger_suspend_now: true
+            }
+        );
+        let actions = lc_hidden.on_idle_timer(hidden_main_snapshot());
+        assert!(actions.try_suspend_main);
+
+        // In-flight prewarm finishing during low memory skips 60s hot residency.
+        let mut lc_race = WebViewIdleLifecycle::new();
+        let _ = lc_race.schedule_prewarm(true, bg_empty_snapshot(), false);
+        let PrewarmTimerAction::Start { generation } =
+            lc_race.on_prewarm_timer(bg_empty_snapshot(), PREWARM_USER_IDLE_MS, false, false)
+        else {
+            panic!("expected prewarm start");
+        };
+        assert_eq!(
+            lc_race.on_async_init_finished(generation.wrapping_add(99), true, false, false),
+            AsyncInitCompletion::Discard
+        );
+        assert_eq!(
+            lc_race.on_async_init_finished(generation, true, false, true),
+            AsyncInitCompletion::HiddenReadyLowMemory
+        );
+
+        // Shutdown discards late completion cleanly.
+        let mut lc_shut = WebViewIdleLifecycle::new();
+        let _ = lc_shut.schedule_prewarm(true, bg_empty_snapshot(), false);
+        let PrewarmTimerAction::Start { generation: gs } =
+            lc_shut.on_prewarm_timer(bg_empty_snapshot(), PREWARM_USER_IDLE_MS, false, false)
+        else {
+            panic!("expected prewarm start");
+        };
+        lc_shut.on_shutdown();
+        assert_eq!(
+            lc_shut.on_async_init_finished(gs, true, true, false),
+            AsyncInitCompletion::Discard
+        );
+
+        // Prewarmed instance that later enters suspend classifies next wake as Resumed.
+        let mut lc_susp = WebViewIdleLifecycle::new();
+        let _ = lc_susp.schedule_prewarm(true, bg_empty_snapshot(), false);
+        let PrewarmTimerAction::Start { generation: gp } =
+            lc_susp.on_prewarm_timer(bg_empty_snapshot(), PREWARM_USER_IDLE_MS, false, false)
+        else {
+            panic!("expected prewarm start");
+        };
+        let _ = lc_susp.on_async_init_finished(gp, true, false, false);
+        assert_eq!(lc_susp.classify_wake_start(true), WakeStartMode::Prewarmed);
+        let _ = lc_susp.on_idle_timer(hidden_main_snapshot());
+        let _ = lc_susp.on_try_suspend_completed(true, hidden_main_snapshot());
+        assert_eq!(lc_susp.classify_wake_start(true), WakeStartMode::Resumed);
+    }
+
+    #[test]
+    fn wake_telemetry_ring_buffer_aggregates_percentiles_and_rejects_stale_receipts() {
+        let mut tel = WakeTelemetry::with_capacity(4);
+        let base = std::time::Instant::now();
+
+        // Unknown receipt is ignored.
+        assert!(!tel.record_ui_receipt(99, base, Some(100), Some(200), Some(16_000), 3));
+        assert!(tel.is_empty());
+
+        for i in 1..=6u64 {
+            let id = tel.begin_wake(
+                if i % 2 == 0 {
+                    WakeStartMode::Warm
+                } else {
+                    WakeStartMode::Prewarmed
+                },
+                WakeTriggerKind::Search,
+                base,
+            );
+            tel.record_hwnd_visible(id, base + std::time::Duration::from_millis(i * 2));
+            tel.record_host_state_sent(id, base + std::time::Duration::from_millis(i * 3));
+            // Stale wake_id is rejected without evicting pending.
+            assert!(!tel.record_ui_receipt(id - 1, base, Some(1), Some(1), Some(1), 0));
+            assert!(tel.record_ui_receipt(
+                id,
+                base + std::time::Duration::from_millis(i * 10),
+                Some((i * 1_000) as u32),
+                Some((i * 1_500) as u32),
+                Some((i * 16_000) as u32),
+                i as usize,
+            ));
+            // Duplicate receipt for already-committed wake_id is ignored.
+            assert!(!tel.record_ui_receipt(id, base, Some(1), Some(1), Some(1), 0));
+        }
+
+        // Fixed capacity keeps only the latest 4 samples (wake_id 3, 4, 5, 6).
+        assert_eq!(tel.len(), 4);
+        let ids: Vec<u64> = tel.samples().iter().map(|s| s.wake_id).collect();
+        assert_eq!(ids, vec![3, 4, 5, 6]);
+
+        let overall = tel.summary(None, None);
+        assert_eq!(overall.total_samples, 4);
+        assert_eq!(overall.hwnd_visible.p50_us, 8_000);
+        assert_eq!(overall.hwnd_visible.p95_us, 12_000);
+        assert_eq!(overall.hwnd_visible.p99_us, 12_000);
+        assert_eq!(overall.js_first_frame_proxy.p50_us, 64_000);
+        assert_eq!(overall.js_first_frame_proxy.p99_us, 96_000);
+
+        let warm_only = tel.summary(Some(WakeStartMode::Warm), Some(WakeTriggerKind::Search));
+        assert_eq!(warm_only.total_samples, 2);
+        assert_eq!(warm_only.js_input_ready.p50_us, 4_000);
+        assert_eq!(warm_only.js_input_ready.p99_us, 6_000);
+
+        let clip_only = tel.summary(None, Some(WakeTriggerKind::Clipboard));
+        assert_eq!(clip_only.total_samples, 0);
+        assert_eq!(clip_only.hwnd_visible.count, 0);
     }
 }

@@ -180,6 +180,14 @@ export interface SettingsSnapshot {
 /** Messages sent from WebView2 UI -> Native Rust host (`UiToHost`). */
 export type UiToHost =
   | { type: "ready" }
+  | {
+      type: "wake_metric";
+      wake_id: number;
+      input_ready_us?: number | null;
+      first_results_us?: number | null;
+      first_frame_proxy_us?: number | null;
+      result_count?: number;
+    }
   | { type: "query_changed"; query: string; scope_stack?: ScopeBreadcrumb[]; mode?: string | null; query_gen?: number }
   | { type: "move_selection"; delta: number }
   | { type: "activate"; index: number; alternate?: boolean; expected_id?: string | null; results_gen?: number | null }
@@ -365,6 +373,7 @@ export type HostToUi =
       query_gen?: number;
       results_gen?: number;
       force_query_sync?: boolean;
+      wake_id?: number | null;
     }
   | {
       type: "results_update";

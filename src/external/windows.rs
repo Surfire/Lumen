@@ -133,6 +133,7 @@ fn parse_system_drive_letter(value: Option<&str>) -> u8 {
     b'C'
 }
 
+#[cfg(test)]
 fn is_system_drive_with_env(drive: u8, system_drive_env: Option<&str>) -> bool {
     drive.is_ascii_alphabetic()
         && drive.to_ascii_uppercase() == parse_system_drive_letter(system_drive_env)
@@ -167,6 +168,7 @@ fn is_external_bus_type(bus_type: u32) -> bool {
     )
 }
 
+#[cfg(test)]
 fn classify_fixed_drive(
     drive: u8,
     system_drive_env: Option<&str>,

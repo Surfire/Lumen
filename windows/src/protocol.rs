@@ -1117,7 +1117,9 @@ pub struct ImageOcrStatusView {
     pub languages: Vec<String>,
 }
 
-/// Non-elevated NTFS MFT access state for one fixed Windows drive.
+/// Non-elevated NTFS MFT & USN access state for one fixed Windows drive.
+/// `usn_journal_readable` and `mft_accessible` are tracked independently so standard-user
+/// USN readability is never conflated with MFT enumerability.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MftVolumeView {
@@ -1126,17 +1128,43 @@ pub struct MftVolumeView {
     pub volume_label: String,
     pub filesystem: String,
     pub mft_accessible: bool,
+    #[serde(default)]
+    pub usn_journal_readable: bool,
     pub access_state: String,
     pub fallback_reason: Option<String>,
     pub is_external: bool,
 }
 
-/// Opt-in NTFS MFT fast indexing status and per-drive diagnostics.
+/// Local-only per-volume initial-build / recovery telemetry (zero sensitive user paths).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VolumeScanTelemetryView {
+    pub drive: String,
+    pub requested_engine: String,
+    pub effective_engine: String,
+    pub fallback_reason: Option<String>,
+    pub phase: String,
+    pub elapsed_ms: u64,
+    pub enumerated: u64,
+    pub indexed: u64,
+    pub skipped: u64,
+    pub unreadable: u64,
+    pub peak_working_set_bytes: u64,
+    pub baseline_usn: Option<u64>,
+    pub committed_usn: Option<u64>,
+    pub replayed_changes: u64,
+    pub full_scan_count: u64,
+    pub recovery_reason: Option<String>,
+}
+
+/// Opt-in NTFS MFT fast indexing status, per-drive diagnostics, and latest build telemetry.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MftStatusView {
     pub enabled: bool,
     pub volumes: Vec<MftVolumeView>,
+    #[serde(default)]
+    pub telemetry: Vec<VolumeScanTelemetryView>,
 }
 
 /// Windows release update check, SHA-256 verification, and installer readiness state.
@@ -2028,10 +2056,12 @@ mod tests {
                     volume_label: "Windows".to_string(),
                     filesystem: "NTFS".to_string(),
                     mft_accessible: false,
+                    usn_journal_readable: true,
                     access_state: "requires_elevation".to_string(),
-                    fallback_reason: Some("MFT access requires elevation".to_string()),
+                    fallback_reason: Some("mft_access_denied".to_string()),
                     is_external: false,
                 }],
+                telemetry: Vec::new(),
             },
             mft_acceleration_enabled: true,
             gemma_semantic_enabled: true,

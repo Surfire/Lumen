@@ -189,6 +189,8 @@ pub struct EngineHandle {
     reindexing: Arc<AtomicBool>,
     indexing_paused: Arc<AtomicBool>,
     allow_heavy_on_battery: Arc<AtomicBool>,
+    mft_enabled: Arc<AtomicBool>,
+    volume_telemetry: Arc<Mutex<Vec<lumen::VolumeInitialScanTelemetry>>>,
     embedding_config: Arc<Mutex<EmbeddingRuntimeConfig>>,
     write_lock: Arc<Mutex<()>>,
     watch_ctrl_lock: Arc<Mutex<()>>,
@@ -262,6 +264,8 @@ impl EngineHandle {
             reindexing: Arc::new(AtomicBool::new(false)),
             indexing_paused: Arc::new(AtomicBool::new(false)),
             allow_heavy_on_battery: Arc::new(AtomicBool::new(false)),
+            mft_enabled: Arc::new(AtomicBool::new(true)),
+            volume_telemetry: Arc::new(Mutex::new(Vec::new())),
             embedding_config: Arc::new(Mutex::new(initial_embed_cfg)),
             write_lock: Arc::new(Mutex::new(())),
             watch_ctrl_lock: Arc::new(Mutex::new(())),
@@ -278,6 +282,40 @@ impl EngineHandle {
         };
         handle.sync_runtime_to_cached_status();
         Ok(handle)
+    }
+
+    /// Updates whether NTFS MFT acceleration is requested for future initial builds / reindexes.
+    /// Intentionally does NOT trigger an immediate rescan.
+    pub fn set_mft_enabled(&self, enabled: bool) {
+        self.mft_enabled.store(enabled, Ordering::Release);
+    }
+
+    /// Returns whether NTFS MFT acceleration is currently enabled in runtime policy.
+    pub fn mft_enabled(&self) -> bool {
+        self.mft_enabled.load(Ordering::Acquire)
+    }
+
+    /// Returns the latest locally aggregated per-volume initial-build / recovery telemetry.
+    pub fn volume_telemetry(&self) -> Vec<lumen::VolumeInitialScanTelemetry> {
+        self.volume_telemetry
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    /// Builds a fresh `WindowsInitialIndexPolicy` backed by the runtime `mft_enabled` toggle,
+    /// `WindowsMftProvider`, and local telemetry sink.
+    pub fn build_initial_index_policy(&self) -> lumen::WindowsInitialIndexPolicy {
+        let telemetry_slot = Arc::clone(&self.volume_telemetry);
+        lumen::WindowsInitialIndexPolicy {
+            mft_enabled: self.mft_enabled(),
+            provider: Some(Arc::new(crate::mft::WindowsMftProvider::default())),
+            on_telemetry: Some(Arc::new(move |items| {
+                if let Ok(mut guard) = telemetry_slot.lock() {
+                    *guard = items;
+                }
+            })),
+        }
     }
 
     /// Updates the runtime semantic embedding configuration and triggers background indexing if enabled.
@@ -1712,71 +1750,44 @@ impl EngineHandle {
             return;
         }
 
-        if !self.db_path.exists() {
+        // Unified watch startup: subscribe FIRST (with ReadDirectoryChangesW readiness barrier),
+        // then run either USN recovery, partial-build crash recovery, or initial MFT/Standard
+        // baseline build inside one unified `watch_with_policy` lifecycle—eliminating duplicate
+        // scans and double `Ready` notifications.
+        let has_complete_index = lumen::index_is_complete(&self.db_path);
+        let saved_scope = self.saved_scope();
+        let (watch_scope, guarded_cache) = if has_complete_index && saved_scope.is_some() {
+            (Scope::default(), true)
+        } else if saved_scope.is_some() {
+            // Incomplete/interrupted build with persisted scope: pass unspecified scope so
+            // `watch_with_policy` reloads saved scope and repairs only incomplete volumes.
+            (Scope::default(), false)
+        } else {
+            // Fresh install or crashed before scope was written: explicitly pass default_scope().
+            (Self::default_scope(), false)
+        };
+
+        if !has_complete_index {
             if let Ok(mut st) = self.state.lock() {
                 st.watcher_state = "scanning".to_string();
                 st.watcher_error = None;
             }
             self.set_runtime_state(true, Some("Indexing local files...".to_string()));
             notifier(EngineEvent::Updated);
-            let initial_scope = Self::default_scope();
-            let progress = self.start_scan_progress_reporter(Some(Arc::clone(&notifier)));
-            let scan_res = lumen::scan_with_control(
-                &self.db_path,
-                &initial_scope,
-                progress.as_ref(),
-                Some(stop.as_ref()),
-            );
-            drop(progress);
-            match scan_res {
-                Ok(_) => {
-                    let _ = self.reload();
-                    if let Ok(mut st) = self.state.lock() {
-                        st.watcher_state = "watching".to_string();
-                        st.watcher_error = None;
-                        st.preserve_action_error = false;
-                    }
-                    self.set_runtime_state(false, None);
-                    let _ = self.refresh_cached_status();
-                    notifier(EngineEvent::Ready);
-                }
-                Err(err) => {
-                    if !stop.is_stopped() {
-                        let msg = localize_index_error(&err.to_string(), false);
-                        if let Ok(mut st) = self.state.lock() {
-                            st.watcher_state = "error".to_string();
-                            st.watcher_error = Some(msg.clone());
-                            st.preserve_action_error = true;
-                            st.scan_progress = None;
-                        }
-                        self.set_runtime_state(false, Some(msg));
-                        let _ = self.refresh_cached_status();
-                        notifier(EngineEvent::ReindexFailed);
-                    }
-                    return;
-                }
-            }
-        }
-
-        if stop.is_stopped() || self.indexing_paused.load(Ordering::Acquire) {
-            return;
-        }
-
-        let watch_scope = if self.db_path.exists() {
-            Scope::default()
         } else {
-            Self::default_scope()
-        };
+            self.mark_watcher_starting();
+        }
 
-        self.mark_watcher_starting();
         let watch_progress = self.start_scan_progress_reporter(Some(Arc::clone(&notifier)));
+        let policy = self.build_initial_index_policy();
         let stop_cb = Arc::clone(&stop);
-        let result = lumen::watch_with_control(
+        let result = lumen::watch_with_policy(
             &self.db_path,
             &watch_scope,
             watch_progress.as_ref(),
-            true,
+            guarded_cache,
             Some(Arc::clone(&stop)),
+            policy,
             |event| {
                 if stop_cb.is_stopped() {
                     return Ok(());
@@ -1814,6 +1825,8 @@ impl EngineHandle {
             if let Ok(mut st) = self.state.lock() {
                 st.watcher_state = "error".to_string();
                 st.watcher_error = Some(msg.clone());
+                st.preserve_action_error = true;
+                st.scan_progress = None;
             }
             self.set_runtime_state(false, Some(msg));
             let _ = self.refresh_cached_status();
@@ -1892,8 +1905,14 @@ impl EngineHandle {
 
                 let progress =
                     handle.start_scan_progress_reporter(Some(Arc::clone(&notifier_worker)));
-                let scan_res =
-                    lumen::scan_with_progress(&handle.db_path, &scope, progress.as_ref());
+                let policy = handle.build_initial_index_policy();
+                let scan_res = lumen::scan_with_policy(
+                    &handle.db_path,
+                    &scope,
+                    progress.as_ref(),
+                    None,
+                    &policy,
+                );
                 drop(progress);
                 if scan_res.is_ok() && scope.documents && scope.content_roots.is_some() {
                     let _ = lumen::index_content(&handle.db_path, 64);
@@ -2089,7 +2108,7 @@ impl EngineHandle {
                         && prior.deny == new_scope.deny
                         && prior.filename_filter == new_scope.filename_filter
                 });
-                let result: Result<()> = if handle.db_path.exists()
+                let result: Result<()> = if lumen::index_is_complete(&handle.db_path)
                     && same_name_scope
                     && (!new_scope.documents || new_scope.content_roots.is_some())
                 {
@@ -2108,9 +2127,15 @@ impl EngineHandle {
                     .map(|_| ())
                 } else {
                     let progress = handle.start_scan_progress_reporter(Some(Arc::clone(&notifier)));
-                    let scan_res =
-                        lumen::scan_with_progress(&handle.db_path, &new_scope, progress.as_ref())
-                            .map(|_| ());
+                    let policy = handle.build_initial_index_policy();
+                    let scan_res = lumen::scan_with_policy(
+                        &handle.db_path,
+                        &new_scope,
+                        progress.as_ref(),
+                        None,
+                        &policy,
+                    )
+                    .map(|_| ());
                     drop(progress);
                     scan_res
                 };
@@ -3222,8 +3247,9 @@ impl EngineHandle {
                     running: rt.image_running,
                 });
 
+                let is_complete = db_path.is_none_or(lumen::index_is_complete);
                 IndexStatusView {
-                    ready: true,
+                    ready: is_complete,
                     indexing: rt.indexing,
                     total_items,
                     message: rt.message.clone(),

@@ -6109,6 +6109,7 @@ fn mft_volume_to_view_preserves_is_external() {
         volume_label: "Data".to_string(),
         filesystem: "NTFS".to_string(),
         mft_accessible: false,
+        usn_journal_readable: true,
         access_state: MftAccessState::RequiresElevation,
         fallback_reason: None,
         is_external: false,
@@ -6119,12 +6120,18 @@ fn mft_volume_to_view_preserves_is_external() {
         volume_label: "USB SSD".to_string(),
         filesystem: "NTFS".to_string(),
         mft_accessible: false,
+        usn_journal_readable: false,
         access_state: MftAccessState::RequiresElevation,
         fallback_reason: None,
         is_external: true,
     };
-    assert!(!mft_volume_to_view(&internal).is_external);
-    assert!(mft_volume_to_view(&external).is_external);
+    let internal_view = mft_volume_to_view(&internal);
+    let external_view = mft_volume_to_view(&external);
+    assert!(!internal_view.is_external);
+    assert!(internal_view.usn_journal_readable);
+    assert!(!internal_view.mft_accessible);
+    assert!(external_view.is_external);
+    assert!(!external_view.usn_journal_readable);
 }
 
 #[test]
@@ -6507,4 +6514,75 @@ fn quick_switch_mru_priority_cap_receipt_gating_and_safe_clipboard_filter() {
     assert_eq!(core.quick_switch_mru()[7].path, r"Z:\Dir3");
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn mft_toggle_syncs_engine_policy_without_immediate_reindex_and_incomplete_db_not_ready() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let dir = &temp.0;
+    let db_path = dir.join("index.sqlite");
+    let engine = EngineHandle::open(&db_path).expect("engine");
+    let settings = WinSettings {
+        mft_acceleration_enabled: false,
+        ..WinSettings::default()
+    };
+    let mut core = HostCore::new(
+        engine.clone(),
+        AppCatalog::default(),
+        settings,
+        dir.join("settings.json"),
+        Box::new(NoopDialogAdapter),
+        false,
+        "zh-CN".to_string(),
+    );
+
+    // 1. Initialized from WinSettings on startup.
+    assert!(!core.engine().mft_enabled());
+
+    // 2. Toggling SetMftAcceleration updates runtime engine policy WITHOUT starting an immediate scan.
+    let eff = core.handle_ui_message(UiToHost::SetMftAcceleration { enabled: true });
+    assert!(core.engine().mft_enabled());
+    assert!(core.settings().mft_acceleration_enabled);
+    assert!(
+        !core.engine().cached_status().indexing,
+        "toggling MFT acceleration must not trigger an immediate full scan"
+    );
+    assert!(eff.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToSettings(HostToUi::SettingsSnapshot(snap))
+            if snap.mft_acceleration_enabled && snap.mft_status.enabled
+    )));
+
+    let _ = core.handle_ui_message(UiToHost::SetMftAcceleration { enabled: false });
+    assert!(!core.engine().mft_enabled());
+    assert!(!core.engine().cached_status().indexing);
+
+    // 3. A DB file that exists with a `scan` row AND an active `watch_win_initial_build_v1`
+    //    marker must NEVER report `ready: true`.
+    let root = dir.join("root");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("a.txt"), "hello").unwrap();
+    let scope = lumen::Scope {
+        roots: vec![root],
+        ..lumen::Scope::default()
+    };
+    lumen::scan(&db_path, &scope).unwrap();
+    assert!(lumen::index_is_complete(&db_path));
+    let _ = engine.reload();
+    assert!(engine.refresh_cached_status().ready);
+
+    // Inject incomplete building marker to simulate crash mid-rebuild.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO info(key,value) VALUES('watch_win_initial_build_v1','{\"building\":true}')",
+            [],
+        )
+        .unwrap();
+    }
+    assert!(!lumen::index_is_complete(&db_path));
+    assert!(
+        !engine.refresh_cached_status().ready,
+        "incomplete building database must not falsely report ready=true"
+    );
 }

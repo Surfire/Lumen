@@ -1814,3 +1814,99 @@ test("settings.js shows installed local models, handles cascade uninstall confir
   assert.equal(settings.dom.gemmaSemanticToggle.checked, false);
   assert.equal(settings.dom.gemmaSemanticToggle.disabled, false);
 });
+
+test("MFT acceleration toggle dispatches policy update and separates USN readability from MFT access", () => {
+  const { settings, postedMessages, sendHost } = bootRealSettingsApp();
+  settings.setActiveTab("index", false);
+
+  sendHost({
+    type: "settings_snapshot",
+    ...makeBaseSnapshot({
+      locale: "zh-Hans",
+      mft_acceleration_enabled: true,
+      mft_status: {
+        enabled: true,
+        volumes: [
+          {
+            drive_letter: "C:",
+            root_path: "C:\\",
+            volume_label: "Windows",
+            filesystem: "NTFS",
+            mft_accessible: false,
+            usn_journal_readable: true,
+            access_state: "requires_elevation",
+            fallback_reason: "mft_access_denied",
+            is_external: false,
+          },
+          {
+            drive_letter: "D:",
+            root_path: "D:\\",
+            volume_label: "Data",
+            filesystem: "NTFS",
+            mft_accessible: true,
+            usn_journal_readable: true,
+            access_state: "available",
+            fallback_reason: null,
+            is_external: false,
+          },
+        ],
+        telemetry: [
+          {
+            drive: "C:",
+            requested_engine: "mft",
+            effective_engine: "standard",
+            fallback_reason: "mft_access_denied",
+            phase: "done",
+            elapsed_ms: 420,
+            enumerated: 1200,
+            indexed: 1100,
+            skipped: 100,
+            unreadable: 0,
+            peak_working_set_bytes: 0,
+            baseline_usn: 1000,
+            committed_usn: 1000,
+            replayed_changes: 0,
+            full_scan_count: 1,
+            recovery_reason: null,
+          },
+          {
+            drive: "D:",
+            requested_engine: "mft",
+            effective_engine: "mft",
+            fallback_reason: null,
+            phase: "done",
+            elapsed_ms: 95,
+            enumerated: 50000,
+            indexed: 48000,
+            skipped: 2000,
+            unreadable: 0,
+            peak_working_set_bytes: 40960000,
+            baseline_usn: 5000,
+            committed_usn: 5024,
+            replayed_changes: 12,
+            full_scan_count: 0,
+            recovery_reason: null,
+          },
+        ],
+      },
+    }),
+  });
+
+  assert.equal(settings.dom.mftAccelerationToggle.checked, true);
+  const rowsText = settings.dom.mftVolumesList.children.map((c) => c.textContent).join("\n");
+  assert.ok(
+    rowsText.includes("常规扫描 + USN 增量 (无 UAC)"),
+    `C: with usn_journal_readable=true and mft_accessible=false must NOT claim MFT ready: ${rowsText}`
+  );
+  assert.ok(
+    rowsText.includes("MFT 可用 (免 UAC)"),
+    `D: with mft_accessible=true should show MFT ready: ${rowsText}`
+  );
+  assert.ok(rowsText.includes("mft · done"), `telemetry badge missing: ${rowsText}`);
+  assert.ok(rowsText.includes("回放 12"), `replayed_changes telemetry missing: ${rowsText}`);
+
+  postedMessages.length = 0;
+  settings.dom.mftAccelerationToggle.checked = false;
+  settings.dom.mftAccelerationToggle.dispatchEvent({ type: "change" });
+  assert.deepEqual(postedMessages[0], { type: "set_mft_acceleration", enabled: false });
+});

@@ -1,8 +1,14 @@
-//! Opt-in NTFS MFT/USN volume probing, pure-Rust USN record parsing, and non-elevated enumeration.
+//! Opt-in NTFS MFT/USN volume probing, compact FRN graph with UTF-16 arena, and
+//! non-elevated streaming batch enumeration for the shared `lumen` indexing core.
 
 use anyhow::{Result, bail, ensure};
+#[cfg(windows)]
+use lumen::MftEnumSummary;
+use lumen::{MftCandidateEntry, MftEnumOutcome, MftVolumeProvider, MftVolumeRequest};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Win32 `FILE_ATTRIBUTE_DIRECTORY`.
@@ -18,9 +24,22 @@ pub const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
 
 /// Maximum directory depth allowed during parent FRN chain reconstruction.
 pub const MAX_MFT_PATH_DEPTH: usize = 256;
+/// Streaming batch size matching `src/index.rs::WORKER_BATCH`.
+pub const MFT_STREAM_BATCH_SIZE: usize = 1024;
+/// Narrow non-root subtrees smaller than this threshold stay on standard parallel walk
+/// so tiny folders never pay full-volume MFT enumeration overhead.
+pub const DEFAULT_MIN_MFT_SCOPE_ENTRIES: usize = 2_000;
+pub const DEFAULT_MIN_MFT_SCOPE_DIRS: usize = 64;
 
 const USN_V2_HEADER_LEN: usize = 60;
 const USN_V3_HEADER_LEN: usize = 76;
+const NONE_NODE: u32 = u32::MAX;
+const FRN_FLAG_DIRECTORY: u16 = 1 << 0;
+const FRN_FLAG_CLOUD_PLACEHOLDER: u16 = 1 << 1;
+const FRN_FLAG_REPARSE_POINT: u16 = 1 << 2;
+/// NTFS root directory (`\`) always occupies MFT record index 5 (lower 48 bits).
+const NTFS_ROOT_RECORD_INDEX: u128 = 5;
+const NTFS_RECORD_INDEX_MASK: u128 = 0x0000_FFFF_FFFF_FFFF;
 
 /// Access status for non-elevated NTFS MFT volume enumeration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,7 +50,9 @@ pub enum MftAccessState {
     Unavailable,
 }
 
-/// Metadata and MFT accessibility state for a fixed Windows drive.
+/// Metadata, USN readability, and MFT accessibility state for a fixed Windows drive.
+/// `usn_journal_readable` and `mft_accessible` are probed independently: standard users can
+/// often read unprivileged USN journals on `C:\` while `FSCTL_ENUM_USN_DATA` (MFT) is denied.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NtfsVolumeInfo {
     pub drive_letter: String,
@@ -39,6 +60,8 @@ pub struct NtfsVolumeInfo {
     pub volume_label: String,
     pub filesystem: String,
     pub mft_accessible: bool,
+    #[serde(default)]
+    pub usn_journal_readable: bool,
     pub access_state: MftAccessState,
     pub fallback_reason: Option<String>,
     #[serde(default)]
@@ -69,6 +92,31 @@ pub fn classify_mft_attributes(file_attributes: u32) -> MftAttributeFlags {
                 | FILE_ATTRIBUTE_OFFLINE))
             != 0,
         is_reparse_point: (file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0,
+    }
+}
+
+/// Compact 16-byte MFT node referencing the contiguous UTF-16 name arena and an
+/// interned parent FRN handle (preserving full V2 64-bit / V3 128-bit sequence numbers).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrnNode {
+    pub parent_frn_id: u32,
+    pub name_offset: u32,
+    pub name_len: u16,
+    pub flags: u16,
+    pub file_attributes: u32,
+}
+
+impl FrnNode {
+    pub fn is_directory(self) -> bool {
+        (self.flags & FRN_FLAG_DIRECTORY) != 0
+    }
+
+    pub fn is_cloud_placeholder(self) -> bool {
+        (self.flags & FRN_FLAG_CLOUD_PLACEHOLDER) != 0
+    }
+
+    pub fn is_reparse_point(self) -> bool {
+        (self.flags & FRN_FLAG_REPARSE_POINT) != 0
     }
 }
 
@@ -130,7 +178,681 @@ pub enum MftScanOutcome {
     },
 }
 
-/// Detects fixed drives and checks read-only `\\.\X:` MFT accessibility without UAC prompts.
+/// Statistics returned by [`CompactMftGraph::emit_batches`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MftEmitStats {
+    pub enumerated: u64,
+    pub emitted: u64,
+    pub skipped_cyclic_or_deep: u64,
+    pub cancelled: bool,
+}
+
+#[derive(Clone, Debug)]
+enum DirResolveState {
+    Unresolved,
+    Invalid,
+    Root,
+    /// Directory is inside at least one configured root; all children inherit scope.
+    Inside(Arc<str>),
+    /// Directory is a strict ancestor of a configured root; only matching children enter scope.
+    Ancestor(Arc<str>),
+    /// Directory is completely outside all configured roots; children skip with 0 allocations.
+    Outside,
+}
+
+/// Memory-bounded NTFS MFT graph:
+/// - Compact 16-byte `FrnNode`s (never deduplicates hard-linked file records)
+/// - Independent full-width V2/V3 FRN map (zero sequence-number truncation)
+/// - Contiguous UTF-16 filename arena (zero per-record heap `String` allocation)
+/// - Streaming batched path emission scoped to configured roots
+#[derive(Default)]
+pub struct CompactMftGraph {
+    nodes: Vec<FrnNode>,
+    utf16_arena: Vec<u16>,
+    frn_to_id: HashMap<u128, u32>,
+    frn_values: Vec<u128>,
+    dir_node_by_frn_id: Vec<u32>,
+    total_raw_records: usize,
+    skipped_invalid_at_ingest: usize,
+}
+
+impl CompactMftGraph {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn total_raw_records(&self) -> usize {
+        self.total_raw_records
+    }
+
+    pub fn skipped_invalid_at_ingest(&self) -> usize {
+        self.skipped_invalid_at_ingest
+    }
+
+    pub fn arena_units(&self) -> usize {
+        self.utf16_arena.len()
+    }
+
+    fn intern_frn(&mut self, frn: u128) -> Result<u32> {
+        if let Some(&id) = self.frn_to_id.get(&frn) {
+            return Ok(id);
+        }
+        let id = u32::try_from(self.frn_values.len())
+            .map_err(|_| anyhow::anyhow!("MFT FRN table exceeded u32 capacity"))?;
+        self.frn_values.push(frn);
+        self.dir_node_by_frn_id.push(NONE_NODE);
+        self.frn_to_id.insert(frn, id);
+        Ok(id)
+    }
+
+    /// Pushes one parsed MFT record directly from raw UTF-16 filename bytes into the compact arena.
+    pub fn push_record_utf16(
+        &mut self,
+        file_ref: u128,
+        parent_file_ref: u128,
+        file_attributes: u32,
+        name_utf16_le: &[u8],
+    ) -> Result<()> {
+        self.total_raw_records += 1;
+        ensure!(
+            name_utf16_le.len().is_multiple_of(2),
+            "USN FileNameLength {} must be even UTF-16 byte count",
+            name_utf16_le.len()
+        );
+        let unit_count = name_utf16_le.len() / 2;
+        if unit_count == 0 || unit_count > u16::MAX as usize {
+            self.skipped_invalid_at_ingest += 1;
+            return Ok(());
+        }
+
+        // Validate segment characters directly on UTF-16 units without heap allocation.
+        const SLASH: u16 = b'/' as u16;
+        const BACKSLASH: u16 = b'\\' as u16;
+        const DOT: u16 = b'.' as u16;
+        let (pairs, rem) = name_utf16_le.as_chunks::<2>();
+        debug_assert!(rem.is_empty());
+        let first = u16::from_le_bytes(pairs[0]);
+        if (unit_count == 1 && first == DOT)
+            || (unit_count == 2 && first == DOT && u16::from_le_bytes(pairs[1]) == DOT)
+        {
+            self.skipped_invalid_at_ingest += 1;
+            return Ok(());
+        }
+        for pair in pairs {
+            let unit = u16::from_le_bytes(*pair);
+            if unit == 0 || unit == SLASH || unit == BACKSLASH {
+                self.skipped_invalid_at_ingest += 1;
+                return Ok(());
+            }
+        }
+
+        // Catch direct self-parent cycle immediately.
+        if file_ref == parent_file_ref {
+            self.skipped_invalid_at_ingest += 1;
+            return Ok(());
+        }
+
+        let name_offset = u32::try_from(self.utf16_arena.len())
+            .map_err(|_| anyhow::anyhow!("MFT UTF-16 name arena exceeded u32 capacity"))?;
+        self.utf16_arena.reserve(unit_count);
+        for pair in pairs {
+            self.utf16_arena.push(u16::from_le_bytes(*pair));
+        }
+
+        let parent_frn_id = self.intern_frn(parent_file_ref)?;
+        let attr_flags = classify_mft_attributes(file_attributes);
+        let mut flags = 0u16;
+        if attr_flags.is_directory {
+            flags |= FRN_FLAG_DIRECTORY;
+        }
+        if attr_flags.is_cloud_placeholder {
+            flags |= FRN_FLAG_CLOUD_PLACEHOLDER;
+        }
+        if attr_flags.is_reparse_point {
+            flags |= FRN_FLAG_REPARSE_POINT;
+        }
+
+        let node_idx = u32::try_from(self.nodes.len())
+            .map_err(|_| anyhow::anyhow!("MFT node table exceeded u32 capacity"))?;
+        self.nodes.push(FrnNode {
+            parent_frn_id,
+            name_offset,
+            name_len: unit_count as u16,
+            flags,
+            file_attributes,
+        });
+
+        // Register directories in the independent FRN map (preserving full V2/V3 FRN + seq).
+        // Non-directory files are NOT deduplicated so hard links with distinct (parent, name)
+        // both reconstruct to their visible paths.
+        if attr_flags.is_directory {
+            let self_frn_id = self.intern_frn(file_ref)?;
+            let slot = &mut self.dir_node_by_frn_id[self_frn_id as usize];
+            if *slot == NONE_NODE {
+                *slot = node_idx;
+            }
+        } else if let Some(&existing_id) = self.frn_to_id.get(&file_ref) {
+            // Keep non-directory fallback only if nothing yet occupies the slot (corrupt test data).
+            let slot = &mut self.dir_node_by_frn_id[existing_id as usize];
+            if *slot == NONE_NODE {
+                *slot = node_idx;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Parses one `FSCTL_ENUM_USN_DATA` page (`[u64 next_frn][USN_RECORD_V2/V3...]`)
+    /// directly into the compact graph with zero intermediate `UsnRecordEntry` allocation.
+    /// Returns `(next_file_reference_number, records_in_page)`.
+    pub fn ingest_enum_page(&mut self, buf: &[u8]) -> Result<(u64, usize)> {
+        ensure!(
+            buf.len() >= 8,
+            "USN enumeration buffer too small ({} bytes; expected >= 8)",
+            buf.len()
+        );
+        let next_frn = u64::from_le_bytes(buf[..8].try_into().expect("8-byte USN header"));
+        let records_buf = &buf[8..];
+        let mut offset = 0usize;
+        let mut page_count = 0usize;
+
+        while offset < records_buf.len() {
+            let remaining = records_buf.len() - offset;
+            ensure!(
+                remaining >= 8,
+                "truncated USN record header at byte offset {offset}"
+            );
+            let rec = &records_buf[offset..];
+            let record_len = read_u32_le(rec, 0)? as usize;
+            ensure!(
+                record_len >= 8 && record_len <= remaining,
+                "invalid USN RecordLength {record_len} at offset {offset} (remaining {remaining})"
+            );
+            let record_slice = &rec[..record_len];
+            let major_version = read_u16_le(record_slice, 4)?;
+
+            match major_version {
+                2 => {
+                    ensure!(
+                        record_slice.len() >= USN_V2_HEADER_LEN,
+                        "truncated USN_RECORD_V2 ({} bytes)",
+                        record_slice.len()
+                    );
+                    let file_ref = u128::from(read_u64_le(record_slice, 8)?);
+                    let parent_file_ref = u128::from(read_u64_le(record_slice, 16)?);
+                    let file_attributes = read_u32_le(record_slice, 52)?;
+                    let name_len = read_u16_le(record_slice, 56)? as usize;
+                    let name_offset = read_u16_le(record_slice, 58)? as usize;
+                    let name_bytes =
+                        slice_usn_filename(record_slice, USN_V2_HEADER_LEN, name_offset, name_len)?;
+                    self.push_record_utf16(file_ref, parent_file_ref, file_attributes, name_bytes)?;
+                    page_count += 1;
+                }
+                3 => {
+                    ensure!(
+                        record_slice.len() >= USN_V3_HEADER_LEN,
+                        "truncated USN_RECORD_V3 ({} bytes)",
+                        record_slice.len()
+                    );
+                    let file_ref = read_u128_le(record_slice, 8)?;
+                    let parent_file_ref = read_u128_le(record_slice, 24)?;
+                    let file_attributes = read_u32_le(record_slice, 68)?;
+                    let name_len = read_u16_le(record_slice, 72)? as usize;
+                    let name_offset = read_u16_le(record_slice, 74)? as usize;
+                    let name_bytes =
+                        slice_usn_filename(record_slice, USN_V3_HEADER_LEN, name_offset, name_len)?;
+                    self.push_record_utf16(file_ref, parent_file_ref, file_attributes, name_bytes)?;
+                    page_count += 1;
+                }
+                v if v >= 4 => {
+                    // Skip newer kernel record revisions while preserving forward offset alignment.
+                }
+                v => bail!("unsupported USN record major version {v}"),
+            }
+
+            offset += record_len;
+        }
+
+        Ok((next_frn, page_count))
+    }
+
+    fn decode_node_name(&self, node: FrnNode) -> String {
+        let start = node.name_offset as usize;
+        let end = start + node.name_len as usize;
+        String::from_utf16_lossy(&self.utf16_arena[start..end])
+    }
+
+    /// Streams reconstructed [`MftCandidateEntry`] batches matching `scope_roots` (or the entire
+    /// drive when `scope_roots` is empty or contains the drive root) without retaining all full paths.
+    pub fn emit_batches(
+        &self,
+        drive_root: &str,
+        scope_roots: &[PathBuf],
+        known_root_frn: Option<u128>,
+        batch_size: usize,
+        cancel: &AtomicBool,
+        on_batch: &mut dyn FnMut(Vec<MftCandidateEntry>) -> Result<()>,
+    ) -> Result<MftEmitStats> {
+        let root_prefix = drive_root.trim().trim_end_matches(['\\', '/']);
+        let normalized_roots: Vec<String> = scope_roots
+            .iter()
+            .map(|r| normalize_windows_filter_path(&r.to_string_lossy()))
+            .filter(|s| !s.is_empty())
+            .collect();
+        let whole_drive = normalized_roots.is_empty()
+            || normalized_roots
+                .iter()
+                .any(|r| r.eq_ignore_ascii_case(root_prefix));
+
+        let mut dir_states: Vec<DirResolveState> =
+            vec![DirResolveState::Unresolved; self.frn_values.len()];
+        let mut chain: Vec<u32> = Vec::with_capacity(32);
+
+        let batch_cap = batch_size.max(1);
+        let mut batch: Vec<MftCandidateEntry> = Vec::with_capacity(batch_cap);
+        let mut stats = MftEmitStats {
+            enumerated: self.total_raw_records as u64,
+            emitted: 0,
+            skipped_cyclic_or_deep: self.skipped_invalid_at_ingest as u64,
+            cancelled: false,
+        };
+
+        for (idx, &node) in self.nodes.iter().enumerate() {
+            if (idx & 0xFF) == 0 && cancel.load(Ordering::Acquire) {
+                stats.cancelled = true;
+                return Ok(stats);
+            }
+
+            let parent_state = self.resolve_dir_state(
+                node.parent_frn_id,
+                root_prefix,
+                &normalized_roots,
+                whole_drive,
+                known_root_frn,
+                &mut dir_states,
+                &mut chain,
+            );
+
+            match parent_state {
+                DirResolveState::Invalid => {
+                    stats.skipped_cyclic_or_deep += 1;
+                    continue;
+                }
+                DirResolveState::Outside => continue,
+                DirResolveState::Root => {
+                    let name = self.decode_node_name(node);
+                    let mut full = String::with_capacity(root_prefix.len() + 1 + name.len());
+                    full.push_str(root_prefix);
+                    full.push('\\');
+                    full.push_str(&name);
+                    if !whole_drive && !path_is_inside_any_root(&full, &normalized_roots) {
+                        continue;
+                    }
+                    batch.push(MftCandidateEntry {
+                        path: PathBuf::from(full),
+                        file_attributes: node.file_attributes,
+                        is_directory: node.is_directory(),
+                        is_cloud_placeholder: node.is_cloud_placeholder(),
+                        is_reparse_point: node.is_reparse_point(),
+                    });
+                    stats.emitted += 1;
+                }
+                DirResolveState::Inside(parent_path) => {
+                    let name = self.decode_node_name(node);
+                    let mut full = String::with_capacity(parent_path.len() + 1 + name.len());
+                    full.push_str(&parent_path);
+                    full.push('\\');
+                    full.push_str(&name);
+                    batch.push(MftCandidateEntry {
+                        path: PathBuf::from(full),
+                        file_attributes: node.file_attributes,
+                        is_directory: node.is_directory(),
+                        is_cloud_placeholder: node.is_cloud_placeholder(),
+                        is_reparse_point: node.is_reparse_point(),
+                    });
+                    stats.emitted += 1;
+                }
+                DirResolveState::Ancestor(parent_path) => {
+                    let name = self.decode_node_name(node);
+                    let mut full = String::with_capacity(parent_path.len() + 1 + name.len());
+                    full.push_str(&parent_path);
+                    full.push('\\');
+                    full.push_str(&name);
+                    if !path_is_inside_any_root(&full, &normalized_roots) {
+                        continue;
+                    }
+                    batch.push(MftCandidateEntry {
+                        path: PathBuf::from(full),
+                        file_attributes: node.file_attributes,
+                        is_directory: node.is_directory(),
+                        is_cloud_placeholder: node.is_cloud_placeholder(),
+                        is_reparse_point: node.is_reparse_point(),
+                    });
+                    stats.emitted += 1;
+                }
+                DirResolveState::Unresolved => unreachable!("resolve_dir_state always resolves"),
+            }
+
+            if batch.len() >= batch_cap {
+                let to_send = std::mem::replace(&mut batch, Vec::with_capacity(batch_cap));
+                on_batch(to_send)?;
+                if cancel.load(Ordering::Acquire) {
+                    stats.cancelled = true;
+                    return Ok(stats);
+                }
+            }
+        }
+
+        if !batch.is_empty() {
+            on_batch(batch)?;
+        }
+        Ok(stats)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_dir_state(
+        &self,
+        start_frn_id: u32,
+        root_prefix: &str,
+        normalized_roots: &[String],
+        whole_drive: bool,
+        known_root_frn: Option<u128>,
+        states: &mut [DirResolveState],
+        chain: &mut Vec<u32>,
+    ) -> DirResolveState {
+        if !matches!(states[start_frn_id as usize], DirResolveState::Unresolved) {
+            return states[start_frn_id as usize].clone();
+        }
+
+        chain.clear();
+        let mut curr = start_frn_id;
+        let terminal: DirResolveState = loop {
+            match &states[curr as usize] {
+                DirResolveState::Unresolved => {}
+                resolved => {
+                    break resolved.clone();
+                }
+            }
+
+            let node_idx = self.dir_node_by_frn_id[curr as usize];
+            if node_idx == NONE_NODE {
+                let frn = self.frn_values[curr as usize];
+                let is_root = match known_root_frn {
+                    Some(expected) => frn == expected || is_ntfs_root_frn(frn),
+                    None => true,
+                };
+                let state = if is_root {
+                    DirResolveState::Root
+                } else {
+                    DirResolveState::Invalid
+                };
+                states[curr as usize] = state.clone();
+                break state;
+            }
+
+            // Cycle or depth guard: reserve 1 slot for the child node itself (`MAX_MFT_PATH_DEPTH`).
+            if chain.contains(&curr) || chain.len() + 1 >= MAX_MFT_PATH_DEPTH {
+                break DirResolveState::Invalid;
+            }
+
+            chain.push(curr);
+            curr = self.nodes[node_idx as usize].parent_frn_id;
+        };
+
+        let mut base = terminal;
+        // Check depth including already-resolved prefix path segments when `base` is resolved.
+        let mut current_depth = match &base {
+            DirResolveState::Inside(p) | DirResolveState::Ancestor(p) => {
+                p.bytes().filter(|&b| b == b'\\').count()
+            }
+            _ => 0,
+        };
+
+        // Unwind from topmost ancestor down to `start_frn_id`, memoizing every directory once.
+        for &frn_id in chain.iter().rev() {
+            current_depth += 1;
+            if current_depth >= MAX_MFT_PATH_DEPTH {
+                base = DirResolveState::Invalid;
+                states[frn_id as usize] = DirResolveState::Invalid;
+                continue;
+            }
+            let node = self.nodes[self.dir_node_by_frn_id[frn_id as usize] as usize];
+            base = match base {
+                DirResolveState::Invalid => DirResolveState::Invalid,
+                DirResolveState::Outside => DirResolveState::Outside,
+                DirResolveState::Root => {
+                    let name = self.decode_node_name(node);
+                    let mut path = String::with_capacity(root_prefix.len() + 1 + name.len());
+                    path.push_str(root_prefix);
+                    path.push('\\');
+                    path.push_str(&name);
+                    classify_dir_path(path, normalized_roots, whole_drive)
+                }
+                DirResolveState::Inside(ref parent_path) => {
+                    let name = self.decode_node_name(node);
+                    let mut path = String::with_capacity(parent_path.len() + 1 + name.len());
+                    path.push_str(parent_path);
+                    path.push('\\');
+                    path.push_str(&name);
+                    DirResolveState::Inside(Arc::from(path))
+                }
+                DirResolveState::Ancestor(ref parent_path) => {
+                    let name = self.decode_node_name(node);
+                    let mut path = String::with_capacity(parent_path.len() + 1 + name.len());
+                    path.push_str(parent_path);
+                    path.push('\\');
+                    path.push_str(&name);
+                    classify_dir_path(path, normalized_roots, whole_drive)
+                }
+                DirResolveState::Unresolved => unreachable!(),
+            };
+            states[frn_id as usize] = base.clone();
+        }
+
+        states[start_frn_id as usize].clone()
+    }
+}
+
+fn is_ntfs_root_frn(frn: u128) -> bool {
+    (frn & NTFS_RECORD_INDEX_MASK) == NTFS_ROOT_RECORD_INDEX
+}
+
+fn normalize_windows_filter_path(raw: &str) -> String {
+    let stripped = raw
+        .trim()
+        .strip_prefix(r"\\?\")
+        .unwrap_or(raw.trim())
+        .replace('/', "\\");
+    stripped.trim_end_matches('\\').to_string()
+}
+
+fn path_starts_with_ci(path: &str, prefix: &str) -> bool {
+    if path.len() < prefix.len() {
+        return false;
+    }
+    let Some((head, tail)) = path.split_at_checked(prefix.len()) else {
+        return false;
+    };
+    head.eq_ignore_ascii_case(prefix) && (tail.is_empty() || tail.starts_with('\\'))
+}
+
+fn path_is_inside_any_root(path: &str, normalized_roots: &[String]) -> bool {
+    normalized_roots
+        .iter()
+        .any(|root| path_starts_with_ci(path, root))
+}
+
+fn classify_dir_path(
+    path: String,
+    normalized_roots: &[String],
+    whole_drive: bool,
+) -> DirResolveState {
+    if whole_drive || path_is_inside_any_root(&path, normalized_roots) {
+        return DirResolveState::Inside(Arc::from(path));
+    }
+    if normalized_roots
+        .iter()
+        .any(|root| path_starts_with_ci(root, &path))
+    {
+        return DirResolveState::Ancestor(Arc::from(path));
+    }
+    DirResolveState::Outside
+}
+
+/// Evaluates whether MFT enumeration should be attempted for `roots` on `drive`:
+/// - External volumes stay on the independent external catalog boundary (`Err("external_volume")`).
+/// - Drive roots (`X:\`), top-level roots (`X:\Folder`), or `USERPROFILE` are eligible immediately.
+/// - Narrow deep subtrees perform a fast bounded BFS probe up to `(min_entries, min_dirs)` so small
+///   folders stay on standard parallel walk without wasting a full-volume MFT pass.
+pub fn evaluate_mft_scope_eligibility(
+    drive: u8,
+    roots: &[PathBuf],
+    min_entries: usize,
+    min_dirs: usize,
+    is_external: impl Fn(&Path) -> bool,
+) -> std::result::Result<(), String> {
+    if roots.is_empty() {
+        return Err("no_roots_on_volume".to_string());
+    }
+    let drive_root = PathBuf::from(format!("{}:\\", (drive as char).to_ascii_uppercase()));
+    if is_external(&drive_root) || roots.iter().any(|r| is_external(r)) {
+        return Err("external_volume".to_string());
+    }
+
+    let user_profile = std::env::var_os("USERPROFILE")
+        .filter(|v| !v.is_empty())
+        .map(|v| normalize_windows_filter_path(&v.to_string_lossy()));
+
+    for root in roots {
+        let norm = normalize_windows_filter_path(&root.to_string_lossy());
+        let depth = norm.bytes().filter(|&b| b == b'\\').count();
+        if depth <= 1 {
+            return Ok(());
+        }
+        if user_profile
+            .as_deref()
+            .is_some_and(|profile| norm.eq_ignore_ascii_case(profile))
+        {
+            return Ok(());
+        }
+    }
+
+    if min_entries == 0 && min_dirs == 0 {
+        return Ok(());
+    }
+
+    // Fast bounded breadth-first size probe for narrow deep roots.
+    let mut queue: VecDeque<PathBuf> = roots.iter().cloned().collect();
+    let mut entries_seen = 0usize;
+    let mut dirs_seen = 0usize;
+
+    while let Some(dir) = queue.pop_front() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for item in rd.flatten() {
+            entries_seen += 1;
+            if item.file_type().is_ok_and(|ft| ft.is_dir()) {
+                dirs_seen += 1;
+                if dirs_seen >= min_dirs {
+                    return Ok(());
+                }
+                queue.push_back(item.path());
+            }
+            if entries_seen >= min_entries {
+                return Ok(());
+            }
+        }
+    }
+
+    Err("small_scope_standard_preferred".to_string())
+}
+
+/// Production Windows NTFS MFT provider implementing `lumen::MftVolumeProvider`.
+#[derive(Clone, Debug)]
+pub struct WindowsMftProvider {
+    min_small_scope_entries: usize,
+    min_small_scope_dirs: usize,
+}
+
+impl Default for WindowsMftProvider {
+    fn default() -> Self {
+        Self {
+            min_small_scope_entries: DEFAULT_MIN_MFT_SCOPE_ENTRIES,
+            min_small_scope_dirs: DEFAULT_MIN_MFT_SCOPE_DIRS,
+        }
+    }
+}
+
+impl WindowsMftProvider {
+    pub fn with_small_scope_thresholds(min_entries: usize, min_dirs: usize) -> Self {
+        Self {
+            min_small_scope_entries: min_entries,
+            min_small_scope_dirs: min_dirs,
+        }
+    }
+}
+
+impl MftVolumeProvider for WindowsMftProvider {
+    fn probe_volume(&self, req: &MftVolumeRequest) -> std::result::Result<(), String> {
+        let letter = (req.drive as char).to_ascii_uppercase();
+        if !letter.is_ascii_alphabetic() {
+            return Err("invalid_drive_letter".to_string());
+        }
+        evaluate_mft_scope_eligibility(
+            letter as u8,
+            &req.roots,
+            self.min_small_scope_entries,
+            self.min_small_scope_dirs,
+            lumen::is_external_path,
+        )?;
+        #[cfg(windows)]
+        {
+            probe_mft_volume_access_windows(letter)
+                .map(|_| ())
+                .map_err(|(_, reason)| reason)
+        }
+        #[cfg(not(windows))]
+        {
+            Err("non_windows_platform".to_string())
+        }
+    }
+
+    fn enumerate_volume_batches(
+        &self,
+        req: &MftVolumeRequest,
+        cancel: &AtomicBool,
+        on_batch: &mut dyn FnMut(Vec<MftCandidateEntry>) -> Result<()>,
+    ) -> Result<MftEnumOutcome> {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(MftEnumOutcome::Cancelled);
+        }
+        let letter = (req.drive as char).to_ascii_uppercase();
+        if !letter.is_ascii_alphabetic() {
+            return Ok(MftEnumOutcome::Fallback {
+                reason: "invalid_drive_letter".to_string(),
+            });
+        }
+        #[cfg(windows)]
+        {
+            enumerate_volume_batches_windows(letter, req, cancel, on_batch)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = on_batch;
+            Ok(MftEnumOutcome::Fallback {
+                reason: "non_windows_platform".to_string(),
+            })
+        }
+    }
+}
+
+/// Detects fixed drives and checks read-only USN journal readability and `\\.\X:` MFT
+/// enumerability independently without UAC prompts or journal modification.
 pub fn detect_ntfs_volumes() -> Vec<NtfsVolumeInfo> {
     #[cfg(windows)]
     {
@@ -251,12 +973,12 @@ fn parse_usn_v3(rec: &[u8]) -> Result<UsnRecordEntry> {
     })
 }
 
-fn decode_usn_filename(
+fn slice_usn_filename(
     rec: &[u8],
     min_offset: usize,
     name_offset: usize,
     name_len: usize,
-) -> Result<String> {
+) -> Result<&[u8]> {
     ensure!(
         name_offset >= min_offset,
         "USN FileNameOffset {name_offset} overlaps fixed header (< {min_offset})"
@@ -269,7 +991,16 @@ fn decode_usn_filename(
         .checked_add(name_len)
         .filter(|&end| end <= rec.len())
         .ok_or_else(|| anyhow::anyhow!("USN FileName span exceeds record bounds"))?;
-    let name_bytes = &rec[name_offset..end];
+    Ok(&rec[name_offset..end])
+}
+
+fn decode_usn_filename(
+    rec: &[u8],
+    min_offset: usize,
+    name_offset: usize,
+    name_len: usize,
+) -> Result<String> {
+    let name_bytes = slice_usn_filename(rec, min_offset, name_offset, name_len)?;
     let (pairs, rem) = name_bytes.as_chunks::<2>();
     debug_assert!(rem.is_empty());
     let utf16: Vec<u16> = pairs.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
@@ -316,91 +1047,73 @@ fn read_u128_le(buf: &[u8], offset: usize) -> Result<u128> {
     Ok(u128::from_le_bytes(slice))
 }
 
-fn is_valid_segment_name(name: &str) -> bool {
-    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0'])
-}
-
-/// Reconstructs rooted Windows paths (`X:\dir\file`) from parent FRNs with cycle & depth guards.
+/// Reconstructs rooted Windows paths (`X:\dir\file`) from parent FRNs with cycle & depth guards
+/// using [`CompactMftGraph`].
 pub fn reconstruct_mft_paths(
     drive_root: &str,
     entries: &[UsnRecordEntry],
 ) -> MftReconstructionResult {
-    let root_prefix = drive_root.trim().trim_end_matches(['\\', '/']);
-
-    // Map FRN -> entry index (preferring directory entries if duplicate FRNs occur).
-    let mut by_ref: HashMap<u128, usize> = HashMap::with_capacity(entries.len());
-    for (idx, entry) in entries.iter().enumerate() {
-        by_ref
-            .entry(entry.file_ref)
-            .and_modify(|existing| {
-                if !entries[*existing].flags.is_directory && entry.flags.is_directory {
-                    *existing = idx;
-                }
-            })
-            .or_insert(idx);
+    let mut graph = CompactMftGraph::new();
+    let mut refs_for_valid_nodes: Vec<(u128, u128)> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let mut utf16_bytes = Vec::with_capacity(entry.file_name.len() * 2);
+        for unit in entry.file_name.encode_utf16() {
+            utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        let before = graph.node_count();
+        let _ = graph.push_record_utf16(
+            entry.file_ref,
+            entry.parent_file_ref,
+            entry.file_attributes,
+            &utf16_bytes,
+        );
+        if graph.node_count() > before {
+            refs_for_valid_nodes.push((entry.file_ref, entry.parent_file_ref));
+        }
     }
 
-    let mut out = Vec::with_capacity(entries.len());
-    let mut skipped_cyclic_or_deep = 0usize;
-    let mut visited: HashSet<u128> = HashSet::with_capacity(16);
-    let mut segments: Vec<&str> = Vec::with_capacity(16);
+    let root_prefix = drive_root.trim().trim_end_matches(['\\', '/']);
+    let mut dir_states = vec![DirResolveState::Unresolved; graph.frn_values.len()];
+    let mut chain = Vec::with_capacity(32);
+    let mut out = Vec::with_capacity(graph.nodes.len());
+    let mut skipped_cyclic_or_deep = graph.skipped_invalid_at_ingest;
 
-    for entry in entries {
-        if !is_valid_segment_name(&entry.file_name) {
-            skipped_cyclic_or_deep += 1;
-            continue;
-        }
-
-        visited.clear();
-        segments.clear();
-        visited.insert(entry.file_ref);
-        segments.push(entry.file_name.as_str());
-
-        let mut curr_parent = entry.parent_file_ref;
-        let mut corrupt_or_deep = false;
-
-        while let Some(&parent_idx) = by_ref.get(&curr_parent) {
-            if !visited.insert(curr_parent) || segments.len() >= MAX_MFT_PATH_DEPTH {
-                corrupt_or_deep = true;
-                break;
+    for (idx, &node) in graph.nodes.iter().enumerate() {
+        let state = graph.resolve_dir_state(
+            node.parent_frn_id,
+            root_prefix,
+            &[],
+            true,
+            None,
+            &mut dir_states,
+            &mut chain,
+        );
+        let full_path = match state {
+            DirResolveState::Invalid | DirResolveState::Outside => {
+                skipped_cyclic_or_deep += 1;
+                continue;
             }
-            let parent = &entries[parent_idx];
-            if !is_valid_segment_name(&parent.file_name) {
-                corrupt_or_deep = true;
-                break;
+            DirResolveState::Root => {
+                let name = graph.decode_node_name(node);
+                format!("{root_prefix}\\{name}")
             }
-            segments.push(parent.file_name.as_str());
-            curr_parent = parent.parent_file_ref;
-        }
-
-        // Also catch direct self-parent cycle if entry wasn't in by_ref under its own parent.
-        if !corrupt_or_deep && visited.contains(&curr_parent) && by_ref.contains_key(&curr_parent) {
-            corrupt_or_deep = true;
-        }
-
-        if corrupt_or_deep {
-            skipped_cyclic_or_deep += 1;
-            continue;
-        }
-
-        segments.reverse();
-        let total_len = root_prefix.len() + segments.iter().map(|s| 1 + s.len()).sum::<usize>();
-        let mut full_path = String::with_capacity(total_len);
-        full_path.push_str(root_prefix);
-        for seg in &segments {
-            full_path.push('\\');
-            full_path.push_str(seg);
-        }
-
+            DirResolveState::Inside(parent) | DirResolveState::Ancestor(parent) => {
+                let name = graph.decode_node_name(node);
+                format!("{parent}\\{name}")
+            }
+            DirResolveState::Unresolved => unreachable!(),
+        };
+        let file_name = graph.decode_node_name(node);
+        let (file_ref, parent_file_ref) = refs_for_valid_nodes[idx];
         out.push(MftIndexedEntry {
             path: full_path,
-            file_name: entry.file_name.clone(),
-            file_ref: entry.file_ref,
-            parent_file_ref: entry.parent_file_ref,
-            file_attributes: entry.file_attributes,
-            is_directory: entry.flags.is_directory,
-            is_cloud_placeholder: entry.flags.is_cloud_placeholder,
-            is_reparse_point: entry.flags.is_reparse_point,
+            file_name,
+            file_ref,
+            parent_file_ref,
+            file_attributes: node.file_attributes,
+            is_directory: node.is_directory(),
+            is_cloud_placeholder: node.is_cloud_placeholder(),
+            is_reparse_point: node.is_reparse_point(),
         });
     }
 
@@ -429,7 +1142,7 @@ fn parse_drive_letter(drive_root: &str) -> Result<char> {
 /// Enumerates NTFS USN/MFT records on `drive_root` when already accessible without elevation,
 /// gracefully returning [`MftScanOutcome::FallbackToStandard`] on permission denial or non-NTFS.
 pub fn enumerate_ntfs_mft(drive_root: &str, cancel: &AtomicBool) -> MftScanOutcome {
-    if cancel.load(Ordering::Relaxed) {
+    if cancel.load(Ordering::Acquire) {
         return MftScanOutcome::Cancelled;
     }
 
@@ -462,6 +1175,12 @@ const DRIVE_FIXED: u32 = 3;
 const FSCTL_ENUM_USN_DATA: u32 = 590_003;
 #[cfg(windows)]
 const FSCTL_QUERY_USN_JOURNAL: u32 = 590_068;
+#[cfg(windows)]
+const ERROR_JOURNAL_DELETE_IN_PROGRESS_CODE: u32 = 1178;
+#[cfg(windows)]
+const ERROR_JOURNAL_NOT_ACTIVE_CODE: u32 = 1179;
+#[cfg(windows)]
+const FILE_ID_INFO_CLASS: i32 = 18;
 
 #[cfg(windows)]
 #[repr(C)]
@@ -483,6 +1202,67 @@ struct MftEnumDataV0 {
     start_file_reference_number: u64,
     low_usn: i64,
     high_usn: i64,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FileIdInfo {
+    volume_serial_number: u64,
+    file_id: [u8; 16],
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+struct ProcessMemoryCounters {
+    cb: u32,
+    page_fault_count: u32,
+    peak_working_set_size: usize,
+    working_set_size: usize,
+    quota_peak_paged_pool_usage: usize,
+    quota_paged_pool_usage: usize,
+    quota_peak_non_paged_pool_usage: usize,
+    quota_non_paged_pool_usage: usize,
+    pagefile_usage: usize,
+    peak_pagefile_usage: usize,
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn K32GetProcessMemoryInfo(
+        process: *mut core::ffi::c_void,
+        ppsmem_counters: *mut ProcessMemoryCounters,
+        cb: u32,
+    ) -> i32;
+    fn GetFileInformationByHandleEx(
+        h_file: *mut core::ffi::c_void,
+        file_information_class: i32,
+        lp_file_information: *mut core::ffi::c_void,
+        dw_buffer_size: u32,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+fn current_peak_working_set_bytes() -> u64 {
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let mut counters = ProcessMemoryCounters {
+        cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+        ..Default::default()
+    };
+    let ok = unsafe {
+        K32GetProcessMemoryInfo(
+            GetCurrentProcess().0,
+            &raw mut counters,
+            std::mem::size_of::<ProcessMemoryCounters>() as u32,
+        )
+    };
+    if ok != 0 {
+        counters.peak_working_set_size as u64
+    } else {
+        0
+    }
 }
 
 #[cfg(windows)]
@@ -540,16 +1320,199 @@ fn open_volume_read_only(
             if err.code() == HRESULT::from_win32(ERROR_ACCESS_DENIED.0) {
                 Err((
                     MftAccessState::RequiresElevation,
-                    "MFT access requires administrator elevation; falling back to standard indexer"
-                        .to_string(),
+                    "mft_access_denied".to_string(),
                 ))
             } else {
                 Err((
                     MftAccessState::Unavailable,
-                    format!("CreateFileW({device}) failed: {err}"),
+                    format!("volume_open_failed:0x{:08x}", err.code().0 as u32),
                 ))
             }
         }
+    }
+}
+
+#[cfg(windows)]
+fn query_usn_journal_readonly(
+    handle: windows::Win32::Foundation::HANDLE,
+) -> std::result::Result<UsnJournalDataV0, (MftAccessState, String)> {
+    use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+    use windows::Win32::System::IO::DeviceIoControl;
+    use windows_core::HRESULT;
+
+    let mut journal = UsnJournalDataV0::default();
+    let mut returned: u32 = 0;
+    match unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_QUERY_USN_JOURNAL,
+            None,
+            0,
+            Some((&raw mut journal).cast()),
+            std::mem::size_of::<UsnJournalDataV0>() as u32,
+            Some(&raw mut returned),
+            None,
+        )
+    } {
+        Ok(()) => {
+            if journal.usn_journal_id == 0 || journal.next_usn < 0 {
+                Err((
+                    MftAccessState::Unavailable,
+                    "usn_journal_invalid_state".to_string(),
+                ))
+            } else {
+                Ok(journal)
+            }
+        }
+        Err(err) => {
+            let code = err.code();
+            if code == HRESULT::from_win32(ERROR_ACCESS_DENIED.0) {
+                Err((
+                    MftAccessState::RequiresElevation,
+                    "mft_access_denied".to_string(),
+                ))
+            } else if code == HRESULT::from_win32(ERROR_JOURNAL_NOT_ACTIVE_CODE)
+                || code == HRESULT::from_win32(ERROR_JOURNAL_DELETE_IN_PROGRESS_CODE)
+            {
+                Err((
+                    MftAccessState::Unavailable,
+                    "usn_journal_inactive".to_string(),
+                ))
+            } else {
+                Err((
+                    MftAccessState::Unavailable,
+                    format!("usn_query_failed:0x{:08x}", code.0 as u32),
+                ))
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+const FILE_READ_ATTRIBUTES_MASK: u32 = 0x0000_0080;
+
+/// Checks whether unprivileged read-only USN journal query succeeds on `X:\`.
+/// Explicitly separated from MFT enumerability!
+#[cfg(windows)]
+fn probe_unprivileged_usn_readable_windows(letter: char) -> bool {
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_core::PCWSTR;
+
+    let root = format!("{letter}:\\");
+    let root_w = to_wide_null(&root);
+    let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    let flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL;
+    for access in [FILE_READ_ATTRIBUTES_MASK, 0] {
+        if let Ok(handle) = unsafe {
+            CreateFileW(
+                PCWSTR::from_raw(root_w.as_ptr()),
+                access,
+                share,
+                None,
+                OPEN_EXISTING,
+                flags,
+                None,
+            )
+        } {
+            let guard = HandleGuard(handle);
+            if query_usn_journal_readonly(guard.0).is_ok() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Queries the exact NTFS root directory (`X:\`) FRN so orphan records with deleted parents
+/// are never mis-rooted onto `X:\`.
+#[cfg(windows)]
+fn query_volume_root_frn_windows(letter: char) -> Option<u128> {
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_core::PCWSTR;
+
+    let root = format!("{letter}:\\");
+    let root_w = to_wide_null(&root);
+    let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR::from_raw(root_w.as_ptr()),
+            FILE_READ_ATTRIBUTES_MASK,
+            share,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL,
+            None,
+        )
+    }
+    .ok()?;
+    let guard = HandleGuard(handle);
+    let mut info = FileIdInfo::default();
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            guard.0.0,
+            FILE_ID_INFO_CLASS,
+            (&raw mut info).cast(),
+            std::mem::size_of::<FileIdInfo>() as u32,
+        )
+    };
+    (ok != 0).then(|| u128::from_le_bytes(info.file_id))
+}
+
+/// Performs a genuine read-only MFT enumerability probe (never UAC, never modifies USN journal):
+/// requires `\\.\X:` open + active USN journal + 1-page `FSCTL_ENUM_USN_DATA` authorization.
+#[cfg(windows)]
+fn probe_mft_volume_access_windows(
+    letter: char,
+) -> std::result::Result<(HandleGuard, UsnJournalDataV0), (MftAccessState, String)> {
+    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF};
+    use windows::Win32::System::IO::DeviceIoControl;
+    use windows_core::HRESULT;
+
+    let (_, filesystem) =
+        query_fixed_volume_info(letter).map_err(|reason| (MftAccessState::Unavailable, reason))?;
+    if !filesystem.eq_ignore_ascii_case("NTFS") {
+        return Err((MftAccessState::NotNtfs, "not_ntfs".to_string()));
+    }
+    let volume = open_volume_read_only(letter)?;
+    let journal = query_usn_journal_readonly(volume.0)?;
+
+    // Single read-only probe page to confirm the kernel actually permits FSCTL_ENUM_USN_DATA.
+    let probe_in = MftEnumDataV0 {
+        start_file_reference_number: 0,
+        low_usn: 0,
+        high_usn: journal.next_usn,
+    };
+    let mut probe_buf = vec![0u8; 64 * 1024];
+    let mut bytes_returned: u32 = 0;
+    let res = unsafe {
+        DeviceIoControl(
+            volume.0,
+            FSCTL_ENUM_USN_DATA,
+            Some((&raw const probe_in).cast()),
+            std::mem::size_of::<MftEnumDataV0>() as u32,
+            Some(probe_buf.as_mut_ptr().cast()),
+            probe_buf.len() as u32,
+            Some(&raw mut bytes_returned),
+            None,
+        )
+    };
+    match res {
+        Ok(()) => Ok((volume, journal)),
+        Err(err) if err.code() == HRESULT::from_win32(ERROR_HANDLE_EOF.0) => Ok((volume, journal)),
+        Err(err) if err.code() == HRESULT::from_win32(ERROR_ACCESS_DENIED.0) => Err((
+            MftAccessState::RequiresElevation,
+            "mft_access_denied".to_string(),
+        )),
+        Err(err) => Err((
+            MftAccessState::Unavailable,
+            format!("mft_enum_probe_failed:0x{:08x}", err.code().0 as u32),
+        )),
     }
 }
 
@@ -562,9 +1525,7 @@ fn query_fixed_volume_info(letter: char) -> std::result::Result<(String, String)
     let root_w = to_wide_null(&root);
     let drive_type = unsafe { GetDriveTypeW(PCWSTR::from_raw(root_w.as_ptr())) };
     if drive_type != DRIVE_FIXED {
-        return Err(format!(
-            "drive {letter}: is not a fixed drive (type {drive_type})"
-        ));
+        return Err(format!("not_fixed_drive:{drive_type}"));
     }
 
     let mut vol_label_w = [0u16; 260];
@@ -579,7 +1540,7 @@ fn query_fixed_volume_info(letter: char) -> std::result::Result<(String, String)
             Some(&mut fs_name_w),
         )
     }
-    .map_err(|err| format!("GetVolumeInformationW({root}) failed: {err}"))?;
+    .map_err(|err| format!("volume_info_failed:0x{:08x}", err.code().0 as u32))?;
 
     Ok((decode_wide_z(&vol_label_w), decode_wide_z(&fs_name_w)))
 }
@@ -603,7 +1564,7 @@ fn detect_ntfs_volumes_windows() -> Vec<NtfsVolumeInfo> {
         if unsafe { GetDriveTypeW(PCWSTR::from_raw(root_w.as_ptr())) } != DRIVE_FIXED {
             continue;
         }
-        let is_external = lumen::is_external_path(std::path::Path::new(&root_path));
+        let is_external = lumen::is_external_path(Path::new(&root_path));
 
         let (volume_label, filesystem) = match query_fixed_volume_info(letter) {
             Ok(info) => info,
@@ -614,6 +1575,7 @@ fn detect_ntfs_volumes_windows() -> Vec<NtfsVolumeInfo> {
                     volume_label: String::new(),
                     filesystem: String::new(),
                     mft_accessible: false,
+                    usn_journal_readable: false,
                     access_state: MftAccessState::Unavailable,
                     fallback_reason: Some(reason),
                     is_external,
@@ -629,23 +1591,41 @@ fn detect_ntfs_volumes_windows() -> Vec<NtfsVolumeInfo> {
                 volume_label,
                 filesystem: filesystem.clone(),
                 mft_accessible: false,
+                usn_journal_readable: false,
                 access_state: MftAccessState::NotNtfs,
-                fallback_reason: Some(format!("filesystem is {filesystem}, not NTFS")),
+                fallback_reason: Some("not_ntfs".to_string()),
                 is_external,
             });
             continue;
         }
 
-        match open_volume_read_only(letter) {
-            Ok(_handle) => volumes.push(NtfsVolumeInfo {
+        if is_external {
+            volumes.push(NtfsVolumeInfo {
+                drive_letter,
+                root_path,
+                volume_label,
+                filesystem,
+                mft_accessible: false,
+                usn_journal_readable: false,
+                access_state: MftAccessState::Unavailable,
+                fallback_reason: Some("external_volume".to_string()),
+                is_external: true,
+            });
+            continue;
+        }
+
+        let usn_journal_readable = probe_unprivileged_usn_readable_windows(letter);
+        match probe_mft_volume_access_windows(letter) {
+            Ok(_) => volumes.push(NtfsVolumeInfo {
                 drive_letter,
                 root_path,
                 volume_label,
                 filesystem,
                 mft_accessible: true,
+                usn_journal_readable: true,
                 access_state: MftAccessState::Available,
                 fallback_reason: None,
-                is_external,
+                is_external: false,
             }),
             Err((access_state, reason)) => volumes.push(NtfsVolumeInfo {
                 drive_letter,
@@ -653,9 +1633,10 @@ fn detect_ntfs_volumes_windows() -> Vec<NtfsVolumeInfo> {
                 volume_label,
                 filesystem,
                 mft_accessible: false,
+                usn_journal_readable,
                 access_state,
                 fallback_reason: Some(reason),
-                is_external,
+                is_external: false,
             }),
         }
     }
@@ -664,58 +1645,48 @@ fn detect_ntfs_volumes_windows() -> Vec<NtfsVolumeInfo> {
 }
 
 #[cfg(windows)]
-fn enumerate_ntfs_mft_windows(letter: char, cancel: &AtomicBool) -> MftScanOutcome {
+fn enumerate_volume_batches_windows(
+    letter: char,
+    req: &MftVolumeRequest,
+    cancel: &AtomicBool,
+    on_batch: &mut dyn FnMut(Vec<MftCandidateEntry>) -> Result<()>,
+) -> Result<MftEnumOutcome> {
     use windows::Win32::Foundation::ERROR_HANDLE_EOF;
     use windows::Win32::System::IO::DeviceIoControl;
     use windows_core::HRESULT;
 
     let root_path = format!("{letter}:\\");
-    let (_, filesystem) = match query_fixed_volume_info(letter) {
-        Ok(info) => info,
-        Err(reason) => return MftScanOutcome::FallbackToStandard { reason },
+    let (volume, journal) = match probe_mft_volume_access_windows(letter) {
+        Ok(pair) => pair,
+        Err((_, reason)) => return Ok(MftEnumOutcome::Fallback { reason }),
     };
-    if !filesystem.eq_ignore_ascii_case("NTFS") {
-        return MftScanOutcome::FallbackToStandard {
-            reason: format!("volume {root_path} filesystem is {filesystem}, not NTFS"),
-        };
+    if let Some(expected_id) = req.expected_journal_id
+        && journal.usn_journal_id != expected_id
+    {
+        return Ok(MftEnumOutcome::Fallback {
+            reason: "journal_id_mismatch".to_string(),
+        });
+    }
+    let high_usn = req.high_usn.unwrap_or(journal.next_usn);
+    if high_usn < 0 || high_usn > journal.next_usn {
+        return Ok(MftEnumOutcome::Fallback {
+            reason: "invalid_baseline_usn".to_string(),
+        });
     }
 
-    let volume = match open_volume_read_only(letter) {
-        Ok(handle) => handle,
-        Err((_, reason)) => return MftScanOutcome::FallbackToStandard { reason },
-    };
-
-    let mut journal = UsnJournalDataV0::default();
-    let mut returned: u32 = 0;
-    if let Err(err) = unsafe {
-        DeviceIoControl(
-            volume.0,
-            FSCTL_QUERY_USN_JOURNAL,
-            None,
-            0,
-            Some((&raw mut journal).cast()),
-            std::mem::size_of::<UsnJournalDataV0>() as u32,
-            Some(&raw mut returned),
-            None,
-        )
-    } {
-        return MftScanOutcome::FallbackToStandard {
-            reason: format!("FSCTL_QUERY_USN_JOURNAL failed on {root_path}: {err}"),
-        };
-    }
-
+    let known_root_frn = query_volume_root_frn_windows(letter);
     let mut enum_data = MftEnumDataV0 {
         start_file_reference_number: 0,
         low_usn: 0,
-        high_usn: journal.next_usn,
+        high_usn,
     };
-    let mut buffer = vec![0u8; 64 * 1024];
-    let mut raw_records = Vec::new();
+    let mut buffer = vec![0u8; 256 * 1024];
+    let mut graph = CompactMftGraph::new();
     let eof_hr = HRESULT::from_win32(ERROR_HANDLE_EOF.0);
 
     loop {
-        if cancel.load(Ordering::Relaxed) {
-            return MftScanOutcome::Cancelled;
+        if cancel.load(Ordering::Acquire) {
+            return Ok(MftEnumOutcome::Cancelled);
         }
         let mut bytes_returned: u32 = 0;
         let res = unsafe {
@@ -734,43 +1705,108 @@ fn enumerate_ntfs_mft_windows(letter: char, cancel: &AtomicBool) -> MftScanOutco
             if err.code() == eof_hr {
                 break;
             }
-            return MftScanOutcome::FallbackToStandard {
-                reason: format!("FSCTL_ENUM_USN_DATA failed on {root_path}: {err}"),
-            };
+            return Ok(MftEnumOutcome::Fallback {
+                reason: format!("mft_enum_failed:0x{:08x}", err.code().0 as u32),
+            });
         }
 
         let used = bytes_returned as usize;
         if used < 8 || used > buffer.len() {
-            break;
+            return Ok(MftEnumOutcome::Fallback {
+                reason: "mft_short_or_oversized_page".to_string(),
+            });
         }
-        let page = match parse_usn_enum_buffer(&buffer[..used]) {
-            Ok(page) => page,
-            Err(err) => {
-                return MftScanOutcome::FallbackToStandard {
-                    reason: format!("failed parsing USN enumeration buffer: {err}"),
-                };
+        let (next_frn, page_records) = match graph.ingest_enum_page(&buffer[..used]) {
+            Ok(pair) => pair,
+            Err(_) => {
+                return Ok(MftEnumOutcome::Fallback {
+                    reason: "mft_corrupt_page".to_string(),
+                });
             }
         };
         let prev_frn = enum_data.start_file_reference_number;
-        let next_frn = page.next_file_reference_number;
-        let batch_empty = page.records.is_empty();
-        raw_records.extend(page.records);
-        if batch_empty || next_frn <= prev_frn {
-            break;
+        if page_records == 0 || next_frn <= prev_frn {
+            // Distinguish clean EOF with empty trailing page from cursor stall.
+            if page_records == 0 {
+                break;
+            }
+            return Ok(MftEnumOutcome::Fallback {
+                reason: "mft_cursor_stalled".to_string(),
+            });
         }
         enum_data.start_file_reference_number = next_frn;
     }
 
-    let total_raw_records = raw_records.len();
-    let reconstructed = reconstruct_mft_paths(&root_path, &raw_records);
+    drop(buffer);
+    drop(volume);
 
-    MftScanOutcome::Completed {
-        drive_root: root_path,
-        entries: reconstructed.entries,
-        usn_journal_id: journal.usn_journal_id,
-        next_usn: journal.next_usn,
-        total_raw_records,
-        skipped_cyclic_or_deep: reconstructed.skipped_cyclic_or_deep,
+    let peak_working_set_bytes = current_peak_working_set_bytes();
+    let emit_stats = graph.emit_batches(
+        &root_path,
+        &req.roots,
+        known_root_frn,
+        MFT_STREAM_BATCH_SIZE,
+        cancel,
+        on_batch,
+    )?;
+    drop(graph);
+
+    if emit_stats.cancelled || cancel.load(Ordering::Acquire) {
+        return Ok(MftEnumOutcome::Cancelled);
+    }
+
+    Ok(MftEnumOutcome::Completed(MftEnumSummary {
+        enumerated: emit_stats.enumerated,
+        skipped_cyclic_or_deep: emit_stats.skipped_cyclic_or_deep,
+        peak_working_set_bytes: peak_working_set_bytes.max(current_peak_working_set_bytes()),
+        journal_id: journal.usn_journal_id,
+        baseline_usn: high_usn,
+    }))
+}
+
+#[cfg(windows)]
+fn enumerate_ntfs_mft_windows(letter: char, cancel: &AtomicBool) -> MftScanOutcome {
+    let root_path = format!("{letter}:\\");
+    let req = MftVolumeRequest {
+        drive: letter as u8,
+        roots: vec![PathBuf::from(&root_path)],
+        expected_journal_id: None,
+        high_usn: None,
+    };
+    let mut entries = Vec::new();
+    match enumerate_volume_batches_windows(letter, &req, cancel, &mut |batch| {
+        for item in batch {
+            let file_name = item
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            entries.push(MftIndexedEntry {
+                path: item.path.to_string_lossy().into_owned(),
+                file_name,
+                file_ref: 0,
+                parent_file_ref: 0,
+                file_attributes: item.file_attributes,
+                is_directory: item.is_directory,
+                is_cloud_placeholder: item.is_cloud_placeholder,
+                is_reparse_point: item.is_reparse_point,
+            });
+        }
+        Ok(())
+    }) {
+        Ok(MftEnumOutcome::Completed(summary)) => MftScanOutcome::Completed {
+            drive_root: root_path,
+            entries,
+            usn_journal_id: summary.journal_id,
+            next_usn: summary.baseline_usn,
+            total_raw_records: summary.enumerated as usize,
+            skipped_cyclic_or_deep: summary.skipped_cyclic_or_deep as usize,
+        },
+        Ok(MftEnumOutcome::Cancelled) => MftScanOutcome::Cancelled,
+        Ok(MftEnumOutcome::Fallback { reason }) => MftScanOutcome::FallbackToStandard { reason },
+        Err(err) => MftScanOutcome::FallbackToStandard {
+            reason: err.to_string(),
+        },
     }
 }
 
@@ -837,6 +1873,11 @@ mod tests {
     }
 
     #[test]
+    fn compact_frn_node_layout_stays_16_bytes() {
+        assert_eq!(std::mem::size_of::<FrnNode>(), 16);
+    }
+
+    #[test]
     fn parse_usn_enum_buffer_decodes_v2_and_v3_records_and_placeholder_tags() {
         let mut buf = Vec::new();
         buf.extend_from_slice(&0x1234_5678u64.to_le_bytes());
@@ -879,17 +1920,144 @@ mod tests {
     }
 
     #[test]
+    fn compact_graph_handles_out_of_order_v2_v3_seq_hardlinks_cycles_scoping_and_cancel() {
+        // V2 FRN with non-zero sequence number in high 16 bits, and V3 FRN with full 128-bit seq!
+        let dir_users_v2: u64 = (0x0007_u64 << 48) | 100;
+        let dir_alice_v3: u128 = 0x1122_3344_5566_7788_0003_0000_0000_0200;
+        let dir_bob_v2: u64 = (0x0002_u64 << 48) | 100; // SAME 48-bit index as dir_users_v2, DIFFERENT seq!
+        let hardlink_file_v3: u128 = 0xDEAD_BEEF_0000_0001_0000_0000_0000_0999;
+
+        let mut page1 = Vec::new();
+        page1.extend_from_slice(&500u64.to_le_bytes());
+        // Emit children BEFORE parents (out-of-order parent chain).
+        page1.extend_from_slice(&encode_usn_v3_record(
+            hardlink_file_v3,
+            dir_alice_v3,
+            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+            "shared_a.txt",
+        ));
+        page1.extend_from_slice(&encode_usn_v3_record(
+            hardlink_file_v3,
+            dir_alice_v3,
+            0,
+            "shared_b.txt",
+        ));
+        // File inside Bob (different seq number, must NOT collide with Users!).
+        page1.extend_from_slice(&encode_usn_v2_record(300, dir_bob_v2, 0, "outside.txt"));
+        // Cycle 900 <-> 901 + self-loop 902 -> 902.
+        page1.extend_from_slice(&encode_usn_v2_record(
+            900,
+            901,
+            FILE_ATTRIBUTE_DIRECTORY,
+            "c1",
+        ));
+        page1.extend_from_slice(&encode_usn_v2_record(
+            901,
+            900,
+            FILE_ATTRIBUTE_DIRECTORY,
+            "c2",
+        ));
+        page1.extend_from_slice(&encode_usn_v2_record(
+            902,
+            902,
+            FILE_ATTRIBUTE_DIRECTORY,
+            "self",
+        ));
+
+        let mut page2 = Vec::new();
+        page2.extend_from_slice(&999u64.to_le_bytes());
+        // Parents arrive in page 2!
+        page2.extend_from_slice(&encode_usn_v3_record(
+            dir_alice_v3,
+            u128::from(dir_users_v2),
+            FILE_ATTRIBUTE_DIRECTORY,
+            "Alice",
+        ));
+        page2.extend_from_slice(&encode_usn_v2_record(
+            dir_users_v2,
+            5,
+            FILE_ATTRIBUTE_DIRECTORY,
+            "Users",
+        ));
+        page2.extend_from_slice(&encode_usn_v2_record(
+            dir_bob_v2,
+            5,
+            FILE_ATTRIBUTE_DIRECTORY,
+            "Bob",
+        ));
+
+        let mut graph = CompactMftGraph::new();
+        let (next1, count1) = graph.ingest_enum_page(&page1).unwrap();
+        assert_eq!(next1, 500);
+        assert_eq!(count1, 6);
+        let (next2, count2) = graph.ingest_enum_page(&page2).unwrap();
+        assert_eq!(next2, 999);
+        assert_eq!(count2, 3);
+
+        // Stream scoped strictly to C:\Users\Alice with batch_size=2.
+        let active = AtomicBool::new(false);
+        let mut batches = Vec::new();
+        let stats = graph
+            .emit_batches(
+                "C:\\",
+                &[PathBuf::from(r"C:\Users\Alice")],
+                Some(5),
+                2,
+                &active,
+                &mut |batch| {
+                    batches.push(batch);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(!stats.cancelled);
+        assert_eq!(stats.skipped_cyclic_or_deep, 3);
+        let all_paths: Vec<String> = batches
+            .iter()
+            .flatten()
+            .map(|e| e.path.to_string_lossy().into_owned())
+            .collect();
+        assert!(all_paths.contains(&r"C:\Users\Alice".to_string()));
+        assert!(all_paths.contains(&r"C:\Users\Alice\shared_a.txt".to_string()));
+        assert!(all_paths.contains(&r"C:\Users\Alice\shared_b.txt".to_string()));
+        assert!(
+            !all_paths
+                .iter()
+                .any(|p| p.contains("Bob") || p.contains("outside.txt")),
+            "directories outside scope must be pruned without leaking: {all_paths:?}"
+        );
+        assert!(
+            batches.iter().all(|b| b.len() <= 2),
+            "streaming batches must respect configured batch size"
+        );
+
+        // Cancellation stops immediately.
+        let cancelled = AtomicBool::new(true);
+        let mut called = 0usize;
+        let c_stats = graph
+            .emit_batches("C:\\", &[], Some(5), 2, &cancelled, &mut |_| {
+                called += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert!(c_stats.cancelled);
+        assert_eq!(called, 0);
+    }
+
+    #[test]
     fn parse_usn_enum_buffer_rejects_corrupt_or_truncated_records() {
         assert!(parse_usn_enum_buffer(&[1, 2, 3]).is_err());
 
         let mut bad_len = vec![0u8; 8 + 16];
         bad_len[8..12].copy_from_slice(&0u32.to_le_bytes());
         assert!(parse_usn_enum_buffer(&bad_len).is_err());
+        assert!(CompactMftGraph::new().ingest_enum_page(&bad_len).is_err());
 
         let mut bad_ver = vec![0u8; 8 + 64];
         bad_ver[8..12].copy_from_slice(&64u32.to_le_bytes());
         bad_ver[12..14].copy_from_slice(&1u16.to_le_bytes());
         assert!(parse_usn_enum_buffer(&bad_ver).is_err());
+        assert!(CompactMftGraph::new().ingest_enum_page(&bad_ver).is_err());
 
         // Odd UTF-16 byte length must be rejected.
         let mut odd_name = vec![0u8; 8 + 64];
@@ -898,6 +2066,7 @@ mod tests {
         odd_name[8 + 56..8 + 58].copy_from_slice(&3u16.to_le_bytes());
         odd_name[8 + 58..8 + 60].copy_from_slice(&60u16.to_le_bytes());
         assert!(parse_usn_enum_buffer(&odd_name).is_err());
+        assert!(CompactMftGraph::new().ingest_enum_page(&odd_name).is_err());
 
         // Unknown v4+ records are skipped safely without breaking adjacent V2 records.
         let mut v4_plus_v2 = Vec::new();
@@ -987,6 +2156,45 @@ mod tests {
     }
 
     #[test]
+    fn small_scope_threshold_and_external_boundary_guard_mft_selection() {
+        // Drive root and top-level directory are eligible immediately.
+        assert!(
+            evaluate_mft_scope_eligibility(b'D', &[PathBuf::from(r"D:\")], 2000, 64, |_| false)
+                .is_ok()
+        );
+        assert!(
+            evaluate_mft_scope_eligibility(
+                b'D',
+                &[PathBuf::from(r"D:\Projects")],
+                2000,
+                64,
+                |_| false
+            )
+            .is_ok()
+        );
+
+        // External volume is always rejected to keep external catalog boundary intact.
+        assert_eq!(
+            evaluate_mft_scope_eligibility(b'E', &[PathBuf::from(r"E:\")], 2000, 64, |_| true),
+            Err("external_volume".to_string())
+        );
+
+        // Tiny deep folder stays on standard walk below threshold.
+        let tmp = std::env::temp_dir().join(format!(
+            "lumen-mft-small-scope-{}-a/b/c",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("tiny.txt"), "hi").unwrap();
+        assert_eq!(
+            evaluate_mft_scope_eligibility(b'C', std::slice::from_ref(&tmp), 10, 5, |_| false),
+            Err("small_scope_standard_preferred".to_string())
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn enumerate_ntfs_mft_respects_cancellation_and_falls_back_gracefully() {
         let cancelled = AtomicBool::new(true);
         assert_eq!(
@@ -1026,8 +2234,9 @@ mod tests {
             volume_label: "Data".to_string(),
             filesystem: "NTFS".to_string(),
             mft_accessible: false,
+            usn_journal_readable: true,
             access_state: MftAccessState::RequiresElevation,
-            fallback_reason: None,
+            fallback_reason: Some("mft_access_denied".to_string()),
             is_external: false,
         };
         let usb_fixed = NtfsVolumeInfo {
@@ -1036,11 +2245,44 @@ mod tests {
             volume_label: "USB SSD".to_string(),
             filesystem: "NTFS".to_string(),
             mft_accessible: false,
-            access_state: MftAccessState::RequiresElevation,
-            fallback_reason: None,
+            usn_journal_readable: false,
+            access_state: MftAccessState::Unavailable,
+            fallback_reason: Some("external_volume".to_string()),
             is_external: true,
         };
         assert!(is_primary_quick_add_eligible(&internal));
         assert!(!is_primary_quick_add_eligible(&usb_fixed));
+    }
+
+    #[test]
+    fn compact_graph_filters_orphan_parents_when_known_root_frn_is_provided() {
+        let mut page = Vec::new();
+        page.extend_from_slice(&100u64.to_le_bytes());
+        // Valid child directly under NTFS root (FRN 5).
+        page.extend_from_slice(&encode_usn_v2_record(10, 5, 0, "valid_root_child.txt"));
+        // Orphan child whose parent FRN 99999 was deleted mid-scan (not root 5 and absent from graph).
+        page.extend_from_slice(&encode_usn_v2_record(20, 99999, 0, "orphan_child.txt"));
+
+        let mut graph = CompactMftGraph::new();
+        graph.ingest_enum_page(&page).unwrap();
+
+        let active = AtomicBool::new(false);
+        let mut emitted = Vec::new();
+        let stats = graph
+            .emit_batches(
+                "C:\\",
+                &[],
+                Some(0x0005_0000_0000_0005),
+                16,
+                &active,
+                &mut |batch| {
+                    emitted.extend(batch);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].path, PathBuf::from(r"C:\valid_root_child.txt"));
+        assert_eq!(stats.skipped_cyclic_or_deep, 1);
     }
 }

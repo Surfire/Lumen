@@ -223,6 +223,7 @@
     scopeApplyBtn: document.getElementById("scope-apply-btn"),
     externalVolumesList: document.getElementById("external-volumes-list"),
     mftDisclosure: document.getElementById("mft-disclosure"),
+    mftAccelerationToggle: document.getElementById("mft-acceleration-toggle"),
     mftVolumesList: document.getElementById("mft-volumes-list"),
     gemmaBackendBadge: document.getElementById("gemma-backend-badge"),
     gemmaVramBadge: document.getElementById("gemma-vram-badge"),
@@ -436,7 +437,7 @@
     file_diagnosis: null,
     external_volumes: [],
     ocr_status: { available: false, languages: [] },
-    mft_status: { enabled: false, volumes: [] },
+    mft_status: { enabled: false, volumes: [], telemetry: [] },
     mft_acceleration_enabled: false,
     gemma_semantic_enabled: false,
     auto_check_updates: true,
@@ -2851,9 +2852,23 @@
       }
     }
 
-    // Read-only NTFS USN Journal & drive access diagnostics
+    // Read-only NTFS MFT / USN Journal diagnostics & per-volume telemetry
     const mft = snapshot.mft_status || {};
+    if (dom.mftAccelerationToggle) {
+      dom.mftAccelerationToggle.checked = Boolean(
+        typeof snapshot.mft_acceleration_enabled === "boolean"
+          ? snapshot.mft_acceleration_enabled
+          : mft.enabled
+      );
+    }
     const mftVols = Array.isArray(mft.volumes) ? mft.volumes : [];
+    const mftTelemetry = Array.isArray(mft.telemetry) ? mft.telemetry : [];
+    const telemetryByDrive = new Map();
+    for (const item of mftTelemetry) {
+      if (item && item.drive) {
+        telemetryByDrive.set(String(item.drive).toUpperCase(), item);
+      }
+    }
     dom.mftVolumesList.textContent = "";
     if (mftVols.length === 0) {
       const empty = document.createElement("div");
@@ -2884,17 +2899,52 @@
         }
 
         const accessBadge = document.createElement("span");
-        accessBadge.className = "badge " + (vol.mft_accessible ? "badge-ok" : "badge-warn");
-        accessBadge.textContent = vol.mft_accessible
-          ? t("变更日志可读", "Journal Readable")
-          : t("常规目录监听 (无需管理员)", "Standard Watcher (No UAC)");
+        if (vol.mft_accessible) {
+          accessBadge.className = "badge badge-ok";
+          accessBadge.textContent = t("MFT 可用 (免 UAC)", "MFT Ready (No UAC)");
+        } else if (vol.usn_journal_readable) {
+          accessBadge.className = "badge badge-warn";
+          accessBadge.textContent = t(
+            "常规扫描 + USN 增量 (无 UAC)",
+            "Standard + USN Replay (No UAC)"
+          );
+        } else if (vol.access_state === "not_ntfs") {
+          accessBadge.className = "badge";
+          accessBadge.textContent = t("非 NTFS · 常规扫描", "Non-NTFS · Standard");
+        } else {
+          accessBadge.className = "badge badge-warn";
+          accessBadge.textContent = t("常规目录监听 (无 UAC)", "Standard Watcher (No UAC)");
+        }
         top.appendChild(accessBadge);
+
+        const driveKey = String(vol.drive_letter || "").toUpperCase();
+        const tel = telemetryByDrive.get(driveKey);
+        if (tel && tel.effective_engine) {
+          const engBadge = document.createElement("span");
+          engBadge.className = "badge " + (tel.effective_engine === "mft" ? "badge-ok" : "");
+          engBadge.textContent = `${tel.effective_engine}${tel.phase ? ` · ${tel.phase}` : ""}`;
+          top.appendChild(engBadge);
+        }
 
         main.appendChild(top);
         const sub = document.createElement("div");
         sub.className = "mono-path";
-        const detail = !vol.mft_accessible && vol.fallback_reason ? ` · ${vol.fallback_reason}` : "";
-        sub.textContent = `${vol.root_path || ""}${detail}`;
+        const parts = [vol.root_path || ""];
+        if (!vol.mft_accessible && vol.fallback_reason) {
+          parts.push(vol.fallback_reason);
+        }
+        if (tel) {
+          parts.push(
+            t(
+              `索引 ${tel.indexed || 0} · 枚举 ${tel.enumerated || 0} · 回放 ${tel.replayed_changes || 0} · ${tel.elapsed_ms || 0}ms`,
+              `indexed ${tel.indexed || 0} · enum ${tel.enumerated || 0} · replayed ${tel.replayed_changes || 0} · ${tel.elapsed_ms || 0}ms`
+            )
+          );
+          if (tel.recovery_reason) {
+            parts.push(tel.recovery_reason);
+          }
+        }
+        sub.textContent = parts.filter(Boolean).join(" · ");
         main.appendChild(sub);
 
         row.appendChild(main);
@@ -4938,6 +4988,14 @@
     dom.scopeApplyBtn.addEventListener("click", () => {
       submitScopeApply();
     });
+
+    if (dom.mftAccelerationToggle) {
+      dom.mftAccelerationToggle.addEventListener("change", () => {
+        const enabled = Boolean(dom.mftAccelerationToggle.checked);
+        snapshot.mft_acceleration_enabled = enabled;
+        postToHost({ type: "set_mft_acceleration", enabled });
+      });
+    }
 
     // AI
     dom.gemmaSemanticToggle.addEventListener("change", () => {

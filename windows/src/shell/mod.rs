@@ -56,7 +56,7 @@ use crate::protocol::{
     LocalGemmaStatusView, MftStatusView, MftVolumeView, OverlayState, PanelGeometry, PinnedAppView,
     PreviewUiState, QuickSwitchFolder, RagCitationView, ResultKind, ResultRow, ScopeBreadcrumb,
     ScriptOutputView, SettingsSnapshot, TranslationProviderView, TranslationStateView, UiToHost,
-    UpdateStatusView,
+    UpdateStatusView, VolumeScanTelemetryView,
 };
 use crate::quick_switch::{
     DialogAdapter, DialogContext, DialogKind, SwitchOutcome, open_explorer_folders,
@@ -463,9 +463,33 @@ pub(super) fn mft_volume_to_view(vol: &NtfsVolumeInfo) -> MftVolumeView {
         volume_label: vol.volume_label.clone(),
         filesystem: vol.filesystem.clone(),
         mft_accessible: vol.mft_accessible,
+        usn_journal_readable: vol.usn_journal_readable,
         access_state: access_state.to_string(),
         fallback_reason: vol.fallback_reason.clone(),
         is_external: vol.is_external,
+    }
+}
+
+pub(super) fn volume_telemetry_to_view(
+    t: &lumen::VolumeInitialScanTelemetry,
+) -> VolumeScanTelemetryView {
+    VolumeScanTelemetryView {
+        drive: t.drive.clone(),
+        requested_engine: t.requested_engine.clone(),
+        effective_engine: t.effective_engine.clone(),
+        fallback_reason: t.fallback_reason.clone(),
+        phase: t.phase.clone(),
+        elapsed_ms: t.elapsed_ms,
+        enumerated: t.enumerated,
+        indexed: t.indexed,
+        skipped: t.skipped,
+        unreadable: t.unreadable,
+        peak_working_set_bytes: t.peak_working_set_bytes,
+        baseline_usn: t.baseline_usn,
+        committed_usn: t.committed_usn,
+        replayed_changes: t.replayed_changes,
+        full_scan_count: t.full_scan_count,
+        recovery_reason: t.recovery_reason.clone(),
     }
 }
 

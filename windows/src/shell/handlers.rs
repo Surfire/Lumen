@@ -1239,6 +1239,27 @@ impl HostCore {
         if let Some(err) = index_status.watcher_error.as_deref() {
             index_rows.push(DiagnosticRow::new("Watcher Error", err));
         }
+        for vol in self.engine.volume_telemetry() {
+            index_rows.push(DiagnosticRow::new(
+                format!("Volume {} Build", vol.drive),
+                format!(
+                    "req={} eff={} phase={} ms={} enum={} idx={} skip={} unread={} replay={} full={} peak_ws={} fallback={} recovery={}",
+                    vol.requested_engine,
+                    vol.effective_engine,
+                    vol.phase,
+                    vol.elapsed_ms,
+                    vol.enumerated,
+                    vol.indexed,
+                    vol.skipped,
+                    vol.unreadable,
+                    vol.replayed_changes,
+                    vol.full_scan_count,
+                    vol.peak_working_set_bytes,
+                    vol.fallback_reason.as_deref().unwrap_or("none"),
+                    vol.recovery_reason.as_deref().unwrap_or("none"),
+                ),
+            ));
+        }
         if let Some(cov) = index_status.content_coverage.as_ref() {
             index_rows.push(DiagnosticRow::new(
                 "Content Coverage",

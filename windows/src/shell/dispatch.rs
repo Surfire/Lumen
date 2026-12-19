@@ -882,16 +882,20 @@ impl HostCore {
             UiToHost::OpenDataDir => vec![HostEffect::OpenDataDir(self.data_dir.clone())],
             UiToHost::SetMftAcceleration { enabled } => {
                 self.settings_mut().mft_acceleration_enabled = enabled;
+                self.engine.set_mft_enabled(enabled);
                 let mut effects = self.persist_settings();
                 effects.push(self.settings_snapshot_effect());
                 effects.push(HostEffect::RefreshSettingsProbes);
                 effects.push(toast_info(if enabled {
                     self.t(
-                        "已启用 NTFS MFT 快速索引（免提权）",
-                        "Enabled opt-in NTFS MFT indexing (non-elevated)",
+                        "已启用 NTFS MFT 快速首建（下次建库或重建索引生效，权限不足自动回退常规扫描）",
+                        "Enabled NTFS MFT acceleration for next initial build or reindex (auto-falls back without UAC)",
                     )
                 } else {
-                    self.t("已禁用 NTFS MFT 快速索引", "Disabled NTFS MFT indexing")
+                    self.t(
+                        "已禁用 NTFS MFT 快速首建（下次建库或重建索引使用常规扫描）",
+                        "Disabled NTFS MFT acceleration (next build or reindex will use standard scan)",
+                    )
                 }));
                 effects
             }

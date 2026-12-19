@@ -606,6 +606,330 @@ pub fn available_runtime_version() -> Option<String> {
     }
 }
 
+/// Default Chromium browser flags passed to `CreateCoreWebView2EnvironmentWithOptions`
+/// to disable unneeded background features, caches, and spare renderer bloat while keeping
+/// hardware compositing, multi-process isolation, and normal timer throttling intact.
+pub fn default_browser_arguments() -> &'static str {
+    concat!(
+        "--disable-background-networking ",
+        "--disable-component-update ",
+        "--disable-sync ",
+        "--disable-default-apps ",
+        "--disable-extensions ",
+        "--disable-domain-reliability ",
+        "--disable-speech-api ",
+        "--metrics-recording-only ",
+        "--no-default-browser-check ",
+        "--no-first-run ",
+        "--disk-cache-size=1048576 ",
+        "--media-cache-size=1048576 ",
+        "--renderer-process-limit=2 ",
+        "--disable-features=SpareRendererForSitePerProcess,BackForwardCache,Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,AutofillServerCommunication,CertificateTransparencyComponentUpdater,InterestFeedContentSuggestions,Prerender2"
+    )
+}
+
+/// Delay after hiding the launcher/aux windows before calling `TrySuspend` and releasing
+/// hidden auxiliary controllers. Rapid re-wakes inside this window stay warm with 0ms resume cost.
+pub const MAIN_IDLE_SUSPEND_DELAY_MS: u32 = 8_000;
+
+/// Retry interval when `TrySuspend` returns a transient failure while hidden.
+pub const SUSPEND_RETRY_DELAY_MS: u32 = 3_000;
+
+/// Maximum bounded `TrySuspend` attempts before falling back to one-shot working-set trim.
+pub const MAX_SUSPEND_RETRIES: u8 = 3;
+
+/// Snapshot of live window visibility and WebView2 residency across all Lumen desktop hosts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WindowsVisibilitySnapshot {
+    pub main_visible: bool,
+    pub main_exists: bool,
+    pub settings_visible: bool,
+    pub settings_has_webview: bool,
+    pub floating_visible: bool,
+    pub floating_has_webview: bool,
+    pub agent_visible: bool,
+    pub agent_has_webview: bool,
+    pub agent_has_active_run: bool,
+}
+
+impl WindowsVisibilitySnapshot {
+    pub fn any_visible(&self) -> bool {
+        self.main_visible || self.settings_visible || self.floating_visible || self.agent_visible
+    }
+}
+
+/// Side effects requested when waking the main launcher window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WakePlan {
+    pub cancel_idle_timer: bool,
+    pub resume_main: bool,
+    pub restore_normal_memory: bool,
+    pub had_dirty_state: bool,
+}
+
+/// Side effects requested when hiding the main launcher window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HidePlan {
+    pub set_low_memory: bool,
+    pub arm_idle_timer_ms: Option<u32>,
+}
+
+/// Side effects executed when the idle suspend/reclaim timer fires.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IdleTimerActions {
+    pub release_settings_webview: bool,
+    pub release_floating_webview: bool,
+    pub release_agent_webview: bool,
+    pub clear_preview_buffers: bool,
+    pub try_suspend_main: bool,
+    pub trim_webview_working_sets: bool,
+}
+
+/// Side effects executed after WebView2 reports the async `TrySuspend` result.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SuspendCompletionActions {
+    pub resume_main_immediately: bool,
+    pub trim_webview_working_sets: bool,
+    pub rearm_timer_ms: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MainWebViewIdleState {
+    Visible,
+    HiddenWarm,
+    Suspending { attempt: u8 },
+    Suspended { working_set_trimmed: bool },
+    SuspendExhausted { working_set_trimmed: bool },
+}
+
+/// Pure, cross-platform lifecycle state machine coordinating delayed main `TrySuspend`,
+/// bounded retries, async hotkey-vs-suspend race recovery, hidden IPC suppression,
+/// auxiliary WebView2 teardown, and one-shot working-set trimming.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WebViewIdleLifecycle {
+    state: MainWebViewIdleState,
+    main_state_dirty: bool,
+    aux_only_trimmed: bool,
+}
+
+impl Default for WebViewIdleLifecycle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WebViewIdleLifecycle {
+    pub const fn new() -> Self {
+        Self {
+            state: MainWebViewIdleState::HiddenWarm,
+            main_state_dirty: false,
+            aux_only_trimmed: false,
+        }
+    }
+
+    pub const fn state(&self) -> MainWebViewIdleState {
+        self.state
+    }
+
+    pub const fn is_main_dirty(&self) -> bool {
+        self.main_state_dirty
+    }
+
+    pub fn on_main_shown(&mut self) -> WakePlan {
+        let prev = self.state;
+        let had_dirty_state = self.main_state_dirty;
+        self.state = MainWebViewIdleState::Visible;
+        self.main_state_dirty = false;
+        self.aux_only_trimmed = false;
+        WakePlan {
+            cancel_idle_timer: true,
+            resume_main: matches!(
+                prev,
+                MainWebViewIdleState::Suspending { .. } | MainWebViewIdleState::Suspended { .. }
+            ),
+            restore_normal_memory: prev != MainWebViewIdleState::Visible,
+            had_dirty_state,
+        }
+    }
+
+    pub fn on_main_hidden(&mut self) -> HidePlan {
+        match self.state {
+            MainWebViewIdleState::Suspended { .. }
+            | MainWebViewIdleState::SuspendExhausted { .. } => HidePlan {
+                set_low_memory: false,
+                arm_idle_timer_ms: None,
+            },
+            MainWebViewIdleState::Visible
+            | MainWebViewIdleState::HiddenWarm
+            | MainWebViewIdleState::Suspending { .. } => {
+                self.state = MainWebViewIdleState::HiddenWarm;
+                HidePlan {
+                    set_low_memory: true,
+                    arm_idle_timer_ms: Some(MAIN_IDLE_SUSPEND_DELAY_MS),
+                }
+            }
+        }
+    }
+
+    pub fn on_aux_window_shown(&mut self) {
+        self.aux_only_trimmed = false;
+        match &mut self.state {
+            MainWebViewIdleState::Suspended {
+                working_set_trimmed,
+            }
+            | MainWebViewIdleState::SuspendExhausted {
+                working_set_trimmed,
+            } => {
+                *working_set_trimmed = false;
+            }
+            MainWebViewIdleState::Visible
+            | MainWebViewIdleState::HiddenWarm
+            | MainWebViewIdleState::Suspending { .. } => {}
+        }
+    }
+
+    pub fn on_aux_window_hidden(&mut self, any_aux_has_webview: bool) -> Option<u32> {
+        self.aux_only_trimmed = false;
+        match &mut self.state {
+            MainWebViewIdleState::Suspended {
+                working_set_trimmed,
+            }
+            | MainWebViewIdleState::SuspendExhausted {
+                working_set_trimmed,
+            } => {
+                *working_set_trimmed = false;
+            }
+            MainWebViewIdleState::Visible
+            | MainWebViewIdleState::HiddenWarm
+            | MainWebViewIdleState::Suspending { .. } => {}
+        }
+        (any_aux_has_webview || self.state != MainWebViewIdleState::Visible)
+            .then_some(MAIN_IDLE_SUSPEND_DELAY_MS)
+    }
+
+    /// Returns `true` only while the main panel is visible; otherwise records dirty state
+    /// so background IPC never auto-resumes a hidden or suspended WebView2 renderer.
+    pub fn can_deliver_main_ipc(&mut self) -> bool {
+        if self.state == MainWebViewIdleState::Visible {
+            true
+        } else {
+            self.main_state_dirty = true;
+            false
+        }
+    }
+
+    pub fn on_idle_timer(&mut self, snap: WindowsVisibilitySnapshot) -> IdleTimerActions {
+        let mut actions = IdleTimerActions {
+            release_settings_webview: !snap.settings_visible && snap.settings_has_webview,
+            release_floating_webview: !snap.floating_visible && snap.floating_has_webview,
+            release_agent_webview: !snap.agent_visible
+                && snap.agent_has_webview
+                && !snap.agent_has_active_run,
+            clear_preview_buffers: !snap.main_visible && !snap.floating_visible,
+            try_suspend_main: false,
+            trim_webview_working_sets: false,
+        };
+
+        if !snap.main_visible && snap.main_exists {
+            match &mut self.state {
+                MainWebViewIdleState::HiddenWarm => {
+                    self.state = MainWebViewIdleState::Suspending { attempt: 1 };
+                    actions.try_suspend_main = true;
+                }
+                MainWebViewIdleState::Suspending { attempt } => {
+                    *attempt = attempt.saturating_add(1);
+                    actions.try_suspend_main = true;
+                }
+                MainWebViewIdleState::Suspended {
+                    working_set_trimmed,
+                }
+                | MainWebViewIdleState::SuspendExhausted {
+                    working_set_trimmed,
+                } => {
+                    if !*working_set_trimmed && !snap.any_visible() && !snap.agent_has_active_run {
+                        *working_set_trimmed = true;
+                        actions.trim_webview_working_sets = true;
+                    }
+                }
+                MainWebViewIdleState::Visible => {}
+            }
+        } else if !snap.main_exists
+            && !snap.any_visible()
+            && !snap.agent_has_active_run
+            && !self.aux_only_trimmed
+        {
+            self.aux_only_trimmed = true;
+            actions.trim_webview_working_sets = true;
+        }
+
+        actions
+    }
+
+    pub fn on_try_suspend_completed(
+        &mut self,
+        succeeded: bool,
+        snap: WindowsVisibilitySnapshot,
+    ) -> SuspendCompletionActions {
+        if self.state == MainWebViewIdleState::Visible {
+            return SuspendCompletionActions {
+                resume_main_immediately: succeeded,
+                trim_webview_working_sets: false,
+                rearm_timer_ms: None,
+            };
+        }
+
+        if let MainWebViewIdleState::Suspending { attempt } = self.state
+            && !snap.main_visible
+        {
+            if succeeded {
+                let should_trim = !snap.any_visible() && !snap.agent_has_active_run;
+                self.state = MainWebViewIdleState::Suspended {
+                    working_set_trimmed: should_trim,
+                };
+                return SuspendCompletionActions {
+                    resume_main_immediately: false,
+                    trim_webview_working_sets: should_trim,
+                    rearm_timer_ms: None,
+                };
+            }
+            if attempt < MAX_SUSPEND_RETRIES {
+                return SuspendCompletionActions {
+                    resume_main_immediately: false,
+                    trim_webview_working_sets: false,
+                    rearm_timer_ms: Some(SUSPEND_RETRY_DELAY_MS),
+                };
+            }
+            let should_trim = !snap.any_visible() && !snap.agent_has_active_run;
+            self.state = MainWebViewIdleState::SuspendExhausted {
+                working_set_trimmed: should_trim,
+            };
+            return SuspendCompletionActions {
+                resume_main_immediately: false,
+                trim_webview_working_sets: should_trim,
+                rearm_timer_ms: None,
+            };
+        }
+
+        SuspendCompletionActions::default()
+    }
+}
+
+#[cfg(windows)]
+fn build_environment_options()
+-> webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2EnvironmentOptions {
+    use webview2_com::CoreWebView2EnvironmentOptions;
+    let opts = CoreWebView2EnvironmentOptions::default();
+    unsafe {
+        opts.set_additional_browser_arguments(default_browser_arguments().to_string());
+        opts.set_allow_single_sign_on_using_os_primary_account(false);
+        opts.set_exclusive_user_data_folder_access(true);
+        opts.set_is_custom_crash_reporting_enabled(true);
+        opts.set_enable_tracking_prevention(false);
+        opts.set_are_browser_extensions_enabled(false);
+    }
+    opts.into()
+}
+
 /// Verifies WebView2 runtime availability and environment creation without opening UI.
 pub fn probe_environment(user_data_dir: &Path) -> Result<String> {
     #[cfg(windows)]
@@ -615,7 +939,6 @@ pub fn probe_environment(user_data_dir: &Path) -> Result<String> {
         use webview2_com::CreateCoreWebView2EnvironmentCompletedHandler;
         use webview2_com::Microsoft::Web::WebView2::Win32::{
             CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2Environment,
-            ICoreWebView2EnvironmentOptions,
         };
         use windows::core::{HSTRING, PCWSTR};
 
@@ -624,6 +947,7 @@ pub fn probe_environment(user_data_dir: &Path) -> Result<String> {
         std::fs::create_dir_all(user_data_dir)?;
 
         let user_data_wide = HSTRING::from(user_data_dir.as_os_str());
+        let env_options = build_environment_options();
         let env_slot: Rc<RefCell<Option<ICoreWebView2Environment>>> = Rc::new(RefCell::new(None));
         let env_slot_cb = Rc::clone(&env_slot);
 
@@ -632,7 +956,7 @@ pub fn probe_environment(user_data_dir: &Path) -> Result<String> {
                 CreateCoreWebView2EnvironmentWithOptions(
                     PCWSTR::null(),
                     &user_data_wide,
-                    None::<&ICoreWebView2EnvironmentOptions>,
+                    Some(&env_options),
                     &handler,
                 )
                 .map_err(webview2_com::Error::WindowsError)
@@ -674,12 +998,12 @@ impl SharedWebViewEnvironment {
         use webview2_com::CreateCoreWebView2EnvironmentCompletedHandler;
         use webview2_com::Microsoft::Web::WebView2::Win32::{
             CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2Environment,
-            ICoreWebView2EnvironmentOptions,
         };
         use windows::core::{HSTRING, PCWSTR};
 
         std::fs::create_dir_all(user_data_dir)?;
         let user_data_wide = HSTRING::from(user_data_dir.as_os_str());
+        let env_options = build_environment_options();
         let env_slot: Rc<RefCell<Option<ICoreWebView2Environment>>> = Rc::new(RefCell::new(None));
         let env_slot_cb = Rc::clone(&env_slot);
 
@@ -688,7 +1012,7 @@ impl SharedWebViewEnvironment {
                 CreateCoreWebView2EnvironmentWithOptions(
                     PCWSTR::null(),
                     &user_data_wide,
-                    None::<&ICoreWebView2EnvironmentOptions>,
+                    Some(&env_options),
                     &handler,
                 )
                 .map_err(webview2_com::Error::WindowsError)
@@ -706,6 +1030,72 @@ impl SharedWebViewEnvironment {
             .take()
             .ok_or_else(|| anyhow::anyhow!("WebView2 environment unavailable"))?;
         Ok(Self(env))
+    }
+
+    /// Requests the OS to trim idle working-set pages across every WebView2 child process
+    /// owned by this environment once all windows are hidden and suspended.
+    pub fn trim_process_working_sets(&self) -> usize {
+        use std::collections::HashSet;
+        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment8;
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Memory::{
+            SETPROCESSWORKINGSETSIZEEX_FLAGS, SetProcessWorkingSetSizeEx,
+        };
+        use windows::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
+        };
+        use windows::core::Interface;
+
+        let Ok(env8) = self.0.cast::<ICoreWebView2Environment8>() else {
+            return 0;
+        };
+        let Ok(infos) = (unsafe { env8.GetProcessInfos() }) else {
+            return 0;
+        };
+        let mut count = 0u32;
+        if unsafe { infos.Count(&mut count) }.is_err() {
+            return 0;
+        }
+        let self_pid = std::process::id();
+        let mut seen = HashSet::new();
+        let mut trimmed = 0usize;
+        for idx in 0..count {
+            let Ok(info) = (unsafe { infos.GetValueAtIndex(idx) }) else {
+                continue;
+            };
+            let mut raw_pid = 0i32;
+            if unsafe { info.ProcessId(&mut raw_pid) }.is_err() || raw_pid <= 0 {
+                continue;
+            }
+            let pid = raw_pid as u32;
+            if pid == self_pid || !seen.insert(pid) {
+                continue;
+            }
+            if let Ok(handle) = unsafe {
+                OpenProcess(
+                    PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION,
+                    false,
+                    pid,
+                )
+            } {
+                if unsafe {
+                    SetProcessWorkingSetSizeEx(
+                        handle,
+                        usize::MAX,
+                        usize::MAX,
+                        SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+                    )
+                }
+                .is_ok()
+                {
+                    trimmed += 1;
+                }
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+            }
+        }
+        trimmed
     }
 }
 
@@ -991,7 +1381,8 @@ impl WebViewHost {
             COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
             COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
             COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL, ICoreWebView2_22,
-            ICoreWebView2Controller, ICoreWebView2Settings3,
+            ICoreWebView2Controller, ICoreWebView2Settings3, ICoreWebView2Settings4,
+            ICoreWebView2Settings5, ICoreWebView2Settings6, ICoreWebView2Settings8,
         };
         use webview2_com::{
             AcceleratorKeyPressedEventHandler, CreateCoreWebView2ControllerCompletedHandler,
@@ -1057,6 +1448,19 @@ impl WebViewHost {
             settings.SetIsBuiltInErrorPageEnabled(false)?;
             if let Ok(settings3) = settings.cast::<ICoreWebView2Settings3>() {
                 let _ = settings3.SetAreBrowserAcceleratorKeysEnabled(false);
+            }
+            if let Ok(settings4) = settings.cast::<ICoreWebView2Settings4>() {
+                let _ = settings4.SetIsPasswordAutosaveEnabled(false);
+                let _ = settings4.SetIsGeneralAutofillEnabled(false);
+            }
+            if let Ok(settings5) = settings.cast::<ICoreWebView2Settings5>() {
+                let _ = settings5.SetIsPinchZoomEnabled(false);
+            }
+            if let Ok(settings6) = settings.cast::<ICoreWebView2Settings6>() {
+                let _ = settings6.SetIsSwipeNavigationEnabled(false);
+            }
+            if let Ok(settings8) = settings.cast::<ICoreWebView2Settings8>() {
+                let _ = settings8.SetIsReputationCheckingRequired(false);
             }
         }
 
@@ -1537,20 +1941,70 @@ impl WebViewHost {
         Ok(())
     }
 
+    /// Returns `true` if WebView2 currently reports this renderer as suspended.
+    pub fn is_suspended(&self) -> bool {
+        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+        use windows::core::{BOOL, Interface};
+
+        let Ok(wv3) = self.webview.cast::<ICoreWebView2_3>() else {
+            return false;
+        };
+        let mut suspended = BOOL(0);
+        unsafe { wv3.IsSuspended(&mut suspended) }.is_ok() && suspended.as_bool()
+    }
+
+    /// Explicitly resumes a previously suspended WebView2 renderer before showing it again.
+    pub fn resume(&self) -> Result<()> {
+        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+        use windows::core::Interface;
+
+        if let Ok(wv3) = self.webview.cast::<ICoreWebView2_3>() {
+            unsafe {
+                let _ = wv3.Resume();
+            }
+        }
+        Ok(())
+    }
+
     /// Requests WebView2 to suspend this hidden renderer (`ICoreWebView2_3::TrySuspend`)
-    /// so idle windows consume minimal CPU and working-set RAM.
-    pub fn try_suspend(&self) -> Result<()> {
+    /// and invokes `on_complete(succeeded)` once the async result settles (or immediately with
+    /// `false` if suspension is unavailable or rejected).
+    pub fn try_suspend_with_callback<F: FnOnce(bool) + 'static>(
+        &self,
+        on_complete: F,
+    ) -> Result<()> {
+        use std::cell::RefCell;
+        use std::rc::Rc;
         use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
         use webview2_com::TrySuspendCompletedHandler;
         use windows::core::Interface;
 
-        if let Ok(wv3) = self.webview.cast::<ICoreWebView2_3>() {
-            let handler = TrySuspendCompletedHandler::create(Box::new(|_res, _successful| Ok(())));
-            unsafe {
-                let _ = wv3.TrySuspend(&handler);
+        let callback = Rc::new(RefCell::new(Some(on_complete)));
+        let Ok(wv3) = self.webview.cast::<ICoreWebView2_3>() else {
+            if let Some(cb) = callback.borrow_mut().take() {
+                cb(false);
             }
+            return Ok(());
+        };
+        let cb_slot = Rc::clone(&callback);
+        let handler = TrySuspendCompletedHandler::create(Box::new(move |res, successful| {
+            if let Some(cb) = cb_slot.borrow_mut().take() {
+                cb(res.is_ok() && successful);
+            }
+            Ok(())
+        }));
+        if unsafe { wv3.TrySuspend(&handler) }.is_err()
+            && let Some(cb) = callback.borrow_mut().take()
+        {
+            cb(false);
         }
         Ok(())
+    }
+
+    /// Requests WebView2 to suspend this hidden renderer (`ICoreWebView2_3::TrySuspend`)
+    /// so idle windows consume minimal CPU and working-set RAM.
+    pub fn try_suspend(&self) -> Result<()> {
+        self.try_suspend_with_callback(|_| {})
     }
 
     /// Hints WebView2 to reclaim renderer memory while hidden (`COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW`).
@@ -1950,5 +2404,297 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_browser_arguments_disables_background_bloat_without_unsafe_switches() {
+        let args = default_browser_arguments();
+        for required in [
+            "--disable-background-networking",
+            "--disable-component-update",
+            "--disable-sync",
+            "--disable-default-apps",
+            "--disable-extensions",
+            "--disable-domain-reliability",
+            "--disable-speech-api",
+            "--disk-cache-size=1048576",
+            "--media-cache-size=1048576",
+            "--renderer-process-limit=2",
+            "SpareRendererForSitePerProcess",
+            "BackForwardCache",
+        ] {
+            assert!(
+                args.contains(required),
+                "expected WebView2 browser args to contain {required:?}: {args}"
+            );
+        }
+        for forbidden in [
+            "--single-process",
+            "--in-process-gpu",
+            "--disable-gpu",
+            "--disable-web-security",
+            "--disable-background-timer-throttling",
+        ] {
+            assert!(
+                !args.contains(forbidden),
+                "WebView2 browser args must NOT contain {forbidden:?}: {args}"
+            );
+        }
+    }
+
+    fn hidden_main_snapshot() -> WindowsVisibilitySnapshot {
+        WindowsVisibilitySnapshot {
+            main_visible: false,
+            main_exists: true,
+            ..WindowsVisibilitySnapshot::default()
+        }
+    }
+
+    #[test]
+    fn idle_lifecycle_keeps_rapid_rewakes_warm_and_suspends_after_idle_delay() {
+        let mut lc = WebViewIdleLifecycle::new();
+        let wake0 = lc.on_main_shown();
+        assert!(wake0.cancel_idle_timer);
+        assert!(!wake0.resume_main);
+        assert!(wake0.restore_normal_memory);
+        assert_eq!(lc.state(), MainWebViewIdleState::Visible);
+
+        // Hide -> immediate re-wake (<8s) stays warm without needing Resume().
+        let hide1 = lc.on_main_hidden();
+        assert!(hide1.set_low_memory);
+        assert_eq!(hide1.arm_idle_timer_ms, Some(MAIN_IDLE_SUSPEND_DELAY_MS));
+        assert_eq!(lc.state(), MainWebViewIdleState::HiddenWarm);
+
+        let rapid_wake = lc.on_main_shown();
+        assert!(rapid_wake.cancel_idle_timer);
+        assert!(!rapid_wake.resume_main);
+        assert!(rapid_wake.restore_normal_memory);
+
+        // Hide -> 8s idle timer triggers TrySuspend first without trimming yet.
+        let _ = lc.on_main_hidden();
+        let snap = hidden_main_snapshot();
+        let timer_actions = lc.on_idle_timer(snap);
+        assert!(timer_actions.try_suspend_main);
+        assert!(timer_actions.clear_preview_buffers);
+        assert!(!timer_actions.trim_webview_working_sets);
+        assert_eq!(lc.state(), MainWebViewIdleState::Suspending { attempt: 1 });
+
+        // Once TrySuspend settles true, working sets trim exactly once.
+        let done = lc.on_try_suspend_completed(true, snap);
+        assert!(!done.resume_main_immediately);
+        assert!(done.trim_webview_working_sets);
+        assert_eq!(done.rearm_timer_ms, None);
+        assert_eq!(
+            lc.state(),
+            MainWebViewIdleState::Suspended {
+                working_set_trimmed: true
+            }
+        );
+
+        // Subsequent hide/timer passes while already suspended must not reset or re-trim.
+        let redundant_hide = lc.on_main_hidden();
+        assert!(!redundant_hide.set_low_memory);
+        assert_eq!(redundant_hide.arm_idle_timer_ms, None);
+        let redundant_timer = lc.on_idle_timer(snap);
+        assert!(!redundant_timer.try_suspend_main);
+        assert!(!redundant_timer.trim_webview_working_sets);
+
+        // Waking after suspend requests explicit Resume() and restores normal memory target.
+        let wake_after = lc.on_main_shown();
+        assert!(wake_after.cancel_idle_timer);
+        assert!(wake_after.resume_main);
+        assert!(wake_after.restore_normal_memory);
+        assert_eq!(lc.state(), MainWebViewIdleState::Visible);
+    }
+
+    #[test]
+    fn idle_lifecycle_suppresses_hidden_ipc_and_recovers_on_show() {
+        let mut lc = WebViewIdleLifecycle::new();
+        assert!(!lc.can_deliver_main_ipc());
+        assert!(lc.is_main_dirty());
+
+        let wake = lc.on_main_shown();
+        assert!(wake.had_dirty_state);
+        assert!(!lc.is_main_dirty());
+        assert!(lc.can_deliver_main_ipc());
+
+        // HiddenWarm, Suspending, and Suspended all block main IPC and record dirty state.
+        let _ = lc.on_main_hidden();
+        assert!(!lc.can_deliver_main_ipc());
+        assert!(lc.is_main_dirty());
+
+        let _ = lc.on_idle_timer(hidden_main_snapshot());
+        assert!(!lc.can_deliver_main_ipc());
+        let _ = lc.on_try_suspend_completed(true, hidden_main_snapshot());
+        assert!(!lc.can_deliver_main_ipc());
+
+        let wake2 = lc.on_main_shown();
+        assert!(wake2.had_dirty_state);
+        assert!(!lc.is_main_dirty());
+        assert!(lc.can_deliver_main_ipc());
+    }
+
+    #[test]
+    fn idle_lifecycle_retries_transient_suspend_failure_with_bounded_cap() {
+        let mut lc = WebViewIdleLifecycle::new();
+        let snap = hidden_main_snapshot();
+
+        // Attempt 1 fails -> retry scheduled.
+        let a1 = lc.on_idle_timer(snap);
+        assert!(a1.try_suspend_main);
+        assert_eq!(lc.state(), MainWebViewIdleState::Suspending { attempt: 1 });
+        let c1 = lc.on_try_suspend_completed(false, snap);
+        assert_eq!(c1.rearm_timer_ms, Some(SUSPEND_RETRY_DELAY_MS));
+        assert!(!c1.trim_webview_working_sets);
+
+        // Attempt 2 fails -> retry scheduled.
+        let a2 = lc.on_idle_timer(snap);
+        assert!(a2.try_suspend_main);
+        assert_eq!(lc.state(), MainWebViewIdleState::Suspending { attempt: 2 });
+        let c2 = lc.on_try_suspend_completed(false, snap);
+        assert_eq!(c2.rearm_timer_ms, Some(SUSPEND_RETRY_DELAY_MS));
+        assert!(!c2.trim_webview_working_sets);
+
+        // Attempt 3 fails -> SuspendExhausted, one-shot trim, no infinite timer polling.
+        let a3 = lc.on_idle_timer(snap);
+        assert!(a3.try_suspend_main);
+        assert_eq!(lc.state(), MainWebViewIdleState::Suspending { attempt: 3 });
+        let c3 = lc.on_try_suspend_completed(false, snap);
+        assert_eq!(c3.rearm_timer_ms, None);
+        assert!(c3.trim_webview_working_sets);
+        assert_eq!(
+            lc.state(),
+            MainWebViewIdleState::SuspendExhausted {
+                working_set_trimmed: true
+            }
+        );
+
+        let after_hide = lc.on_main_hidden();
+        assert_eq!(after_hide.arm_idle_timer_ms, None);
+        let after_timer = lc.on_idle_timer(snap);
+        assert!(!after_timer.try_suspend_main);
+        assert!(!after_timer.trim_webview_working_sets);
+    }
+
+    #[test]
+    fn idle_lifecycle_handles_hotkey_wake_racing_inflight_try_suspend() {
+        let mut lc = WebViewIdleLifecycle::new();
+        let snap = hidden_main_snapshot();
+        let _ = lc.on_idle_timer(snap);
+        assert_eq!(lc.state(), MainWebViewIdleState::Suspending { attempt: 1 });
+
+        // User wakes the launcher before the async TrySuspend callback fires.
+        let wake = lc.on_main_shown();
+        assert!(wake.resume_main);
+        assert_eq!(lc.state(), MainWebViewIdleState::Visible);
+
+        let late_ok = lc.on_try_suspend_completed(
+            true,
+            WindowsVisibilitySnapshot {
+                main_visible: true,
+                main_exists: true,
+                ..WindowsVisibilitySnapshot::default()
+            },
+        );
+        assert!(late_ok.resume_main_immediately);
+        assert!(!late_ok.trim_webview_working_sets);
+        assert_eq!(late_ok.rearm_timer_ms, None);
+        assert_eq!(lc.state(), MainWebViewIdleState::Visible);
+    }
+
+    #[test]
+    fn idle_lifecycle_releases_hidden_auxiliary_webviews_and_respects_active_agent_runs() {
+        let mut lc = WebViewIdleLifecycle::new();
+        let _ = lc.on_idle_timer(hidden_main_snapshot());
+
+        // Active Agent run blocks both Agent release and working-set trim.
+        let active_agent_snap = WindowsVisibilitySnapshot {
+            main_visible: false,
+            main_exists: true,
+            settings_visible: false,
+            settings_has_webview: true,
+            floating_visible: false,
+            floating_has_webview: true,
+            agent_visible: false,
+            agent_has_webview: true,
+            agent_has_active_run: true,
+        };
+        let done_active = lc.on_try_suspend_completed(true, active_agent_snap);
+        assert!(!done_active.trim_webview_working_sets);
+        assert_eq!(
+            lc.state(),
+            MainWebViewIdleState::Suspended {
+                working_set_trimmed: false
+            }
+        );
+
+        let actions_active = lc.on_idle_timer(active_agent_snap);
+        assert!(actions_active.release_settings_webview);
+        assert!(actions_active.release_floating_webview);
+        assert!(!actions_active.release_agent_webview);
+        assert!(!actions_active.trim_webview_working_sets);
+
+        // Once the Agent run completes, hidden Agent releases and shared process group trims once.
+        let idle_snap = WindowsVisibilitySnapshot {
+            main_visible: false,
+            main_exists: true,
+            settings_visible: false,
+            settings_has_webview: false,
+            floating_visible: false,
+            floating_has_webview: false,
+            agent_visible: false,
+            agent_has_webview: true,
+            agent_has_active_run: false,
+        };
+        let actions_idle = lc.on_idle_timer(idle_snap);
+        assert!(actions_idle.release_agent_webview);
+        assert!(actions_idle.trim_webview_working_sets);
+        assert_eq!(
+            lc.state(),
+            MainWebViewIdleState::Suspended {
+                working_set_trimmed: true
+            }
+        );
+
+        // Opening then closing Settings while main is suspended re-enables one-shot trim.
+        lc.on_aux_window_shown();
+        assert_eq!(
+            lc.state(),
+            MainWebViewIdleState::Suspended {
+                working_set_trimmed: false
+            }
+        );
+        assert_eq!(
+            lc.on_aux_window_hidden(true),
+            Some(MAIN_IDLE_SUSPEND_DELAY_MS)
+        );
+        let re_close = lc.on_idle_timer(WindowsVisibilitySnapshot {
+            main_visible: false,
+            main_exists: true,
+            settings_visible: false,
+            settings_has_webview: true,
+            ..WindowsVisibilitySnapshot::default()
+        });
+        assert!(re_close.release_settings_webview);
+        assert!(re_close.trim_webview_working_sets);
+
+        // Background (`--hidden`) startup with only Settings opened then closed also trims once.
+        let mut bg_lc = WebViewIdleLifecycle::new();
+        let bg_snap = WindowsVisibilitySnapshot {
+            main_visible: false,
+            main_exists: false,
+            settings_visible: false,
+            settings_has_webview: true,
+            ..WindowsVisibilitySnapshot::default()
+        };
+        assert_eq!(
+            bg_lc.on_aux_window_hidden(true),
+            Some(MAIN_IDLE_SUSPEND_DELAY_MS)
+        );
+        let bg_first = bg_lc.on_idle_timer(bg_snap);
+        assert!(bg_first.release_settings_webview);
+        assert!(bg_first.trim_webview_working_sets);
+        let bg_second = bg_lc.on_idle_timer(bg_snap);
+        assert!(!bg_second.trim_webview_working_sets);
     }
 }

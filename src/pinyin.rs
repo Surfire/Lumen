@@ -45,6 +45,7 @@ impl Reading {
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(super) fn contextual_input(name: &str) -> std::borrow::Cow<'_, str> {
     let mut text = std::borrow::Cow::Borrowed(name);
     for reading in READINGS {

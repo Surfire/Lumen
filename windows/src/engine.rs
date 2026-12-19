@@ -102,6 +102,7 @@ struct EngineRuntimeState {
     watch_started: bool,
     watcher_state: String,
     watcher_error: Option<String>,
+    preserve_action_error: bool,
     scan_progress: Option<ScanProgressView>,
     content_running: bool,
     content_failed: u64,
@@ -119,6 +120,7 @@ impl Default for EngineRuntimeState {
             watch_started: false,
             watcher_state: "idle".to_string(),
             watcher_error: None,
+            preserve_action_error: false,
             scan_progress: None,
             content_running: false,
             content_failed: 0,
@@ -490,6 +492,7 @@ impl EngineHandle {
         self.indexing_paused.store(false, Ordering::Release);
         if let Ok(mut st) = self.state.lock() {
             st.watcher_error = None;
+            st.preserve_action_error = false;
             st.watcher_state = if st.watch_started {
                 "watching".to_string()
             } else {
@@ -1677,8 +1680,12 @@ impl EngineHandle {
             notifier(EngineEvent::Updated);
             let initial_scope = Self::default_scope();
             let progress = self.start_scan_progress_reporter(Some(Arc::clone(&notifier)));
-            let scan_res =
-                lumen::scan_with_progress(&self.db_path, &initial_scope, progress.as_ref());
+            let scan_res = lumen::scan_with_control(
+                &self.db_path,
+                &initial_scope,
+                progress.as_ref(),
+                Some(stop.as_ref()),
+            );
             drop(progress);
             match scan_res {
                 Ok(_) => {
@@ -1686,6 +1693,7 @@ impl EngineHandle {
                     if let Ok(mut st) = self.state.lock() {
                         st.watcher_state = "watching".to_string();
                         st.watcher_error = None;
+                        st.preserve_action_error = false;
                     }
                     self.set_runtime_state(false, None);
                     let _ = self.refresh_cached_status();
@@ -1693,11 +1701,14 @@ impl EngineHandle {
                 }
                 Err(err) => {
                     if !stop.is_stopped() {
+                        let msg = localize_index_error(&err.to_string(), false);
                         if let Ok(mut st) = self.state.lock() {
                             st.watcher_state = "error".to_string();
-                            st.watcher_error = Some(format!("Initial scan failed: {err}"));
+                            st.watcher_error = Some(msg.clone());
+                            st.preserve_action_error = true;
+                            st.scan_progress = None;
                         }
-                        self.set_runtime_state(false, Some(format!("Initial scan failed: {err}")));
+                        self.set_runtime_state(false, Some(msg));
                         let _ = self.refresh_cached_status();
                         notifier(EngineEvent::ReindexFailed);
                     }
@@ -1716,10 +1727,7 @@ impl EngineHandle {
             Self::default_scope()
         };
 
-        if let Ok(mut st) = self.state.lock() {
-            st.watcher_state = "watching".to_string();
-            st.watcher_error = None;
-        }
+        self.mark_watcher_starting();
         let watch_progress = self.start_scan_progress_reporter(Some(Arc::clone(&notifier)));
         let stop_cb = Arc::clone(&stop);
         let result = lumen::watch_with_control(
@@ -1741,11 +1749,7 @@ impl EngineHandle {
                     lumen::WatchEvent::Ready => {
                         let _ = self.reload();
                         let _ = self.refresh_cached_scope_view();
-                        if let Ok(mut st) = self.state.lock() {
-                            st.watcher_state = "watching".to_string();
-                            st.watcher_error = None;
-                        }
-                        self.set_runtime_state(false, None);
+                        self.apply_watcher_ready_state();
                         let _ = self.refresh_cached_status();
                         self.maybe_start_background_index_pipeline(
                             Some(Arc::clone(&notifier)),
@@ -1816,11 +1820,14 @@ impl EngineHandle {
                     && !parent.as_os_str().is_empty()
                     && let Err(err) = fs::create_dir_all(parent)
                 {
+                    let msg = format!("Reindex failed: {err}");
                     if let Ok(mut st) = handle.state.lock() {
                         st.watcher_state = "error".to_string();
-                        st.watcher_error = Some(format!("Reindex failed: {err}"));
+                        st.watcher_error = Some(msg.clone());
+                        st.preserve_action_error = true;
+                        st.scan_progress = None;
                     }
-                    handle.set_runtime_state(false, Some(format!("Reindex failed: {err}")));
+                    handle.set_runtime_state(false, Some(msg));
                     let _ = handle.refresh_cached_status();
                     handle.resume_watcher();
                     drop(write_guard);
@@ -1864,6 +1871,7 @@ impl EngineHandle {
                                 "idle".to_string()
                             };
                             st.watcher_error = None;
+                            st.preserve_action_error = false;
                         }
                         handle.set_runtime_state(false, None);
                         let _ = handle.refresh_cached_status();
@@ -1877,10 +1885,12 @@ impl EngineHandle {
                         notifier_worker(EngineEvent::Ready);
                     }
                     Err(err) => {
-                        let msg = format!("Reindex failed: {err}");
+                        let msg = localize_index_error(&err.to_string(), false);
                         if let Ok(mut st) = handle.state.lock() {
                             st.watcher_state = "error".to_string();
                             st.watcher_error = Some(msg.clone());
+                            st.preserve_action_error = true;
+                            st.scan_progress = None;
                         }
                         handle.set_runtime_state(false, Some(msg));
                         let _ = handle.refresh_cached_status();
@@ -1893,7 +1903,14 @@ impl EngineHandle {
             })
             .is_err()
         {
-            self.set_runtime_state(false, Some("Failed to spawn reindex worker".to_string()));
+            let msg = "Failed to spawn reindex worker".to_string();
+            if let Ok(mut st) = self.state.lock() {
+                st.watcher_state = "error".to_string();
+                st.watcher_error = Some(msg.clone());
+                st.preserve_action_error = true;
+                st.scan_progress = None;
+            }
+            self.set_runtime_state(false, Some(msg));
             notifier(EngineEvent::ReindexFailed);
         }
     }
@@ -2075,6 +2092,7 @@ impl EngineHandle {
                                 "idle".to_string()
                             };
                             st.watcher_error = None;
+                            st.preserve_action_error = false;
                         }
                         handle.set_runtime_state(false, None);
                         let _ = handle.refresh_cached_status();
@@ -2088,10 +2106,12 @@ impl EngineHandle {
                         notifier(EngineEvent::Ready);
                     }
                     Err(err) => {
-                        let msg = format!("Scope update failed: {err}");
+                        let msg = localize_index_error(&err.to_string(), false);
                         if let Ok(mut st) = handle.state.lock() {
                             st.watcher_state = "error".to_string();
                             st.watcher_error = Some(msg.clone());
+                            st.preserve_action_error = true;
+                            st.scan_progress = None;
                         }
                         handle.set_runtime_state(false, Some(msg));
                         let _ = handle.refresh_cached_status();
@@ -2170,13 +2190,23 @@ impl EngineHandle {
                 match lumen::index_volume(&handle.db_path, &root, None, None) {
                     Ok(_) => {
                         let _ = handle.reload();
+                        if let Ok(mut st) = handle.state.lock() {
+                            st.preserve_action_error = false;
+                            st.watcher_error = None;
+                        }
                         handle.set_runtime_state(false, None);
                         let _ = handle.refresh_cached_status();
                         notifier_worker(EngineEvent::Ready);
                     }
                     Err(err) => {
-                        handle
-                            .set_runtime_state(false, Some(format!("Volume index failed: {err}")));
+                        let msg = localize_index_error(&err.to_string(), false);
+                        if let Ok(mut st) = handle.state.lock() {
+                            st.watcher_state = "error".to_string();
+                            st.watcher_error = Some(msg.clone());
+                            st.preserve_action_error = true;
+                            st.scan_progress = None;
+                        }
+                        handle.set_runtime_state(false, Some(msg));
                         let _ = handle.refresh_cached_status();
                         notifier_worker(EngineEvent::ReindexFailed);
                     }
@@ -2184,10 +2214,14 @@ impl EngineHandle {
             })
             .is_err()
         {
-            self.set_runtime_state(
-                false,
-                Some("Failed to spawn volume index worker".to_string()),
-            );
+            let msg = "Failed to spawn volume index worker".to_string();
+            if let Ok(mut st) = self.state.lock() {
+                st.watcher_state = "error".to_string();
+                st.watcher_error = Some(msg.clone());
+                st.preserve_action_error = true;
+                st.scan_progress = None;
+            }
+            self.set_runtime_state(false, Some(msg));
             notifier(EngineEvent::ReindexFailed);
         }
     }
@@ -2292,9 +2326,7 @@ impl EngineHandle {
         view.watcher_state = rt.watcher_state.clone();
         view.watcher_error = rt.watcher_error.clone();
         view.indexing_paused = indexing_paused;
-        if rt.scan_progress.is_some() {
-            view.scan_progress = rt.scan_progress.clone();
-        }
+        view.scan_progress = rt.scan_progress.clone();
         if let Some(ref mut cov) = view.content_coverage {
             cov.running = rt.content_running;
             cov.paused = indexing_paused;
@@ -2317,6 +2349,7 @@ impl EngineHandle {
             st.message = Some(message.to_string());
             st.watcher_state = "scanning".to_string();
             st.watcher_error = None;
+            st.preserve_action_error = false;
             st.scan_progress = Some(ScanProgressView {
                 phase: "preparing".to_string(),
                 processed: 0,
@@ -2326,6 +2359,37 @@ impl EngineHandle {
             });
         }
         self.sync_runtime_to_cached_status();
+    }
+
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    fn mark_watcher_starting(&self) {
+        if let Ok(mut st) = self.state.lock()
+            && !st.preserve_action_error
+        {
+            st.watcher_state = "watching".to_string();
+            st.watcher_error = None;
+        }
+        self.sync_runtime_to_cached_status();
+    }
+
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    fn apply_watcher_ready_state(&self) {
+        let preserved = if let Ok(mut st) = self.state.lock() {
+            if st.preserve_action_error {
+                true
+            } else {
+                st.watcher_state = "watching".to_string();
+                st.watcher_error = None;
+                false
+            }
+        } else {
+            false
+        };
+        if preserved {
+            self.sync_runtime_to_cached_status();
+        } else {
+            self.set_runtime_state(false, None);
+        }
     }
 
     fn set_runtime_state(&self, indexing: bool, message: Option<String>) {
@@ -3274,6 +3338,184 @@ fn parse_scope_paths(raw: &[String]) -> Vec<PathBuf> {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .collect()
+}
+
+/// Returns `true` when `raw` names a Windows drive root (`C:`, `C:\`, `D:/`, `\\?\C:\`) or POSIX `/`.
+pub fn is_volume_root_path_str(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.bytes().all(|b| b == b'/' || b == b'\\') {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    let rest = if bytes.len() >= 6
+        && (bytes[0] == b'\\' || bytes[0] == b'/')
+        && (bytes[1] == b'\\' || bytes[1] == b'/')
+        && bytes[2] == b'?'
+        && (bytes[3] == b'\\' || bytes[3] == b'/')
+        && bytes[4].is_ascii_alphabetic()
+        && bytes[5] == b':'
+    {
+        &bytes[4..]
+    } else {
+        bytes
+    };
+    rest.len() >= 2
+        && rest[0].is_ascii_alphabetic()
+        && rest[1] == b':'
+        && rest[2..].iter().all(|&b| b == b'\\' || b == b'/')
+}
+
+/// Validates a draft `IndexScopeView` before dispatching a background scope reindex.
+pub fn validate_scope_view(scope: &IndexScopeView, is_zh: bool) -> std::result::Result<(), String> {
+    if scope
+        .content_roots
+        .iter()
+        .any(|raw| is_volume_root_path_str(raw))
+    {
+        return Err(if is_zh {
+            "正文内容目录不能直接选择整个盘符（如 C:\\ 或 D:\\），请选择具体的文档子文件夹（例如 D:\\文档）。"
+                .to_string()
+        } else {
+            "Content folders cannot be a whole drive root (such as C:\\ or D:\\). Please choose a specific subfolder instead."
+                .to_string()
+        });
+    }
+
+    let raw_roots = parse_scope_paths(&scope.roots);
+    let raw_allow = parse_scope_paths(&scope.allow);
+    let content_vec = parse_scope_paths(&scope.content_roots);
+    let (norm_roots, norm_allow) = normalize_scope_roots_and_allow(
+        raw_roots.clone(),
+        raw_allow.clone(),
+        &content_vec,
+        &EngineHandle::default_scope().roots,
+        lumen::is_external_path,
+    );
+    let contains_volume = norm_roots
+        .iter()
+        .any(|p| is_volume_root_path_str(&p.to_string_lossy()))
+        && (norm_allow.is_empty()
+            || norm_allow
+                .iter()
+                .any(|p| is_volume_root_path_str(&p.to_string_lossy())));
+    if scope.documents && content_vec.is_empty() && contains_volume {
+        return Err(if is_zh {
+            "启用「文档正文内容索引」并包含整个盘符（如 C:\\ 或 D:\\）时，请先在下方「内容目录」中添加具体的文档子文件夹，或先关闭文档正文内容索引。"
+                .to_string()
+        } else {
+            "When document content indexing is enabled with a whole drive root (such as C:\\ or D:\\), add at least one specific subfolder under Content Folders below, or turn off document content indexing."
+                .to_string()
+        });
+    }
+
+    let effective_documents = scope.documents || !content_vec.is_empty();
+    if scope.image_ocr && (!effective_documents || content_vec.is_empty()) {
+        return Err(if is_zh {
+            "开启离线图像文字识别（OCR）前，请先在「内容目录」中添加至少一个具体文件夹。"
+                .to_string()
+        } else {
+            "Offline image OCR requires at least one specific subfolder in Content Folders."
+                .to_string()
+        });
+    }
+
+    for path in raw_roots
+        .iter()
+        .chain(raw_allow.iter())
+        .chain(content_vec.iter())
+    {
+        if lumen::is_external_path(path) {
+            let shown = path.display();
+            return Err(if is_zh {
+                format!(
+                    "外置盘、移动硬盘或网络共享（{shown}）不能加入主索引目录，请到下方「外置卷」卡片中单独建立索引。"
+                )
+            } else {
+                format!(
+                    "External, removable, or network path ({shown}) cannot be added to primary scan roots. Please index it from the External Volumes section below."
+                )
+            });
+        }
+    }
+
+    Ok(())
+}
+
+/// Converts raw core indexing errors into clear localized user-facing text without leaking CLI flags.
+pub fn localize_index_error(raw: &str, is_zh: bool) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("choose a document folder below the volume root")
+        || lower.contains("content folders cannot be a whole drive root")
+    {
+        return if is_zh {
+            "正文内容目录不能直接选择整个盘符（如 C:\\ 或 D:\\），请选择具体的文档子文件夹（例如 D:\\文档）。"
+                .to_string()
+        } else {
+            "Content folders cannot be a whole drive root (such as C:\\ or D:\\). Please choose a specific subfolder instead."
+                .to_string()
+        };
+    }
+    if lower.contains("document indexing requires an explicit folder")
+        || lower.contains("--content-root")
+        || lower.contains("when document content indexing is enabled with a whole drive root")
+    {
+        return if is_zh {
+            "启用「文档正文内容索引」并包含整个盘符（如 C:\\ 或 D:\\）时，请先在下方「内容目录」中添加具体的文档子文件夹，或先关闭文档正文内容索引。"
+                .to_string()
+        } else {
+            "When document content indexing is enabled with a whole drive root (such as C:\\ or D:\\), add at least one specific subfolder under Content Folders below, or turn off document content indexing."
+                .to_string()
+        };
+    }
+    if lower.contains("image ocr requires an explicit content folder")
+        || lower.contains("offline image ocr requires at least one specific subfolder")
+    {
+        return if is_zh {
+            "开启离线图像文字识别（OCR）前，请先在「内容目录」中添加至少一个具体文件夹。"
+                .to_string()
+        } else {
+            "Offline image OCR requires at least one specific subfolder in Content Folders."
+                .to_string()
+        };
+    }
+    if lower.contains("external volumes require the explicit index-volume command")
+        || lower.contains("cannot be added to primary scan roots")
+    {
+        return if is_zh {
+            "外置盘、移动硬盘或网络共享不能加入主索引目录，请到下方「外置卷」卡片中单独建立索引。"
+                .to_string()
+        } else {
+            "External, removable, or network volumes cannot be added to primary scan roots. Please index them from the External Volumes section below."
+                .to_string()
+        };
+    }
+    let cleaned = trimmed
+        .replace("; pass --content-root", "")
+        .replace("pass --content-root", "add a Content Folder")
+        .replace("--content-root", "Content Folders");
+    if cleaned.is_empty() {
+        return if is_zh {
+            "索引范围更新失败，请检查所选目录后重试。".to_string()
+        } else {
+            "Index update failed. Please check the selected folders and try again.".to_string()
+        };
+    }
+    let detail = cleaned
+        .strip_prefix("Scope update failed:")
+        .or_else(|| cleaned.strip_prefix("Reindex failed:"))
+        .or_else(|| cleaned.strip_prefix("Index update failed:"))
+        .or_else(|| cleaned.strip_prefix("Volume index failed:"))
+        .map(str::trim)
+        .unwrap_or(&cleaned);
+    if is_zh {
+        format!("索引更新失败：{detail}")
+    } else {
+        format!("Index update failed: {detail}")
+    }
 }
 
 pub(crate) fn path_is_covered_by(ancestors: &[PathBuf], candidate: &Path) -> bool {
@@ -6102,5 +6344,147 @@ mod tests {
                 "{lan_url} must pass syntax validation under LoopbackAndPrivateLan"
             );
         }
+    }
+
+    #[test]
+    fn validate_scope_view_and_localize_index_error_cover_volume_roots_and_no_cli_flags() {
+        assert!(is_volume_root_path_str(r"C:\"));
+        assert!(is_volume_root_path_str(r"D:"));
+        assert!(is_volume_root_path_str(r"\\?\E:\"));
+        assert!(is_volume_root_path_str("/"));
+        assert!(!is_volume_root_path_str(r"D:\Work"));
+
+        let vol_in_content = IndexScopeView {
+            content_roots: vec![r"C:\".to_string()],
+            ..IndexScopeView::default()
+        };
+        let err_zh = validate_scope_view(&vol_in_content, true).unwrap_err();
+        let err_en = validate_scope_view(&vol_in_content, false).unwrap_err();
+        assert!(err_zh.contains("正文内容目录"));
+        assert!(!err_zh.contains("--content-root"));
+        assert!(!err_en.contains("--content-root"));
+
+        let docs_with_whole_drives = IndexScopeView {
+            roots: vec![r"C:\".to_string(), r"D:\".to_string()],
+            documents: true,
+            content_roots: Vec::new(),
+            ..IndexScopeView::default()
+        };
+        let docs_err_zh = validate_scope_view(&docs_with_whole_drives, true).unwrap_err();
+        let docs_err_en = validate_scope_view(&docs_with_whole_drives, false).unwrap_err();
+        assert!(docs_err_zh.contains("内容目录"));
+        assert!(!docs_err_zh.contains("--content-root"));
+        assert!(!docs_err_en.contains("--content-root"));
+
+        let ocr_without_content = IndexScopeView {
+            documents: true,
+            image_ocr: true,
+            content_roots: Vec::new(),
+            ..IndexScopeView::default()
+        };
+        assert!(validate_scope_view(&ocr_without_content, true).is_err());
+
+        let sanitized_zh = localize_index_error(
+            "document indexing requires an explicit folder; pass --content-root",
+            true,
+        );
+        let sanitized_en = localize_index_error(
+            "document indexing requires an explicit folder; pass --content-root",
+            false,
+        );
+        assert!(sanitized_zh.contains("内容目录"));
+        assert!(!sanitized_zh.contains("--content-root"));
+        assert!(!sanitized_en.contains("--content-root"));
+        assert_eq!(localize_index_error(&sanitized_en, true), sanitized_zh);
+    }
+
+    #[test]
+    fn apply_scope_failure_clears_scan_progress_and_survives_watcher_ready() {
+        let temp = make_temp_dir("scope-failure-preserve-error");
+        let docs = temp.0.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        fs::write(docs.join("hello.txt"), "hello world").unwrap();
+        let db_path = temp.0.join("index.sqlite");
+        let engine = EngineHandle::open(&db_path).expect("open engine");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let bad_root = if cfg!(windows) {
+            r"C:\".to_string()
+        } else {
+            "/".to_string()
+        };
+        engine
+            .apply_scope_and_reindex(
+                IndexScopeView {
+                    roots: vec![docs.to_string_lossy().into_owned()],
+                    documents: true,
+                    content_roots: vec![bad_root],
+                    ..IndexScopeView::default()
+                },
+                move |evt| {
+                    let _ = tx.send(evt);
+                },
+            )
+            .expect("spawn scope apply");
+
+        let mut saw_failed = false;
+        while let Ok(evt) = rx.recv_timeout(Duration::from_secs(10)) {
+            if evt == EngineEvent::ReindexFailed {
+                saw_failed = true;
+                break;
+            }
+        }
+        assert!(saw_failed, "expected EngineEvent::ReindexFailed");
+
+        let failed_status = engine.status();
+        assert!(
+            failed_status.scan_progress.is_none(),
+            "failed scope apply must clear stuck scan_progress"
+        );
+        assert_eq!(failed_status.watcher_state, "error");
+        assert!(failed_status.watcher_error.is_some());
+        assert!(failed_status.message.is_some());
+        assert!(
+            !failed_status
+                .watcher_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("--content-root")
+        );
+
+        // Simulated watcher startup / Ready event right after failure must NOT wipe the error.
+        engine.mark_watcher_starting();
+        engine.apply_watcher_ready_state();
+        let after_ready = engine.status();
+        assert_eq!(after_ready.watcher_state, "error");
+        assert_eq!(after_ready.watcher_error, failed_status.watcher_error);
+        assert_eq!(after_ready.message, failed_status.message);
+
+        // Subsequent valid scope apply clears the preserved error cleanly.
+        let (tx_ok, rx_ok) = std::sync::mpsc::channel();
+        engine
+            .apply_scope_and_reindex(
+                IndexScopeView {
+                    roots: vec![docs.to_string_lossy().into_owned()],
+                    documents: false,
+                    content_roots: Vec::new(),
+                    ..IndexScopeView::default()
+                },
+                move |evt| {
+                    let _ = tx_ok.send(evt);
+                },
+            )
+            .expect("apply valid scope");
+        let mut saw_ready = false;
+        while let Ok(evt) = rx_ok.recv_timeout(Duration::from_secs(10)) {
+            if evt == EngineEvent::Ready {
+                saw_ready = true;
+                break;
+            }
+            assert_ne!(evt, EngineEvent::ReindexFailed);
+        }
+        assert!(saw_ready, "expected EngineEvent::Ready after valid scope");
+        let recovered = engine.status();
+        assert!(recovered.watcher_error.is_none());
     }
 }

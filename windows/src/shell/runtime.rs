@@ -26,7 +26,7 @@ use crate::webview::{SharedWebViewEnvironment, WebViewConfig, WebViewHost};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Condvar;
-use std::sync::atomic::AtomicIsize;
+use std::sync::atomic::{AtomicIsize, AtomicU8};
 use std::sync::mpsc::{self, Receiver, Sender};
 use windows::Win32::Foundation::{
     COLORREF, CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, HANDLE, HINSTANCE,
@@ -620,10 +620,28 @@ pub(super) fn post_wakeup(hwnd_raw: isize, msg: u32) {
     }
 }
 
-pub(super) fn post_engine_event(pending: &Arc<AtomicBool>, hwnd_raw: isize) {
+const ENGINE_EVENT_UPDATED: u8 = 1 << 0;
+const ENGINE_EVENT_READY: u8 = 1 << 1;
+const ENGINE_EVENT_FAILED: u8 = 1 << 2;
+
+fn engine_event_bit(event: EngineEvent) -> u8 {
+    match event {
+        EngineEvent::Updated => ENGINE_EVENT_UPDATED,
+        EngineEvent::Ready => ENGINE_EVENT_READY,
+        EngineEvent::ReindexFailed => ENGINE_EVENT_FAILED,
+    }
+}
+
+pub(super) fn post_engine_event(
+    pending: &Arc<AtomicBool>,
+    events: &Arc<AtomicU8>,
+    hwnd_raw: isize,
+    event: EngineEvent,
+) {
     if hwnd_raw == 0 {
         return;
     }
+    events.fetch_or(engine_event_bit(event), Ordering::AcqRel);
     if pending
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_ok()
@@ -845,6 +863,7 @@ pub(super) struct ShellRuntime {
     pub(super) volumes_refreshing: Cell<bool>,
     pub(super) settings_probes_refreshing: Cell<bool>,
     pub(super) engine_event_pending: Arc<AtomicBool>,
+    pub(super) engine_events: Arc<AtomicU8>,
     pub(super) last_engine_indexing: Cell<bool>,
     pub(super) last_bookmarks_refresh: Cell<Option<Instant>>,
     pub(super) last_inactive_hide_at: Cell<Option<Instant>>,
@@ -3156,20 +3175,37 @@ impl ShellRuntime {
                     let engine = self.core.borrow().engine().clone();
                     let hwnd_raw = self.hwnd.get();
                     let pending = Arc::clone(&self.engine_event_pending);
-                    engine.trigger_reindex(move |_| {
-                        post_engine_event(&pending, hwnd_raw);
+                    let events = Arc::clone(&self.engine_events);
+                    engine.trigger_reindex(move |evt| {
+                        post_engine_event(&pending, &events, hwnd_raw, evt);
                     });
                 }
                 HostEffect::ApplyIndexScope(scope) => {
-                    let engine = self.core.borrow().engine().clone();
-                    let hwnd_raw = self.hwnd.get();
-                    let pending = Arc::clone(&self.engine_event_pending);
-                    if let Err(err) = engine.apply_scope_and_reindex(scope, move |_| {
-                        post_engine_event(&pending, hwnd_raw);
-                    }) {
-                        self.send_toast(err.to_string(), true);
+                    let is_zh = self.core.borrow().is_zh();
+                    if let Err(msg) = crate::engine::validate_scope_view(&scope, is_zh) {
+                        self.send_toast(msg, true);
                     } else {
-                        self.push_settings_snapshot();
+                        let engine = self.core.borrow().engine().clone();
+                        let hwnd_raw = self.hwnd.get();
+                        let pending = Arc::clone(&self.engine_event_pending);
+                        let events = Arc::clone(&self.engine_events);
+                        if let Err(err) = engine.apply_scope_and_reindex(scope, move |evt| {
+                            post_engine_event(&pending, &events, hwnd_raw, evt);
+                        }) {
+                            self.send_toast(
+                                crate::engine::localize_index_error(&err.to_string(), is_zh),
+                                true,
+                            );
+                        } else if self.settings_window.is_visible() {
+                            let (semantic_chunks, image_vectors) =
+                                self.core.borrow().cached_gemma_counts;
+                            self.settings_window
+                                .send_to_ui(&HostToUi::IndexStatusUpdate {
+                                    index_status: engine.cached_status(),
+                                    semantic_chunks,
+                                    image_vectors,
+                                });
+                        }
                     }
                 }
                 HostEffect::RequestContentScopePreview(scope) => {
@@ -3179,8 +3215,9 @@ impl ShellRuntime {
                     let engine = self.core.borrow().engine().clone();
                     let hwnd_raw = self.hwnd.get();
                     let pending = Arc::clone(&self.engine_event_pending);
-                    engine.index_external_volume(root, move |_| {
-                        post_engine_event(&pending, hwnd_raw);
+                    let events = Arc::clone(&self.engine_events);
+                    engine.index_external_volume(root, move |evt| {
+                        post_engine_event(&pending, &events, hwnd_raw, evt);
                     });
                 }
                 HostEffect::OpenDataDir(dir) => {
@@ -3500,6 +3537,7 @@ pub fn run_desktop_shell(start_hidden: bool) -> Result<()> {
         volumes_refreshing: Cell::new(false),
         settings_probes_refreshing: Cell::new(false),
         engine_event_pending: Arc::new(AtomicBool::new(false)),
+        engine_events: Arc::new(AtomicU8::new(0)),
         last_engine_indexing: Cell::new(false),
         last_bookmarks_refresh: Cell::new(None),
         last_inactive_hide_at: Cell::new(None),
@@ -3595,8 +3633,9 @@ pub fn run_desktop_shell(start_hidden: bool) -> Result<()> {
     let hwnd_raw = hwnd.0 as isize;
     {
         let pending = Arc::clone(&runtime.engine_event_pending);
-        engine.ensure_background_watch(move |_event: EngineEvent| {
-            post_engine_event(&pending, hwnd_raw);
+        let events = Arc::clone(&runtime.engine_events);
+        engine.ensure_background_watch(move |event: EngineEvent| {
+            post_engine_event(&pending, &events, hwnd_raw, event);
         });
     }
 
@@ -3912,6 +3951,7 @@ fn handle_main_message(
         }
         WM_APP_ENGINE_EVENT => {
             runtime.engine_event_pending.store(false, Ordering::Release);
+            let event_flags = runtime.engine_events.swap(0, Ordering::AcqRel);
             let idx_status = runtime.core.borrow().engine().cached_status();
             let is_zh = runtime.core.borrow().is_zh();
             let tip = format_tray_tooltip(&idx_status, is_zh);
@@ -3953,8 +3993,21 @@ fn handle_main_message(
                 runtime.send_to_ui(msg);
             }
 
+            if (event_flags & ENGINE_EVENT_FAILED) != 0 {
+                let raw_err = idx_status
+                    .watcher_error
+                    .as_deref()
+                    .or(idx_status.message.as_deref())
+                    .unwrap_or("");
+                let toast_msg = crate::engine::localize_index_error(raw_err, is_zh);
+                runtime.send_toast(toast_msg, true);
+            }
+
             let was_indexing = runtime.last_engine_indexing.replace(idx_status.indexing);
-            if was_indexing && !idx_status.indexing {
+            let finished_now = (was_indexing && !idx_status.indexing)
+                || ((event_flags & (ENGINE_EVENT_READY | ENGINE_EVENT_FAILED)) != 0
+                    && !idx_status.indexing);
+            if finished_now {
                 if runtime.settings_window.is_visible() {
                     runtime.push_settings_snapshot();
                 }
@@ -3987,8 +4040,9 @@ fn handle_main_message(
                     let engine = runtime.core.borrow().engine().clone();
                     let hwnd_raw = hwnd.0 as isize;
                     let pending = Arc::clone(&runtime.engine_event_pending);
-                    engine.trigger_reindex(move |_| {
-                        post_engine_event(&pending, hwnd_raw);
+                    let events = Arc::clone(&runtime.engine_events);
+                    engine.trigger_reindex(move |evt| {
+                        post_engine_event(&pending, &events, hwnd_raw, evt);
                     });
                 }
                 CMD_TRAY_QUIT => {

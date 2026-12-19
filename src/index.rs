@@ -491,8 +491,20 @@ pub fn scan_with_progress(
     scope: &Scope,
     progress: Option<&ScanProgressReporter>,
 ) -> Result<ScanStats> {
+    scan_with_control(database, scope, progress, None)
+}
+
+pub fn scan_with_control(
+    database: &Path,
+    scope: &Scope,
+    progress: Option<&ScanProgressReporter>,
+    stop: Option<&crate::WatchStop>,
+) -> Result<ScanStats> {
     #[cfg(target_os = "macos")]
     let _io = platform::NoMaterialization::enter()?;
+    if stop.is_some_and(crate::WatchStop::is_stopped) {
+        bail!("scan cancelled");
+    }
     crate::external::check_primary_scope(scope)?;
     let file = absolute(database)?;
     let coverage = Coverage::new(file.clone(), scope)?;
@@ -502,7 +514,7 @@ pub fn scan_with_progress(
     restrict_scope(&mut conn, &coverage)?;
     #[cfg(any(target_os = "macos", windows))]
     let checkpoint = crate::watch::checkpoint_before_scan(&conn, &coverage)?;
-    let stats = reconcile(&mut conn, &coverage, true, progress)?;
+    let stats = reconcile_with_stop(&mut conn, &coverage, true, progress, stop)?;
     #[cfg(any(target_os = "macos", windows))]
     checkpoint(&conn)?;
     Ok(stats)
@@ -846,7 +858,17 @@ pub(super) fn reconcile(
     manual: bool,
     progress: Option<&ScanProgressReporter>,
 ) -> Result<ScanStats> {
-    Ok(reconcile_tracked(conn, coverage, manual, progress)?.0)
+    reconcile_with_stop(conn, coverage, manual, progress, None)
+}
+
+fn reconcile_with_stop(
+    conn: &mut Connection,
+    coverage: &Coverage,
+    manual: bool,
+    progress: Option<&ScanProgressReporter>,
+    stop: Option<&crate::WatchStop>,
+) -> Result<ScanStats> {
+    Ok(reconcile_tracked_with_stop(conn, coverage, manual, progress, stop)?.0)
 }
 
 pub(super) fn reconcile_tracked(
@@ -854,6 +876,16 @@ pub(super) fn reconcile_tracked(
     coverage: &Coverage,
     manual: bool,
     progress: Option<&ScanProgressReporter>,
+) -> Result<(ScanStats, Vec<PathBuf>, bool)> {
+    reconcile_tracked_with_stop(conn, coverage, manual, progress, None)
+}
+
+fn reconcile_tracked_with_stop(
+    conn: &mut Connection,
+    coverage: &Coverage,
+    manual: bool,
+    progress: Option<&ScanProgressReporter>,
+    stop: Option<&crate::WatchStop>,
 ) -> Result<(ScanStats, Vec<PathBuf>, bool)> {
     let started = Instant::now();
     #[cfg(target_os = "macos")]
@@ -922,11 +954,15 @@ pub(super) fn reconcile_tracked(
     walk.need_retire = coverage.scope.documents || has_docs_or_jobs;
     walk.existing = existing;
     walk.progress = progress;
+    if stop.is_some_and(crate::WatchStop::is_stopped) {
+        bail!("scan cancelled");
+    }
     walk_reconcile_parallel(
         &mut walk,
         &coverage.scope.roots,
         legacy_doc_stamps.as_ref(),
         !manual,
+        stop,
     )?;
     walk.flush()?;
     let entries = walk.entries;
@@ -2004,12 +2040,6 @@ fn visit_entry(
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
-        if let Some(meta) = metadata.as_ref()
-            && platform::is_windows_reparse_point(meta.file_attributes())
-        {
-            return Ok(out);
-        }
         let dir_id = match platform::inspect_windows_directory(&path) {
             Ok(Some(id)) => id,
             Ok(None) => return Ok(out),
@@ -2190,6 +2220,7 @@ fn walk_reconcile_parallel(
     roots: &[PathBuf],
     doc_stamps: Option<&HashMap<String, String>>,
     background: bool,
+    stop: Option<&crate::WatchStop>,
 ) -> Result<()> {
     let workers = walk_workers(background);
     let queue = WorkQueue::new(roots);
@@ -2254,6 +2285,10 @@ fn walk_reconcile_parallel(
                 let mut local_dirs: Vec<StackTask> = Vec::new();
 
                 while let Some(root_or_dir) = queue.pop() {
+                    if stop.is_some_and(crate::WatchStop::is_stopped) {
+                        queue.abort();
+                        return;
+                    }
                     let _guard = ActiveGuard {
                         queue,
                         active: true,
@@ -2290,6 +2325,10 @@ fn walk_reconcile_parallel(
                     while let Some((path, is_root, recurse, cached)) =
                         local_files.pop().or_else(|| local_dirs.pop())
                     {
+                        if stop.is_some_and(crate::WatchStop::is_stopped) {
+                            queue.abort();
+                            return;
+                        }
                         let count = shared_entries.fetch_add(1, Ordering::Relaxed);
                         if let Some(progress) = progress
                             && (count <= 16 || count.is_multiple_of(64))
@@ -2360,6 +2399,10 @@ fn walk_reconcile_parallel(
         drop(msg_tx);
 
         for msg in msg_rx {
+            if stop.is_some_and(crate::WatchStop::is_stopped) {
+                queue.abort();
+                break;
+            }
             match msg {
                 WorkerMsg::Batch(items) => {
                     for item in items {
@@ -2414,6 +2457,9 @@ fn walk_reconcile_parallel(
     }
     if let Some(err) = writer_error {
         return Err(err);
+    }
+    if stop.is_some_and(crate::WatchStop::is_stopped) {
+        bail!("scan cancelled");
     }
     Ok(())
 }
@@ -4686,5 +4732,27 @@ mod tests {
         let restored = paths(&conn);
         assert!(has(&restored, &hero_meta));
         assert!(has(&restored, &in_gen_cache));
+    }
+
+    #[test]
+    fn scan_with_control_cancels_when_watch_stop_is_set() {
+        let dir = Fixture::new("scan-cancel");
+        let root = dir.0.join("docs");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("note.txt"), "hello").unwrap();
+        let database = dir.0.join("index.sqlite");
+        let stop = crate::WatchStop::new();
+        stop.stop();
+        let scope = Scope {
+            roots: vec![root],
+            ..Scope::default()
+        };
+        let err = scan_with_control(&database, &scope, None, Some(&stop))
+            .expect_err("pre-stopped WatchStop must cancel scan_with_control");
+        assert!(err.to_string().contains("cancelled"), "got: {err}");
+        assert!(
+            !database.exists(),
+            "cancelled cold scan must not create or mark an index reconciled"
+        );
     }
 }

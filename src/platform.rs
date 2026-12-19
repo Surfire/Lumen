@@ -263,6 +263,13 @@ pub(crate) fn is_cloud_filter_reparse_tag(tag: u32) -> bool {
 pub(crate) fn is_disallowed_windows_reparse(attrs: u32, tag: u32) -> bool {
     is_windows_reparse_point(attrs) && !is_cloud_filter_reparse_tag(tag)
 }
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn can_descend_windows_directory(attrs: u32, reparse_tag: u32) -> bool {
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+    (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0
+        && !is_disallowed_windows_reparse(attrs, reparse_tag)
+        && !dataless_win_attributes(attrs)
+}
 #[cfg(windows)]
 pub(crate) use windows::{
     file_identity as windows_file_identity, handle_identity as windows_handle_identity,
@@ -2083,6 +2090,91 @@ mod tests {
             FILE_ATTRIBUTE_ARCHIVE,
             0xA000_000C
         ));
+    }
+
+    #[test]
+    fn can_descend_windows_directory_allows_cloud_filter_and_blocks_junctions_and_symlinks() {
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
+        const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+        const FILE_ATTRIBUTE_PINNED: u32 = 0x0008_0000;
+        const FILE_ATTRIBUTE_UNPINNED: u32 = 0x0010_0000;
+        const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+
+        // Regular local directory always descends.
+        assert!(can_descend_windows_directory(FILE_ATTRIBUTE_DIRECTORY, 0));
+
+        // Hydrated OneDrive / cldflt.sys sync directories must descend cleanly.
+        for attrs in [
+            FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_PINNED,
+            FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_UNPINNED,
+        ] {
+            for cloud_tag in [0x9000_001A, 0x9000_401A, 0x9000_701A, 0x8000_0021] {
+                assert!(
+                    can_descend_windows_directory(attrs, cloud_tag),
+                    "hydrated cloud dir attrs={attrs:#x} tag={cloud_tag:#x} must descend"
+                );
+            }
+            // Junctions, directory symlinks, and unknown reparse tags remain blocked.
+            for blocked_tag in [0xA000_0003, 0xA000_000C, 0, 0x8000_001B] {
+                assert!(
+                    !can_descend_windows_directory(attrs, blocked_tag),
+                    "non-cloud reparse dir attrs={attrs:#x} tag={blocked_tag:#x} must stay blocked"
+                );
+            }
+        }
+
+        // Dataless / offline cloud directory placeholders must never descend (zero materialization).
+        for dataless_flag in [
+            FILE_ATTRIBUTE_RECALL_ON_OPEN,
+            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+            FILE_ATTRIBUTE_OFFLINE,
+        ] {
+            assert!(!can_descend_windows_directory(
+                FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | dataless_flag,
+                0x9000_701A
+            ));
+        }
+
+        // Non-directory entries never descend even with a cloud-filter tag.
+        assert!(!can_descend_windows_directory(
+            FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_PINNED,
+            0x9000_701A
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn inspect_directory_for_walk_allows_regular_dir_and_blocks_junction() {
+        let root = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-win-inspect-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let regular = root.join("regular");
+        let target = root.join("target");
+        fs::create_dir_all(&regular).unwrap();
+        fs::create_dir_all(&target).unwrap();
+
+        let junction = root.join("junction_dir");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                junction.to_str().unwrap(),
+                target.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J must succeed");
+
+        assert!(inspect_windows_directory(&regular).unwrap().is_some());
+        assert!(inspect_windows_directory(&junction).unwrap().is_none());
+
+        let _ = fs::remove_dir(&junction);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[cfg(windows)]

@@ -412,14 +412,12 @@ pub(super) fn directory_id(path: &Path) -> Option<(u64, u128)> {
 }
 
 /// Validates a directory in one kernel open and returns its deduplication ID when
-/// safe to descend (regular local directory, not a reparse point or cloud placeholder).
+/// safe to descend (regular local directory or hydrated cloud-filter directory,
+/// not a disallowed reparse point like a junction/symlink or a dataless placeholder).
 /// Returns `Ok(None)` when the entry should be skipped without recording a scan gap.
 pub(super) fn inspect_directory_for_walk(path: &Path) -> io::Result<Option<(u64, u128)>> {
     let id = file_identity(path)?;
-    if !id.is_directory()
-        || super::is_windows_reparse_point(id.file_attributes)
-        || super::dataless_win_attributes(id.file_attributes)
-    {
+    if !super::can_descend_windows_directory(id.file_attributes, id.reparse_tag) {
         return Ok(None);
     }
     Ok(Some((id.volume_serial, id.file_id)))

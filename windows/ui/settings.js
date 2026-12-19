@@ -478,6 +478,9 @@
 
   let scopeDraft = cloneScope(snapshot.index_scope);
   let scopeDirty = false;
+  let scopeApplyPending = false;
+  let scopeApplySawIndexing = false;
+  let scopeSubmittedKey = "";
   let recordingHotkey = false;
   let recordingClipboardHotkey = false;
   let pendingStandaloneWinVk = null;
@@ -939,6 +942,185 @@
         ? [...s.filename_deny_folders]
         : [],
     };
+  }
+
+  function normalizeWinDriveRoot(raw) {
+    const trimmed = String(raw || "")
+      .trim()
+      .replace(/^\\\\\?\\([a-zA-Z]:)/, "$1")
+      .replace(/\//g, "\\")
+      .replace(/\\+$/, "")
+      .toLowerCase();
+    return trimmed;
+  }
+
+  function isWindowsVolumeRoot(raw) {
+    const trimmed = String(raw || "").trim();
+    if (!trimmed) return false;
+    return (
+      /^[a-zA-Z]:[\\/]*$/.test(trimmed) ||
+      /^\\\\\?\\[a-zA-Z]:[\\/]*$/.test(trimmed) ||
+      /^[/\\]+$/.test(trimmed)
+    );
+  }
+
+  function localizeIndexErrorClient(raw) {
+    const trimmed = String(raw || "").trim();
+    if (!trimmed) return "";
+    const lower = trimmed.toLowerCase();
+    if (
+      lower.includes("choose a document folder below the volume root") ||
+      lower.includes("content folders cannot be a whole drive root")
+    ) {
+      return t(
+        "正文内容目录不能直接选择整个盘符（如 C:\\ 或 D:\\），请选择具体的文档子文件夹（例如 D:\\文档）。",
+        "Content folders cannot be a whole drive root (such as C:\\ or D:\\). Please choose a specific subfolder instead."
+      );
+    }
+    if (
+      lower.includes("document indexing requires an explicit folder") ||
+      lower.includes("--content-root") ||
+      lower.includes("when document content indexing is enabled with a whole drive root")
+    ) {
+      return t(
+        "启用「文档正文内容索引」并包含整个盘符（如 C:\\ 或 D:\\）时，请先在下方「内容目录」中添加具体的文档子文件夹，或先关闭文档正文内容索引。",
+        "When document content indexing is enabled with a whole drive root (such as C:\\ or D:\\), add at least one specific subfolder under Content Folders below, or turn off document content indexing."
+      );
+    }
+    if (
+      lower.includes("image ocr requires an explicit content folder") ||
+      lower.includes("offline image ocr requires at least one specific subfolder")
+    ) {
+      return t(
+        "开启离线图像文字识别（OCR）前，请先在「内容目录」中添加至少一个具体文件夹。",
+        "Offline image OCR requires at least one specific subfolder in Content Folders."
+      );
+    }
+    if (
+      lower.includes("external volumes require the explicit index-volume command") ||
+      lower.includes("cannot be added to primary scan roots")
+    ) {
+      return t(
+        "外置盘、移动硬盘或网络共享不能加入主索引目录，请到下方「外置卷」卡片中单独建立索引。",
+        "External, removable, or network volumes cannot be added to primary scan roots. Please index them from the External Volumes section below."
+      );
+    }
+    return trimmed
+      .replace(/;\s*pass --content-root/gi, "")
+      .replace(/pass --content-root/gi, "add a Content Folder")
+      .replace(/--content-root/gi, "Content Folders");
+  }
+
+  function knownExternalRootsSet() {
+    const set = new Set();
+    const extVols = Array.isArray(snapshot.external_volumes) ? snapshot.external_volumes : [];
+    for (const vol of extVols) {
+      const norm = normalizeWinDriveRoot(vol && vol.path);
+      if (norm) set.add(norm);
+    }
+    const mftVols =
+      snapshot.mft_status && Array.isArray(snapshot.mft_status.volumes)
+        ? snapshot.mft_status.volumes
+        : [];
+    for (const vol of mftVols) {
+      if (vol && vol.is_external) {
+        const norm = normalizeWinDriveRoot(vol.root_path);
+        if (norm) set.add(norm);
+      }
+    }
+    return set;
+  }
+
+  function validateIndexScopeDraft(draft) {
+    const s = draft || {};
+    const roots = Array.isArray(s.roots) ? s.roots : [];
+    const allow = Array.isArray(s.allow) ? s.allow : [];
+    const contentRoots = Array.isArray(s.content_roots) ? s.content_roots : [];
+
+    if (contentRoots.some(isWindowsVolumeRoot)) {
+      return {
+        ok: false,
+        error: t(
+          "正文内容目录不能直接选择整个盘符（如 C:\\ 或 D:\\），请选择具体的文档子文件夹（例如 D:\\文档）。",
+          "Content folders cannot be a whole drive root (such as C:\\ or D:\\). Please choose a specific subfolder instead."
+        ),
+      };
+    }
+
+    const containsVolume =
+      roots.some(isWindowsVolumeRoot) && (allow.length === 0 || allow.some(isWindowsVolumeRoot));
+    if (Boolean(s.documents) && contentRoots.length === 0 && containsVolume) {
+      return {
+        ok: false,
+        error: t(
+          "启用「文档正文内容索引」并包含整个盘符（如 C:\\ 或 D:\\）时，请先在下方「内容目录」中添加具体的文档子文件夹，或先关闭文档正文内容索引。",
+          "When document content indexing is enabled with a whole drive root (such as C:\\ or D:\\), add at least one specific subfolder under Content Folders below, or turn off document content indexing."
+        ),
+      };
+    }
+
+    const effectiveDocuments = Boolean(s.documents) || contentRoots.length > 0;
+    if (Boolean(s.image_ocr) && (!effectiveDocuments || contentRoots.length === 0)) {
+      return {
+        ok: false,
+        error: t(
+          "开启离线图像文字识别（OCR）前，请先在「内容目录」中添加至少一个具体文件夹。",
+          "Offline image OCR requires at least one specific subfolder in Content Folders."
+        ),
+      };
+    }
+
+    const externalRoots = knownExternalRootsSet();
+    if (externalRoots.size > 0) {
+      for (const rawPath of [...roots, ...allow, ...contentRoots]) {
+        const norm = normalizeWinDriveRoot(rawPath);
+        if (!norm) continue;
+        for (const extRoot of externalRoots) {
+          if (norm === extRoot || norm.startsWith(extRoot + "\\")) {
+            return {
+              ok: false,
+              error: t(
+                `外置盘、移动硬盘或网络共享（${rawPath}）不能加入主索引目录，请到下方「外置卷」卡片中单独建立索引。`,
+                `External, removable, or network path (${rawPath}) cannot be added to primary scan roots. Please index it from the External Volumes section below.`
+              ),
+            };
+          }
+        }
+      }
+    }
+
+    return { ok: true, error: null };
+  }
+
+  function submitScopeApply() {
+    if (dom.scopeAllowExt) {
+      scopeDraft.allow_extensions = parseExtensionList(dom.scopeAllowExt.value);
+    }
+    if (dom.scopeDenyExt) {
+      scopeDraft.deny_extensions = parseExtensionList(dom.scopeDenyExt.value);
+    }
+    if (dom.scopeDenyFolders) {
+      scopeDraft.deny_folders = parseFolderNameList(dom.scopeDenyFolders.value);
+    }
+    if (dom.scopeFilenameDenyExt) {
+      scopeDraft.filename_deny_extensions = parseExtensionList(dom.scopeFilenameDenyExt.value);
+    }
+    if (dom.scopeFilenameDenyFolders) {
+      scopeDraft.filename_deny_folders = parseFolderNameList(dom.scopeFilenameDenyFolders.value);
+    }
+    const check = validateIndexScopeDraft(scopeDraft);
+    if (!check.ok) {
+      showToast(check.error, true);
+      renderIndexTab();
+      return false;
+    }
+    const payload = cloneScope(scopeDraft);
+    scopeSubmittedKey = JSON.stringify(payload);
+    scopeApplyPending = true;
+    scopeApplySawIndexing = false;
+    renderIndexTab();
+    postToHost({ type: "apply_index_scope", scope: payload });
+    return true;
   }
 
   function requestContentScopePreview(force) {
@@ -1965,10 +2147,26 @@
     dom.indexTotalPill.textContent = t(`${idx.total_items || 0} 项`, `${idx.total_items || 0} items`);
 
     if (dom.indexReindexBtn) {
-      dom.indexReindexBtn.disabled = Boolean(idx.indexing);
-      dom.indexReindexBtn.textContent = idx.indexing
-        ? t("正在重建索引…", "Reindexing…")
-        : t("立即重建索引", "Reindex Now");
+      dom.indexReindexBtn.disabled = Boolean(idx.indexing || scopeApplyPending);
+      if (scopeApplyPending) {
+        dom.indexReindexBtn.className = "btn btn-secondary";
+        dom.indexReindexBtn.textContent = t("正在应用范围…", "Applying Scope…");
+      } else if (idx.indexing) {
+        dom.indexReindexBtn.className = "btn btn-secondary";
+        dom.indexReindexBtn.textContent = t("正在重建索引…", "Reindexing…");
+      } else if (scopeDirty) {
+        dom.indexReindexBtn.className = "btn btn-primary";
+        dom.indexReindexBtn.textContent = t("应用范围并重建索引", "Apply Scope & Reindex");
+      } else {
+        dom.indexReindexBtn.className = "btn btn-secondary";
+        dom.indexReindexBtn.textContent = t("立即重建索引", "Reindex Now");
+      }
+    }
+    if (dom.scopeApplyBtn) {
+      dom.scopeApplyBtn.disabled = Boolean(idx.indexing || scopeApplyPending);
+      dom.scopeApplyBtn.textContent = scopeApplyPending
+        ? t("正在应用…", "Applying…")
+        : t("应用范围", "Apply Scope");
     }
     if (dom.aboutReindexBtn) {
       dom.aboutReindexBtn.disabled = Boolean(idx.indexing);
@@ -1979,7 +2177,7 @@
 
     if (idx.message) {
       dom.indexStatusMsg.hidden = false;
-      dom.indexStatusMsg.textContent = idx.message;
+      dom.indexStatusMsg.textContent = localizeIndexErrorClient(idx.message);
     } else {
       dom.indexStatusMsg.hidden = true;
       dom.indexStatusMsg.textContent = "";
@@ -2412,20 +2610,24 @@
     );
 
     if (dom.scopeLocalDrivesWrap && dom.scopeLocalDrivesList) {
-      const normalizeWinRoot = (raw) =>
-        String(raw || "").trim().replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
-      const existingRootsNorm = (scopeDraft.roots || []).map(normalizeWinRoot).filter(Boolean);
+      const existingRootsNorm = (scopeDraft.roots || []).map(normalizeWinDriveRoot).filter(Boolean);
       const isPathCoveredByRoots = (candidate) => {
-        const cand = normalizeWinRoot(candidate);
+        const cand = normalizeWinDriveRoot(candidate);
         return existingRootsNorm.some((root) => root === cand || cand.startsWith(root + "\\"));
       };
+      const externalRootsNorm = knownExternalRootsSet();
       const fixedVols = (snapshot.mft_status && Array.isArray(snapshot.mft_status.volumes))
         ? snapshot.mft_status.volumes
         : [];
+      const externalFixedVols = [];
       const candidates = fixedVols.filter((vol) => {
         const rp = String(vol && vol.root_path || "").trim();
         if (!rp) return false;
-        const rpNorm = normalizeWinRoot(rp);
+        const rpNorm = normalizeWinDriveRoot(rp);
+        if (Boolean(vol && vol.is_external) || externalRootsNorm.has(rpNorm)) {
+          externalFixedVols.push(vol);
+          return false;
+        }
         if (isPathCoveredByRoots(rpNorm)) return false;
         if (rpNorm === "c:" && existingRootsNorm.some((r) => r.startsWith("c:\\users\\"))) {
           return false;
@@ -2433,7 +2635,7 @@
         return true;
       });
       dom.scopeLocalDrivesList.textContent = "";
-      if (candidates.length > 0) {
+      if (candidates.length > 0 || externalFixedVols.length > 0) {
         dom.scopeLocalDrivesWrap.hidden = false;
         for (const vol of candidates) {
           const rootPath = String(vol.root_path || "").trim();
@@ -2450,6 +2652,20 @@
             }
           });
           dom.scopeLocalDrivesList.appendChild(btn);
+        }
+        if (externalFixedVols.length > 0) {
+          const names = externalFixedVols
+            .map((v) => String(v.root_path || v.drive_letter || "").trim())
+            .filter(Boolean)
+            .join(", ");
+          const note = document.createElement("div");
+          note.className = "empty-note";
+          note.style.flexBasis = "100%";
+          note.textContent = t(
+            `已检测为外置固定盘（${names}）：请前往下方「外置卷」卡片单独建立索引。`,
+            `Detected as external fixed drive(s) (${names}): index from the External Volumes section below.`
+          );
+          dom.scopeLocalDrivesList.appendChild(note);
         }
       } else {
         dom.scopeLocalDrivesWrap.hidden = true;
@@ -3655,6 +3871,17 @@
       case "index_status_update": {
         if (msg.index_status && typeof msg.index_status === "object") {
           snapshot.index_status = msg.index_status;
+          if (scopeApplyPending) {
+            if (msg.index_status.indexing) {
+              scopeApplySawIndexing = true;
+            } else if (
+              msg.index_status.watcher_state === "error" ||
+              Boolean(msg.index_status.watcher_error)
+            ) {
+              scopeApplyPending = false;
+              scopeApplySawIndexing = false;
+            }
+          }
         }
         if (snapshot.gemma_status && typeof snapshot.gemma_status === "object") {
           if (typeof msg.semantic_chunks === "number") {
@@ -3706,6 +3933,24 @@
           recordingHotkey = false;
           pendingStandaloneWinVk = null;
           pendingDoubleTapMod = null;
+        }
+        if (scopeApplyPending) {
+          const snapIdx = snapshot.index_status || {};
+          const hasIndexError =
+            snapIdx.watcher_state === "error" || Boolean(snapIdx.watcher_error);
+          if (snapIdx.indexing) {
+            scopeApplySawIndexing = true;
+          } else if (hasIndexError) {
+            scopeApplyPending = false;
+            scopeApplySawIndexing = false;
+          } else if (
+            scopeApplySawIndexing ||
+            JSON.stringify(cloneScope(snapshot.index_scope)) === scopeSubmittedKey
+          ) {
+            scopeApplyPending = false;
+            scopeApplySawIndexing = false;
+            scopeDirty = false;
+          }
         }
         if (!scopeDirty) {
           scopeDraft = cloneScope(snapshot.index_scope);
@@ -3761,6 +4006,11 @@
             renderIndexTab();
           }
         } else if (target === "scope_content") {
+          if (isWindowsVolumeRoot(pickedPath)) {
+            const check = validateIndexScopeDraft({ content_roots: [pickedPath] });
+            showToast(check.error, true);
+            return;
+          }
           if (!scopeDraft.content_roots.includes(pickedPath)) {
             scopeDraft.content_roots.push(pickedPath);
             scopeDirty = true;
@@ -3820,6 +4070,19 @@
       }
 
       case "toast":
+        if (
+          msg.is_error &&
+          scopeApplyPending &&
+          !(snapshot.index_status && snapshot.index_status.indexing)
+        ) {
+          scopeApplyPending = false;
+          scopeApplySawIndexing = false;
+          if (activeTab === "index") {
+            renderIndexStatusUI();
+          } else {
+            dirtyTabs.add("index");
+          }
+        }
         showToast(msg.message, msg.is_error);
         break;
 
@@ -4370,7 +4633,11 @@
     }
 
     dom.indexReindexBtn.addEventListener("click", () => {
-      postToHost({ type: "trigger_reindex" });
+      if (scopeDirty) {
+        submitScopeApply();
+      } else {
+        postToHost({ type: "trigger_reindex" });
+      }
     });
 
     if (dom.indexBatteryContinueBtn) {
@@ -4538,28 +4805,15 @@
     dom.scopeRevertBtn.addEventListener("click", () => {
       scopeDraft = cloneScope(snapshot.index_scope);
       scopeDirty = false;
+      scopeApplyPending = false;
+      scopeApplySawIndexing = false;
+      scopeSubmittedKey = "";
       renderIndexTab();
       requestContentScopePreview(true);
     });
 
     dom.scopeApplyBtn.addEventListener("click", () => {
-      if (dom.scopeAllowExt) {
-        scopeDraft.allow_extensions = parseExtensionList(dom.scopeAllowExt.value);
-      }
-      if (dom.scopeDenyExt) {
-        scopeDraft.deny_extensions = parseExtensionList(dom.scopeDenyExt.value);
-      }
-      if (dom.scopeDenyFolders) {
-        scopeDraft.deny_folders = parseFolderNameList(dom.scopeDenyFolders.value);
-      }
-      if (dom.scopeFilenameDenyExt) {
-        scopeDraft.filename_deny_extensions = parseExtensionList(dom.scopeFilenameDenyExt.value);
-      }
-      if (dom.scopeFilenameDenyFolders) {
-        scopeDraft.filename_deny_folders = parseFolderNameList(dom.scopeFilenameDenyFolders.value);
-      }
-      scopeDirty = false;
-      postToHost({ type: "apply_index_scope", scope: cloneScope(scopeDraft) });
+      submitScopeApply();
     });
 
     // AI
@@ -5000,6 +5254,12 @@
       applySettingsTarget,
       renderAll,
       validateEndpointUrlClient,
+      validateIndexScopeDraft,
+      getScopeState: () => ({
+        scopeDirty,
+        scopeApplyPending,
+        scopeDraft: cloneScope(scopeDraft),
+      }),
     };
   }
 

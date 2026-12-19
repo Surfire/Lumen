@@ -1424,3 +1424,263 @@ test("clipboard cleanup combines age and kind and waits for explicit confirmatio
   assert.equal(msg.kind, "image");
   assert.ok(msg.before_ms >= start.getTime() && msg.before_ms <= end.getTime());
 });
+
+test("settings.js blocks volume roots in content_roots / docs-without-content and preserves draft on stale or failed apply", () => {
+  const { settings, postedMessages, sendHost } = bootRealSettingsApp();
+  settings.setActiveTab("index", false);
+  postedMessages.length = 0;
+
+  sendHost({
+    type: "settings_snapshot",
+    ...makeBaseSnapshot({
+      locale: "zh-Hans",
+      index_scope: {
+        roots: ["C:\\Users\\demo"],
+        allow: [],
+        deny: [],
+        documents: false,
+        content_roots: [],
+      },
+      index_status: {
+        ready: true,
+        indexing: false,
+        total_items: 120,
+        watcher_state: "watching",
+        watcher_error: null,
+      },
+    }),
+  });
+
+  // 1. Picking C:\ into content_roots shows localized error toast and refuses to add it.
+  sendHost({ type: "picked_folder", target: "scope_content", path: "C:\\" });
+  assert.deepEqual(Array.from(settings.getScopeState().scopeDraft.content_roots), []);
+  assert.equal(settings.dom.toast.hidden, false);
+  assert.equal(settings.dom.toast.classList.contains("is-error"), true);
+  assert.ok(!settings.dom.toast.textContent.includes("--content-root"));
+
+  // 2. Whole drive roots C:\ and D:\ with documents enabled and empty content_roots are blocked before submit.
+  sendHost({ type: "picked_folder", target: "scope_roots", path: "C:\\" });
+  sendHost({ type: "picked_folder", target: "scope_roots", path: "D:\\" });
+  settings.dom.scopeDocumentsToggle.checked = true;
+  settings.dom.scopeDocumentsToggle.dispatchEvent({ type: "change", bubbles: true });
+  postedMessages.length = 0;
+  settings.dom.scopeApplyBtn.click();
+  assert.equal(postedMessages.some((m) => m.type === "apply_index_scope"), false);
+  assert.equal(settings.getScopeState().scopeDirty, true);
+  assert.ok(settings.getScopeState().scopeDraft.roots.includes("D:\\"));
+  assert.ok(!settings.dom.toast.textContent.includes("--content-root"));
+
+  // 3. Valid scope apply keeps scopeDirty=true across stale snapshots and preserves edits on failure.
+  settings.dom.scopeDocumentsToggle.checked = false;
+  settings.dom.scopeDocumentsToggle.dispatchEvent({ type: "change", bubbles: true });
+  postedMessages.length = 0;
+  settings.dom.scopeApplyBtn.click();
+  assert.equal(postedMessages.at(-1).type, "apply_index_scope");
+  assert.equal(settings.getScopeState().scopeDirty, true);
+  assert.equal(settings.getScopeState().scopeApplyPending, true);
+
+  // Stale snapshot (old roots, not indexing, no error) must NOT erase C:\ or D:\ from scopeDraft.
+  sendHost({
+    type: "settings_snapshot",
+    ...makeBaseSnapshot({
+      locale: "zh-Hans",
+      index_scope: {
+        roots: ["C:\\Users\\demo"],
+        allow: [],
+        deny: [],
+        documents: false,
+        content_roots: [],
+      },
+      index_status: {
+        ready: true,
+        indexing: false,
+        total_items: 120,
+        watcher_state: "watching",
+        watcher_error: null,
+      },
+    }),
+  });
+  assert.equal(settings.getScopeState().scopeDirty, true);
+  assert.ok(settings.getScopeState().scopeDraft.roots.includes("D:\\"));
+
+  // Failure snapshot stops pending spinner but KEEPS user draft intact for fixing.
+  sendHost({
+    type: "settings_snapshot",
+    ...makeBaseSnapshot({
+      locale: "zh-Hans",
+      index_scope: {
+        roots: ["C:\\Users\\demo"],
+        allow: [],
+        deny: [],
+        documents: false,
+        content_roots: [],
+      },
+      index_status: {
+        ready: true,
+        indexing: false,
+        total_items: 120,
+        watcher_state: "error",
+        watcher_error: "document indexing requires an explicit folder; pass --content-root",
+        message: "document indexing requires an explicit folder; pass --content-root",
+      },
+    }),
+  });
+  assert.equal(settings.getScopeState().scopeApplyPending, false);
+  assert.equal(settings.getScopeState().scopeDirty, true);
+  assert.ok(settings.getScopeState().scopeDraft.roots.includes("D:\\"));
+  assert.ok(!settings.dom.indexStatusMsg.textContent.includes("--content-root"));
+
+  // Re-apply and complete cleanly: now scopeDirty clears and scopeDraft syncs.
+  settings.dom.scopeApplyBtn.click();
+  sendHost({
+    type: "index_status_update",
+    index_status: {
+      ready: true,
+      indexing: true,
+      total_items: 120,
+      watcher_state: "scanning",
+      watcher_error: null,
+    },
+  });
+  sendHost({
+    type: "settings_snapshot",
+    ...makeBaseSnapshot({
+      locale: "zh-Hans",
+      index_scope: {
+        roots: ["C:\\Users\\demo", "C:\\", "D:\\"],
+        allow: [],
+        deny: [],
+        documents: false,
+        content_roots: [],
+      },
+      index_status: {
+        ready: true,
+        indexing: false,
+        total_items: 500,
+        watcher_state: "watching",
+        watcher_error: null,
+      },
+    }),
+  });
+  assert.equal(settings.getScopeState().scopeApplyPending, false);
+  assert.equal(settings.getScopeState().scopeDirty, false);
+  assert.deepEqual(Array.from(settings.getScopeState().scopeDraft.roots), ["C:\\Users\\demo", "C:\\", "D:\\"]);
+});
+
+test("settings.js unifies top Reindex button with unsaved scopeDraft", () => {
+  const { settings, postedMessages, sendHost } = bootRealSettingsApp();
+  settings.setActiveTab("index", false);
+  postedMessages.length = 0;
+
+  sendHost({
+    type: "settings_snapshot",
+    ...makeBaseSnapshot({
+      locale: "zh-Hans",
+      index_scope: {
+        roots: ["C:\\Users\\demo"],
+        allow: [],
+        deny: [],
+        documents: false,
+        content_roots: [],
+      },
+      index_status: {
+        ready: true,
+        indexing: false,
+        total_items: 100,
+        watcher_state: "watching",
+        watcher_error: null,
+      },
+    }),
+  });
+
+  // Clean state: top button triggers plain reindex.
+  assert.equal(settings.dom.indexReindexBtn.textContent, "立即重建索引");
+  settings.dom.indexReindexBtn.click();
+  assert.deepEqual(postedMessages.at(-1), { type: "trigger_reindex" });
+
+  // Dirty state: top button highlights and applies current draft scope instead of stale trigger_reindex.
+  sendHost({ type: "picked_folder", target: "scope_roots", path: "D:\\" });
+  assert.equal(settings.dom.indexReindexBtn.textContent, "应用范围并重建索引");
+  assert.equal(settings.dom.indexReindexBtn.classList.contains("btn-primary"), true);
+  postedMessages.length = 0;
+  settings.dom.indexReindexBtn.click();
+  assert.equal(postedMessages.at(-1).type, "apply_index_scope");
+  assert.deepEqual(Array.from(postedMessages.at(-1).scope.roots), ["C:\\Users\\demo", "D:\\"]);
+});
+
+test("settings.js filters external fixed drives out of primary quick-add pills and shows guidance", () => {
+  const { settings, sendHost } = bootRealSettingsApp();
+  settings.setActiveTab("index", false);
+
+  sendHost({
+    type: "settings_snapshot",
+    ...makeBaseSnapshot({
+      locale: "zh-Hans",
+      index_scope: {
+        roots: ["C:\\Users\\demo"],
+        allow: [],
+        deny: [],
+        documents: false,
+        content_roots: [],
+      },
+      mft_status: {
+        enabled: false,
+        volumes: [
+          {
+            drive_letter: "C:",
+            root_path: "C:\\",
+            volume_label: "Windows",
+            filesystem: "NTFS",
+            mft_accessible: false,
+            access_state: "requires_elevation",
+            fallback_reason: null,
+            is_external: false,
+          },
+          {
+            drive_letter: "D:",
+            root_path: "D:\\",
+            volume_label: "Data",
+            filesystem: "NTFS",
+            mft_accessible: false,
+            access_state: "requires_elevation",
+            fallback_reason: null,
+            is_external: false,
+          },
+          {
+            drive_letter: "E:",
+            root_path: "E:\\",
+            volume_label: "USB SSD",
+            filesystem: "NTFS",
+            mft_accessible: false,
+            access_state: "requires_elevation",
+            fallback_reason: null,
+            is_external: true,
+          },
+        ],
+      },
+      external_volumes: [
+        {
+          id: "vol-e",
+          name: "USB SSD",
+          path: "E:\\",
+          kind: "external",
+          available: true,
+          indexed: false,
+          needs_refresh: false,
+        },
+      ],
+    }),
+  });
+
+  const buttons = settings.dom.scopeLocalDrivesList.querySelectorAll("button");
+  assert.deepEqual(
+    buttons.map((b) => b.textContent),
+    ["+ D:\\ (NTFS)"],
+    "primary quick-add pills must omit C:\\ (covered by C:\\Users\\demo) and external fixed drive E:\\"
+  );
+  assert.ok(
+    settings.dom.scopeLocalDrivesList.textContent.includes("E:\\") &&
+      settings.dom.scopeLocalDrivesList.textContent.includes("外置卷"),
+    "external fixed drive must show guidance pointing to External Volumes card"
+  );
+});

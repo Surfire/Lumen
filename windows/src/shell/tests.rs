@@ -6086,3 +6086,29 @@ fn manual_cleanup_preserves_pins_and_checks_kind_and_paste_age_together() {
     assert_eq!(core.clipboard.items.len(), 1);
     assert_eq!(core.clipboard.items[0].id, pin.id);
 }
+
+#[test]
+fn mft_volume_to_view_preserves_is_external() {
+    let internal = NtfsVolumeInfo {
+        drive_letter: "D:".to_string(),
+        root_path: r"D:\".to_string(),
+        volume_label: "Data".to_string(),
+        filesystem: "NTFS".to_string(),
+        mft_accessible: false,
+        access_state: MftAccessState::RequiresElevation,
+        fallback_reason: None,
+        is_external: false,
+    };
+    let external = NtfsVolumeInfo {
+        drive_letter: "E:".to_string(),
+        root_path: r"E:\".to_string(),
+        volume_label: "USB SSD".to_string(),
+        filesystem: "NTFS".to_string(),
+        mft_accessible: false,
+        access_state: MftAccessState::RequiresElevation,
+        fallback_reason: None,
+        is_external: true,
+    };
+    assert!(!mft_volume_to_view(&internal).is_external);
+    assert!(mft_volume_to_view(&external).is_external);
+}

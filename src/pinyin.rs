@@ -139,7 +139,6 @@ fn hanzi_syllable(c: char) -> Option<&'static str> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 enum PrevKind {
     Sep,
     Alpha,
@@ -147,67 +146,147 @@ enum PrevKind {
     Han,
 }
 
-#[cfg_attr(target_os = "macos", allow(dead_code))]
-fn push_ascii_char(latin: &mut String, prev: &mut PrevKind, c: char) {
-    if c.is_ascii_alphabetic() {
-        if *prev == PrevKind::Han {
-            latin.push(' ');
-        }
-        latin.push(c);
-        *prev = PrevKind::Alpha;
-    } else if c.is_ascii_digit() {
-        latin.push(c);
-        *prev = PrevKind::Digit;
-    } else {
-        latin.push(' ');
-        *prev = PrevKind::Sep;
-    }
+/// Pinyin search keys with per-byte mappings back to original Unicode scalar index spans `(start, end)`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PinyinKeyMap {
+    pub full: String,
+    pub initials: String,
+    /// Original half-open `char` span `(start_char, end_char)` for each ASCII byte in `full`.
+    pub full_char_spans: Vec<(usize, usize)>,
+    /// Original half-open `char` span `(start_char, end_char)` for each ASCII byte in `initials`.
+    pub initial_char_spans: Vec<(usize, usize)>,
 }
 
 /// Convert `name` into `(full, initials)` lowercase ASCII pinyin search keys
 /// using the offline Unicode U+4E00..=U+9FFF lookup table and polyphonic rules.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) fn offline_pinyin(name: &str) -> (String, String) {
+    let mapped = offline_pinyin_with_spans(name);
+    (mapped.full, mapped.initials)
+}
+
+/// Convert `name` into lowercase ASCII pinyin keys along with per-byte original `char` index spans
+/// so UI highlighters can map pinyin/initial queries (e.g. `"ht"` -> `"合同"`) back to exact Han spans.
+pub fn offline_pinyin_with_spans(name: &str) -> PinyinKeyMap {
     if name.is_ascii() || !name.chars().any(is_han) {
-        return Default::default();
+        return PinyinKeyMap::default();
     }
-    let contextual = contextual_input(name);
-    let mut latin = String::with_capacity(contextual.len() * 2);
+
+    // Track each original Unicode scalar's `[start, end)` char index through polyphonic phrase substitution.
+    let orig_chars: Vec<char> = name.chars().collect();
+    let mut expanded: Vec<(char, (usize, usize))> = orig_chars
+        .iter()
+        .enumerate()
+        .map(|(idx, &ch)| (ch, (idx, idx + 1)))
+        .collect();
+
+    for reading in READINGS {
+        let phrase: Vec<char> = reading.phrase.chars().collect();
+        let syllables: Vec<&str> = reading.syllables.split(' ').collect();
+        if phrase.is_empty() || phrase.len() != syllables.len() {
+            continue;
+        }
+        let mut i = 0usize;
+        let mut next: Vec<(char, (usize, usize))> = Vec::with_capacity(expanded.len());
+        while i < expanded.len() {
+            if i + phrase.len() <= expanded.len()
+                && expanded[i..i + phrase.len()]
+                    .iter()
+                    .map(|(c, _)| *c)
+                    .eq(phrase.iter().copied())
+            {
+                let span_first = expanded[i].1;
+                next.push((' ', span_first));
+                for (offset, syll) in syllables.iter().enumerate() {
+                    let span = expanded[i + offset].1;
+                    if offset > 0 {
+                        next.push((' ', span));
+                    }
+                    for sc in syll.chars() {
+                        next.push((sc, span));
+                    }
+                }
+                let span_last = expanded[i + phrase.len() - 1].1;
+                next.push((' ', span_last));
+                i += phrase.len();
+            } else {
+                next.push(expanded[i]);
+                i += 1;
+            }
+        }
+        expanded = next;
+    }
+
+    let mut latin_chars: Vec<(u8, (usize, usize))> = Vec::with_capacity(expanded.len() * 2);
     let mut prev = PrevKind::Sep;
-    for ch in contextual.chars() {
+
+    let push_ascii = |out: &mut Vec<(u8, (usize, usize))>,
+                      prev: &mut PrevKind,
+                      c: char,
+                      span: (usize, usize)| {
+        if c.is_ascii_alphabetic() {
+            if *prev == PrevKind::Han {
+                out.push((b' ', span));
+            }
+            out.push((c as u8, span));
+            *prev = PrevKind::Alpha;
+        } else if c.is_ascii_digit() {
+            out.push((c as u8, span));
+            *prev = PrevKind::Digit;
+        } else {
+            out.push((b' ', span));
+            *prev = PrevKind::Sep;
+        }
+    };
+
+    for (ch, span) in expanded {
         if let Some(syllable) = hanzi_syllable(ch) {
             if matches!(prev, PrevKind::Alpha | PrevKind::Han) {
-                latin.push(' ');
+                latin_chars.push((b' ', span));
             }
-            latin.push_str(syllable);
+            for &b in syllable.as_bytes() {
+                latin_chars.push((b, span));
+            }
             prev = PrevKind::Han;
         } else if ch.is_ascii() {
-            push_ascii_char(&mut latin, &mut prev, ch);
+            push_ascii(&mut latin_chars, &mut prev, ch, span);
         } else {
             for dc in ch.nfkd() {
                 if dc.is_ascii() {
-                    push_ascii_char(&mut latin, &mut prev, dc);
+                    push_ascii(&mut latin_chars, &mut prev, dc, span);
                 } else if !unicode_normalization::char::is_combining_mark(dc) {
-                    latin.push(' ');
+                    latin_chars.push((b' ', span));
                     prev = PrevKind::Sep;
                 }
             }
         }
     }
-    let mut full = String::with_capacity(latin.len());
+
+    let mut full = String::with_capacity(latin_chars.len());
+    let mut full_char_spans = Vec::with_capacity(latin_chars.len());
     let mut initials = String::new();
-    for word in latin
-        .split(|ch: char| !ch.is_ascii_alphanumeric())
+    let mut initial_char_spans = Vec::new();
+
+    for word in latin_chars
+        .split(|&(b, _)| !b.is_ascii_alphanumeric())
         .filter(|w| !w.is_empty())
     {
-        if let Some(&first) = word.as_bytes().first() {
+        if let Some(&(first, first_span)) = word.first() {
             initials.push(first.to_ascii_lowercase() as char);
+            initial_char_spans.push(first_span);
         }
-        for &b in word.as_bytes() {
+        for &(b, span) in word {
             full.push(b.to_ascii_lowercase() as char);
+            full_char_spans.push(span);
         }
     }
-    (full, initials)
+
+    PinyinKeyMap {
+        full,
+        initials,
+        full_char_spans,
+        initial_char_spans,
+    }
 }
 
 #[cfg_attr(target_os = "macos", allow(dead_code))]
@@ -1363,5 +1442,17 @@ mod tests {
             );
         }
         assert_eq!(crate::pinyin_keys("微信"), ("weixin".into(), "wx".into()));
+
+        let contract = offline_pinyin_with_spans("合同");
+        assert_eq!(contract.full, "hetong");
+        assert_eq!(contract.initials, "ht");
+        assert_eq!(contract.initial_char_spans, vec![(0, 1), (1, 2)]);
+        assert_eq!(contract.full_char_spans[0], (0, 1));
+        assert_eq!(contract.full_char_spans[2], (1, 2));
+
+        let bank = offline_pinyin_with_spans("重庆银行.pdf");
+        assert_eq!(bank.initials, "cqyhp");
+        assert_eq!(&bank.initial_char_spans[0..2], &[(0, 1), (1, 2)]);
+        assert_eq!(&bank.initial_char_spans[2..4], &[(2, 3), (3, 4)]);
     }
 }

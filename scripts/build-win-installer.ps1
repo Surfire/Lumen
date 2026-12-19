@@ -5,7 +5,8 @@ param(
     [switch]$SkipBuild,
     [switch]$SkipInstaller,
     [string]$WingetInstallerManifest = "",
-    [switch]$UpdateWingetSha
+    [switch]$UpdateWingetSha,
+    [switch]$RequireAuthenticode
 )
 
 Set-StrictMode -Version Latest
@@ -210,16 +211,50 @@ if (-not $InstallerBuilt) {
 
 $PrimaryItem = Get-Item -LiteralPath $PrimaryArtifactPath
 $PrimaryShaLower = (Get-FileHash -LiteralPath $PrimaryArtifactPath -Algorithm SHA256).Hash.ToLowerInvariant()
+$PortableItem = Get-Item -LiteralPath $PortableZipPath
+$PortableShaLower = (Get-FileHash -LiteralPath $PortableZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
 $ResolvedBuild = Resolve-BuildNumber -ExplicitBuild $BuildNumber -RepoPath $RepoRoot -FallbackVersion $Version
+
+function Test-AuthenticodeArtifact {
+    param(
+        [Parameter(Mandatory = $true)][string]$ArtifactPath,
+        [Parameter(Mandatory = $true)][bool]$Required
+    )
+    $sig = Get-AuthenticodeSignature -LiteralPath $ArtifactPath
+    $status = $sig.Status.ToString()
+    if ($status -eq "Valid") {
+        $subject = if ($sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { "unknown" }
+        Write-Host "Authenticode VALID: '$ArtifactPath' ($subject)"
+        return "signed_valid"
+    }
+    if ($status -eq "NotSigned") {
+        if ($Required) {
+            throw "Authenticode signature required but '$ArtifactPath' is unsigned (NotSigned)."
+        }
+        Write-Warning "Authenticode DEV_UNSIGNED: '$ArtifactPath' is not signed (no formal certificate configured)."
+        return "dev_unsigned"
+    }
+    throw "Authenticode INVALID ($status) for '$ArtifactPath': $($sig.StatusMessage)"
+}
+
+$null = Test-AuthenticodeArtifact -ArtifactPath $SourceExe -Required ([bool]$RequireAuthenticode)
+if ($InstallerBuilt) {
+    $null = Test-AuthenticodeArtifact -ArtifactPath $SetupExePath -Required ([bool]$RequireAuthenticode)
+}
 
 $UpdateManifestPath = Join-Path $DistDir "lumen-update-windows.json"
 $UpdateManifest = [ordered]@{
-    version = $Version
-    build   = $ResolvedBuild
-    url     = "https://github.com/Surfire/Lumen/releases/download/v$Version/$($PrimaryItem.Name)"
-    sha256  = $PrimaryShaLower
-    size    = [int64]$PrimaryItem.Length
-    notes   = "Lumen $Version for Windows"
+    version  = $Version
+    build    = $ResolvedBuild
+    url      = "https://github.com/Surfire/Lumen/releases/download/v$Version/$($PrimaryItem.Name)"
+    sha256   = $PrimaryShaLower
+    size     = [int64]$PrimaryItem.Length
+    notes    = "Lumen $Version for Windows"
+    portable = [ordered]@{
+        url    = "https://github.com/Surfire/Lumen/releases/download/v$Version/$($PortableItem.Name)"
+        sha256 = $PortableShaLower
+        size   = [int64]$PortableItem.Length
+    }
 }
 $UpdateJson = ($UpdateManifest | ConvertTo-Json -Depth 4) -replace "`r`n", "`n"
 Write-Utf8NoBom -Path $UpdateManifestPath -Content ($UpdateJson.TrimEnd() + "`n")

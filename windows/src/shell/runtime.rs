@@ -88,12 +88,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
     TranslateMessage, WA_INACTIVE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE,
-    WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DEVICECHANGE, WM_DPICHANGED,
-    WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
-    WM_KEYDOWN, WM_LBUTTONUP, WM_NCCREATE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT,
-    WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
-    WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-    WS_SYSMENU, WS_THICKFRAME,
+    WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DEVICECHANGE,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY,
+    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONUP, WM_MOVE, WM_NCCREATE,
+    WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETFOCUS,
+    WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
@@ -128,6 +128,7 @@ const WM_APP_WIN_TAP_RECORDED: u32 = WM_APP + 14;
 const WM_APP_AUX_WINDOW_HIDDEN: u32 = WM_APP + 15;
 const WM_APP_SUSPEND_RESULT: u32 = WM_APP + 16;
 const WM_APP_LOW_MEMORY: u32 = WM_APP + 17;
+const WM_APP_QUICKLOOK_NAV: u32 = WM_APP + 18;
 
 const MAIN_CLASS_NAME: PCWSTR = w!("LumenWinLauncherHost");
 const MAIN_WINDOW_TITLE: PCWSTR = w!("Lumen");
@@ -276,7 +277,24 @@ pub(super) enum ShowProbeJob {
     },
 }
 
+pub(super) struct QuickLookProbeJob {
+    pub(super) generation: u64,
+    pub(super) fg_hwnd: isize,
+    pub(super) active_tab_hwnd: isize,
+}
+
+#[derive(Default)]
+pub(super) struct ShowProbeQueue {
+    pub(super) quicklook: Option<QuickLookProbeJob>,
+    pub(super) show: Option<ShowProbeJob>,
+}
+
 pub(super) enum ShowProbeResult {
+    QuickLookSelection {
+        generation: u64,
+        fg_hwnd: isize,
+        paths: Vec<PathBuf>,
+    },
     PassiveShow {
         generation: u64,
         captured_context: Option<CapturedContext>,
@@ -666,6 +684,7 @@ fn window_monitor_work_area(hwnd: HWND) -> (i32, i32, i32, i32) {
 }
 
 fn show_fatal_error_dialog(owner: Option<HWND>, is_zh: bool, err: &anyhow::Error) {
+    const WEBVIEW2_OFFICIAL_URL: &str = "https://go.microsoft.com/fwlink/p/?LinkId=2124703";
     let title = if is_zh {
         "Lumen 启动失败"
     } else {
@@ -673,17 +692,25 @@ fn show_fatal_error_dialog(owner: Option<HWND>, is_zh: bool, err: &anyhow::Error
     };
     let body = if is_zh {
         format!(
-            "无法初始化 Microsoft Edge WebView2 运行时，Lumen 无法启动。\n\n请安装 Evergreen WebView2 Runtime 后重试：\nhttps://developer.microsoft.com/microsoft-edge/webview2/\n\n详细信息：{err}"
+            "无法初始化 Microsoft Edge WebView2 运行时，Lumen 无法启动。\n\n请安装 Evergreen WebView2 Runtime 后重试：\n{WEBVIEW2_OFFICIAL_URL}\n或执行：winget install Microsoft.EdgeWebView2Runtime\n\n是否现在打开微软官方下载页面？\n\n详细信息：{err}"
         )
     } else {
         format!(
-            "Lumen failed to initialize the Microsoft Edge WebView2 runtime.\n\nPlease install the Evergreen WebView2 Runtime and try again:\nhttps://developer.microsoft.com/microsoft-edge/webview2/\n\nDetails: {err}"
+            "Lumen failed to initialize the Microsoft Edge WebView2 runtime.\n\nPlease install the Evergreen WebView2 Runtime and try again:\n{WEBVIEW2_OFFICIAL_URL}\nor run: winget install Microsoft.EdgeWebView2Runtime\n\nOpen the official Microsoft download page now?\n\nDetails: {err}"
         )
     };
     let title_h = HSTRING::from(title);
     let body_h = HSTRING::from(body);
-    unsafe {
-        let _ = MessageBoxW(owner, &body_h, &title_h, MB_OK | MB_ICONERROR);
+    let resp = unsafe {
+        MessageBoxW(
+            owner,
+            &body_h,
+            &title_h,
+            windows::Win32::UI::WindowsAndMessaging::MB_YESNO | MB_ICONERROR,
+        )
+    };
+    if resp == windows::Win32::UI::WindowsAndMessaging::IDYES {
+        let _ = crate::actions::open_validated_url(WEBVIEW2_OFFICIAL_URL);
     }
 }
 
@@ -995,7 +1022,8 @@ pub(super) struct ShellRuntime {
     pub(super) pending_preview_render: Arc<(Mutex<Option<PreviewRenderJob>>, Condvar)>,
     pub(super) show_probe_rx: Receiver<ShowProbeResult>,
     pub(super) show_probe_tx: Sender<ShowProbeResult>,
-    pub(super) pending_show_probe: Arc<(Mutex<Option<ShowProbeJob>>, Condvar)>,
+    pub(super) pending_show_probe: Arc<(Mutex<ShowProbeQueue>, Condvar)>,
+    pub(super) quicklook_probe_gen: Cell<u64>,
     pub(super) ai_rx: Receiver<AiStreamMsg>,
     pub(super) ai_tx: Sender<AiStreamMsg>,
     pub(super) script_rx: Receiver<(ScriptMode, ScriptOutputView)>,
@@ -1876,7 +1904,10 @@ impl ShellRuntime {
         };
         let logical = self.core.borrow().current_logical_size();
         let (monitor_key, work, dpi) = cursor_monitor_info_and_dpi(Some(hwnd));
-        let saved_pos = self.core.borrow().saved_panel_position(&monitor_key);
+        let saved_pos =
+            self.core
+                .borrow()
+                .saved_panel_position_for_work_area(&monitor_key, work, dpi);
         let (x, y, w, h) = compute_restored_panel_rect(work, saved_pos, logical, dpi);
         let _reposition_guard = CellFlagGuard::enter(&self.repositioning_panel);
         unsafe {
@@ -1937,11 +1968,14 @@ impl ShellRuntime {
                 x: (rect.left + rect.right) / 2,
                 y: (rect.top + rect.bottom) / 2,
             };
-            let (monitor_key, _work, _dpi) = point_monitor_info_and_dpi(center, Some(hwnd));
-            let effects =
-                self.core
-                    .borrow_mut()
-                    .save_panel_position(&monitor_key, rect.left, rect.top);
+            let (monitor_key, work, dpi) = point_monitor_info_and_dpi(center, Some(hwnd));
+            let effects = self.core.borrow_mut().save_panel_position_anchor(
+                &monitor_key,
+                rect.left,
+                rect.top,
+                work,
+                dpi,
+            );
             self.execute_effects(effects);
         }
     }
@@ -2591,6 +2625,8 @@ impl ShellRuntime {
                 if self.main_webview.borrow().is_some() {
                     self.send_toast(msg, true);
                 }
+            } else {
+                crate::quicklook::set_quicklook_nav_message(WM_APP_QUICKLOOK_NAV);
             }
         } else {
             self.quicklook_hook.borrow_mut().uninstall();
@@ -2615,7 +2651,7 @@ impl ShellRuntime {
             self.floating_owner_hwnd.set(0);
         }
         let Some(floating_hwnd) = self.ensure_floating_window() else {
-            set_quicklook_floating_preview_state(0, false);
+            crate::quicklook::set_quicklook_floating_preview_state_with_owner(0, 0, false);
             let msg = if is_zh {
                 "无法打开悬浮预览窗口"
             } else {
@@ -2624,7 +2660,16 @@ impl ShellRuntime {
             self.send_toast(msg, true);
             return;
         };
-        set_quicklook_floating_preview_state(floating_hwnd.0 as isize, from_explorer);
+        let owner_for_hook = if from_explorer {
+            self.floating_owner_hwnd.get()
+        } else {
+            0
+        };
+        crate::quicklook::set_quicklook_floating_preview_state_with_owner(
+            floating_hwnd.0 as isize,
+            owner_for_hook,
+            from_explorer,
+        );
         let title = if is_zh {
             FLOATING_WINDOW_TITLE_ZH
         } else {
@@ -2731,7 +2776,9 @@ impl ShellRuntime {
     }
 
     fn hide_floating_preview(&self, restore_focus: bool) {
-        set_quicklook_floating_preview_state(0, false);
+        self.quicklook_probe_gen
+            .set(self.quicklook_probe_gen.get().wrapping_add(1).max(1));
+        crate::quicklook::set_quicklook_floating_preview_state_with_owner(0, 0, false);
         let from_explorer = self
             .core
             .try_borrow()
@@ -2739,9 +2786,9 @@ impl ShellRuntime {
             .unwrap_or(false);
         let owner_raw = self.floating_owner_hwnd.replace(0);
         if let Ok(mut core) = self.core.try_borrow_mut() {
-            core.set_floating_preview_open(false);
-            core.set_floating_preview_state(PreviewUiState::Hidden);
-            core.set_floating_preview_from_explorer(false);
+            core.cancel_preview_render();
+            core.cancel_preview_hydration();
+            core.reset_preview_session();
         }
         let had_floating_wv = self.floating_webview.borrow().is_some();
         if let Some(wv) = self.floating_webview.borrow().as_ref() {
@@ -2760,7 +2807,13 @@ impl ShellRuntime {
         if restore_focus {
             if (from_explorer || owner_raw != 0) && owner_raw != 0 {
                 let owner = HWND(owner_raw as *mut core::ffi::c_void);
-                if unsafe { IsWindow(Some(owner)).as_bool() } {
+                let fg = unsafe { GetForegroundWindow() };
+                let floating_raw = self.floating_hwnd.get();
+                let focus_is_ours = fg.is_invalid()
+                    || fg.0 as isize == floating_raw
+                    || (floating_raw != 0
+                        && unsafe { GetAncestor(fg, GA_ROOT) }.0 as isize == floating_raw);
+                if focus_is_ours && unsafe { IsWindow(Some(owner)).as_bool() } {
                     unsafe {
                         let _ = SetForegroundWindow(owner);
                     }
@@ -2853,12 +2906,11 @@ impl ShellRuntime {
         }
         let adapter = crate::quick_switch::Win32DialogAdapter::new();
         match crate::quick_switch::execute_quick_switch(&adapter, dialog, path, is_dir) {
-            Ok(
-                SwitchOutcome::Switched
-                | SwitchOutcome::SwitchedFolder
-                | SwitchOutcome::SelectedFile
-                | SwitchOutcome::SwitchedDirectoryPreservingName,
-            ) => {}
+            Ok(outcome) if outcome.is_switched() => {
+                self.core
+                    .borrow_mut()
+                    .handle_quick_switch_completed(path, is_dir, &outcome);
+            }
             Ok(SwitchOutcome::AbortedFocusLost | SwitchOutcome::NoActiveDialog) => {
                 let msg = if self.core.borrow().is_zh() {
                     "目标文件对话框已失去焦点或已关闭，无法完成快速切换"
@@ -3127,6 +3179,37 @@ impl ShellRuntime {
     fn drain_show_probe_events(self: &Rc<Self>) {
         while let Ok(res) = self.show_probe_rx.try_recv() {
             let effects = match res {
+                ShowProbeResult::QuickLookSelection {
+                    generation,
+                    fg_hwnd,
+                    paths,
+                } => {
+                    if generation != self.quicklook_probe_gen.get() || paths.is_empty() {
+                        Vec::new()
+                    } else {
+                        let fg_now = unsafe { GetForegroundWindow() }.0 as isize;
+                        let target = HWND(fg_hwnd as *mut core::ffi::c_void);
+                        let valid_owner = unsafe { IsWindow(Some(target)).as_bool() }
+                            && (fg_now == fg_hwnd
+                                || fg_now == self.floating_hwnd.get()
+                                || (self.floating_hwnd.get() != 0
+                                    && unsafe { GetAncestor(HWND(fg_now as *mut _), GA_ROOT) }.0
+                                        as isize
+                                        == self.floating_hwnd.get()));
+                        if !valid_owner {
+                            Vec::new()
+                        } else {
+                            self.floating_owner_hwnd.set(fg_hwnd);
+                            let path_strings: Vec<String> = paths
+                                .into_iter()
+                                .map(|p| p.to_string_lossy().into_owned())
+                                .collect();
+                            self.core
+                                .borrow_mut()
+                                .open_explorer_quicklook_snapshot(path_strings, fg_hwnd)
+                        }
+                    }
+                }
                 ShowProbeResult::PassiveShow {
                     generation,
                     captured_context,
@@ -4008,6 +4091,44 @@ impl ShellRuntime {
                         self.send_toast(msg, true);
                     }
                 },
+                HostEffect::ApplyPortableUpdate {
+                    zip_path,
+                    install_dir,
+                    expected_sha256,
+                } => {
+                    match crate::updater::stage_and_apply_portable_update(
+                        &zip_path,
+                        &install_dir,
+                        &expected_sha256,
+                    ) {
+                        Ok(report) => {
+                            let is_zh = self.core.borrow().is_zh();
+                            let msg = if is_zh {
+                                format!(
+                                    "便携更新已校验并应用（{} 个文件，已保留 data/ 与 {}），请重启 Lumen",
+                                    report.updated_files.len(),
+                                    report.preserved_marker
+                                )
+                            } else {
+                                format!(
+                                    "Portable update verified and applied ({} files, preserved data/ and {}). Please restart Lumen.",
+                                    report.updated_files.len(),
+                                    report.preserved_marker
+                                )
+                            };
+                            self.send_toast(msg, false);
+                        }
+                        Err(err) => {
+                            let is_zh = self.core.borrow().is_zh();
+                            let msg = if is_zh {
+                                format!("应用便携 ZIP 更新失败（已回滚）：{err}")
+                            } else {
+                                format!("Failed to apply portable ZIP update (rolled back): {err}")
+                            };
+                            self.send_toast(msg, true);
+                        }
+                    }
+                }
                 HostEffect::ExecuteQuickSwitch {
                     dialog,
                     path,
@@ -4229,7 +4350,8 @@ pub fn run_desktop_shell(start_hidden: bool) -> Result<()> {
         pending_preview_render: Arc::new((Mutex::new(None), Condvar::new())),
         show_probe_rx,
         show_probe_tx,
-        pending_show_probe: Arc::new((Mutex::new(None), Condvar::new())),
+        pending_show_probe: Arc::new((Mutex::new(ShowProbeQueue::default()), Condvar::new())),
+        quicklook_probe_gen: Cell::new(0),
         ai_rx,
         ai_tx,
         script_rx,
@@ -4620,16 +4742,24 @@ fn handle_main_message(
             if fg_hwnd == 0 {
                 return LRESULT(0);
             }
-            let Some(path) = resolve_quicklook_selected_path_for_tab(fg_hwnd, active_tab_hwnd)
-            else {
-                return LRESULT(0);
-            };
-            runtime.floating_owner_hwnd.set(fg_hwnd);
-            let effects = runtime
-                .core
-                .borrow_mut()
-                .open_explorer_quicklook_preview(path.to_string_lossy().into_owned());
-            runtime.execute_effects(effects);
+            let next_gen = runtime.quicklook_probe_gen.get().wrapping_add(1).max(1);
+            runtime.quicklook_probe_gen.set(next_gen);
+            runtime.schedule_quicklook_probe(QuickLookProbeJob {
+                generation: next_gen,
+                fg_hwnd,
+                active_tab_hwnd,
+            });
+            LRESULT(0)
+        }
+        WM_APP_QUICKLOOK_NAV => {
+            let delta = wparam.0 as isize as i32;
+            if delta != 0 {
+                let effects = runtime
+                    .core
+                    .borrow_mut()
+                    .handle_ui_message(UiToHost::NavigateFloatingPreview { delta });
+                runtime.execute_effects(effects);
+            }
             LRESULT(0)
         }
         WM_APP_WEB_MESSAGE => {
@@ -4876,8 +5006,44 @@ fn handle_main_message(
             }
             LRESULT(0)
         }
+        WM_MOVE => {
+            if let Some(wv) = runtime.main_webview.borrow().as_ref() {
+                let _ = wv.notify_parent_window_position_changed();
+            }
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            if unsafe { IsWindowVisible(hwnd).as_bool() } {
+                runtime.reposition_and_resize_main();
+                if let Some(wv) = runtime.main_webview.borrow().as_ref() {
+                    let _ = wv.notify_parent_window_position_changed();
+                }
+            }
+            if let Some(fh) = runtime.floating_hwnd()
+                && unsafe { IsWindowVisible(fh).as_bool() }
+            {
+                let (_key, work, _dpi) = window_monitor_info_and_dpi(fh);
+                let mut cur = RECT::default();
+                if unsafe { GetWindowRect(fh, &mut cur).is_ok() } {
+                    let avail_w = (work.2 - work.0).max(320);
+                    let avail_h = (work.3 - work.1).max(240);
+                    let w = (cur.right - cur.left).clamp(320, avail_w);
+                    let h = (cur.bottom - cur.top).clamp(240, avail_h);
+                    let x = cur.left.clamp(work.0, (work.2 - w).max(work.0));
+                    let y = cur.top.clamp(work.1, (work.3 - h).max(work.1));
+                    unsafe {
+                        let _ = SetWindowPos(fh, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                    }
+                }
+                if let Some(wv) = runtime.floating_webview.borrow().as_ref() {
+                    let _ = wv.notify_parent_window_position_changed();
+                }
+            }
+            LRESULT(0)
+        }
         WM_DPICHANGED => {
             if !runtime.repositioning_panel.get() {
+                let _reposition_guard = CellFlagGuard::enter(&runtime.repositioning_panel);
                 if lparam.0 != 0 {
                     let suggested = unsafe { &*(lparam.0 as *const RECT) };
                     let (_key, work, _dpi) = window_monitor_info_and_dpi(hwnd);
@@ -4892,17 +5058,26 @@ fn handle_main_message(
                     }
                     if let Some(wv) = runtime.main_webview.borrow().as_ref() {
                         let _ = wv.resize(w, h);
+                        let _ = wv.notify_parent_window_position_changed();
                     }
                 } else {
                     let new_dpi = ((wparam.0 >> 16) as u32).max(96);
-                    let (_key, work, _mon_dpi) = window_monitor_info_and_dpi(hwnd);
-                    let logical = runtime.core.borrow().current_logical_size();
-                    let (x, y, w, h) = compute_panel_window_rect(work, logical, new_dpi);
+                    let (key, work, _mon_dpi) = window_monitor_info_and_dpi(hwnd);
+                    let (logical, saved_pos) = {
+                        let core = runtime.core.borrow();
+                        (
+                            core.current_logical_size(),
+                            core.saved_panel_position_for_work_area(&key, work, new_dpi),
+                        )
+                    };
+                    let (x, y, w, h) =
+                        compute_restored_panel_rect(work, saved_pos, logical, new_dpi);
                     unsafe {
                         let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
                     }
                     if let Some(wv) = runtime.main_webview.borrow().as_ref() {
                         let _ = wv.resize(w, h);
+                        let _ = wv.notify_parent_window_position_changed();
                     }
                 }
             }
@@ -5164,7 +5339,7 @@ unsafe extern "system" fn floating_wnd_proc(
                 .try_borrow()
                 .map(|c| c.floating_preview_from_explorer())
                 .unwrap_or(false);
-            if !from_explorer && (wparam.0 == VK_UP.0 as usize || wparam.0 == VK_DOWN.0 as usize) {
+            if wparam.0 == VK_UP.0 as usize || wparam.0 == VK_DOWN.0 as usize {
                 let delta = if wparam.0 == VK_UP.0 as usize { -1 } else { 1 };
                 runtime
                     .core
@@ -5173,7 +5348,7 @@ unsafe extern "system" fn floating_wnd_proc(
                 let effects = runtime
                     .core
                     .borrow_mut()
-                    .handle_ui_message(UiToHost::MoveSelection { delta });
+                    .handle_ui_message(UiToHost::NavigateFloatingPreview { delta });
                 runtime.execute_effects(effects);
                 return LRESULT(0);
             }
@@ -5185,21 +5360,43 @@ unsafe extern "system" fn floating_wnd_proc(
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
+        WM_MOVE => {
+            if let Some(wv) = runtime.floating_webview.borrow().as_ref() {
+                let _ = wv.notify_parent_window_position_changed();
+            }
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            let (_key, work, _dpi) = window_monitor_info_and_dpi(hwnd);
+            let mut cur = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut cur).is_ok() } {
+                let avail_w = (work.2 - work.0).max(320);
+                let avail_h = (work.3 - work.1).max(240);
+                let w = (cur.right - cur.left).clamp(320, avail_w);
+                let h = (cur.bottom - cur.top).clamp(240, avail_h);
+                let x = cur.left.clamp(work.0, (work.2 - w).max(work.0));
+                let y = cur.top.clamp(work.1, (work.3 - h).max(work.1));
+                unsafe {
+                    let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+            }
+            if let Some(wv) = runtime.floating_webview.borrow().as_ref() {
+                let _ = wv.notify_parent_window_position_changed();
+            }
+            LRESULT(0)
+        }
         WM_DPICHANGED => {
             if lparam.0 != 0 {
                 let suggested = unsafe { &*(lparam.0 as *const RECT) };
-                let w = (suggested.right - suggested.left).max(320);
-                let h = (suggested.bottom - suggested.top).max(240);
+                let (_key, work, _dpi) = window_monitor_info_and_dpi(hwnd);
+                let avail_w = (work.2 - work.0).max(320);
+                let avail_h = (work.3 - work.1).max(240);
+                let w = (suggested.right - suggested.left).clamp(320, avail_w);
+                let h = (suggested.bottom - suggested.top).clamp(240, avail_h);
+                let x = suggested.left.clamp(work.0, (work.2 - w).max(work.0));
+                let y = suggested.top.clamp(work.1, (work.3 - h).max(work.1));
                 unsafe {
-                    let _ = SetWindowPos(
-                        hwnd,
-                        None,
-                        suggested.left,
-                        suggested.top,
-                        w,
-                        h,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
+                    let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
                 }
                 let mut client = RECT::default();
                 unsafe {
@@ -5207,6 +5404,7 @@ unsafe extern "system" fn floating_wnd_proc(
                 }
                 if let Some(wv) = runtime.floating_webview.borrow().as_ref() {
                     let _ = wv.resize(client.right.max(1), client.bottom.max(1));
+                    let _ = wv.notify_parent_window_position_changed();
                 }
             }
             LRESULT(0)

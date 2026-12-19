@@ -2759,6 +2759,15 @@ impl WebViewHost {
         Ok(())
     }
 
+    /// Notifies WebView2 that its host window moved or crossed a monitor/DPI boundary so
+    /// IME candidate popups and composition coordinates stay anchored accurately.
+    pub fn notify_parent_window_position_changed(&self) -> Result<()> {
+        unsafe {
+            self.controller.NotifyParentWindowPositionChanged()?;
+        }
+        Ok(())
+    }
+
     /// Shows or hides the WebView2 surface.
     pub fn set_visible(&self, visible: bool) -> Result<()> {
         unsafe {

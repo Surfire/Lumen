@@ -79,24 +79,61 @@ pub fn resolve_quicklook_selected_path_for_tab(
     fg_hwnd: isize,
     active_tab_hwnd: isize,
 ) -> Option<PathBuf> {
+    resolve_quicklook_selected_paths_for_tab(fg_hwnd, active_tab_hwnd)
+        .into_iter()
+        .next()
+}
+
+/// Resolves the full ordered multi-selection snapshot from a specific Explorer tab (`active_tab_hwnd`)
+/// or Desktop window (`fg_hwnd`) without triggering cloud placeholder hydration.
+pub fn resolve_quicklook_selected_paths_for_tab(
+    fg_hwnd: isize,
+    active_tab_hwnd: isize,
+) -> Vec<PathBuf> {
     #[cfg(windows)]
     {
-        win32::resolve_quicklook_selected_path_for_tab(fg_hwnd, active_tab_hwnd)
+        win32::resolve_quicklook_selected_paths_for_tab(fg_hwnd, active_tab_hwnd)
     }
     #[cfg(not(windows))]
     {
         let _ = (fg_hwnd, active_tab_hwnd);
-        None
+        Vec::new()
     }
 }
 
-/// Updates hook-side state of the floating QuickLook window so `Space` and `Esc` close it
-/// even when OS foreground lock keeps Explorer active or focus is inside an embedded iframe.
+/// Maps `VK_UP` / `VK_DOWN` to a QuickLook continuous-browse delta (`-1` / `+1`).
+pub fn is_quicklook_nav_key(vk_code: u32) -> Option<i32> {
+    match vk_code {
+        0x26 => Some(-1), // VK_UP
+        0x28 => Some(1),  // VK_DOWN
+        _ => None,
+    }
+}
+
+/// Updates hook-side state of the floating QuickLook window so `Space`, `Esc`, and `Up`/`Down`
+/// operate cleanly when Explorer holds foreground or focus is inside an embedded iframe.
 pub fn set_quicklook_floating_preview_state(floating_hwnd: isize, active_from_explorer: bool) {
+    set_quicklook_floating_preview_state_with_owner(floating_hwnd, 0, active_from_explorer);
+}
+
+/// Updates hook-side state including the originating Explorer/Desktop owner `HWND`.
+pub fn set_quicklook_floating_preview_state_with_owner(
+    floating_hwnd: isize,
+    owner_hwnd: isize,
+    active_from_explorer: bool,
+) {
     #[cfg(windows)]
-    win32::set_floating_preview_state(floating_hwnd, active_from_explorer);
+    win32::set_floating_preview_state(floating_hwnd, owner_hwnd, active_from_explorer);
     #[cfg(not(windows))]
-    let _ = (floating_hwnd, active_from_explorer);
+    let _ = (floating_hwnd, owner_hwnd, active_from_explorer);
+}
+
+/// Configures the optional `WM_APP` message posted for Up/Down QuickLook navigation.
+pub fn set_quicklook_nav_message(nav_msg: u32) {
+    #[cfg(windows)]
+    win32::set_nav_message(nav_msg);
+    #[cfg(not(windows))]
+    let _ = nav_msg;
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -221,7 +258,8 @@ mod win32 {
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_SPACE,
+        GetAsyncKeyState, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+        VK_SPACE, VK_UP,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, FindWindowExW, GA_PARENT, GA_ROOT, GUI_INMENUMODE, GUI_POPUPMENUMODE,
@@ -235,14 +273,25 @@ mod win32 {
     static HOOK_HANDLE: AtomicIsize = AtomicIsize::new(0);
     static HOOK_TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
     static HOOK_TRIGGER_MSG: AtomicU32 = AtomicU32::new(0);
+    static HOOK_NAV_MSG: AtomicU32 = AtomicU32::new(0);
     static FLOATING_PREVIEW_HWND: AtomicIsize = AtomicIsize::new(0);
+    static FLOATING_PREVIEW_OWNER_HWND: AtomicIsize = AtomicIsize::new(0);
     static FLOATING_PREVIEW_FROM_EXPLORER: AtomicBool = AtomicBool::new(false);
     static HOOK_EPOCH: OnceLock<Instant> = OnceLock::new();
     static INTERCEPTED_SPACE: SpaceInterceptGuard = SpaceInterceptGuard::new();
 
-    pub(super) fn set_floating_preview_state(floating_hwnd: isize, active_from_explorer: bool) {
+    pub(super) fn set_floating_preview_state(
+        floating_hwnd: isize,
+        owner_hwnd: isize,
+        active_from_explorer: bool,
+    ) {
         FLOATING_PREVIEW_HWND.store(floating_hwnd, Ordering::Release);
+        FLOATING_PREVIEW_OWNER_HWND.store(owner_hwnd, Ordering::Release);
         FLOATING_PREVIEW_FROM_EXPLORER.store(active_from_explorer, Ordering::Release);
+    }
+
+    pub(super) fn set_nav_message(nav_msg: u32) {
+        HOOK_NAV_MSG.store(nav_msg, Ordering::Release);
     }
 
     fn monotonic_ms() -> u64 {
@@ -275,7 +324,9 @@ mod win32 {
         HOOK_HANDLE.store(0, Ordering::Release);
         HOOK_TARGET_HWND.store(0, Ordering::Release);
         HOOK_TRIGGER_MSG.store(0, Ordering::Release);
+        HOOK_NAV_MSG.store(0, Ordering::Release);
         FLOATING_PREVIEW_HWND.store(0, Ordering::Release);
+        FLOATING_PREVIEW_OWNER_HWND.store(0, Ordering::Release);
         FLOATING_PREVIEW_FROM_EXPLORER.store(false, Ordering::Release);
         INTERCEPTED_SPACE.clear();
     }
@@ -392,25 +443,21 @@ mod win32 {
         false
     }
 
-    pub(super) fn resolve_quicklook_selected_path_for_tab(
+    pub(super) fn resolve_quicklook_selected_paths_for_tab(
         fg_hwnd: isize,
         active_tab_hwnd: isize,
-    ) -> Option<PathBuf> {
+    ) -> Vec<PathBuf> {
         if fg_hwnd == 0 {
-            return None;
+            return Vec::new();
         }
         let hwnd = HWND(fg_hwnd as *mut core::ffi::c_void);
         let class = window_class_name(hwnd);
         if is_explorer_window_class(&class) {
             crate::selection::query_explorer_selected_paths_for_tab(fg_hwnd, active_tab_hwnd)
-                .into_iter()
-                .next()
         } else if is_desktop_shell_class(&class) && has_shelldll_defview_child(hwnd) {
             crate::selection::query_desktop_selected_paths()
-                .into_iter()
-                .next()
         } else {
-            None
+            Vec::new()
         }
     }
 
@@ -451,12 +498,19 @@ mod win32 {
 
         let is_space = is_quicklook_space_key(kb.vkCode, kb.scanCode);
         let is_escape = kb.vkCode == VK_ESCAPE.0 as u32;
-        if !is_space && !is_escape {
+        let nav_delta = if kb.vkCode == VK_UP.0 as u32 {
+            Some(-1i32)
+        } else if kb.vkCode == VK_DOWN.0 as u32 {
+            Some(1i32)
+        } else {
+            None
+        };
+        if !is_space && !is_escape && nav_delta.is_none() {
             return unsafe { CallNextHookEx(hook, ncode, wparam, lparam) };
         }
 
         let preview_open = FLOATING_PREVIEW_FROM_EXPLORER.load(Ordering::Acquire);
-        if is_escape && !preview_open {
+        if (is_escape || nav_delta.is_some()) && !preview_open {
             return unsafe { CallNextHookEx(hook, ncode, wparam, lparam) };
         }
 
@@ -478,12 +532,36 @@ mod win32 {
         let trigger_msg = HOOK_TRIGGER_MSG.load(Ordering::Acquire);
         if preview_open {
             let ph_raw = FLOATING_PREVIEW_HWND.load(Ordering::Acquire);
+            let owner_raw = FLOATING_PREVIEW_OWNER_HWND.load(Ordering::Acquire);
             let in_floating = ph_raw != 0 && {
                 let ph = HWND(ph_raw as *mut core::ffi::c_void);
                 fg_hwnd == ph
                     || unsafe { GetAncestor(fg_hwnd, GA_ROOT) } == ph
                     || unsafe { IsChild(ph, fg_hwnd).as_bool() }
             };
+            let in_owner = owner_raw != 0 && {
+                let oh = HWND(owner_raw as *mut core::ffi::c_void);
+                fg_hwnd == oh || unsafe { GetAncestor(fg_hwnd, GA_ROOT) } == oh
+            };
+            if let Some(delta) = nav_delta {
+                let nav_msg = HOOK_NAV_MSG.load(Ordering::Acquire);
+                if (in_floating || in_owner)
+                    && target_raw != 0
+                    && nav_msg != 0
+                    && unsafe {
+                        PostMessageW(
+                            Some(HWND(target_raw as *mut core::ffi::c_void)),
+                            nav_msg,
+                            WPARAM(delta as isize as usize),
+                            LPARAM(owner_raw),
+                        )
+                    }
+                    .is_ok()
+                {
+                    return LRESULT(1);
+                }
+                return unsafe { CallNextHookEx(hook, ncode, wparam, lparam) };
+            }
             if in_floating {
                 if target_raw != 0
                     && trigger_msg != 0
@@ -504,6 +582,9 @@ mod win32 {
                 }
                 return unsafe { CallNextHookEx(hook, ncode, wparam, lparam) };
             }
+        }
+        if nav_delta.is_some() {
+            return unsafe { CallNextHookEx(hook, ncode, wparam, lparam) };
         }
 
         let fg_class = window_class_name(fg_hwnd);
@@ -722,7 +803,14 @@ mod tests {
             assert!(resolve_quicklook_selected_path(1234).is_none());
             assert!(resolve_quicklook_selected_path_for_tab(0, 0).is_none());
             assert!(resolve_quicklook_selected_path_for_tab(1234, 5678).is_none());
+            assert!(resolve_quicklook_selected_paths_for_tab(1234, 5678).is_empty());
+            assert_eq!(is_quicklook_nav_key(0x26), Some(-1));
+            assert_eq!(is_quicklook_nav_key(0x28), Some(1));
+            assert_eq!(is_quicklook_nav_key(0x25), None);
+            assert_eq!(is_quicklook_nav_key(0x27), None);
             set_quicklook_floating_preview_state(0, false);
+            set_quicklook_floating_preview_state_with_owner(0, 0, false);
+            set_quicklook_nav_message(0);
         }
     }
 }

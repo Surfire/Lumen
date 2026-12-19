@@ -110,6 +110,8 @@ const SCHEMA_VERSION: i64 = 6;
 const LEGACY_SCHEMA_VERSIONS: std::ops::RangeInclusive<i64> = 1..=5;
 const DATABASE_APPLICATION_ID: i64 = 0x4c554d4e; // LUMN
 
+pub use pinyin::{PinyinKeyMap, offline_pinyin_with_spans as pinyin_key_map};
+
 /// Convert `text` into `(full, initials)` lowercase ASCII pinyin search keys.
 ///
 /// On macOS this delegates to `platform::pinyin` (`CoreFoundation`); on other

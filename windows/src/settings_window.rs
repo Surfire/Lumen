@@ -348,9 +348,9 @@ mod windows_impl {
         MINMAXINFO, PostMessageW, RegisterClassExW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED,
         SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
         SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
-        WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_NCCREATE, WM_NCDESTROY,
-        WM_PAINT, WM_SETFOCUS, WM_SETICON, WM_SIZE, WNDCLASSEXW, WS_CLIPCHILDREN,
-        WS_OVERLAPPEDWINDOW,
+        WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_MOVE,
+        WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SETFOCUS, WM_SETICON, WM_SIZE, WNDCLASSEXW,
+        WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
     };
     use windows::core::{Error, HRESULT, HSTRING, PWSTR, w};
 
@@ -788,6 +788,22 @@ mod windows_impl {
                 mmi.ptMinTrackSize.y = min_h;
                 LRESULT(0)
             }
+            WM_MOVE => {
+                if let Ok(guard) = inner.webview.try_borrow()
+                    && let Some(wv) = guard.as_ref()
+                {
+                    let _ = wv.notify_parent_window_position_changed();
+                }
+                LRESULT(0)
+            }
+            WM_DISPLAYCHANGE => {
+                if let Ok(guard) = inner.webview.try_borrow()
+                    && let Some(wv) = guard.as_ref()
+                {
+                    let _ = wv.notify_parent_window_position_changed();
+                }
+                LRESULT(0)
+            }
             WM_DPICHANGED => {
                 let suggested = unsafe { &*(lparam.0 as *const RECT) };
                 unsafe {
@@ -800,6 +816,16 @@ mod windows_impl {
                         (suggested.bottom - suggested.top).max(1),
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     );
+                }
+                let mut client = RECT::default();
+                unsafe {
+                    let _ = GetClientRect(hwnd, &mut client);
+                }
+                if let Ok(guard) = inner.webview.try_borrow()
+                    && let Some(wv) = guard.as_ref()
+                {
+                    let _ = wv.resize(client.right.max(1), client.bottom.max(1));
+                    let _ = wv.notify_parent_window_position_changed();
                 }
                 LRESULT(0)
             }

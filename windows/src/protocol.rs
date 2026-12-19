@@ -75,6 +75,9 @@ pub enum UiToHost {
     CloseInlinePreview,
     OpenFloatingPreview,
     CloseFloatingPreview,
+    NavigateFloatingPreview {
+        delta: i32,
+    },
     ClosePanel,
     DismissCard,
     QuickSwitchSelect {
@@ -1148,6 +1151,8 @@ pub struct UpdateStatusView {
     pub installer_path: Option<String>,
     pub sha256_verified: bool,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_kind: Option<String>,
 }
 
 /// User-pinned application metadata serialized in `SettingsSnapshot`.
@@ -1488,6 +1493,7 @@ mod tests {
             UiToHost::CloseInlinePreview,
             UiToHost::OpenFloatingPreview,
             UiToHost::CloseFloatingPreview,
+            UiToHost::NavigateFloatingPreview { delta: 1 },
             UiToHost::ClosePanel,
             UiToHost::DismissCard,
             UiToHost::QuickSwitchSelect {
@@ -2046,6 +2052,7 @@ mod tests {
                 installer_path: None,
                 sha256_verified: false,
                 error: None,
+                artifact_kind: None,
             },
             explorer_quicklook_enabled: true,
             show_recent_files: false,
@@ -2516,6 +2523,7 @@ mod tests {
                 UiToHost::CloseInlinePreview => "close_inline_preview",
                 UiToHost::OpenFloatingPreview => "open_floating_preview",
                 UiToHost::CloseFloatingPreview => "close_floating_preview",
+                UiToHost::NavigateFloatingPreview { .. } => "navigate_floating_preview",
                 UiToHost::ClosePanel => "close_panel",
                 UiToHost::DismissCard => "dismiss_card",
                 UiToHost::QuickSwitchSelect { .. } => "quick_switch_select",
@@ -2754,6 +2762,7 @@ mod tests {
             "close_inline_preview",
             "open_floating_preview",
             "close_floating_preview",
+            "navigate_floating_preview",
             "close_panel",
             "dismiss_card",
             "quick_switch_select",

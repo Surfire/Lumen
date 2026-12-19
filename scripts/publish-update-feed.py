@@ -386,6 +386,23 @@ def sign_bytes(data: bytes, key_file: Path, pubkey_pem: str) -> str:
     return sig_text
 
 
+def validate_windows_portable_entry(obj: dict[str, object], label: str) -> None:
+    if "portable" not in obj or obj["portable"] is None:
+        return
+    portable = obj["portable"]
+    if not isinstance(portable, dict):
+        raise ValueError(f"{label} 'portable' must be a JSON object")
+    url = portable.get("url")
+    if not isinstance(url, str) or not url.startswith("https://") or not url.lower().endswith(".zip"):
+        raise ValueError(f"{label} portable.url must be an https:// .zip URL, got {url!r}")
+    sha = portable.get("sha256")
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", sha):
+        raise ValueError(f"{label} portable.sha256 must be 64 hex characters, got {sha!r}")
+    size = portable.get("size")
+    if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
+        raise ValueError(f"{label} portable.size must be a positive integer, got {size!r}")
+
+
 def read_manifest_version(data: bytes, label: str) -> SemVer:
     try:
         obj = json.loads(data.decode("utf-8"))
@@ -396,6 +413,7 @@ def read_manifest_version(data: bytes, label: str) -> SemVer:
     ver_val = obj.get("version")
     if not isinstance(ver_val, str) or not ver_val.strip():
         raise ValueError(f"{label} is missing a non-empty string 'version' field")
+    validate_windows_portable_entry(obj, label)
     return parse_semver(ver_val)
 
 
@@ -663,6 +681,11 @@ def _make_mock_assets(assets_dir: Path, version: str) -> None:
         "sha256": "b" * 64,
         "size": 12345678,
         "notes": f"Lumen {version} for Windows",
+        "portable": {
+            "url": f"https://github.com/Surfire/Lumen/releases/download/v{version}/Lumen-{version}-win64-portable.zip",
+            "sha256": "c" * 64,
+            "size": 9876543,
+        },
     }
     (assets_dir / "lumen-update.json").write_text(
         json.dumps(mac_manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
@@ -720,6 +743,33 @@ def run_self_test() -> None:
     parsed = [parse_semver(v) for v in ordered]
     for i in range(len(parsed) - 1):
         assert parsed[i] < parsed[i + 1], f"Expected {parsed[i].raw} < {parsed[i + 1].raw}"
+
+    # 2b. Validate optional Windows portable ZIP entry (legacy manifests without portable remain valid).
+    validate_windows_portable_entry({"version": "0.13.1"}, "legacy-win")
+    validate_windows_portable_entry(
+        {
+            "version": "0.13.1",
+            "portable": {
+                "url": "https://github.com/Surfire/Lumen/releases/download/v0.13.1/Lumen-0.13.1-win64-portable.zip",
+                "sha256": "c" * 64,
+                "size": 1024,
+            },
+        },
+        "dual-win",
+    )
+    for bad_portable in (
+        {"url": "http://example.com/a.zip", "sha256": "c" * 64, "size": 1024},
+        {"url": "https://example.com/a.exe", "sha256": "c" * 64, "size": 1024},
+        {"url": "https://example.com/a.zip", "sha256": "xyz", "size": 1024},
+        {"url": "https://example.com/a.zip", "sha256": "c" * 64, "size": 0},
+        "not-an-object",
+    ):
+        try:
+            validate_windows_portable_entry({"version": "0.13.1", "portable": bad_portable}, "bad-win")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Expected ValueError for invalid portable metadata: {bad_portable!r}")
 
     with tempfile.TemporaryDirectory(prefix="lumen-feed-selftest-") as tmp:
         root = Path(tmp)

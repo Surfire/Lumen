@@ -3736,18 +3736,64 @@ fn compute_highlight_ranges(text: &str, terms: &[String]) -> Vec<(usize, usize)>
     }
 
     let mut ranges = Vec::new();
+    let mut pinyin_map: Option<lumen::PinyinKeyMap> = None;
+    let has_han = text
+        .chars()
+        .any(|c| matches!(c, '\u{3400}'..='\u{9fff}' | '\u{20000}'..='\u{2ffff}'));
+
     for term in terms.iter().take(16) {
         let needle: Vec<char> = term.chars().flat_map(|c| c.to_lowercase()).collect();
-        if needle.is_empty() || needle.len() > lower_chars.len() {
+        if needle.is_empty() {
             continue;
         }
-        let mut i = 0usize;
-        while i + needle.len() <= lower_chars.len() {
-            if lower_chars[i..i + needle.len()] == needle[..] {
-                ranges.push((utf16_offsets[i], utf16_offsets[i + needle.len()]));
-                i += needle.len();
-            } else {
-                i += 1;
+        let mut matched_literal = false;
+        if needle.len() <= lower_chars.len() {
+            let mut i = 0usize;
+            while i + needle.len() <= lower_chars.len() {
+                if lower_chars[i..i + needle.len()] == needle[..] {
+                    ranges.push((utf16_offsets[i], utf16_offsets[i + needle.len()]));
+                    matched_literal = true;
+                    i += needle.len();
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        if !matched_literal && has_han {
+            let ascii_term: String = term
+                .trim()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            if ascii_term.len() >= 2 && term.trim().chars().all(|c| c.is_ascii_alphanumeric()) {
+                let map = pinyin_map.get_or_insert_with(|| lumen::pinyin_key_map(text));
+                let mut push_spans = |haystack: &str, spans: &[(usize, usize)]| -> usize {
+                    let mut pushed = 0usize;
+                    let mut from = 0usize;
+                    while let Some(pos) = haystack[from..].find(&ascii_term) {
+                        let start = from + pos;
+                        let end = start + ascii_term.len();
+                        if end <= spans.len() {
+                            let c_start = spans[start].0;
+                            let c_end = spans[end - 1].1;
+                            if c_start < c_end && c_end < utf16_offsets.len() {
+                                ranges.push((utf16_offsets[c_start], utf16_offsets[c_end]));
+                                pushed += 1;
+                            }
+                        }
+                        from = end;
+                    }
+                    pushed
+                };
+                if !map.full.is_empty() {
+                    let matched_full = push_spans(&map.full, &map.full_char_spans);
+                    if matched_full == 0 && !map.initials.is_empty() {
+                        push_spans(&map.initials, &map.initial_char_spans);
+                    }
+                } else if !map.initials.is_empty() {
+                    push_spans(&map.initials, &map.initial_char_spans);
+                }
             }
         }
     }
@@ -5620,5 +5666,34 @@ mod tests {
         assert!(res_diag.detail.contains("14"));
         // When file hits ARE present and no engine error occurred -> no noisy warning.
         assert!(diagnose_search_state("secret", None, &restricted, true, true).is_none());
+    }
+
+    #[test]
+    fn highlight_ranges_map_pinyin_and_preserve_literal_priority_and_utf16_offsets() {
+        // Initials "ht" -> "合同" at UTF-16 range (0, 2).
+        assert_eq!(
+            compute_highlight_ranges("合同.pdf", &["ht".into()]),
+            vec![(0, 2)]
+        );
+        // Leading non-BMP emoji occupies 2 UTF-16 code units, so "合同" is at (2, 4).
+        assert_eq!(
+            compute_highlight_ranges("📄合同.pdf", &["ht".into()]),
+            vec![(2, 4)]
+        );
+        // Full pinyin prefix "hetong" -> "合同".
+        assert_eq!(
+            compute_highlight_ranges("📄合同纪要.docx", &["hetong".into()]),
+            vec![(2, 4)]
+        );
+        // Polyphonic initials "cq" -> "重庆" at (0, 2).
+        assert_eq!(
+            compute_highlight_ranges("重庆银行.pdf", &["cq".into()]),
+            vec![(0, 2)]
+        );
+        // Literal match always takes priority over pinyin fallback.
+        assert_eq!(
+            compute_highlight_ranges("ht合同.pdf", &["ht".into()]),
+            vec![(0, 2)]
+        );
     }
 }

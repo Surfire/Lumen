@@ -2793,20 +2793,44 @@ impl HostCore {
             UpdateCheckOutcome::Available(manifest) => {
                 self.last_update_check_at = Some(current_unix_ms());
                 let ver = manifest.version.clone();
-                self.update_manifest = Some(manifest.clone());
-                self.update_status = UpdateStatusView {
-                    state: "available".to_string(),
-                    latest_version: Some(ver),
-                    notes: (!manifest.notes.trim().is_empty()).then_some(manifest.notes),
-                    download_url: Some(manifest.url),
-                    expected_sha256: Some(manifest.sha256),
-                    installer_path: None,
-                    sha256_verified: false,
-                    error: None,
-                };
-                let mut effects = vec![toast_info(msg)];
-                self.push_settings_snapshot_into(&mut effects);
-                effects
+                let is_portable = crate::paths::is_portable();
+                match crate::updater::resolve_update_artifact(&manifest, is_portable) {
+                    Ok((kind, url, sha256, _size)) => {
+                        self.update_manifest = Some(manifest.clone());
+                        self.update_status = UpdateStatusView {
+                            state: "available".to_string(),
+                            latest_version: Some(ver),
+                            notes: (!manifest.notes.trim().is_empty()).then_some(manifest.notes),
+                            download_url: Some(url),
+                            expected_sha256: Some(sha256),
+                            installer_path: None,
+                            sha256_verified: false,
+                            error: None,
+                            artifact_kind: Some(kind.as_str().to_string()),
+                        };
+                        let mut effects = vec![toast_info(msg)];
+                        self.push_settings_snapshot_into(&mut effects);
+                        effects
+                    }
+                    Err(err) => {
+                        let localized_err = localize_updater_error(&err.to_string(), is_zh);
+                        self.update_manifest = None;
+                        self.update_status = UpdateStatusView {
+                            state: "error".to_string(),
+                            latest_version: Some(ver),
+                            notes: (!manifest.notes.trim().is_empty()).then_some(manifest.notes),
+                            download_url: None,
+                            expected_sha256: None,
+                            installer_path: None,
+                            sha256_verified: false,
+                            error: Some(localized_err.clone()),
+                            artifact_kind: Some("portable_zip".to_string()),
+                        };
+                        let mut effects = vec![toast_error(localized_err)];
+                        self.push_settings_snapshot_into(&mut effects);
+                        effects
+                    }
+                }
             }
             UpdateCheckOutcome::UpToDate { latest, .. } => {
                 self.last_update_check_at = Some(current_unix_ms());

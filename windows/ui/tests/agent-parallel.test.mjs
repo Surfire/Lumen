@@ -975,3 +975,74 @@ test("pre-run_started error with non-empty run_id clears pendingStarts for draft
   assert.equal(state.pendingStarts.length, 1);
   assert.equal(dom.btnSend.disabled, true);
 });
+
+test("IME composition guards Enter key in Agent composer so pinyin confirm never submits", () => {
+  const h = createAgentHarness();
+  const { agent, postedMessages } = h;
+  const { dom } = agent;
+  postedMessages.length = 0;
+
+  dom.composerInput.value = "nihao";
+  const countRuns = () => postedMessages.filter((m) => m && m.type === "agent_start_run").length;
+
+  // 1. Native isComposing flag blocks Enter.
+  let prevented = false;
+  dom.composerInput.dispatchEvent({
+    type: "keydown",
+    key: "Enter",
+    shiftKey: false,
+    isComposing: true,
+    keyCode: 13,
+    preventDefault() {
+      prevented = true;
+    },
+  });
+  assert.equal(countRuns(), 0);
+  assert.equal(prevented, false);
+
+  // 2. WebView2/Chromium keyCode 229 or key="Process" blocks Enter.
+  dom.composerInput.dispatchEvent({
+    type: "keydown",
+    key: "Enter",
+    shiftKey: false,
+    isComposing: false,
+    keyCode: 229,
+    preventDefault() {},
+  });
+  dom.composerInput.dispatchEvent({
+    type: "keydown",
+    key: "Process",
+    shiftKey: false,
+    isComposing: false,
+    keyCode: 13,
+    preventDefault() {},
+  });
+  assert.equal(countRuns(), 0);
+
+  // 3.compositionstart..compositionend bracket blocks Enter even without event flags.
+  dom.composerInput.dispatchEvent({ type: "compositionstart" });
+  dom.composerInput.dispatchEvent({
+    type: "keydown",
+    key: "Enter",
+    shiftKey: false,
+    isComposing: false,
+    keyCode: 13,
+    preventDefault() {},
+  });
+  assert.equal(countRuns(), 0);
+
+  // 4. After compositionend, normal Enter submits cleanly.
+  dom.composerInput.dispatchEvent({ type: "compositionend" });
+  dom.composerInput.dispatchEvent({
+    type: "keydown",
+    key: "Enter",
+    shiftKey: false,
+    isComposing: false,
+    keyCode: 13,
+    preventDefault() {
+      prevented = true;
+    },
+  });
+  assert.equal(prevented, true);
+  assert.equal(countRuns(), 1);
+});

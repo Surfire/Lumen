@@ -380,6 +380,11 @@ pub enum HostEffect {
         path: PathBuf,
         expected_sha256: String,
     },
+    ApplyPortableUpdate {
+        zip_path: PathBuf,
+        install_dir: PathBuf,
+        expected_sha256: String,
+    },
     ExecuteQuickSwitch {
         dialog: DialogContext,
         path: PathBuf,
@@ -683,19 +688,118 @@ pub(super) fn build_tray_menu_state(
     }
 }
 
+/// Maximum session MRU directories retained for Open/Save Quick Switch.
+pub(super) const MAX_QUICK_SWITCH_MRU: usize = 8;
+/// Maximum total deduplicated candidate folders displayed in Quick Switch.
+pub(super) const MAX_QUICK_SWITCH_CANDIDATES: usize = 12;
+
+/// Unified lightweight floating preview session state owned by [`HostCore`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PreviewSession {
+    pub from_explorer: bool,
+    pub owner_hwnd: isize,
+    pub snapshot_paths: Vec<String>,
+    pub snapshot_index: usize,
+    pub generation: u64,
+}
+
+impl PreviewSession {
+    pub fn reset(&mut self) {
+        self.from_explorer = false;
+        self.owner_hwnd = 0;
+        self.snapshot_paths.clear();
+        self.snapshot_index = 0;
+        self.generation = 0;
+    }
+
+    pub fn current_path(&self) -> Option<&str> {
+        self.snapshot_paths
+            .get(self.snapshot_index)
+            .map(String::as_str)
+    }
+
+    pub fn navigate(&mut self, delta: i32) -> Option<String> {
+        if self.snapshot_paths.len() <= 1 || delta == 0 {
+            return None;
+        }
+        let max_idx = (self.snapshot_paths.len() - 1) as isize;
+        let next = (self.snapshot_index as isize + delta as isize).clamp(0, max_idx) as usize;
+        if next == self.snapshot_index {
+            return None;
+        }
+        self.snapshot_index = next;
+        self.snapshot_paths.get(next).cloned()
+    }
+}
+
+#[cfg(test)]
 pub(super) fn merge_quick_switch_folders(
     pinned: &[QuickSwitchFolder],
     explorer: Vec<QuickSwitchFolder>,
 ) -> Vec<QuickSwitchFolder> {
+    merge_quick_switch_folders_with_mru(pinned, explorer, &[], None)
+}
+
+/// Merges Quick Switch folder candidates in strict priority order:
+/// pinned → open Explorer windows → session MRU (≤8) → safe fresh clipboard directory,
+/// deduplicating case-insensitively and capping total output to 12 entries.
+pub(super) fn merge_quick_switch_folders_with_mru(
+    pinned: &[QuickSwitchFolder],
+    explorer: Vec<QuickSwitchFolder>,
+    mru: &[QuickSwitchFolder],
+    clipboard_dir: Option<&QuickSwitchFolder>,
+) -> Vec<QuickSwitchFolder> {
     let mut seen = HashSet::new();
-    let mut merged = Vec::with_capacity(pinned.len() + explorer.len());
-    for folder in pinned.iter().cloned().chain(explorer) {
+    let mut merged = Vec::with_capacity(MAX_QUICK_SWITCH_CANDIDATES);
+    for folder in pinned
+        .iter()
+        .cloned()
+        .chain(explorer)
+        .chain(mru.iter().take(MAX_QUICK_SWITCH_MRU).cloned())
+        .chain(clipboard_dir.cloned())
+    {
+        if merged.len() >= MAX_QUICK_SWITCH_CANDIDATES {
+            break;
+        }
         let key = quick_switch_dedupe_key(&folder.path);
         if !key.is_empty() && seen.insert(key) {
             merged.push(folder);
         }
     }
     merged
+}
+
+/// Validates a fresh clipboard text string as a local, non-symlink, non-cloud-placeholder directory
+/// candidate for Quick Switch without writing to or altering the clipboard.
+pub(super) fn safe_clipboard_folder_candidate(raw: &str) -> Option<QuickSwitchFolder> {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'').trim();
+    if trimmed.is_empty() || trimmed.len() > 260 || trimmed.contains(['\n', '\r', '\0']) {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return None;
+    }
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return None;
+    }
+    if is_path_cloud_placeholder_or_disallowed(path) {
+        return None;
+    }
+    let normalized = trimmed.trim_end_matches(['\\', '/']).to_string();
+    let display_path = if normalized.len() == 2 && normalized.as_bytes()[1] == b':' {
+        format!("{normalized}\\")
+    } else if normalized.is_empty() {
+        trimmed.to_string()
+    } else {
+        normalized
+    };
+    Some(QuickSwitchFolder {
+        name: folder_display_name(&display_path),
+        path: display_path,
+        pinned: false,
+    })
 }
 
 pub(super) fn quick_switch_dedupe_key(path: &str) -> String {

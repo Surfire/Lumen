@@ -742,6 +742,7 @@ fn phase4_host_core_gemma_mft_ocr_and_updater_transitions() {
         sha256: sha.clone(),
         size: 9,
         notes: "Release notes".to_string(),
+        portable: None,
     };
     let avail_eff = core.handle_update_check_completed(UpdateCheckOutcome::Available(manifest));
     assert!(avail_eff.iter().any(|e| matches!(
@@ -3180,7 +3181,7 @@ fn per_monitor_panel_positions_restore_resize_and_reset_isolated() {
     assert!(!reloaded.saved_panel_positions.contains_key(mon1));
     assert_eq!(
         reloaded.saved_panel_positions.get(mon2),
-        Some(&SavedPanelPosition { x: 2240, y: 210 })
+        Some(&SavedPanelPosition::legacy(2240, 210))
     );
 
     let _ = std::fs::remove_dir_all(&root);
@@ -6328,4 +6329,182 @@ fn hidden_prewarm_dom_ready_defers_refresh_and_wake_metric_commits_once() {
     assert_eq!(summary.total_samples, 1);
     assert_eq!(summary.js_input_ready.p50_us, 450);
     assert_eq!(summary.js_first_frame_proxy.p99_us, 16_200);
+}
+
+#[test]
+fn preview_session_continuous_browse_disables_cloud_download_and_cancels_on_close() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "lumen-win-ql-session-{}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let f1 = root.join("a.pdf");
+    let f2 = root.join("b.pdf");
+    let f3 = root.join("c.pdf");
+    for f in [&f1, &f2, &f3] {
+        fs::write(f, b"%PDF-1.7\n").unwrap();
+    }
+
+    let mut core = make_host_core(&root);
+    let open_effs = core.open_explorer_quicklook_snapshot(
+        vec![
+            f1.display().to_string(),
+            f2.display().to_string(),
+            f3.display().to_string(),
+        ],
+        12345,
+    );
+    assert_eq!(core.preview_session().owner_hwnd, 12345);
+    assert_eq!(core.preview_session().snapshot_paths.len(), 3);
+    assert_eq!(core.preview_session().snapshot_index, 0);
+    let gen0 = open_effs
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::StartPreviewRender { generation, .. } => Some(*generation),
+            _ => None,
+        })
+        .expect("initial render effect");
+
+    let nav_down = core.handle_ui_message(UiToHost::NavigateFloatingPreview { delta: 1 });
+    assert_eq!(core.preview_session().snapshot_index, 1);
+    let (gen1, path1, allow_dl1) = nav_down
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::StartPreviewRender {
+                generation,
+                path,
+                allow_cloud_download,
+                ..
+            } => Some((*generation, path.clone(), *allow_cloud_download)),
+            _ => None,
+        })
+        .expect("nav down render effect");
+    assert!(gen1 > gen0);
+    assert_eq!(path1, f2.display().to_string());
+    assert!(
+        !allow_dl1,
+        "continuous browsing must strictly set allow_cloud_download=false"
+    );
+
+    // Clamping at boundaries emits no redundant render.
+    let _ = core.handle_ui_message(UiToHost::NavigateFloatingPreview { delta: 1 });
+    assert_eq!(core.preview_session().snapshot_index, 2);
+    assert!(
+        core.handle_ui_message(UiToHost::NavigateFloatingPreview { delta: 1 })
+            .is_empty()
+    );
+
+    // Closing floating preview cancels in-flight render generation and resets session state.
+    let close = core.handle_ui_message(UiToHost::CloseFloatingPreview);
+    assert!(
+        close
+            .iter()
+            .any(|e| matches!(e, HostEffect::HideFloatingPreview))
+    );
+    assert!(!core.floating_preview_open());
+    assert_eq!(core.preview_session().owner_hwnd, 0);
+    assert!(core.preview_session().snapshot_paths.is_empty());
+    assert!(core.preview_render_gen_handle().load(Ordering::Acquire) > gen1);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn quick_switch_mru_priority_cap_receipt_gating_and_safe_clipboard_filter() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let root =
+        std::env::temp_dir().join(format!("lumen-win-qs-mru-{}-{nanos}", std::process::id()));
+    let valid_clip_dir = root.join("clip-target");
+    let plain_file = root.join("not-a-dir.txt");
+    fs::create_dir_all(&valid_clip_dir).unwrap();
+    fs::write(&plain_file, b"hello").unwrap();
+
+    // safe_clipboard_folder_candidate accepts real local dir, rejects file/relative/multiline/symlink.
+    assert!(safe_clipboard_folder_candidate(&valid_clip_dir.display().to_string()).is_some());
+    assert!(safe_clipboard_folder_candidate(&plain_file.display().to_string()).is_none());
+    assert!(safe_clipboard_folder_candidate("relative/path").is_none());
+    assert!(safe_clipboard_folder_candidate("/tmp\n/other").is_none());
+    #[cfg(unix)]
+    {
+        let link_dir = root.join("link-dir");
+        std::os::unix::fs::symlink(&valid_clip_dir, &link_dir).unwrap();
+        assert!(safe_clipboard_folder_candidate(&link_dir.display().to_string()).is_none());
+    }
+
+    // Priority: pinned -> explorer -> mru (<=8) -> clipboard dir, total capped at 12.
+    let pinned = vec![
+        QuickSwitchFolder {
+            name: "Pin1".into(),
+            path: r"C:\Pin1".into(),
+            pinned: true,
+        },
+        QuickSwitchFolder {
+            name: "Pin2".into(),
+            path: r"C:\Pin2".into(),
+            pinned: true,
+        },
+    ];
+    let explorer = vec![
+        QuickSwitchFolder {
+            name: "ExpDup".into(),
+            path: r"c:\pin1\".into(),
+            pinned: false,
+        },
+        QuickSwitchFolder {
+            name: "Exp1".into(),
+            path: r"D:\Exp1".into(),
+            pinned: false,
+        },
+        QuickSwitchFolder {
+            name: "Exp2".into(),
+            path: r"D:\Exp2".into(),
+            pinned: false,
+        },
+    ];
+    let mru: Vec<QuickSwitchFolder> = (1..=10)
+        .map(|i| QuickSwitchFolder {
+            name: format!("Mru{i}"),
+            path: format!(r"E:\Mru{i}"),
+            pinned: false,
+        })
+        .collect();
+    let clip = QuickSwitchFolder {
+        name: "ClipDir".into(),
+        path: r"F:\Clip".into(),
+        pinned: false,
+    };
+    let merged = merge_quick_switch_folders_with_mru(&pinned, explorer, &mru, Some(&clip));
+    assert_eq!(merged.len(), MAX_QUICK_SWITCH_CANDIDATES);
+    assert_eq!(merged[0].path, r"C:\Pin1");
+    assert_eq!(merged[1].path, r"C:\Pin2");
+    assert_eq!(merged[2].path, r"D:\Exp1");
+    assert_eq!(merged[3].path, r"D:\Exp2");
+    assert_eq!(merged[4].path, r"E:\Mru1");
+    assert_eq!(merged[11].path, r"E:\Mru8");
+
+    // Failed Quick Switch does NOT record MRU or frecency; verified success DOES record MRU (capped at 8).
+    let mut core = make_host_core(&root);
+    core.handle_quick_switch_completed(
+        Path::new(r"Z:\Aborted"),
+        true,
+        &SwitchOutcome::AbortedFocusLost,
+    );
+    assert!(core.quick_switch_mru().is_empty());
+
+    for i in 1..=10 {
+        let p = format!(r"Z:\Dir{i}");
+        core.handle_quick_switch_completed(Path::new(&p), true, &SwitchOutcome::SwitchedFolder);
+    }
+    assert_eq!(core.quick_switch_mru().len(), MAX_QUICK_SWITCH_MRU);
+    assert_eq!(core.quick_switch_mru()[0].path, r"Z:\Dir10");
+    assert_eq!(core.quick_switch_mru()[7].path, r"Z:\Dir3");
+
+    let _ = fs::remove_dir_all(&root);
 }

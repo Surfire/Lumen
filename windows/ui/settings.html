@@ -648,11 +648,21 @@
             <article id="settings-sec-index-status" class="card">
               <details id="mft-disclosure" class="disclosure">
                 <summary class="summary-with-help">
-                  <span data-i18n-zh="诊断：NTFS 变更日志与卷访问状态" data-i18n-en="Diagnostics: NTFS Journal &amp; Volume Access">诊断：NTFS 变更日志与卷访问状态</span>
+                  <span data-i18n-zh="诊断：NTFS MFT 首建加速与卷访问状态" data-i18n-en="Diagnostics: NTFS MFT Acceleration &amp; Volume Access">诊断：NTFS MFT 首建加速与卷访问状态</span>
                   <button type="button" class="help-btn" data-help-id="help.mft_acceleration" aria-label="说明">?</button>
                 </summary>
                 <div class="disclosure-body">
-                  <p class="note" data-i18n-zh="只读显示各固定 NTFS 驱动器的变更日志（USN Journal）与卷句柄访问能力；Lumen 默认以普通用户权限运行，绝不弹出 UAC 提权。" data-i18n-en="Read-only diagnostics for fixed NTFS drive USN journal and volume handle access. Lumen runs in standard user mode with zero UAC prompts.">只读显示各固定 NTFS 驱动器的变更日志（USN Journal）与卷句柄访问能力；Lumen 默认以普通用户权限运行，绝不弹出 UAC 提权。</p>
+                  <div class="row-between">
+                    <div>
+                      <div class="row-title" data-i18n-zh="启用 NTFS MFT 首建加速（免 UAC，自动回退）" data-i18n-en="Enable NTFS MFT Initial Index Acceleration (No UAC, Auto Fallback)">启用 NTFS MFT 首建加速（免 UAC，自动回退）</div>
+                      <div class="row-sub" data-i18n-zh="仅在下次建库或重建索引时按卷生效；普通权限无法直接读取 MFT 时自动无缝回退常规扫描 + USN 增量检查点。" data-i18n-en="Takes effect per volume on the next initial build or reindex. Automatically falls back to Standard scan + USN checkpoint whenever standard user privileges cannot enumerate MFT.">仅在下次建库或重建索引时按卷生效；普通权限无法直接读取 MFT 时自动无缝回退常规扫描 + USN 增量检查点。</div>
+                    </div>
+                    <label class="switch">
+                      <input id="mft-acceleration-toggle" type="checkbox" checked />
+                      <span class="switch-slider"></span>
+                    </label>
+                  </div>
+                  <p class="note" data-i18n-zh="独立检测各固定 NTFS 驱动器的 MFT 枚举能力与 USN 变更日志可读状态，绝不弹出 UAC 提权或修改日志配置。" data-i18n-en="Independently probes MFT enumeration access and USN journal readability per fixed NTFS drive with zero UAC prompts or journal modifications.">独立检测各固定 NTFS 驱动器的 MFT 枚举能力与 USN 变更日志可读状态，绝不弹出 UAC 提权或修改日志配置。</p>
                   <div id="mft-volumes-list" class="well list-stack"></div>
                 </div>
               </details>

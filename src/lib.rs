@@ -60,7 +60,11 @@ pub use image_search::{
     ImageCoverage, ImageSearchSession, MODEL_ID as IMAGE_MODEL_ID, coverage as image_coverage,
     image_batch, image_scope, image_status,
 };
-pub use index::{backfill_cjk_bigrams_batch, scan, scan_with_control, scan_with_progress};
+pub use index::{
+    MftCandidateEntry, MftEnumOutcome, MftEnumSummary, MftVolumeProvider, MftVolumeRequest,
+    VolumeInitialScanTelemetry, WindowsInitialIndexPolicy, backfill_cjk_bigrams_batch,
+    index_is_complete, scan, scan_with_control, scan_with_policy, scan_with_progress,
+};
 pub use local_openai::{
     LocalOpenAiConfig, LocalOpenAiWorker, ValidatedEndpoint, validate_local_http_url,
     validate_local_http_url_syntax, validate_loopback_url,
@@ -88,7 +92,7 @@ pub use semantic::{
 };
 pub use watch::{
     WatchEvent, WatchStop, watch, watch_with_control, watch_with_launch_progress,
-    watch_with_progress, watch_with_stop,
+    watch_with_policy, watch_with_progress, watch_with_stop,
 };
 
 use anyhow::{Context, Result, bail};

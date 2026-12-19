@@ -345,6 +345,8 @@ impl HostCore {
             core.settings_mut().onboarding_completed = true;
         }
         core.sync_engine_embedding_config();
+        core.engine
+            .set_mft_enabled(core.settings.mft_acceleration_enabled);
         core.refresh_results();
         core
     }
@@ -1697,6 +1699,12 @@ impl HostCore {
                 .cached_mft_volumes
                 .iter()
                 .map(mft_volume_to_view)
+                .collect(),
+            telemetry: self
+                .engine
+                .volume_telemetry()
+                .iter()
+                .map(volume_telemetry_to_view)
                 .collect(),
         };
 

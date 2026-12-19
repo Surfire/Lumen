@@ -5567,16 +5567,16 @@ mod tests {
             fs::read_dir(&secret_dir).is_err()
         };
 
+        #[cfg(unix)]
         struct RestorePerm(PathBuf);
+        #[cfg(unix)]
         impl Drop for RestorePerm {
             fn drop(&mut self) {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
-                }
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
             }
         }
+        #[cfg(unix)]
         let _restore = RestorePerm(secret_dir.clone());
 
         let db = dir.0.join("mft.sqlite");

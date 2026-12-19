@@ -78,7 +78,7 @@ impl ShellRuntime {
                 let _com = ComStaGuard::enter().ok();
                 enum NextProbe {
                     QuickLook(QuickLookProbeJob),
-                    Show(ShowProbeJob),
+                    Show(Box<ShowProbeJob>),
                 }
                 loop {
                     let next = {
@@ -95,7 +95,7 @@ impl ShellRuntime {
                                 break NextProbe::QuickLook(ql);
                             }
                             if let Some(show) = guard.show.take() {
-                                break NextProbe::Show(show);
+                                break NextProbe::Show(Box::new(show));
                             }
                             guard = match cvar.wait(guard) {
                                 Ok(g) => g,
@@ -122,7 +122,7 @@ impl ShellRuntime {
                             }
                             continue;
                         }
-                        NextProbe::Show(show) => show,
+                        NextProbe::Show(show) => *show,
                     };
                     match job {
                         ShowProbeJob::PassiveShow {

@@ -668,6 +668,57 @@ class WindowsHarnessTests(unittest.TestCase):
         self.assertTrue(hit_cjk)
         self.assertEqual(top_lines[0], "财 务 报 告 · 5019 ． t")
 
+        # ASCII hyphen spacing introduced by WinRT OCR ("KernelTraceDump- 1104.txt") matches cleanly.
+        ascii_spaced = [
+            {"text": "KernelTraceDump- 1104.txt", "bbox": [0.08, 0.14, 0.45, 0.03]},
+        ]
+        hit_ascii, _ = match_expected_in_top5(
+            ascii_spaced,
+            expected_filename="KernelTraceDump-1104.txt",
+            query="KernelTraceDump 1104",
+            top_k=10,
+            strip_input_echo=False,
+        )
+        self.assertTrue(hit_ascii)
+
+        # Flow Launcher / PowerToys web-search / URL fallback rows must NEVER count as file hits.
+        web_fallback = [
+            {"text": "bench-0400081-alpha.pdf", "bbox": [0.10, 0.30, 0.45, 0.04]},
+            {"text": "搜索 Google", "bbox": [0.10, 0.34, 0.30, 0.03]},
+            {"text": "bench-0400081-alpha.pdf", "bbox": [0.10, 0.42, 0.45, 0.04]},
+            {"text": "打开链接:bench-0400081-alpha.pdf", "bbox": [0.10, 0.46, 0.55, 0.03]},
+        ]
+        hit_web, _ = match_expected_in_top5(
+            web_fallback,
+            expected_filename="bench-0400081-alpha.pdf",
+            query="bench-0400081-alpha.pdf",
+            top_k=10,
+            strip_input_echo=False,
+        )
+        self.assertFalse(hit_web)
+
+        # PowerToys Run URI plugin ("https://<query>/") fallback must NEVER count as a file hit.
+        uri_fallback = [
+            {"text": "https://bench-0401244-alpha.log/ https://bench-0401244-alpha.log/", "bbox": [0.10, 0.30, 0.70, 0.04]},
+            {"text": "h ps ： / / 系 统 性 能 压 测 记 录 · 3090 /", "bbox": [0.10, 0.36, 0.70, 0.04]},
+        ]
+        hit_uri, _ = match_expected_in_top5(
+            uri_fallback,
+            expected_filename="bench-0401244-alpha.log",
+            query="bench-0401244-alpha.log",
+            top_k=10,
+            strip_input_echo=False,
+        )
+        self.assertFalse(hit_uri)
+        hit_uri_cjk, _ = match_expected_in_top5(
+            uri_fallback,
+            expected_filename="系统性能压测记录-3090.txt",
+            query="系统性能压测记录-3090",
+            top_k=10,
+            strip_input_echo=False,
+        )
+        self.assertFalse(hit_uri_cjk)
+
 
 if __name__ == "__main__":
     unittest.main()

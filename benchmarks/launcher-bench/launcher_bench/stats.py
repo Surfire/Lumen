@@ -56,8 +56,54 @@ def _normalize_ocr_match_text(text: str) -> str:
     out = re.sub(r"([\u4e00-\u9fff])\s*-\s*([0-9a-zA-Z])", r"\1-\2", out)
     out = re.sub(r"([\u4e00-\u9fff])\s+([0-9a-zA-Z])", r"\1\2", out)
     out = re.sub(r"([\u4e00-\u9fff])一([0-9])", r"\1-\2", out)
+    out = re.sub(r"\s*-\s*", "-", out)
     out = re.sub(r"\s*\.\s*", ".", out)
     return out
+
+
+_WEB_FALLBACK_MARKERS = (
+    "搜索 google",
+    "search google",
+    "搜索 bing",
+    "search bing",
+    "打开链接",
+    "open link",
+    "search the web",
+    "search with",
+    "在默认浏览器中打开",
+    "在 microsoft edge 中搜索",
+    "搜索 web",
+    "open in default browser",
+)
+
+
+def _is_web_fallback_row(line_text: str, next_line_text: str = "") -> bool:
+    """Return True if a result line or its subtitle represents a web-search/URL fallback."""
+    cur_low = line_text.lower()
+    nxt_low = next_line_text.lower()
+    if "launcherbenchcorpus" in cur_low or "shard-" in cur_low or "launcherbenchcorpus" in nxt_low or "shard-" in nxt_low:
+        return False
+    cur_compact = re.sub(r"\s+", "", cur_low).replace("：", ":").replace("／", "/")
+    nxt_compact = re.sub(r"\s+", "", nxt_low).replace("：", ":").replace("／", "/")
+    if any(prefix in cur_compact for prefix in ("http://", "https://", "hps://", "htps://")):
+        return True
+    fallback_compact = (
+        "在microsoftedge中",
+        "microsoftedgeweb",
+        "在默认浏览器中",
+        "搜索google",
+        "searchgoogle",
+        "搜索bing",
+        "searchbing",
+        "搜索web",
+        "打开链接",
+        "openlink",
+    )
+    if any(marker in cur_compact or marker in nxt_compact for marker in fallback_compact):
+        return True
+    return any(marker in cur_low for marker in _WEB_FALLBACK_MARKERS) or any(
+        marker in nxt_low for marker in _WEB_FALLBACK_MARKERS
+    )
 
 
 def match_expected_in_top5(
@@ -111,7 +157,10 @@ def match_expected_in_top5(
     stem_low = Path(expected_filename).stem.lower()
     expected_norm = _normalize_ocr_match_text(expected_low)
     stem_norm = _normalize_ocr_match_text(stem_low)
-    for line in top_texts:
+    for idx, line in enumerate(top_texts):
+        next_line = top_texts[idx + 1] if idx + 1 < len(top_texts) else ""
+        if _is_web_fallback_row(line, next_line):
+            continue
         low = line.lower()
         norm = _normalize_ocr_match_text(line)
         if expected_low in low or (stem_low and stem_low in low):

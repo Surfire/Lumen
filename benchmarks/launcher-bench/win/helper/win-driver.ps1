@@ -2,7 +2,7 @@
 # Actions: preflight | sample-processes | record-and-drive
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet("preflight", "sample-processes", "record-and-drive")]
+    [ValidateSet("preflight", "sample-processes", "record-and-drive", "reocr")]
     [string]$Action,
 
     [string]$QueriesPath = "",
@@ -144,13 +144,13 @@ function Test-OcrLinesContainStem {
     )
     if (-not $Lines -or -not $ExpectedFilename) { return $false }
     $stem = [System.IO.Path]::GetFileNameWithoutExtension($ExpectedFilename).ToLowerInvariant()
-    $stemNorm = ($stem -replace '[\s·–—一]+', '-') -replace '．', '.'
+    $stemNorm = ($stem -replace '[\s\u00b7\u2013\u2014\u4e00]+', '-') -replace '\uff0e', '.'
     foreach ($item in $Lines) {
         $t = ([string]$item.text).Trim().ToLowerInvariant()
         if (-not $t) { continue }
-        $tn = ($t -replace '．', '.' -replace '[·–—]', '-')
+        $tn = ($t -replace '\uff0e', '.' -replace '[\u00b7\u2013\u2014]', '-')
         $tn = $tn -replace '(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])', ''
-        $tn = $tn -replace '(?<=[\u4e00-\u9fff])一(?=[0-9])', '-'
+        $tn = $tn -replace '(?<=[\u4e00-\u9fff])\u4e00(?=[0-9])', '-'
         if ($t.Contains($stem) -or $tn.Contains($stemNorm)) {
             return $true
         }
@@ -193,15 +193,17 @@ function Invoke-WinRtOcrOnPng {
                     $leftX = 0.0
                     $rightX = 1.0
                     $boxH = 0.05
-                    if ($ln.Words.Count -gt 0 -and $ch -gt 0) {
+                    $words = @($ln.Words)
+                    if ($words.Count -gt 0 -and $ch -gt 0) {
                         $cw = [double]$softBmp.PixelWidth
-                        $topY = [math]::Round(($ln.Words[0].BoundingRect.Y / $ch), 4)
+                        $firstW = $words[0]
+                        $lastW = $words[$words.Count - 1]
+                        $topY = [math]::Round(([double]$firstW.BoundingRect.Y / $ch), 4)
                         if ($cw -gt 0) {
-                            $leftX = [math]::Round(($ln.Words[0].BoundingRect.X / $cw), 4)
-                            $lastW = $ln.Words[$ln.Words.Count - 1]
-                            $rightX = [math]::Round((($lastW.BoundingRect.X + $lastW.BoundingRect.Width) / $cw), 4)
+                            $leftX = [math]::Round(([double]$firstW.BoundingRect.X / $cw), 4)
+                            $rightX = [math]::Round((([double]$lastW.BoundingRect.X + [double]$lastW.BoundingRect.Width) / $cw), 4)
                         }
-                        $boxH = [math]::Round(($ln.Words[0].BoundingRect.Height / $ch), 4)
+                        $boxH = [math]::Round(([double]$firstW.BoundingRect.Height / $ch), 4)
                     }
                     $LinesRef.Value += [ordered]@{
                         text = $txt
@@ -449,6 +451,61 @@ if ($Action -eq "record-and-drive") {
         dismiss_mode = $DismissMode
         events = $eventsOutList
     }
+    [System.IO.File]::WriteAllText($EventsOut, ($eventsDoc | ConvertTo-Json -Depth 10), $utf8NoBom)
+    exit 0
+}
+
+if ($Action -eq "reocr") {
+    if (-not $FramesDir -or -not $EventsOut) {
+        throw "reocr requires -FramesDir and -EventsOut"
+    }
+    Load-WinHelper
+    $ocrEngines = Initialize-WinRtOcrEngines
+    $eventsDoc = [System.IO.File]::ReadAllText($EventsOut, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+    $metaPath = Join-Path $FramesDir "frames_meta.json"
+    $metaDoc = [System.IO.File]::ReadAllText($metaPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+    $framesByTrial = @{}
+    foreach ($fr in $metaDoc.frames) {
+        $tid = [int]$fr.trial_index
+        if (-not $framesByTrial.ContainsKey($tid)) { $framesByTrial[$tid] = @() }
+        $framesByTrial[$tid] += $fr
+    }
+    $updatedEvents = @()
+    foreach ($ev in $eventsDoc.events) {
+        $tid = [int]$ev.trial_index
+        $postObs = @()
+        if ($framesByTrial.ContainsKey($tid)) {
+            foreach ($fr in $framesByTrial[$tid]) {
+                if ($fr.phase -eq "results" -and $fr.crop_png) {
+                    $pngPath = Join-Path $FramesDir $fr.crop_png
+                    $ocrLines = Invoke-WinRtOcrOnPng -PngPath $pngPath -Engines $ocrEngines -ExpectedFilename ([string]$ev.expected_filename)
+                    $fr.ocr_lines = $ocrLines
+                    $postObs += [ordered]@{
+                        t_ms = $fr.pts_ms
+                        source = "winrt_ocr"
+                        ocr_lines = $ocrLines
+                    }
+                }
+            }
+        }
+        $updatedEvents += [ordered]@{
+            trial_index = $ev.trial_index
+            round = $ev.round
+            query_id = $ev.query_id
+            category = $ev.category
+            query = $ev.query
+            expected_filename = $ev.expected_filename
+            capability_check = $ev.capability_check
+            t0_hotkey_ms = $ev.t0_hotkey_ms
+            t1_wake_ms = $ev.t1_wake_ms
+            t2_last_key_ms = $ev.t2_last_key_ms
+            t_dismiss_ms = $ev.t_dismiss_ms
+            post_t2_observations = $postObs
+        }
+    }
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $eventsDoc.events = $updatedEvents
+    [System.IO.File]::WriteAllText($metaPath, ($metaDoc | ConvertTo-Json -Depth 8), $utf8NoBom)
     [System.IO.File]::WriteAllText($EventsOut, ($eventsDoc | ConvertTo-Json -Depth 10), $utf8NoBom)
     exit 0
 }

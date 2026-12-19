@@ -1936,6 +1936,70 @@ final class Launcher: ObservableObject {
         modelCheck = nil
     }
 
+    /// Stops any active built-in Gemma helper processes and semantic/image workers before deleting model files.
+    func stopBuiltInGemmaForUninstall(includeText: Bool, includeImage: Bool) async {
+        if includeImage {
+            await engine.closeImagesAndWait()
+        }
+        var processesToWait: [Process] = []
+        if includeText {
+            modelCheckGeneration &+= 1
+            if let check = modelCheck {
+                modelCheck = nil
+                processesToWait.append(check)
+            }
+            if let inspection = modelInspection {
+                modelInspection = nil
+                processesToWait.append(inspection)
+            }
+            let isEmbeddingWriter = indexWork == .embeddings
+                || embeddingState == .running
+                || embeddingState == .pausing
+            if textEmbeddingBackend.mode == .builtin && isEmbeddingWriter {
+                embeddingStreamGeneration &+= 1
+                if let activeWriter = writer {
+                    writer = nil
+                    processesToWait.append(activeWriter)
+                }
+                if indexWork == .embeddings { indexStatus.set(\.indexWork, to: nil) }
+                indexStatus.set(\.embeddingState, to: .idle)
+                indexStatus.set(\.embeddingBatch, to: nil)
+                indexStatus.set(\.embeddingNotice, to: nil)
+            }
+        }
+        for proc in processesToWait {
+            await LauncherEngine.terminateAndWait(proc)
+        }
+        // Always close semantic lane/connection because even in localOpenAI mode semantic-serve
+        // may hold a built-in Gemma image projector worker.
+        await engine.closeSemanticAndWait()
+    }
+
+    /// Updates local model toggles, state, and visible related hits immediately after uninstall completes.
+    func handleBuiltInGemmaUninstalled(removedText: Bool, removedImage: Bool) {
+        if removedText {
+            if textEmbeddingBackend.mode == .builtin {
+                defaults?.set(false, forKey: "gemmaIndexingEnabled")
+                indexStatus.set(\.localModelState, to: .unavailable(.assets))
+                indexStatus.set(\.embeddingState, to: .idle)
+                indexStatus.set(\.embeddingBatch, to: nil)
+                indexStatus.set(\.embeddingNotice, to: nil)
+                automaticBuildAttempted = false
+                cancelRelatedExcerpts()
+                if !isImageSearch && hits.contains(where: \.isRelatedHit) {
+                    publishWithRelated([])
+                }
+            } else if !isImageSearch && hits.contains(where: \.isImageMatch) {
+                publishWithRelated(hits.filter { !$0.isImageMatch })
+            }
+        } else if removedImage {
+            if !isImageSearch && hits.contains(where: \.isImageMatch) {
+                publishWithRelated(hits.filter { !$0.isImageMatch })
+            }
+        }
+        refreshCoverage()
+    }
+
     private func recordModelFailure(_ diagnostic: String) {
         if let issue = LocalModelProblem.classify(diagnostic) {
             engine.closeSemantic()

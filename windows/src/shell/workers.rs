@@ -8,7 +8,8 @@ use crate::gemma_runtime::{
     GEMMA_MODEL_FILENAME, GEMMA_MODEL_SHA256, GEMMA_MODEL_SIZE, GEMMA_PROJECTOR_FILENAME,
     GEMMA_PROJECTOR_SHA256, GEMMA_PROJECTOR_SIZE, GemmaMirror, download_verified_file,
     import_offline_gemma_asset, install_verified_runtime_archive, model_download_url,
-    projector_download_url, runtime_archive_spec, verify_file_size_and_sha256,
+    projector_download_url, runtime_archive_spec, uninstall_gemma_assets,
+    verify_file_size_and_sha256,
 };
 use crate::preview::hydrate_cloud_placeholder;
 use crate::scripts::execute_script_with_selected_paths;
@@ -1422,6 +1423,26 @@ impl ShellRuntime {
                     result: res.map_err(|e| e.to_string()),
                     cancelled,
                 });
+                post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
+            });
+    }
+
+    pub(super) fn spawn_delete_gemma_assets(
+        &self,
+        target: GemmaUninstallTarget,
+        gemma_home: PathBuf,
+    ) {
+        let hwnd_raw = self.hwnd.get();
+        let tx = self.aux_tx.clone();
+        let engine = self.core.borrow().engine().clone();
+        let _ = std::thread::Builder::new()
+            .name("lumen-win-gemma-del".to_string())
+            .spawn(move || {
+                let guard = engine.begin_gemma_uninstall();
+                let result = uninstall_gemma_assets(&gemma_home, target).map_err(|e| e.to_string());
+                drop(guard);
+                let _ = engine.refresh_cached_status();
+                let _ = tx.send(AuxHostEvent::GemmaAssetsDeleted { target, result });
                 post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
             });
     }

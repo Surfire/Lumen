@@ -124,6 +124,8 @@ struct TextEmbeddingEngineCard: View {
     @ObservedObject var assets: GemmaAssetManager
     @Binding var showAdvanced: Bool
     let onGemmaInstalled: (GemmaComponent) -> Void
+    var onPrepareGemmaUninstall: (@MainActor (Bool, Bool) async -> Void)? = nil
+    var onGemmaUninstalled: (GemmaUninstallResult) -> Void = { _ in }
 
     @State private var draft = TextEmbeddingBackendConfig()
     @State private var discoveredModels: [String] = []
@@ -185,7 +187,9 @@ struct TextEmbeddingEngineCard: View {
                 assets: assets,
                 scope: .textOnly,
                 showAdvancedDisclosure: false,
-                installed: onGemmaInstalled
+                installed: onGemmaInstalled,
+                prepareUninstall: onPrepareGemmaUninstall,
+                uninstalled: onGemmaUninstalled
             )
 
             DisclosureGroup(model.tr("gemma.advanced_title"), isExpanded: $showAdvanced) {

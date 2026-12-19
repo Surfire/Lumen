@@ -35,8 +35,8 @@ use crate::currency::CurrencyRateStore;
 use crate::engine::{EmbeddingRuntimeConfig, EngineHandle};
 use crate::frecency::FrecencyStore;
 use crate::gemma_runtime::{
-    GemmaHomeStatus, HardwareCapability, OfflineGemmaImportKind, Sha256,
-    detect_hardware_capability, inspect_gemma_home,
+    GemmaHomeStatus, GemmaUninstallReport, GemmaUninstallTarget, HardwareCapability,
+    OfflineGemmaImportKind, Sha256, detect_hardware_capability, inspect_gemma_home,
 };
 use crate::hotkey::{HotKeyConfig, HotKeyStatus};
 use crate::icons::FileIconCache;
@@ -353,6 +353,10 @@ pub enum HostEffect {
         include_projector: bool,
         mirror: String,
         cancel: Arc<AtomicBool>,
+    },
+    DeleteGemmaAssets {
+        target: GemmaUninstallTarget,
+        gemma_home: PathBuf,
     },
     TriggerGemmaIndex,
     WarmGemmaSession,

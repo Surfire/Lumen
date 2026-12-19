@@ -2581,6 +2581,52 @@ impl HostCore {
         effects
     }
 
+    /// Processes background Gemma asset uninstall completion on the host state machine.
+    pub fn handle_gemma_assets_deleted(
+        &mut self,
+        _target: GemmaUninstallTarget,
+        result: Result<GemmaUninstallReport, String>,
+    ) -> Vec<HostEffect> {
+        self.gemma_uninstalling = false;
+        self.refresh_gemma_cache();
+        let mut effects = Vec::new();
+        match result {
+            Ok(report) => {
+                let has_model = self.cached_gemma_home.as_ref().is_some_and(|h| h.has_model);
+                if !has_model
+                    && crate::settings::normalize_embedding_backend(
+                        &self.settings.embedding_backend,
+                    ) != "local_openai"
+                    && self.settings.gemma_semantic_enabled
+                {
+                    self.settings_mut().gemma_semantic_enabled = false;
+                    self.sync_engine_embedding_config();
+                    effects.extend(self.persist_settings());
+                }
+                let size_label = format_gemma_bytes(report.reclaimed_bytes);
+                let msg = crate::i18n::t_fmt(
+                    self.locale(),
+                    "gemma.uninstall_success",
+                    &[("size", &size_label)],
+                );
+                self.gemma_status_msg = Some(msg.clone());
+                self.push_settings_snapshot_into(&mut effects);
+                effects.push(HostEffect::RefreshSettingsProbes);
+                effects.push(toast_info(msg));
+            }
+            Err(err) => {
+                self.record_diagnostic("ERROR", "gemma-assets", format!("uninstall failed: {err}"));
+                let msg =
+                    crate::i18n::t_fmt(self.locale(), "gemma.uninstall_failed", &[("error", &err)]);
+                self.gemma_status_msg = Some(msg.clone());
+                self.push_settings_snapshot_into(&mut effects);
+                effects.push(HostEffect::RefreshSettingsProbes);
+                effects.push(toast_error(msg));
+            }
+        }
+        effects
+    }
+
     /// Processes background Gemma semantic/image batch indexing completion.
     pub fn handle_gemma_index_finished(
         &mut self,
@@ -2842,6 +2888,22 @@ impl HostCore {
 
 /// Reads at most the trailing `max_bytes` of a local non-symlink/non-reparse file without
 /// triggering cloud-placeholder hydration.
+fn format_gemma_bytes(bytes: u64) -> String {
+    const KB: f64 = 1000.0;
+    const MB: f64 = 1000.0 * 1000.0;
+    const GB: f64 = 1000.0 * 1000.0 * 1000.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.0} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 fn read_safe_tail(path: &Path, max_bytes: usize) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
 

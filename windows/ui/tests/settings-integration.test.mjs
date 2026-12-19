@@ -1684,3 +1684,133 @@ test("settings.js filters external fixed drives out of primary quick-add pills a
     "external fixed drive must show guidance pointing to External Volumes card"
   );
 });
+
+test("settings.js shows installed local models, handles cascade uninstall confirmation, and resets UI state", () => {
+  const { settings, postedMessages, sendHost } = bootRealSettingsApp();
+  settings.setActiveTab("ai", false);
+  postedMessages.length = 0;
+
+  // 1. Uninstalled state: installed models well and delete confirmation stay hidden.
+  sendHost({
+    type: "settings_snapshot",
+    ...makeBaseSnapshot({
+      locale: "en",
+      gemma_semantic_enabled: false,
+      gemma_status: {
+        has_model: false,
+        has_projector: false,
+        has_runtime: false,
+        model_size_bytes: 0,
+        projector_size_bytes: 0,
+        runtime_size_bytes: 0,
+        downloading: false,
+        uninstalling: false,
+        indexing: false,
+      },
+    }),
+  });
+  assert.equal(settings.dom.gemmaInstalledWell.hidden, true);
+  assert.equal(settings.dom.gemmaDeleteConfirm.hidden, true);
+  assert.equal(settings.dom.gemmaDownloadBtn.hidden, false);
+
+  // 2. Both models installed: rows and sizes render cleanly.
+  sendHost({
+    type: "settings_snapshot",
+    ...makeBaseSnapshot({
+      locale: "en",
+      gemma_semantic_enabled: true,
+      gemma_status: {
+        has_model: true,
+        has_projector: true,
+        has_runtime: true,
+        model_size_bytes: 309855456,
+        projector_size_bytes: 554821056,
+        runtime_size_bytes: 33377746,
+        downloading: false,
+        uninstalling: false,
+        indexing: false,
+      },
+    }),
+  });
+  assert.equal(settings.dom.gemmaInstalledWell.hidden, false);
+  assert.equal(settings.dom.gemmaInstalledTextRow.hidden, false);
+  assert.equal(settings.dom.gemmaInstalledImageRow.hidden, false);
+  assert.equal(settings.dom.gemmaInstalledDivider.hidden, false);
+  assert.equal(settings.dom.gemmaInstalledRuntimeRow.hidden, true);
+  assert.equal(settings.dom.gemmaDownloadBtn.hidden, true);
+
+  // 3. Clicking Text Uninstall opens cascade warning showing combined disk space; Cancel posts nothing.
+  settings.dom.gemmaDeleteTextBtn.click();
+  assert.equal(settings.dom.gemmaDeleteConfirm.hidden, false);
+  assert.ok(
+    settings.dom.gemmaDeleteConfirmText.textContent.includes("898 MB"),
+    `expected combined reclaim size in confirmation text, got: ${settings.dom.gemmaDeleteConfirmText.textContent}`
+  );
+  settings.dom.gemmaDeleteCancelBtn.click();
+  assert.equal(settings.dom.gemmaDeleteConfirm.hidden, true);
+  assert.equal(postedMessages.length, 0);
+
+  // 4. Confirming Text Uninstall posts { type: "delete_gemma_assets", target: "text" }.
+  settings.dom.gemmaDeleteTextBtn.click();
+  settings.dom.gemmaDeleteConfirmBtn.click();
+  assert.equal(settings.dom.gemmaDeleteConfirm.hidden, true);
+  assert.deepEqual(postedMessages.at(-1), { type: "delete_gemma_assets", target: "text" });
+
+  // 5. Image Uninstall shows image-only size and posts target: "image".
+  settings.dom.gemmaDeleteImageBtn.click();
+  assert.equal(settings.dom.gemmaDeleteConfirm.hidden, false);
+  assert.ok(
+    settings.dom.gemmaDeleteConfirmText.textContent.includes("555 MB"),
+    `expected image reclaim size in confirmation text, got: ${settings.dom.gemmaDeleteConfirmText.textContent}`
+  );
+  settings.dom.gemmaDeleteConfirmBtn.click();
+  assert.deepEqual(postedMessages.at(-1), { type: "delete_gemma_assets", target: "image" });
+
+  // 6. Uninstalling state disables controls and shows progress banner.
+  sendHost({
+    type: "settings_snapshot",
+    ...makeBaseSnapshot({
+      locale: "en",
+      gemma_semantic_enabled: true,
+      gemma_status: {
+        has_model: true,
+        has_projector: true,
+        has_runtime: true,
+        model_size_bytes: 309855456,
+        projector_size_bytes: 554821056,
+        runtime_size_bytes: 33377746,
+        downloading: false,
+        uninstalling: true,
+        indexing: false,
+      },
+    }),
+  });
+  assert.equal(settings.dom.gemmaDeleteTextBtn.disabled, true);
+  assert.equal(settings.dom.gemmaDeleteImageBtn.disabled, true);
+  assert.equal(settings.dom.gemmaSemanticToggle.disabled, true);
+  assert.equal(settings.dom.gemmaProgressWrap.hidden, false);
+
+  // 7. After deletion completes, installed well hides and Download & Configure returns.
+  sendHost({
+    type: "settings_snapshot",
+    ...makeBaseSnapshot({
+      locale: "en",
+      gemma_semantic_enabled: false,
+      gemma_status: {
+        has_model: false,
+        has_projector: false,
+        has_runtime: false,
+        model_size_bytes: 0,
+        projector_size_bytes: 0,
+        runtime_size_bytes: 0,
+        downloading: false,
+        uninstalling: false,
+        indexing: false,
+      },
+    }),
+  });
+  assert.equal(settings.dom.gemmaInstalledWell.hidden, true);
+  assert.equal(settings.dom.gemmaDownloadBtn.hidden, false);
+  assert.equal(settings.dom.gemmaSemanticToggle.checked, false);
+  assert.equal(settings.dom.gemmaSemanticToggle.disabled, false);
+});

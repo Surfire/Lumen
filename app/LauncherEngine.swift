@@ -821,6 +821,16 @@ final class LauncherEngine {
         imageConnection = nil
     }
 
+    func closeImagesAndWait() async {
+        let lane = imageLane
+        let conn = imageConnection
+        imageLane = nil
+        imageLaneProjector = nil
+        imageConnection = nil
+        await lane?.stopAndWait()
+        await conn?.stopAndWait()
+    }
+
     func discardQueuedImages() {
         imageLane?.discardQueued()
         imageConnection?.discardQueued()
@@ -1176,6 +1186,34 @@ final class LauncherEngine {
         semanticLane = nil
         semanticConnection?.stop()
         semanticConnection = nil
+    }
+
+    func closeSemanticAndWait() async {
+        let lane = semanticLane
+        let conn = semanticConnection
+        semanticLane = nil
+        semanticConnection = nil
+        await lane?.stopAndWait()
+        await conn?.stopAndWait()
+    }
+
+    /// Terminates `process` and waits off the main actor until it exits (escalating to SIGKILL after `timeout`).
+    nonisolated static func terminateAndWait(_ process: Process, timeout: TimeInterval = 3.0) async {
+        guard process.isRunning else { return }
+        process.terminate()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let deadline = Date().addingTimeInterval(timeout)
+                while process.isRunning && Date() < deadline {
+                    Thread.sleep(forTimeInterval: 0.015)
+                }
+                if process.isRunning {
+                    _ = kill(process.processIdentifier, SIGKILL)
+                    process.waitUntilExit()
+                }
+                continuation.resume()
+            }
+        }
     }
 
     private func closeSubprocesses() {
@@ -1953,6 +1991,21 @@ final class CoreSemanticLane {
         worker.queue.async { [worker] in worker.close() }
     }
 
+    func stopAndWait() async {
+        idleWorkItem?.cancel()
+        idleWorkItem = nil
+        generation &+= 1
+        active = nil
+        queued.removeAll()
+        let worker = self.worker
+        await withCheckedContinuation { continuation in
+            worker.queue.async {
+                worker.close()
+                continuation.resume()
+            }
+        }
+    }
+
     private func sendNext() {
         guard !isBusy, !queued.isEmpty else { return }
         idleWorkItem?.cancel()
@@ -2095,6 +2148,19 @@ private final class SearchConnection {
         if process.isRunning { process.terminate() }
         let input = stdin.fileHandleForWriting
         inputQueue.async { try? input.close() }
+    }
+
+    func stopAndWait() async {
+        if !stopped {
+            stopped = true
+            deadline?.cancel()
+            deadline = nil
+            active = nil
+            queued.removeAll()
+            let input = stdin.fileHandleForWriting
+            inputQueue.async { try? input.close() }
+        }
+        await LauncherEngine.terminateAndWait(process)
     }
 
     private func sendNext() {

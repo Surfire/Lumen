@@ -253,6 +253,10 @@ pub(super) enum AuxHostEvent {
         result: Result<(), String>,
         cancelled: bool,
     },
+    GemmaAssetsDeleted {
+        target: GemmaUninstallTarget,
+        result: Result<GemmaUninstallReport, String>,
+    },
     GemmaIndexFinished {
         result: Result<(usize, usize), String>,
     },
@@ -2690,6 +2694,13 @@ impl ShellRuntime {
                         .handle_gemma_download_finished(result, cancelled);
                     self.execute_effects(effects);
                 }
+                AuxHostEvent::GemmaAssetsDeleted { target, result } => {
+                    let effects = self
+                        .core
+                        .borrow_mut()
+                        .handle_gemma_assets_deleted(target, result);
+                    self.execute_effects(effects);
+                }
                 AuxHostEvent::GemmaIndexFinished { result } => {
                     let effects = self.core.borrow_mut().handle_gemma_index_finished(result);
                     self.execute_effects(effects);
@@ -3357,6 +3368,9 @@ impl ShellRuntime {
                     cancel,
                 } => {
                     self.spawn_gemma_download(include_projector, &mirror, cancel);
+                }
+                HostEffect::DeleteGemmaAssets { target, gemma_home } => {
+                    self.spawn_delete_gemma_assets(target, gemma_home);
                 }
                 HostEffect::TriggerGemmaIndex => {
                     self.spawn_gemma_index();

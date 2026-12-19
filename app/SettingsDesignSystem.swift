@@ -346,6 +346,32 @@ struct LumenSecondaryButtonStyle: ButtonStyle {
     }
 }
 
+struct LumenDestructiveButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(LumenTheme.red.opacity(isEnabled ? 1.0 : 0.45))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: LumenTheme.cornerMD, style: .continuous)
+                    .fill(LumenTheme.red.opacity(configuration.isPressed ? 0.22 : 0.12))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: LumenTheme.cornerMD, style: .continuous)
+                    .strokeBorder(
+                        LumenTheme.red.opacity(contrast == .increased ? 0.55 : 0.28),
+                        lineWidth: contrast == .increased ? 1 : 0.75
+                    )
+                    .allowsHitTesting(false)
+            )
+            .contentShape(Rectangle())
+    }
+}
+
 /// Accessible warm-amber focus ring for `.plain` inputs and custom keyboard-focusable controls.
 struct LumenFocusRingModifier: ViewModifier {
     let isFocused: Bool

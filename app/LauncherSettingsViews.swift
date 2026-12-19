@@ -225,6 +225,7 @@ struct LauncherSettings: View {
     let clipboard: ClipboardManager
     @ObservedObject var windowManagement: WindowManagement
     @ObservedObject var scriptCatalog: LauncherScriptCatalog
+    @ObservedObject var gemmaAssets: GemmaAssetManager = .shared
     let updates: UpdateSettings?
     let chooseScriptsFolder: () -> Void
     let chooseImageFolder: () -> Void
@@ -1506,18 +1507,33 @@ struct LauncherSettings: View {
     // MARK: - AI & Models (.translation)
 
     @ViewBuilder private var aiAndModels: some View {
+        let prepareUninstall: @MainActor (Bool, Bool) async -> Void = { removeText, removeImage in
+            if removeImage {
+                await images.stopAndWait()
+            }
+            await model.stopBuiltInGemmaForUninstall(includeText: removeText, includeImage: removeImage)
+        }
+        let handleUninstalled: (GemmaUninstallResult) -> Void = { result in
+            if result.removedImage || result.removedText {
+                images.handleProjectorUninstalled()
+            }
+            model.handleBuiltInGemmaUninstalled(removedText: result.removedText, removedImage: result.removedImage)
+        }
         TextEmbeddingEngineCard(
             model: model,
-            assets: GemmaAssetManager.shared,
-            showAdvanced: $localEmbeddingAdvancedExpanded
-        ) { _ in
-            model.verifyLocalModel()
-            images.adoptInstalledProjector()
-            model.refreshCoverageAfterImageBuild()
-        }
+            assets: gemmaAssets,
+            showAdvanced: $localEmbeddingAdvancedExpanded,
+            onGemmaInstalled: { _ in
+                model.verifyLocalModel()
+                images.adoptInstalledProjector()
+                model.refreshCoverageAfterImageBuild()
+            },
+            onPrepareGemmaUninstall: prepareUninstall,
+            onGemmaUninstalled: handleUninstalled
+        )
         .settingsSearchAnchor("settings-sec-local-ai", highlighted: highlightedAnchorID)
 
-        imageModelCard
+        imageModelCard(prepareUninstall: prepareUninstall, handleUninstalled: handleUninstalled)
 
         LumenSettingsCard(title: model.t("翻译与问答提供商", "Translation & Q&A Providers"), icon: "character.bubble", helpID: "help.ai_providers") {
             TranslationSettingsView(model: translation, chinese: model.zh)
@@ -1528,8 +1544,11 @@ struct LauncherSettings: View {
         }
     }
 
-    private var imageModelCard: some View {
-        let assets = GemmaAssetManager.shared
+    private func imageModelCard(
+        prepareUninstall: @escaping @MainActor (Bool, Bool) async -> Void,
+        handleUninstalled: @escaping (GemmaUninstallResult) -> Void
+    ) -> some View {
+        let assets = gemmaAssets
         let vectors = indexStatus.imageCoverage?.enabled == true
             ? (indexStatus.imageCoverage?.vectors ?? 0)
             : (images.scope?.vectors ?? indexStatus.imageCoverage?.vectors ?? 0)
@@ -1555,14 +1574,17 @@ struct LauncherSettings: View {
         ) {
             GemmaAssetSettings(
                 launcher: model,
-                assets: GemmaAssetManager.shared,
+                assets: gemmaAssets,
                 scope: .imageOnly,
-                showAdvancedDisclosure: false
-            ) { _ in
-                model.verifyLocalModel()
-                images.adoptInstalledProjector()
-                model.refreshCoverageAfterImageBuild()
-            }
+                showAdvancedDisclosure: false,
+                installed: { _ in
+                    model.verifyLocalModel()
+                    images.adoptInstalledProjector()
+                    model.refreshCoverageAfterImageBuild()
+                },
+                prepareUninstall: prepareUninstall,
+                uninstalled: handleUninstalled
+            )
 
             LumenSettingsWell(padding: 10) {
                 let liveVectors = images.liveVectors(reported: vectors)

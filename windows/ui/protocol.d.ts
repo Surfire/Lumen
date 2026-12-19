@@ -274,6 +274,7 @@ export type UiToHost =
   | { type: "refresh_gemma_status" }
   | { type: "download_gemma_assets"; include_projector?: boolean }
   | { type: "cancel_gemma_download" }
+  | { type: "delete_gemma_assets"; target: "text" | "image" | "all" }
   | { type: "trigger_gemma_index" }
   | { type: "open_gemma_dir" }
   | {

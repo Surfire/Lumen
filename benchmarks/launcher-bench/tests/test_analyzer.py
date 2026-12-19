@@ -228,6 +228,39 @@ class AnalyzerTests(unittest.TestCase):
         self.assertGreater(info["display_width"], 0)
         self.assertGreater(info["display_height"], 0)
 
+    def test_spotlight_readiness_apfs_ssv_unknown_state_fallback(self) -> None:
+        from types import SimpleNamespace
+        from unittest import mock
+        from launcher_bench.runner import _check_spotlight_readiness
+
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **_kwargs):
+            calls.append(list(cmd))
+            if cmd[0] == "mdutil" and "LauncherBenchCorpus" in cmd[2]:
+                return SimpleNamespace(
+                    stdout="/System/Volumes/Data/Users/alice/LauncherBenchCorpus:\n\tError: unknown indexing state.\n",
+                    stderr="",
+                    returncode=0,
+                )
+            if cmd[0] == "mdutil" and cmd[2] == "/System/Volumes/Data":
+                return SimpleNamespace(
+                    stdout="/System/Volumes/Data:\n\tIndexing enabled.\n",
+                    stderr="",
+                    returncode=0,
+                )
+            if cmd[0] == "mdfind":
+                return SimpleNamespace(stdout="/Users/alice/LauncherBenchCorpus/shard-000/probe.txt\n", stderr="", returncode=0)
+            return SimpleNamespace(stdout="", stderr="", returncode=1)
+
+        with mock.patch("launcher_bench.runner.platform.system", return_value="Darwin"), mock.patch(
+            "launcher_bench.runner.subprocess.run", side_effect=fake_run
+        ), mock.patch("launcher_bench.runner.Path.exists", return_value=True):
+            info = _check_spotlight_readiness(Path("/Users/alice/LauncherBenchCorpus"), probe_filename="probe.txt")
+        self.assertTrue(info["indexing_enabled"])
+        self.assertTrue(info["probe_indexed"])
+        self.assertTrue(any(c == ["mdutil", "-s", "/System/Volumes/Data"] for c in calls))
+
 
 if __name__ == "__main__":
     unittest.main()

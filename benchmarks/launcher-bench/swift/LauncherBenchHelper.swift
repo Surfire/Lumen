@@ -712,10 +712,43 @@ private func runPollNewFile(args: [String]) async throws {
 
         let shot = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
         let lines = try runVisionOCR(on: shot, roiNorm: roi)
-        let topLines = lines.map { $0.text }
-        let hit = topLines.contains { line in
-            let low = line.lowercased()
-            return low.contains(expectedLower) || (!stemLower.isEmpty && low.contains(stemLower))
+        let typedLower = (prefix + query).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let fallbackMarkers = ["search google", "search web", "search bing", "open link", "搜索 google", "打开链接", "http://", "https://", "ask ai"]
+        var strippedInputBar = false
+        var candidates: [OCRLine] = []
+        for line in lines {
+            let low = line.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if low.isEmpty { continue }
+            let y = line.bbox.count >= 2 ? line.bbox[1] : 1.0
+            if y < 0.12 && !typedLower.isEmpty && (low.contains(typedLower) || (!stemLower.isEmpty && low.contains(stemLower))) {
+                strippedInputBar = true
+                continue
+            }
+            candidates.append(line)
+        }
+        if !strippedInputBar, let first = candidates.first {
+            let low = first.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let y = first.bbox.count >= 2 ? first.bbox[1] : 1.0
+            if y < 0.25 && !typedLower.isEmpty && low.contains(typedLower) {
+                candidates.removeFirst()
+            }
+        }
+        let topCandidates = Array(candidates.prefix(5))
+        var topLines: [String] = []
+        var hit = false
+        for idx in 0..<topCandidates.count {
+            let cur = topCandidates[idx].text
+            topLines.append(cur)
+            let curLow = cur.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let nxtLow = idx + 1 < topCandidates.count
+                ? topCandidates[idx + 1].text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                : ""
+            if fallbackMarkers.contains(where: { curLow.contains($0) || nxtLow.contains($0) }) {
+                continue
+            }
+            if curLow.contains(expectedLower) || (!stemLower.isEmpty && curLow.contains(stemLower)) {
+                hit = true
+            }
         }
 
         KeyInjection.postKey(code: 53)

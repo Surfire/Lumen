@@ -40,7 +40,32 @@ def _check_spotlight_readiness(corpus_dir: Path, probe_filename: str | None = No
     )
     out = (res.stdout + "\n" + res.stderr).strip()
     lower = out.lower()
-    indexing_enabled = "indexing enabled" in lower and "indexing disabled" not in lower
+    if "unknown indexing state" in lower:
+        # On macOS 27 APFS SSV, `mdutil -s <subdir>` reports unknown state even when
+        # the backing data volume is enabled; fall back to the authoritative volume mount.
+        vol_path = Path("/")
+        if Path("/System/Volumes/Data").exists() and not str(corpus_dir).startswith("/Volumes/"):
+            vol_path = Path("/System/Volumes/Data")
+        else:
+            cand = corpus_dir
+            while cand != cand.parent:
+                if os.path.ismount(cand):
+                    vol_path = cand
+                    break
+                cand = cand.parent
+        vol_res = subprocess.run(
+            ["mdutil", "-s", str(vol_path)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        vol_out = (vol_res.stdout + "\n" + vol_res.stderr).strip()
+        vol_lower = vol_out.lower()
+        indexing_enabled = "indexing enabled" in vol_lower and "indexing disabled" not in vol_lower
+        out = f"{out}\n{vol_out}".strip()
+    else:
+        indexing_enabled = "indexing enabled" in lower and "indexing disabled" not in lower
 
     probe_indexed: bool | None = None
     if probe_filename and indexing_enabled:

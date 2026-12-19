@@ -245,4 +245,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-win-installer.
 ## License &amp; Trademark Notice
 
 - **Source Code**: Released under the [MIT License](LICENSE). Independently built with inspiration from Tinycast, Oil Find, DigUp, and Luminator Index.
-- **Name &amp; Official Icon**: The MIT License applies to the source code and does not grant trademark or branding rights. The **Lumen** name and official application icon/logo assets (`app/Assets/`, `windows/assets/`, `assets/readme/lumen-logo.png`) are reserved for official releases published from `Surfire/Lumen`. Third-party forks, redistributions, or commercial derivatives must use a distinct name and icon and must not imply official endorsement.
+- **Name &amp; Official Icon**: The Lumen name and official origami deer logo are reserved trademarks of Surfire. The MIT License grants no trademark rights. Forks must not imply official origin or endorsement. (Official assets include `app/Assets/`, `windows/assets/`, and `assets/readme/lumen-logo.png`.)

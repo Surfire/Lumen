@@ -93,4 +93,4 @@ node --test windows/ui/tests/*.test.mjs
 
 ## License & Branding
 
-By contributing to Lumen, you agree that your contributions will be licensed under the [MIT License](LICENSE). The **Lumen** name and official icon/logo assets remain reserved for official releases from `Surfire/Lumen`.
+By contributing to Lumen, you agree that your contributions will be licensed under the [MIT License](LICENSE). The Lumen name and official origami deer logo are reserved trademarks of Surfire. The MIT License grants no trademark rights. Forks must not imply official origin or endorsement.

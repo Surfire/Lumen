@@ -249,4 +249,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-win-installer.
 ## 라이선스 및 상표 안내
 
 - **소스 코드**: [MIT License](../../LICENSE)로 배포됩니다. Tinycast, Oil Find, DigUp, Luminator Index에서 영감을 받아 독자적으로 개발되었습니다.
-- **명칭 및 공식 아이콘**: MIT 라이선스는 소스 코드에만 적용되며 상표권이나 브랜드 사용권을 부여하지 않습니다. **Lumen** 명칭과 공식 앱 아이콘/로고 자산(`app/Assets/`, `windows/assets/`, `assets/readme/lumen-logo.png` 포함)은 `Surfire/Lumen` 공식 릴리스 전용으로 유보됩니다. 서드파티 포크, 재배포 또는 상업적 파생물은 별개의 이름과 아이콘을 사용해야 하며 공식 보증을 암시할 수 없습니다.
+- **명칭 및 공식 아이콘**: Lumen 명칭과 공식 종이접기 사슴 로고는 Surfire의 유보 상표입니다. MIT 라이선스는 상표권을 부여하지 않습니다. 포크는 공식 출처나 보증을 암시해서는 안 됩니다. (공식 자산에는 `app/Assets/`, `windows/assets/`, `assets/readme/lumen-logo.png` 포함.)

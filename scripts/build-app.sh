@@ -137,6 +137,7 @@ if [ -d locales ]; then
     mkdir -p "$APP/Contents/Resources/locales"
     cp locales/*.json "$APP/Contents/Resources/locales/"
 fi
+cp LICENSE THIRD_PARTY.md "$APP/Contents/Resources/"
 if [ ! -f "$APP/Contents/Resources/Lumen.icns" ] || [ app/Assets/Lumen-1024.png -nt "$APP/Contents/Resources/Lumen.icns" ]; then
     iconwork="$(mktemp -d "${TMPDIR:-/tmp}/lumen-icon.XXXXXXXX")"
     iconset="$iconwork/Lumen.iconset"

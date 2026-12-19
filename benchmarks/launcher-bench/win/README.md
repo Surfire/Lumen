@@ -36,9 +36,10 @@ Supported Windows targets:
    - Windows 10 (1809+) or Windows 11 with **Windows PowerShell 5.1** or **PowerShell 7+**
    - **Python 3.10+** on `PATH` (stdlib only — zero `pip install` needed!)
    - **No Visual Studio / MSBuild / Rust / C++ toolchain needed** — `LauncherBenchWinHelper.cs` compiles cleanly in memory via `Add-Type`.
-2. **Windows Media OCR Language Packs**:
+2. **Windows Media OCR Language Packs & Theme-Fair Verification**:
    - Install **English (US)** and **Simplified Chinese** OCR capabilities (`Settings → Time & Language → Language & region → Language options → Optical character recognition`) so offline WinRT OCR verifies both ASCII and CJK Top-5 results cleanly.
-   - Note: Offline WinRT OCR runs **after** capture completes (over saved post-`T2` keyframes) to ensure zero observer latency interference. `preflight` also reports UI Automation availability; `--ocr-mode ocr` / `both` uses offline WinRT OCR.
+   - **Blind contrast-normalized OCR**: For every captured frame across **all** launchers equally (never peeking at the expected filename), `win-driver.ps1` auto-detects dark vs. light polarity, preserves colored accent highlights, stretches contrast with a background margin (`p80 - 16`, `gamma 1.25`), upscales up to `3×` clamped to `OcrEngine.MaxImageDimension`, and applies a mild unsharp mask (`0.4`) before running WinRT OCR offline after capture.
+   - **Optional bounded UIA fallback (`--ocr-mode both`, default)**: During Phase 4 (`T2→T3` results polling only, never wake), a bounded foreground UI Automation tree walk (`≤64` nodes, `≤35 ms` budget, `≥120 ms` debounce) emits separate `source: "uia"` observations honestly timestamped **after** traversal returns. Use `--ocr-mode ocr` for pure pixel OCR only.
 3. **Hotkey & Display Hygiene**:
    - Ensure only the benchmarked launcher owns the configured `--hotkey` (default `Alt+Space`) during its run.
    - For **Everything**, configure a global toggle hotkey (e.g. `Alt+Space`) in `Tools → Options → General → Keyboard`; default `--dismiss-mode` for `everything` is `hotkey`.

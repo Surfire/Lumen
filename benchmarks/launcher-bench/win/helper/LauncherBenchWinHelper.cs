@@ -727,52 +727,273 @@ namespace LumenBenchWin
                 return total > 0 ? (double)changed / (double)total : 0.0;
             }
 
-            public static void SaveInvertedGray2xPng(string srcPngPath, string dstPngPath, int maxSrcHeight)
+            public static int ComputeHistogramPercentile(int[] hist, int totalPixels, double pct)
             {
-                using (Bitmap srcBmp = new Bitmap(srcPngPath))
+                if (totalPixels <= 0)
                 {
-                    int h = maxSrcHeight > 0 ? Math.Min(srcBmp.Height, maxSrcHeight) : srcBmp.Height;
-                    int dstW = srcBmp.Width * 2;
-                    int dstH = h * 2;
-                    using (Bitmap scaled = new Bitmap(dstW, dstH, PixelFormat.Format24bppRgb))
+                    return 0;
+                }
+                int target = (int)(totalPixels * pct);
+                if (target < 1)
+                {
+                    target = 1;
+                }
+                long acc = 0;
+                for (int i = 0; i < 256; i++)
+                {
+                    acc += hist[i];
+                    if (acc >= target)
                     {
-                        using (Graphics g = Graphics.FromImage(scaled))
+                        return i;
+                    }
+                }
+                return 255;
+            }
+
+            public static bool IsDarkCropFile(string pngPath)
+            {
+                using (Bitmap rawBmp = new Bitmap(pngPath))
+                using (Bitmap srcBmp = new Bitmap(rawBmp.Width, rawBmp.Height, PixelFormat.Format24bppRgb))
+                {
+                    using (Graphics g = Graphics.FromImage(srcBmp))
+                    {
+                        g.DrawImage(rawBmp, new Rectangle(0, 0, rawBmp.Width, rawBmp.Height), new Rectangle(0, 0, rawBmp.Width, rawBmp.Height), GraphicsUnit.Pixel);
+                    }
+                    Rectangle rect = new Rectangle(0, 0, srcBmp.Width, srcBmp.Height);
+                    BitmapData data = srcBmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+                    try
+                    {
+                        int absStride = Math.Abs(data.Stride);
+                        byte[] buf = new byte[absStride * srcBmp.Height];
+                        Marshal.Copy(data.Scan0, buf, 0, buf.Length);
+                        int[] lumHist = new int[256];
+                        int w = srcBmp.Width;
+                        int h = srcBmp.Height;
+                        for (int y = 0; y < h; y++)
                         {
-                            g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
-                            g.DrawImage(srcBmp, new Rectangle(0, 0, dstW, dstH), new Rectangle(0, 0, srcBmp.Width, h), GraphicsUnit.Pixel);
+                            int row = y * absStride;
+                            for (int x = 0; x < w; x++)
+                            {
+                                int idx = row + x * 3;
+                                int lum = (buf[idx + 2] * 30 + buf[idx + 1] * 59 + buf[idx] * 11) / 100;
+                                lumHist[lum]++;
+                            }
                         }
-                        Rectangle rect = new Rectangle(0, 0, dstW, dstH);
-                        BitmapData data = scaled.LockBits(rect, ImageLockMode.ReadWrite, PixelFormat.Format24bppRgb);
+                        return ComputeHistogramPercentile(lumHist, w * h, 0.50) < 128;
+                    }
+                    finally
+                    {
+                        srcBmp.UnlockBits(data);
+                    }
+                }
+            }
+
+            public static void SaveContrastNormalizedOcrPng(string srcPngPath, string dstPngPath, int maxSrcHeight, int targetScale, int maxOutputDim)
+            {
+                using (Bitmap rawBmp = new Bitmap(srcPngPath))
+                {
+                    int srcW = rawBmp.Width;
+                    int srcH = maxSrcHeight > 0 ? Math.Min(rawBmp.Height, maxSrcHeight) : rawBmp.Height;
+                    using (Bitmap srcBmp = new Bitmap(srcW, srcH, PixelFormat.Format24bppRgb))
+                    {
+                        using (Graphics gSrc = Graphics.FromImage(srcBmp))
+                        {
+                            gSrc.DrawImage(rawBmp, new Rectangle(0, 0, srcW, srcH), new Rectangle(0, 0, srcW, srcH), GraphicsUnit.Pixel);
+                        }
+
+                        Rectangle srcRect = new Rectangle(0, 0, srcW, srcH);
+                        BitmapData srcData = srcBmp.LockBits(srcRect, ImageLockMode.ReadWrite, PixelFormat.Format24bppRgb);
                         try
                         {
-                            int absStride = Math.Abs(data.Stride);
-                            byte[] buf = new byte[absStride * dstH];
-                            Marshal.Copy(data.Scan0, buf, 0, buf.Length);
-                            for (int y = 0; y < dstH; y++)
+                            int absStride = Math.Abs(srcData.Stride);
+                            byte[] buf = new byte[absStride * srcH];
+                            Marshal.Copy(srcData.Scan0, buf, 0, buf.Length);
+
+                            int totalPixels = srcW * srcH;
+                            int[] lumHist = new int[256];
+                            for (int y = 0; y < srcH; y++)
                             {
                                 int row = y * absStride;
-                                for (int x = 0; x < dstW; x++)
+                                for (int x = 0; x < srcW; x++)
                                 {
                                     int idx = row + x * 3;
                                     int lum = (buf[idx + 2] * 30 + buf[idx + 1] * 59 + buf[idx] * 11) / 100;
-                                    int inv = 255 - lum;
-                                    if (inv < 0) inv = 0;
-                                    if (inv > 255) inv = 255;
-                                    byte v = (byte)inv;
-                                    buf[idx] = v;
-                                    buf[idx + 1] = v;
-                                    buf[idx + 2] = v;
+                                    lumHist[lum]++;
                                 }
                             }
-                            Marshal.Copy(buf, 0, data.Scan0, buf.Length);
+                            bool isDark = ComputeHistogramPercentile(lumHist, totalPixels, 0.50) < 128;
+
+                            byte[] gray = new byte[totalPixels];
+                            int[] grayHist = new int[256];
+                            int p = 0;
+                            for (int y = 0; y < srcH; y++)
+                            {
+                                int row = y * absStride;
+                                for (int x = 0; x < srcW; x++)
+                                {
+                                    int idx = row + x * 3;
+                                    int b = buf[idx];
+                                    int g = buf[idx + 1];
+                                    int r = buf[idx + 2];
+                                    int lum = (r * 30 + g * 59 + b * 11) / 100;
+                                    int v;
+                                    if (isDark)
+                                    {
+                                        int maxCh = r > g ? (r > b ? r : b) : (g > b ? g : b);
+                                        int bright = (lum + maxCh) / 2;
+                                        v = 255 - bright;
+                                    }
+                                    else
+                                    {
+                                        int minCh = r < g ? (r < b ? r : b) : (g < b ? g : b);
+                                        v = (lum + minCh) / 2;
+                                    }
+                                    if (v < 0) v = 0;
+                                    if (v > 255) v = 255;
+                                    gray[p] = (byte)v;
+                                    grayHist[v]++;
+                                    p++;
+                                }
+                            }
+
+                            int lowCut = ComputeHistogramPercentile(grayHist, totalPixels, 0.01);
+                            int pHigh = ComputeHistogramPercentile(grayHist, totalPixels, 0.80);
+                            int highCut;
+                            if (pHigh - lowCut < 24)
+                            {
+                                int mid = (lowCut + pHigh) / 2;
+                                lowCut = Math.Max(0, mid - 12);
+                                highCut = Math.Min(255, lowCut + 24);
+                                if (highCut - lowCut < 24)
+                                {
+                                    lowCut = Math.Max(0, highCut - 24);
+                                }
+                            }
+                            else
+                            {
+                                highCut = Math.Max(lowCut + 24, pHigh - 16);
+                            }
+
+                            double span = (double)(highCut - lowCut);
+                            byte[] lut = new byte[256];
+                            for (int i = 0; i < 256; i++)
+                            {
+                                if (i <= lowCut)
+                                {
+                                    lut[i] = 0;
+                                }
+                                else if (i >= highCut)
+                                {
+                                    lut[i] = 255;
+                                }
+                                else
+                                {
+                                    double t = (i - lowCut) / span;
+                                    int mapped = (int)Math.Round(Math.Pow(t, 1.25) * 255.0);
+                                    if (mapped < 0) mapped = 0;
+                                    if (mapped > 255) mapped = 255;
+                                    lut[i] = (byte)mapped;
+                                }
+                            }
+
+                            p = 0;
+                            for (int y = 0; y < srcH; y++)
+                            {
+                                int row = y * absStride;
+                                for (int x = 0; x < srcW; x++)
+                                {
+                                    byte mv = lut[gray[p]];
+                                    int idx = row + x * 3;
+                                    buf[idx] = mv;
+                                    buf[idx + 1] = mv;
+                                    buf[idx + 2] = mv;
+                                    p++;
+                                }
+                            }
+                            Marshal.Copy(buf, 0, srcData.Scan0, buf.Length);
                         }
                         finally
                         {
-                            scaled.UnlockBits(data);
+                            srcBmp.UnlockBits(srcData);
                         }
-                        scaled.Save(dstPngPath, ImageFormat.Png);
+
+                        double scale = (double)Math.Max(1, targetScale);
+                        if (maxOutputDim > 0)
+                        {
+                            double maxScaleX = (double)maxOutputDim / (double)srcW;
+                            double maxScaleY = (double)maxOutputDim / (double)srcH;
+                            double maxAxisScale = maxScaleX < maxScaleY ? maxScaleX : maxScaleY;
+                            if (maxAxisScale < scale)
+                            {
+                                scale = maxAxisScale;
+                            }
+                        }
+                        int dstW = scale < 1.0 ? Math.Max(1, (int)(srcW * scale)) : Math.Max(1, (int)Math.Round(srcW * scale));
+                        int dstH = scale < 1.0 ? Math.Max(1, (int)(srcH * scale)) : Math.Max(1, (int)Math.Round(srcH * scale));
+                        if (maxOutputDim > 0)
+                        {
+                            if (dstW > maxOutputDim) dstW = maxOutputDim;
+                            if (dstH > maxOutputDim) dstH = maxOutputDim;
+                        }
+
+                        using (Bitmap scaled = new Bitmap(dstW, dstH, PixelFormat.Format24bppRgb))
+                        {
+                            using (Graphics g = Graphics.FromImage(scaled))
+                            {
+                                g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                                g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+                                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.HighQuality;
+                                g.DrawImage(srcBmp, new Rectangle(0, 0, dstW, dstH), new Rectangle(0, 0, srcW, srcH), GraphicsUnit.Pixel);
+                            }
+
+                            // Mild 4-neighbor unsharp mask (amount = 0.4) to sharpen thin CJK strokes
+                            // while leaving uniform 255 white backgrounds untouched.
+                            if (dstW >= 3 && dstH >= 3)
+                            {
+                                Rectangle dstRect = new Rectangle(0, 0, dstW, dstH);
+                                BitmapData dstData = scaled.LockBits(dstRect, ImageLockMode.ReadWrite, PixelFormat.Format24bppRgb);
+                                try
+                                {
+                                    int dstStride = Math.Abs(dstData.Stride);
+                                    byte[] srcScaled = new byte[dstStride * dstH];
+                                    byte[] outScaled = new byte[dstStride * dstH];
+                                    Marshal.Copy(dstData.Scan0, srcScaled, 0, srcScaled.Length);
+                                    Buffer.BlockCopy(srcScaled, 0, outScaled, 0, srcScaled.Length);
+                                    for (int y = 1; y < dstH - 1; y++)
+                                    {
+                                        int row = y * dstStride;
+                                        int rowUp = (y - 1) * dstStride;
+                                        int rowDn = (y + 1) * dstStride;
+                                        for (int x = 1; x < dstW - 1; x++)
+                                        {
+                                            int idx = row + x * 3;
+                                            int c = srcScaled[idx];
+                                            int blur = (srcScaled[rowUp + x * 3] + srcScaled[rowDn + x * 3] + srcScaled[idx - 3] + srcScaled[idx + 3]) / 4;
+                                            int sharp = c + (int)Math.Round(0.4 * (c - blur));
+                                            if (sharp < 0) sharp = 0;
+                                            if (sharp > 255) sharp = 255;
+                                            byte sv = (byte)sharp;
+                                            outScaled[idx] = sv;
+                                            outScaled[idx + 1] = sv;
+                                            outScaled[idx + 2] = sv;
+                                        }
+                                    }
+                                    Marshal.Copy(outScaled, 0, dstData.Scan0, outScaled.Length);
+                                }
+                                finally
+                                {
+                                    scaled.UnlockBits(dstData);
+                                }
+                            }
+                            scaled.Save(dstPngPath, ImageFormat.Png);
+                        }
                     }
                 }
+            }
+
+            public static void SaveInvertedGray2xPng(string srcPngPath, string dstPngPath, int maxSrcHeight)
+            {
+                SaveContrastNormalizedOcrPng(srcPngPath, dstPngPath, maxSrcHeight, 2, 2600);
             }
 
             public static void SaveBgraPng(string path, int width, int height, byte[] bgra)
@@ -831,6 +1052,20 @@ namespace LumenBenchWin
         }
     }
 
+    public sealed class UiaLine
+    {
+        public string Text { get; set; }
+        public double X { get; set; }
+        public double Y { get; set; }
+        public double W { get; set; }
+        public double H { get; set; }
+    }
+
+    public interface IUiaSnapshotProvider
+    {
+        List<UiaLine> CaptureForegroundRoi(int rx0, int ry0, int roiW, int roiH, int maxNodes, int budgetMs);
+    }
+
     internal sealed class PendingFrame
     {
         public string Filename;
@@ -839,6 +1074,8 @@ namespace LumenBenchWin
         public int TrialIndex;
         public string Phase;
         public byte[] RoiBgra;
+        public List<UiaLine> UiaLines;
+        public double? UiaCapturedMs;
     }
 
     public sealed class TrialInput
@@ -859,6 +1096,8 @@ namespace LumenBenchWin
         public double PtsMs { get; set; }
         public int TrialIndex { get; set; }
         public string Phase { get; set; }
+        public List<UiaLine> UiaLines { get; set; }
+        public double? UiaCapturedMs { get; set; }
     }
 
     public sealed class TrialRecord
@@ -905,6 +1144,45 @@ namespace LumenBenchWin
             int charDelayMs,
             double wakeDiffThreshold,
             double resultsDiffThreshold)
+        {
+            return Execute(
+                trials,
+                framesDir,
+                hotkey,
+                prefix,
+                dismissMode,
+                roiX,
+                roiY,
+                roiW,
+                roiH,
+                fps,
+                settleMs,
+                captureMs,
+                cooldownMs,
+                charDelayMs,
+                wakeDiffThreshold,
+                resultsDiffThreshold,
+                null);
+        }
+
+        public static RunOutput Execute(
+            TrialInput[] trials,
+            string framesDir,
+            string hotkey,
+            string prefix,
+            string dismissMode,
+            double roiX,
+            double roiY,
+            double roiW,
+            double roiH,
+            int fps,
+            int settleMs,
+            int captureMs,
+            int cooldownMs,
+            int charDelayMs,
+            double wakeDiffThreshold,
+            double resultsDiffThreshold,
+            IUiaSnapshotProvider uiaProvider)
         {
             DpiHelper.EnsurePerMonitorDpiAware();
             Directory.CreateDirectory(framesDir);
@@ -1023,6 +1301,7 @@ namespace LumenBenchWin
                         // 4. Poll post-keystroke ROI frames for result list updates up to captureMs (buffered in RAM).
                         byte[] lastSavedRoi = null;
                         double lastSavedMs = 0.0;
+                        double lastUiaMs = -1.0;
                         double capDeadline = rec.T2LastKeyMs + Math.Max(200, captureMs);
                         while (clock.Elapsed.TotalMilliseconds < capDeadline)
                         {
@@ -1043,6 +1322,24 @@ namespace LumenBenchWin
                                 resPending.TrialIndex = item.TrialIndex;
                                 resPending.Phase = "results";
                                 resPending.RoiBgra = curRoi;
+                                if (uiaProvider != null && (lastUiaMs < 0.0 || tNow - lastUiaMs >= 120.0))
+                                {
+                                    lastUiaMs = tNow;
+                                    try
+                                    {
+                                        List<UiaLine> uiaRows = uiaProvider.CaptureForegroundRoi(rx0, ry0, roiPixW, roiPixH, 64, 35);
+                                        if (uiaRows != null && uiaRows.Count > 0)
+                                        {
+                                            // Stamp honestly AFTER UIA traversal returns (never backdated to tNow).
+                                            resPending.UiaCapturedMs = Math.Round(clock.Elapsed.TotalMilliseconds, 2);
+                                            resPending.UiaLines = uiaRows;
+                                        }
+                                    }
+                                    catch
+                                    {
+                                        // Best-effort UIA fallback; OCR frames remain unaffected.
+                                    }
+                                }
                                 pending.Add(resPending);
                             }
                             if (pollIntervalMs > 4)
@@ -1080,6 +1377,8 @@ namespace LumenBenchWin
                             fr.PtsMs = pf.PtsMs;
                             fr.TrialIndex = pf.TrialIndex;
                             fr.Phase = pf.Phase;
+                            fr.UiaLines = pf.UiaLines;
+                            fr.UiaCapturedMs = pf.UiaCapturedMs;
                             rec.Frames.Add(fr);
                             pf.RoiBgra = null;
                         }

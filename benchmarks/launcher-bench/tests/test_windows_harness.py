@@ -28,6 +28,7 @@ from win_bench.profiles import get_win_tool_profile  # noqa: E402
 
 WIN_CLI = WIN_ROOT / "launcher_bench_win.py"
 CS_HELPER = WIN_ROOT / "helper" / "LauncherBenchWinHelper.cs"
+PS_DRIVER = WIN_ROOT / "helper" / "win-driver.ps1"
 MIB = 1024 * 1024
 
 
@@ -635,6 +636,26 @@ class WindowsHarnessTests(unittest.TestCase):
         self.assertIn("public static class TrialDriver", code)
         self.assertIn("KEYEVENTF_UNICODE", code)
         self.assertIn("SetProcessDpiAwarenessContext", code)
+        self.assertIn("SaveContrastNormalizedOcrPng", code)
+        self.assertIn("IUiaSnapshotProvider", code)
+
+        # win-driver.ps1 must stay pure 7-bit ASCII (PS 5.1 GBK-safe), blind OCR, and C# 5.0 compatible.
+        ps_raw = PS_DRIVER.read_bytes()
+        ps_text = ps_raw.decode("ascii")
+        self.assertNotIn("Test-OcrLinesContainStem", ps_text)
+        self.assertNotIn("-ExpectedFilename", ps_text)
+        self.assertIn("SaveContrastNormalizedOcrPng", ps_text)
+        self.assertIn("ForegroundUiaProvider", ps_text)
+        cs_match = re.search(r'\$uiaSource = @"\n(.*?)\n"@', ps_text, flags=re.DOTALL)
+        self.assertIsNotNone(cs_match)
+        embedded_code = "\n".join(
+            line for line in cs_match.group(1).splitlines() if not line.lstrip().startswith("//")
+        )
+        self.assertNotIn("$\"", embedded_code)
+        self.assertNotIn("?.", embedded_code)
+        self.assertNotRegex(embedded_code, r"\bout\s+var\b")
+        self.assertNotRegex(embedded_code, r"\bnameof\s*\(")
+        self.assertNotRegex(embedded_code, r"\busing\s+static\b")
 
     def test_cjk_spaced_ocr_and_input_chrome_echo_stripping(self) -> None:
         from launcher_bench.stats import match_expected_in_top5
@@ -718,6 +739,196 @@ class WindowsHarnessTests(unittest.TestCase):
             strip_input_echo=False,
         )
         self.assertFalse(hit_uri_cjk)
+
+    def test_ocr_contrast_normalization_dark_light_and_scale_clamp(self) -> None:
+        from win_bench.ocr_preprocess import (
+            compute_clamped_scale,
+            detect_dark_polarity_rgb,
+            normalize_rgb_for_ocr,
+        )
+
+        # 1. Dark-mode CJK crop: 75% card, 20% selected pill, 2.5% white text, 2.5% cyan accent.
+        card = bytes((28, 32, 40))
+        pill = bytes((42, 56, 74))
+        white_txt = bytes((230, 235, 240))
+        cyan_txt = bytes((56, 189, 248))
+        dim_sub = bytes((150, 150, 150))
+        # Use 1000 pixels (40x25): 750 card, 200 pill, 25 white, 24 cyan, 1 dim subtitle (tests dim gray too).
+        dark_rgb = card * 750 + pill * 200 + white_txt * 25 + cyan_txt * 24 + dim_sub * 1
+        is_dark, median_lum = detect_dark_polarity_rgb(dark_rgb, 40, 25)
+        self.assertTrue(is_dark)
+        self.assertLess(median_lum, 128)
+
+        dark_norm, dark_meta = normalize_rgb_for_ocr(dark_rgb, 40, 25)
+        self.assertTrue(dark_meta["is_dark"])
+        out_card = dark_norm[0]
+        out_pill = dark_norm[750 * 3]
+        out_white = dark_norm[950 * 3]
+        out_cyan = dark_norm[975 * 3]
+        out_dim = dark_norm[999 * 3]
+        self.assertEqual(out_card, 255)
+        self.assertGreaterEqual(out_pill, 230)
+        self.assertLessEqual(out_white, 10)
+        self.assertLessEqual(out_cyan, 45)
+        self.assertGreaterEqual(out_pill - out_cyan, 190)
+        self.assertGreaterEqual(out_card - out_cyan, 210)
+        self.assertGreater(out_dim, 60)
+        self.assertLess(out_dim, 140)
+
+        # 2. Light-mode crop: 75% bg, 20% selected pill, 2.5% charcoal, 2.5% blue accent.
+        l_bg = bytes((245, 246, 248))
+        l_pill = bytes((228, 233, 240))
+        l_charcoal = bytes((32, 36, 42))
+        l_blue = bytes((2, 132, 199))
+        light_rgb = l_bg * 750 + l_pill * 200 + l_charcoal * 25 + l_blue * 25
+        is_dark_l, median_lum_l = detect_dark_polarity_rgb(light_rgb, 40, 25)
+        self.assertFalse(is_dark_l)
+        self.assertGreaterEqual(median_lum_l, 128)
+
+        light_norm, light_meta = normalize_rgb_for_ocr(light_rgb, 40, 25)
+        self.assertFalse(light_meta["is_dark"])
+        self.assertEqual(light_norm[0], 255)
+        self.assertGreaterEqual(light_norm[750 * 3], 245)
+        self.assertLessEqual(light_norm[950 * 3], 10)
+        self.assertLessEqual(light_norm[975 * 3], 40)
+
+        # 3. WinRT OcrEngine.MaxImageDimension clamping.
+        clamped_w, clamped_h, eff_scale = compute_clamped_scale(1228, 1252, 3, 2600)
+        self.assertLessEqual(clamped_w, 2600)
+        self.assertLessEqual(clamped_h, 2600)
+        self.assertLess(eff_scale, 3.0)
+        up_w, up_h, up_scale = compute_clamped_scale(640, 400, 3, 2600)
+        self.assertEqual((up_w, up_h, up_scale), (1920, 1200, 3.0))
+
+    def test_input_bar_echo_stripping_badge_truncated_ext_and_pinyin(self) -> None:
+        from launcher_bench.stats import match_expected_in_top5
+
+        # Stray leading badge (+4 at y=0.002) must NOT shield CJK input bar at y=0.051.
+        badge_plus_echo_only = [
+            {"text": "+4", "bbox": [0.94, 0.002, 0.02, 0.02]},
+            {"text": "系 统 性 能 压 测 记 录 一 3090 Ctrl+Y Ctrl+K", "bbox": [0.14, 0.051, 0.70, 0.018]},
+            {"text": "系 统 眩 记 录 ． 3 0 “", "bbox": [0.15, 0.100, 0.30, 0.016]},
+        ]
+        hit_shielded, _ = match_expected_in_top5(
+            badge_plus_echo_only,
+            expected_filename="系统性能压测记录-3090.txt",
+            query="系统性能压测记录-3090",
+            top_k=10,
+            strip_input_echo=True,
+        )
+        self.assertFalse(hit_shielded)
+
+        badge_plus_real_hit = badge_plus_echo_only[:2] + [
+            {"text": "系 统 性 能 压 测 记 录 · 3090 ． txt", "bbox": [0.15, 0.100, 0.35, 0.016]},
+        ]
+        hit_after_badge, top_after_badge = match_expected_in_top5(
+            badge_plus_real_hit,
+            expected_filename="系统性能压测记录-3090.txt",
+            query="系统性能压测记录-3090",
+            top_k=10,
+            strip_input_echo=True,
+        )
+        self.assertTrue(hit_after_badge)
+        self.assertIn("系 统 性 能 压 测 记 录 · 3090 ． txt", top_after_badge)
+        self.assertFalse(any("Ctrl+Y" in line for line in top_after_badge))
+
+        # Exact ASCII Top-1 at y=0.100 without a stray +4 badge must NOT be stripped after y=0.05 input bar removal.
+        exact_no_badge = [
+            {"text": "bench-0400081-alpha.pdf", "bbox": [0.105, 0.050, 0.35, 0.019]},
+            {"text": "bench-0400081-alpha.pdf", "bbox": [0.153, 0.100, 0.35, 0.016]},
+        ]
+        hit_exact_y10, top_exact_y10 = match_expected_in_top5(
+            exact_no_badge,
+            expected_filename="bench-0400081-alpha.pdf",
+            query="bench-0400081-alpha.pdf",
+            top_k=10,
+            strip_input_echo=True,
+        )
+        self.assertTrue(hit_exact_y10)
+        self.assertEqual(top_exact_y10, ["bench-0400081-alpha.pdf"])
+
+        # Truncated extension input-bar echo ("bench-0400891 -alpha.tl") must be stripped.
+        trunc_echo_only = [
+            {"text": "bench-0400891 -alpha.tl bench 一 0400891 -alpha 到", "bbox": [0.146, 0.058, 0.248, 0.019]},
+            {"text": "OL0089N", "bbox": [0.053, 0.193, 0.083, 0.053]},
+        ]
+        hit_trunc, _ = match_expected_in_top5(
+            trunc_echo_only,
+            expected_filename="bench-0400891-alpha.txt",
+            query="bench-0400891-alpha.txt",
+            top_k=10,
+            strip_input_echo=True,
+        )
+        self.assertFalse(hit_trunc)
+
+        trunc_with_real_row = trunc_echo_only[:1] + [
+            {"text": "bench-0400891-alpha.txt", "bbox": [0.146, 0.140, 0.30, 0.019]},
+        ]
+        hit_trunc_real, _ = match_expected_in_top5(
+            trunc_with_real_row,
+            expected_filename="bench-0400891-alpha.txt",
+            query="bench-0400891-alpha.txt",
+            top_k=10,
+            strip_input_echo=True,
+        )
+        self.assertTrue(hit_trunc_real)
+
+        # Pinyin result row at y=0.100 still matches cleanly when query is "cwbg 5019".
+        pinyin_with_badge = [
+            {"text": "+4", "bbox": [0.94, 0.002, 0.02, 0.02]},
+            {"text": "Q cwbg 5019 Ctrl+Y Ctrl+K", "bbox": [0.105, 0.050, 0.74, 0.019]},
+            {"text": "财 务 报 告 · 5019 ． t", "bbox": [0.153, 0.100, 0.20, 0.016]},
+        ]
+        hit_py, _ = match_expected_in_top5(
+            pinyin_with_badge,
+            expected_filename="财务报告-5019.txt",
+            query="cwbg 5019",
+            top_k=10,
+            strip_input_echo=True,
+        )
+        self.assertTrue(hit_py)
+
+    def test_uia_fallback_observation_preserves_honest_timestamp_and_source(self) -> None:
+        events_doc = {
+            "prefix": "",
+            "events": [
+                {
+                    "trial_index": 1,
+                    "round": 1,
+                    "query_id": "cjk_01",
+                    "category": "cjk_fullname",
+                    "query": "财务报告-5019",
+                    "expected_filename": "财务报告-5019.txt",
+                    "capability_check": False,
+                    "t0_hotkey_ms": 100.0,
+                    "t1_wake_ms": 140.0,
+                    "t2_last_key_ms": 200.0,
+                    "t_dismiss_ms": 500.0,
+                    "post_t2_observations": [
+                        {
+                            "t_ms": 200.0,
+                            "source": "winrt_ocr",
+                            "ocr_lines": [
+                                {"text": "Q 财务报告-5019", "bbox": [0.10, 0.05, 0.40, 0.02]},
+                                {"text": "贝 才 务 扌 告", "bbox": [0.15, 0.10, 0.30, 0.02]},
+                            ],
+                        },
+                        {
+                            "t_ms": 228.0,
+                            "source": "uia",
+                            "uia_lines": [
+                                {"text": "财务报告-5019.txt", "bbox": [0.15, 0.10, 0.35, 0.02]},
+                            ],
+                        },
+                    ],
+                }
+            ],
+        }
+        report = analyze_win_observations(events_doc=events_doc, tool_id="lumen-win")
+        trial = report["trials"][0]
+        self.assertTrue(trial["hit"])
+        self.assertEqual(trial["search_ms"], 28.0)
+        self.assertEqual(trial["match_source"], "uia")
 
 
 if __name__ == "__main__":

@@ -126,21 +126,50 @@ def match_expected_in_top5(
         if txt:
             entries.append((txt, bbox))
 
+    expected_low = expected_filename.lower()
+    stem_low = Path(expected_filename).stem.lower()
+    expected_norm = _normalize_ocr_match_text(expected_low)
+    stem_norm = _normalize_ocr_match_text(stem_low)
+
     if strip_input_echo and entries:
         typed = _normalize_text(f"{prefix}{query}")
         typed_norm = _normalize_ocr_match_text(typed)
         typed_prefix = typed_norm[:-1] if len(typed_norm) >= 6 else ""
-        # Strip leading input-bar lines (bbox[1] < 0.10) carrying query echo + trailing UI chrome.
-        while entries:
+        query_types_stem = bool(stem_norm and len(stem_norm) >= 5 and stem_norm in typed_norm)
+        stripped_input_bar = False
+        # 1. Strip any top input-bar band line (bbox[1] < 0.095) carrying query/stem echo
+        #    so stray leading chrome badges (e.g. "+4" at y=0.002) never shield the input bar.
+        if typed_norm:
+            filtered_entries: list[tuple[str, list[float] | None]] = []
+            for txt, bbox in entries:
+                has_bbox = isinstance(bbox, list) and len(bbox) >= 2
+                if has_bbox and float(bbox[1]) < 0.095:
+                    ocr_norm = _normalize_ocr_match_text(txt)
+                    if (
+                        typed_norm in ocr_norm
+                        or (typed_prefix and typed_prefix in ocr_norm)
+                        or (query_types_stem and stem_norm in ocr_norm)
+                    ):
+                        stripped_input_bar = True
+                        continue
+                filtered_entries.append((txt, bbox))
+            entries = filtered_entries
+        # 2. Only run legacy leading-entry echo check when no y < 0.095 input bar was stripped,
+        #    never strip a line containing an untyped full filename extension (e.g. ".txt"),
+        #    and tighten near-echo slack to +2 when a bbox places the row in 0.095 <= y < 0.25.
+        while entries and not stripped_input_bar:
             head_text, head_bbox = entries[0]
             head_norm = _normalize_text(head_text)
             head_ocr_norm = _normalize_ocr_match_text(head_text)
+            if expected_low != typed and expected_low in head_norm:
+                break
             has_bbox = isinstance(head_bbox, list) and len(head_bbox) >= 2
             bbox_y = float(head_bbox[1]) if has_bbox else 0.0
-            in_input_band = bbox_y < 0.10
+            in_input_band = has_bbox and bbox_y < 0.095
             in_top_band = True if not has_bbox else bbox_y < 0.25
+            near_slack = 2 if (has_bbox and bbox_y >= 0.095) else 4
             exact_or_near_echo = bool(typed) and in_top_band and (
-                head_norm == typed or (typed in head_norm and len(head_norm) <= len(typed) + 4)
+                head_norm == typed or (typed in head_norm and len(head_norm) <= len(typed) + near_slack)
             )
             chrome_echo = bool(typed_norm) and in_input_band and (
                 typed_norm in head_ocr_norm or (typed_prefix and typed_prefix in head_ocr_norm)
@@ -153,10 +182,6 @@ def match_expected_in_top5(
                 break
 
     top_texts = [text for text, _ in entries[:top_k]]
-    expected_low = expected_filename.lower()
-    stem_low = Path(expected_filename).stem.lower()
-    expected_norm = _normalize_ocr_match_text(expected_low)
-    stem_norm = _normalize_ocr_match_text(stem_low)
     for idx, line in enumerate(top_texts):
         next_line = top_texts[idx + 1] if idx + 1 < len(top_texts) else ""
         if _is_web_fallback_row(line, next_line):

@@ -137,32 +137,152 @@ function Initialize-WinRtOcrEngines {
     return $engines
 }
 
-function Test-OcrLinesContainStem {
-    param(
-        [array]$Lines,
-        [string]$ExpectedFilename
-    )
-    if (-not $Lines -or -not $ExpectedFilename) { return $false }
-    $stem = [System.IO.Path]::GetFileNameWithoutExtension($ExpectedFilename).ToLowerInvariant()
-    $stemNorm = ($stem -replace '[\s\u00b7\u2013\u2014\u4e00]+', '-') -replace '\uff0e', '.'
-    foreach ($item in $Lines) {
-        $t = ([string]$item.text).Trim().ToLowerInvariant()
-        if (-not $t) { continue }
-        $tn = ($t -replace '\uff0e', '.' -replace '[\u00b7\u2013\u2014]', '-')
-        $tn = $tn -replace '(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])', ''
-        $tn = $tn -replace '(?<=[\u4e00-\u9fff])\u4e00(?=[0-9])', '-'
-        if ($t.Contains($stem) -or $tn.Contains($stemNorm)) {
-            return $true
+function Initialize-UiaSnapshotProvider {
+    try {
+        Add-Type -AssemblyName UIAutomationClient -ErrorAction Stop
+        Add-Type -AssemblyName UIAutomationTypes -ErrorAction Stop
+        Add-Type -AssemblyName WindowsBase -ErrorAction Stop
+        if (-not ([System.Management.Automation.PSTypeName]"LumenBenchWin.ForegroundUiaProvider").Type) {
+            $uiaSource = @"
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Windows;
+using System.Windows.Automation;
+
+namespace LumenBenchWin
+{
+    public sealed class ForegroundUiaProvider : IUiaSnapshotProvider
+    {
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+
+        private struct NodeEntry
+        {
+            public AutomationElement Element;
+            public int Depth;
+        }
+
+        public List<UiaLine> CaptureForegroundRoi(int rx0, int ry0, int roiW, int roiH, int maxNodes, int budgetMs)
+        {
+            List<UiaLine> results = new List<UiaLine>();
+            if (roiW <= 0 || roiH <= 0 || maxNodes <= 0 || budgetMs <= 0)
+            {
+                return results;
+            }
+            IntPtr hwnd = GetForegroundWindow();
+            if (hwnd == IntPtr.Zero)
+            {
+                return results;
+            }
+            AutomationElement root;
+            try
+            {
+                root = AutomationElement.FromHandle(hwnd);
+            }
+            catch
+            {
+                return results;
+            }
+            if (root == null || root == AutomationElement.RootElement)
+            {
+                return results;
+            }
+
+            double roiRight = (double)(rx0 + roiW);
+            double roiBottom = (double)(ry0 + roiH);
+            TreeWalker walker = TreeWalker.ControlViewWalker;
+            Queue<NodeEntry> queue = new Queue<NodeEntry>();
+            NodeEntry startEntry = new NodeEntry();
+            startEntry.Element = root;
+            startEntry.Depth = 0;
+            queue.Enqueue(startEntry);
+
+            Stopwatch sw = Stopwatch.StartNew();
+            int visited = 0;
+            while (queue.Count > 0 && visited < maxNodes && sw.ElapsedMilliseconds < budgetMs)
+            {
+                NodeEntry cur = queue.Dequeue();
+                visited++;
+                AutomationElement el = cur.Element;
+                try
+                {
+                    if (!el.Current.IsOffscreen)
+                    {
+                        Rect rect = el.Current.BoundingRectangle;
+                        if (!rect.IsEmpty &&
+                            !double.IsNaN(rect.Left) && !double.IsNaN(rect.Top) &&
+                            !double.IsInfinity(rect.Left) && !double.IsInfinity(rect.Top) &&
+                            rect.Width > 0 && rect.Height > 0)
+                        {
+                            double ix0 = rect.Left > rx0 ? rect.Left : rx0;
+                            double iy0 = rect.Top > ry0 ? rect.Top : ry0;
+                            double ix1 = rect.Right < roiRight ? rect.Right : roiRight;
+                            double iy1 = rect.Bottom < roiBottom ? rect.Bottom : roiBottom;
+                            if (ix1 > ix0 && iy1 > iy0)
+                            {
+                                string name = el.Current.Name;
+                                if (!string.IsNullOrEmpty(name))
+                                {
+                                    string trimmed = name.Trim();
+                                    if (trimmed.Length > 0)
+                                    {
+                                        UiaLine line = new UiaLine();
+                                        line.Text = trimmed;
+                                        line.X = Math.Round((ix0 - rx0) / (double)roiW, 4);
+                                        line.Y = Math.Round((iy0 - ry0) / (double)roiH, 4);
+                                        line.W = Math.Round(Math.Max(0.01, (ix1 - ix0) / (double)roiW), 4);
+                                        line.H = Math.Round(Math.Max(0.01, (iy1 - iy0) / (double)roiH), 4);
+                                        results.Add(line);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (cur.Depth < 8)
+                    {
+                        AutomationElement child = walker.GetFirstChild(el);
+                        while (child != null && visited + queue.Count < maxNodes * 2 && sw.ElapsedMilliseconds < budgetMs)
+                        {
+                            NodeEntry nextEntry = new NodeEntry();
+                            nextEntry.Element = child;
+                            nextEntry.Depth = cur.Depth + 1;
+                            queue.Enqueue(nextEntry);
+                            child = walker.GetNextSibling(child);
+                        }
+                    }
+                }
+                catch (ElementNotAvailableException)
+                {
+                }
+                catch
+                {
+                }
+            }
+            return results;
         }
     }
-    return $false
+}
+"@
+            $refs = @("UIAutomationClient", "UIAutomationTypes", "WindowsBase")
+            $helperAsm = [LumenBenchWin.IUiaSnapshotProvider].Assembly.Location
+            if ($helperAsm) {
+                $refs += $helperAsm
+            }
+            Add-Type -TypeDefinition $uiaSource -Language CSharp -ReferencedAssemblies $refs -ErrorAction Stop
+        }
+        return New-Object LumenBenchWin.ForegroundUiaProvider
+    } catch {
+        return $null
+    }
 }
 
 function Invoke-WinRtOcrOnPng {
     param(
         [string]$PngPath,
-        [array]$Engines,
-        [string]$ExpectedFilename = ""
+        [array]$Engines
     )
     if (-not (Test-Path $PngPath) -or $Engines.Count -eq 0) { return @() }
     $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
@@ -218,19 +338,33 @@ function Invoke-WinRtOcrOnPng {
         }
     }
 
+    $maxDim = 2600
+    try {
+        $winrtMax = [int][Windows.Media.Ocr.OcrEngine]::MaxImageDimension
+        if ($winrtMax -gt 0) { $maxDim = $winrtMax }
+    } catch { }
+
     $seen = @{}
     $lines = @()
-    Run-OcrPass -TargetPath $PngPath -Seen $seen -LinesRef ([ref]$lines)
+    $isDark = $false
+    try {
+        $isDark = [LumenBenchWin.ScreenCapture+RoiCapturer]::IsDarkCropFile($PngPath)
+    } catch {
+        $isDark = $false
+    }
 
-    # Dark/translucent UI fallback: run WinRT OCR on inverted 2x grayscale copy (black text on white).
-    if (-not (Test-OcrLinesContainStem -Lines $lines -ExpectedFilename $ExpectedFilename)) {
-        $tmpInv = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), ("lumen_inv_" + [guid]::NewGuid().ToString("N") + ".png"))
-        try {
-            [LumenBenchWin.ScreenCapture+RoiCapturer]::SaveInvertedGray2xPng($PngPath, $tmpInv, 0)
-            Run-OcrPass -TargetPath $tmpInv -Seen $seen -LinesRef ([ref]$lines)
-        } finally {
-            if (Test-Path $tmpInv) { Remove-Item -Path $tmpInv -Force -ErrorAction SilentlyContinue }
-        }
+    # Always run blind contrast-normalized dark-ink-on-white pass first across ALL launchers.
+    $tmpNorm = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), ("lumen_norm_" + [guid]::NewGuid().ToString("N") + ".png"))
+    try {
+        [LumenBenchWin.ScreenCapture+RoiCapturer]::SaveContrastNormalizedOcrPng($PngPath, $tmpNorm, 0, 3, $maxDim)
+        Run-OcrPass -TargetPath $tmpNorm -Seen $seen -LinesRef ([ref]$lines)
+    } finally {
+        if (Test-Path $tmpNorm) { Remove-Item -Path $tmpNorm -Force -ErrorAction SilentlyContinue }
+    }
+
+    # On light themes (or if normalized pass found zero lines), also run raw crop pass.
+    if ((-not $isDark) -or ($lines.Count -eq 0)) {
+        Run-OcrPass -TargetPath $PngPath -Seen $seen -LinesRef ([ref]$lines)
     }
     function Merge-OcrRowGroup([array]$Group) {
         $orderedRow = @($Group | Sort-Object { [double]$_.bbox[0] })
@@ -358,6 +492,12 @@ if ($Action -eq "record-and-drive") {
         $trialInputs.Add($inp)
     }
 
+    $useUia = ($OcrMode -eq "uia" -or $OcrMode -eq "both")
+    $uiaProvider = $null
+    if ($useUia) {
+        $uiaProvider = Initialize-UiaSnapshotProvider
+    }
+
     $runOut = [LumenBenchWin.TrialDriver]::Execute(
         $trialInputs.ToArray(),
         $FramesDir,
@@ -374,7 +514,8 @@ if ($Action -eq "record-and-drive") {
         $CooldownMs,
         $CharDelayMs,
         6.0,
-        1.5
+        1.5,
+        $uiaProvider
     )
 
     $useOcr = ($OcrMode -eq "ocr" -or $OcrMode -eq "both")
@@ -396,9 +537,20 @@ if ($Action -eq "record-and-drive") {
             if ($useOcr -and $fr.Phase -eq "results" -and $fr.CropPngFilename) {
                 try {
                     $pngPath = Join-Path $FramesDir $fr.CropPngFilename
-                    $ocrLines = Invoke-WinRtOcrOnPng -PngPath $pngPath -Engines $ocrEngines -ExpectedFilename $tr.ExpectedFilename
+                    $ocrLines = Invoke-WinRtOcrOnPng -PngPath $pngPath -Engines $ocrEngines
                 } catch {
                     $ocrLines = @()
+                }
+            }
+            $uiaLines = $null
+            if ($null -ne $fr.UiaLines -and $fr.UiaLines.Count -gt 0 -and $null -ne $fr.UiaCapturedMs) {
+                $uiaLines = @()
+                foreach ($ul in $fr.UiaLines) {
+                    $uiaLines += [ordered]@{
+                        text = [string]$ul.Text
+                        confidence = 1.0
+                        bbox = @($ul.X, $ul.Y, $ul.W, $ul.H)
+                    }
                 }
             }
             $metaItem = [ordered]@{
@@ -414,6 +566,15 @@ if ($Action -eq "record-and-drive") {
                     t_ms = $fr.PtsMs
                     source = "winrt_ocr"
                     ocr_lines = $ocrLines
+                }
+            }
+            if ($null -ne $uiaLines) {
+                $metaItem["uia_lines"] = $uiaLines
+                $metaItem["uia_captured_ms"] = $fr.UiaCapturedMs
+                $postObs += [ordered]@{
+                    t_ms = $fr.UiaCapturedMs
+                    source = "uia"
+                    uia_lines = $uiaLines
                 }
             }
             $framesMeta += $metaItem
@@ -478,7 +639,7 @@ if ($Action -eq "reocr") {
             foreach ($fr in $framesByTrial[$tid]) {
                 if ($fr.phase -eq "results" -and $fr.crop_png) {
                     $pngPath = Join-Path $FramesDir $fr.crop_png
-                    $ocrLines = Invoke-WinRtOcrOnPng -PngPath $pngPath -Engines $ocrEngines -ExpectedFilename ([string]$ev.expected_filename)
+                    $ocrLines = Invoke-WinRtOcrOnPng -PngPath $pngPath -Engines $ocrEngines
                     $fr.ocr_lines = $ocrLines
                     $postObs += [ordered]@{
                         t_ms = $fr.pts_ms

@@ -57,11 +57,11 @@ class ICloudAndEvidenceTests(unittest.TestCase):
 
     def test_sanitize_and_sha256sums_and_tamper_detection(self) -> None:
         dirty = {
-            "path": "/Users/chenmin/Library/Application Support/Lumen",
+            "path": "/Users/alice/Library/Application Support/Lumen",
             "shared": "/Users/Shared/corpus",
             "nested": ["/home/alice/bench"],
         }
-        clean = sanitize_obj(dirty, username="chenmin")
+        clean = sanitize_obj(dirty, username="alice")
         self.assertEqual(clean["path"], "/Users/<redacted>/Library/Application Support/Lumen")
         self.assertEqual(clean["shared"], "/Users/Shared/corpus")
         self.assertEqual(clean["nested"][0], "/home/<redacted>/bench")

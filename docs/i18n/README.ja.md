@@ -249,4 +249,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-win-installer.
 ## ライセンスと商標について
 
 - **ソースコード**：[MIT License](../../LICENSE) の下で公開されています。Tinycast、Oil Find、DigUp、Luminator Index から着想を得て独立開発されました。
-- **名称と公式アイコン**：MIT ライセンスはソースコードにのみ適用され、商標権やブランド利用権を許諾するものではありません。**Lumen** の名称および公式アイコン／ロゴ素材（`app/Assets/`、`windows/assets/`、`assets/readme/lumen-logo.png` を含む）は `Surfire/Lumen` の公式リリース専用に留保されています。サードパーティによるフォーク、再配布、商用派生物では異なる名称とアイコンを使用し、公式の推奨を示唆しないでください。
+- **名称と公式アイコン**：Lumen の名称および公式の折り紙の鹿のロゴは Surfire の留保商標です。MIT ライセンスは商標権を許諾しません。フォークは公式の由来や推奨を示唆してはなりません。（公式素材には `app/Assets/`、`windows/assets/`、`assets/readme/lumen-logo.png` が含まれます。）

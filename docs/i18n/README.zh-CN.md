@@ -250,4 +250,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-win-installer.
 ## 开源协议与商标声明
 
 - **源代码**：采用 [MIT License](../../LICENSE) 开源。项目在早期独立构建时曾受到 Tinycast、Oil Find、DigUp 与 Luminator Index 的启发。
-- **名称与官方图标**：MIT 协议仅适用于源代码，不授予商标或品牌使用权。**Lumen** 名称及官方应用图标/徽标资产（含 `app/Assets/`、`windows/assets/` 与 `assets/readme/lumen-logo.png`）保留用于 `Surfire/Lumen` 官方发布；第三方 Fork、再分发或商业衍生版须使用不同的名称和图标，且不得暗示官方背书。
+- **名称与官方图标**：Lumen 名称及官方折纸鹿图标为 Surfire 保留商标。MIT 许可证不授予商标使用权，第三方不得暗示官方来源或背书。（官方资产含 `app/Assets/`、`windows/assets/` 与 `assets/readme/lumen-logo.png`。）

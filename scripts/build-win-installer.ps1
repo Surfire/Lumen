@@ -21,6 +21,8 @@ $WindowsDir = Join-Path $RepoRoot "windows"
 $CargoToml = Join-Path $WindowsDir "Cargo.toml"
 $SourceExe = Join-Path $WindowsDir "target\release\lumen-win.exe"
 $GemmaAssetsManifest = Join-Path $RepoRoot "scripts\gemma-assets.json"
+$LicenseFile = Join-Path $RepoRoot "LICENSE"
+$ThirdPartyFile = Join-Path $RepoRoot "THIRD_PARTY.md"
 $InstallerScript = Join-Path $WindowsDir "installer\lumen.iss"
 $DistDir = Join-Path $WindowsDir "dist"
 $Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
@@ -155,6 +157,12 @@ if (Test-Path -LiteralPath $PortableZipPath -PathType Leaf) {
 if (-not (Test-Path -LiteralPath $GemmaAssetsManifest -PathType Leaf)) {
     throw "Required Gemma asset manifest not found at '$GemmaAssetsManifest'."
 }
+if (-not (Test-Path -LiteralPath $LicenseFile -PathType Leaf)) {
+    throw "Required license file not found at '$LicenseFile'."
+}
+if (-not (Test-Path -LiteralPath $ThirdPartyFile -PathType Leaf)) {
+    throw "Required third-party notices file not found at '$ThirdPartyFile'."
+}
 
 Write-Host "Creating portable archive '$PortableZipPath'..."
 $PortableStageDir = Join-Path ([System.IO.Path]::GetTempPath()) ("lumen-portable-stage-" + [Guid]::NewGuid().ToString("N"))
@@ -162,15 +170,21 @@ $null = New-Item -ItemType Directory -Force -Path $PortableStageDir
 try {
     $StagedExePath = Join-Path $PortableStageDir "lumen-win.exe"
     $StagedGemmaPath = Join-Path $PortableStageDir "gemma-assets.json"
+    $StagedLicensePath = Join-Path $PortableStageDir "LICENSE"
+    $StagedThirdPartyPath = Join-Path $PortableStageDir "THIRD_PARTY.md"
     $StagedPortableFlagPath = Join-Path $PortableStageDir "portable.flag"
 
     Copy-Item -LiteralPath $SourceExe -Destination $StagedExePath -Force
     Copy-Item -LiteralPath $GemmaAssetsManifest -Destination $StagedGemmaPath -Force
+    Copy-Item -LiteralPath $LicenseFile -Destination $StagedLicensePath -Force
+    Copy-Item -LiteralPath $ThirdPartyFile -Destination $StagedThirdPartyPath -Force
     Write-Utf8NoBom -Path $StagedPortableFlagPath -Content "# Keep this file next to lumen-win.exe to enable portable mode (stores data in .\data).`n"
 
     Compress-Archive -LiteralPath @(
         $StagedExePath,
         $StagedGemmaPath,
+        $StagedLicensePath,
+        $StagedThirdPartyPath,
         $StagedPortableFlagPath
     ) -DestinationPath $PortableZipPath -Force
 }

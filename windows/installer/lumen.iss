@@ -123,6 +123,8 @@ Name: "launchonlogin"; Description: "{cm:LaunchOnLogin}"; GroupDescription: "{cm
 [Files]
 Source: "{#MySourceExe}"; DestDir: "{app}"; DestName: "lumen-win.exe"; Flags: ignoreversion
 Source: "..\..\scripts\gemma-assets.json"; DestDir: "{app}"; DestName: "gemma-assets.json"; Flags: ignoreversion
+Source: "..\..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE"; Flags: ignoreversion
+Source: "..\..\THIRD_PARTY.md"; DestDir: "{app}"; DestName: "THIRD_PARTY.md"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\Lumen"; Filename: "{app}\lumen-win.exe"; WorkingDir: "{app}"; IconFilename: "{app}\lumen-win.exe"

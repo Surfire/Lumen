@@ -29,9 +29,11 @@ def _make_synthetic_result(
     icloud_status: str,
     pinyin_hit: bool,
     dmg_mb: float | None,
+    process_count: int = 1,
 ) -> dict:
     return {
         "schema_version": 1,
+        "platform": "macos",
         "status": "measured",
         "synthetic_fixture": True,
         "tool": tool_id,
@@ -67,6 +69,7 @@ def _make_synthetic_result(
         },
         "memory_and_size": {
             "app_footprint_mib": app_mib,
+            "app_process_count": process_count,
             "shared_spotlight_mds_mib": shared_mds_mib,
             "dmg_size_mb": dmg_mb,
             "app_size_mb": round(dmg_mb * 2.1, 1) if dmg_mb else None,
@@ -107,24 +110,44 @@ class CompareAndSvgTests(unittest.TestCase):
                 "alfred.json": _make_synthetic_result(
                     "alfred", "Alfred 5", "Alfred 5", 52.0, 172.0, 6.10, 64.2, 412.0, 0.14, "FAIL", False, 19.5
                 ),
+                "ueli.json": _make_synthetic_result(
+                    "ueli",
+                    "Ueli 9 (Electron)",
+                    "Ueli 9",
+                    78.5,
+                    214.3,
+                    6.80,
+                    318.4,
+                    412.0,
+                    0.62,
+                    "not_tested",
+                    False,
+                    112.0,
+                    process_count=5,
+                ),
             }
             for fname, payload in fixtures.items():
                 (res_dir / fname).write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
             out = compare_results(res_dir, out_dir)
             self.assertTrue(out["synthetic_fixture"])
+            self.assertEqual(out["tools_count"], 6)
 
             md_text = Path(out["comparison_md"]).read_text(encoding="utf-8")
             self.assertIn("SYNTHETIC FIXTURE ONLY", md_text)
             self.assertIn("Capability Gap", md_text)
             self.assertIn("mds` + `mds_stores`", md_text)
             self.assertIn("Raycast (Search Files)", md_text)
+            self.assertIn("Ueli 9 (Electron)", md_text)
+            self.assertIn("318.4 MiB (5p)", md_text)
 
             dark_svg = Path(out["dark_svg"]).read_text(encoding="utf-8")
             light_svg = Path(out["light_svg"]).read_text(encoding="utf-8")
             self.assertNotIn("&amp;amp;", dark_svg)
             self.assertNotIn("&amp;amp;", light_svg)
             self.assertIn("Raycast (Search Files)", dark_svg)
+            self.assertIn("Ueli 9 (Electron)", dark_svg)
+            self.assertIn("318.4 MiB (5p)", dark_svg)
 
             # Verify Surfire Shared Spec v1 palette tokens
             for color in ("#0D1117", "#30363D", "#38BDF8", "#22C55E"):
@@ -156,6 +179,19 @@ class CompareAndSvgTests(unittest.TestCase):
                     raw = png_path.read_bytes()
                     self.assertTrue(raw.startswith(b"\x89PNG"))
                     self.assertGreater(len(raw), 10000)
+
+    def test_macos_compare_rejects_windows_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            res_dir = root / "results"
+            out_dir = root / "report"
+            res_dir.mkdir()
+            (res_dir / "lumen-win.json").write_text(
+                json.dumps({"platform": "windows", "tool": "lumen-win", "status": "measured"}),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "Windows result"):
+                compare_results(res_dir, out_dir)
 
 
 if __name__ == "__main__":

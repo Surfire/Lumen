@@ -59,6 +59,10 @@ def _extract_row(tool_id: str, doc: dict[str, Any] | None) -> dict[str, Any]:
             "tts_p95_s": None,
             "tts_timeout_pct": None,
             "app_footprint_mib": None,
+            "app_process_count": 0,
+            "app_main_rss_mib": None,
+            "app_helper_rss_mib": None,
+            "app_helper_process_count": 0,
             "shared_mds_mib": None,
             "idle_cpu_pct": None,
             "icloud_status": "TBD",
@@ -109,6 +113,10 @@ def _extract_row(tool_id: str, doc: dict[str, Any] | None) -> dict[str, Any]:
         "tts_p95_s": tts.get("p95_s"),
         "tts_timeout_pct": tts.get("timeout_pct"),
         "app_footprint_mib": mem.get("app_footprint_mib"),
+        "app_process_count": mem.get("app_process_count") or 0,
+        "app_main_rss_mib": mem.get("app_main_rss_mib"),
+        "app_helper_rss_mib": mem.get("app_helper_rss_mib"),
+        "app_helper_process_count": mem.get("app_helper_process_count") or 0,
         "shared_mds_mib": mem.get("shared_spotlight_mds_mib"),
         "idle_cpu_pct": idle.get("mean_cpu_pct"),
         "icloud_status": icloud.get("status") or "TBD",
@@ -141,6 +149,11 @@ def load_results_directory(
         if json_file.name in ignored_names or json_file.name.startswith("dry_run_"):
             continue
         doc = json.loads(json_file.read_text(encoding="utf-8"))
+        if str(doc.get("platform") or "").lower() == "windows":
+            raise ValueError(
+                f"Refusing to mix Windows result {json_file.name!r} into macOS comparison; "
+                "use benchmarks/launcher-bench/win/launcher_bench_win.py compare instead."
+            )
         tool_id = str(doc.get("tool") or json_file.stem)
         if doc.get("synthetic_fixture"):
             is_synthetic = True
@@ -248,10 +261,14 @@ def render_comparison_markdown(summary: dict[str, Any]) -> str:
     for r in rows:
         ver_suffix = f" `{r['version']}`" if r.get("version") else ""
         pkg = _fmt_mb(r["dmg_mb"]) if r["dmg_mb"] is not None else _fmt_mb(r["app_size_mb"])
+        fp_txt = _fmt_mib(r["app_footprint_mib"])
+        proc_cnt = int(r.get("app_process_count") or 0)
+        if r["app_footprint_mib"] is not None and proc_cnt > 1:
+            fp_txt = f"{fp_txt} ({proc_cnt}p)"
         lines.append(
             f"| **{r['label']}**{ver_suffix} | {pkg} | {_fmt_ms(r['wake_p95_ms'])} | "
             f"{_fmt_ms(r['search_p95_ms'])} | {_fmt_pct(r['hit_rate'])} | {r['pinyin_status']} | "
-            f"{_fmt_s(r['tts_p95_s'])} | {_fmt_mib(r['app_footprint_mib'])} | "
+            f"{_fmt_s(r['tts_p95_s'])} | {fp_txt} | "
             f"{_fmt_cpu(r['idle_cpu_pct'])} | {r['icloud_verdict']} |"
         )
 
@@ -259,10 +276,12 @@ def render_comparison_markdown(summary: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
-            "## 2. Shared macOS Spotlight Infrastructure (`mds` / `mds_stores`)",
+            "## 2. Shared macOS Spotlight Infrastructure (`mds` / `mds_stores`) & Multi-Process Accounting",
             "",
-            "Spotlight, Raycast, and Alfred rely on macOS's shared `mds` / `mds_stores` daemon; "
-            "its physical memory is reported separately below rather than attributed to any single third-party app.",
+            "Spotlight, Raycast, Alfred, and Ueli 9 (MIT, Electron) rely on macOS's shared `mds` / `mds_stores` daemon; "
+            "its physical memory is reported separately below rather than attributed to any single third-party app. "
+            "Multi-process Electron launchers (such as Ueli 9's main + Renderer/GPU/Plugin Helper processes) are summed transparently "
+            "with kernel-deduplicated `footprint --noCategories` (`Summary Footprint:`) and marked with `(Np)`.",
             "",
             "| Process Group | Measured Footprint | Notes |",
             "| :--- | :---: | :--- |",
@@ -272,7 +291,7 @@ def render_comparison_markdown(summary: dict[str, Any]) -> str:
         peak_mds = max(float(r["shared_mds_mib"]) for r in mds_rows)
         lines.append(
             f"| **`mds` + `mds_stores` (Shared System)** | **{_fmt_mib(peak_mds)}** | "
-            "Required by Spotlight, Raycast File Search, and Alfred; not used by Lumen |"
+            "Required by Spotlight, Raycast File Search, Alfred, and Ueli 9; not used by Lumen |"
         )
     else:
         lines.append("| **`mds` + `mds_stores` (Shared System)** | TBD | Pending local macOS run |")
@@ -284,8 +303,10 @@ def render_comparison_markdown(summary: dict[str, Any]) -> str:
             "",
             "- **Same-layer timing only**: Every number above measures end-to-end GUI pixel latency from recorded frames; internal CLI/daemon timings are excluded.",
             "- **Raycast dual entry**: Both `Raycast (Root Search)` and `Raycast (Search Files)` are reported separately.",
+            "- **Open-source Electron accounting**: `Ueli 9 (Electron)` sums its main process plus all Electron Helper (Renderer/GPU/Plugin) and descendant processes transparently.",
             "- **Pinyin capability gap**: Tools with 0% recall on `pinyin_initials` are marked `Capability Gap` and excluded from aggregate latency and speedup ratios.",
             "- **Out of scope**: Third-party SaaS extension stores (Raycast Store / Alfred Workflows), system settings deep actions, and cloud clipboard sync.",
+            "- **No cross-OS chart mixing**: Compare Windows launchers (`lumen-win`, `flow-launcher`, `powertoys-run`, `everything`) separately via `benchmarks/launcher-bench/win/`.",
             "",
         ]
     )

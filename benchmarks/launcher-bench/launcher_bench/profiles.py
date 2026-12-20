@@ -24,6 +24,8 @@ class ToolProfile:
     # launcher input + Top-5 result rows for center-screen macOS launchers.
     default_roi_norm: tuple[float, float, float, float]
     notes: str
+    helper_process_prefixes: tuple[str, ...] = ()
+    license: str = ""
 
 
 TOOL_PROFILES: dict[str, ToolProfile] = {
@@ -51,7 +53,8 @@ TOOL_PROFILES: dict[str, ToolProfile] = {
         short_label="Spotlight",
         app_paths=("/System/Library/CoreServices/Spotlight.app",),
         bundle_id="com.apple.Spotlight",
-        process_names=("Spotlight",),
+        process_names=("Spotlight", "Siri AI"),
+        helper_process_prefixes=("CampoRemoteService",),
         uses_spotlight_mds=True,
         default_hotkey="command+space",
         mode_switch_command=None,
@@ -92,18 +95,44 @@ TOOL_PROFILES: dict[str, ToolProfile] = {
         display_name="Alfred 5",
         short_label="Alfred 5",
         app_paths=(
+            "/Applications/Alfred 6.app",
+            "~/Applications/Alfred 6.app",
             "/Applications/Alfred 5.app",
             "~/Applications/Alfred 5.app",
             "/Applications/Alfred 4.app",
         ),
         bundle_id="com.runningwithcrayons.Alfred",
-        process_names=("Alfred", "Alfred 5"),
+        process_names=("Alfred", "Alfred 6", "Alfred 5"),
         uses_spotlight_mds=True,
         default_hotkey="option+space",
         mode_switch_command=None,
         query_prefix="'",
         default_roi_norm=(0.20, 0.14, 0.60, 0.58),
         notes="Alfred native file search via space/' prefix backed by macOS Spotlight metadata.",
+    ),
+    "ueli": ToolProfile(
+        tool_id="ueli",
+        display_name="Ueli 9 (Electron)",
+        short_label="Ueli 9",
+        app_paths=(
+            "/Applications/Ueli.app",
+            "~/Applications/Ueli.app",
+            "/Applications/ueli.app",
+            "~/Applications/ueli.app",
+        ),
+        bundle_id="com.electron.ueli",
+        process_names=("Ueli", "ueli"),
+        uses_spotlight_mds=True,
+        default_hotkey="option+space",
+        mode_switch_command=None,
+        query_prefix="",
+        default_roi_norm=(0.20, 0.14, 0.60, 0.58),
+        helper_process_prefixes=("Ueli Helper", "ueli Helper"),
+        license="MIT",
+        notes=(
+            "Open-source MIT Electron launcher (Ueli 9.x); macOS File Search relies on "
+            "Spotlight mdfind; Electron main + Helper/Renderer/GPU/Plugin processes summed transparently."
+        ),
     ),
 }
 
@@ -113,6 +142,7 @@ CANONICAL_TOOL_ORDER = (
     "raycast-root",
     "raycast-files",
     "alfred",
+    "ueli",
 )
 
 

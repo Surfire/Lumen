@@ -1,10 +1,12 @@
-# `launcher-bench` — Reproducible Black-Box macOS Launcher Benchmark Harness
+# `launcher-bench` — Reproducible Black-Box Cross-Platform Launcher Benchmark Harness
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-`launcher-bench` is a self-contained, MIT-licensed black-box benchmark harness for macOS file launchers (**Lumen**, **macOS Spotlight**, **Raycast**, and **Alfred 5**). It captures real desktop GUI pixels with `ScreenCaptureKit`, drives unmodified retail/open-source binaries via `CGEvent`, synchronizes frame timestamps with a 34-bit top-of-screen optical sync bar, verifies Top-5 hit rendering via Apple Vision OCR, and outputs auditable `SHA256SUMS.txt` evidence alongside Markdown and dark/light Surfire SVGs.
+`launcher-bench` is a self-contained, MIT-licensed black-box benchmark harness for **macOS** (**Lumen**, **macOS Spotlight**, **Raycast**, **Alfred 5**, and open-source **Ueli 9**) and **Windows** (**Lumen Windows**, **Flow Launcher**, **PowerToys Run**, and **Everything NTFS Ref** — see [win/README.md](win/README.md)).
 
-> **Zero Fabricated Results Policy**: Every competitor cell stays `TBD (pending local run)` until executed live on real hardware with `launcher-bench run`. Never cite synthetic fixture test outputs as measured benchmarks.
+On macOS, it captures real desktop GUI pixels with `ScreenCaptureKit`, drives unmodified retail/open-source binaries via `CGEvent`, synchronizes frame timestamps with a 34-bit top-of-screen optical sync bar, verifies Top-5 hit rendering via Apple Vision OCR, and outputs auditable `SHA256SUMS.txt` evidence alongside Markdown and dark/light Surfire SVGs.
+
+> **Zero Fabricated Results Policy**: Every competitor cell stays `TBD (pending local run)` until executed live on real hardware with `launcher-bench run` (or `win/launcher-bench-win.ps1 run`). Never cite synthetic fixture test outputs as measured benchmarks.
 
 ---
 
@@ -12,9 +14,11 @@
 
 1. **Strict Same-Layer GUI Timing**: Never compare internal CLI or daemon milliseconds against a competitor's full GUI window. Every launcher is measured from `T0` (OS hotkey event) → `T1` (first visible input frame) and `T2` (final keystroke event) → `T3` (target filename rendered inside Top-5 results).
 2. **Raycast Dual-Entry Policy**: Raycast is benchmarked through both **`raycast-root`** (default hotkey root search) and **`raycast-files`** (explicit `Search Files` command) so file-search capability is never underrepresented.
-3. **Separate Shared `mds` / `mds_stores` Accounting**: Spotlight, Raycast, and Alfred depend on macOS's shared `mds` / `mds_stores` daemons. Their physical memory is recorded and reported in a dedicated **`shared_spotlight_mds_mib`** row rather than folded into a single app's private footprint.
-4. **Pinyin Initials as `Capability Gap`**: `pinyin_initials` queries (e.g. `cwbg 5012` → `财务报告-5012.txt`) carry `"capability_check": true`. Tools with 0% recall on Pinyin are marked **`Capability Gap`** and strictly excluded from aggregate hit latency and speedup ratios.
-5. **Out-of-Scope Transparency**: Third-party SaaS extension stores (Raycast Store / Alfred Workflows), system settings deep actions, and cloud clipboard sync are explicitly **out of scope** for this file-search benchmark.
+3. **Separate Shared `mds` / `mds_stores` Accounting**: Spotlight, Raycast, Alfred, and Ueli 9 depend on macOS's shared `mds` / `mds_stores` daemons. Their physical memory is recorded and reported in a dedicated **`shared_spotlight_mds_mib`** row rather than folded into a single app's private footprint.
+4. **Transparent Multi-Process Electron Accounting (`ueli`)**: Open-source **Ueli 9 (MIT, Electron)** spawns multiple `Ueli Helper` processes (Renderer, GPU, Plugin, Crashpad). `launcher-bench` sums main + all Electron helpers using macOS `footprint --noCategories` (`Summary Footprint:`) to avoid double-counting shared pages while showing the true multi-process footprint (`(Np)`).
+5. **Pinyin Initials as `Capability Gap`**: `pinyin_initials` queries (e.g. `cwbg 5012` → `财务报告-5012.txt`) carry `"capability_check": true`. Tools with 0% recall on Pinyin are marked **`Capability Gap`** and strictly excluded from aggregate hit latency and speedup ratios.
+6. **Out-of-Scope Transparency**: Third-party SaaS extension stores (Raycast Store / Alfred Workflows / Ueli extensions beyond File Search), system settings deep actions, and cloud clipboard sync are explicitly **out of scope** for this file-search benchmark.
+7. **No Cross-OS Chart Mixing**: Windows runs use the exact same deterministic `seed=42` 500K corpus and 40 blind queries, but macOS and Windows `compare` commands strictly reject mixed result JSONs and generate separate OS charts.
 
 ---
 
@@ -30,7 +34,7 @@
    - **Accessibility**: `System Settings → Privacy & Security → Accessibility`
 3. **Spotlight Indexing Readiness**:
    - Place the synthetic corpus inside your home folder (for example `~/LauncherBenchCorpus`), **not** `/tmp`, because macOS excludes `/tmp` from Spotlight indexing by default.
-   - Verify `mdutil -s ~/LauncherBenchCorpus` reports `Indexing enabled.` and wait until `mds` / `mds_stores` finishes indexing before starting Spotlight, Raycast, or Alfred runs.
+   - Verify `mdutil -s ~/LauncherBenchCorpus` reports `Indexing enabled.` and wait until `mds` / `mds_stores` finishes indexing before starting Spotlight, Raycast, Alfred, or Ueli runs.
 4. **iCloud `SF_DATALESS` Audit Directory (Optional)**:
    - Pre-place 5 unhydrated cloud placeholder files in an iCloud Drive test folder (verify `ls -lO` shows the `dataless` flag and `st_blocks == 0` before running) and pass `--icloud-dir`.
 
@@ -52,17 +56,18 @@ Run from `benchmarks/launcher-bench/`:
 
 ### 2. Run Each Launcher One by One (Black-Box, Unmodified Binaries)
 
-First verify permissions and environment without injecting keystrokes:
+First verify permissions, running processes (including Electron helpers for Ueli), and environment without injecting keystrokes:
 
 ```sh
+./launcher-bench preflight --tool ueli --corpus ~/LauncherBenchCorpus
 ./launcher-bench run --tool lumen --corpus ~/LauncherBenchCorpus --out-dir ./shootout-run --dry-run
 ```
 
 Then run each launcher cleanly (120fps recommended on ProMotion Macs; adjust `--hotkey` if customized):
 
 ```sh
-# 1. Lumen v0.12.1 (default Option+Space)
-./launcher-bench run --tool lumen --corpus ~/LauncherBenchCorpus --out-dir ./shootout-run --fps 120 --hotkey option+space --dmg ~/Downloads/Lumen-0.12.1-universal.dmg --icloud-dir ~/Library/Mobile\ Documents/com~apple~CloudDocs/LauncherBenchDataless
+# 1. Lumen v0.13.0 (default Option+Space)
+./launcher-bench run --tool lumen --corpus ~/LauncherBenchCorpus --out-dir ./shootout-run --fps 120 --hotkey option+space --dmg ~/Downloads/Lumen-0.13.0-universal.dmg --icloud-dir ~/Library/Mobile\ Documents/com~apple~CloudDocs/LauncherBenchDataless
 
 # 2. macOS Spotlight (Command+Space)
 ./launcher-bench run --tool spotlight --corpus ~/LauncherBenchCorpus --out-dir ./shootout-run --fps 120 --hotkey command+space --icloud-dir ~/Library/Mobile\ Documents/com~apple~CloudDocs/LauncherBenchDataless
@@ -75,6 +80,9 @@ Then run each launcher cleanly (120fps recommended on ProMotion Macs; adjust `--
 
 # 5. Alfred 5 (native file prefix "'")
 ./launcher-bench run --tool alfred --corpus ~/LauncherBenchCorpus --out-dir ./shootout-run --fps 120 --hotkey option+space --prefix "'" --dmg ~/Downloads/Alfred_5.dmg --icloud-dir ~/Library/Mobile\ Documents/com~apple~CloudDocs/LauncherBenchDataless
+
+# 6. Ueli 9 (MIT, Electron — enable File Search extension using Spotlight/mdfind backend)
+./launcher-bench run --tool ueli --corpus ~/LauncherBenchCorpus --out-dir ./shootout-run --fps 120 --hotkey option+space --dmg ~/Downloads/Ueli.dmg --icloud-dir ~/Library/Mobile\ Documents/com~apple~CloudDocs/LauncherBenchDataless
 ```
 
 > Tip: Do not touch mouse/keyboard while `record-and-drive` or `Time-to-Searchable` is executing, and ensure only the benchmarked launcher owns the configured `--hotkey` during its run.
@@ -94,15 +102,29 @@ Then run each launcher cleanly (120fps recommended on ProMotion Macs; adjust `--
 
 ---
 
-## Live Shootout Status Table (`TBD`)
+## macOS Live Shootout Status Table (`TBD`)
 
 | Launcher (macOS) | Package `.dmg` | GUI Wake `p95` | Search Hit `p95` (500K) | New-File Searchable `p95` | App Footprint | 60s Idle CPU | iCloud Zero-Pull |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Lumen `v0.12.1`** | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| **Lumen `v0.13.0`** | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
 | **macOS Spotlight** | Built-in | `TBD` | `TBD` | `TBD` | `TBD` *(+`mds` separate)* | `TBD` | `TBD` |
 | **Raycast (Root Search)** | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` *(+`mds` separate)* | `TBD` | `TBD` |
 | **Raycast (Search Files)** | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` *(+`mds` separate)* | `TBD` | `TBD` |
 | **Alfred 5** | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` *(+`mds` separate)* | `TBD` | `TBD` |
+| **Ueli 9 (MIT, Electron)** | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` *(main+helpers, +`mds` separate)* | `TBD` | `TBD` |
+
+---
+
+## Windows Shootout Harness (`benchmarks/launcher-bench/win/`)
+
+For reproducible Windows 10/11 black-box benchmarking using the **exact same `seed=42` 500,000-file corpus and 40 blind queries** (strictly separate OS charts — never mixed with macOS SVGs), see **[win/README.md](win/README.md)**.
+
+| Launcher (Windows) | License / Scope | Installer | GUI Wake `p95` | Search Hit `p95` (500K) | Total Private WS (Main+Helpers) | 60s Idle CPU |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Lumen Windows** | MIT (Full Launcher) | `TBD` | `TBD` | `TBD` | `TBD` *(+WebView2)* | `TBD` |
+| **Flow Launcher** | MIT (Full Launcher) | `TBD` | `TBD` | `TBD` | `TBD` *(+plugins/bundled)* | `TBD` |
+| **PowerToys Run** | MIT (Full Launcher) | `TBD` | `TBD` | `TBD` | `TBD` *(+`PowerToys.exe`)* | `TBD` |
+| **Everything (NTFS Ref)** | Freeware *(filename ref only)* | `TBD` | `TBD` | `TBD` | `TBD` *(+Service)* | `TBD` |
 
 ---
 

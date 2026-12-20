@@ -10,6 +10,15 @@ import subprocess
 import time
 from typing import Any
 
+_SUMMARY_FOOTPRINT_RE = re.compile(
+    r"Summary Footprint:\s*([0-9]+(?:\.[0-9]+)?)\s*([KMGB]?i?B?)?",
+    re.IGNORECASE,
+)
+_FOOTPRINT_HEADER_RE = re.compile(
+    r"^[^\n=]+\[(\d+)\]:[^\n]*$",
+    re.MULTILINE,
+)
+_FOOTPRINT_SUMMARY_BOUNDARY_RE = re.compile(r"^Summary Footprint:", re.MULTILINE | re.IGNORECASE)
 _FOOTPRINT_LINE_RE = re.compile(
     r"(?:phys_footprint|Physical footprint)\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*([KMGB]?i?B?)?",
     re.IGNORECASE,
@@ -30,16 +39,40 @@ _UNIT_TO_MIB = {
 }
 
 
+def _to_mib(val_str: str, unit: str) -> float:
+    return float(val_str) * _UNIT_TO_MIB.get(unit.upper(), 1.0)
+
+
 def parse_footprint_output(text: str) -> float | None:
-    """Sum physical footprint (MiB) across process blocks in macOS `footprint` output."""
+    """Parse deduplicated multi-PID Summary Footprint or sum per-PID physical footprints (MiB)."""
+    summary_matches = _SUMMARY_FOOTPRINT_RE.findall(text)
+    if summary_matches:
+        val_str, unit = summary_matches[-1]
+        return round(_to_mib(val_str, unit), 2)
+
     matches = _FOOTPRINT_LINE_RE.findall(text)
     if not matches:
         return None
-    total_mib = 0.0
-    for val_str, unit in matches:
-        scale = _UNIT_TO_MIB.get(unit.upper(), 1.0)
-        total_mib += float(val_str) * scale
+    total_mib = sum(_to_mib(val_str, unit) for val_str, unit in matches)
     return round(total_mib, 2)
+
+
+def parse_footprint_by_pid(text: str) -> dict[int, float]:
+    """Extract per-PID physical footprint (MiB) from macOS `footprint` output sections."""
+    result: dict[int, float] = {}
+    headers = list(_FOOTPRINT_HEADER_RE.finditer(text))
+    summary_match = _FOOTPRINT_SUMMARY_BOUNDARY_RE.search(text)
+    end_limit = summary_match.start() if summary_match else len(text)
+    for idx, hdr in enumerate(headers):
+        start = hdr.end()
+        end = headers[idx + 1].start() if idx + 1 < len(headers) else end_limit
+        if start >= end:
+            continue
+        body = text[start:end]
+        match = _FOOTPRINT_LINE_RE.search(body)
+        if match:
+            result[int(hdr.group(1))] = round(_to_mib(match.group(1), match.group(2)), 2)
+    return result
 
 
 def parse_ps_output(text: str) -> list[dict[str, Any]]:
@@ -73,8 +106,55 @@ def parse_ps_output(text: str) -> list[dict[str, Any]]:
     return rows
 
 
-def find_matching_processes(process_names: list[str] | tuple[str, ...]) -> list[dict[str, Any]]:
-    """Return live processes matching any target executable basename or .app path."""
+def match_processes_from_rows(
+    all_rows: list[dict[str, Any]],
+    process_names: list[str] | tuple[str, ...],
+    helper_process_prefixes: list[str] | tuple[str, ...] = (),
+) -> list[dict[str, Any]]:
+    """Match target launcher main and helper/Electron processes from parsed `ps` rows."""
+    targets = {name.lower() for name in process_names}
+    helper_prefixes = tuple(prefix.lower() for prefix in helper_process_prefixes if prefix)
+    matched: list[dict[str, Any]] = []
+    matched_pids: set[int] = set()
+
+    for row in all_rows:
+        base_lower = row["basename"].lower()
+        comm_lower = row["comm"].lower()
+        is_nested_helper_path = ".app/contents/frameworks/" in comm_lower or ".app/contents/helpers/" in comm_lower
+        in_app_bundle = any(f"/{t}.app/" in comm_lower for t in targets)
+        matches_helper_prefix = any(base_lower.startswith(p) for p in helper_prefixes)
+
+        if base_lower in targets and not is_nested_helper_path:
+            role = "main"
+        elif in_app_bundle or matches_helper_prefix:
+            role = "helper"
+        else:
+            continue
+
+        annotated = dict(row)
+        annotated["role"] = role
+        matched.append(annotated)
+        matched_pids.add(row["pid"])
+
+    # Include child helper processes spawned directly or transitively by matched launcher PIDs.
+    changed = True
+    while changed:
+        changed = False
+        for row in all_rows:
+            if row["pid"] not in matched_pids and row["ppid"] in matched_pids:
+                annotated = dict(row)
+                annotated["role"] = "helper"
+                matched.append(annotated)
+                matched_pids.add(row["pid"])
+                changed = True
+    return matched
+
+
+def find_matching_processes(
+    process_names: list[str] | tuple[str, ...],
+    helper_process_prefixes: list[str] | tuple[str, ...] = (),
+) -> list[dict[str, Any]]:
+    """Return live processes matching any target executable basename, .app path, or helper prefix."""
     res = subprocess.run(
         ["ps", "-axo", "pid=,ppid=,rss=,pcpu=,comm="],
         capture_output=True,
@@ -84,38 +164,21 @@ def find_matching_processes(process_names: list[str] | tuple[str, ...]) -> list[
     )
     if res.returncode != 0:
         return []
-    targets = {name.lower() for name in process_names}
     all_rows = parse_ps_output(res.stdout)
-    matched: list[dict[str, Any]] = []
-    matched_pids: set[int] = set()
-
-    for row in all_rows:
-        base_lower = row["basename"].lower()
-        comm_lower = row["comm"].lower()
-        is_direct = base_lower in targets or any(f"/{t}.app/" in comm_lower for t in targets)
-        if is_direct:
-            matched.append(row)
-            matched_pids.add(row["pid"])
-
-    # Include child helper processes spawned directly by matched launcher PIDs.
-    changed = True
-    while changed:
-        changed = False
-        for row in all_rows:
-            if row["pid"] not in matched_pids and row["ppid"] in matched_pids:
-                matched.append(row)
-                matched_pids.add(row["pid"])
-                changed = True
-    return matched
+    return match_processes_from_rows(
+        all_rows,
+        process_names=process_names,
+        helper_process_prefixes=helper_process_prefixes,
+    )
 
 
-def _measure_pids_footprint(pids: list[int], fallback_rss_kib: int) -> tuple[float | None, str]:
+def _measure_pids_footprint(pids: list[int], fallback_rss_kib: int) -> tuple[float | None, str, dict[int, float]]:
     if not pids:
-        return None, "not_running"
+        return None, "not_running", {}
     if platform.system() == "Darwin":
         try:
             res = subprocess.run(
-                ["footprint", *[str(p) for p in pids]],
+                ["footprint", "--noCategories", *[str(p) for p in pids]],
                 capture_output=True,
                 text=True,
                 timeout=15,
@@ -124,34 +187,84 @@ def _measure_pids_footprint(pids: list[int], fallback_rss_kib: int) -> tuple[flo
             if res.returncode == 0:
                 parsed = parse_footprint_output(res.stdout)
                 if parsed is not None:
-                    return parsed, "footprint"
+                    return parsed, "footprint", parse_footprint_by_pid(res.stdout)
         except Exception:
             pass
-    return round(fallback_rss_kib / 1024.0, 2), "ps_rss_fallback"
+    return round(fallback_rss_kib / 1024.0, 2), "ps_rss_fallback", {}
 
 
-def measure_process_group_footprint(process_names: list[str] | tuple[str, ...]) -> dict[str, Any]:
-    """Measure target app process-group footprint AND separate Spotlight mds/mds_stores footprint."""
-    app_procs = find_matching_processes(process_names)
-    app_pids = [p["pid"] for p in app_procs]
+def summarize_process_group_memory(
+    app_procs: list[dict[str, Any]],
+    mds_procs: list[dict[str, Any]],
+    app_mib: float | None,
+    app_method: str,
+    mds_mib: float | None,
+    mds_method: str,
+    per_pid_footprint_mib: dict[int, float] | None = None,
+) -> dict[str, Any]:
+    """Summarize main + helper/Electron process-group memory separately from shared mds."""
+    fp_map = per_pid_footprint_mib or {}
+    main_procs = [p for p in app_procs if p.get("role", "main") == "main"]
+    helper_procs = [p for p in app_procs if p.get("role") == "helper"]
     app_rss_kib = sum(p["rss_kib"] for p in app_procs)
-    app_mib, app_method = _measure_pids_footprint(app_pids, app_rss_kib)
-
-    mds_procs = find_matching_processes(("mds", "mds_stores"))
-    mds_pids = [p["pid"] for p in mds_procs]
+    main_rss_kib = sum(p["rss_kib"] for p in main_procs)
+    helper_rss_kib = sum(p["rss_kib"] for p in helper_procs)
     mds_rss_kib = sum(p["rss_kib"] for p in mds_procs)
-    mds_mib, mds_method = _measure_pids_footprint(mds_pids, mds_rss_kib)
+
+    process_details = [
+        {
+            "pid": p["pid"],
+            "ppid": p["ppid"],
+            "basename": p["basename"],
+            "role": p.get("role", "main"),
+            "rss_mib": round(p["rss_kib"] / 1024.0, 2),
+            "footprint_mib": fp_map.get(p["pid"]),
+            "cpu_pct": p["cpu_pct"],
+        }
+        for p in app_procs
+    ]
 
     return {
         "app_footprint_mib": app_mib,
         "app_rss_mib": round(app_rss_kib / 1024.0, 2) if app_procs else None,
+        "app_main_rss_mib": round(main_rss_kib / 1024.0, 2) if main_procs else (0.0 if app_procs else None),
+        "app_helper_rss_mib": round(helper_rss_kib / 1024.0, 2) if helper_procs else (0.0 if app_procs else None),
         "app_process_count": len(app_procs),
+        "app_main_process_count": len(main_procs),
+        "app_helper_process_count": len(helper_procs),
         "app_method": app_method,
+        "app_processes": process_details,
         "shared_spotlight_mds_mib": mds_mib,
         "shared_spotlight_mds_rss_mib": round(mds_rss_kib / 1024.0, 2) if mds_procs else None,
         "shared_spotlight_mds_process_count": len(mds_procs),
         "shared_spotlight_mds_method": mds_method,
     }
+
+
+def measure_process_group_footprint(
+    process_names: list[str] | tuple[str, ...],
+    helper_process_prefixes: list[str] | tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Measure target app process-group footprint AND separate Spotlight mds/mds_stores footprint."""
+    app_procs = find_matching_processes(process_names, helper_process_prefixes=helper_process_prefixes)
+    app_pids = [p["pid"] for p in app_procs]
+    app_rss_kib = sum(p["rss_kib"] for p in app_procs)
+    app_mib, app_method, app_per_pid = _measure_pids_footprint(app_pids, app_rss_kib)
+
+    mds_procs = find_matching_processes(("mds", "mds_stores"))
+    mds_pids = [p["pid"] for p in mds_procs]
+    mds_rss_kib = sum(p["rss_kib"] for p in mds_procs)
+    mds_mib, mds_method, _ = _measure_pids_footprint(mds_pids, mds_rss_kib)
+
+    return summarize_process_group_memory(
+        app_procs=app_procs,
+        mds_procs=mds_procs,
+        app_mib=app_mib,
+        app_method=app_method,
+        mds_mib=mds_mib,
+        mds_method=mds_method,
+        per_pid_footprint_mib=app_per_pid,
+    )
 
 
 def measure_package_sizes(app_path: Path | None, dmg_path: Path | None = None) -> dict[str, Any]:
@@ -186,6 +299,7 @@ def measure_idle_cpu(
     process_names: list[str] | tuple[str, ...],
     duration_s: float = 60.0,
     interval_s: float = 1.0,
+    helper_process_prefixes: list[str] | tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Sample process-group steady-state idle %CPU over duration_s."""
     if duration_s <= 0:
@@ -202,7 +316,7 @@ def measure_idle_cpu(
     start = time.monotonic()
     deadline = start + duration_s
     while True:
-        procs = find_matching_processes(process_names)
+        procs = find_matching_processes(process_names, helper_process_prefixes=helper_process_prefixes)
         samples.append(round(sum(p["cpu_pct"] for p in procs), 3))
         now = time.monotonic()
         if now >= deadline:

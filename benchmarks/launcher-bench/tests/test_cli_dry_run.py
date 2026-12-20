@@ -57,6 +57,31 @@ class CliDryRunTests(unittest.TestCase):
             ok, errs = verify_sha256sums(out_dir, out_dir / "SHA256SUMS.txt")
             self.assertTrue(ok, errs)
 
+            pre = subprocess.run(
+                [str(CLI_BIN), "preflight", "--tool", "ueli", "--corpus", str(corpus)],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=30,
+            )
+            pre_json = json.loads(pre.stdout)
+            self.assertEqual(pre_json["tool"], "ueli")
+            self.assertIn("running_processes", pre_json)
+
+            dry_ueli = subprocess.run(
+                [str(CLI_BIN), "run", "--tool", "ueli", "--corpus", str(corpus), "--out-dir", str(out_dir), "--dry-run"],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=60,
+            )
+            dry_ueli_json = json.loads(dry_ueli.stdout)
+            self.assertEqual(dry_ueli_json["platform"], "macos")
+            self.assertEqual(dry_ueli_json["tool"], "ueli")
+            self.assertEqual(dry_ueli_json["hotkey"], "option+space")
+            self.assertIsNone(dry_ueli_json["metrics"])
+            self.assertTrue((out_dir / "dry_run_ueli.json").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

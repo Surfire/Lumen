@@ -4367,7 +4367,12 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
 
     let engine = LauncherEngine(executable: lumenBin, database: dbURL, useCoreLibrary: true)
     try propCheck(engine.usesCoreLibrary, "Perf regression test must exercise in-process CoreSearchConnection")
-    let model = Launcher(engine: engine, defaults: defaults, locale: "en")
+    let model = Launcher(
+        engine: engine,
+        defaults: defaults,
+        locale: "en",
+        bookmarkLibrary: BookmarkLibrary(defaults: defaults, sources: [])
+    )
     defer { model.close() }
     model.start(automaticallyIndex: false)
     let startDeadline = ContinuousClock.now + .seconds(3)
@@ -4425,12 +4430,21 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
         dismissContext: {},
         replaceTranslationSelection: {}
     ))
+    let renderPanel = NSPanel(
+        contentRect: NSRect(x: -4000, y: -4000, width: 680, height: 84),
+        styleMask: [.borderless, .nonactivatingPanel],
+        backing: .buffered,
+        defer: true
+    )
     hostView.sizingOptions = []
-    panel.contentView = hostView
-    panel.alphaValue = 0
-    panel.setFrame(NSRect(x: -4000, y: -4000, width: 680, height: 84), display: false)
-    panel.orderBack(nil)
-    defer { panel.orderOut(nil) }
+    renderPanel.contentView = hostView
+    renderPanel.alphaValue = 0
+    renderPanel.setFrame(NSRect(x: -4000, y: -4000, width: 680, height: 84), display: false)
+    // Keep searchToRender on a fresh panel that has never been ordered into WindowServer
+    // (the geometry panel above already called orderBack, keeping a live CA::Context across
+    // orderOut that triggers CABackingStoreSynchronize / wait_for_synchronize stalls on
+    // the first commits). Order renderPanel back right before the mouseMoved/hover settle check.
+    defer { renderPanel.orderOut(nil) }
 
     var pendingSearchContinuation: CheckedContinuation<Void, Never>?
     model.onSearchResultsUpdated = {
@@ -4440,7 +4454,7 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
             rows: model.visibleResults,
             showsResults: model.showsResults
         )
-        controller.applyTargetSize(target, to: panel, instant: false)
+        controller.applyTargetSize(target, to: renderPanel, instant: false)
         if let cont = pendingSearchContinuation {
             pendingSearchContinuation = nil
             cont.resume()
@@ -4454,7 +4468,7 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
         pendingSearchContinuation = cont
         model.setQuery("Q4Summary")
     }
-    hostView.frame = NSRect(x: 0, y: 0, width: panel.frame.width, height: max(0, panel.frame.height - 56))
+    hostView.frame = NSRect(x: 0, y: 0, width: renderPanel.frame.width, height: max(0, renderPanel.frame.height - 56))
     hostView.needsLayout = true
     hostView.layoutSubtreeIfNeeded()
     CATransaction.flush()
@@ -4464,7 +4478,7 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
         pendingSearchContinuation = cont
         model.setQuery("SummaryReport")
     }
-    hostView.frame = NSRect(x: 0, y: 0, width: panel.frame.width, height: max(0, panel.frame.height - 56))
+    hostView.frame = NSRect(x: 0, y: 0, width: renderPanel.frame.width, height: max(0, renderPanel.frame.height - 56))
     hostView.needsLayout = true
     hostView.layoutSubtreeIfNeeded()
     CATransaction.flush()
@@ -4482,7 +4496,7 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
         }
         let t1 = CFAbsoluteTimeGetCurrent()
         try propCheck(!model.hits.isEmpty, "Expected hits for query '\(q)'")
-        hostView.frame = NSRect(x: 0, y: 0, width: panel.frame.width, height: max(0, panel.frame.height - 56))
+        hostView.frame = NSRect(x: 0, y: 0, width: renderPanel.frame.width, height: max(0, renderPanel.frame.height - 56))
         hostView.needsLayout = true
         hostView.layoutSubtreeIfNeeded()
         CATransaction.flush()
@@ -4502,6 +4516,7 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
                   "Cached Launcher.disambiguatedParents must match SearchWindow.disambiguatedParentMap(for:)")
 
     // Exercise pointer movement events & rapid selection churn across row bounds (strictly inside offscreen window).
+    renderPanel.orderBack(nil)
     for step in 0..<16 {
         model.moveSelection(step % 2 == 0 ? 1 : -1)
         let y = CGFloat(40 + (step % 8) * 44)
@@ -4510,13 +4525,13 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
             location: NSPoint(x: 200, y: min(max(10, y), max(10, hostView.frame.height - 10))),
             modifierFlags: [],
             timestamp: ProcessInfo.processInfo.systemUptime,
-            windowNumber: panel.windowNumber,
+            windowNumber: renderPanel.windowNumber,
             context: nil,
             eventNumber: step,
             clickCount: 0,
             pressure: 0
         ) {
-            panel.sendEvent(moveEvent)
+            renderPanel.sendEvent(moveEvent)
         }
         try await Task.sleep(for: .milliseconds(2))
     }
@@ -4612,6 +4627,11 @@ struct SwiftPropertyRunner {
         try runSuite("LauncherFileQuery & HotKey & BareDictionaryWord (6a0d638, 1c4f7c0, 0d0a788)") {
             try testLauncherFileQueryAndHotKey(rng: &rng)
         }
+        // Run the latency-sensitive hover/search-to-render suite before WKWebView tests spawn
+        // asynchronous WebContent/NetworkProcess XPC work onto com.apple.main-thread.
+        try await runAsyncSuite("macOS P0 Hover/Layout Loop Fix, Instant Wake & Search-to-Render Invariants") {
+            try await testMacOSHoverLoopFixAndWakeRenderPerf()
+        }
         try await runAsyncSuite("FileAction Cloud Boundary, LocalFile & DocumentPreviewRenderer (01440e3, 6a0d638)") {
             try await testCloudBoundaryAndPreviewRenderer()
         }
@@ -4659,9 +4679,6 @@ struct SwiftPropertyRunner {
         }
         try runSuite("Issue #94 Double-Tap Modifier HotKey Codable, Rust C FFI & Lifecycle") {
             try testDoubleTapModifierHotKeyAndFFI()
-        }
-        try await runAsyncSuite("macOS P0 Hover/Layout Loop Fix, Instant Wake & Search-to-Render Invariants") {
-            try await testMacOSHoverLoopFixAndWakeRenderPerf()
         }
         try await runAsyncSuite("Issue #100 Gemma Uninstall Safety, Dependency Cascade & State Reset") {
             try await testGemmaUninstallSafetyAndDependencyCleanup()

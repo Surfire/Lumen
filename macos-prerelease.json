@@ -1,7 +1,7 @@
 {
-  "version": "0.14.0-rc.1",
-  "build": "87",
-  "sha256": "994957417966e93de34f36cd20396661e0535fd9d254cbff636759b7098f7cf4",
-  "url": "https://github.com/Surfire/Lumen/releases/download/v0.14.0-rc.1/Lumen-macos-universal.zip",
-  "notes": "Lumen v0.14.0-rc.1 (macOS 14+ & Windows 11)"
+  "version": "0.14.0",
+  "build": "88",
+  "sha256": "74cc49f8103df346faae072733b3b63a87d1e542a054ae17433fa58949a2501a",
+  "url": "https://github.com/Surfire/Lumen/releases/download/v0.14.0/Lumen-macos-universal.zip",
+  "notes": "Lumen v0.14.0 (macOS 14+ & Windows 11)"
 }

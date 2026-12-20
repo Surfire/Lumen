@@ -181,6 +181,25 @@ mod engine {
         time::{Duration, Instant},
     };
 
+    #[cfg(test)]
+    #[derive(Default)]
+    pub(super) struct TestClock {
+        offset_ns: std::sync::atomic::AtomicU64,
+    }
+
+    #[cfg(test)]
+    impl TestClock {
+        #[cfg_attr(windows, allow(dead_code))]
+        pub(super) fn advance(&self, delta: Duration) {
+            let nanos = u64::try_from(delta.as_nanos()).unwrap_or(u64::MAX);
+            self.offset_ns.fetch_add(nanos, Ordering::AcqRel);
+        }
+
+        fn at(&self, now: Instant) -> Instant {
+            now + Duration::from_nanos(self.offset_ns.load(Ordering::Acquire))
+        }
+    }
+
     pub(super) struct MaintenancePolicy {
         pub(super) periodic: Duration,
         pub(super) recovery_cooldown: Duration,
@@ -192,6 +211,8 @@ mod engine {
         pub(super) burst_quiet: Duration,
         #[cfg(test)]
         pub(super) burst_max_hold: Duration,
+        #[cfg(test)]
+        pub(super) periodic_clock: Option<Arc<TestClock>>,
     }
 
     pub(super) const MIN_UPDATE_INTERVAL: Duration = Duration::from_millis(300);
@@ -739,6 +760,8 @@ mod engine {
             burst_quiet: BURST_QUIET,
             #[cfg(test)]
             burst_max_hold: BURST_MAX_HOLD,
+            #[cfg(test)]
+            periodic_clock: None,
         };
         backend::install_invalidation(&conn)?;
         let res = maintain_with_stop(
@@ -1924,7 +1947,14 @@ mod engine {
             burst_quiet,
             #[cfg(test)]
             burst_max_hold,
+            #[cfg(test)]
+            periodic_clock,
         } = policy;
+        #[cfg(test)]
+        let periodic_at =
+            |instant: Instant| periodic_clock.as_ref().map_or(instant, |c| c.at(instant));
+        #[cfg(not(test))]
+        let periodic_at = |instant: Instant| instant;
         #[cfg(not(test))]
         let min_update_interval = MIN_UPDATE_INTERVAL;
         let (mut sub, attempt_resume) =
@@ -2131,7 +2161,7 @@ mod engine {
         emit(WatchEvent::Ready).context("emit watch ready event")?;
 
         let mut last_reconciled = Instant::now();
-        let mut next_periodic = last_reconciled + periodic;
+        let mut next_periodic = periodic_at(last_reconciled) + periodic;
         let mut last_emitted = Instant::now();
         // Restarts cannot defer the repair of a silently missed event forever.
         // The age bound is separate from the normal in-session periodic check.
@@ -2161,7 +2191,7 @@ mod engine {
                 return Ok(());
             }
             let now = Instant::now();
-            let mut wait = next_periodic.saturating_duration_since(now);
+            let mut wait = next_periodic.saturating_duration_since(periodic_at(now));
             if pending_recovery && let Some(deadline) = next_full_recovery {
                 wait = wait.min(deadline.saturating_duration_since(now));
             }
@@ -2245,15 +2275,16 @@ mod engine {
             {
                 recovery_backoff_step = 0;
             }
-            let mut periodic_due = now >= next_periodic;
+            let pnow = periodic_at(now);
+            let mut periodic_due = pnow >= next_periodic;
             if periodic_due
                 && !rearm
                 && !pending_recovery
                 && periodic >= PERIODIC_BATTERY_DEFER_THRESHOLD
                 && (platform::on_battery_power() || platform::low_power_mode())
-                && last_reconciled.elapsed() < PERIODIC_BATTERY_MAX_AGE
+                && pnow.saturating_duration_since(last_reconciled) < PERIODIC_BATTERY_MAX_AGE
             {
-                next_periodic = now + PERIODIC_BATTERY_DEFER_STEP;
+                next_periodic = pnow + PERIODIC_BATTERY_DEFER_STEP;
                 periodic_due = false;
             }
             let recovery_due =
@@ -2280,7 +2311,7 @@ mod engine {
                     pending_cursor = sub.cursor;
                 }
                 last_reconciled = Instant::now();
-                next_periodic = last_reconciled + periodic;
+                next_periodic = periodic_at(last_reconciled) + periodic;
                 pending_recovery = overflow;
                 if was_recovery_only || overflow {
                     recovery_backoff_step = recovery_backoff_step.saturating_add(1);
@@ -3043,19 +3074,56 @@ mod engine {
                 }
             }
             assert!(ready, "watch_with_control did not emit WatchEvent::Ready");
+            assert!(
+                open_write(&db, true).is_err(),
+                "expected <db>-watch-lock to be held while watcher is running"
+            );
 
             let stopped_at = Instant::now();
             stop.stop();
             let res = join.join().expect("watcher thread did not panic");
             assert!(res.is_ok(), "watch_with_control exited with error: {res:?}");
+            // Teardown includes Stream::drop + SQLite close + OS thread scheduling
+            // (loaded Windows CI runners can stall >2s here); zero-polling wake delivery
+            // itself is asserted deterministically in watch_stop_delivers_event_without_polling.
+            // Keep this bound well below recovery_cooldown (30s) and periodic (6h).
             assert!(
-                stopped_at.elapsed() < Duration::from_millis(500),
+                stopped_at.elapsed() < Duration::from_secs(5),
                 "WatchStop took too long to wake watcher: {:?}",
                 stopped_at.elapsed()
             );
             let (_conn, _lease) = open_write(&db, true)
                 .expect("watch lock must be released immediately after WatchStop");
             let _ = fs::remove_dir_all(&tmp);
+        }
+
+        #[test]
+        fn watch_stop_delivers_event_without_polling() {
+            let flag = AtomicBool::new(false);
+            assert!(StopSignal::Flag(&flag).needs_poll());
+
+            let stop = WatchStop::new();
+            let signal = StopSignal::Control(&stop);
+            assert!(!signal.needs_poll());
+
+            let (tx, rx) = mpsc::sync_channel(1);
+            signal.attach(&tx);
+            assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+            stop.stop();
+            assert!(stop.is_stopped());
+            assert!(matches!(rx.try_recv(), Ok(Event::Stop)));
+
+            signal.detach();
+            stop.stop();
+            assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+            // Calling stop() before attach() must still deliver Event::Stop immediately on attach.
+            let pre_stopped = WatchStop::new();
+            pre_stopped.stop();
+            let (tx2, rx2) = mpsc::sync_channel(1);
+            StopSignal::Control(&pre_stopped).attach(&tx2);
+            assert!(matches!(rx2.try_recv(), Ok(Event::Stop)));
         }
 
         #[test]
@@ -3152,6 +3220,7 @@ mod macos {
                 min_update_interval: MIN_UPDATE_INTERVAL,
                 burst_quiet: BURST_QUIET,
                 burst_max_hold: BURST_MAX_HOLD,
+                periodic_clock: None,
             };
             let start = |sink: &Arc<Sink>, replay: Option<(&resume::Journal, u64)>| {
                 if let Some((_, cursor)) = replay {
@@ -3228,6 +3297,7 @@ mod macos {
                     min_update_interval: Duration::from_millis(25),
                     burst_quiet: BURST_QUIET,
                     burst_max_hold: BURST_MAX_HOLD,
+                    periodic_clock: None,
                 },
                 None,
                 |s, _| {
@@ -3316,7 +3386,10 @@ mod macos {
             let target = absolute(&root.join("delivered.txt")).unwrap();
             let missed = absolute(&root.join("missed.txt")).unwrap();
             let sink = RefCell::<Option<Arc<Sink>>>::new(None);
-            let periodic = Duration::from_millis(if report_loss { 2000 } else { 120 });
+            // Keep periodic reconciliation well below PERIODIC_BATTERY_DEFER_THRESHOLD (3600s)
+            // while eliminating the wall-clock race before Updated #1 when !report_loss.
+            let periodic = Duration::from_secs(if report_loss { 2 } else { 300 });
+            let periodic_clock = Arc::new(TestClock::default());
             let policy = MaintenancePolicy {
                 periodic,
                 recovery_cooldown: Duration::from_millis(40),
@@ -3325,6 +3398,7 @@ mod macos {
                 min_update_interval: Duration::from_millis(25),
                 burst_quiet: BURST_QUIET,
                 burst_max_hold: BURST_MAX_HOLD,
+                periodic_clock: (!report_loss).then(|| Arc::clone(&periodic_clock)),
             };
             let mut updates = 0;
             let started = Instant::now();
@@ -3361,6 +3435,8 @@ mod macos {
                                 );
                                 if report_loss {
                                     sink.lost();
+                                } else {
+                                    periodic_clock.advance(periodic);
                                 }
                             } else {
                                 assert_eq!(names("missed")?.len(), 1);
@@ -3368,6 +3444,11 @@ mod macos {
                                     assert!(
                                         started.elapsed() < periodic,
                                         "lost-event notice did not accelerate reconciliation"
+                                    );
+                                } else {
+                                    assert!(
+                                        started.elapsed() < periodic,
+                                        "periodic reconciliation did not run promptly once due"
                                     );
                                 }
                                 anyhow::bail!("test complete");
@@ -3583,6 +3664,7 @@ mod macos {
                     min_update_interval: Duration::from_millis(25),
                     burst_quiet,
                     burst_max_hold: Duration::from_secs(2),
+                    periodic_clock: None,
                 },
                 None,
                 |s, replay| {
@@ -3720,6 +3802,7 @@ mod macos {
                     min_update_interval: Duration::from_millis(25),
                     burst_quiet,
                     burst_max_hold: Duration::from_secs(2),
+                    periodic_clock: None,
                 },
                 None,
                 |s, _| {
@@ -4257,6 +4340,7 @@ mod macos {
                     min_update_interval: Duration::from_millis(20),
                     burst_quiet: BURST_QUIET,
                     burst_max_hold: BURST_MAX_HOLD,
+                    periodic_clock: None,
                 },
                 None,
                 |s, _| {

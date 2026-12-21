@@ -190,6 +190,8 @@ final class Launcher: ObservableObject {
     @Published private(set) var semanticBusy = false
     @Published private(set) var searchNotice: LauncherNotice?
     @Published private(set) var canSearchFlag = false
+    @Published private(set) var fileIndexingEnabled: Bool
+    var onFileIndexingDisabled: (() -> Void)?
     @Published var hotKey: HotKey?
     @Published var hotKeyIssue: HotKeyIssue?
     @Published var clipboardHotKey: HotKey?
@@ -583,7 +585,7 @@ final class Launcher: ObservableObject {
     var canSearch: Bool { canSearchFlag }
 
     private func syncCanSearch() {
-        let ready = indexStatus.indexPhase == .ready &&
+        let ready = fileIndexingEnabled && indexStatus.indexPhase == .ready &&
             (firstNamesReady || (!indexStatus.scopePending && scopeTrustedForLookup))
         set(\.canSearchFlag, to: ready)
     }
@@ -656,6 +658,11 @@ final class Launcher: ObservableObject {
         appearanceMode = defaults?.string(forKey: "appearance").flatMap(AppearanceMode.init(rawValue:)) ?? .system
         fileDefaultAction = defaults?.string(forKey: "fileDefaultAction").flatMap(FileDefaultAction.init(rawValue:)) ?? .open
         showRecentFiles = defaults?.bool(forKey: "showRecentFiles") ?? false
+        if let storedFileIndexing = defaults?.object(forKey: "fileIndexingEnabled") as? Bool {
+            fileIndexingEnabled = storedFileIndexing
+        } else {
+            fileIndexingEnabled = true
+        }
         indexStatus.onScopeChanged = { [weak self] nextScope in
             guard let self, !self.closed else { return }
             self.pauseEmbeddings()
@@ -721,7 +728,55 @@ final class Launcher: ObservableObject {
         }
     }
 
+    func setFileIndexingEnabled(_ enabled: Bool) {
+        guard fileIndexingEnabled != enabled else { return }
+        fileIndexingEnabled = enabled
+        defaults?.set(enabled, forKey: "fileIndexingEnabled")
+        guard !closed else { return }
+        if !enabled {
+            onFileIndexingDisabled?()
+            if isImageSearch {
+                imageProjector = nil
+                set(\.isImageSearch, to: false)
+            }
+            scanGeneration &+= 1
+            contentGeneration &+= 1
+            embeddingStreamGeneration &+= 1
+            if writer?.isRunning == true { writer?.terminate() }
+            writer = nil
+            if contentWriter?.isRunning == true { contentWriter?.terminate() }
+            contentWriter = nil
+            cancelSilentRefresh()
+            cancelWatchRetry()
+            cancelCoverageRead()
+            cancelModelCheck()
+            clearFileDiagnosis()
+            indexStatus.set(\.contentRunning, to: false)
+            indexStatus.set(\.indexWork, to: nil)
+            indexStatus.set(\.scanProgress, to: nil)
+            indexStatus.set(\.watchProgress, to: nil)
+            indexStatus.set(\.embeddingState, to: .idle)
+            indexStatus.set(\.embeddingBatch, to: nil)
+            indexStatus.set(\.embeddingNotice, to: nil)
+            indexStatus.set(\.indexNotice, to: nil)
+            indexStatus.set(\.watchNotice, to: nil)
+            withWatcherStopped {}
+            engine.close()
+            recentFiles = []
+            invalidateSearch(clearRows: true)
+            syncCanSearch()
+            rebuildVisibleResults()
+            reconcileSelection()
+        } else {
+            start(automaticallyIndex: true)
+        }
+    }
+
     func start(automaticallyIndex: Bool = true) {
+        guard fileIndexingEnabled else {
+            syncCanSearch()
+            return
+        }
         inspectLocalResources()
         if engine.hasDatabase {
             engine.status(includeScope: true, includeLocalOpenAI: false) { [weak self] response in
@@ -792,7 +847,7 @@ final class Launcher: ObservableObject {
         isSettingsPresented = presented
         if presented {
             personalDataStore.refreshAuthorizationStatuses()
-            if canSearch, !scopePending {
+            if fileIndexingEnabled, canSearch, !scopePending {
                 lastSettingsCoverageRefresh = .now
                 refreshCoverage()
             }
@@ -855,8 +910,13 @@ final class Launcher: ObservableObject {
         L10n.t(key, locale: resolvedLocale, args)
     }
 
+    func tr(_ key: String, fallbackChinese: String, fallbackEnglish: String, _ args: [String: String] = [:]) -> String {
+        let value = tr(key, args)
+        return value == key ? t(fallbackChinese, fallbackEnglish) : value
+    }
+
     func refreshRecentFiles() {
-        guard !closed, showRecentFiles, canSearch else { return }
+        guard !closed, fileIndexingEnabled, showRecentFiles, canSearch else { return }
         engine.recentFiles(limit: 5) { [weak self] result in
             guard let self, !self.closed, self.showRecentFiles else { return }
             if case .success(let hits) = result {
@@ -1121,7 +1181,7 @@ final class Launcher: ObservableObject {
     }
 
     func warmNameSearch() {
-        if canSearch && !closed { engine.warmNameSearch() }
+        if fileIndexingEnabled && canSearch && !closed { engine.warmNameSearch() }
     }
 
     func clear(preserveDirectoryScope: Bool = false) {
@@ -1211,7 +1271,7 @@ final class Launcher: ObservableObject {
     }
 
     private func scheduleSearch(clearRows: Bool = false, keepAction: Bool = false) {
-        let shouldSearch = !closed && hasQuery && canSearch && (!isImageSearch || !scopePending)
+        let shouldSearch = !closed && fileIndexingEnabled && hasQuery && canSearch && (!isImageSearch || !scopePending)
         // Keep the result surface intact while a replacement is pending. Old
         // rows are visual only until the current revision has been validated.
         invalidateSearch(clearRows: clearRows || !shouldSearch, keepAction: keepAction && shouldSearch, nextSearching: shouldSearch)
@@ -2071,7 +2131,7 @@ final class Launcher: ObservableObject {
     }
 
     func buildIndex() {
-        guard canApplyScope else { return }
+        guard fileIndexingEnabled, canApplyScope else { return }
         cancelBackgroundIndexingForScopeUpdate()
         let requested = scope
         let contentOnly = indexPhase == .ready && requested.content_roots != nil
@@ -2192,7 +2252,7 @@ final class Launcher: ObservableObject {
     }
 
     private func startContentIfReady() {
-        guard canSearch, !scopePending, !closed, indexWork == nil, !contentRunning,
+        guard fileIndexingEnabled, canSearch, !scopePending, !closed, indexWork == nil, !contentRunning,
               embeddingState != .verifying, contentNeedsBatch else { return }
         if engine.supportsStreamingBatches {
             streamContent()
@@ -2629,14 +2689,14 @@ final class Launcher: ObservableObject {
     }
 
     func restartWatcher() {
-        guard !closed, watchSupported == true, !scopePending, indexWork == nil, watcher == nil else { return }
+        guard !closed, fileIndexingEnabled, watchSupported == true, !scopePending, indexWork == nil, watcher == nil else { return }
         cancelWatchRetry()
         watchLeaseRetryCount = 0
         startWatcherIfReady()
     }
 
     private func startWatcherIfReady() {
-        guard watchSupported == true, indexPhase == .ready, !scopePending,
+        guard fileIndexingEnabled, watchSupported == true, indexPhase == .ready, !scopePending,
               watcher == nil, !closed else { return }
         cancelWatchRetry()
         indexStatus.set(\.watchState, to: .starting)

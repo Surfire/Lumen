@@ -1224,5 +1224,11 @@
   "clipboard.footer_range": "Plage",
   "clipboard.footer_paste_copy": "Coller / Copier",
   "clipboard.footer_paste_return": "Coller et revenir",
-  "clipboard.accessibility_denied_paste": "Copié. Appuyez sur Échap puis ⌘V. Le collage automatique nécessite l’accès Accessibilité."
+  "clipboard.accessibility_denied_paste": "Copié. Appuyez sur Échap puis ⌘V. Le collage automatique nécessite l’accès Accessibilité.",
+  "settings.file_indexing.title": "Activer l'indexation des fichiers",
+  "settings.file_indexing.desc": "Désactivez cette option pour arrêter la surveillance des fichiers et libérer la mémoire d'index tout en gardant les applications, le presse-papiers, la calculatrice, les favoris et l'IA actifs. Les règles de dossiers enregistrées et l'index sur disque sont conservés.",
+  "settings.file_indexing.off_banner": "L'indexation des fichiers est désactivée. Les règles de dossiers enregistrées sont conservées et reprendront lors de la réactivation.",
+  "status.file_indexing_off": "Indexation des fichiers désactivée",
+  "toast.file_indexing_enabled": "Indexation des fichiers activée",
+  "toast.file_indexing_disabled": "Indexation des fichiers désactivée et mémoire d'index libérée"
 }

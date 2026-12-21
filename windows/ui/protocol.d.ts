@@ -102,6 +102,7 @@ export interface HotKeyStatusView {
 }
 
 export interface IndexStatusView {
+  file_indexing_enabled?: boolean;
   ready: boolean;
   indexing: boolean;
   total_items: number;
@@ -304,6 +305,7 @@ export type UiToHost =
   | { type: "launch_verified_update" }
   | { type: "set_explorer_quicklook_enabled"; enabled: boolean }
   | { type: "set_indexing_paused"; paused: boolean }
+  | { type: "set_file_indexing_enabled"; enabled: boolean }
   | { type: "set_allow_heavy_on_battery"; allow: boolean }
   | { type: "restart_watcher" }
   | { type: "request_content_scope_preview"; scope: IndexScopeView }
@@ -429,4 +431,5 @@ export type HostToUi =
       draft_prompt?: string | null;
     }
   | { type: "agent_rpc_reply"; request_id: string; result_json?: string | null; error?: string | null }
-  | { type: "agent_event"; event_json: string };
+  | { type: "agent_event"; event_json: string }
+  | { type: "focus_search_input" };

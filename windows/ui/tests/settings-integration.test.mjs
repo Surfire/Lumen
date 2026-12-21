@@ -1910,3 +1910,64 @@ test("MFT acceleration toggle dispatches policy update and separates USN readabi
   settings.dom.mftAccelerationToggle.dispatchEvent({ type: "change" });
   assert.deepEqual(postedMessages[0], { type: "set_mft_acceleration", enabled: false });
 });
+
+test("file_indexing_enabled master toggle shows neutral banner, dims lower controls, preserves rules, and dispatches IPC", () => {
+  const { settings, postedMessages, sendHost } = bootRealSettingsApp();
+  settings.setActiveTab("index", false);
+
+  sendHost({
+    type: "settings_snapshot",
+    ...makeBaseSnapshot({
+      locale: "en-US",
+      file_indexing_enabled: false,
+      index_status: {
+        file_indexing_enabled: false,
+        ready: false,
+        indexing: false,
+        total_items: 0,
+        message: null,
+        watcher_state: "disabled",
+      },
+      index_scope: {
+        roots: ["C:\\Users\\alice\\Documents"],
+        content_roots: ["C:\\Users\\alice\\Documents"],
+        allow: [],
+        deny: ["C:\\Users\\alice\\AppData"],
+        documents: true,
+        image_ocr: false,
+        enable_images: true,
+        enable_code: false,
+        enable_pdf: true,
+        enable_docx: true,
+        enable_text: true,
+        allow_extensions: [],
+        deny_extensions: [],
+        deny_folders: [],
+      },
+    }),
+  });
+
+  assert.equal(settings.dom.fileIndexingEnabledToggle.checked, false);
+  assert.equal(settings.dom.fileIndexingOffBanner.hidden, false);
+  assert.equal(settings.dom.settingsSecContentIndex.getAttribute("aria-disabled"), "true");
+  assert.equal(settings.dom.scopeDocumentsToggle.disabled, true);
+  assert.equal(settings.dom.indexReindexBtn.disabled, true);
+  assert.equal(settings.dom.indexPipelineProgress.hidden, true);
+  assert.ok(
+    settings.dom.indexStatusSummary.textContent.includes("File indexing off") ||
+      settings.dom.indexStatusSummary.textContent.includes("文件索引已关闭")
+  );
+  // Saved folder rules remain preserved in DOM.
+  assert.ok(
+    settings.dom.scopeRootsList.children.some((c) => c.textContent.includes("C:\\Users\\alice\\Documents"))
+  );
+
+  // Toggling back on dispatches set_file_indexing_enabled.
+  postedMessages.length = 0;
+  settings.dom.fileIndexingEnabledToggle.checked = true;
+  settings.dom.fileIndexingEnabledToggle.dispatchEvent({ type: "change" });
+  assert.deepEqual(postedMessages[0], { type: "set_file_indexing_enabled", enabled: true });
+  assert.equal(settings.dom.fileIndexingOffBanner.hidden, true);
+  assert.equal(settings.dom.settingsSecContentIndex.getAttribute("aria-disabled"), "false");
+  assert.equal(settings.dom.scopeDocumentsToggle.disabled, false);
+});

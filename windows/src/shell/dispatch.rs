@@ -1235,6 +1235,23 @@ impl HostCore {
                 }
                 effects
             }
+            UiToHost::SetFileIndexingEnabled { enabled } => {
+                self.settings_mut().file_indexing_enabled = enabled;
+                self.engine.set_file_indexing_enabled(enabled);
+                let mut effects = self.persist_settings();
+                self.refresh_results();
+                effects.push(self.state_update_effect());
+                effects.push(self.settings_snapshot_effect());
+                effects.push(toast_info(if enabled {
+                    self.t("已启用文件索引", "File indexing enabled")
+                } else {
+                    self.t(
+                        "已关闭文件索引并释放索引内存",
+                        "File indexing disabled and index memory released",
+                    )
+                }));
+                effects
+            }
             UiToHost::SetAllowHeavyOnBattery { allow } => {
                 self.engine.set_allow_heavy_on_battery(allow);
                 vec![self.state_update_effect(), self.settings_snapshot_effect()]

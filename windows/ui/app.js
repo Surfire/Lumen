@@ -4074,6 +4074,17 @@
     const image = idxStatus.image_coverage || null;
     const watcherState = String(idxStatus.watcher_state || "").toLowerCase();
 
+    if (idxStatus.file_indexing_enabled === false) {
+      const i18nVal = window.LumenI18n ? window.LumenI18n.tKey("status.file_indexing_off") : "";
+      const text =
+        i18nVal && i18nVal !== "status.file_indexing_off"
+          ? i18nVal
+          : t("文件索引已关闭", "File indexing off");
+      dom.statusText.textContent = text;
+      dom.statusText.title = text;
+      return;
+    }
+
     if (idxStatus.indexing_paused) {
       dom.statusDot.classList.add("is-pending");
       const countPart = idxStatus.total_items > 0 ? ` · ${idxStatus.total_items}` : "";
@@ -4442,6 +4453,45 @@
     activeWake = null;
   }
 
+  function focusSearchInputIfEligible() {
+    if (!dom.searchInput || typeof dom.searchInput.focus !== "function") {
+      return false;
+    }
+    if (
+      isComposing ||
+      isScriptArgPromptOpen() ||
+      isClipboardEditing() ||
+      isContextMenuOpen() ||
+      isAiStreamOpen() ||
+      isScriptOutputOpen()
+    ) {
+      return false;
+    }
+    const active = document.activeElement;
+    if (active === dom.searchInput) {
+      return true;
+    }
+    if (
+      active &&
+      active !== document.body &&
+      active !== document.documentElement &&
+      (active.tagName === "INPUT" ||
+        active.tagName === "TEXTAREA" ||
+        active.tagName === "SELECT" ||
+        active.isContentEditable)
+    ) {
+      return false;
+    }
+    const existingText = String(dom.searchInput.value || "");
+    dom.searchInput.focus();
+    if (existingText.length > 0 && typeof dom.searchInput.setSelectionRange === "function") {
+      try {
+        dom.searchInput.setSelectionRange(existingText.length, existingText.length);
+      } catch (_) {}
+    }
+    return true;
+  }
+
   function isWakeInputReady() {
     return (
       Boolean(dom.searchInput) &&
@@ -4679,6 +4729,7 @@
           applyAcceptedQueryPayload(msg, true);
           renderAll();
           if (wakeId > 0) {
+            focusSearchInputIfEligible();
             beginWakeTracking(wakeId, wakeRecvAt, state.results.length);
           }
           break;
@@ -4697,8 +4748,14 @@
         applyAcceptedQueryPayload(msg, false);
         renderAll();
         if (wakeId > 0) {
+          focusSearchInputIfEligible();
           beginWakeTracking(wakeId, wakeRecvAt, state.results.length);
         }
+        break;
+      }
+
+      case "focus_search_input": {
+        focusSearchInputIfEligible();
         break;
       }
 
@@ -6505,14 +6562,7 @@
       dom.clipboardEditTextarea.focus();
       return;
     }
-    if (
-      dom.searchInput &&
-      !isContextMenuOpen() &&
-      !isAiStreamOpen() &&
-      !isScriptOutputOpen()
-    ) {
-      dom.searchInput.focus();
-    }
+    focusSearchInputIfEligible();
   });
 
   if (dom.searchInput && typeof dom.searchInput.addEventListener === "function") {
@@ -6577,6 +6627,8 @@
       handleHostMessage,
       syncQueryFromHost,
       cancelActiveWake,
+      focusSearchInputIfEligible,
+      renderIndexStatus,
       getActiveWakeId: () => (activeWake ? activeWake.id : 0),
       getQueryGenState: () => ({
         clientQueryGen,

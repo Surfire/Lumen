@@ -1224,5 +1224,11 @@
   "clipboard.footer_range": "连选",
   "clipboard.footer_paste_copy": "粘贴 / 复制",
   "clipboard.footer_paste_return": "粘贴并返回",
-  "clipboard.accessibility_denied_paste": "已复制，可按 Esc 后用 ⌘V 粘贴。自动粘贴需要辅助功能权限。"
+  "clipboard.accessibility_denied_paste": "已复制，可按 Esc 后用 ⌘V 粘贴。自动粘贴需要辅助功能权限。",
+  "settings.file_indexing.title": "启用文件索引",
+  "settings.file_indexing.desc": "关闭后将立即停止文件监听并释放索引内存，仅保留应用启动器、剪贴板、计算器、书签与 AI 等轻量功能；已配置的目录规则与磁盘索引文件会保留，重新开启可快速恢复。",
+  "settings.file_indexing.off_banner": "文件索引已关闭。已配置的目录规则已保留，重新开启后将立即恢复。",
+  "status.file_indexing_off": "文件索引已关闭",
+  "toast.file_indexing_enabled": "已启用文件索引",
+  "toast.file_indexing_disabled": "已关闭文件索引并释放索引内存"
 }

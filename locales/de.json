@@ -1224,5 +1224,11 @@
   "clipboard.footer_range": "Bereich",
   "clipboard.footer_paste_copy": "Einfügen / Kopieren",
   "clipboard.footer_paste_return": "Einfügen & zurück",
-  "clipboard.accessibility_denied_paste": "Kopiert. Drücke Esc und dann ⌘V. Automatisches Einfügen benötigt Bedienungshilfen-Zugriff."
+  "clipboard.accessibility_denied_paste": "Kopiert. Drücke Esc und dann ⌘V. Automatisches Einfügen benötigt Bedienungshilfen-Zugriff.",
+  "settings.file_indexing.title": "Dateiindizierung aktivieren",
+  "settings.file_indexing.desc": "Deaktivieren, um die Dateiüberwachung zu stoppen und den Indexspeicher freizugeben, während Apps, Zwischenablage, Rechner, Lesezeichen und KI aktiv bleiben. Gespeicherte Ordnerregeln und der Index auf der Festplatte bleiben erhalten.",
+  "settings.file_indexing.off_banner": "Die Dateiindizierung ist deaktiviert. Gespeicherte Ordnerregeln bleiben erhalten und werden bei erneuter Aktivierung fortgesetzt.",
+  "status.file_indexing_off": "Dateiindizierung aus",
+  "toast.file_indexing_enabled": "Dateiindizierung aktiviert",
+  "toast.file_indexing_disabled": "Dateiindizierung deaktiviert und Indexspeicher freigegeben"
 }

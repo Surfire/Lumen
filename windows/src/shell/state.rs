@@ -347,6 +347,10 @@ impl HostCore {
         core.sync_engine_embedding_config();
         core.engine
             .set_mft_enabled(core.settings.mft_acceleration_enabled);
+        if core.engine.file_indexing_enabled() != core.settings.file_indexing_enabled {
+            core.engine
+                .set_file_indexing_enabled(core.settings.file_indexing_enabled);
+        }
         core.refresh_results();
         core
     }
@@ -431,7 +435,7 @@ impl HostCore {
     }
 
     pub(super) fn app_build_number() -> &'static str {
-        option_env!("LUMEN_BUILD_NUMBER").unwrap_or("88")
+        option_env!("LUMEN_BUILD_NUMBER").unwrap_or("89")
     }
 
     pub fn record_diagnostic(&mut self, level: &str, component: &str, message: impl AsRef<str>) {
@@ -1775,6 +1779,7 @@ impl HostCore {
             ocr_status,
             mft_status,
             mft_acceleration_enabled: self.settings.mft_acceleration_enabled,
+            file_indexing_enabled: self.settings.file_indexing_enabled,
             gemma_semantic_enabled: self.settings.gemma_semantic_enabled,
             embedding_backend: self.settings.embedding_backend.clone(),
             local_openai_url: self.settings.local_openai_url.clone(),

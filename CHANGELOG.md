@@ -1,5 +1,17 @@
 # 更新记录
 
+## 0.14.1（build 89）
+
+- **Windows 呼出搜索框零点击直打修复（P0，Windows）**：
+  - 封装共享 `acquire_launcher_foreground(hwnd)`（同步覆盖主搜索面板与剪贴板面板）：常规 `WM_HOTKEY` 零额外开销，遇 `WH_KEYBOARD_LL` 双击修饰键（`Double+Ctrl` / `Alt` / `Shift` / 单击 `Win`）、托盘点击或异步冷启被前台锁拦截时，通过 RAII `ThreadAttachGuard` 安全完成前台交接（零合成 `VK_MENU` 误触）。
+  - 补齐 `WM_ACTIVATE`（`WA_ACTIVE` / `WA_CLICKACTIVE`）聚焦回推、针对 `TrySuspend` 恢复 / 冷启的 30ms 有界单次焦点重试定时器（`FOCUS_RETRY_TIMER_ID`），以及 `HostToUi::FocusSearchInput` 与前端 `focusSearchInputIfEligible()`（保护弹窗、剪贴板编辑态、中文 IME 组合态与已有输入光标）。Windows 11 实机验证呼出后零鼠标点击即可直接输入中英文与算式。
+- **macOS 中文与第三方应用发现修复（P1，macOS）**：
+  - 遵循 LaunchServices 规范将缺省/空 `CFBundlePackageType` 视为合法 `APPL`（仍拒绝显式非 `APPL`），缺失 `CFBundleIdentifier` 时安全回退规范化路径标识，不再误丢国产/跨平台 `.app`。
+  - 在 `IOPOL_MATERIALIZE_DATALESS_FILES_OFF` 与本地非软链非 `SF_DATALESS` 守卫下读取 `localizedInfoDictionary` 与 `Contents/Resources/{zh-Hans,zh-CN,zh_CN,zh-Hant,zh_TW,en}.lproj/InfoPlist.strings`，自动生成多语言显示名、别名与拼音简拼（如「贝锐向日葵 / 向日葵 / xrk / sunlogin」），并支持 1 级 `.localized` 子目录与 1 跳本地 Finder Alias（严格维持 2 跳软链拦截边界）。
+- **双端新增「启用文件索引」持久化独立总开关（P2，macOS & Windows）**：
+  - macOS（`UserDefaults`）与 Windows（`WinSettings.file_indexing_enabled`，默认 `true`）在「设置 → 索引」顶部新增总开关及全部 8 语文案。
+  - 关闭后启动不加载 `SearchSession`/`NameFast`，运行时立即停掉监听与后台扫描并释放内存会话（macOS 调用 `lumen_session_close`，Windows 清空内存会话并执行工作集回收），**保留磁盘 `.sqlite` 索引与已配置目录规则**；文件搜索与最近文件 O(1) 短路返回空，应用启动器、计算器、剪贴板、书签、短语与 AI 照常工作，底栏温和显示「文件索引已关闭」无报错。Windows 11 实机（918 MB 索引库）实测热关闭后工作集由 `138.4 MB → 7.0 MB`（-95%），关闭态冷启私有内存仅 `8.9 MB`（-77%）。
+
 ## 0.14.0（build 88）
 
 - **Windows 空闲 WebView2 预热与 5 段唤醒计时遥测（#109，Windows）**：

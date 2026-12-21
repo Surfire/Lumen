@@ -1550,3 +1550,68 @@ test("wake state_update never resets active IME composition", () => {
   assert.equal(metrics[0].wake_id, 40);
   assert.equal(metrics[0].input_ready_us, null);
 });
+
+test("focus_search_input and wake state_update focus searchInput safely without wiping text or IME", () => {
+  const { app, document, sendHost } = bootApp();
+
+  // 1. After wake when focus landed on document.body, focus_search_input focuses searchInput and keeps caret at end.
+  app.dom.searchInput.value = "notes";
+  let caretRange = null;
+  app.dom.searchInput.setSelectionRange = (start, end) => {
+    caretRange = [start, end];
+  };
+  document.activeElement = document.body;
+  sendHost({ type: "focus_search_input" });
+  assert.equal(document.activeElement, app.dom.searchInput);
+  assert.equal(app.dom.searchInput.value, "notes");
+  assert.deepEqual(caretRange, [5, 5]);
+
+  // 2. state_update with wake_id > 0 also restores focus from document.body.
+  document.activeElement = document.body;
+  sendHost(
+    baseStateUpdate({
+      query: "",
+      results: [],
+      force_query_sync: true,
+      wake_id: 50,
+    })
+  );
+  assert.equal(document.activeElement, app.dom.searchInput);
+
+  // 3. Secondary input focus is respected (never stolen).
+  const secondaryInput = document.createElement("INPUT");
+  document.activeElement = secondaryInput;
+  sendHost({ type: "focus_search_input" });
+  assert.equal(document.activeElement, secondaryInput);
+
+  // 4. Active IME composition is never wiped by focus_search_input.
+  document.activeElement = app.dom.searchInput;
+  app.dom.searchInput.dispatchEvent({ type: "compositionstart" });
+  app.dom.searchInput.value = "pinyin";
+  sendHost({ type: "focus_search_input" });
+  assert.equal(app.dom.searchInput.value, "pinyin");
+  assert.equal(app.getQueryGenState().isComposing, true);
+});
+
+test("renderIndexStatus shows calm neutral status when file_indexing_enabled is false", () => {
+  const { app, sendHost } = bootApp();
+  sendHost(
+    baseStateUpdate({
+      index_status: {
+        file_indexing_enabled: false,
+        ready: false,
+        indexing: false,
+        total_items: 0,
+        message: null,
+        watcher_state: "disabled",
+      },
+    })
+  );
+  assert.equal(app.dom.statusDot.classList.contains("is-indexing"), false);
+  assert.equal(app.dom.statusDot.classList.contains("is-pending"), false);
+  assert.ok(
+    app.dom.statusText.textContent.includes("File indexing off") ||
+      app.dom.statusText.textContent.includes("文件索引已关闭"),
+    `expected neutral file-indexing-off status, got: ${app.dom.statusText.textContent}`
+  );
+});

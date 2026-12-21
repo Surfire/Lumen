@@ -1200,6 +1200,14 @@ impl HostCore {
 
         let index_status = self.engine.cached_status();
         let mut index_rows = vec![
+            DiagnosticRow::new(
+                "File Indexing",
+                if self.settings.file_indexing_enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+            ),
             DiagnosticRow::new("Ready", if index_status.ready { "yes" } else { "no" }),
             DiagnosticRow::new("Indexing", if index_status.indexing { "yes" } else { "no" }),
             DiagnosticRow::new(

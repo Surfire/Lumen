@@ -120,7 +120,7 @@ final class SettingsSession: ObservableObject {
     var hasChanges: Bool { draft.map { $0 != baseline } ?? false }
 
     var canEditScope: Bool {
-        indexStatus.indexPhase != .checking && (indexStatus.savedScope != nil || model.needsScopeSetup)
+        model.fileIndexingEnabled && indexStatus.indexPhase != .checking && (indexStatus.savedScope != nil || model.needsScopeSetup)
     }
     var canApply: Bool { canEditScope && model.canApplyScope && (hasChanges || model.needsScopeSetup) }
 
@@ -1046,7 +1046,49 @@ struct LauncherSettings: View {
     }
 
     @ViewBuilder private var indexAndPrivacy: some View {
-        fullDiskAccessGuidance
+        LumenSettingsCard(
+            title: model.tr("settings.file_indexing.title", fallbackChinese: "启用文件索引", fallbackEnglish: "Enable File Indexing"),
+            icon: "internaldrive"
+        ) {
+            Toggle(isOn: Binding(
+                get: { model.fileIndexingEnabled },
+                set: { model.setFileIndexingEnabled($0) }
+            )) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(model.tr("settings.file_indexing.title", fallbackChinese: "启用文件索引", fallbackEnglish: "Enable File Indexing"))
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(SettingsTheme.textPrimary)
+                    Text(model.tr("settings.file_indexing.desc",
+                                  fallbackChinese: "关闭后将停止文件扫描与实时监听，并释放索引内存占用；应用、剪贴板、计算器、快捷链接和 AI 仍可正常使用。",
+                                  fallbackEnglish: "Turn off to stop file scanning and live watching and release index memory. Apps, clipboard, calculator, quicklinks, and AI continue to work."))
+                        .font(.system(size: 12))
+                        .foregroundStyle(SettingsTheme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .toggleStyle(.switch)
+            .accessibilityIdentifier("settings.file_indexing.toggle")
+
+            if !model.fileIndexingEnabled {
+                LumenSettingsWell(padding: 10) {
+                    Label(
+                        model.tr("settings.file_indexing.off_banner",
+                                 fallbackChinese: "文件索引已关闭，已保存的目录与过滤规则已保留。重新开启即可恢复文件搜索。",
+                                 fallbackEnglish: "File indexing is off. Your saved folders and filter rules are preserved; turn it back on anytime to resume file search."),
+                        systemImage: "info.circle"
+                    )
+                    .font(.system(size: 12))
+                    .foregroundStyle(SettingsTheme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                .accessibilityIdentifier("settings.file_indexing.off_banner")
+            }
+        }
+        .settingsSearchAnchor("settings-sec-file-indexing", highlighted: highlightedAnchorID)
+
+        if model.fileIndexingEnabled {
+            fullDiskAccessGuidance
+        }
 
         LumenSettingsCard(
             title: model.t("内容与语义目录", "Content & Semantic Folders"),
@@ -1080,7 +1122,9 @@ struct LauncherSettings: View {
             contentProgress
         }
         .settingsSearchAnchor("settings-sec-content-index", highlighted: highlightedAnchorID)
-        .onAppear { session.refreshContentPreview() }
+        .disabled(!model.fileIndexingEnabled)
+        .opacity(model.fileIndexingEnabled ? 1 : 0.55)
+        .onAppear { if model.fileIndexingEnabled { session.refreshContentPreview() } }
 
         LumenSettingsCard(title: model.t("文件名搜索范围", "Filename Search Scope"), icon: "folder.badge.gearshape") {
             note(model.t("只扫描 macOS 允许访问的位置。排除规则优先，包括已添加的子目录。",
@@ -1120,14 +1164,17 @@ struct LauncherSettings: View {
         }
         .settingsSearchAnchor("settings-sec-filename-scope", highlighted: highlightedAnchorID)
         .disabled(!session.canEditScope)
+        .opacity(model.fileIndexingEnabled ? 1 : 0.55)
 
         LumenSettingsCard(title: model.t("外置卷与网络共享", "External & Network Volumes"), icon: "externaldrive.connected.to.line.below", helpID: "help.external_volumes") {
             LauncherExternalVolumes(launcher: model, catalog: volumes, changed: model.externalVolumesChanged)
                 .accessibilityIdentifier("settings.external-volumes")
         }
         .settingsSearchAnchor("settings-sec-volumes", highlighted: highlightedAnchorID)
+        .disabled(!model.fileIndexingEnabled)
+        .opacity(model.fileIndexingEnabled ? 1 : 0.55)
 
-        if let notice = indexStatus.indexNotice {
+        if model.fileIndexingEnabled, let notice = indexStatus.indexNotice {
             NoticeView(model: model, notice: notice)
         }
     }
@@ -2114,6 +2161,15 @@ struct LauncherSettings: View {
     }
 
     static func indexHealthStatus(model: Launcher, indexStatus: IndexStatusState) -> (badge: String, color: Color, summary: String) {
+        if !model.fileIndexingEnabled {
+            return (
+                model.tr("status.file_indexing_off", fallbackChinese: "文件索引已关闭", fallbackEnglish: "File indexing off"),
+                SettingsTheme.textTertiary,
+                model.tr("settings.file_indexing.off_banner",
+                         fallbackChinese: "文件索引已关闭，已保存的目录与过滤规则已保留。重新开启即可恢复文件搜索。",
+                         fallbackEnglish: "File indexing is off. Your saved folders and filter rules are preserved; turn it back on anytime to resume file search.")
+            )
+        }
         if model.isIndexing {
             return (model.t("索引中", "Indexing"), SettingsTheme.amber, model.activityTitle)
         }
@@ -2146,6 +2202,7 @@ struct LauncherSettings: View {
     }
 
     private var aboutStatusColor: Color {
+        if !model.fileIndexingEnabled { return SettingsTheme.textTertiary }
         if indexStatus.watchState == .failed { return SettingsTheme.amber }
         if indexStatus.watchState == .running || model.canSearch { return SettingsTheme.green }
         return SettingsTheme.textTertiary

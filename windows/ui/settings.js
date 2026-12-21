@@ -158,6 +158,11 @@
     currencyAutoToggle: document.getElementById("currency-auto-toggle"),
     currencyRefreshBtn: document.getElementById("currency-refresh-btn"),
     currencyUpdatedLabel: document.getElementById("currency-updated-label"),
+    fileIndexingEnabledToggle: document.getElementById("file-indexing-enabled-toggle"),
+    fileIndexingOffBanner: document.getElementById("file-indexing-off-banner"),
+    settingsSecContentIndex: document.getElementById("settings-sec-content-index"),
+    settingsSecVolumes: document.getElementById("settings-sec-volumes"),
+    settingsSecIndexStatus: document.getElementById("settings-sec-index-status"),
     indexSemanticBadge: document.getElementById("index-semantic-badge"),
     indexReindexBtn: document.getElementById("index-reindex-btn"),
     indexStatusDot: document.getElementById("index-status-dot"),
@@ -439,6 +444,7 @@
     ocr_status: { available: false, languages: [] },
     mft_status: { enabled: false, volumes: [], telemetry: [] },
     mft_acceleration_enabled: false,
+    file_indexing_enabled: true,
     gemma_semantic_enabled: false,
     auto_check_updates: true,
     update_channel: "stable",
@@ -2122,8 +2128,32 @@
       : t(`最近更新：${formattedTime}`, `Last updated: ${formattedTime}`);
   }
 
+  function isFileIndexingEnabled() {
+    if (typeof snapshot.file_indexing_enabled === "boolean") {
+      return snapshot.file_indexing_enabled;
+    }
+    if (snapshot.index_status && typeof snapshot.index_status.file_indexing_enabled === "boolean") {
+      return snapshot.index_status.file_indexing_enabled;
+    }
+    return true;
+  }
+
+  function tKeyWithFallback(key, zhFallback, enFallback) {
+    if (window.LumenI18n && typeof window.LumenI18n.tKey === "function") {
+      const val = window.LumenI18n.tKey(key);
+      if (val && val !== key) return val;
+    }
+    return t(zhFallback, enFallback);
+  }
+
   function renderSidebarStatusDot() {
     const idx = snapshot.index_status || { ready: true, indexing: false };
+    if (!isFileIndexingEnabled() || idx.file_indexing_enabled === false) {
+      if (dom.sidebarStatusDot) {
+        dom.sidebarStatusDot.className = "status-dot";
+      }
+      return "";
+    }
     const contentCov = idx.content_coverage || null;
     const semCov = idx.semantic_coverage || null;
     const isPaused = Boolean(
@@ -2146,6 +2176,7 @@
 
   function renderIndexStatusUI() {
     const idx = snapshot.index_status || { ready: true, indexing: false, total_items: 0, message: null };
+    const fileIndexingEnabled = isFileIndexingEnabled() && idx.file_indexing_enabled !== false;
     const contentCov = idx.content_coverage || null;
     const semCov = idx.semantic_coverage || null;
     const imgCov = idx.image_coverage || null;
@@ -2155,21 +2186,37 @@
       (semCov && semCov.paused)
     );
 
-    const dotClass = renderSidebarStatusDot();
-    const summaryText = isPaused
-      ? t("索引已暂停", "Indexing paused")
-      : idx.indexing
-        ? t("正在建立索引…", "Indexing in progress…")
-        : idx.ready
-          ? t("索引已就绪", "Index ready")
-          : t("索引准备中", "Preparing index");
+    if (dom.fileIndexingEnabledToggle) {
+      dom.fileIndexingEnabledToggle.checked = fileIndexingEnabled;
+    }
+    if (dom.fileIndexingOffBanner) {
+      dom.fileIndexingOffBanner.hidden = fileIndexingEnabled;
+      dom.fileIndexingOffBanner.textContent = tKeyWithFallback(
+        "settings.file_indexing.off_banner",
+        "文件索引已关闭，本地文件搜索已停用并已释放内存。您的目录规则与索引库已安全保留，随时可重新开启。",
+        "File indexing is turned off and index memory has been released. Your saved folder rules and database remain intact and can be re-enabled anytime."
+      );
+    }
 
-    dom.indexStatusDot.className = "status-dot " + dotClass;
+    const dotClass = renderSidebarStatusDot();
+    const summaryText = !fileIndexingEnabled
+      ? tKeyWithFallback("status.file_indexing_off", "文件索引已关闭", "File indexing off")
+      : isPaused
+        ? t("索引已暂停", "Indexing paused")
+        : idx.indexing
+          ? t("正在建立索引…", "Indexing in progress…")
+          : idx.ready
+            ? t("索引已就绪", "Index ready")
+            : t("索引准备中", "Preparing index");
+
+    dom.indexStatusDot.className = dotClass ? "status-dot " + dotClass : "status-dot";
     dom.indexStatusSummary.textContent = summaryText;
-    dom.indexTotalPill.textContent = t(`${idx.total_items || 0} 项`, `${idx.total_items || 0} items`);
+    dom.indexTotalPill.textContent = !fileIndexingEnabled
+      ? tKeyWithFallback("status.file_indexing_off", "文件索引已关闭", "File indexing off")
+      : t(`${idx.total_items || 0} 项`, `${idx.total_items || 0} items`);
 
     if (dom.indexReindexBtn) {
-      dom.indexReindexBtn.disabled = Boolean(idx.indexing || scopeApplyPending);
+      dom.indexReindexBtn.disabled = Boolean(!fileIndexingEnabled || idx.indexing || scopeApplyPending);
       if (scopeApplyPending) {
         dom.indexReindexBtn.className = "btn btn-secondary";
         dom.indexReindexBtn.textContent = t("正在应用范围…", "Applying Scope…");
@@ -2185,19 +2232,19 @@
       }
     }
     if (dom.scopeApplyBtn) {
-      dom.scopeApplyBtn.disabled = Boolean(idx.indexing || scopeApplyPending);
+      dom.scopeApplyBtn.disabled = Boolean(!fileIndexingEnabled || idx.indexing || scopeApplyPending);
       dom.scopeApplyBtn.textContent = scopeApplyPending
         ? t("正在应用…", "Applying…")
         : t("应用范围", "Apply Scope");
     }
     if (dom.aboutReindexBtn) {
-      dom.aboutReindexBtn.disabled = Boolean(idx.indexing);
+      dom.aboutReindexBtn.disabled = Boolean(!fileIndexingEnabled || idx.indexing);
       dom.aboutReindexBtn.textContent = idx.indexing
         ? t("正在重建索引…", "Reindexing…")
         : t("立即重建索引", "Reindex Now");
     }
 
-    if (idx.message) {
+    if (fileIndexingEnabled && idx.message) {
       dom.indexStatusMsg.hidden = false;
       dom.indexStatusMsg.textContent = localizeIndexErrorClient(idx.message);
     } else {
@@ -2262,14 +2309,15 @@
       const allowHeavyOnBattery = Boolean(idx.allow_heavy_on_battery) && !isPaused;
       const showBatteryOverrideBadge = !batteryPaused && allowHeavyOnBattery;
       const showPipeline =
-        showScan ||
-        showContent ||
-        showSemantic ||
-        showImage ||
-        Boolean(idx.indexing) ||
-        isPaused ||
-        batteryPaused ||
-        showBatteryOverrideBadge;
+        fileIndexingEnabled &&
+        (showScan ||
+          showContent ||
+          showSemantic ||
+          showImage ||
+          Boolean(idx.indexing) ||
+          isPaused ||
+          batteryPaused ||
+          showBatteryOverrideBadge);
       dom.indexPipelineProgress.hidden = !showPipeline;
 
       if (dom.indexBatteryBanner) {
@@ -2563,6 +2611,49 @@
 
   function renderIndexTab() {
     renderIndexStatusUI();
+    const fileIndexingEnabled = isFileIndexingEnabled();
+    const indexCards = [
+      dom.settingsSecContentIndex,
+      dom.settingsSecVolumes,
+      dom.settingsSecIndexStatus,
+    ];
+    for (const card of indexCards) {
+      if (!card) continue;
+      if (card.classList) {
+        card.classList.toggle("is-disabled-section", !fileIndexingEnabled);
+      }
+      card.setAttribute("aria-disabled", fileIndexingEnabled ? "false" : "true");
+      if (card.style) {
+        card.style.opacity = fileIndexingEnabled ? "" : "0.52";
+        card.style.pointerEvents = fileIndexingEnabled ? "" : "none";
+      }
+    }
+    const indexControls = [
+      dom.scopeDocumentsToggle,
+      dom.scopeEnableImagesToggle,
+      dom.scopeImageOcrToggle,
+      dom.scopeEnableCodeToggle,
+      dom.scopeFilterPdf,
+      dom.scopeFilterDocx,
+      dom.scopeFilterText,
+      dom.scopeFilterImages,
+      dom.scopeAllowExt,
+      dom.scopeDenyExt,
+      dom.scopeDenyFolders,
+      dom.scopeFilenameDenyExt,
+      dom.scopeFilenameDenyFolders,
+      dom.addScopeRootsBtn,
+      dom.addScopeContentBtn,
+      dom.addScopeAllowBtn,
+      dom.addScopeDenyBtn,
+      dom.scopeRevertBtn,
+      dom.mftAccelerationToggle,
+    ];
+    for (const ctrl of indexControls) {
+      if (ctrl) {
+        ctrl.disabled = !fileIndexingEnabled;
+      }
+    }
     dom.scopeDocumentsToggle.checked = Boolean(scopeDraft.documents);
     dom.scopeEnableImagesToggle.checked = scopeDraft.enable_images !== false;
     dom.scopeImageOcrToggle.checked = Boolean(scopeDraft.image_ocr);
@@ -4812,6 +4903,18 @@
         postToHost({ type: "trigger_reindex" });
       }
     });
+
+    if (dom.fileIndexingEnabledToggle) {
+      dom.fileIndexingEnabledToggle.addEventListener("change", () => {
+        const enabled = Boolean(dom.fileIndexingEnabledToggle.checked);
+        snapshot.file_indexing_enabled = enabled;
+        if (snapshot.index_status) {
+          snapshot.index_status.file_indexing_enabled = enabled;
+        }
+        postToHost({ type: "set_file_indexing_enabled", enabled });
+        renderIndexTab();
+      });
+    }
 
     if (dom.indexBatteryContinueBtn) {
       dom.indexBatteryContinueBtn.addEventListener("click", () => {

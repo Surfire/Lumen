@@ -1224,5 +1224,11 @@
   "clipboard.footer_range": "Range",
   "clipboard.footer_paste_copy": "Paste / Copy",
   "clipboard.footer_paste_return": "Paste & return",
-  "clipboard.accessibility_denied_paste": "Copied. Press Esc, then ⌘V. Auto-paste needs Accessibility access."
+  "clipboard.accessibility_denied_paste": "Copied. Press Esc, then ⌘V. Auto-paste needs Accessibility access.",
+  "settings.file_indexing.title": "Enable File Indexing",
+  "settings.file_indexing.desc": "Turn off to stop file watching and release index memory while keeping apps, clipboard, calculator, bookmarks, and AI active. Saved folder rules and the on-disk index are preserved.",
+  "settings.file_indexing.off_banner": "File indexing is turned off. Saved folder rules are preserved and will resume when re-enabled.",
+  "status.file_indexing_off": "File indexing off",
+  "toast.file_indexing_enabled": "Enabled file indexing",
+  "toast.file_indexing_disabled": "Disabled file indexing and released index memory"
 }

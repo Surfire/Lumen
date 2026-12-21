@@ -475,7 +475,14 @@ struct SearchWindow: View {
                 }
             }
         }
-        if !model.canSearch {
+        if !model.fileIndexingEnabled {
+            Label(
+                model.tr("status.file_indexing_off", fallbackChinese: "文件索引已关闭", fallbackEnglish: "File indexing off"),
+                systemImage: "internaldrive"
+            )
+            .lineLimit(1)
+            .accessibilityIdentifier("file-indexing-off-status")
+        } else if !model.canSearch {
             Label(model.t("索引启动盘上的可访问文件", "Index accessible files on this Mac"), systemImage: "internaldrive")
                 .lineLimit(1)
         }
@@ -493,7 +500,7 @@ struct SearchWindow: View {
         .help(model.t("输入 ? 查看全部命令与筛选语法（s: 大小、m: 时间、kind: 类型、ext: 扩展名）",
                       "Type ? to browse commands & filters (s: size, m: modified, kind:, ext:)"))
         .accessibilityIdentifier("query-filter-hints")
-        if !model.canSearch {
+        if !model.canSearch && model.fileIndexingEnabled {
             Button(model.t("在后台建立索引", "Build in Background"), action: beginIndex)
                 .buttonStyle(.borderless).fontWeight(.semibold)
                 .accessibilityIdentifier("build-index")
@@ -800,7 +807,7 @@ struct SearchWindow: View {
             }
             return model.title(for: notice)
         }
-        if !model.canSearch {
+        if !model.canSearch && model.fileIndexingEnabled {
             if model.isIndexing || model.watchState == .starting {
                 return model.t("正在建立本地文件索引，完成后即可搜索文件…", "Building local file index — file results will appear shortly…")
             }
@@ -1261,16 +1268,19 @@ private struct ActionResultIcon: View {
 @MainActor
 extension Launcher {
     var canStartIndexFromLauncher: Bool {
-        indexWork == nil && (indexPhase == .needsIndex || indexPhase == .unreadable || scopePending ||
+        fileIndexingEnabled && indexWork == nil && (indexPhase == .needsIndex || indexPhase == .unreadable || scopePending ||
                              (indexPhase == .ready && watchState == .needsSetup))
     }
 
     var launcherActivityTitle: String? {
-        guard !canSearch else { return nil }
+        guard fileIndexingEnabled, !canSearch else { return nil }
         return activityTitle
     }
 
     var activityTitle: String {
+        if !fileIndexingEnabled {
+            return tr("status.file_indexing_off", fallbackChinese: "文件索引已关闭", fallbackEnglish: "File indexing off")
+        }
         if isIndexing || watchProgress != nil || watchState == .starting {
             switch activeProgress?.phase {
             case "preparing": return t("正在准备索引…", "Preparing index…")

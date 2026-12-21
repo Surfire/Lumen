@@ -167,6 +167,9 @@ pub fn diagnose_search_state(
             action_tab: Some("about".to_string()),
         });
     }
+    if !status.file_indexing_enabled {
+        return None;
+    }
     if query.trim().is_empty() || has_file_hits {
         return None;
     }

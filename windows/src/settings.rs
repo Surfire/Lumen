@@ -357,6 +357,8 @@ pub struct WinSettings {
     pub agent_model_override: Option<String>,
     #[serde(default = "default_true")]
     pub mft_acceleration_enabled: bool,
+    #[serde(default = "default_true")]
+    pub file_indexing_enabled: bool,
     #[serde(default)]
     pub gemma_semantic_enabled: bool,
     #[serde(default = "default_embedding_backend")]
@@ -417,6 +419,7 @@ impl Default for WinSettings {
             agent_provider_id: None,
             agent_model_override: None,
             mft_acceleration_enabled: true,
+            file_indexing_enabled: true,
             gemma_semantic_enabled: false,
             embedding_backend: default_embedding_backend(),
             local_openai_url: default_local_openai_url(),
@@ -2082,6 +2085,36 @@ mod tests {
             loaded.clipboard_hotkey, None,
             "double-tap must be stripped from clipboard_hotkey during normalize()"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_indexing_enabled_defaults_legacy_compat_and_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "lumen-win-file-indexing-settings-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Default and legacy JSON without `file_indexing_enabled` default to true.
+        assert!(WinSettings::default().file_indexing_enabled);
+        let legacy_path = dir.join("legacy.json");
+        fs::write(&legacy_path, r#"{"bookmarks_enabled":false}"#).unwrap();
+        let legacy = WinSettings::load(&legacy_path).expect("load legacy settings");
+        assert!(legacy.file_indexing_enabled);
+        assert!(!legacy.bookmarks_enabled);
+
+        // 2. Explicit `false` persists and reloads cleanly.
+        let path = dir.join("disabled.json");
+        let settings = WinSettings {
+            file_indexing_enabled: false,
+            ..WinSettings::default()
+        };
+        settings.save(&path).expect("save settings");
+        let loaded = WinSettings::load(&path).expect("reload settings");
+        assert!(!loaded.file_indexing_enabled);
 
         let _ = fs::remove_dir_all(&dir);
     }

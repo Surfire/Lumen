@@ -579,6 +579,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         fileDialogBridge = smoke?.makeFileDialogBridge() ?? FileDialogBridge()
         selectionContextBridge = smoke?.makeSelectionContextBridge() ?? SelectionContextBridge()
         super.init()
+        model.onFileIndexingDisabled = { [weak self] in
+            self?.imageSearch.stop(refreshStatus: false)
+        }
     }
     #else
     override init() {
@@ -599,6 +602,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         fileDialogBridge = FileDialogBridge()
         selectionContextBridge = SelectionContextBridge()
         super.init()
+        model.onFileIndexingDisabled = { [weak self] in
+            self?.imageSearch.stop(refreshStatus: false)
+        }
     }
     #endif
 
@@ -1374,6 +1380,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
 
     @objc func startBackgroundIndex() {
+        guard model.fileIndexingEnabled else { return }
         if model.indexPhase == .ready, model.watchState == .needsSetup, model.savedScope == nil, !model.scopePending {
             presentSettings(page: .index)
             return

@@ -1224,5 +1224,11 @@
   "clipboard.footer_range": "範囲選択",
   "clipboard.footer_paste_copy": "ペースト / コピー",
   "clipboard.footer_paste_return": "ペーストして戻る",
-  "clipboard.accessibility_denied_paste": "コピーしました。Esc の後に ⌘V でペーストできます。自動ペーストにはアクセシビリティ権限が必要です。"
+  "clipboard.accessibility_denied_paste": "コピーしました。Esc の後に ⌘V でペーストできます。自動ペーストにはアクセシビリティ権限が必要です。",
+  "settings.file_indexing.title": "ファイルインデックスを有効にする",
+  "settings.file_indexing.desc": "オフにするとファイル監視を停止してインデックスメモリを解放し、アプリ、クリップボード、電卓、ブックマーク、AI のみを有効に保ちます。保存済みのフォルダー設定とディスク上のインデックスは保持されます。",
+  "settings.file_indexing.off_banner": "ファイルインデックスはオフになっています。保存済みのフォルダー設定は保持されており、再度有効にすると再開されます。",
+  "status.file_indexing_off": "ファイルインデックス オフ",
+  "toast.file_indexing_enabled": "ファイルインデックスを有効にしました",
+  "toast.file_indexing_disabled": "ファイルインデックスを無効にし、インデックスメモリを解放しました"
 }

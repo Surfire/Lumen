@@ -55,8 +55,9 @@ use windows::Win32::System::Memory::{
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::System::Threading::{
-    INFINITE, OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
-    QueryFullProcessImageNameW, RegisterWaitForSingleObject, UnregisterWaitEx, WT_EXECUTEONLYONCE,
+    AttachThreadInput, GetCurrentThreadId, INFINITE, OpenProcess, PROCESS_NAME_FORMAT,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, RegisterWaitForSingleObject,
+    UnregisterWaitEx, WT_EXECUTEONLYONCE,
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::{
@@ -65,9 +66,9 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS,
-    KEYBDINPUT, KEYEVENTF_KEYUP, LASTINPUTINFO, ReleaseCapture, SendInput, VIRTUAL_KEY, VK_CONTROL,
-    VK_DOWN, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU,
-    VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_UP, VK_V,
+    KEYBDINPUT, KEYEVENTF_KEYUP, LASTINPUTINFO, ReleaseCapture, SendInput, SetActiveWindow,
+    SetFocus, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
+    VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_UP, VK_V,
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
@@ -85,12 +86,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MB_OKCANCEL, MSG, MessageBoxW, OBJID_WINDOW, PostMessageW, PostQuitMessage, RegisterClassExW,
     SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-    TranslateMessage, WA_INACTIVE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE,
-    WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DEVICECHANGE,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY,
-    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONUP, WM_MOVE, WM_NCCREATE,
-    WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETFOCUS,
-    WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN,
+    TranslateMessage, WA_ACTIVE, WA_CLICKACTIVE, WA_INACTIVE, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND,
+    WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND,
+    WM_HOTKEY, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONUP, WM_MOVE,
+    WM_NCCREATE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP,
+    WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
@@ -109,6 +110,8 @@ const CLIPBOARD_DEBOUNCE_MS: u32 = 120;
 const AUTO_UPDATE_TIMER_ID: usize = 0x4C59;
 const AUTO_UPDATE_DELAY_MS: u32 = 5_000;
 const PREWARM_TIMER_ID: usize = 0x4C5A;
+const FOCUS_RETRY_TIMER_ID: usize = 0x4C5B;
+const FOCUS_RETRY_DELAY_MS: u32 = 30;
 const WM_APP_TRAY: u32 = WM_APP + 1;
 const WM_APP_WEB_MESSAGE: u32 = WM_APP + 2;
 const WM_APP_ENGINE_EVENT: u32 = WM_APP + 3;
@@ -1122,6 +1125,23 @@ impl ShellRuntime {
         if let Some(hwnd) = self.main_hwnd() {
             unsafe {
                 let _ = KillTimer(Some(hwnd), PREWARM_TIMER_ID);
+            }
+        }
+    }
+
+    fn arm_focus_retry_timer(&self) {
+        if let Some(hwnd) = self.main_hwnd() {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), FOCUS_RETRY_TIMER_ID);
+                let _ = SetTimer(Some(hwnd), FOCUS_RETRY_TIMER_ID, FOCUS_RETRY_DELAY_MS, None);
+            }
+        }
+    }
+
+    fn cancel_focus_retry_timer(&self) {
+        if let Some(hwnd) = self.main_hwnd() {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), FOCUS_RETRY_TIMER_ID);
             }
         }
     }
@@ -2246,10 +2266,7 @@ impl ShellRuntime {
         if let Some(wv) = self.main_webview.borrow().as_ref() {
             let _ = wv.set_visible(true);
         }
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(hwnd);
-        }
+        let used_fg_fallback = acquire_launcher_foreground(hwnd);
         self.core
             .borrow_mut()
             .wake_telemetry_mut()
@@ -2260,6 +2277,9 @@ impl ShellRuntime {
                 // Restore normal WebView2 memory target after ShowWindow so the visible frame paints first.
                 let _ = wv.set_normal_memory_target();
             }
+        }
+        if wake.resume_main || !dom_ready || used_fg_fallback {
+            self.arm_focus_retry_timer();
         }
 
         // Offload foreground selection, Explorer selected files, and Quick Switch file-dialog probing
@@ -2286,6 +2306,7 @@ impl ShellRuntime {
     }
 
     fn hide_panel(&self) {
+        self.cancel_focus_retry_timer();
         let was_visible = self
             .main_hwnd()
             .is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() });
@@ -2487,10 +2508,7 @@ impl ShellRuntime {
         if let Some(wv) = self.main_webview.borrow().as_ref() {
             let _ = wv.set_visible(true);
         }
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(hwnd);
-        }
+        let used_fg_fallback = acquire_launcher_foreground(hwnd);
         self.core
             .borrow_mut()
             .wake_telemetry_mut()
@@ -2500,6 +2518,9 @@ impl ShellRuntime {
             if wake.restore_normal_memory {
                 let _ = wv.set_normal_memory_target();
             }
+        }
+        if wake.resume_main || !dom_ready || used_fg_fallback {
+            self.arm_focus_retry_timer();
         }
     }
 
@@ -4212,6 +4233,7 @@ impl ShellRuntime {
                 let _ = KillTimer(Some(mh), CLIPBOARD_DEBOUNCE_TIMER_ID);
                 let _ = KillTimer(Some(mh), AUTO_UPDATE_TIMER_ID);
                 let _ = KillTimer(Some(mh), PREWARM_TIMER_ID);
+                let _ = KillTimer(Some(mh), FOCUS_RETRY_TIMER_ID);
                 let _ = RemoveClipboardFormatListener(mh);
                 let _ = DestroyWindow(mh);
             }
@@ -4219,8 +4241,75 @@ impl ShellRuntime {
     }
 }
 
+struct ThreadAttachGuard {
+    current_tid: u32,
+    target_tid: u32,
+    attached: bool,
+}
+
+impl ThreadAttachGuard {
+    fn attach(target_hwnd: HWND) -> Self {
+        let current_tid = unsafe { GetCurrentThreadId() };
+        let target_tid = if target_hwnd.0.is_null() {
+            0
+        } else {
+            unsafe { GetWindowThreadProcessId(target_hwnd, None) }
+        };
+        let attached = target_tid != 0
+            && target_tid != current_tid
+            && unsafe { AttachThreadInput(current_tid, target_tid, true) }.as_bool();
+        Self {
+            current_tid,
+            target_tid,
+            attached,
+        }
+    }
+}
+
+impl Drop for ThreadAttachGuard {
+    fn drop(&mut self) {
+        if self.attached {
+            unsafe {
+                let _ = AttachThreadInput(self.current_tid, self.target_tid, false);
+            }
+        }
+    }
+}
+
+/// Shows the launcher window and acquires foreground focus reliably across both normal `WM_HOTKEY`
+/// wakes and `WH_KEYBOARD_LL` / tray / async cold-start wakes.
+///
+/// Returns `true` when the fast path did not immediately win foreground and the `AttachThreadInput`
+/// fallback was attempted. Fails safely without synthetic key injection if blocked by UIPI.
+fn acquire_launcher_foreground(hwnd: HWND) -> bool {
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+        if GetForegroundWindow() == hwnd {
+            return false;
+        }
+        let fg = GetForegroundWindow();
+        let _attach = if !fg.0.is_null() && fg != hwnd {
+            Some(ThreadAttachGuard::attach(fg))
+        } else {
+            None
+        };
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetActiveWindow(hwnd);
+        let _ = SetFocus(Some(hwnd));
+    }
+    true
+}
+
 fn format_tray_tooltip(status: &IndexStatusView, is_zh: bool) -> String {
-    if status.indexing {
+    if !status.file_indexing_enabled {
+        if is_zh {
+            "Lumen (文件索引已关闭)".to_string()
+        } else {
+            "Lumen (File indexing off)".to_string()
+        }
+    } else if status.indexing {
         if is_zh {
             "Lumen (正在索引…)".to_string()
         } else {
@@ -4292,7 +4381,10 @@ pub fn run_desktop_shell(start_hidden: bool) -> Result<()> {
 
     let settings_path = WinSettings::default_path();
     let settings = WinSettings::load(&settings_path).unwrap_or_default();
-    let engine = EngineHandle::open(&crate::paths::database_path())?;
+    let engine = EngineHandle::open_with_indexing(
+        &crate::paths::database_path(),
+        settings.file_indexing_enabled,
+    )?;
     let locale = settings.locale.clone().unwrap_or_else(detect_user_locale);
     let startup_bookmarks_enabled = settings.bookmarks_enabled;
     let startup_scripts_enabled = settings.scripts_enabled;
@@ -5006,6 +5098,11 @@ fn handle_main_message(
                     }
                     runtime.hide_panel();
                 }
+            } else if state == WA_ACTIVE || state == WA_CLICKACTIVE {
+                if let Some(wv) = runtime.main_webview.borrow().as_ref() {
+                    let _ = wv.focus();
+                }
+                runtime.send_to_ui(HostToUi::FocusSearchInput);
             }
             LRESULT(0)
         }
@@ -5198,6 +5295,20 @@ fn handle_main_message(
                     let _ = KillTimer(Some(hwnd), IDLE_SUSPEND_TIMER_ID);
                 }
                 runtime.run_idle_suspend_actions(hwnd);
+                return LRESULT(0);
+            }
+            if wparam.0 == FOCUS_RETRY_TIMER_ID {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), FOCUS_RETRY_TIMER_ID);
+                }
+                if !runtime.shutting_down.get()
+                    && unsafe { IsWindowVisible(hwnd).as_bool() && GetForegroundWindow() == hwnd }
+                {
+                    if let Some(wv) = runtime.main_webview.borrow().as_ref() {
+                        let _ = wv.focus();
+                    }
+                    runtime.send_to_ui(HostToUi::FocusSearchInput);
+                }
                 return LRESULT(0);
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }

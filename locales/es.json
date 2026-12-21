@@ -1224,5 +1224,11 @@
   "clipboard.footer_range": "Rango",
   "clipboard.footer_paste_copy": "Pegar / Copiar",
   "clipboard.footer_paste_return": "Pegar y volver",
-  "clipboard.accessibility_denied_paste": "Copiado. Pulsa Esc y luego ⌘V. El pegado automático requiere permiso de Accesibilidad."
+  "clipboard.accessibility_denied_paste": "Copiado. Pulsa Esc y luego ⌘V. El pegado automático requiere permiso de Accesibilidad.",
+  "settings.file_indexing.title": "Activar la indexación de archivos",
+  "settings.file_indexing.desc": "Desactívalo para detener la supervisión de archivos y liberar memoria del índice, manteniendo activos las aplicaciones, el portapapeles, la calculadora, los marcadores y la IA. Se conservan las reglas de carpetas guardadas y el índice en disco.",
+  "settings.file_indexing.off_banner": "La indexación de archivos está desactivada. Las reglas de carpetas guardadas se conservan y se reanudarán al volver a activarla.",
+  "status.file_indexing_off": "Indexación de archivos desactivada",
+  "toast.file_indexing_enabled": "Indexación de archivos activada",
+  "toast.file_indexing_disabled": "Indexación de archivos desactivada y memoria del índice liberada"
 }

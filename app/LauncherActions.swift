@@ -506,7 +506,62 @@ enum LaunchCatalog {
         "com.google.chrome": ["chrome", "谷歌浏览器"], "org.mozilla.firefox": ["firefox", "火狐"],
         "com.apple.ical": ["ical"], "com.microsoft.vscode": ["code", "vs code"],
         "com.apple.finder": ["finder", "文件管理器"], "com.apple.terminal": ["terminal"],
+        "com.oray.sunlogin.macclient": ["向日葵", "贝锐向日葵", "向日葵远程", "sunlogin"],
+        "com.alibaba.dingtalkmac": ["钉钉", "dingtalk"],
+        "com.electron.lark": ["飞书", "feishu", "lark"],
+        "com.tencent.weworkmac": ["企业微信", "wecom", "wework"],
+        "com.youqu.todesk.mac": ["todesk", "向日葵替代", "远程桌面"],
     ]
+
+    private static let localizedInfoPlistLocales = ["zh-Hans", "zh-CN", "zh_CN", "zh-Hant", "zh_TW", "en"]
+    private static let chineseInfoPlistLocales: Set<String> = ["zh-Hans", "zh-CN", "zh_CN", "zh-Hant", "zh_TW"]
+
+    private static func isLocalResidentEntry(_ url: URL, expectedType: mode_t) -> Bool {
+        guard !url.isInCloudStorage else { return false }
+        var info = stat()
+        guard lstat(url.path, &info) == 0,
+              info.st_mode & S_IFMT == expectedType,
+              info.st_flags & UInt32(SF_DATALESS) == 0 else { return false }
+        return true
+    }
+
+    private static func localizedInfoPlistNames(in bundleURL: URL) -> (chinese: String?, english: String?, all: [String]) {
+        let contentsURL = bundleURL.appendingPathComponent("Contents", isDirectory: true)
+        let resourcesURL = contentsURL.appendingPathComponent("Resources", isDirectory: true)
+        guard isLocalResidentEntry(contentsURL, expectedType: S_IFDIR),
+              isLocalResidentEntry(resourcesURL, expectedType: S_IFDIR) else {
+            return (nil, nil, [])
+        }
+        var chineseName: String?
+        var englishName: String?
+        var names: [String] = []
+        var seenNames = Set<String>()
+        func record(_ raw: Any?) -> String? {
+            guard let text = (raw as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !text.isEmpty else { return nil }
+            let cleaned = (text as NSString).deletingPathExtensionIfApp
+            if seenNames.insert(cleaned).inserted {
+                names.append(cleaned)
+            }
+            return cleaned
+        }
+        for locale in localizedInfoPlistLocales {
+            let lprojURL = resourcesURL.appendingPathComponent("\(locale).lproj", isDirectory: true)
+            guard isLocalResidentEntry(lprojURL, expectedType: S_IFDIR) else { continue }
+            let stringsURL = lprojURL.appendingPathComponent("InfoPlist.strings", isDirectory: false)
+            guard isLocalResidentEntry(stringsURL, expectedType: S_IFREG),
+                  let dict = NSDictionary(contentsOf: stringsURL) else { continue }
+            let displayName = record(dict["CFBundleDisplayName"])
+            let bundleName = record(dict["CFBundleName"])
+            let preferred = displayName ?? bundleName
+            if chineseInfoPlistLocales.contains(locale), chineseName == nil {
+                chineseName = preferred
+            } else if locale == "en", englishName == nil {
+                englishName = preferred
+            }
+        }
+        return (chineseName, englishName, names)
+    }
 
     nonisolated static func discoverApplications(roots: [URL], extraApps: [URL]) -> [LaunchAction] {
         let policy = IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES
@@ -516,7 +571,7 @@ enum LaunchCatalog {
         defer { _ = setiopolicy_np(policy, scope, previous) }
 
         let manager = FileManager.default
-        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .localizedNameKey, .isUbiquitousItemKey]
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .isAliasFileKey, .localizedNameKey, .isUbiquitousItemKey]
         var seen = Set<String>()
         var actions: [LaunchAction] = []
 
@@ -526,10 +581,17 @@ enum LaunchCatalog {
             var attributes = stat()
             guard lstat(source, &attributes) == 0, attributes.st_flags & UInt32(SF_DATALESS) == 0 else { return }
             let target: URL
-            if attributes.st_mode & S_IFMT == S_IFLNK {
+            let mode = attributes.st_mode & S_IFMT
+            if mode == S_IFLNK {
                 guard let destination = try? manager.destinationOfSymbolicLink(atPath: source) else { return }
                 let parent = url.deletingLastPathComponent()
                 let resolved = destination.hasPrefix("/") ? URL(fileURLWithPath: destination) : parent.appendingPathComponent(destination)
+                target = URL(fileURLWithPath: IndexScope.folderPath(resolved), isDirectory: true)
+            } else if mode == S_IFREG {
+                guard let aliasValues = try? url.resourceValues(forKeys: [.isAliasFileKey, .isUbiquitousItemKey]),
+                      aliasValues.isAliasFile == true, aliasValues.isUbiquitousItem != true,
+                      let resolved = try? URL(resolvingAliasFileAt: url, options: [.withoutUI, .withoutMounting])
+                else { return }
                 target = URL(fileURLWithPath: IndexScope.folderPath(resolved), isDirectory: true)
             } else {
                 target = URL(fileURLWithPath: source, isDirectory: true)
@@ -537,22 +599,59 @@ enum LaunchCatalog {
             // A second bundle link is not accepted.
             guard target.pathExtension.lowercased() == "app",
                   let attributes = residentApplicationAttributes(target),
-                  let bundle = Bundle(url: target), let identifier = bundle.bundleIdentifier,
-                  identifier != settingsBundleID, identifier != "io.github.surfire.lumen",
-                  bundle.object(forInfoDictionaryKey: "CFBundlePackageType") as? String == "APPL",
+                  let bundle = Bundle(url: target) else { return }
+            let rawID = bundle.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let identifier = (rawID?.isEmpty == false) ? rawID! : ("path:" + IndexScope.folderPath(target))
+            let rawPackageType = (bundle.object(forInfoDictionaryKey: "CFBundlePackageType") as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let packageTypeAllowed = rawPackageType == nil || rawPackageType!.isEmpty || rawPackageType == "APPL"
+            guard identifier != settingsBundleID, identifier != "io.github.surfire.lumen",
+                  packageTypeAllowed,
                   seen.insert(identifier).inserted else { return }
             let values = target.resourceValuesIfLocal(keys)
             let filename = url.deletingPathExtension().lastPathComponent
             let localized = values?.localizedName.map { ($0 as NSString).deletingPathExtensionIfApp } ?? filename
-            let english = bundle.infoDictionary?["CFBundleDisplayName"] as? String ?? filename
+            let infoDisplayName = (bundle.infoDictionary?["CFBundleDisplayName"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let infoBundleName = (bundle.infoDictionary?["CFBundleName"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let locInfoDisplayName = (bundle.localizedInfoDictionary?["CFBundleDisplayName"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let locInfoBundleName = (bundle.localizedInfoDictionary?["CFBundleName"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let lprojNames = localizedInfoPlistNames(in: target)
+            let english = (infoDisplayName?.isEmpty == false ? infoDisplayName : nil)
+                ?? lprojNames.english
+                ?? (infoBundleName?.isEmpty == false ? infoBundleName : nil)
+                ?? filename
             let normalizedID = identifier.lowercased()
-            let chinese = chineseNames[normalizedID] ?? localized
-            let aliases = [filename, localized, bundle.infoDictionary?["CFBundleName"] as? String ?? filename]
-                + (commonAliases[normalizedID] ?? []) + initialsAliases(filename)
-                + pinyinAliases(chinese) + (localized == chinese ? [] : pinyinAliases(localized))
+            let chinese = chineseNames[normalizedID] ?? lprojNames.chinese ?? localized
+
+            var rawAliases: [String] = []
+            var seenAlias = Set<String>()
+            func appendAlias(_ value: String?) {
+                guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !trimmed.isEmpty, seenAlias.insert(trimmed).inserted else { return }
+                rawAliases.append(trimmed)
+            }
+            appendAlias(filename)
+            appendAlias(localized)
+            appendAlias(english)
+            appendAlias(chinese)
+            appendAlias(infoDisplayName)
+            appendAlias(infoBundleName)
+            appendAlias(locInfoDisplayName)
+            appendAlias(locInfoBundleName)
+            for name in lprojNames.all { appendAlias(name) }
+            for alias in commonAliases[normalizedID] ?? [] { appendAlias(alias) }
+            for initial in initialsAliases(filename) { appendAlias(initial) }
+            let nameCandidates = rawAliases
+            for candidate in nameCandidates {
+                for py in pinyinAliases(candidate) { appendAlias(py) }
+            }
             actions.append(LaunchAction(id: "app:" + identifier, english: english, chinese: chinese,
                                         symbol: "app", destination: .application(target, stamp: SearchHit.filesystemStamp(attributes)),
-                                        aliases: aliases))
+                                        aliases: rawAliases))
         }
 
         // Limit discovery to app roots and one level of organizational folders.
@@ -562,7 +661,8 @@ enum LaunchCatalog {
             else { continue }
             for url in contents.sorted(by: { $0.path < $1.path }) {
                 if url.pathExtension.lowercased() == "app" { add(url); continue }
-                guard url.pathExtension.isEmpty, url.resourceValuesIfLocal(keys)?.isDirectory == true,
+                guard (url.pathExtension.isEmpty || url.pathExtension.lowercased() == "localized"),
+                      url.resourceValuesIfLocal(keys)?.isDirectory == true,
                       let children = try? manager.contentsOfDirectory(at: url, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles])
                 else { continue }
                 for child in children.sorted(by: { $0.path < $1.path }) { add(child) }

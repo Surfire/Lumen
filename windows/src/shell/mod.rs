@@ -631,7 +631,13 @@ pub(super) fn build_tray_menu_state(
     index_status: &crate::protocol::IndexStatusView,
     update_status: &UpdateStatusView,
 ) -> crate::tray::TrayMenuState {
-    let status_line = if index_status.indexing_paused {
+    let status_line = if !index_status.file_indexing_enabled {
+        if zh {
+            "文件索引已关闭".to_string()
+        } else {
+            "File indexing off".to_string()
+        }
+    } else if index_status.indexing_paused {
         if index_status.total_items > 0 {
             if zh {
                 format!("索引已暂停 · {} 项", index_status.total_items)

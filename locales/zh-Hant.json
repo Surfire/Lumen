@@ -1224,5 +1224,11 @@
   "clipboard.footer_range": "連選",
   "clipboard.footer_paste_copy": "貼上 / 複製",
   "clipboard.footer_paste_return": "貼上並返回",
-  "clipboard.accessibility_denied_paste": "已複製，可按 Esc 後用 ⌘V 貼上。自動貼上需要輔助使用權限。"
+  "clipboard.accessibility_denied_paste": "已複製，可按 Esc 後用 ⌘V 貼上。自動貼上需要輔助使用權限。",
+  "settings.file_indexing.title": "啟用檔案索引",
+  "settings.file_indexing.desc": "關閉後將立即停止檔案監控並釋放索引記憶體，僅保留應用程式啟動器、剪貼簿、計算機、書籤與 AI 等輕量功能；已設定的資料夾規則與磁碟索引檔案會保留，重新開啟即可快速恢復。",
+  "settings.file_indexing.off_banner": "檔案索引已關閉。已設定的資料夾規則已保留，重新開啟後將立即恢復。",
+  "status.file_indexing_off": "檔案索引已關閉",
+  "toast.file_indexing_enabled": "已啟用檔案索引",
+  "toast.file_indexing_disabled": "已關閉檔案索引並釋放索引記憶體"
 }

@@ -1225,6 +1225,11 @@ final class LauncherEngine {
         imageConnection = nil
     }
 
+    var hasActiveSessions: Bool {
+        (core?.hasOpenSession ?? false) || semanticLane != nil || imageLane != nil ||
+            connection != nil || semanticConnection != nil || imageConnection != nil
+    }
+
     func close() {
         core?.close()
         closeSemantic()
@@ -1471,6 +1476,12 @@ final class CoreSearchWorker: @unchecked Sendable {
         }
     }
 
+    var hasOpenHandle: Bool {
+        handleLock.lock()
+        defer { handleLock.unlock() }
+        return handle != nil
+    }
+
     func close() {
         handleLock.lock()
         let old = handle
@@ -1682,6 +1693,7 @@ final class CoreSearchLane {
     private var active: Pending?
     private var queued: [Pending] = []
     var isBusy: Bool { active != nil }
+    var hasOpenHandle: Bool { worker.hasOpenHandle }
 
     init(label: String, database: URL, root: URL?, withNameIndex: Bool = true, qos: DispatchQoS = .userInitiated) {
         worker = CoreSearchWorker(label: label, database: database, root: root, withNameIndex: withNameIndex, qos: qos)
@@ -1852,6 +1864,10 @@ final class CoreSearchConnection {
     func discardQueued() {
         nameLane.discardQueued()
         textLane.discardQueued()
+    }
+
+    var hasOpenSession: Bool {
+        nameLane.hasOpenHandle || textLane.hasOpenHandle || statusLane.hasOpenHandle
     }
 
     func close() {

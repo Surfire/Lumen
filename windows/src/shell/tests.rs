@@ -6586,3 +6586,87 @@ fn mft_toggle_syncs_engine_policy_without_immediate_reindex_and_incomplete_db_no
         "incomplete building database must not falsely report ready=true"
     );
 }
+
+#[test]
+fn set_file_indexing_enabled_persists_disables_files_keeps_calc_and_no_error_banner() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let dir = &temp.0;
+    let root = dir.join("docs");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("roadmap_notes.txt"), "launch milestones").unwrap();
+    let db_path = dir.join("index.sqlite");
+    let settings_path = dir.join("settings.json");
+
+    let engine = EngineHandle::open(&db_path).unwrap();
+    engine.index_directory(&root, false).unwrap();
+
+    let mut core = HostCore::new(
+        engine.clone(),
+        AppCatalog::default(),
+        WinSettings::default(),
+        settings_path.clone(),
+        Box::new(NoopDialogAdapter),
+        false,
+        "en-US".to_string(),
+    );
+
+    // Disable file indexing via UiToHost.
+    let eff = core.handle_ui_message(UiToHost::SetFileIndexingEnabled { enabled: false });
+    assert!(!core.settings().file_indexing_enabled);
+    assert!(!core.engine().file_indexing_enabled());
+    assert!(!core.engine().has_loaded_session());
+    assert!(eff.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToSettings(HostToUi::SettingsSnapshot(snap))
+            if !snap.file_indexing_enabled
+    )));
+    assert!(eff.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::StateUpdate { index_status, .. })
+            if !index_status.file_indexing_enabled && index_status.message.is_none()
+    )));
+    let persisted = WinSettings::load(&settings_path).expect("reload persisted settings");
+    assert!(!persisted.file_indexing_enabled);
+
+    // Calculator still works normally and search diagnostic emits zero error banners.
+    let calc_eff = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "2 + 2".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+        query_gen: 1,
+    });
+    assert!(calc_eff.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::ResultsUpdate { results, search_diagnostic, .. })
+            if results.iter().any(|r| r.title.contains('4')) && search_diagnostic.is_none()
+    )));
+    assert!(
+        crate::search::diagnose_search_state(
+            "roadmap_notes",
+            None,
+            &core.engine().cached_status(),
+            false,
+            false,
+        )
+        .is_none(),
+        "disabled file indexing must never emit scope/not-ready diagnostic banner"
+    );
+
+    // Re-enable -> session reloads and file search resumes.
+    let reenable_eff = core.handle_ui_message(UiToHost::SetFileIndexingEnabled { enabled: true });
+    assert!(core.settings().file_indexing_enabled);
+    assert!(core.engine().file_indexing_enabled());
+    assert!(core.engine().has_loaded_session());
+    assert!(reenable_eff.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToSettings(HostToUi::SettingsSnapshot(snap))
+            if snap.file_indexing_enabled
+    )));
+    assert!(
+        !core
+            .engine()
+            .search("roadmap_notes", lumen::Mode::Name, 10)
+            .unwrap()
+            .is_empty()
+    );
+}

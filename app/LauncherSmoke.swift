@@ -932,6 +932,9 @@ final class LauncherSmoke {
                 return
             } else {
                 try await until("real watch ready event received") { model.watchState == .running }
+                if !startsWithIndex && language == "en" {
+                    try await verifyFileIndexingToggleRegressions(app)
+                }
                 if exists("verify-engine-progress") {
                     try await until("real engine progress reached the launcher from both processes") {
                         observedScan.contains { $0.phase == "done" && $0.entries > 0 } && !observedWatch.isEmpty
@@ -2493,6 +2496,195 @@ final class LauncherSmoke {
         }
         try check(launched == true, "NSWorkspace did not launch the app through its symlinked executable")
         try manager.removeItem(at: directory.appendingPathComponent("app-started"))
+
+        // Task A regressions: missing CFBundlePackageType, missing CFBundleIdentifier,
+        // InfoPlist.strings multi-language + pinyin aliases, .localized subfolders, and 1-hop Finder Aliases.
+        let extraRoot = directory.appendingPathComponent("Catalog Extra Apps", isDirectory: true)
+        try manager.createDirectory(at: extraRoot, withIntermediateDirectories: true)
+
+        func makeAppBundle(at appURL: URL, info: [String: Any], lprojStrings: [String: [String: String]] = [:]) throws {
+            let bundleContents = appURL.appendingPathComponent("Contents", isDirectory: true)
+            let macOSDir = bundleContents.appendingPathComponent("MacOS", isDirectory: true)
+            try manager.createDirectory(at: macOSDir, withIntermediateDirectories: true)
+            try Data("#!/bin/sh\n".utf8).write(to: macOSDir.appendingPathComponent("app"))
+            try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+                .write(to: bundleContents.appendingPathComponent("Info.plist"))
+            for (locale, entries) in lprojStrings {
+                let lprojDir = bundleContents
+                    .appendingPathComponent("Resources", isDirectory: true)
+                    .appendingPathComponent("\(locale).lproj", isDirectory: true)
+                try manager.createDirectory(at: lprojDir, withIntermediateDirectories: true)
+                let lines = entries.map { "\"\($0.key)\" = \"\($0.value)\";" }.joined(separator: "\n") + "\n"
+                try Data(lines.utf8).write(to: lprojDir.appendingPathComponent("InfoPlist.strings"))
+            }
+        }
+
+        // 1. Valid .app omitting CFBundlePackageType is discovered; explicit non-APPL is rejected.
+        let omittedPkgTypeID = "io.github.surfire.lumen.fixture.omittedpkg.\(directory.lastPathComponent)"
+        try makeAppBundle(
+            at: extraRoot.appendingPathComponent("OmittedPkgType.app", isDirectory: true),
+            info: ["CFBundleIdentifier": omittedPkgTypeID, "CFBundleDisplayName": "Omitted Package Type", "CFBundleExecutable": "app"]
+        )
+        let nonApplID = "io.github.surfire.lumen.fixture.nonappl.\(directory.lastPathComponent)"
+        try makeAppBundle(
+            at: extraRoot.appendingPathComponent("HelperBundle.app", isDirectory: true),
+            info: ["CFBundleIdentifier": nonApplID, "CFBundlePackageType": "BNDL", "CFBundleDisplayName": "Helper Bundle", "CFBundleExecutable": "app"]
+        )
+
+        // 2. Valid .app omitting CFBundleIdentifier is discovered via canonical path fallback without crashing.
+        let noIDApp = extraRoot.appendingPathComponent("NoBundleID.app", isDirectory: true)
+        try makeAppBundle(
+            at: noIDApp,
+            info: ["CFBundlePackageType": "APPL", "CFBundleDisplayName": "No Identifier App", "CFBundleExecutable": "app"]
+        )
+
+        // 3. SunloginClient.app with zh-Hans.lproj/InfoPlist.strings matches Chinese, full name, pinyin initials, and filename.
+        let sunloginID = "io.github.surfire.lumen.fixture.sunlogin.\(directory.lastPathComponent)"
+        try makeAppBundle(
+            at: extraRoot.appendingPathComponent("SunloginClient.app", isDirectory: true),
+            info: ["CFBundleIdentifier": sunloginID, "CFBundlePackageType": "APPL", "CFBundleName": "SunloginClient", "CFBundleExecutable": "app"],
+            lprojStrings: ["zh-Hans": ["CFBundleDisplayName": "贝锐向日葵"]]
+        )
+
+        // 4. .app inside a 1-level `.localized` organizational subfolder (e.g. Chrome Apps.localized).
+        let localizedDir = extraRoot.appendingPathComponent("Chrome Apps.localized", isDirectory: true)
+        try manager.createDirectory(at: localizedDir, withIntermediateDirectories: true)
+        let chromeWebAppID = "io.github.surfire.lumen.fixture.chromewebapp.\(directory.lastPathComponent)"
+        try makeAppBundle(
+            at: localizedDir.appendingPathComponent("Chrome Web App.app", isDirectory: true),
+            info: ["CFBundleIdentifier": chromeWebAppID, "CFBundlePackageType": "APPL", "CFBundleDisplayName": "Chrome Web App", "CFBundleExecutable": "app"]
+        )
+
+        // 5. 1-hop local Finder Alias to an external .app target.
+        let aliasTarget = directory.appendingPathComponent("FinderAliasTarget.app", isDirectory: true)
+        let aliasTargetID = "io.github.surfire.lumen.fixture.finderalias.\(directory.lastPathComponent)"
+        try makeAppBundle(
+            at: aliasTarget,
+            info: ["CFBundleIdentifier": aliasTargetID, "CFBundlePackageType": "APPL", "CFBundleDisplayName": "Finder Alias Target", "CFBundleExecutable": "app"]
+        )
+        let finderAliasURL = extraRoot.appendingPathComponent("AliasShortcut.app")
+        let bookmarkData = try aliasTarget.bookmarkData(options: [.suitableForBookmarkFile], includingResourceValuesForKeys: nil, relativeTo: nil)
+        try URL.writeBookmarkData(bookmarkData, to: finderAliasURL)
+
+        let discovered = LaunchCatalog.discoverApplications(roots: [extraRoot], extraApps: [])
+        let discoveredIDs = Set(discovered.map(\.id))
+        try check(discoveredIDs.contains("app:" + omittedPkgTypeID),
+                  "catalog dropped a valid .app omitting CFBundlePackageType: \(discoveredIDs)")
+        try check(!discoveredIDs.contains("app:" + nonApplID),
+                  "catalog unexpectedly accepted a non-APPL bundle: \(discoveredIDs)")
+        let expectedNoID = "app:path:" + IndexScope.folderPath(noIDApp)
+        try check(discoveredIDs.contains(expectedNoID),
+                  "catalog dropped a valid .app omitting CFBundleIdentifier (expected \(expectedNoID)): \(discoveredIDs)")
+        try check(discoveredIDs.contains("app:" + chromeWebAppID),
+                  "catalog did not scan a .localized organizational subfolder: \(discoveredIDs)")
+        try check(discoveredIDs.contains("app:" + aliasTargetID),
+                  "catalog did not resolve a 1-hop local Finder Alias: \(discoveredIDs)")
+
+        guard let sunloginAction = discovered.first(where: { $0.id == "app:" + sunloginID }) else {
+            throw Failure("catalog did not discover SunloginClient.app")
+        }
+        try check(sunloginAction.chinese == "贝锐向日葵",
+                  "SunloginClient.app did not extract zh-Hans InfoPlist.strings display name: \(sunloginAction.chinese)")
+        for query in ["向日葵", "贝锐向日葵", "xrk", "sunlogin"] {
+            try check(LaunchCatalog.matches(query, actions: discovered).contains(where: { $0.action.id == sunloginAction.id }),
+                      "SunloginClient.app did not match query '\(query)' (aliases: \(sunloginAction.aliases))")
+        }
+        print("Catalog discovery regressions passed (omitted package type/id, InfoPlist.strings pinyin, .localized, Finder Alias, 2-hop symlink guard)")
+    }
+
+    private func verifyFileIndexingToggleRegressions(_ app: AppDelegate) async throws {
+        let fm = FileManager.default
+        let root = directory.appendingPathComponent("file-indexing-toggle-smoke", isDirectory: true)
+        let db = directory.appendingPathComponent("file-indexing-toggle-smoke.sqlite")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        try Data("toggle regression fixture content".utf8).write(to: root.appendingPathComponent("toggle-target-notes.txt"))
+        let fixtureApp = root.appendingPathComponent("ToggleProbe.app", isDirectory: true)
+        let fixtureMacOS = fixtureApp.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        try fm.createDirectory(at: fixtureMacOS, withIntermediateDirectories: true)
+        try Data("#!/bin/sh\n".utf8).write(to: fixtureMacOS.appendingPathComponent("probe"))
+        let fixtureInfo: [String: Any] = [
+            "CFBundleIdentifier": "io.github.surfire.lumen.fixture.toggleprobe.\(directory.lastPathComponent)",
+            "CFBundlePackageType": "APPL",
+            "CFBundleDisplayName": "Toggle Probe App",
+            "CFBundleExecutable": "probe",
+        ]
+        try PropertyListSerialization.data(fromPropertyList: fixtureInfo, format: .xml, options: 0)
+            .write(to: fixtureApp.appendingPathComponent("Contents/Info.plist"))
+
+        let suiteName = "io.github.surfire.lumen.smoke.file-indexing.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            throw Failure("could not create ephemeral UserDefaults suite")
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let engine = LauncherEngine(executable: app.engine.executable, database: db, useCoreLibrary: true)
+        let model = makeIsolatedLauncher(engine: engine, defaults: defaults, locale: language)
+        defer { model.close() }
+        try check(model.fileIndexingEnabled, "fileIndexingEnabled should default to true")
+
+        model.loadApplications(roots: [root], extraApps: [])
+        model.start(automaticallyIndex: false)
+        model.applyScope(IndexScope(roots: [root.path], allow: [root.path], deny: [], documents: false, content_roots: []))
+        try await until("file indexing toggle fixture became ready and watching") {
+            model.canSearch && model.watchState == .running
+        }
+        model.setQuery("toggle-target-notes")
+        try await until("file indexing toggle fixture found indexed file before toggle-off") {
+            !model.searching && model.hits.contains(where: { $0.name == "toggle-target-notes.txt" })
+        }
+        try check(engine.hasActiveSessions, "core engine session was not open after searching")
+
+        // Toggle OFF: stops watcher, closes core sessions, clears file hits, preserves DB & scope, keeps apps & calculator working.
+        model.setFileIndexingEnabled(false)
+        try check(!model.fileIndexingEnabled && defaults.object(forKey: "fileIndexingEnabled") as? Bool == false,
+                  "setFileIndexingEnabled(false) did not update state or persist to UserDefaults")
+        try check(!model.canSearch && model.hits.isEmpty && model.launcherActivityTitle == nil && !model.canStartIndexFromLauncher,
+                  "toggling file indexing off left stale search readiness, hits, or launcher attention banner")
+        try check(model.indexNotice == nil && model.watchNotice == nil,
+                  "toggling file indexing off emitted unexpected error notices")
+        let offHealth = LauncherSettings.indexHealthStatus(model: model, indexStatus: model.indexStatus)
+        try check(offHealth.color == SettingsTheme.textTertiary,
+                  "indexHealthStatus should be neutral when file indexing is off, got badge '\(offHealth.badge)'")
+        try await until("watcher stopped and core sessions closed when file indexing was disabled") {
+            model.watchState == .paused && !engine.hasActiveSessions
+        }
+        try check(engine.hasDatabase && model.savedScope != nil,
+                  "toggling file indexing off must preserve the on-disk database and saved scope")
+
+        // Apps & calculator must keep working seamlessly while file indexing is off.
+        model.setQuery("2+2")
+        try check(model.calculation?.display == "4", "calculator stopped working when file indexing was off")
+        model.setQuery("toggle probe app")
+        try await until("application search stopped working when file indexing was off") {
+            model.launchMatches.contains(where: { $0.action.english == "Toggle Probe App" })
+        }
+        model.setQuery("toggle-target-notes")
+        try check(!model.searching && model.hits.isEmpty && !engine.hasActiveSessions,
+                  "file query unexpectedly ran or reopened core sessions while file indexing was off")
+
+        // Cold startup with fileIndexingEnabled == false must skip DB open & watcher.
+        let coldEngine = LauncherEngine(executable: app.engine.executable, database: db, useCoreLibrary: true)
+        let coldModel = makeIsolatedLauncher(engine: coldEngine, defaults: defaults, locale: language)
+        defer { coldModel.close() }
+        try check(!coldModel.fileIndexingEnabled, "fresh Launcher did not load persisted fileIndexingEnabled == false")
+        coldModel.start(automaticallyIndex: true)
+        coldModel.warmNameSearch()
+        try await Task.sleep(for: .milliseconds(150))
+        try check(!coldModel.canSearch && !coldEngine.hasActiveSessions && coldModel.watchState != .running,
+                  "cold start with fileIndexingEnabled == false opened sessions or started watcher")
+
+        // Toggle ON: restores readiness, watcher, and file search.
+        model.setFileIndexingEnabled(true)
+        try check(model.fileIndexingEnabled && defaults.object(forKey: "fileIndexingEnabled") as? Bool == true,
+                  "setFileIndexingEnabled(true) did not update state or persist")
+        try await until("toggling file indexing back on restored search readiness and watcher") {
+            model.canSearch && model.watchState == .running
+        }
+        model.setQuery("toggle-target-notes")
+        try await until("file search resumed after toggling file indexing back on") {
+            !model.searching && model.hits.contains(where: { $0.name == "toggle-target-notes.txt" })
+        }
+        print("File indexing master toggle regressions passed (RAM session release, neutral UI, apps/calc intact, restart persistence, re-enable)")
     }
 
     private static let windowPlanner = WindowLayoutPlanner(displays: [

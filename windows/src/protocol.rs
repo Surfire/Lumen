@@ -369,6 +369,9 @@ pub enum UiToHost {
     SetIndexingPaused {
         paused: bool,
     },
+    SetFileIndexingEnabled {
+        enabled: bool,
+    },
     SetAllowHeavyOnBattery {
         allow: bool,
     },
@@ -635,6 +638,8 @@ pub enum HostToUi {
     FocusSettingsTarget {
         tab: String,
     },
+    /// Asks the launcher WebView2 UI to focus the search input if no modal/secondary input is open.
+    FocusSearchInput,
 }
 
 /// Structured search state diagnostic differentiating empty/indexing/restricted/error states
@@ -812,9 +817,11 @@ pub struct ContentScopePreviewView {
 }
 
 /// Summary of local catalog readiness and indexing state.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct IndexStatusView {
+    #[serde(default = "default_true_flag")]
+    pub file_indexing_enabled: bool,
     pub ready: bool,
     pub indexing: bool,
     pub total_items: u64,
@@ -833,6 +840,32 @@ pub struct IndexStatusView {
     pub content_coverage: Option<ContentCoverageView>,
     pub semantic_coverage: Option<SemanticCoverageView>,
     pub image_coverage: Option<ImageCoverageView>,
+}
+
+impl Default for IndexStatusView {
+    fn default() -> Self {
+        Self {
+            file_indexing_enabled: true,
+            ready: false,
+            indexing: false,
+            total_items: 0,
+            message: None,
+            documents: 0,
+            placeholders: 0,
+            entries_unreadable: 0,
+            unverified: 0,
+            documents_not_read: 0,
+            watcher_state: String::new(),
+            watcher_error: None,
+            indexing_paused: false,
+            battery_paused: false,
+            allow_heavy_on_battery: false,
+            scan_progress: None,
+            content_coverage: None,
+            semantic_coverage: None,
+            image_coverage: None,
+        }
+    }
 }
 
 /// Lifecycle state for the inline or floating local document preview pane.
@@ -1260,6 +1293,8 @@ pub struct SettingsSnapshot {
     pub ocr_status: ImageOcrStatusView,
     pub mft_status: MftStatusView,
     pub mft_acceleration_enabled: bool,
+    #[serde(default = "default_true_flag")]
+    pub file_indexing_enabled: bool,
     pub gemma_semantic_enabled: bool,
     #[serde(default)]
     pub embedding_backend: String,
@@ -1341,6 +1376,7 @@ impl Default for SettingsSnapshot {
             ocr_status: ImageOcrStatusView::default(),
             mft_status: MftStatusView::default(),
             mft_acceleration_enabled: false,
+            file_indexing_enabled: true,
             gemma_semantic_enabled: false,
             embedding_backend: String::new(),
             local_openai_url: String::new(),
@@ -2064,6 +2100,7 @@ mod tests {
                 telemetry: Vec::new(),
             },
             mft_acceleration_enabled: true,
+            file_indexing_enabled: true,
             gemma_semantic_enabled: true,
             embedding_backend: "gemma".to_string(),
             local_openai_url: "http://127.0.0.1:11434/v1".to_string(),
@@ -2641,6 +2678,7 @@ mod tests {
                 UiToHost::LaunchVerifiedUpdate => "launch_verified_update",
                 UiToHost::SetExplorerQuicklookEnabled { .. } => "set_explorer_quicklook_enabled",
                 UiToHost::SetIndexingPaused { .. } => "set_indexing_paused",
+                UiToHost::SetFileIndexingEnabled { .. } => "set_file_indexing_enabled",
                 UiToHost::SetAllowHeavyOnBattery { .. } => "set_allow_heavy_on_battery",
                 UiToHost::RestartWatcher => "restart_watcher",
                 UiToHost::RequestContentScopePreview { .. } => "request_content_scope_preview",
@@ -2694,6 +2732,7 @@ mod tests {
                 HostToUi::AgentRpcReply { .. } => "agent_rpc_reply",
                 HostToUi::AgentEvent { .. } => "agent_event",
                 HostToUi::FocusSettingsTarget { .. } => "focus_settings_target",
+                HostToUi::FocusSearchInput => "focus_search_input",
             }
         }
 
@@ -2914,6 +2953,8 @@ mod tests {
             "agent_init_state",
             "agent_rpc_reply",
             "agent_event",
+            "focus_search_input",
+            "set_file_indexing_enabled",
         ] {
             let needle = format!("type: \"{wire_type}\"");
             assert!(
@@ -2952,5 +2993,34 @@ mod tests {
         // Legacy SettingsSnapshot JSON without clipboard_hotkey_status deserializes to None.
         let legacy_snap: SettingsSnapshot = serde_json::from_str("{}").unwrap();
         assert_eq!(legacy_snap.clipboard_hotkey_status, None);
+    }
+
+    #[test]
+    fn focus_search_input_and_file_indexing_protocol_roundtrip() {
+        let ui_msgs = [
+            UiToHost::SetFileIndexingEnabled { enabled: false },
+            UiToHost::SetFileIndexingEnabled { enabled: true },
+        ];
+        for msg in ui_msgs {
+            let encoded = serde_json::to_string(&msg).unwrap();
+            let decoded: UiToHost = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, msg);
+        }
+
+        let focus_msg = HostToUi::FocusSearchInput;
+        let focus_json = serde_json::to_string(&focus_msg).unwrap();
+        assert!(focus_json.contains(r#""type":"focus_search_input""#));
+        let focus_decoded: HostToUi = serde_json::from_str(&focus_json).unwrap();
+        assert_eq!(focus_decoded, HostToUi::FocusSearchInput);
+
+        // Legacy JSON without `file_indexing_enabled` defaults to `true`.
+        let legacy_status: IndexStatusView = serde_json::from_str("{}").unwrap();
+        assert!(legacy_status.file_indexing_enabled);
+        let legacy_snap: SettingsSnapshot = serde_json::from_str("{}").unwrap();
+        assert!(legacy_snap.file_indexing_enabled);
+
+        let disabled_status: IndexStatusView =
+            serde_json::from_str(r#"{"file_indexing_enabled":false}"#).unwrap();
+        assert!(!disabled_status.file_indexing_enabled);
     }
 }

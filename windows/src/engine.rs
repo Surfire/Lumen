@@ -187,6 +187,7 @@ pub struct EngineHandle {
     settings_visible: Arc<AtomicBool>,
     last_status_refresh: Arc<Mutex<Option<Instant>>>,
     reindexing: Arc<AtomicBool>,
+    file_indexing_enabled: Arc<AtomicBool>,
     indexing_paused: Arc<AtomicBool>,
     allow_heavy_on_battery: Arc<AtomicBool>,
     mft_enabled: Arc<AtomicBool>,
@@ -229,22 +230,33 @@ impl EngineHandle {
     }
 
     pub fn open(db_path: &Path) -> Result<Self> {
-        let session = if db_path.exists() {
+        Self::open_with_indexing(db_path, true)
+    }
+
+    pub fn open_with_indexing(db_path: &Path, file_indexing_enabled: bool) -> Result<Self> {
+        let session = if file_indexing_enabled && db_path.exists() {
             Some(SearchSession::open(db_path)?)
         } else {
             None
         };
         #[cfg(test)]
         let initial_opens = usize::from(session.is_some());
-        let initial_rt = EngineRuntimeState::default();
+        let mut initial_rt = EngineRuntimeState::default();
+        if !file_indexing_enabled {
+            initial_rt.watcher_state = "disabled".to_string();
+        }
         let initial_embed_cfg = EmbeddingRuntimeConfig::default();
-        let initial_status = Self::build_status_from_session(
-            session.as_ref(),
-            Some(db_path),
-            &initial_rt,
-            false,
-            &initial_embed_cfg,
-        );
+        let initial_status = if file_indexing_enabled {
+            Self::build_status_from_session(
+                session.as_ref(),
+                Some(db_path),
+                &initial_rt,
+                false,
+                &initial_embed_cfg,
+            )
+        } else {
+            Self::disabled_status_view()
+        };
         let handle = Self {
             db_path: db_path.to_path_buf(),
             session: Arc::new(Mutex::new(session)),
@@ -254,7 +266,7 @@ impl EngineHandle {
             last_gemma_used: Arc::new(Mutex::new(None)),
             gemma_reaper_running: Arc::new(AtomicBool::new(false)),
             gemma_reaper_signal: Arc::new((Mutex::new(false), Condvar::new())),
-            gemma_stop_requested: Arc::new(AtomicBool::new(false)),
+            gemma_stop_requested: Arc::new(AtomicBool::new(!file_indexing_enabled)),
             gemma_index_lock: Arc::new(Mutex::new(())),
             state: Arc::new(Mutex::new(initial_rt)),
             cached_status_view: Arc::new(Mutex::new(Some(initial_status))),
@@ -262,6 +274,7 @@ impl EngineHandle {
             settings_visible: Arc::new(AtomicBool::new(false)),
             last_status_refresh: Arc::new(Mutex::new(None)),
             reindexing: Arc::new(AtomicBool::new(false)),
+            file_indexing_enabled: Arc::new(AtomicBool::new(file_indexing_enabled)),
             indexing_paused: Arc::new(AtomicBool::new(false)),
             allow_heavy_on_battery: Arc::new(AtomicBool::new(false)),
             mft_enabled: Arc::new(AtomicBool::new(true)),
@@ -500,7 +513,102 @@ impl EngineHandle {
         self.maybe_start_background_index_pipeline(notifier, false);
     }
 
+    /// Returns whether file indexing is currently enabled in runtime policy.
+    pub fn file_indexing_enabled(&self) -> bool {
+        self.file_indexing_enabled.load(Ordering::Acquire)
+    }
+
+    fn disabled_status_view() -> IndexStatusView {
+        IndexStatusView {
+            file_indexing_enabled: false,
+            ready: false,
+            indexing: false,
+            total_items: 0,
+            message: None,
+            watcher_state: "disabled".to_string(),
+            watcher_error: None,
+            indexing_paused: false,
+            battery_paused: false,
+            allow_heavy_on_battery: false,
+            scan_progress: None,
+            ..IndexStatusView::default()
+        }
+    }
+
+    /// Enables or disables local file indexing at runtime.
+    ///
+    /// When disabled (`false`), stops active background work and watcher, drops all in-memory
+    /// search/SQLite/semantic sessions (`session`, `slow_session`, `gemma_session`,
+    /// `local_openai_session`) to genuinely release RAM while keeping the on-disk `.sqlite`
+    /// database intact, trims the process working set on Windows, and notifies listeners.
+    /// When re-enabled (`true`), reopens `SearchSession` if the DB exists, restarts the watcher
+    /// and background index pipeline, refreshes status, and notifies listeners.
+    pub fn set_file_indexing_enabled(&self, enabled: bool) {
+        self.file_indexing_enabled.store(enabled, Ordering::Release);
+        if !enabled {
+            self.gemma_stop_requested.store(true, Ordering::Release);
+            self.pause_watcher();
+            if let Ok(mut st) = self.state.lock() {
+                st.indexing = false;
+                st.message = None;
+                st.watcher_state = "disabled".to_string();
+                st.watcher_error = None;
+                st.scan_progress = None;
+                st.content_running = false;
+                st.semantic_running = false;
+                st.image_running = false;
+            }
+            if let Ok(mut guard) = self.session.lock() {
+                *guard = None;
+            }
+            self.invalidate_slow_session();
+            self.reset_gemma_session();
+            if let Ok(mut cached) = self.cached_status_view.lock() {
+                *cached = Some(Self::disabled_status_view());
+            }
+            trim_current_process_working_set();
+            if let Some(notifier) = self.current_notifier() {
+                notifier(EngineEvent::Updated);
+            }
+            return;
+        }
+
+        self.gemma_stop_requested.store(false, Ordering::Release);
+        let paused = self.indexing_paused.load(Ordering::Acquire);
+        if let Ok(mut st) = self.state.lock()
+            && st.watcher_state == "disabled"
+        {
+            st.watcher_state = if paused {
+                "paused".to_string()
+            } else if st.watch_started {
+                "watching".to_string()
+            } else {
+                "idle".to_string()
+            };
+        }
+        if self.db_path.exists()
+            && let Ok(mut guard) = self.session.lock()
+            && guard.is_none()
+            && let Ok(fresh) = SearchSession::open(&self.db_path)
+        {
+            #[cfg(test)]
+            self.session_open_count.fetch_add(1, Ordering::AcqRel);
+            *guard = Some(fresh);
+        }
+        let _ = self.refresh_cached_status();
+        if !paused {
+            self.resume_watcher();
+            self.maybe_start_background_index_pipeline(self.current_notifier(), false);
+        }
+        if let Some(notifier) = self.current_notifier() {
+            notifier(EngineEvent::Updated);
+        }
+    }
+
     pub fn set_indexing_paused(&self, paused: bool) {
+        if !self.file_indexing_enabled() {
+            return;
+        }
         let prev = self.indexing_paused.swap(paused, Ordering::AcqRel);
         if paused {
             if let Ok(mut st) = self.state.lock() {
@@ -542,6 +650,9 @@ impl EngineHandle {
     /// Clears watcher errors, unpauses indexing, and restarts the background file watcher
     /// without blocking the Win32 UI thread.
     pub fn restart_watcher(&self) {
+        if !self.file_indexing_enabled() {
+            return;
+        }
         self.indexing_paused.store(false, Ordering::Release);
         if let Ok(mut st) = self.state.lock() {
             st.watcher_error = None;
@@ -919,7 +1030,7 @@ impl EngineHandle {
         }
 
         #[cfg(windows)]
-        {
+        if self.file_indexing_enabled() {
             self.spawn_watcher_thread(notifier);
         }
     }
@@ -943,7 +1054,7 @@ impl EngineHandle {
     /// Respawns the background watcher thread if `ensure_background_watch` was previously active
     /// and background indexing is not currently paused.
     fn resume_watcher(&self) {
-        if self.indexing_paused.load(Ordering::Acquire) {
+        if !self.file_indexing_enabled() || self.indexing_paused.load(Ordering::Acquire) {
             return;
         }
         let watch_started = self
@@ -1484,7 +1595,8 @@ impl EngineHandle {
         notifier: Option<Arc<dyn Fn(EngineEvent) + Send + Sync>>,
         throttle: bool,
     ) {
-        if !self.db_path.exists()
+        if !self.file_indexing_enabled()
+            || !self.db_path.exists()
             || self.reindexing.load(Ordering::Acquire)
             || self.indexing_paused.load(Ordering::Acquire)
         {
@@ -1839,6 +1951,9 @@ impl EngineHandle {
     where
         F: Fn(EngineEvent) + Send + Sync + 'static,
     {
+        if !self.file_indexing_enabled() {
+            return;
+        }
         if self
             .reindexing
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -2359,6 +2474,7 @@ impl EngineHandle {
     }
 
     fn sync_runtime_to_cached_status(&self) {
+        let enabled = self.file_indexing_enabled();
         let rt = match self.state.lock() {
             Ok(st) => st.clone(),
             Err(_) => return,
@@ -2368,11 +2484,16 @@ impl EngineHandle {
         if let Ok(mut cached) = self.cached_status_view.lock()
             && let Some(ref mut view) = *cached
         {
-            Self::merge_runtime_into_status(view, &rt, paused);
-            let (battery_paused, allow_heavy) =
-                self.compute_battery_status(view, paused, embed_enabled);
-            view.battery_paused = battery_paused;
-            view.allow_heavy_on_battery = allow_heavy;
+            Self::merge_runtime_into_status(view, &rt, paused, enabled);
+            if enabled {
+                let (battery_paused, allow_heavy) =
+                    self.compute_battery_status(view, paused, embed_enabled);
+                view.battery_paused = battery_paused;
+                view.allow_heavy_on_battery = allow_heavy;
+            } else {
+                view.battery_paused = false;
+                view.allow_heavy_on_battery = false;
+            }
         }
     }
 
@@ -2380,7 +2501,20 @@ impl EngineHandle {
         view: &mut IndexStatusView,
         rt: &EngineRuntimeState,
         indexing_paused: bool,
+        file_indexing_enabled: bool,
     ) {
+        view.file_indexing_enabled = file_indexing_enabled;
+        if !file_indexing_enabled {
+            view.ready = false;
+            view.indexing = false;
+            view.message = None;
+            view.watcher_state = "disabled".to_string();
+            view.watcher_error = None;
+            view.indexing_paused = false;
+            view.battery_paused = false;
+            view.scan_progress = None;
+            return;
+        }
         view.indexing = rt.indexing;
         view.message = if view.ready {
             rt.message.clone()
@@ -2467,6 +2601,9 @@ impl EngineHandle {
     }
 
     pub fn search(&self, query: &str, mode: Mode, limit: usize) -> Result<Vec<Hit>> {
+        if !self.file_indexing_enabled() {
+            return Ok(Vec::new());
+        }
         let mut guard = self
             .session
             .lock()
@@ -2478,6 +2615,9 @@ impl EngineHandle {
     }
 
     pub fn recent_files(&self, limit: usize) -> Vec<Hit> {
+        if !self.file_indexing_enabled() {
+            return Vec::new();
+        }
         let Ok(mut guard) = self.session.try_lock() else {
             return Vec::new();
         };
@@ -2488,6 +2628,9 @@ impl EngineHandle {
     }
 
     pub fn recent_files_if_ready(&self, limit: usize) -> Option<Vec<Hit>> {
+        if !self.file_indexing_enabled() {
+            return None;
+        }
         let mut guard = self.session.try_lock().ok()?;
         let session = guard.as_mut()?;
         session.recent_files_if_ready(limit).ok().flatten()
@@ -2497,7 +2640,7 @@ impl EngineHandle {
     /// opened without `NameFast` (`open_with_names(..., false)`), so background Lane 2 queries
     /// never contend on `self.session` locked by Lane 1 keystrokes.
     pub fn search_lane_slow(&self, query: &str, mode: Mode, limit: usize) -> Result<Vec<Hit>> {
-        if !self.db_path.exists() {
+        if !self.file_indexing_enabled() || !self.db_path.exists() {
             return Ok(Vec::new());
         }
         let mut guard = self
@@ -2524,7 +2667,10 @@ impl EngineHandle {
         generation: u64,
         latest_gen: &Arc<AtomicU64>,
     ) -> Result<Vec<Hit>> {
-        if latest_gen.load(Ordering::Relaxed) != generation || !self.db_path.exists() {
+        if !self.file_indexing_enabled()
+            || latest_gen.load(Ordering::Relaxed) != generation
+            || !self.db_path.exists()
+        {
             return Ok(Vec::new());
         }
         let mut guard = self
@@ -2665,7 +2811,7 @@ impl EngineHandle {
 
     /// Returns `true` when text semantic search is indexed and model assets are present.
     pub fn is_gemma_semantic_searchable(&self) -> bool {
-        if !self.db_path.exists() {
+        if !self.file_indexing_enabled() || !self.db_path.exists() {
             return false;
         }
         let searchable = lumen::open_read(&self.db_path)
@@ -2690,7 +2836,10 @@ impl EngineHandle {
 
     /// Lazily opens `GemmaSearchSession` in memory if assets and embeddings exist.
     pub fn warm_gemma_session(&self) -> Result<bool> {
-        if !self.db_path.exists() || self.gemma_stop_requested.load(Ordering::Acquire) {
+        if !self.file_indexing_enabled()
+            || !self.db_path.exists()
+            || self.gemma_stop_requested.load(Ordering::Acquire)
+        {
             return Ok(false);
         }
         let mut guard = self
@@ -2723,7 +2872,11 @@ impl EngineHandle {
     /// Runs semantic text search ONLY if `GemmaSearchSession` is already warm in memory (never cold-starts on keystrokes).
     pub fn try_search_semantic_cached(&self, query: &str, limit: usize) -> Option<Vec<Hit>> {
         let trimmed = query.trim();
-        if !self.db_path.exists() || trimmed.is_empty() || !lumen::query_allows_semantic(trimmed) {
+        if !self.file_indexing_enabled()
+            || !self.db_path.exists()
+            || trimmed.is_empty()
+            || !lumen::query_allows_semantic(trimmed)
+        {
             return None;
         }
         let mut guard = self.gemma_session.try_lock().ok()?;
@@ -2771,12 +2924,16 @@ impl EngineHandle {
         local_model: &str,
         policy: LocalHttpPolicy,
     ) -> Option<Vec<Hit>> {
+        if !self.file_indexing_enabled() {
+            return None;
+        }
         if crate::settings::normalize_embedding_backend(backend) != "local_openai" {
             return self.try_search_semantic_cached(query, limit);
         }
         let trimmed = query.trim();
         let trimmed_model = local_model.trim();
-        if !self.db_path.exists()
+        if !self.file_indexing_enabled()
+            || !self.db_path.exists()
             || trimmed.is_empty()
             || trimmed_model.is_empty()
             || !lumen::query_allows_semantic(trimmed)
@@ -2822,7 +2979,8 @@ impl EngineHandle {
     /// Lazily opens `GemmaSearchSession` when `img <query>` is invoked and queries indexed image vectors.
     pub fn search_images(&self, query: &str, limit: usize) -> Result<Vec<Hit>> {
         let trimmed = query.trim();
-        if !self.db_path.exists()
+        if !self.file_indexing_enabled()
+            || !self.db_path.exists()
             || self.gemma_stop_requested.load(Ordering::Acquire)
             || trimmed.is_empty()
             || !lumen::query_allows_semantic(trimmed)
@@ -2860,7 +3018,8 @@ impl EngineHandle {
     /// Lazily opens `GemmaSearchSession` when semantic text search is enabled and indexed.
     pub fn search_semantic(&self, query: &str, limit: usize) -> Result<Vec<Hit>> {
         let trimmed = query.trim();
-        if !self.db_path.exists()
+        if !self.file_indexing_enabled()
+            || !self.db_path.exists()
             || self.gemma_stop_requested.load(Ordering::Acquire)
             || trimmed.is_empty()
             || !lumen::query_allows_semantic(trimmed)
@@ -2925,6 +3084,9 @@ impl EngineHandle {
         local_model: &str,
         policy: LocalHttpPolicy,
     ) -> Result<Vec<Hit>> {
+        if !self.file_indexing_enabled() {
+            return Ok(Vec::new());
+        }
         if crate::settings::normalize_embedding_backend(backend) != "local_openai" {
             return self.search_semantic(query, limit);
         }
@@ -3023,6 +3185,9 @@ impl EngineHandle {
         local_model: &str,
         policy: LocalHttpPolicy,
     ) -> Result<(usize, usize)> {
+        if !self.file_indexing_enabled() {
+            return Ok((0, 0));
+        }
         if crate::settings::normalize_embedding_backend(backend) != "local_openai" {
             return self.run_gemma_index_now();
         }
@@ -3249,6 +3414,7 @@ impl EngineHandle {
 
                 let is_complete = db_path.is_none_or(lumen::index_is_complete);
                 IndexStatusView {
+                    file_indexing_enabled: true,
                     ready: is_complete,
                     indexing: rt.indexing,
                     total_items,
@@ -3286,6 +3452,10 @@ impl EngineHandle {
     /// Returns the cached `IndexStatusView` without running SQLite aggregation queries on keystrokes.
     /// Populates the cache once if never populated yet, and overlays live runtime scan/pipeline state.
     pub fn cached_status(&self) -> IndexStatusView {
+        let enabled = self.file_indexing_enabled();
+        if !enabled {
+            return Self::disabled_status_view();
+        }
         if let Ok(cached) = self.cached_status_view.lock()
             && let Some(view) = cached.as_ref()
         {
@@ -3293,8 +3463,9 @@ impl EngineHandle {
             drop(cached);
             let paused = self.indexing_paused.load(Ordering::Acquire);
             if let Ok(rt) = self.state.lock() {
-                Self::merge_runtime_into_status(&mut merged, &rt, paused);
+                Self::merge_runtime_into_status(&mut merged, &rt, paused, enabled);
             } else {
+                merged.file_indexing_enabled = enabled;
                 merged.indexing_paused = paused;
             }
             return merged;
@@ -3304,6 +3475,13 @@ impl EngineHandle {
 
     /// Queries SQLite once cleanly, updates the cached `IndexStatusView`, and returns it.
     pub fn refresh_cached_status(&self) -> IndexStatusView {
+        if !self.file_indexing_enabled() {
+            let view = Self::disabled_status_view();
+            if let Ok(mut cached) = self.cached_status_view.lock() {
+                *cached = Some(view.clone());
+            }
+            return view;
+        }
         let rt = self.state.lock().map(|st| st.clone()).unwrap_or_default();
         let indexing_paused = self.indexing_paused.load(Ordering::Acquire);
         let embed_cfg = self.current_embedding_config();
@@ -3390,7 +3568,7 @@ impl EngineHandle {
         max_chars: usize,
     ) -> Option<String> {
         let trimmed = path.trim();
-        if trimmed.is_empty() || !self.db_path.exists() {
+        if !self.file_indexing_enabled() || trimmed.is_empty() || !self.db_path.exists() {
             return None;
         }
         if let Ok(guard) = self.session.try_lock()
@@ -3407,7 +3585,37 @@ impl EngineHandle {
             .ok()
             .flatten()
     }
+
+    #[cfg(test)]
+    pub fn has_loaded_session(&self) -> bool {
+        self.session.lock().is_ok_and(|guard| guard.is_some())
+    }
+
+    #[cfg(test)]
+    pub fn has_loaded_slow_session(&self) -> bool {
+        self.slow_session.lock().is_ok_and(|guard| guard.is_some())
+    }
 }
+
+#[cfg(windows)]
+fn trim_current_process_working_set() {
+    use windows::Win32::System::Memory::{
+        SETPROCESSWORKINGSETSIZEEX_FLAGS, SetProcessWorkingSetSizeEx,
+    };
+    use windows::Win32::System::Threading::GetCurrentProcess;
+
+    unsafe {
+        let _ = SetProcessWorkingSetSizeEx(
+            GetCurrentProcess(),
+            usize::MAX,
+            usize::MAX,
+            SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn trim_current_process_working_set() {}
 
 fn paths_to_strings(paths: &[PathBuf]) -> Vec<String> {
     paths
@@ -6591,5 +6799,89 @@ mod tests {
             assert!(engine.run_gemma_index_now().is_err());
         }
         assert!(!engine.gemma_stop_requested.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn file_indexing_disabled_unloads_sessions_preserves_db_and_reloads_on_enable() {
+        let temp = make_temp_dir("file-indexing-master-toggle");
+        let docs = temp.0.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        fs::write(docs.join("quarterly_budget.txt"), "q4 budget forecast").unwrap();
+        let db = temp.0.join("index.sqlite");
+
+        let engine = EngineHandle::open(&db).unwrap();
+        engine.index_directory(&docs, true).unwrap();
+        assert!(engine.has_loaded_session());
+        let initial_hits = engine.search("quarterly_budget", Mode::Name, 10).unwrap();
+        assert!(
+            !initial_hits.is_empty(),
+            "expected file hit before disabling"
+        );
+
+        // Warm slow session as well.
+        let _ = engine.search_lane_slow("forecast", Mode::Text, 10).unwrap();
+        assert!(engine.has_loaded_slow_session());
+
+        // Disable file indexing -> drops sessions, preserves DB file, short-circuits all searches.
+        engine.set_file_indexing_enabled(false);
+        assert!(!engine.file_indexing_enabled());
+        assert!(
+            !engine.has_loaded_session(),
+            "primary session must be unloaded"
+        );
+        assert!(
+            !engine.has_loaded_slow_session(),
+            "slow session must be unloaded"
+        );
+        assert!(db.exists(), "on-disk SQLite DB must be preserved untouched");
+
+        assert!(
+            engine
+                .search("quarterly_budget", Mode::Name, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            engine
+                .search_lane_slow("forecast", Mode::Text, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(engine.recent_files(5).is_empty());
+        assert!(engine.recent_files_if_ready(5).is_none());
+        assert!(engine.search_semantic("forecast", 5).unwrap().is_empty());
+        assert!(engine.search_images("budget", 5).unwrap().is_empty());
+        assert!(
+            !engine.has_loaded_session(),
+            "searches must not reopen primary session"
+        );
+        assert!(
+            !engine.has_loaded_slow_session(),
+            "slow search must not reopen slow session"
+        );
+
+        let st_off = engine.refresh_cached_status();
+        assert!(!st_off.file_indexing_enabled);
+        assert!(!st_off.ready);
+        assert!(!st_off.indexing);
+        assert_eq!(st_off.watcher_state, "disabled");
+        assert!(st_off.message.is_none());
+
+        // Cold open with `file_indexing_enabled = false` must NOT open SearchSession at startup.
+        let cold_off = EngineHandle::open_with_indexing(&db, false).unwrap();
+        assert!(!cold_off.file_indexing_enabled());
+        assert!(!cold_off.has_loaded_session());
+        assert_eq!(cold_off.session_open_count.load(Ordering::Acquire), 0);
+
+        // Re-enable -> reloads SearchSession and file search works again.
+        engine.set_file_indexing_enabled(true);
+        assert!(engine.file_indexing_enabled());
+        assert!(engine.has_loaded_session());
+        let restored_hits = engine.search("quarterly_budget", Mode::Name, 10).unwrap();
+        assert!(
+            !restored_hits.is_empty(),
+            "expected file hit after re-enabling"
+        );
+        assert!(engine.status().file_indexing_enabled);
     }
 }

@@ -386,6 +386,22 @@
               <p class="page-desc" data-i18n-zh="配置正文/文件名索引范围、排除规则以及外置存储与网络共享。" data-i18n-en="Configure content &amp; filename search scope, exclusions, and external or network volumes.">配置正文/文件名索引范围、排除规则以及外置存储与网络共享。</p>
             </header>
 
+            <article id="settings-sec-file-indexing-master" class="card">
+              <div class="well">
+                <div class="row-between">
+                  <div>
+                    <label for="file-indexing-enabled-toggle" class="row-label" data-i18n="settings.file_indexing.title" data-i18n-zh="启用文件索引" data-i18n-en="Enable File Indexing">启用文件索引</label>
+                    <div class="row-sub" data-i18n="settings.file_indexing.desc" data-i18n-zh="关闭后将停止后台扫描与监听并释放索引内存（保留磁盘索引库），应用启动、计算器、书签、剪贴板与 AI 功能不受影响。" data-i18n-en="When disabled, stops background scanning/watching and releases index memory (keeping the database on disk). App launch, calculator, bookmarks, clipboard, and AI continue working normally.">关闭后将停止后台扫描与监听并释放索引内存（保留磁盘索引库），应用启动、计算器、书签、剪贴板与 AI 功能不受影响。</div>
+                  </div>
+                  <label class="switch">
+                    <input id="file-indexing-enabled-toggle" type="checkbox" checked />
+                    <span class="switch-slider"></span>
+                  </label>
+                </div>
+              </div>
+              <div id="file-indexing-off-banner" class="advice-banner" role="status" hidden data-i18n="settings.file_indexing.off_banner" data-i18n-zh="文件索引已关闭，本地文件搜索已停用并已释放内存。您的目录规则与索引库已安全保留，随时可重新开启。" data-i18n-en="File indexing is turned off and index memory has been released. Your saved folder rules and database remain intact and can be re-enabled anytime.">文件索引已关闭，本地文件搜索已停用并已释放内存。您的目录规则与索引库已安全保留，随时可重新开启。</div>
+            </article>
+
             <article class="card">
               <div class="card-header card-header--wrap">
                 <h2 class="card-title" data-i18n-zh="索引状态" data-i18n-en="Index Status">索引状态</h2>

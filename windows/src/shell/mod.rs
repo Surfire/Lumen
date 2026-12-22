@@ -227,6 +227,7 @@ pub enum HostEffect {
         prompt: String,
         workspace_dir: Option<String>,
         active_skill: Option<String>,
+        attached_files: Vec<String>,
     },
     PickAgentWorkspaceFolder,
     LaunchAgentTerminal {

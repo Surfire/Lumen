@@ -285,7 +285,15 @@ function createAgentHarness() {
       if (!byId.has(id)) {
         const tag = id.includes("input") || id.includes("search") ? "INPUT" : "DIV";
         const el = createFakeNode(tag, id);
-        if (id === "btn-stop" || id === "approval-card" || id === "error-banner" || id === "status-banner") {
+        if (
+          id === "btn-stop" ||
+          id === "approval-card" ||
+          id === "error-banner" ||
+          id === "status-banner" ||
+          id === "btn-jump-bottom" ||
+          id === "mention-popover" ||
+          id === "attachment-strip"
+        ) {
           el.hidden = true;
         }
         body.appendChild(el);
@@ -356,6 +364,14 @@ function createAgentHarness() {
     } else if (req.op === "delete_session") {
       sessionStore.delete(req.session_id);
       result = { deleted: true };
+    } else if (req.op === "rename_session") {
+      const entry = sessionStore.get(req.session_id);
+      if (entry) {
+        entry.session.title = req.title;
+        result = { updated: true };
+      } else {
+        result = { updated: false };
+      }
     } else if (req.op === "get_memory") {
       result = { content: "", max_bytes: 12288 };
     } else if (req.op === "list_skills") {
@@ -421,6 +437,9 @@ function createAgentHarness() {
           if (msg && msg.type === "agent_rpc") {
             handleRpcMessage(msg);
           }
+        },
+        postMessageWithAdditionalObjects(msg, additionalObjects) {
+          postedMessages.push(Object.assign({}, msg, { _additionalObjects: additionalObjects }));
         },
         addEventListener(type, fn) {
           if (type === "message") webviewListeners.push(fn);
@@ -1045,4 +1064,210 @@ test("IME composition guards Enter key in Agent composer so pinyin confirm never
   });
   assert.equal(prevented, true);
   assert.equal(countRuns(), 1);
+});
+
+test("@ mention autocomplete debounces lookup, navigates with keyboard, attaches file, and inserts @filename", async () => {
+  const h = createAgentHarness();
+  const { agent, postedMessages } = h;
+  const { dom, state } = agent;
+  postedMessages.length = 0;
+
+  dom.composerInput.value = "Compare @rel";
+  dom.composerInput.selectionStart = dom.composerInput.value.length;
+  dom.composerInput.dispatchEvent({ type: "input" });
+
+  // Debounced at 80ms: should not fire synchronously
+  assert.equal(
+    postedMessages.filter((m) => m && m.type === "agent_search_files").length,
+    0
+  );
+
+  await new Promise((r) => setTimeout(r, 110));
+  const searchMsgs = postedMessages.filter((m) => m && m.type === "agent_search_files");
+  assert.equal(searchMsgs.length, 1);
+  assert.equal(searchMsgs[0].query, "rel");
+  assert.equal(searchMsgs[0].limit, 6);
+
+  // Return 7 hits from host -> UI must cap rendered list at 6
+  const hits = Array.from({ length: 7 }, (_, i) => ({
+    path: `C:\\Users\\dev\\Documents\\release-${i}.md`,
+    name: `release-${i}.md`,
+    parent: "~/Documents",
+    kind: "file",
+  }));
+  agent.handleHostMessage({
+    type: "agent_search_files_result",
+    request_id: searchMsgs[0].request_id,
+    query: "rel",
+    hits,
+  });
+
+  assert.equal(dom.mentionPopover.hidden, false);
+  const renderedItems = dom.mentionList.querySelectorAll(".mention-item");
+  assert.equal(renderedItems.length, 6);
+  assert.equal(renderedItems[0].classList.contains("active"), true);
+
+  // ArrowDown moves selection to second item; Enter attaches it without sending prompt
+  dom.composerInput.dispatchEvent({ type: "keydown", key: "ArrowDown", shiftKey: false });
+  assert.equal(state.mentionSelectedIndex, 1);
+  dom.composerInput.dispatchEvent({ type: "keydown", key: "Enter", shiftKey: false });
+
+  assert.equal(dom.mentionPopover.hidden, true);
+  assert.equal(dom.composerInput.value, "Compare @release-1.md ");
+  assert.deepEqual(Array.from(state.attachedFiles), ["C:\\Users\\dev\\Documents\\release-1.md"]);
+  assert.equal(dom.attachmentStrip.hidden, false);
+  assert.equal(dom.attachmentStrip.querySelectorAll(".attachment-chip").length, 1);
+  assert.equal(
+    postedMessages.filter((m) => m && m.type === "agent_start_run").length,
+    0,
+    "Enter while picking a mention must not submit the prompt"
+  );
+});
+
+test("drag-and-drop highlights composer, deduplicates chips, reports cloud rejection, and sends attached_files", () => {
+  const h = createAgentHarness();
+  const { agent, postedMessages } = h;
+  const { dom, state } = agent;
+  postedMessages.length = 0;
+
+  // AskAgentWithFiles handoff via agent_init_state renders initial chips
+  agent.handleHostMessage({
+    type: "agent_init_state",
+    dark_mode: false,
+    locale: "en",
+    workspace_dir: "C:\\Work",
+    attached_files: ["C:\\Work\\architecture.md"],
+  });
+  assert.deepEqual(Array.from(state.attachedFiles), ["C:\\Work\\architecture.md"]);
+  assert.equal(dom.attachmentStrip.hidden, false);
+
+  // Drag enter highlights drop target
+  const fakeFile = { name: "metrics.csv", path: "C:\\Work\\metrics.csv" };
+  dom.composer.ownerDocument = null;
+  h.agent.dom.composer.classList.remove("drop-targeted");
+  // Dispatch on document.body (where drop listeners are attached)
+  const body = dom.composer.parentNode;
+  body.dispatchEvent({
+    type: "dragenter",
+    dataTransfer: { types: ["Files"], files: [fakeFile] },
+  });
+  assert.equal(dom.composer.classList.contains("drop-targeted"), true);
+
+  // Drop posts additional objects to WebView2 host and clears highlight
+  body.dispatchEvent({
+    type: "drop",
+    dataTransfer: { types: ["Files"], files: [fakeFile] },
+  });
+  assert.equal(dom.composer.classList.contains("drop-targeted"), false);
+  const dropMsgs = postedMessages.filter((m) => m && m.type === "agent_drop_files");
+  assert.equal(dropMsgs.length, 1);
+  assert.equal(dropMsgs[0]._additionalObjects.length, 1);
+
+  // Host replies with deduplicated resident file + rejected cloud placeholder
+  agent.handleHostMessage({
+    type: "agent_dropped_files",
+    accepted: ["C:\\Work\\metrics.csv", "c:\\work\\architecture.md"],
+    rejected: [
+      {
+        path: "C:\\OneDrive\\cloud-only.docx",
+        name: "cloud-only.docx",
+        reason: "cloud_placeholder",
+      },
+    ],
+  });
+  assert.deepEqual(Array.from(state.attachedFiles), ["C:\\Work\\architecture.md", "C:\\Work\\metrics.csv"]);
+  assert.equal(dom.attachmentStrip.querySelectorAll(".attachment-chip").length, 2);
+  assert.equal(dom.statusBanner.hidden, false);
+  assert.ok(dom.statusText.textContent.includes("1"));
+
+  // Removing a chip removes it from state
+  const removeButtons = dom.attachmentStrip.querySelectorAll(".attachment-chip-remove");
+  removeButtons[0].click();
+  assert.deepEqual(Array.from(state.attachedFiles), ["C:\\Work\\metrics.csv"]);
+
+  // Sending prompt passes attached_files to agent_start_run and clears strip
+  dom.composerInput.value = "Summarize metrics";
+  agent.sendPrompt();
+  const runMsgs = postedMessages.filter((m) => m && m.type === "agent_start_run");
+  assert.equal(runMsgs.length, 1);
+  assert.deepEqual(Array.from(runMsgs[0].attached_files), ["C:\\Work\\metrics.csv"]);
+  assert.deepEqual(Array.from(state.attachedFiles), []);
+  assert.equal(dom.attachmentStrip.hidden, true);
+});
+
+test("Jump to bottom capsule appears when scrolled > 96px above bottom and scrolls to bottom on click", () => {
+  const h = createAgentHarness();
+  const { agent } = h;
+  const { dom, state } = agent;
+
+  // Empty timeline keeps capsule hidden even if scroll geometry is non-zero
+  dom.timeline.scrollHeight = 1200;
+  dom.timeline.clientHeight = 300;
+  dom.timeline.scrollTop = 100;
+  dom.timeline.dispatchEvent({ type: "scroll" });
+  assert.equal(dom.btnJumpBottom.hidden, true);
+
+  // Add a message -> scrolled > 96px up reveals capsule
+  state.messages.push({ id: 1, role: "user", content: "Hello" });
+  dom.timeline.dispatchEvent({ type: "scroll" });
+  assert.equal(dom.btnJumpBottom.hidden, false);
+
+  // Clicking Jump to bottom scrolls to bottom and hides capsule
+  dom.btnJumpBottom.click();
+  assert.equal(dom.timeline.scrollTop, 1200);
+  assert.equal(dom.btnJumpBottom.hidden, true);
+});
+
+test("inline session rename saves via rename_session RPC on Enter and cancels on Escape", async () => {
+  const h = createAgentHarness();
+  const { agent, sessionStore, postedMessages, flushMicrotasks } = h;
+  const { dom } = agent;
+
+  sessionStore.set("sess-rename-1", {
+    session: { id: "sess-rename-1", title: "Original Title", pinned: false, preview: "hi" },
+    messages: [],
+    tool_runs: [],
+  });
+  agent.handleHostMessage({
+    type: "agent_init_state",
+    dark_mode: false,
+    locale: "en",
+    workspace_dir: "C:\\Work",
+  });
+  await flushMicrotasks();
+
+  // Trigger rename via button -> Escape cancels without calling rename_session
+  const renameBtn = dom.sessionList.querySelector(".session-rename-btn");
+  assert.ok(renameBtn, "rename button must be rendered on session row");
+  renameBtn.click();
+  let renameInput = dom.sessionList.querySelector(".session-rename-input");
+  assert.ok(renameInput, "inline rename input must appear");
+  assert.equal(renameInput.value, "Original Title");
+
+  renameInput.value = "Discarded Draft";
+  renameInput.dispatchEvent({ type: "input" });
+  renameInput.dispatchEvent({ type: "keydown", key: "Escape" });
+  assert.equal(dom.sessionList.querySelector(".session-rename-input"), null);
+  assert.equal(sessionStore.get("sess-rename-1").session.title, "Original Title");
+
+  // Trigger rename again -> edit and press Enter -> persists via rename_session RPC
+  postedMessages.length = 0;
+  dom.sessionList.querySelector(".session-rename-btn").click();
+  renameInput = dom.sessionList.querySelector(".session-rename-input");
+  renameInput.value = "Q4 release checklist";
+  renameInput.dispatchEvent({ type: "input" });
+  renameInput.dispatchEvent({ type: "keydown", key: "Enter" });
+  await flushMicrotasks();
+
+  const rpcMsgs = postedMessages
+    .filter((m) => m && m.type === "agent_rpc")
+    .map((m) => JSON.parse(m.payload_json));
+  assert.ok(
+    rpcMsgs.some(
+      (r) => r.op === "rename_session" && r.session_id === "sess-rename-1" && r.title === "Q4 release checklist"
+    ),
+    "must invoke rename_session RPC with updated title"
+  );
+  assert.equal(sessionStore.get("sess-rename-1").session.title, "Q4 release checklist");
+  assert.ok(dom.sessionList.textContent.includes("Q4 release checklist"));
 });

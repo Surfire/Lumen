@@ -174,6 +174,19 @@ export interface ScriptOutputView {
   truncated: boolean;
 }
 
+export interface AgentIndexedFileHit {
+  path: string;
+  name: string;
+  parent: string;
+  kind: string;
+}
+
+export interface AgentRejectedFile {
+  path: string;
+  name: string;
+  reason: string;
+}
+
 export interface SettingsSnapshot {
   [key: string]: unknown;
 }
@@ -337,7 +350,10 @@ export type UiToHost =
       prompt: string;
       workspace_dir?: string | null;
       active_skill?: string | null;
+      attached_files?: string[];
     }
+  | { type: "agent_search_files"; request_id: number; query: string; limit?: number | null }
+  | { type: "agent_drop_files"; paths?: string[] }
   | { type: "agent_approve"; run_id: string; approval_id: string; decision: string; note?: string | null }
   | { type: "agent_cancel"; run_id: string }
   | { type: "agent_pick_workspace" }
@@ -429,7 +445,10 @@ export type HostToUi =
       select_session_id?: string | null;
       backdrop_active?: boolean;
       draft_prompt?: string | null;
+      attached_files?: string[];
     }
+  | { type: "agent_search_files_result"; request_id: number; query: string; hits: AgentIndexedFileHit[] }
+  | { type: "agent_dropped_files"; accepted: string[]; rejected?: AgentRejectedFile[] }
   | { type: "agent_rpc_reply"; request_id: string; result_json?: string | null; error?: string | null }
   | { type: "agent_event"; event_json: string }
   | { type: "focus_search_input" };

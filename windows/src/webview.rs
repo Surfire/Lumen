@@ -2252,8 +2252,9 @@ impl WebViewHost {
             COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
             COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
             COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL, ICoreWebView2_22,
-            ICoreWebView2Settings3, ICoreWebView2Settings4, ICoreWebView2Settings5,
-            ICoreWebView2Settings6, ICoreWebView2Settings8,
+            ICoreWebView2File, ICoreWebView2Settings3, ICoreWebView2Settings4,
+            ICoreWebView2Settings5, ICoreWebView2Settings6, ICoreWebView2Settings8,
+            ICoreWebView2WebMessageReceivedEventArgs2,
         };
         use webview2_com::{
             AcceleratorKeyPressedEventHandler, NavigationStartingEventHandler,
@@ -2640,7 +2641,29 @@ impl WebViewHost {
                     let mut json_pwstr = PWSTR::null();
                     unsafe { args.WebMessageAsJson(&mut json_pwstr)? };
                     let json = take_pwstr(json_pwstr);
-                    if let Ok(decoded) = decode_ui_message(&json) {
+                    if let Ok(mut decoded) = decode_ui_message(&json) {
+                        if let UiToHost::AgentDropFiles { ref mut paths } = decoded
+                            && let Ok(args2) =
+                                args.cast::<ICoreWebView2WebMessageReceivedEventArgs2>()
+                            && let Ok(objects) = unsafe { args2.AdditionalObjects() }
+                        {
+                            let mut count = 0u32;
+                            if unsafe { objects.Count(&mut count) }.is_ok() {
+                                for idx in 0..count {
+                                    if let Ok(item) = unsafe { objects.GetValueAtIndex(idx) }
+                                        && let Ok(file) = item.cast::<ICoreWebView2File>()
+                                    {
+                                        let mut path_pwstr = PWSTR::null();
+                                        if unsafe { file.Path(&mut path_pwstr) }.is_ok() {
+                                            let path = take_pwstr(path_pwstr);
+                                            if !path.trim().is_empty() {
+                                                paths.push(path);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         let _ = tx.send(decoded);
                         let hwnd =
                             windows::Win32::Foundation::HWND(notify_raw as *mut core::ffi::c_void);

@@ -6670,3 +6670,87 @@ fn set_file_indexing_enabled_persists_disables_files_keeps_calc_and_no_error_ban
             .is_empty()
     );
 }
+
+#[test]
+fn agent_workflow_parity_search_drop_and_attached_files_handoff() {
+    let root = std::env::temp_dir().join(format!("lumen-win-agent-parity-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    let mut core = make_host_core(&root);
+
+    // 1. AskAgentWithFiles populates AgentInitState.attached_files on AgentWindowReady.
+    let _ = core.handle_ui_message(UiToHost::AskAgentWithFiles {
+        paths: vec![
+            r"C:\Docs\architecture.md".to_string(),
+            r"c:\docs\architecture.md".to_string(),
+            r"C:\Docs\metrics.csv".to_string(),
+        ],
+        prompt: None,
+    });
+    let ready_effs = core.handle_ui_message(UiToHost::AgentWindowReady);
+    assert!(ready_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToAgent(HostToUi::AgentInitState {
+            attached_files,
+            ..
+        }) if attached_files.len() == 2
+            && attached_files[0] == r"C:\Docs\architecture.md"
+            && attached_files[1] == r"C:\Docs\metrics.csv"
+    )));
+
+    // 2. AgentStartRun forwards attached_files to StartAgentWorkspaceRun.
+    let start_effs = core.handle_ui_message(UiToHost::AgentStartRun {
+        session_id: Some("sess-1".to_string()),
+        prompt: "Compare files".to_string(),
+        workspace_dir: Some(root.to_string_lossy().into_owned()),
+        active_skill: None,
+        attached_files: vec![r"C:\Docs\architecture.md".to_string()],
+    });
+    assert!(start_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::StartAgentWorkspaceRun {
+            attached_files,
+            ..
+        } if attached_files == &vec![r"C:\Docs\architecture.md".to_string()]
+    )));
+
+    // 3. AgentSearchFiles returns empty hits for blank query and caps limit to 6.
+    let empty_search = core.handle_ui_message(UiToHost::AgentSearchFiles {
+        request_id: 7,
+        query: "   ".to_string(),
+        limit: Some(12),
+    });
+    assert!(empty_search.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToAgent(HostToUi::AgentSearchFilesResult {
+            request_id: 7,
+            query,
+            hits,
+        }) if query.is_empty() && hits.is_empty()
+    )));
+
+    // 4. AgentDropFiles validates resident files and rejects UNC / missing paths.
+    let local_file = root.join("release-notes.md");
+    std::fs::write(&local_file, b"# Release Notes").unwrap();
+    let drop_effs = core.handle_ui_message(UiToHost::AgentDropFiles {
+        paths: vec![
+            local_file.to_string_lossy().into_owned(),
+            local_file.to_string_lossy().to_ascii_uppercase(),
+            r"\\server\share\remote.pdf".to_string(),
+            root.join("missing.txt").to_string_lossy().into_owned(),
+        ],
+    });
+    assert!(drop_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToAgent(HostToUi::AgentDroppedFiles {
+            accepted,
+            rejected,
+        }) if accepted.len() == 1
+            && accepted[0] == local_file.to_string_lossy()
+            && rejected.iter().any(|r| r.reason == "network_path")
+            && rejected.iter().any(|r| r.reason == "invalid")
+    )));
+
+    let _ = std::fs::remove_dir_all(&root);
+}

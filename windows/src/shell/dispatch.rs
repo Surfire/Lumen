@@ -1342,6 +1342,11 @@ impl HostCore {
                     None
                 };
                 self.pending_agent_draft_prompt = draft.clone();
+                self.pending_agent_attached_files = if clean_prompt.is_none() {
+                    deduped.clone()
+                } else {
+                    Vec::new()
+                };
                 self.dismiss_transient_state();
                 vec![
                     HostEffect::HidePanel,
@@ -1446,9 +1451,12 @@ impl HostCore {
             UiToHost::AgentWindowReady => {
                 let select_session_id = self.pending_agent_session_id.take();
                 let draft_prompt = self.pending_agent_draft_prompt.take();
-                vec![HostEffect::SendToAgent(
-                    self.build_agent_init_state(select_session_id, draft_prompt),
-                )]
+                let attached_files = std::mem::take(&mut self.pending_agent_attached_files);
+                vec![HostEffect::SendToAgent(self.build_agent_init_state(
+                    select_session_id,
+                    draft_prompt,
+                    attached_files,
+                ))]
             }
             UiToHost::AgentRpc {
                 request_id,
@@ -1477,12 +1485,69 @@ impl HostCore {
                 prompt,
                 workspace_dir,
                 active_skill,
+                attached_files,
             } => vec![HostEffect::StartAgentWorkspaceRun {
                 session_id,
                 prompt,
                 workspace_dir,
                 active_skill,
+                attached_files,
             }],
+            UiToHost::AgentSearchFiles {
+                request_id,
+                query,
+                limit,
+            } => {
+                let trimmed = query.trim();
+                let cap = limit.unwrap_or(6).clamp(1, 6);
+                let hits = if trimmed.is_empty() {
+                    Vec::new()
+                } else {
+                    let home_prefix = lumen::agent::policy::user_home_dir()
+                        .map(|p| p.to_string_lossy().into_owned());
+                    self.engine
+                        .search(trimmed, lumen::Mode::Name, cap)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .take(cap)
+                        .map(|hit| {
+                            let name = if hit.name.trim().is_empty() {
+                                hit.path
+                                    .rsplit(['\\', '/'])
+                                    .find(|seg| !seg.is_empty())
+                                    .unwrap_or(hit.path.as_str())
+                                    .to_string()
+                            } else {
+                                hit.name
+                            };
+                            let parent_raw = Path::new(&hit.path)
+                                .parent()
+                                .map(|p| p.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            let parent =
+                                abbreviate_home_prefix(&parent_raw, home_prefix.as_deref());
+                            crate::protocol::AgentIndexedFileHit {
+                                path: hit.path,
+                                name,
+                                parent,
+                                kind: hit.kind,
+                            }
+                        })
+                        .collect()
+                };
+                vec![HostEffect::SendToAgent(HostToUi::AgentSearchFilesResult {
+                    request_id,
+                    query: trimmed.to_string(),
+                    hits,
+                })]
+            }
+            UiToHost::AgentDropFiles { paths } => {
+                let (accepted, rejected) = crate::drag_drop::validate_agent_dropped_files(&paths);
+                vec![HostEffect::SendToAgent(HostToUi::AgentDroppedFiles {
+                    accepted,
+                    rejected,
+                })]
+            }
             UiToHost::AgentApprove {
                 run_id,
                 approval_id,
@@ -1549,6 +1614,7 @@ impl HostCore {
         &self,
         select_session_id: Option<String>,
         draft_prompt: Option<String>,
+        attached_files: Vec<String>,
     ) -> HostToUi {
         let ws = self
             .scope_stack
@@ -1595,6 +1661,7 @@ impl HostCore {
             select_session_id,
             backdrop_active: self.agent_backdrop_active,
             draft_prompt,
+            attached_files,
         }
     }
 
@@ -2979,4 +3046,29 @@ impl HostCore {
             }
         }
     }
+}
+
+fn abbreviate_home_prefix(parent: &str, home_prefix: Option<&str>) -> String {
+    let trimmed = parent.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(home) = home_prefix {
+        let home_clean = home.trim_end_matches(['\\', '/']);
+        if !home_clean.is_empty() {
+            let trimmed_norm = trimmed.replace('/', "\\");
+            let home_norm = home_clean.replace('/', "\\");
+            if trimmed_norm.eq_ignore_ascii_case(&home_norm) {
+                return "~".to_string();
+            }
+            if trimmed_norm.len() > home_norm.len()
+                && trimmed_norm[..home_norm.len()].eq_ignore_ascii_case(&home_norm)
+                && trimmed_norm.as_bytes().get(home_norm.len()) == Some(&b'\\')
+            {
+                let rest = &trimmed[home_clean.len()..];
+                return format!("~{}", rest.replace('\\', "/"));
+            }
+        }
+    }
+    trimmed.to_string()
 }

@@ -439,6 +439,18 @@ pub enum UiToHost {
         workspace_dir: Option<String>,
         #[serde(default)]
         active_skill: Option<String>,
+        #[serde(default)]
+        attached_files: Vec<String>,
+    },
+    AgentSearchFiles {
+        request_id: u64,
+        query: String,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    AgentDropFiles {
+        #[serde(default)]
+        paths: Vec<String>,
     },
     AgentApprove {
         run_id: String,
@@ -622,6 +634,18 @@ pub enum HostToUi {
         backdrop_active: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         draft_prompt: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attached_files: Vec<String>,
+    },
+    AgentSearchFilesResult {
+        request_id: u64,
+        query: String,
+        hits: Vec<AgentIndexedFileHit>,
+    },
+    AgentDroppedFiles {
+        accepted: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rejected: Vec<AgentRejectedFile>,
     },
     AgentRpcReply {
         request_id: String,
@@ -640,6 +664,23 @@ pub enum HostToUi {
     },
     /// Asks the launcher WebView2 UI to focus the search input if no modal/secondary input is open.
     FocusSearchInput,
+}
+
+/// Indexed file suggestion returned for `@` mentions in the Windows agent composer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentIndexedFileHit {
+    pub path: String,
+    pub name: String,
+    pub parent: String,
+    pub kind: String,
+}
+
+/// Rejected dropped file reported back to the Windows agent UI.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRejectedFile {
+    pub path: String,
+    pub name: String,
+    pub reason: String,
 }
 
 /// Structured search state diagnostic differentiating empty/indexing/restricted/error states
@@ -2698,6 +2739,8 @@ mod tests {
                 UiToHost::AgentWindowReady => "agent_window_ready",
                 UiToHost::AgentRpc { .. } => "agent_rpc",
                 UiToHost::AgentStartRun { .. } => "agent_start_run",
+                UiToHost::AgentSearchFiles { .. } => "agent_search_files",
+                UiToHost::AgentDropFiles { .. } => "agent_drop_files",
                 UiToHost::AgentApprove { .. } => "agent_approve",
                 UiToHost::AgentCancel { .. } => "agent_cancel",
                 UiToHost::AgentPickWorkspace => "agent_pick_workspace",
@@ -2729,6 +2772,8 @@ mod tests {
                 HostToUi::ScriptOutput(_) => "script_output",
                 HostToUi::PickedFolder { .. } => "picked_folder",
                 HostToUi::AgentInitState { .. } => "agent_init_state",
+                HostToUi::AgentSearchFilesResult { .. } => "agent_search_files_result",
+                HostToUi::AgentDroppedFiles { .. } => "agent_dropped_files",
                 HostToUi::AgentRpcReply { .. } => "agent_rpc_reply",
                 HostToUi::AgentEvent { .. } => "agent_event",
                 HostToUi::FocusSettingsTarget { .. } => "focus_settings_target",
@@ -2807,6 +2852,16 @@ mod tests {
                 select_session_id: None,
                 backdrop_active: true,
                 draft_prompt: None,
+                attached_files: vec![],
+            },
+            HostToUi::AgentSearchFilesResult {
+                request_id: 1,
+                query: "rel".to_string(),
+                hits: vec![],
+            },
+            HostToUi::AgentDroppedFiles {
+                accepted: vec![],
+                rejected: vec![],
             },
             HostToUi::AgentEvent {
                 event_json: "{}".to_string(),
@@ -2926,6 +2981,8 @@ mod tests {
             "agent_window_ready",
             "agent_rpc",
             "agent_start_run",
+            "agent_search_files",
+            "agent_drop_files",
             "agent_approve",
             "agent_cancel",
             "agent_pick_workspace",
@@ -2951,6 +3008,8 @@ mod tests {
             "script_output",
             "picked_folder",
             "agent_init_state",
+            "agent_search_files_result",
+            "agent_dropped_files",
             "agent_rpc_reply",
             "agent_event",
             "focus_search_input",

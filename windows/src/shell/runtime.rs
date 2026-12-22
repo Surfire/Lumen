@@ -1710,6 +1710,9 @@ impl ShellRuntime {
             if draft_prompt.is_some() {
                 core.pending_agent_draft_prompt = draft_prompt.clone();
             }
+            if initial_prompt.is_none() && !attached_files.is_empty() {
+                core.pending_agent_attached_files = attached_files.clone();
+            }
             let derived_ws = core
                 .scope_stack
                 .last()
@@ -1749,10 +1752,19 @@ impl ShellRuntime {
                 self.core
                     .borrow_mut()
                     .set_agent_backdrop_active(self.agent_window.backdrop_active());
-                let init_state = self
-                    .core
-                    .borrow()
-                    .build_agent_init_state(select_session_id.map(str::to_string), draft_prompt);
+                let init_attached = if initial_prompt
+                    .as_deref()
+                    .is_some_and(|p| !p.trim().is_empty())
+                {
+                    Vec::new()
+                } else {
+                    attached_files.clone()
+                };
+                let init_state = self.core.borrow().build_agent_init_state(
+                    select_session_id.map(str::to_string),
+                    draft_prompt,
+                    init_attached,
+                );
                 self.agent_window.send_to_ui(&init_state);
                 if let Some(prompt) = initial_prompt
                     && !prompt.trim().is_empty()
@@ -1775,22 +1787,6 @@ impl ShellRuntime {
                 self.send_toast(msg, true);
             }
         }
-    }
-
-    fn start_agent_workspace_run(
-        &self,
-        session_id: Option<String>,
-        prompt: String,
-        workspace_dir: Option<String>,
-        active_skill: Option<String>,
-    ) {
-        self.start_agent_workspace_run_with_files(
-            session_id,
-            prompt,
-            workspace_dir,
-            active_skill,
-            Vec::new(),
-        );
     }
 
     fn start_agent_workspace_run_with_files(
@@ -3556,8 +3552,15 @@ impl ShellRuntime {
                     prompt,
                     workspace_dir,
                     active_skill,
+                    attached_files,
                 } => {
-                    self.start_agent_workspace_run(session_id, prompt, workspace_dir, active_skill);
+                    self.start_agent_workspace_run_with_files(
+                        session_id,
+                        prompt,
+                        workspace_dir,
+                        active_skill,
+                        attached_files,
+                    );
                 }
                 HostEffect::PickAgentWorkspaceFolder => {
                     let is_zh = self.core.borrow().is_zh();

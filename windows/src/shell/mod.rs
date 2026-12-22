@@ -209,6 +209,7 @@ pub enum HostEffect {
     SetHotKeyRecording(bool),
     SetPanelKeybindingRecording(bool),
     SyncQuickLookHook(bool),
+    SyncInlineSnippetHook,
     PerformShellAction {
         action_id: String,
         path: String,

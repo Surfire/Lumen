@@ -460,6 +460,7 @@ fn phase3_host_core_clipboard_and_snippets_lifecycle() {
         alias: "!hi".to_string(),
         content: "Hello {{clipboard}}".to_string(),
         pinned_to_home: false,
+        auto_expand: false,
     });
     let snip_id = save_snip
         .iter()
@@ -1935,6 +1936,7 @@ fn wave_rc4_shell_handlers_scripts_clipboard_and_gemma_snapshot_order() {
         alias: "!greet".to_string(),
         content: "hello snippet".to_string(),
         pinned_to_home: false,
+        auto_expand: false,
     });
     assert_eq!(core.settings_snapshot().pending_snippet_prefill, None);
 
@@ -2524,6 +2526,7 @@ fn wave2a_quicklook_wiring_tray_state_and_context_actions() {
         alias: "!hi".to_string(),
         content: "Hello on {{date}}".to_string(),
         pinned_to_home: false,
+        auto_expand: false,
     });
     let snip_id = core.snippets.all_views()[0].id.clone();
     let copy_snip = core.handle_ui_message(UiToHost::RunContextAction {

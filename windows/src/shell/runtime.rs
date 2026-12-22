@@ -112,6 +112,8 @@ const AUTO_UPDATE_DELAY_MS: u32 = 5_000;
 const PREWARM_TIMER_ID: usize = 0x4C5A;
 const FOCUS_RETRY_TIMER_ID: usize = 0x4C5B;
 const FOCUS_RETRY_DELAY_MS: u32 = 30;
+const INLINE_SNIPPET_RESTORE_TIMER_ID: usize = 0x4C5C;
+const INLINE_SNIPPET_RESTORE_DELAY_MS: u32 = 180;
 const WM_APP_TRAY: u32 = WM_APP + 1;
 const WM_APP_WEB_MESSAGE: u32 = WM_APP + 2;
 const WM_APP_ENGINE_EVENT: u32 = WM_APP + 3;
@@ -130,6 +132,7 @@ const WM_APP_AUX_WINDOW_HIDDEN: u32 = WM_APP + 15;
 const WM_APP_SUSPEND_RESULT: u32 = WM_APP + 16;
 const WM_APP_LOW_MEMORY: u32 = WM_APP + 17;
 const WM_APP_QUICKLOOK_NAV: u32 = WM_APP + 18;
+const WM_APP_INLINE_SNIPPET_TRIGGER: u32 = WM_APP + 19;
 
 const MAIN_CLASS_NAME: PCWSTR = w!("LumenWinLauncherHost");
 const MAIN_WINDOW_TITLE: PCWSTR = w!("Lumen");
@@ -986,6 +989,7 @@ unsafe extern "system" fn foreground_win_event_proc(
         return;
     }
     LAST_EXTERNAL_HWND.store(target.0 as isize, Ordering::Release);
+    crate::inline_snippets::InlineSnippetHook::reset_buffer();
 }
 
 pub(super) struct ShellRuntime {
@@ -995,6 +999,9 @@ pub(super) struct ShellRuntime {
     pub(super) floating_showing: Cell<bool>,
     pub(super) win_event_hook: Cell<isize>,
     pub(super) quicklook_hook: RefCell<QuickLookHook>,
+    pub(super) inline_snippet_hook: RefCell<crate::inline_snippets::InlineSnippetHook>,
+    pub(super) pending_inline_restore:
+        RefCell<Option<crate::inline_snippets::ClipboardRestoreGuard>>,
     pub(super) core: RefCell<HostCore>,
     pub(super) shared_webview_env: RefCell<Option<SharedWebViewEnvironment>>,
     pub(super) main_webview: RefCell<Option<WebViewHost>>,
@@ -2652,6 +2659,107 @@ impl ShellRuntime {
         }
     }
 
+    fn sync_inline_snippet_hook(&self) {
+        let (enabled, excluded, triggers) = {
+            let core = self.core.borrow();
+            let s = core.settings();
+            (
+                s.inline_snippet_expansion_enabled,
+                s.inline_snippet_excluded_apps.clone(),
+                core.snippets.auto_expand_triggers(),
+            )
+        };
+        let target_raw = self.hwnd.get();
+        if let Err(err) = self.inline_snippet_hook.borrow_mut().sync(
+            target_raw,
+            WM_APP_INLINE_SNIPPET_TRIGGER,
+            enabled,
+            &excluded,
+            triggers,
+        ) {
+            let is_zh = self.core.borrow().is_zh();
+            let msg = if is_zh {
+                format!("启用内联短语自动展开失败：{err}")
+            } else {
+                format!("Failed to enable inline snippet auto-expansion: {err}")
+            };
+            if self.main_webview.borrow().is_some() {
+                self.send_toast(msg, true);
+            }
+        }
+    }
+
+    fn handle_inline_snippet_triggers(&self) {
+        while let Some(trigger) = crate::inline_snippets::InlineSnippetHook::take_pending_trigger()
+        {
+            let snippet_content = {
+                let mut core = self.core.borrow_mut();
+                let Some(snippet) = core
+                    .snippets
+                    .get(&trigger.snippet_id)
+                    .filter(|s| s.auto_expand)
+                else {
+                    continue;
+                };
+                let content = snippet.content.clone();
+                core.snippets.note_used(&trigger.snippet_id);
+                content
+            };
+
+            let prior_text = if trigger.skip_clipboard_restore {
+                None
+            } else {
+                crate::clipboard::read_clipboard_text_if_safe()
+            };
+            let expanded = crate::snippets::expand_template_now_with_cursor(
+                &snippet_content,
+                prior_text.as_deref(),
+            );
+
+            crate::inline_snippets::InlineSnippetHook::set_injecting(true);
+            let _ = crate::inline_snippets::send_backspaces_tagged(trigger.delete_count);
+            let wrote_seq = crate::clipboard::write_clipboard_text_with_seq(&expanded.text).ok();
+            if wrote_seq.is_some() {
+                let _ = crate::inline_snippets::send_ctrl_v_tagged();
+                if expanded.cursor_left_arrows > 0 {
+                    let _ = crate::inline_snippets::send_left_arrows_tagged(
+                        expanded.cursor_left_arrows,
+                    );
+                }
+            }
+            crate::inline_snippets::InlineSnippetHook::set_injecting(false);
+
+            if !trigger.skip_clipboard_restore
+                && let (Some(seq), Some(prior)) = (wrote_seq, prior_text)
+            {
+                *self.pending_inline_restore.borrow_mut() = Some(
+                    crate::inline_snippets::ClipboardRestoreGuard::new(seq, prior),
+                );
+                if let Some(mh) = self.main_hwnd() {
+                    unsafe {
+                        let _ = KillTimer(Some(mh), INLINE_SNIPPET_RESTORE_TIMER_ID);
+                        let _ = SetTimer(
+                            Some(mh),
+                            INLINE_SNIPPET_RESTORE_TIMER_ID,
+                            INLINE_SNIPPET_RESTORE_DELAY_MS,
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_inline_snippet_restore_timer(&self) {
+        let Some(guard) = self.pending_inline_restore.borrow_mut().take() else {
+            return;
+        };
+        let current_seq = unsafe { GetClipboardSequenceNumber() };
+        if guard.should_restore(current_seq) {
+            let _ = crate::clipboard::write_clipboard_text_with_seq(guard.prior_text());
+        }
+    }
+
     fn show_floating_preview(self: &Rc<Self>, state: PreviewUiState) {
         struct ResetShowing<'a>(&'a Cell<bool>);
         impl Drop for ResetShowing<'_> {
@@ -3523,11 +3631,16 @@ impl ShellRuntime {
                 HostEffect::HideFloatingPreview => self.hide_floating_preview(!hiding_panel),
                 HostEffect::RebindHotKey(cfg) => self.register_hotkey(cfg),
                 HostEffect::RebindClipboardHotKey(cfg) => self.register_clipboard_hotkey(cfg),
-                HostEffect::SetHotKeyRecording(active) => self.set_hotkey_recording(active),
+                HostEffect::SetHotKeyRecording(active) => {
+                    crate::inline_snippets::InlineSnippetHook::set_shortcut_recording(active);
+                    self.set_hotkey_recording(active);
+                }
                 HostEffect::SetPanelKeybindingRecording(active) => {
+                    crate::inline_snippets::InlineSnippetHook::set_shortcut_recording(active);
                     self.set_panel_keybinding_recording(active);
                 }
                 HostEffect::SyncQuickLookHook(enabled) => self.sync_quicklook_hook(enabled),
+                HostEffect::SyncInlineSnippetHook => self.sync_inline_snippet_hook(),
                 HostEffect::PerformShellAction { action_id, path } => {
                     self.spawn_deferred_shell_action(action_id, path);
                 }
@@ -4203,6 +4316,7 @@ impl ShellRuntime {
         }
         self.tray.borrow_mut().remove();
         self.quicklook_hook.borrow_mut().uninstall();
+        self.inline_snippet_hook.borrow_mut().uninstall();
         if let Some(mut rec) = self.hotkey_recorder.borrow_mut().take() {
             rec.uninstall();
         }
@@ -4234,6 +4348,7 @@ impl ShellRuntime {
                 let _ = KillTimer(Some(mh), AUTO_UPDATE_TIMER_ID);
                 let _ = KillTimer(Some(mh), PREWARM_TIMER_ID);
                 let _ = KillTimer(Some(mh), FOCUS_RETRY_TIMER_ID);
+                let _ = KillTimer(Some(mh), INLINE_SNIPPET_RESTORE_TIMER_ID);
                 let _ = RemoveClipboardFormatListener(mh);
                 let _ = DestroyWindow(mh);
             }
@@ -4417,6 +4532,8 @@ pub fn run_desktop_shell(start_hidden: bool) -> Result<()> {
         floating_showing: Cell::new(false),
         win_event_hook: Cell::new(0),
         quicklook_hook: RefCell::new(QuickLookHook::new()),
+        inline_snippet_hook: RefCell::new(crate::inline_snippets::InlineSnippetHook::new()),
+        pending_inline_restore: RefCell::new(None),
         core: RefCell::new(core),
         shared_webview_env: RefCell::new(None),
         main_webview: RefCell::new(None),
@@ -4543,6 +4660,7 @@ pub fn run_desktop_shell(start_hidden: bool) -> Result<()> {
     if runtime.core.borrow().settings().explorer_quicklook_enabled {
         runtime.sync_quicklook_hook(true);
     }
+    runtime.sync_inline_snippet_hook();
 
     // Defer WebView2 creation when launched with `--background` / `--hidden` so cold login stays lightweight;
     // otherwise eagerly initialize the shared environment + launcher WebView2 surface.
@@ -4817,6 +4935,10 @@ fn handle_main_message(
                 .tray
                 .borrow()
                 .handle_callback_with_state(hwnd, lparam, &tray_state);
+            LRESULT(0)
+        }
+        WM_APP_INLINE_SNIPPET_TRIGGER => {
+            runtime.handle_inline_snippet_triggers();
             LRESULT(0)
         }
         WM_APP_QUICKLOOK_TRIGGER => {
@@ -5230,6 +5352,13 @@ fn handle_main_message(
                     let _ = KillTimer(Some(hwnd), CLIPBOARD_DEBOUNCE_TIMER_ID);
                 }
                 runtime.handle_clipboard_update();
+                return LRESULT(0);
+            }
+            if wparam.0 == INLINE_SNIPPET_RESTORE_TIMER_ID {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), INLINE_SNIPPET_RESTORE_TIMER_ID);
+                }
+                runtime.handle_inline_snippet_restore_timer();
                 return LRESULT(0);
             }
             if wparam.0 == AUTO_UPDATE_TIMER_ID {

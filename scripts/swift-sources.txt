@@ -33,6 +33,7 @@ app/LauncherPreview.swift
 app/LauncherAITools.swift
 app/LauncherShortcuts.swift
 app/SnippetLibrary.swift
+app/InlineSnippetExpander.swift
 app/LauncherCalculation.swift
 app/LauncherCurrencyRates.swift
 app/LauncherBookmarks.swift

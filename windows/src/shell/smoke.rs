@@ -595,6 +595,7 @@ pub(super) fn run_smoke_with(
         alias: "!sm".to_string(),
         content: "Today {{date}}".to_string(),
         pinned_to_home: true,
+        auto_expand: false,
     });
     let _ = smoke_core.handle_ui_message(UiToHost::SetThemeMode {
         mode: "dark".to_string(),

@@ -690,17 +690,23 @@ impl HostCore {
                 alias,
                 content,
                 pinned_to_home,
+                auto_expand,
             } => {
-                match self
-                    .snippets
-                    .upsert(id.as_deref(), &title, &alias, &content, pinned_to_home)
-                {
+                match self.snippets.upsert_with_auto_expand(
+                    id.as_deref(),
+                    &title,
+                    &alias,
+                    &content,
+                    pinned_to_home,
+                    auto_expand,
+                ) {
                     Ok(saved) => {
                         self.pending_snippet_prefill = None;
                         self.refresh_results();
                         vec![
                             self.state_update_effect(),
                             self.settings_snapshot_effect(),
+                            HostEffect::SyncInlineSnippetHook,
                             toast_info(if self.is_zh() {
                                 format!("已保存短语 '{}'", saved.alias)
                             } else {
@@ -720,6 +726,7 @@ impl HostCore {
                     vec![
                         self.state_update_effect(),
                         self.settings_snapshot_effect(),
+                        HostEffect::SyncInlineSnippetHook,
                         toast_info(self.t("已删除短语", "Deleted snippet")),
                     ]
                 }
@@ -733,6 +740,30 @@ impl HostCore {
                 }
                 Err(err) => vec![toast_error(err.to_string())],
             },
+            UiToHost::ToggleSnippetAutoExpand { id } => {
+                match self.snippets.toggle_auto_expand(&id) {
+                    Ok(_) => vec![
+                        self.settings_snapshot_effect(),
+                        HostEffect::SyncInlineSnippetHook,
+                    ],
+                    Err(err) => vec![toast_error(err.to_string())],
+                }
+            }
+            UiToHost::SetInlineSnippetExpansionEnabled { enabled } => {
+                self.settings_mut().inline_snippet_expansion_enabled = enabled;
+                let mut effects = self.persist_settings();
+                effects.push(self.settings_snapshot_effect());
+                effects.push(HostEffect::SyncInlineSnippetHook);
+                effects
+            }
+            UiToHost::SetInlineSnippetExcludedApps { apps } => {
+                self.settings_mut().inline_snippet_excluded_apps =
+                    crate::inline_snippets::normalize_excluded_apps(&apps);
+                let mut effects = self.persist_settings();
+                effects.push(self.settings_snapshot_effect());
+                effects.push(HostEffect::SyncInlineSnippetHook);
+                effects
+            }
             UiToHost::PickFolderFor { target } => vec![HostEffect::PickFolderFor(target)],
             UiToHost::PickFileForDiagnosis => vec![HostEffect::PickFileForDiagnosis],
             UiToHost::ApplyIndexScope { scope } => vec![HostEffect::ApplyIndexScope(scope)],

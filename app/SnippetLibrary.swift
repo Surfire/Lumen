@@ -9,6 +9,7 @@ struct SavedSnippet: Codable, Equatable, Identifiable, Sendable {
     var title: String
     var content: String
     var pinnedToHome: Bool
+    var autoExpand: Bool
     var createdAt: Date
     var updatedAt: Date
     var lastUsedAt: Date?
@@ -34,6 +35,7 @@ struct SavedSnippet: Codable, Equatable, Identifiable, Sendable {
         title: String = "",
         content: String,
         pinnedToHome: Bool = false,
+        autoExpand: Bool = false,
         createdAt: Date = .now,
         updatedAt: Date = .now,
         lastUsedAt: Date? = nil
@@ -43,13 +45,14 @@ struct SavedSnippet: Codable, Equatable, Identifiable, Sendable {
         self.title = title
         self.content = content
         self.pinnedToHome = pinnedToHome
+        self.autoExpand = autoExpand
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.lastUsedAt = lastUsedAt
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, alias, title, content, pinnedToHome, createdAt, updatedAt, lastUsedAt
+        case id, alias, title, content, pinnedToHome, autoExpand, createdAt, updatedAt, lastUsedAt
     }
 
     init(from decoder: Decoder) throws {
@@ -59,6 +62,7 @@ struct SavedSnippet: Codable, Equatable, Identifiable, Sendable {
         title = try container.decodeIfPresent(String.self, forKey: .title) ?? ""
         content = try container.decode(String.self, forKey: .content)
         pinnedToHome = try container.decodeIfPresent(Bool.self, forKey: .pinnedToHome) ?? false
+        autoExpand = try container.decodeIfPresent(Bool.self, forKey: .autoExpand) ?? false
         let decodedCreatedAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? .now
         createdAt = decodedCreatedAt
         updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt) ?? decodedCreatedAt
@@ -132,7 +136,8 @@ final class SnippetLibrary: ObservableObject {
         alias: String,
         title: String = "",
         content: String,
-        pinnedToHome: Bool = false
+        pinnedToHome: Bool = false,
+        autoExpand: Bool = false
     ) -> SaveResult {
         guard let boundedContent = Self.boundedContent(content) else {
             return .emptyContent
@@ -158,6 +163,7 @@ final class SnippetLibrary: ObservableObject {
             title: trimmedTitle,
             content: boundedContent,
             pinnedToHome: pinnedToHome,
+            autoExpand: autoExpand,
             createdAt: existing?.createdAt ?? now,
             updatedAt: now,
             lastUsedAt: existing?.lastUsedAt
@@ -188,6 +194,14 @@ final class SnippetLibrary: ObservableObject {
         guard let index = snippets.firstIndex(where: { $0.id == id }) else { return }
         var nextSnippets = snippets
         nextSnippets[index].pinnedToHome.toggle()
+        nextSnippets[index].updatedAt = .now
+        _ = commitEnvelope(migratedLegacyClipboard: migratedLegacyClipboard, snippets: nextSnippets)
+    }
+
+    func toggleAutoExpand(_ id: UUID) {
+        guard let index = snippets.firstIndex(where: { $0.id == id }) else { return }
+        var nextSnippets = snippets
+        nextSnippets[index].autoExpand.toggle()
         nextSnippets[index].updatedAt = .now
         _ = commitEnvelope(migratedLegacyClipboard: migratedLegacyClipboard, snippets: nextSnippets)
     }
@@ -434,10 +448,11 @@ final class SnippetLibrary: ObservableObject {
 }
 
 struct SnippetSettingsView: View {
-    private static let placeholderTokens = ["{{date}}", "{{time}}", "{{datetime}}", "{{clipboard}}"]
+    private static let placeholderTokens = ["{{date}}", "{{date+7d}}", "{{time}}", "{{datetime}}", "{{clipboard}}", "{{cursor}}"]
 
     @ObservedObject var model: Launcher
     @ObservedObject var library: SnippetLibrary
+    @ObservedObject var inlineExpander: InlineSnippetExpander
     let clipboardPreviewText: () -> String?
     @Binding var prefillContent: String?
 
@@ -446,18 +461,23 @@ struct SnippetSettingsView: View {
     @State private var title = ""
     @State private var content = ""
     @State private var pinnedToHome = false
+    @State private var autoExpand = false
+    @State private var excludedAppsText = ""
     @State private var errorMessage: String?
 
     init(
         model: Launcher,
         library: SnippetLibrary,
+        inlineExpander: InlineSnippetExpander? = nil,
         clipboardPreviewText: @escaping () -> String? = { nil },
         prefillContent: Binding<String?> = .constant(nil)
     ) {
         self.model = model
         self.library = library
+        self.inlineExpander = inlineExpander ?? model.inlineSnippetExpander
         self.clipboardPreviewText = clipboardPreviewText
         self._prefillContent = prefillContent
+        self._excludedAppsText = State(initialValue: (inlineExpander ?? model.inlineSnippetExpander).excludedApps.joined(separator: ", "))
     }
 
     var body: some View {
@@ -466,16 +486,59 @@ struct SnippetSettingsView: View {
                 kicker: "SNIPPETS",
                 title: model.t("常用短语", "Snippets"),
                 description: model.t(
-                    "常用短语保存在独立短语库中永久保留，永远不会被剪贴板历史条数上限或清空操作清除。在搜索框输入别名即可直接匹配并展开动态变量。",
-                    "Snippets are permanently saved in a dedicated library and are never evicted or cleared by clipboard history. Type an alias in search to match and expand variables."
+                    "常用短语保存在独立短语库中永久保留，永远不会被剪贴板历史条数上限或清空操作清除。在搜索框输入别名或启用行内自动展开即可直接插入并展开动态变量。",
+                    "Snippets are permanently saved in a dedicated library and are never evicted or cleared by clipboard history. Type an alias in search or opt into inline expansion to expand variables and place the cursor."
                 )
             )
 
+            inlineExpansionCard
             editorCard
             savedListCard
         }
         .onChange(of: prefillContent, initial: true) { _, incoming in
             consumePrefill(incoming)
+        }
+    }
+
+    private var inlineExpansionCard: some View {
+        LumenSettingsCard(
+            title: model.t("行内自动展开", "Inline Auto-Expansion"),
+            icon: "text.insert"
+        ) {
+            Toggle(
+                model.t("在其他应用中输入别名后自动展开短语（默认关闭）", "Auto-expand opt-in snippet keywords while typing in other apps (off by default)"),
+                isOn: Binding(
+                    get: { inlineExpander.enabled },
+                    set: { inlineExpander.setEnabled($0) }
+                )
+            )
+            .toggleStyle(.checkbox)
+            .font(.system(size: 12.5))
+            .foregroundStyle(SettingsTheme.textPrimary)
+            .accessibilityIdentifier("settings.snippets.inlineEnabled")
+
+            Text(model.t(
+                "需开启辅助功能权限。密码框、安全输入、输入法组合态及快捷键录制期间会自动暂停，按键缓冲区仅驻留内存，绝不落盘或写入日志。",
+                "Requires Accessibility permission. Automatically pauses in password fields, Secure Input, IME composition, and shortcut recording. The keystroke buffer stays strictly in volatile memory."
+            ))
+            .font(.system(size: 11))
+            .foregroundStyle(SettingsTheme.textTertiary)
+            .fixedSize(horizontal: false, vertical: true)
+
+            VStack(alignment: .leading, spacing: 5) {
+                fieldLabel(model.t("排除应用（逗号分隔 Bundle ID 或应用名）", "Excluded Apps (comma-separated bundle IDs or app names)"))
+                TextField(
+                    "",
+                    text: $excludedAppsText,
+                    prompt: Text(model.t("例如：com.apple.Terminal, com.googlecode.iterm2", "e.g. com.apple.Terminal, com.googlecode.iterm2"))
+                )
+                .lumenWellField()
+                .accessibilityIdentifier("settings.snippets.excludedApps")
+                .onChange(of: excludedAppsText) { _, nextValue in
+                    let parts = nextValue.split(whereSeparator: { $0 == "," || $0 == "\n" }).map(String.init)
+                    inlineExpander.setExcludedApps(parts)
+                }
+            }
         }
     }
 
@@ -587,11 +650,18 @@ struct SnippetSettingsView: View {
             LumenSettingsHairline()
 
             HStack(spacing: 10) {
-                Toggle(model.t("在空搜索框首页置顶显示", "Pin to empty search home"), isOn: $pinnedToHome)
-                    .toggleStyle(.checkbox)
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(SettingsTheme.textPrimary)
-                    .accessibilityIdentifier("settings.snippets.pinToHome")
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle(model.t("在空搜索框首页置顶显示", "Pin to empty search home"), isOn: $pinnedToHome)
+                        .toggleStyle(.checkbox)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(SettingsTheme.textPrimary)
+                        .accessibilityIdentifier("settings.snippets.pinToHome")
+                    Toggle(model.t("启用行内自动展开", "Enable inline auto-expand"), isOn: $autoExpand)
+                        .toggleStyle(.checkbox)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(SettingsTheme.textPrimary)
+                        .accessibilityIdentifier("settings.snippets.autoExpand")
+                }
                 Spacer()
                 if editingID != nil {
                     Button(model.t("取消编辑", "Cancel Editing")) {
@@ -684,6 +754,33 @@ struct SnippetSettingsView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
 
             Button {
+                library.toggleAutoExpand(snippet.id)
+                if editingID == snippet.id {
+                    autoExpand = library.snippets.first(where: { $0.id == snippet.id })?.autoExpand ?? autoExpand
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: snippet.autoExpand ? "bolt.fill" : "bolt")
+                        .font(.system(size: 11))
+                    if snippet.autoExpand {
+                        Text(model.t("自动展开", "Auto"))
+                            .font(.system(size: 10.5, weight: .medium))
+                    }
+                }
+                .foregroundStyle(snippet.autoExpand ? SettingsTheme.amber : SettingsTheme.textTertiary)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(
+                    (snippet.autoExpand ? SettingsTheme.amber.opacity(0.12) : Color.clear),
+                    in: Capsule()
+                )
+            }
+            .buttonStyle(.plain)
+            .help(snippet.autoExpand
+                ? model.t("已开启行内自动展开，点击关闭", "Inline auto-expand enabled; click to disable")
+                : model.t("点击开启行内自动展开", "Enable inline auto-expand"))
+
+            Button {
                 library.togglePinToHome(snippet.id)
                 if editingID == snippet.id {
                     pinnedToHome = library.snippets.first(where: { $0.id == snippet.id })?.pinnedToHome ?? pinnedToHome
@@ -751,6 +848,7 @@ struct SnippetSettingsView: View {
         title = ""
         content = incoming
         pinnedToHome = false
+        autoExpand = false
         errorMessage = nil
         prefillContent = nil
     }
@@ -761,6 +859,7 @@ struct SnippetSettingsView: View {
         title = snippet.title
         content = snippet.content
         pinnedToHome = snippet.pinnedToHome
+        autoExpand = snippet.autoExpand
         errorMessage = nil
     }
 
@@ -770,6 +869,7 @@ struct SnippetSettingsView: View {
         title = ""
         content = ""
         pinnedToHome = false
+        autoExpand = false
         errorMessage = nil
     }
 
@@ -779,7 +879,8 @@ struct SnippetSettingsView: View {
             alias: alias,
             title: title,
             content: content,
-            pinnedToHome: pinnedToHome
+            pinnedToHome: pinnedToHome,
+            autoExpand: autoExpand
         ) {
         case .saved:
             resetDraft()

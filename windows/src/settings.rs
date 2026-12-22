@@ -389,6 +389,10 @@ pub struct WinSettings {
     pub onboarding_completed: bool,
     #[serde(default)]
     pub keybindings: lumen_domain::keybindings::KeybindingOverrides,
+    #[serde(default)]
+    pub inline_snippet_expansion_enabled: bool,
+    #[serde(default)]
+    pub inline_snippet_excluded_apps: Vec<String>,
 }
 
 impl Default for WinSettings {
@@ -435,6 +439,8 @@ impl Default for WinSettings {
             pinned_apps: Vec::new(),
             onboarding_completed: true,
             keybindings: BTreeMap::new(),
+            inline_snippet_expansion_enabled: false,
+            inline_snippet_excluded_apps: Vec::new(),
         }
     }
 }
@@ -490,6 +496,8 @@ impl WinSettings {
     /// Clamps and normalizes bounded configuration fields in place.
     pub fn normalize(&mut self) {
         self.clipboard_limit = clamp_clipboard_limit(self.clipboard_limit);
+        self.inline_snippet_excluded_apps =
+            crate::inline_snippets::normalize_excluded_apps(&self.inline_snippet_excluded_apps);
         self.theme_mode = normalize_theme_mode(&self.theme_mode).to_string();
         let trimmed_lang = self.translation_target_lang.trim();
         if trimmed_lang.is_empty() {

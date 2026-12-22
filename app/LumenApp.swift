@@ -715,6 +715,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             DispatchQueue.main.async { [weak self] in self?.applyPowerMonitorState() }
         }.store(in: &cancellables)
         model.snippets.migrateLegacyClipboardTemplates(from: clipboard.store)
+        HotKeyRecorder.onRecordingStateChanged = { [weak self] _ in
+            self?.model.inlineSnippetExpander.resetBuffer()
+        }
+        #if LUMEN_SMOKE
+        if smoke == nil { model.inlineSnippetExpander.reconcileMonitoringState() }
+        #else
+        model.inlineSnippetExpander.reconcileMonitoringState()
+        #endif
         windowManagement.$issue.removeDuplicates().dropFirst().sink { [weak self] _ in
             self?.scheduleSearchPresentationUpdate()
         }.store(in: &cancellables)
@@ -1018,6 +1026,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         externalVolumes.stop()
         globalHotKey.close()
         clipboardHotKey.close()
+        model.inlineSnippetExpander.stop()
         model.close()
     }
 

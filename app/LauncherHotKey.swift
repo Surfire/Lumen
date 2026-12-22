@@ -576,10 +576,41 @@ final class GlobalHotKey {
 
 @MainActor
 final class HotKeyRecorder: NSButton {
+    private(set) static var activeRecordingCount: Int = 0
+    static var isAnyRecording: Bool { activeRecordingCount > 0 }
+    static var onRecordingStateChanged: ((Bool) -> Void)?
+
     var record: ((NSEvent) -> Void)?
     var stopRecording: (() -> Void)?
-    var recording = false
+    var recording = false {
+        didSet {
+            guard recording != oldValue else { return }
+            if recording {
+                Self.activeRecordingCount += 1
+                if Self.activeRecordingCount == 1 {
+                    Self.onRecordingStateChanged?(true)
+                }
+            } else {
+                Self.activeRecordingCount = max(0, Self.activeRecordingCount - 1)
+                if Self.activeRecordingCount == 0 {
+                    Self.onRecordingStateChanged?(false)
+                }
+            }
+        }
+    }
     override var acceptsFirstResponder: Bool { true }
+
+    deinit {
+        let wasRecording = MainActor.assumeIsolated { recording }
+        if wasRecording {
+            MainActor.assumeIsolated {
+                Self.activeRecordingCount = max(0, Self.activeRecordingCount - 1)
+                if Self.activeRecordingCount == 0 {
+                    Self.onRecordingStateChanged?(false)
+                }
+            }
+        }
+    }
 
     override func keyDown(with event: NSEvent) {
         if !recording { super.keyDown(with: event); return }

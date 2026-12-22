@@ -244,12 +244,23 @@ pub enum UiToHost {
         content: String,
         #[serde(default)]
         pinned_to_home: bool,
+        #[serde(default)]
+        auto_expand: bool,
     },
     DeleteSnippet {
         id: String,
     },
     ToggleSnippetPin {
         id: String,
+    },
+    ToggleSnippetAutoExpand {
+        id: String,
+    },
+    SetInlineSnippetExpansionEnabled {
+        enabled: bool,
+    },
+    SetInlineSnippetExcludedApps {
+        apps: Vec<String>,
     },
     PickFolderFor {
         target: String,
@@ -922,6 +933,8 @@ pub struct SnippetItemView {
     #[serde(default)]
     pub pinned_to_home: bool,
     #[serde(default)]
+    pub auto_expand: bool,
+    #[serde(default)]
     pub updated_at: u64,
 }
 
@@ -1274,6 +1287,10 @@ pub struct SettingsSnapshot {
     pub show_recent_files: bool,
     pub snippets: Vec<SnippetItemView>,
     #[serde(default)]
+    pub inline_snippet_expansion_enabled: bool,
+    #[serde(default)]
+    pub inline_snippet_excluded_apps: Vec<String>,
+    #[serde(default)]
     pub pending_snippet_prefill: Option<String>,
     pub index_scope: IndexScopeView,
     #[serde(default)]
@@ -1359,6 +1376,8 @@ impl Default for SettingsSnapshot {
             explorer_quicklook_enabled: true,
             show_recent_files: false,
             snippets: Vec::new(),
+            inline_snippet_expansion_enabled: false,
+            inline_snippet_excluded_apps: Vec::new(),
             pending_snippet_prefill: None,
             index_scope: IndexScopeView::default(),
             content_scope_preview: None,
@@ -1628,12 +1647,20 @@ mod tests {
                 alias: "!standup".to_string(),
                 content: "Yesterday / Today / Blockers".to_string(),
                 pinned_to_home: true,
+                auto_expand: true,
             },
             UiToHost::DeleteSnippet {
                 id: "snip-1".to_string(),
             },
             UiToHost::ToggleSnippetPin {
                 id: "snip-1".to_string(),
+            },
+            UiToHost::ToggleSnippetAutoExpand {
+                id: "snip-1".to_string(),
+            },
+            UiToHost::SetInlineSnippetExpansionEnabled { enabled: true },
+            UiToHost::SetInlineSnippetExcludedApps {
+                apps: vec!["1password.exe".to_string()],
             },
             UiToHost::PickFolderFor {
                 target: "scripts".to_string(),
@@ -1838,6 +1865,7 @@ mod tests {
             alias: "!hi".to_string(),
             content: "Hello {{clipboard}}".to_string(),
             pinned_to_home: true,
+            auto_expand: false,
             updated_at: 1_760_000_000,
         };
 
@@ -1998,6 +2026,8 @@ mod tests {
             currency_auto_refresh: false,
             currency_updated_at: Some(1_760_000_200),
             snippets: vec![snippet],
+            inline_snippet_expansion_enabled: false,
+            inline_snippet_excluded_apps: Vec::new(),
             index_scope: IndexScopeView {
                 roots: vec![r"C:\Users\alice".to_string()],
                 allow: Vec::new(),
@@ -2639,6 +2669,11 @@ mod tests {
                 UiToHost::SaveSnippet { .. } => "save_snippet",
                 UiToHost::DeleteSnippet { .. } => "delete_snippet",
                 UiToHost::ToggleSnippetPin { .. } => "toggle_snippet_pin",
+                UiToHost::ToggleSnippetAutoExpand { .. } => "toggle_snippet_auto_expand",
+                UiToHost::SetInlineSnippetExpansionEnabled { .. } => {
+                    "set_inline_snippet_expansion_enabled"
+                }
+                UiToHost::SetInlineSnippetExcludedApps { .. } => "set_inline_snippet_excluded_apps",
                 UiToHost::PickFolderFor { .. } => "pick_folder_for",
                 UiToHost::PickFileForDiagnosis => "pick_file_for_diagnosis",
                 UiToHost::ApplyIndexScope { .. } => "apply_index_scope",

@@ -16,6 +16,7 @@ pub mod gemma_runtime;
 pub mod hotkey;
 pub mod i18n;
 pub mod icons;
+pub mod inline_snippets;
 pub mod mft;
 pub mod paths;
 pub mod preview;

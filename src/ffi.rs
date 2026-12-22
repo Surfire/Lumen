@@ -88,6 +88,7 @@ const _: fn() = || {
     assert_sync::<LumenSemanticHandle>();
     assert_sync::<crate::agent::AgentRuntime>();
     assert_sync::<LumenAgentHandle>();
+    assert_sync::<LumenSnippetMatcherHandle>();
 };
 
 impl OwnedImageSession {
@@ -1135,12 +1136,126 @@ pub unsafe extern "C" fn lumen_domain_snippet_expand_json(
             serde_json::from_str(unsafe { input(request_json)? })?;
         let now = req.now.unwrap_or_else(utc_local_date_time_now);
         let has_variables = lumen_domain::snippets::contains_template_variables(&req.template);
-        let expanded =
-            lumen_domain::snippets::expand_template(&req.template, req.clipboard.as_deref(), now);
+        let expanded = lumen_domain::snippets::expand_template_with_cursor(
+            &req.template,
+            req.clipboard.as_deref(),
+            now,
+        );
         Ok(serde_json::json!({
-            "expanded": expanded,
+            "expanded": expanded.text,
+            "cursor_left_arrows": expanded.cursor_left_arrows,
             "has_variables": has_variables,
         }))
+    })
+}
+
+/// Stateful opaque handle wrapping the shared pure-Rust rolling snippet trigger matcher.
+pub struct LumenSnippetMatcherHandle {
+    matcher: Mutex<lumen_domain::snippets::SnippetTriggerMatcher>,
+}
+
+#[derive(Deserialize)]
+struct SnippetMatcherKeyEventRequest {
+    kind: String,
+    text: Option<String>,
+    now_ms: u64,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn lumen_snippet_matcher_new(
+    idle_timeout_ms: u64,
+) -> *mut LumenSnippetMatcherHandle {
+    catch_unwind(|| {
+        Box::into_raw(Box::new(LumenSnippetMatcherHandle {
+            matcher: Mutex::new(lumen_domain::snippets::SnippetTriggerMatcher::new(
+                idle_timeout_ms,
+            )),
+        }))
+    })
+    .unwrap_or(ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_snippet_matcher_free(handle: *mut LumenSnippetMatcherHandle) {
+    if handle.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `handle` was created by `lumen_snippet_matcher_new` and is freed once.
+        unsafe { drop(Box::from_raw(handle)) };
+    }));
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_snippet_matcher_reset(handle: *mut LumenSnippetMatcherHandle) {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return;
+    };
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let mut guard = match handle.matcher.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.reset();
+    }));
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_snippet_matcher_set_triggers_json(
+    handle: *mut LumenSnippetMatcherHandle,
+    triggers_json: *const c_char,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| -> Result<bool> {
+        let handle = unsafe { handle.as_ref() }.context("null snippet matcher handle")?;
+        let rules: Vec<lumen_domain::snippets::TriggerRule> =
+            serde_json::from_str(unsafe { input(triggers_json)? })?;
+        let mut guard = match handle.matcher.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.set_triggers(rules);
+        Ok(true)
+    }))
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or(false)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_snippet_matcher_push_key_json(
+    handle: *mut LumenSnippetMatcherHandle,
+    event_json: *const c_char,
+) -> *mut c_char {
+    stateless_json_response(|| {
+        let handle = unsafe { handle.as_ref() }.context("null snippet matcher handle")?;
+        let req: SnippetMatcherKeyEventRequest =
+            serde_json::from_str(unsafe { input(event_json)? })?;
+        let mut guard = match handle.matcher.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let matched = match req.kind.as_str() {
+            "reset" => guard.push_key(lumen_domain::snippets::KeystrokeEvent::Reset, req.now_ms),
+            "backspace" => guard.push_key(
+                lumen_domain::snippets::KeystrokeEvent::Backspace,
+                req.now_ms,
+            ),
+            "char" => {
+                let text = req.text.as_deref().unwrap_or("");
+                let mut found = None;
+                for ch in text.chars() {
+                    if let Some(m) =
+                        guard.push_key(lumen_domain::snippets::KeystrokeEvent::Char(ch), req.now_ms)
+                    {
+                        found = Some(m);
+                        break;
+                    }
+                }
+                found
+            }
+            other => bail!("unsupported snippet matcher key event kind '{other}'"),
+        };
+        Ok(serde_json::to_value(matched)?)
     })
 }
 
@@ -3625,6 +3740,66 @@ mod tests {
             assert_eq!(state.current_phase(), Some(DoubleTapPhase::Idle));
             assert_eq!(state.has_triggered, 0);
             assert_eq!(state.last_trigger_ms, 0);
+        }
+    }
+
+    #[test]
+    fn lumen_snippet_matcher_and_expand_ffi_roundtrip_and_fail_closed() {
+        unsafe {
+            // 1. Expand template with cursor + signed date offset.
+            let expand_req = CString::new(
+                r#"{"template":"Due {{date+7d}}: {{cursor}}ok","clipboard":"{{date}}","now":{"year":2026,"month":12,"day":28,"hour":9,"minute":5}}"#,
+            )
+            .unwrap();
+            let raw = lumen_domain_snippet_expand_json(expand_req.as_ptr());
+            assert!(!raw.is_null());
+            let parsed: serde_json::Value =
+                serde_json::from_str(CStr::from_ptr(raw).to_str().unwrap()).unwrap();
+            lumen_string_free(raw);
+            assert_eq!(parsed["result"]["expanded"], "Due 2027-01-04: ok");
+            assert_eq!(parsed["result"]["cursor_left_arrows"], 2);
+            assert_eq!(parsed["result"]["has_variables"], true);
+
+            // 2. Fail-closed null guards on matcher handle.
+            assert!(!lumen_snippet_matcher_set_triggers_json(
+                ptr::null_mut(),
+                ptr::null()
+            ));
+            lumen_snippet_matcher_reset(ptr::null_mut());
+            lumen_snippet_matcher_free(ptr::null_mut());
+
+            // 3. Matcher lifecycle + trigger match.
+            let handle = lumen_snippet_matcher_new(5_000);
+            assert!(!handle.is_null());
+            let triggers = CString::new(r#"[{"id":"s1","alias":"sig"}]"#).unwrap();
+            assert!(lumen_snippet_matcher_set_triggers_json(
+                handle,
+                triggers.as_ptr()
+            ));
+
+            for (i, ch) in ["s", "i", "g"].iter().enumerate() {
+                let ev = CString::new(format!(
+                    r#"{{"kind":"char","text":"{ch}","now_ms":{}}}"#,
+                    1000 + i * 20
+                ))
+                .unwrap();
+                let resp = lumen_snippet_matcher_push_key_json(handle, ev.as_ptr());
+                let val: serde_json::Value =
+                    serde_json::from_str(CStr::from_ptr(resp).to_str().unwrap()).unwrap();
+                lumen_string_free(resp);
+                assert!(val["result"].is_null());
+            }
+
+            let delim = CString::new(r#"{"kind":"char","text":" ","now_ms":1080}"#).unwrap();
+            let resp = lumen_snippet_matcher_push_key_json(handle, delim.as_ptr());
+            let val: serde_json::Value =
+                serde_json::from_str(CStr::from_ptr(resp).to_str().unwrap()).unwrap();
+            lumen_string_free(resp);
+            assert_eq!(val["result"]["snippet_id"], "s1");
+            assert_eq!(val["result"]["alias"], "sig");
+            assert_eq!(val["result"]["delete_count"], 4);
+
+            lumen_snippet_matcher_free(handle);
         }
     }
 }

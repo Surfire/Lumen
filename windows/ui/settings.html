@@ -1092,9 +1092,11 @@
                     <label for="snippet-content-input" class="field-label" data-i18n-zh="短语正文" data-i18n-en="Snippet Content">短语正文</label>
                     <div class="var-chips">
                       <button type="button" class="var-chip" data-var="{{date}}">{{date}}</button>
+                      <button type="button" class="var-chip" data-var="{{date+7d}}">{{date+7d}}</button>
                       <button type="button" class="var-chip" data-var="{{time}}">{{time}}</button>
                       <button type="button" class="var-chip" data-var="{{datetime}}">{{datetime}}</button>
                       <button type="button" class="var-chip" data-var="{{clipboard}}">{{clipboard}}</button>
+                      <button type="button" class="var-chip" data-var="{{cursor}}">{{cursor}}</button>
                     </div>
                   </div>
                   <textarea id="snippet-content-input" class="field-textarea" rows="4" placeholder="输入短语正文，点击上方变量按钮可插入动态占位符…"></textarea>
@@ -1103,16 +1105,42 @@
                 <div id="snippet-live-preview" class="well preview-well" hidden></div>
 
                 <div class="form-footer">
-                  <label class="check-row">
-                    <input id="snippet-pin-check" type="checkbox" />
-                    <span data-i18n-zh="在空搜索首页置顶显示" data-i18n-en="Pin to empty search home">在空搜索首页置顶显示</span>
-                  </label>
+                  <div class="check-group">
+                    <label class="check-row">
+                      <input id="snippet-pin-check" type="checkbox" />
+                      <span data-i18n-zh="在空搜索首页置顶显示" data-i18n-en="Pin to empty search home">在空搜索首页置顶显示</span>
+                    </label>
+                    <label class="check-row">
+                      <input id="snippet-auto-expand-check" type="checkbox" />
+                      <span data-i18n-zh="输入别名自动展开（内联）" data-i18n-en="Auto-expand on trigger">输入别名自动展开（内联）</span>
+                    </label>
+                  </div>
                   <div class="btn-row">
                     <button id="snippet-cancel-btn" class="btn btn-secondary" type="button" hidden data-i18n-zh="取消编辑" data-i18n-en="Cancel">取消编辑</button>
                     <button id="snippet-save-btn" class="btn btn-primary" type="submit" data-i18n-zh="保存短语" data-i18n-en="Save Snippet">保存短语</button>
                   </div>
                 </div>
               </form>
+            </article>
+
+            <article id="settings-sec-inline-snippets" class="card">
+              <div class="card-header">
+                <div class="card-title-group">
+                  <h2 class="card-title" data-i18n-zh="内联自动展开" data-i18n-en="Inline Auto-Expansion">内联自动展开</h2>
+                </div>
+                <label class="switch">
+                  <input id="inline-snippets-enabled-toggle" type="checkbox" />
+                  <span class="switch-slider"></span>
+                </label>
+              </div>
+              <p class="card-desc" data-i18n-zh="默认关闭。开启后在任意应用输入已启用自动展开的别名加空格/回车将自动替换为短语正文；密码框、输入法拼写及快捷键录制期间自动暂停。" data-i18n-en="Off by default. When enabled, typing an auto-expand alias followed by space/Enter expands inline; pauses automatically in password fields, IME composition, and shortcut recording.">默认关闭。开启后在任意应用输入已启用自动展开的别名加空格/回车将自动替换为短语正文；密码框、输入法拼写及快捷键录制期间自动暂停。</p>
+              <div class="field-group">
+                <label for="inline-snippets-excluded-input" class="field-label" data-i18n-zh="排除应用（逗号分隔进程名，如 1password.exe, keepass.exe）" data-i18n-en="Excluded apps (comma-separated executables, e.g. 1password.exe, keepass.exe)">排除应用（逗号分隔进程名，如 1password.exe, keepass.exe）</label>
+                <div class="row-between">
+                  <input id="inline-snippets-excluded-input" class="field-input" type="text" placeholder="1password.exe, keepass.exe" />
+                  <button id="inline-snippets-excluded-save-btn" class="btn btn-secondary" type="button" data-i18n-zh="保存排除列表" data-i18n-en="Save Excluded">保存排除列表</button>
+                </div>
+              </div>
             </article>
 
             <article class="card">

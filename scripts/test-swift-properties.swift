@@ -818,6 +818,148 @@ private func testTemplatesAndSnippets(rng: inout SplitMix64) throws {
         try propCheck(uReload.save(alias: "other", content: "body") == .storageFailed,
                       "unreadable snippets.json allowed overwrite")
     }
+
+    // 4. Cursor placement ({{cursor}} / $|$) and signed day-offset dates ({{date+Nd}} / {{date-Nd}})
+    do {
+        let withCursor = ClipboardTemplateExpander.expandWithCursor("Hello {{cursor}}world", clipboardText: nil, now: fixedDate, timeZone: utc)
+        try propCheck(withCursor.text == "Hello world", "unexpected {{cursor}} expanded text: \(withCursor.text)")
+        try propCheck(withCursor.cursorLeftArrows == 5, "unexpected {{cursor}} left-arrow offset: \(withCursor.cursorLeftArrows)")
+
+        let withEspanso = ClipboardTemplateExpander.expandWithCursor("Hi $|$🎉", clipboardText: nil, now: fixedDate, timeZone: utc)
+        try propCheck(withEspanso.text == "Hi 🎉", "unexpected $|$ expanded text: \(withEspanso.text)")
+        try propCheck(withEspanso.cursorLeftArrows == 1, "unexpected $|$ unicode left-arrow offset: \(withEspanso.cursorLeftArrows)")
+
+        // 2023-11-14 + 7d = 2023-11-21; - 1d = 2023-11-13
+        let offsetOut = ClipboardTemplateExpander.expandWithCursor("{{date+7d}}|{{date-1d}}|{{clipboard}}", clipboardText: "{{date+1d}}", now: fixedDate, timeZone: utc)
+        try propCheck(offsetOut.text == "2023-11-21|2023-11-13|{{date+1d}}",
+                      "unexpected signed date offset or recursive clipboard expansion: \(offsetOut.text)")
+        try propCheck(ClipboardTemplateExpander.containsVariables("due {{date+7d}}"), "containsVariables missed {{date+7d}}")
+        try propCheck(ClipboardTemplateExpander.containsVariables("pos {{cursor}}"), "containsVariables missed {{cursor}}")
+    }
+
+    // 5. SavedSnippet.autoExpand default/toggle/roundtrip and migration $|$ -> {{cursor}}
+    do {
+        let autoDir = try makeTempDirectory("snippets-auto")
+        defer { try? FileManager.default.removeItem(at: autoDir) }
+        let autoLib = SnippetLibrary(directory: autoDir)
+        guard case .saved(let defaultSnippet) = autoLib.save(alias: "def", content: "default") else {
+            throw TestFailure(message: "failed to save default autoExpand snippet")
+        }
+        try propCheck(defaultSnippet.autoExpand == false, "SavedSnippet.autoExpand should default to false")
+        autoLib.toggleAutoExpand(defaultSnippet.id)
+        let reloadedAuto = SnippetLibrary(directory: autoDir)
+        try propCheck(reloadedAuto.snippets.first(where: { $0.id == defaultSnippet.id })?.autoExpand == true,
+                      "SavedSnippet.autoExpand toggle did not persist")
+
+        let migBundle = MigrationBundlePayload(
+            source: "espanso",
+            version: 1,
+            snippets: [
+                MigratedSnippetPayload(alias: ";sig", title: "Sig", content: "Regards,\n$|$", auto_expand: true)
+            ],
+            quicklinks: [],
+            skipped: []
+        )
+        let applied = LauncherMigration.applyBundle(migBundle, snippets: autoLib, shortcuts: ShortcutLibrary(defaults: nil))
+        try propCheck(applied.snippetsImported == 1, "migration did not import snippet")
+        let imported = autoLib.snippets.first(where: { $0.alias == ";sig" })
+        try propCheck(imported?.autoExpand == true, "migration did not preserve auto_expand")
+        try propCheck(imported?.content == "Regards,\n{{cursor}}", "migration did not normalize $|$ to {{cursor}}: \(imported?.content ?? "nil")")
+    }
+
+    // 6. InlineSnippetExpander lifecycle, self-injection filtering, pause guards, and RDP skip
+    do {
+        let suiteName = "com.lumen.test.inline.\(UUID().uuidString)"
+        let testDefaults = UserDefaults(suiteName: suiteName)!
+        defer { testDefaults.removePersistentDomain(forName: suiteName) }
+        let inlineDir = try makeTempDirectory("snippets-inline")
+        defer { try? FileManager.default.removeItem(at: inlineDir) }
+        let inlineLib = SnippetLibrary(directory: inlineDir)
+        _ = inlineLib.save(alias: ";hi", title: "Hi", content: "Hello {{cursor}}!", autoExpand: true)
+
+        var secureInput = false
+        var passwordField = false
+        var shortcutRecording = false
+        var frontmost = InlineSnippetExpander.FrontmostContext(pid: 42, bundleID: "com.apple.TextEdit", appName: "TextEdit")
+        var injected: [(pid: pid_t, backspaces: Int, leftArrows: Int, text: String, skipRestore: Bool)] = []
+
+        let expander = InlineSnippetExpander(
+            defaults: testDefaults,
+            isAccessibilityTrusted: { true },
+            isSecureInputEnabled: { secureInput },
+            isFocusedElementPassword: { passwordField },
+            isShortcutRecording: { shortcutRecording },
+            frontmostContextProvider: { frontmost },
+            customInjector: { pid, bs, left, text, skip in
+                injected.append((pid, bs, left, text, skip))
+            }
+        )
+        try propCheck(expander.enabled == false, "InlineSnippetExpander must default to disabled")
+        expander.attach(library: inlineLib)
+
+        // Disabled -> no match
+        for ch in [";", "h", "i", " "] {
+            _ = expander.processKeyEvent(keyCode: 0, characters: ch, modifiers: [], isARepeat: false, eventSourceUserData: 0, timestampMs: 1_000)
+        }
+        try propCheck(injected.isEmpty, "disabled InlineSnippetExpander should not trigger")
+
+        // Enable and test self-injection filtering
+        expander.setEnabled(true)
+        let selfIgnored = expander.processKeyEvent(
+            keyCode: 0, characters: ";", modifiers: [], isARepeat: false,
+            eventSourceUserData: InlineSnippetExpander.selfInjectionTag, timestampMs: 1_100
+        )
+        try propCheck(selfIgnored == nil, "self-injected keystroke must be ignored")
+
+        // Pause under Secure Input
+        secureInput = true
+        for ch in [";", "h", "i", " "] {
+            _ = expander.processKeyEvent(keyCode: 0, characters: ch, modifiers: [], isARepeat: false, eventSourceUserData: 0, timestampMs: 1_200)
+        }
+        try propCheck(injected.isEmpty, "Secure Input must pause inline expansion")
+        secureInput = false
+
+        // Pause in password field
+        passwordField = true
+        for ch in [";", "h", "i", " "] {
+            _ = expander.processKeyEvent(keyCode: 0, characters: ch, modifiers: [], isARepeat: false, eventSourceUserData: 0, timestampMs: 1_300)
+        }
+        try propCheck(injected.isEmpty, "password field must pause inline expansion")
+        passwordField = false
+
+        // Pause during shortcut recording
+        shortcutRecording = true
+        for ch in [";", "h", "i", " "] {
+            _ = expander.processKeyEvent(keyCode: 0, characters: ch, modifiers: [], isARepeat: false, eventSourceUserData: 0, timestampMs: 1_400)
+        }
+        try propCheck(injected.isEmpty, "shortcut recording must pause inline expansion")
+        shortcutRecording = false
+
+        // Pause in excluded app
+        expander.setExcludedApps(["com.apple.TextEdit"])
+        for ch in [";", "h", "i", " "] {
+            _ = expander.processKeyEvent(keyCode: 0, characters: ch, modifiers: [], isARepeat: false, eventSourceUserData: 0, timestampMs: 1_500)
+        }
+        try propCheck(injected.isEmpty, "excluded app must pause inline expansion")
+        expander.setExcludedApps([])
+
+        // Trigger match in regular app
+        for (idx, ch) in [";", "h", "i", " "].enumerated() {
+            _ = expander.processKeyEvent(keyCode: 0, characters: ch, modifiers: [], isARepeat: false, eventSourceUserData: 0, timestampMs: UInt64(2_000 + idx * 10))
+        }
+        try propCheck(injected.count == 1, "expected 1 inline expansion, got \(injected.count)")
+        try propCheck(injected[0].backspaces == 4 && injected[0].leftArrows == 1 && injected[0].text == "Hello !" && injected[0].skipRestore == false,
+                      "unexpected regular-app inline expansion payload: \(injected[0])")
+
+        // Trigger match in Remote Desktop skips clipboard restore
+        frontmost = InlineSnippetExpander.FrontmostContext(pid: 99, bundleID: "com.microsoft.rdc.macos", appName: "Windows App")
+        for (idx, ch) in [";", "h", "i", " "].enumerated() {
+            _ = expander.processKeyEvent(keyCode: 0, characters: ch, modifiers: [], isARepeat: false, eventSourceUserData: 0, timestampMs: UInt64(3_000 + idx * 10))
+        }
+        try propCheck(injected.count == 2 && injected[1].skipRestore == true,
+                      "Remote Desktop app should skip clipboard snapshot/restore")
+        expander.stop()
+    }
 }
 
 // MARK: - Group D: WindowLayoutPlanner & WindowAccess

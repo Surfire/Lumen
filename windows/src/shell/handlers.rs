@@ -997,9 +997,17 @@ impl HostCore {
             } else {
                 snip.keyword.trim().to_string()
             };
+            let normalized_content = snip.content.replace("$|$", "{{cursor}}");
             if self
                 .snippets
-                .upsert(None, &snip.title, &alias, &snip.content, snip.pinned)
+                .upsert_with_auto_expand(
+                    None,
+                    &snip.title,
+                    &alias,
+                    &normalized_content,
+                    snip.pinned,
+                    snip.auto_expand,
+                )
                 .is_ok()
             {
                 imported_snips += 1;
@@ -1082,6 +1090,7 @@ impl HostCore {
         self.refresh_results();
         effects.push(self.state_update_effect());
         effects.push(self.settings_snapshot_effect());
+        effects.push(HostEffect::SyncInlineSnippetHook);
         let summary = crate::i18n::t_fmt(
             &self.locale,
             "migration.summary",
@@ -1115,6 +1124,7 @@ impl HostCore {
                     keyword: s.alias,
                     content: s.content,
                     pinned: s.pinned_to_home,
+                    auto_expand: s.auto_expand,
                 })
                 .collect(),
             quicklinks: self

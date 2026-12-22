@@ -322,7 +322,11 @@
     snippetContentInput: document.getElementById("snippet-content-input"),
     snippetLivePreview: document.getElementById("snippet-live-preview"),
     snippetPinCheck: document.getElementById("snippet-pin-check"),
+    snippetAutoExpandCheck: document.getElementById("snippet-auto-expand-check"),
     snippetCancelBtn: document.getElementById("snippet-cancel-btn"),
+    inlineSnippetsEnabledToggle: document.getElementById("inline-snippets-enabled-toggle"),
+    inlineSnippetsExcludedInput: document.getElementById("inline-snippets-excluded-input"),
+    inlineSnippetsExcludedSaveBtn: document.getElementById("inline-snippets-excluded-save-btn"),
     snippetsCountBadge: document.getElementById("snippets-count-badge"),
     snippetsList: document.getElementById("snippets-list"),
     scriptsEnabledToggle: document.getElementById("scripts-enabled-toggle"),
@@ -3734,11 +3738,21 @@
     dom.snippetTitleInput.value = "";
     dom.snippetContentInput.value = "";
     dom.snippetPinCheck.checked = false;
+    if (dom.snippetAutoExpandCheck) dom.snippetAutoExpandCheck.checked = false;
     dom.snippetCancelBtn.hidden = true;
     updateSnippetPreview();
   }
 
   function renderSnippetsTab() {
+    if (dom.inlineSnippetsEnabledToggle) {
+      dom.inlineSnippetsEnabledToggle.checked = Boolean(snapshot.inline_snippet_expansion_enabled);
+    }
+    if (dom.inlineSnippetsExcludedInput && document.activeElement !== dom.inlineSnippetsExcludedInput) {
+      const excluded = Array.isArray(snapshot.inline_snippet_excluded_apps)
+        ? snapshot.inline_snippet_excluded_apps
+        : [];
+      dom.inlineSnippetsExcludedInput.value = excluded.join(", ");
+    }
     const snippets = Array.isArray(snapshot.snippets) ? snapshot.snippets : [];
     dom.snippetsCountBadge.textContent = String(snippets.length);
     dom.snippetsList.textContent = "";
@@ -3777,6 +3791,12 @@
         pinPill.textContent = t("首页置顶", "Pinned");
         top.appendChild(pinPill);
       }
+      if (snip.auto_expand) {
+        const autoPill = document.createElement("span");
+        autoPill.className = "badge badge-accent";
+        autoPill.textContent = t("自动展开", "Auto");
+        top.appendChild(autoPill);
+      }
 
       main.appendChild(top);
       const sub = document.createElement("div");
@@ -3796,6 +3816,14 @@
         postToHost({ type: "toggle_snippet_pin", id: snip.id });
       });
 
+      const autoBtn = document.createElement("button");
+      autoBtn.type = "button";
+      autoBtn.className = "btn btn-secondary btn-sm";
+      autoBtn.textContent = snip.auto_expand ? t("关闭自动", "Disable Auto") : t("自动展开", "Auto-Expand");
+      autoBtn.addEventListener("click", () => {
+        postToHost({ type: "toggle_snippet_auto_expand", id: snip.id });
+      });
+
       const editBtn = document.createElement("button");
       editBtn.type = "button";
       editBtn.className = "btn btn-secondary btn-sm";
@@ -3807,6 +3835,7 @@
         dom.snippetTitleInput.value = snip.title || "";
         dom.snippetContentInput.value = snip.content || "";
         dom.snippetPinCheck.checked = Boolean(snip.pinned_to_home);
+        if (dom.snippetAutoExpandCheck) dom.snippetAutoExpandCheck.checked = Boolean(snip.auto_expand);
         dom.snippetCancelBtn.hidden = false;
         updateSnippetPreview();
       });
@@ -3823,6 +3852,7 @@
       });
 
       btns.appendChild(pinBtn);
+      btns.appendChild(autoBtn);
       btns.appendChild(editBtn);
       btns.appendChild(delBtn);
       row.appendChild(btns);
@@ -5452,9 +5482,32 @@
         alias,
         content,
         pinned_to_home: dom.snippetPinCheck.checked,
+        auto_expand: Boolean(dom.snippetAutoExpandCheck && dom.snippetAutoExpandCheck.checked),
       });
       resetSnippetForm();
     });
+
+    if (dom.inlineSnippetsEnabledToggle) {
+      dom.inlineSnippetsEnabledToggle.addEventListener("change", () => {
+        postToHost({
+          type: "set_inline_snippet_expansion_enabled",
+          enabled: dom.inlineSnippetsEnabledToggle.checked,
+        });
+      });
+    }
+
+    if (dom.inlineSnippetsExcludedSaveBtn && dom.inlineSnippetsExcludedInput) {
+      dom.inlineSnippetsExcludedSaveBtn.addEventListener("click", () => {
+        const apps = dom.inlineSnippetsExcludedInput.value
+          .split(/[,\n]/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        postToHost({
+          type: "set_inline_snippet_excluded_apps",
+          apps,
+        });
+      });
+    }
 
     // Scripts
     dom.scriptsEnabledToggle.addEventListener("change", () => {

@@ -175,6 +175,7 @@ final class Launcher: ObservableObject {
     let definitionLookup: @Sendable (String) -> String?
     let shortcuts: ShortcutLibrary
     let snippets: SnippetLibrary
+    let inlineSnippetExpander: InlineSnippetExpander
     let keybindings: KeybindingStore
     private var shortcutChanges: AnyCancellable?
     private var keybindingChanges: AnyCancellable?
@@ -638,6 +639,8 @@ final class Launcher: ObservableObject {
                 : SnippetLibrary.defaultDirectory
         )
         self.snippets = SnippetLibrary(directory: resolvedSnippetsDirectory)
+        let inlineDefaults = defaults ?? UserDefaults(suiteName: "com.lumen.ephemeral.\(UUID().uuidString)") ?? .standard
+        self.inlineSnippetExpander = InlineSnippetExpander(defaults: inlineDefaults)
         builtInActions = LaunchCatalog.systemActions()
         let content = defaults?.stringArray(forKey: "contentRootPaths") ?? []
         let initialScope = IndexScope(roots: IndexScope.storedPaths("roots", in: defaults),
@@ -719,6 +722,7 @@ final class Launcher: ObservableObject {
                 self.reconcileSelection()
             }
         }.store(in: &storeChanges)
+        self.inlineSnippetExpander.attach(library: self.snippets)
         applicationOpens = LaunchDispatcher.didOpenApplication.sink { [weak self] action in
             guard let self, !self.closed, self.appActions.contains(action) else { return }
             self.frecency.noteOpened(action.id, query: self.query)

@@ -12,6 +12,7 @@ extern "C" {
 typedef struct LumenSessionHandle LumenSessionHandle;
 typedef struct LumenSemanticHandle LumenSemanticHandle;
 typedef struct LumenAgentHandle LumenAgentHandle;
+typedef struct LumenSnippetMatcherHandle LumenSnippetMatcherHandle;
 
 /* Open a read-only catalog. Paths must be nonempty NUL-terminated UTF-8. root_path may
  * be NULL; the saved catalog scope is authoritative, as with lumen serve.
@@ -125,10 +126,30 @@ char *lumen_preview_xlsx_json(const uint8_t *bytes, size_t len);
  * request_json: {"query":str,"rates"?:CurrencyRateSnapshot,"options"?:CalcOptions}. */
 char *lumen_domain_calc_json(const char *request_json);
 
-/* Expand snippet template variables ({{date}}, {{time}}, {{datetime}}, {{clipboard}})
- * in a single non-recursive UTF-8-bounded pass via lumen-domain::snippets.
- * request_json: {"template":str,"clipboard"?:str,"now"?:{"year":i32,"month":u32,"day":u32,"hour":u32,"minute":u32}}. */
+/* Expand snippet template variables ({{date}}, {{date+Nd}}, {{date-Nd}}, {{time}},
+ * {{datetime}}, {{clipboard}}, {{cursor}}, $|$) in a single non-recursive UTF-8-bounded
+ * pass via lumen-domain::snippets.
+ * request_json: {"template":str,"clipboard"?:str,"now"?:{"year":i32,"month":u32,"day":u32,"hour":u32,"minute":u32}}.
+ * Reply carries {"result":{"expanded":str,"cursor_left_arrows":usize,"has_variables":bool}} or {"error":str}. */
 char *lumen_domain_snippet_expand_json(const char *request_json);
+
+/* Stateful rolling keystroke buffer and boundary-aware snippet trigger matcher via
+ * lumen-domain::snippets::SnippetTriggerMatcher. Typed characters stay strictly in
+ * volatile memory and are never logged or persisted. */
+LumenSnippetMatcherHandle *lumen_snippet_matcher_new(uint64_t idle_timeout_ms);
+void lumen_snippet_matcher_free(LumenSnippetMatcherHandle *handle);
+void lumen_snippet_matcher_reset(LumenSnippetMatcherHandle *handle);
+/* triggers_json: [{"id":str,"alias":str}, ...] (opt-in auto_expand snippets). */
+bool lumen_snippet_matcher_set_triggers_json(
+    LumenSnippetMatcherHandle *handle,
+    const char *triggers_json
+);
+/* event_json: {"kind":"char"|"backspace"|"reset","text"?:str,"now_ms":u64}.
+ * Reply carries {"result":null|TriggerMatch} or {"error":str}. Free with lumen_string_free. */
+char *lumen_snippet_matcher_push_key_json(
+    LumenSnippetMatcherHandle *handle,
+    const char *event_json
+);
 
 /* Compute multi-display window placement, auto-tile geometry, or parse `win ...` commands
  * via lumen-domain::window_layout.

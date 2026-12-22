@@ -1758,6 +1758,8 @@ impl HostCore {
             explorer_quicklook_enabled: self.settings.explorer_quicklook_enabled,
             show_recent_files: self.settings.show_recent_files,
             snippets: self.snippets.all_views(),
+            inline_snippet_expansion_enabled: self.settings.inline_snippet_expansion_enabled,
+            inline_snippet_excluded_apps: self.settings.inline_snippet_excluded_apps.clone(),
             pending_snippet_prefill: self.pending_snippet_prefill.clone(),
             index_scope: self.engine.cached_scope_view(),
             content_scope_preview: self.content_scope_preview.clone(),

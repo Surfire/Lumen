@@ -8,6 +8,7 @@ struct MigratedSnippetPayload: Codable, Equatable {
     var keyword: String
     var content: String
     var pinned: Bool
+    var auto_expand: Bool?
 }
 
 struct MigratedQuicklinkPayload: Codable, Equatable {
@@ -61,7 +62,8 @@ enum LauncherMigration {
                 title: s.title,
                 keyword: s.alias,
                 content: s.content,
-                pinned: s.pinnedToHome
+                pinned: s.pinnedToHome,
+                auto_expand: s.autoExpand
             )
         }
         var quicklinks: [MigratedQuicklinkPayload] = []
@@ -105,15 +107,19 @@ enum LauncherMigration {
         var report = MigrationApplyReport()
 
         for snip in bundle.snippets {
-            let aliasCandidate = snip.keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let trimmedKeyword = snip.keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+            let aliasCandidate = trimmedKeyword.isEmpty
                 ? String(snip.title.lowercased().filter { $0.isASCII && ($0.isLetter || $0.isNumber) }.prefix(16))
-                : snip.keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+                : trimmedKeyword
             let finalAlias = aliasCandidate.isEmpty ? "snip\(abs(snip.content.hashValue) % 10000)" : aliasCandidate
+            let normalizedContent = snip.content.replacingOccurrences(of: "$|$", with: "{{cursor}}")
+            let autoExpand = snip.auto_expand ?? false
             switch model.snippets.save(
                 alias: finalAlias,
                 title: snip.title,
-                content: snip.content,
-                pinnedToHome: snip.pinned
+                content: normalizedContent,
+                pinnedToHome: snip.pinned,
+                autoExpand: autoExpand
             ) {
             case .saved:
                 report.snippets += 1

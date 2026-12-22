@@ -27,6 +27,7 @@ pub struct MigratedSnippet {
     pub keyword: String,
     pub content: String,
     pub pinned: bool,
+    pub auto_expand: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,19 +192,22 @@ pub fn normalize_snippet_placeholders(raw: &str) -> String {
         ("{datetime}", "{{datetime}}"),
         ("{clipboard}", "{{clipboard}}"),
         ("{cursor}", ""),
+        ("$|$", "{{cursor}}"),
     ] {
         // Avoid doubling `{{date}}` into `{{{date}}}` by temporarily shielding double braces.
         let shielded = out
             .replace("{{date}}", "\x01DATE\x01")
             .replace("{{time}}", "\x01TIME\x01")
             .replace("{{datetime}}", "\x01DATETIME\x01")
-            .replace("{{clipboard}}", "\x01CLIPBOARD\x01");
+            .replace("{{clipboard}}", "\x01CLIPBOARD\x01")
+            .replace("{{cursor}}", "\x01CURSOR\x01");
         out = shielded
             .replace(needle, replacement)
             .replace("\x01DATE\x01", "{{date}}")
             .replace("\x01TIME\x01", "{{time}}")
             .replace("\x01DATETIME\x01", "{{datetime}}")
-            .replace("\x01CLIPBOARD\x01", "{{clipboard}}");
+            .replace("\x01CLIPBOARD\x01", "{{clipboard}}")
+            .replace("\x01CURSOR\x01", "{{cursor}}");
     }
     out
 }
@@ -466,6 +470,8 @@ struct AlfredSnippetBody {
     keyword: String,
     #[serde(default)]
     snippet: String,
+    #[serde(default)]
+    dontautoexpand: bool,
 }
 
 fn parse_alfred_snippet_json(raw: &str) -> Option<MigratedSnippet> {
@@ -485,11 +491,14 @@ fn parse_alfred_snippet_json(raw: &str) -> Option<MigratedSnippet> {
     } else {
         body.name.trim().to_string()
     };
+    let keyword = body.keyword.trim().to_string();
+    let auto_expand = !keyword.is_empty() && !body.dontautoexpand;
     Some(MigratedSnippet {
         title,
-        keyword: body.keyword.trim().to_string(),
+        keyword,
         content,
         pinned: false,
+        auto_expand,
     })
 }
 
@@ -628,6 +637,10 @@ pub fn import_json_text(raw: &str) -> Result<LumenConfigBundle> {
                     .unwrap_or("")
                     .trim()
                     .to_string();
+                let auto_expand = obj
+                    .get("auto_expand")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(!keyword.is_empty());
                 bundle.snippets.push(MigratedSnippet {
                     title: if name.is_empty() {
                         content
@@ -642,6 +655,7 @@ pub fn import_json_text(raw: &str) -> Result<LumenConfigBundle> {
                     keyword,
                     content,
                     pinned: false,
+                    auto_expand,
                 });
             } else if let Some(link) = obj
                 .get("link")

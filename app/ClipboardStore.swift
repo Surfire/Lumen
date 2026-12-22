@@ -5,82 +5,95 @@ import ImageIO
 import SQLite3
 import UniformTypeIdentifiers
 
+struct ExpandedTemplate: Equatable, Sendable {
+    let text: String
+    let cursorLeftArrows: Int
+}
+
 enum ClipboardTemplateExpander: Sendable {
     static let maximumClipboardBytes = 16 * 1024
-    private static let tokens = ["{{date}}", "{{time}}", "{{datetime}}", "{{clipboard}}"]
-    private static let posixLocale = Locale(identifier: "en_US_POSIX")
     private static let gregorianCalendar = Calendar(identifier: .gregorian)
 
+    private struct LocalDateTimePayload: Encodable {
+        let year: Int32
+        let month: UInt32
+        let day: UInt32
+        let hour: UInt32
+        let minute: UInt32
+    }
+
+    private struct ExpandRequestPayload: Encodable {
+        let template: String
+        let clipboard: String?
+        let now: LocalDateTimePayload
+    }
+
+    private struct ExpandResultPayload: Decodable {
+        let expanded: String
+        let cursor_left_arrows: Int
+        let has_variables: Bool
+    }
+
+    private struct ExpandResponseEnvelope: Decodable {
+        let result: ExpandResultPayload?
+    }
+
+    private static func callRustExpander(
+        _ template: String,
+        clipboardText: String?,
+        now: Date,
+        timeZone: TimeZone
+    ) -> ExpandResultPayload? {
+        var calendar = gregorianCalendar
+        calendar.timeZone = timeZone
+        let comps = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: now)
+        let req = ExpandRequestPayload(
+            template: template,
+            clipboard: clipboardText,
+            now: LocalDateTimePayload(
+                year: Int32(comps.year ?? 1970),
+                month: UInt32(max(1, comps.month ?? 1)),
+                day: UInt32(max(1, comps.day ?? 1)),
+                hour: UInt32(max(0, comps.hour ?? 0)),
+                minute: UInt32(max(0, comps.minute ?? 0))
+            )
+        )
+        guard let encoded = try? JSONEncoder().encode(req),
+              let jsonStr = String(data: encoded, encoding: .utf8) else {
+            return nil
+        }
+        let rawPtr: UnsafeMutablePointer<CChar>? = jsonStr.withCString { cstr in
+            lumen_domain_snippet_expand_json(cstr)
+        }
+        guard let rawPtr else { return nil }
+        defer { lumen_string_free(rawPtr) }
+        let replyData = Data(String(cString: rawPtr).utf8)
+        return try? JSONDecoder().decode(ExpandResponseEnvelope.self, from: replyData).result
+    }
+
     static func containsVariables(_ text: String) -> Bool {
-        guard text.contains("{{") else { return false }
-        return tokens.contains { text.contains($0) }
+        guard text.contains("{{") || text.contains("$|$") else { return false }
+        return callRustExpander(text, clipboardText: nil, now: .now, timeZone: .current)?.has_variables ?? false
+    }
+
+    static func expandWithCursor(
+        _ template: String,
+        clipboardText: String? = nil,
+        now: Date = .now,
+        timeZone: TimeZone = .current
+    ) -> ExpandedTemplate {
+        guard template.contains("{{") || template.contains("$|$") else {
+            return ExpandedTemplate(text: template, cursorLeftArrows: 0)
+        }
+        guard let result = callRustExpander(template, clipboardText: clipboardText, now: now, timeZone: timeZone) else {
+            return ExpandedTemplate(text: template, cursorLeftArrows: 0)
+        }
+        return ExpandedTemplate(text: result.expanded, cursorLeftArrows: max(0, result.cursor_left_arrows))
     }
 
     static func expand(_ template: String, clipboardText: String? = nil, now: Date = .now,
                        timeZone: TimeZone = .current) -> String {
-        guard template.contains("{{") else { return template }
-        var output = ""
-        output.reserveCapacity(template.count)
-
-        var dateValue: String?
-        var timeValue: String?
-        var dateTimeValue: String?
-        var clipboardValue: String?
-
-        func formatted(_ format: String) -> String {
-            let formatter = DateFormatter()
-            formatter.calendar = gregorianCalendar
-            formatter.locale = posixLocale
-            formatter.timeZone = timeZone
-            formatter.dateFormat = format
-            return formatter.string(from: now)
-        }
-
-        var index = template.startIndex
-        while index < template.endIndex {
-            if template[index] == "{", template[index...].hasPrefix("{{") {
-                let slice = template[index...]
-                if slice.hasPrefix("{{date}}") {
-                    let value = dateValue ?? formatted("yyyy-MM-dd")
-                    dateValue = value
-                    output.append(value)
-                    index = template.index(index, offsetBy: "{{date}}".count)
-                    continue
-                }
-                if slice.hasPrefix("{{time}}") {
-                    let value = timeValue ?? formatted("HH:mm")
-                    timeValue = value
-                    output.append(value)
-                    index = template.index(index, offsetBy: "{{time}}".count)
-                    continue
-                }
-                if slice.hasPrefix("{{datetime}}") {
-                    let value = dateTimeValue ?? formatted("yyyy-MM-dd HH:mm")
-                    dateTimeValue = value
-                    output.append(value)
-                    index = template.index(index, offsetBy: "{{datetime}}".count)
-                    continue
-                }
-                if slice.hasPrefix("{{clipboard}}") {
-                    let value = clipboardValue ?? Self.cappedUTF8(clipboardText ?? "", maxBytes: maximumClipboardBytes)
-                    clipboardValue = value
-                    output.append(value)
-                    index = template.index(index, offsetBy: "{{clipboard}}".count)
-                    continue
-                }
-            }
-            output.append(template[index])
-            index = template.index(after: index)
-        }
-        return output
-    }
-
-    private static func cappedUTF8(_ value: String, maxBytes: Int) -> String {
-        let utf8 = value.utf8
-        guard utf8.count > maxBytes else { return value }
-        var end = utf8.index(utf8.startIndex, offsetBy: maxBytes, limitedBy: utf8.endIndex) ?? utf8.endIndex
-        while end != utf8.endIndex, utf8[end] & 0xc0 == 0x80 { utf8.formIndex(before: &end) }
-        return String(decoding: utf8[..<end], as: UTF8.self)
+        expandWithCursor(template, clipboardText: clipboardText, now: now, timeZone: timeZone).text
     }
 }
 

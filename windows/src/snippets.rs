@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use lumen_domain::snippets::{
-    MAX_SNIPPET_CONTENT_BYTES, MAX_TEMPLATE_CLIPBOARD_BYTES, RESERVED_VERBS,
-    contains_template_variables, normalize_alias,
+    ExpandedTemplate, MAX_SNIPPET_CONTENT_BYTES, MAX_TEMPLATE_CLIPBOARD_BYTES, RESERVED_VERBS,
+    TriggerRule, contains_template_variables, normalize_alias,
 };
 
 static SNIPPET_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -40,9 +40,38 @@ pub fn expand_template(
     )
 }
 
+/// Expands template tokens and returns expanded text plus left-arrow caret offset for
+/// `{{cursor}}` / `$|$`.
+pub fn expand_template_with_cursor(
+    template: &str,
+    clipboard_text: Option<&str>,
+    now_local: (i32, u32, u32, u32, u32),
+) -> ExpandedTemplate {
+    let (year, month, day, hour, minute) = now_local;
+    lumen_domain::snippets::expand_template_with_cursor(
+        template,
+        clipboard_text,
+        LocalDateTime {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+        },
+    )
+}
+
 /// Expands `template` using the current OS local wall-clock time.
 pub fn expand_template_now(template: &str, clipboard_text: Option<&str>) -> String {
     expand_template(template, clipboard_text, current_local_ymdh_m())
+}
+
+/// Expands `template` with cursor metadata using the current OS local wall-clock time.
+pub fn expand_template_now_with_cursor(
+    template: &str,
+    clipboard_text: Option<&str>,
+) -> ExpandedTemplate {
+    expand_template_with_cursor(template, clipboard_text, current_local_ymdh_m())
 }
 
 #[cfg(windows)]
@@ -143,6 +172,8 @@ pub struct SavedSnippet {
     pub content: String,
     #[serde(default)]
     pub pinned_to_home: bool,
+    #[serde(default, alias = "autoExpand")]
+    pub auto_expand: bool,
     #[serde(default)]
     pub created_at: u64,
     #[serde(default)]
@@ -178,6 +209,7 @@ impl SavedSnippet {
             alias: self.alias.clone(),
             content: self.content.clone(),
             pinned_to_home: self.pinned_to_home,
+            auto_expand: self.auto_expand,
             updated_at: self.updated_at,
         }
     }
@@ -263,6 +295,32 @@ impl SnippetLibrary {
         content: &str,
         pinned_to_home: bool,
     ) -> Result<SnippetItemView> {
+        let existing_auto_expand = id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|target| self.snippets.iter().find(|s| s.id == target))
+            .map(|s| s.auto_expand)
+            .unwrap_or(false);
+        self.upsert_with_auto_expand(
+            id,
+            title,
+            alias,
+            content,
+            pinned_to_home,
+            existing_auto_expand,
+        )
+    }
+
+    /// Creates or updates a snippet with an explicit `auto_expand` flag.
+    pub fn upsert_with_auto_expand(
+        &mut self,
+        id: Option<&str>,
+        title: &str,
+        alias: &str,
+        content: &str,
+        pinned_to_home: bool,
+        auto_expand: bool,
+    ) -> Result<SnippetItemView> {
         let bounded_content = bounded_non_empty_text(content, MAX_SNIPPET_CONTENT_BYTES)
             .context("snippet content cannot be empty")?;
 
@@ -297,6 +355,7 @@ impl SnippetLibrary {
             existing.alias = normalized_alias;
             existing.content = bounded_content;
             existing.pinned_to_home = pinned_to_home;
+            existing.auto_expand = auto_expand;
             existing.updated_at = now;
             existing.clone()
         } else {
@@ -306,6 +365,7 @@ impl SnippetLibrary {
                 alias: normalized_alias,
                 content: bounded_content,
                 pinned_to_home,
+                auto_expand,
                 created_at: now,
                 updated_at: now,
                 last_used_at: None,
@@ -343,6 +403,32 @@ impl SnippetLibrary {
         Self::save_snippets_to(&self.path, &next)?;
         self.snippets = next;
         Ok(Some(new_state))
+    }
+
+    /// Toggles `auto_expand` on `id` and persists the change atomically.
+    pub fn toggle_auto_expand(&mut self, id: &str) -> Result<Option<bool>> {
+        let Some(idx) = self.snippets.iter().position(|s| s.id == id) else {
+            return Ok(None);
+        };
+        let mut next = self.snippets.clone();
+        next[idx].auto_expand = !next[idx].auto_expand;
+        next[idx].updated_at = current_unix_secs();
+        let new_state = next[idx].auto_expand;
+        Self::save_snippets_to(&self.path, &next)?;
+        self.snippets = next;
+        Ok(Some(new_state))
+    }
+
+    /// Returns trigger rules for all snippets that have `auto_expand == true`.
+    pub fn auto_expand_triggers(&self) -> Vec<TriggerRule> {
+        self.snippets
+            .iter()
+            .filter(|s| s.auto_expand)
+            .map(|s| TriggerRule {
+                id: s.id.clone(),
+                alias: s.alias.clone(),
+            })
+            .collect()
     }
 
     /// Records `last_used_at` for `id` and persists best-effort without throwing on

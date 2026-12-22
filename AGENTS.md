@@ -48,7 +48,26 @@ Before implementing any new feature, new setting/command, data-model change, or 
 
 ## Verification Gates
 
-Run all relevant checks before reporting `worker_done` or opening a PR:
+Run all relevant checks before reporting `worker_done` or opening a PR.
+
+### Local Git Hooks (One-Time Setup)
+
+Enable the tracked `.githooks/pre-commit` hook once per clone so formatting, Clippy, and script syntax checks run automatically on staged changes:
+
+```sh
+scripts/install-hooks.sh
+```
+
+### Preflight Scripts & Release Readiness
+
+```sh
+for f in .githooks/pre-commit scripts/install-hooks.sh scripts/build-app.sh scripts/build-swift-core.sh scripts/package-release.sh scripts/run-swift-properties.sh scripts/sync-wiki.sh; do
+  sh -n "$f"
+done
+python3 -B -m py_compile scripts/*.py
+python3 -B -m unittest discover -s scripts -p 'test_*.py' -v
+python3 -B scripts/check-release-readiness.py
+```
 
 ### Shared Core & macOS (`crates/` + `src/` + `app/`)
 

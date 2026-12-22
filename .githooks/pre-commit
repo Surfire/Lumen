@@ -1,0 +1,135 @@
+#!/bin/sh
+set -eu
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+STAGED_FILES="$(git diff --cached --name-only --diff-filter=ACMR)"
+if [ -z "$STAGED_FILES" ]; then
+  exit 0
+fi
+
+OS_NAME="$(uname -s 2>/dev/null || printf 'unknown')"
+IS_WINDOWS=0
+case "$OS_NAME" in
+  MINGW*|MSYS*|CYGWIN*|Windows_NT)
+    IS_WINDOWS=1
+    ;;
+esac
+
+PYTHON_BIN=""
+if command -v python3 >/dev/null 2>&1; then
+  PYTHON_BIN="python3"
+elif command -v python >/dev/null 2>&1; then
+  PYTHON_BIN="python"
+fi
+
+run_check() {
+  printf '[pre-commit] %s\n' "$*"
+  if ! "$@"; then
+    printf '[pre-commit] FAILED: %s\n' "$*" >&2
+    exit 1
+  fi
+}
+
+RUN_ROOT_RUST=0
+RUN_WIN_RUST=0
+RUN_WIN_UI=0
+RUN_PY_SCRIPTS=0
+RUN_I18N=0
+STAGED_SH=""
+
+while IFS= read -r path; do
+  [ -n "$path" ] || continue
+  case "$path" in
+    Cargo.toml|Cargo.lock|build.rs|src/*|crates/*)
+      RUN_ROOT_RUST=1
+      ;;
+  esac
+  case "$path" in
+    windows/Cargo.toml|windows/Cargo.lock|windows/build.rs|windows/src/*|windows/*.rs)
+      RUN_WIN_RUST=1
+      ;;
+  esac
+  case "$path" in
+    windows/ui/*)
+      RUN_WIN_UI=1
+      ;;
+  esac
+  case "$path" in
+    .githooks/*|scripts/*.sh)
+      if [ -f "$path" ]; then
+        STAGED_SH="${STAGED_SH}${STAGED_SH:+
+}${path}"
+      fi
+      ;;
+  esac
+  case "$path" in
+    scripts/*.py)
+      RUN_PY_SCRIPTS=1
+      ;;
+  esac
+  case "$path" in
+    scripts/check-i18n.py|locales/*|windows/ui/*)
+      RUN_I18N=1
+      ;;
+  esac
+done <<EOF
+$STAGED_FILES
+EOF
+
+if [ -n "$STAGED_SH" ]; then
+  while IFS= read -r sh_file; do
+    [ -n "$sh_file" ] || continue
+    run_check sh -n "$sh_file"
+  done <<EOF
+$STAGED_SH
+EOF
+fi
+
+if [ "$RUN_PY_SCRIPTS" -eq 1 ]; then
+  if [ -n "$PYTHON_BIN" ]; then
+    run_check "$PYTHON_BIN" -B -m py_compile scripts/*.py
+    run_check "$PYTHON_BIN" -B -m unittest discover -s scripts -p 'test_*.py' -v
+  else
+    printf '[pre-commit] Skipping Python script checks: python3 not found in PATH\n' >&2
+  fi
+fi
+
+if [ "$RUN_I18N" -eq 1 ] && [ -f scripts/check-i18n.py ]; then
+  if [ -n "$PYTHON_BIN" ]; then
+    run_check "$PYTHON_BIN" -B scripts/check-i18n.py
+  else
+    printf '[pre-commit] Skipping i18n check: python3 not found in PATH\n' >&2
+  fi
+fi
+
+if [ "$RUN_WIN_UI" -eq 1 ]; then
+  if command -v node >/dev/null 2>&1; then
+    run_check node --test windows/ui/tests/*.test.mjs
+  else
+    printf '[pre-commit] Skipping Windows UI tests: node not found in PATH\n' >&2
+  fi
+fi
+
+if [ "$RUN_ROOT_RUST" -eq 1 ]; then
+  if command -v cargo >/dev/null 2>&1; then
+    run_check cargo fmt --all --check
+    run_check cargo clippy --workspace --locked --all-targets -- -D warnings
+  else
+    printf '[pre-commit] Skipping root Rust checks: cargo not found in PATH\n' >&2
+  fi
+fi
+
+if [ "$RUN_WIN_RUST" -eq 1 ]; then
+  if command -v cargo >/dev/null 2>&1; then
+    run_check cargo fmt --manifest-path windows/Cargo.toml --check
+    if [ "$IS_WINDOWS" -eq 1 ]; then
+      run_check cargo clippy --manifest-path windows/Cargo.toml --locked --all-targets -- -D warnings
+    else
+      printf '[pre-commit] Skipping Windows clippy on non-Windows host (%s); run on Windows or in CI.\n' "$OS_NAME"
+    fi
+  else
+    printf '[pre-commit] Skipping Windows Rust checks: cargo not found in PATH\n' >&2
+  fi
+fi

@@ -491,10 +491,7 @@ impl HostCore {
                     self.clipboard.get_text(&id).unwrap_or_default().to_string()
                 };
                 if resolved.is_empty() {
-                    return vec![toast_error(self.t(
-                        "该剪贴板条目没有可粘贴的内容",
-                        "Clipboard entry has no text to paste",
-                    ))];
+                    return vec![toast_error(self.t("toast.clipboard_no_text_paste"))];
                 }
                 self.mark_clipboard_consumed_or_stripped();
                 let target_hwnd = self.last_foreground_hwnd;
@@ -1667,7 +1664,7 @@ impl HostCore {
 
     pub(super) fn activate_snippet_by_id(&mut self, id: &str) -> Vec<HostEffect> {
         let Some(snippet) = self.snippets.get(id).cloned() else {
-            return vec![toast_error(self.t("未找到该短语", "Snippet not found"))];
+            return vec![toast_error(self.t("window.snippet_not_found_703e19"))];
         };
         let safe_clip = read_safe_clipboard_for_snippet();
         let expanded = expand_template_now(&snippet.content, safe_clip.as_deref());
@@ -1802,7 +1799,7 @@ impl HostCore {
             "paste" => {
                 let Some(target_id) = id else {
                     return vec![toast_error(
-                        self.t("缺少剪贴板条目 ID", "Missing clipboard item ID"),
+                        self.t("window.missing_clipboard_item_id_94c587"),
                     )];
                 };
                 if let Some(item) = self
@@ -1828,7 +1825,7 @@ impl HostCore {
                 }
                 let Some(text) = self.clipboard.get_text(&target_id).map(str::to_string) else {
                     return vec![toast_error(
-                        self.t("该剪贴板条目已不存在", "Clipboard entry no longer exists"),
+                        self.t("window.clipboard_entry_no_longer_exists_caefb2"),
                     )];
                 };
                 self.mark_clipboard_consumed_or_stripped();
@@ -1849,12 +1846,10 @@ impl HostCore {
             "copy" => {
                 let Some(target_id) = id else {
                     return vec![toast_error(
-                        self.t("缺少剪贴板条目 ID", "Missing clipboard item ID"),
+                        self.t("window.missing_clipboard_item_id_94c587"),
                     )];
                 };
-                let toast_msg = self
-                    .t("已复制到剪贴板", "Copied clipboard entry")
-                    .to_string();
+                let toast_msg = self.t("window.copied_clipboard_entry_df96c4").to_string();
                 if let Some(item) = self
                     .clipboard
                     .get_item(&target_id)
@@ -1869,7 +1864,7 @@ impl HostCore {
                 }
                 let Some(text) = self.clipboard.get_text(&target_id).map(str::to_string) else {
                     return vec![toast_error(
-                        self.t("该剪贴板条目已不存在", "Clipboard entry no longer exists"),
+                        self.t("window.clipboard_entry_no_longer_exists_caefb2"),
                     )];
                 };
                 self.mark_clipboard_consumed_or_stripped();
@@ -1881,7 +1876,7 @@ impl HostCore {
             "pin" | "unpin" | "toggle_pin" => {
                 let Some(target_id) = id else {
                     return vec![toast_error(
-                        self.t("缺少剪贴板条目 ID", "Missing clipboard item ID"),
+                        self.t("window.missing_clipboard_item_id_94c587"),
                     )];
                 };
                 let found = if action == "toggle_pin" {
@@ -1898,7 +1893,7 @@ impl HostCore {
                 };
                 if !found {
                     return vec![toast_error(
-                        self.t("未找到该剪贴板条目", "Clipboard entry not found"),
+                        self.t("window.clipboard_entry_not_found_018874"),
                     )];
                 }
                 if let Err(err) = self.save_clipboard_and_flush() {
@@ -1914,7 +1909,7 @@ impl HostCore {
             "delete" => {
                 let Some(target_id) = id else {
                     return vec![toast_error(
-                        self.t("缺少剪贴板条目 ID", "Missing clipboard item ID"),
+                        self.t("window.missing_clipboard_item_id_94c587"),
                     )];
                 };
                 if !self.clipboard.delete(&target_id) {
@@ -1942,7 +1937,7 @@ impl HostCore {
                 vec![
                     self.state_update_effect(),
                     self.settings_snapshot_effect(),
-                    toast_info(self.t("已清空剪贴板历史", "Cleared clipboard history")),
+                    toast_info(self.t("window.cleared_clipboard_history_6e3e41")),
                 ]
             }
             "clear" | "clear_unpinned" => {
@@ -1958,10 +1953,7 @@ impl HostCore {
                 vec![
                     self.state_update_effect(),
                     self.settings_snapshot_effect(),
-                    toast_info(self.t(
-                        "已清空未置顶的剪贴板条目",
-                        "Cleared unpinned clipboard entries",
-                    )),
+                    toast_info(self.t("toast.clipboard_cleared_unpinned")),
                 ]
             }
             other => vec![toast_error(if self.is_zh() {
@@ -1989,20 +1981,17 @@ impl HostCore {
                 vec![
                     self.state_update_effect(),
                     self.settings_snapshot_effect(),
-                    toast_info(self.t("已保存剪贴板修改", "Saved clipboard edit")),
+                    toast_info(self.t("clipboard.saved_edit")),
                 ]
             }
             Ok(None) => vec![toast_error(
-                self.t("未找到该剪贴板条目", "Clipboard entry not found"),
+                self.t("window.clipboard_entry_not_found_018874"),
             )],
             Err(reason) => {
                 let msg = if reason.contains("only text") {
-                    self.t(
-                        "仅文本类型的剪贴板条目支持编辑",
-                        "Only text clipboard items can be edited",
-                    )
+                    self.t("toast.clipboard_only_text_editable")
                 } else {
-                    self.t("剪贴板文本不能为空", "Clipboard text cannot be empty")
+                    self.t("clipboard.text_cannot_be_empty")
                 };
                 vec![toast_error(msg)]
             }
@@ -2016,10 +2005,7 @@ impl HostCore {
         copy_after: bool,
     ) -> Vec<HostEffect> {
         let Some(merged) = self.clipboard.merge_texts(ids, separator) else {
-            return vec![toast_error(self.t(
-                "请至少选择 2 条文本剪贴板记录进行合并",
-                "Select at least 2 text clipboard entries to merge",
-            ))];
+            return vec![toast_error(self.t("toast.clipboard_merge_min_two"))];
         };
         if let Err(err) = self.save_clipboard_and_flush() {
             return vec![toast_error(if self.is_zh() {
@@ -2037,15 +2023,10 @@ impl HostCore {
             self.mark_clipboard_consumed_or_stripped();
             effects.push(HostEffect::CopyText {
                 text: merged.text.unwrap_or_default(),
-                toast_message: Some(
-                    self.t("已合并并复制到剪贴板", "Merged and copied to clipboard")
-                        .to_string(),
-                ),
+                toast_message: Some(self.t("clipboard.merged_and_copied").to_string()),
             });
         } else {
-            effects.push(toast_info(
-                self.t("已合并剪贴板条目", "Merged clipboard entries"),
-            ));
+            effects.push(toast_info(self.t("clipboard.merged_entries")));
         }
         effects
     }
@@ -2084,7 +2065,7 @@ impl HostCore {
                     vec![
                         self.state_update_effect(),
                         self.settings_snapshot_effect(),
-                        toast_info(self.t("已移除卷索引", "Removed volume index")),
+                        toast_info(self.t("window.removed_volume_index_b4d1b8")),
                     ]
                 }
                 Err(err) => vec![toast_error(err.to_string())],
@@ -2110,10 +2091,7 @@ impl HostCore {
         set_active: bool,
     ) -> Vec<HostEffect> {
         if name.trim().is_empty() || base_url.trim().is_empty() {
-            return vec![toast_error(self.t(
-                "请填写服务商名称和 API Base URL",
-                "Provider name and API base URL are required",
-            ))];
+            return vec![toast_error(self.t("toast.provider_name_url_required"))];
         }
         let policy = lumen::LocalHttpPolicy::from_allow_lan(self.settings.allow_lan_http);
         if let Err(err) = validate_endpoint_syntax_with_policy(&base_url, policy) {
@@ -2164,9 +2142,7 @@ impl HostCore {
             .find(|p| p.id == id)
             .cloned()
         else {
-            return vec![toast_error(
-                self.t("未找到该 AI 服务商", "AI provider not found"),
-            )];
+            return vec![toast_error(self.t("window.ai_provider_not_found_83c014"))];
         };
         let api_key = match self
             .secrets
@@ -2262,7 +2238,7 @@ impl HostCore {
             ];
         } else {
             return vec![toast_error(
-                self.t("请先输入或选中文本", "Enter or select text first"),
+                self.t("window.enter_or_select_text_first_68ae94"),
             )];
         };
 
@@ -2294,13 +2270,7 @@ impl HostCore {
                     source_text: resolved_text,
                     target_lang: resolved_lang,
                     output: String::new(),
-                    error: Some(
-                        self.t(
-                            "尚未配置 AI 服务商，请前往「设置 -> AI 与模型」添加。",
-                            "No AI provider configured. Open Settings -> AI to add one.",
-                        )
-                        .to_string(),
-                    ),
+                    error: Some(self.t("toast.no_ai_provider_configured").to_string()),
                     provider_name: None,
                     model: None,
                     can_replace: false,
@@ -2442,9 +2412,7 @@ impl HostCore {
                 self.mark_clipboard_consumed_or_stripped();
                 vec![HostEffect::CopyText {
                     text,
-                    toast_message: Some(
-                        self.t("已复制到剪贴板", "Copied to clipboard").to_string(),
-                    ),
+                    toast_message: Some(self.t("window.copied_to_clipboard_0e7383").to_string()),
                 }]
             }
             other => vec![toast_error(if self.is_zh() {
@@ -2457,7 +2425,7 @@ impl HostCore {
 
     pub(super) fn handle_run_script(&mut self, id: &str) -> Vec<HostEffect> {
         let Some(entry) = self.scripts.entries().iter().find(|e| e.id == id).cloned() else {
-            return vec![toast_error(self.t("未找到该脚本", "Script not found"))];
+            return vec![toast_error(self.t("window.script_not_found_69c337"))];
         };
         let argument = if let Some(placeholder) = entry.argument.clone() {
             match extract_script_argument(&self.query, &entry) {
@@ -2488,7 +2456,7 @@ impl HostCore {
     ) -> Vec<HostEffect> {
         self.script_arg_prompt_open = false;
         let Some(entry) = self.scripts.entries().iter().find(|e| e.id == id).cloned() else {
-            return vec![toast_error(self.t("未找到该脚本", "Script not found"))];
+            return vec![toast_error(self.t("window.script_not_found_69c337"))];
         };
         let resolved_arg = (!argument.trim().is_empty()).then_some(argument);
         self.dispatch_script_execution(entry, resolved_arg)
@@ -2568,17 +2536,9 @@ impl HostCore {
                 if !was_enabled {
                     effects.extend(self.persist_settings());
                 }
-                self.gemma_status_msg = Some(
-                    self.t(
-                        "模型下载与校验完成，已自动启用并开始建立索引…",
-                        "Models verified and enabled automatically. Starting indexing...",
-                    )
-                    .to_string(),
-                );
-                effects.push(toast_info(self.t(
-                    "EmbeddingGemma 2 已自动配置并启用",
-                    "EmbeddingGemma 2 configured and enabled automatically",
-                )));
+                self.gemma_status_msg =
+                    Some(self.t("toast.gemma_verified_starting_index").to_string());
+                effects.push(toast_info(self.t("toast.gemma_auto_configured")));
                 if !self.gemma_indexing {
                     self.gemma_indexing = true;
                     effects.push(HostEffect::TriggerGemmaIndex);
@@ -2586,11 +2546,8 @@ impl HostCore {
             }
             Err(_) if cancelled => {
                 self.gemma_status_msg =
-                    Some(self.t("下载已取消", "Download cancelled").to_string());
-                effects.push(toast_info(self.t(
-                    "已取消 EmbeddingGemma 2 下载",
-                    "Cancelled EmbeddingGemma 2 download",
-                )));
+                    Some(self.t("window.download_cancelled_ba5475").to_string());
+                effects.push(toast_info(self.t("toast.gemma_download_cancelled")));
             }
             Err(err) => {
                 self.record_diagnostic("ERROR", "gemma-assets", format!("download failed: {err}"));
@@ -2736,13 +2693,7 @@ impl HostCore {
 
     /// Transitions state for a selected offline Gemma asset path and emits the background import effect.
     pub fn begin_offline_gemma_import(&mut self, src_path: PathBuf) -> Vec<HostEffect> {
-        self.gemma_status_msg = Some(
-            self.t(
-                "正在校验并导入本地 Gemma 文件…",
-                "Verifying and importing local Gemma asset...",
-            )
-            .to_string(),
-        );
+        self.gemma_status_msg = Some(self.t("toast.gemma_importing_local").to_string());
         vec![
             self.settings_snapshot_effect(),
             HostEffect::ImportOfflineGemmaFile {
@@ -2763,14 +2714,11 @@ impl HostCore {
             Ok(kind) => {
                 let kind_label = match kind {
                     OfflineGemmaImportKind::Model => {
-                        self.t("EmbeddingGemma 2 文本模型", "EmbeddingGemma 2 text model")
+                        self.t("window.embeddinggemma_2_text_model_a69792")
                     }
-                    OfflineGemmaImportKind::Projector => self.t(
-                        "EmbeddingGemma 2 图像投影模型",
-                        "EmbeddingGemma 2 image projector",
-                    ),
+                    OfflineGemmaImportKind::Projector => self.t("gemma.image_projector_name"),
                     OfflineGemmaImportKind::RuntimeArchive => {
-                        self.t("llama.cpp 运行时组件", "llama.cpp runtime")
+                        self.t("window.llama_cpp_runtime_1abdee")
                     }
                 };
                 let msg = if self.is_zh() {
@@ -2913,10 +2861,7 @@ impl HostCore {
                 self.update_status.error = None;
                 vec![
                     self.settings_snapshot_effect(),
-                    toast_info(self.t(
-                        "已下载并校验更新安装包，可立即安装",
-                        "Verified update installer is ready to install",
-                    )),
+                    toast_info(self.t("toast.update_verified_ready")),
                 ]
             }
             Err(err) => {

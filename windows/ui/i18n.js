@@ -3,7 +3,7 @@
   "use strict";
 
   const SUPPORTED = ["en", "zh-Hans", "zh-Hant", "ja", "ko", "fr", "de", "es"];
-  const catalogCache = new Map(); // locale -> { byKey, byEn }
+  const catalogCache = new Map(); // locale -> { byKey }
   const pendingScripts = new Map(); // locale -> Promise<object>
   let enByKey =
     (window.__LUMEN_LOCALES__ && window.__LUMEN_LOCALES__.en) || null;
@@ -76,33 +76,25 @@
         byKey = loaded;
       }
     }
-    const byEn = Object.create(null);
-    if (locale !== "en" && enByKey && byKey) {
-      for (const key of Object.keys(enByKey)) {
-        const enVal = enByKey[key];
-        const locVal = byKey[key];
-        if (typeof enVal === "string" && typeof locVal === "string" && locVal.length > 0) {
-          byEn[enVal] = locVal;
-        }
-      }
-    }
-    const entry = { byKey: byKey || {}, byEn };
+    const entry = { byKey: byKey || {} };
     catalogCache.set(locale, entry);
     return entry;
   }
 
-  function t(zhText, enText) {
-    if (activeLocale === "zh-Hans") return zhText;
-    if (activeLocale === "en") return enText;
-    const cat = catalogCache.get(activeLocale);
-    if (cat && cat.byEn && typeof cat.byEn[enText] === "string") {
-      return cat.byEn[enText];
+  function getCatalogSync(locale) {
+    let cat = catalogCache.get(locale);
+    if (!cat && window.__LUMEN_LOCALES__ && window.__LUMEN_LOCALES__[locale]) {
+      cat = { byKey: window.__LUMEN_LOCALES__[locale] };
+      catalogCache.set(locale, cat);
     }
-    return enText;
+    if (!enByKey && window.__LUMEN_LOCALES__ && window.__LUMEN_LOCALES__.en) {
+      enByKey = window.__LUMEN_LOCALES__.en;
+    }
+    return cat;
   }
 
   function tKey(key, vars) {
-    const cat = catalogCache.get(activeLocale);
+    const cat = getCatalogSync(activeLocale);
     let text =
       (cat && cat.byKey && cat.byKey[key]) ||
       (enByKey && enByKey[key]) ||
@@ -136,29 +128,6 @@
       const key = el.getAttribute("data-i18n-placeholder");
       if (key) el.setAttribute("placeholder", tKey(key));
     });
-    root.querySelectorAll("[data-i18n-zh], [data-i18n-en]").forEach((el) => {
-      const zh = el.getAttribute("data-i18n-zh") || "";
-      const en = el.getAttribute("data-i18n-en") || zh;
-      el.textContent = t(zh, en);
-    });
-    root.querySelectorAll("[data-aria-zh], [data-aria-en]").forEach((el) => {
-      const zh = el.getAttribute("data-aria-zh") || "";
-      const en = el.getAttribute("data-aria-en") || zh;
-      const val = t(zh, en);
-      if (val) el.setAttribute("aria-label", val);
-    });
-    root.querySelectorAll("[data-placeholder-zh], [data-placeholder-en]").forEach((el) => {
-      const zh = el.getAttribute("data-placeholder-zh") || "";
-      const en = el.getAttribute("data-placeholder-en") || zh;
-      const val = t(zh, en);
-      if (val) el.setAttribute("placeholder", val);
-    });
-    root.querySelectorAll("[data-title-zh], [data-title-en]").forEach((el) => {
-      const zh = el.getAttribute("data-title-zh") || "";
-      const en = el.getAttribute("data-title-en") || zh;
-      const val = t(zh, en);
-      if (val) el.setAttribute("title", val);
-    });
   }
 
   function setLocale(raw, onReady) {
@@ -167,7 +136,7 @@
     if (document.documentElement) {
       document.documentElement.lang = resolved;
     }
-    if (catalogCache.has(resolved)) {
+    if (getCatalogSync(resolved)) {
       applyToDocument(document);
       if (typeof onReady === "function") onReady(resolved);
       return Promise.resolve(resolved);
@@ -198,7 +167,6 @@
     isZhHans: () => activeLocale === "zh-Hans",
     setLocale,
     onCatalogReady,
-    t,
     tKey,
     applyToDocument,
   };

@@ -63,11 +63,8 @@
     return String(state.locale || "").toLowerCase().startsWith("zh");
   }
 
-  function t(zh, en) {
-    if (window.LumenI18n) {
-      return window.LumenI18n.t(zh, en);
-    }
-    return isZh() ? zh : en;
+  function tKey(key, vars) {
+    return window.LumenI18n ? window.LumenI18n.tKey(key, vars) : key;
   }
 
   function isAllowedPreviewUrl(url) {
@@ -158,23 +155,20 @@
     dom.pdfNav.hidden = false;
     dom.pdfPrev.disabled = pdfInfo.current <= 1;
     dom.pdfNext.disabled = pdfInfo.current >= pdfInfo.total;
-    dom.pdfPrev.title = t("上一页", "Previous page");
-    dom.pdfNext.title = t("下一页", "Next page");
-    dom.pdfIndicator.textContent = t(
-      `第 ${pdfInfo.current} / ${pdfInfo.total} 页`,
-      `Page ${pdfInfo.current} / ${pdfInfo.total}`
-    );
+    dom.pdfPrev.title = tKey("window.previous_page_81f547");
+    dom.pdfNext.title = tKey("window.next_page_4bfc19");
+    dom.pdfIndicator.textContent = tKey("preview.page_of_total", { current: pdfInfo.current, total: pdfInfo.total });
     if (dom.pdfZoomReset) {
       dom.pdfZoomReset.textContent = `${state.pdfZoom}%`;
-      dom.pdfZoomReset.title = t("重置缩放 (Ctrl+0)", "Reset zoom (Ctrl+0)");
+      dom.pdfZoomReset.title = tKey("preview.reset_zoom_ctrl_0_7129f1");
     }
     if (dom.pdfZoomOut) {
-      dom.pdfZoomOut.title = t("缩小 (Ctrl+-)", "Zoom out (Ctrl+-)");
-      dom.pdfZoomOut.setAttribute("aria-label", t("缩小", "Zoom out"));
+      dom.pdfZoomOut.title = tKey("preview.zoom_out_ctrl_a689e2");
+      dom.pdfZoomOut.setAttribute("aria-label", tKey("preview.zoom_out_a4ae4b"));
     }
     if (dom.pdfZoomIn) {
-      dom.pdfZoomIn.title = t("放大 (Ctrl+=)", "Zoom in (Ctrl+=)");
-      dom.pdfZoomIn.setAttribute("aria-label", t("放大", "Zoom in"));
+      dom.pdfZoomIn.title = tKey("preview.zoom_in_ctrl_1faa77");
+      dom.pdfZoomIn.setAttribute("aria-label", tKey("preview.zoom_in_4fc05f"));
     }
   }
 
@@ -221,25 +215,22 @@
     dom.pdfNav.hidden = true;
     dom.sheets.hidden = true;
 
-    dom.openLabel.textContent = t("打开", "Open");
-    dom.openBtn.title = t("打开 (Enter)", "Open (Enter)");
+    dom.openLabel.textContent = tKey("common.open");
+    dom.openBtn.title = tKey("preview.open_enter_39c6e8");
     dom.openBtn.hidden = !state.currentPath;
-    dom.closeBtn.title = t("关闭 (Space / Esc)", "Close (Space / Esc)");
-    dom.closeBtn.setAttribute("aria-label", t("关闭", "Close"));
+    dom.closeBtn.title = tKey("preview.close_space_esc_fbc68d");
+    dom.closeBtn.setAttribute("aria-label", tKey("common.close"));
 
     if (p.type === "ready") {
       dom.title.textContent =
-        p.title || fileNameFromPath(p.path) || t("预览", "Preview");
+        p.title || fileNameFromPath(p.path) || tKey("clipboard.preview_f1fbb2");
       if (p.format) {
         dom.formatBadge.hidden = false;
         dom.formatBadge.textContent = String(p.format).toUpperCase();
       }
       if (typeof p.match_count === "number" && p.match_count > 0) {
         dom.matchBadge.hidden = false;
-        dom.matchBadge.textContent = t(
-          `${p.match_count} 处命中`,
-          `${p.match_count} matches`
-        );
+        dom.matchBadge.textContent = tKey("preview.matches_count", { count: p.match_count });
       }
 
       const sheets = Array.isArray(p.sheet_names) ? p.sheet_names : [];
@@ -280,16 +271,10 @@
       } else {
         clearIframe();
         dom.unavailable.hidden = false;
-        dom.unavailableTitle.textContent = t("无法加载预览", "Preview blocked");
-        dom.unavailableReason.textContent = t(
-          "预览来源未通过本地隔离校验。",
-          "Preview origin failed local isolation check."
-        );
+        dom.unavailableTitle.textContent = tKey("window.preview_blocked_c2244f");
+        dom.unavailableReason.textContent = tKey("preview.preview_origin_failed_local_isolation_4e8ae7");
         dom.unavailablePath.textContent = p.path || "";
-        dom.unavailableOpenBtn.textContent = t(
-          "使用默认应用打开",
-          "Open Externally"
-        );
+        dom.unavailableOpenBtn.textContent = tKey("preview.open_externally_45aa6f");
         dom.unavailableOpenBtn.hidden = !state.currentPath;
       }
       return;
@@ -299,26 +284,20 @@
 
     if (p.type === "placeholder") {
       dom.title.textContent =
-        p.name || fileNameFromPath(p.path) || t("云端占位文件", "Cloud Placeholder");
+        p.name || fileNameFromPath(p.path) || tKey("window.cloud_placeholder_079047");
       dom.placeholder.hidden = false;
-      dom.placeholderBadge.textContent = t(
-        "仅云端占位 · 零下载",
-        "Cloud Only · Zero Download"
-      );
+      dom.placeholderBadge.textContent = tKey("window.cloud_only_zero_download_7bfea2");
       dom.placeholderName.textContent = p.name || fileNameFromPath(p.path);
       dom.placeholderProvider.textContent = p.provider || "OneDrive";
       dom.placeholderPath.textContent = p.path || "";
-      dom.placeholderNote.textContent = t(
-        "该文件当前仅保存在云端。点击下方按钮同步到本地后预览。",
-        "This file is stored online-only. Download a local copy to preview it."
-      );
-      dom.hydrateBtn.textContent = t("同步并预览", "Download & Preview");
+      dom.placeholderNote.textContent = tKey("preview.this_file_is_stored_online_d837bc");
+      dom.hydrateBtn.textContent = tKey("window.download_preview_d32a79");
       return;
     }
 
     if (p.type === "downloading") {
       dom.title.textContent =
-        p.name || fileNameFromPath(p.path) || t("正在下载云端副本", "Downloading Cloud Copy");
+        p.name || fileNameFromPath(p.path) || tKey("window.downloading_cloud_copy_9e51aa");
       dom.downloading.hidden = false;
       dom.downloadingProvider.textContent = p.provider || "OneDrive";
       dom.downloadingName.textContent = p.name || fileNameFromPath(p.path);
@@ -329,31 +308,28 @@
         dom.downloadPct.textContent = `${clamped}%`;
       } else {
         dom.downloadProgress.removeAttribute("value");
-        dom.downloadPct.textContent = t("同步中…", "Syncing…");
+        dom.downloadPct.textContent = tKey("window.syncing_221ca6");
       }
-      dom.cancelBtn.textContent = t("取消", "Cancel");
+      dom.cancelBtn.textContent = tKey("common.cancel");
       return;
     }
 
     if (p.type === "unavailable") {
       dom.title.textContent =
-        fileNameFromPath(p.path) || t("暂不支持预览", "Preview Unavailable");
+        fileNameFromPath(p.path) || tKey("window.preview_unavailable_ce7c8b");
       dom.unavailable.hidden = false;
-      dom.unavailableTitle.textContent = t("无法预览此项目", "Cannot preview item");
+      dom.unavailableTitle.textContent = tKey("preview.cannot_preview_item_1c2fcb");
       dom.unavailableReason.textContent = p.reason || "";
       dom.unavailablePath.textContent = p.path || "";
-      dom.unavailableOpenBtn.textContent = t(
-        "使用默认应用打开",
-        "Open Externally"
-      );
+      dom.unavailableOpenBtn.textContent = tKey("preview.open_externally_45aa6f");
       dom.unavailableOpenBtn.hidden = !state.currentPath;
       return;
     }
 
     dom.title.textContent =
-      fileNameFromPath(p.path) || t("预览", "Preview");
+      fileNameFromPath(p.path) || tKey("clipboard.preview_f1fbb2");
     dom.loading.hidden = false;
-    dom.loadingText.textContent = t("正在准备本地预览…", "Preparing local preview…");
+    dom.loadingText.textContent = tKey("window.preparing_local_preview_a1dce8");
     dom.loadingPath.textContent = p.path || "";
   }
 

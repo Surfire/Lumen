@@ -177,7 +177,7 @@ struct TextEmbeddingEngineCard: View {
 
     var body: some View {
         LumenSettingsCard(
-            title: model.t("文本语义引擎", "Text Embedding Engine"),
+            title: model.tr("settings.text_embedding_engine_5d54c5"),
             icon: "cpu",
             helpID: "help.local_embeddings",
             trailing: { headerStatusPill }
@@ -210,13 +210,12 @@ struct TextEmbeddingEngineCard: View {
                         if canSwitchToBuiltin {
                             LumenSettingsWell {
                                 HStack(spacing: 10) {
-                                    Text(model.t("当前文档索引正在使用本机服务。应用配置后将切换回内置 Gemma 2。",
-                                                 "Document search currently uses a local server. Apply to switch back to built-in Gemma 2."))
+                                    Text(model.tr("settings.document_search_currently_uses_a_3e1e83"))
                                         .font(.system(size: 12))
                                         .foregroundStyle(SettingsTheme.textSecondary)
                                         .fixedSize(horizontal: false, vertical: true)
                                     Spacer(minLength: 8)
-                                    Button(model.t("应用配置", "Apply")) {
+                                    Button(model.tr("ui.apply_cfea41")) {
                                         var next = draft
                                         next.mode = .builtin
                                         model.applyTextEmbeddingBackend(next)
@@ -281,33 +280,33 @@ struct TextEmbeddingEngineCard: View {
         case .builtin:
             switch model.localModelState {
             case .ready:
-                LumenStatusPill(text: model.t("Gemma 2 就绪", "Gemma 2 Ready"), color: SettingsTheme.green)
+                LumenStatusPill(text: model.tr("settings.gemma_2_ready_3e6a69"), color: SettingsTheme.green)
             case .checking:
-                LumenStatusPill(text: model.t("正在校验…", "Verifying…"), color: SettingsTheme.amber)
+                LumenStatusPill(text: model.tr("settings.verifying_691f43"), color: SettingsTheme.amber)
             case .available:
-                LumenStatusPill(text: model.t("已安装", "Installed"), color: SettingsTheme.green)
+                LumenStatusPill(text: model.tr("gemma.installed_badge"), color: SettingsTheme.green)
             case .unavailable, .unchecked:
                 if assets.textInstalled {
-                    LumenStatusPill(text: model.t("已安装", "Installed"), color: SettingsTheme.green)
+                    LumenStatusPill(text: model.tr("gemma.installed_badge"), color: SettingsTheme.green)
                 } else {
-                    LumenStatusPill(text: model.t("未安装", "Not Installed"), color: SettingsTheme.textTertiary)
+                    LumenStatusPill(text: model.tr("settings.not_installed_5cc41c"), color: SettingsTheme.textTertiary)
                 }
             }
         case .localOpenAI:
             if let verified = currentVerification, verified.succeeded {
-                let label = verified.dimensions.map { model.t("已验证 · \($0)d", "Verified · \($0)d") }
-                    ?? model.t("已验证", "Verified")
+                let label = verified.dimensions.map { model.tr("embedding.mac.verified_dim", ["dim": "\($0)"]) }
+                    ?? model.tr("settings.verified_aed3b8")
                 LumenStatusPill(text: label, color: SettingsTheme.green)
             } else if model.localModelState == .ready {
-                let label = active.dimensions.map { model.t("已连通 · \($0)d", "Ready · \($0)d") }
-                    ?? model.t("已连通", "Ready")
+                let label = active.dimensions.map { model.tr("embedding.mac.ready_dim", ["dim": "\($0)"]) }
+                    ?? model.tr("settings.ready_20c7c5")
                 LumenStatusPill(text: label, color: SettingsTheme.green)
             } else if model.localModelState == .checking {
-                LumenStatusPill(text: model.t("正在检测…", "Checking…"), color: SettingsTheme.amber)
+                LumenStatusPill(text: model.tr("settings.checking_820d60"), color: SettingsTheme.amber)
             } else if case .unavailable = model.localModelState {
-                LumenStatusPill(text: model.t("连接未就绪", "Unavailable"), color: SettingsTheme.red)
+                LumenStatusPill(text: model.tr("settings.unavailable_2c9c1f"), color: SettingsTheme.red)
             } else {
-                LumenStatusPill(text: model.t("本机服务", "Local Server"), color: SettingsTheme.amber)
+                LumenStatusPill(text: model.tr("settings.local_server_e1aa85"), color: SettingsTheme.amber)
             }
         }
     }
@@ -316,9 +315,9 @@ struct TextEmbeddingEngineCard: View {
 
     private var modeSelector: some View {
         HStack(spacing: 3) {
-            modeOption(.builtin, title: model.t("内置 Gemma 2", "Built-in Gemma 2"),
+            modeOption(.builtin, title: model.tr("settings.built_in_gemma_2_bcfa53"),
                        identifier: "settings.embedding.mode.builtin")
-            modeOption(.localOpenAI, title: model.t("本机服务 (oMLX / Ollama)", "Local Server (oMLX / Ollama)"),
+            modeOption(.localOpenAI, title: model.tr("settings.local_server_omlx_ollama_2b7aa2"),
                        identifier: "settings.embedding.mode.localOpenAI")
         }
         .padding(3)
@@ -358,7 +357,7 @@ struct TextEmbeddingEngineCard: View {
         VStack(alignment: .leading, spacing: 12) {
             // Quick presets
             HStack(spacing: 8) {
-                Text(model.t("快速预设", "PRESETS").uppercased())
+                Text(model.tr("settings.presets_689128").uppercased())
                     .font(.system(size: 10, weight: .semibold))
                     .tracking(0.8)
                     .foregroundStyle(SettingsTheme.textTertiary)
@@ -371,8 +370,8 @@ struct TextEmbeddingEngineCard: View {
             VStack(alignment: .leading, spacing: 5) {
                 Text(
                     (model.allowLanHttp
-                        ? model.t("服务端点（本机回环或局域网内网）", "ENDPOINT URL (LOOPBACK OR PRIVATE LAN)")
-                        : model.t("服务端点（仅本机回环）", "ENDPOINT URL (LOOPBACK ONLY)")
+                        ? model.tr("embedding.mac.endpoint_label")
+                        : model.tr("settings.endpoint_url_loopback_only_91e572")
                     ).uppercased()
                 )
                     .font(.system(size: 10, weight: .semibold))
@@ -380,14 +379,14 @@ struct TextEmbeddingEngineCard: View {
                     .foregroundStyle(SettingsTheme.textTertiary)
                 HStack(spacing: 8) {
                     TextField(
-                        model.t("服务端点", "Endpoint URL"),
+                        model.tr("settings.endpoint_url_65aaaa"),
                         text: $draft.baseURL,
                         prompt: Text(verbatim: model.allowLanHttp ? "http://192.168.1.50:11434/v1" : "http://127.0.0.1:8000/v1")
                     )
                     .lumenWellField()
                     .accessibilityIdentifier("settings.embedding.openai-url")
 
-                    Button(model.t("获取模型", "Fetch Models")) {
+                    Button(model.tr("settings.fetch_models_235d8e")) {
                         fetchModels()
                     }
                     .buttonStyle(LumenSecondaryButtonStyle())
@@ -396,14 +395,8 @@ struct TextEmbeddingEngineCard: View {
                 }
                 if !draft.trimmedBaseURL.isEmpty && !urlValid {
                     Text(model.allowLanHttp
-                        ? model.t(
-                            "允许本机回环、私有局域网 HTTP（10.x / 172.16–31.x / 192.168.x、[fc00::/7]、*.local）或 unix:///abs/path.sock；仍禁止公网地址与云元数据地址（169.254.x）。",
-                            "Allows loopback, private LAN HTTP (10.x, 172.16–31.x, 192.168.x, [fc00::/7], *.local), or unix:///abs/path.sock. Public hosts and link-local/metadata addresses (169.254.x) remain rejected."
-                        )
-                        : model.t(
-                            "仅允许本机回环 HTTP（127.0.0.1、localhost、[ ::1 ]）或 unix:///abs/path.sock；如需连接局域网服务，请先开启下方「允许局域网 / 内网 HTTP 端点」。",
-                            "Loopback HTTP only (http://127.0.0.1, localhost, [::1]) or unix:///abs/path.sock. Enable \"Allow LAN / Private-Network HTTP\" below to connect to private LAN hosts."
-                        )
+                        ? model.tr("embedding.mac.lan_allowed_hint")
+                        : model.tr("embedding.mac.loopback_only_hint")
                     )
                     .font(.system(size: 11))
                     .foregroundStyle(SettingsTheme.red)
@@ -414,13 +407,13 @@ struct TextEmbeddingEngineCard: View {
             // Model ID + discovered menu
             VStack(alignment: .leading, spacing: 5) {
                 HStack {
-                    Text(model.t("嵌入模型 ID", "EMBEDDING MODEL ID").uppercased())
+                    Text(model.tr("settings.embedding_model_id_4668c8").uppercased())
                         .font(.system(size: 10, weight: .semibold))
                         .tracking(0.8)
                         .foregroundStyle(SettingsTheme.textTertiary)
                     Spacer()
                     if !discoveredModels.isEmpty {
-                        Menu(model.t("已发现 \(discoveredModels.count) 个模型", "\(discoveredModels.count) Discovered")) {
+                        Menu(model.tr("embedding.mac.discovered_count", ["count": "\(discoveredModels.count)"])) {
                             ForEach(discoveredModels, id: \.self) { id in
                                 Button {
                                     draft.model = id
@@ -435,7 +428,7 @@ struct TextEmbeddingEngineCard: View {
                     }
                 }
                 TextField(
-                    model.t("模型名称", "Model ID"),
+                    model.tr("settings.model_id_c7eb22"),
                     text: $draft.model,
                     prompt: Text(verbatim: "text-embedding-3-small / bge-m3 / nomic-embed-text")
                 )
@@ -454,9 +447,9 @@ struct TextEmbeddingEngineCard: View {
                 HStack(spacing: 8) {
                     LumenStatusPill(
                         text: verification.succeeded
-                            ? (verification.dimensions.map { model.t("已验证 · \($0) 维", "Verified · \($0)d") }
-                               ?? model.t("已验证", "Verified"))
-                            : model.t("验证失败", "Failed"),
+                            ? (verification.dimensions.map { model.tr("embedding.mac.verified_dim", ["dim": "\($0)"]) }
+                               ?? model.tr("settings.verified_aed3b8"))
+                            : model.tr("settings.failed_09fef5"),
                         color: verification.succeeded ? SettingsTheme.green : SettingsTheme.red
                     )
                     Text(verification.message)
@@ -476,7 +469,7 @@ struct TextEmbeddingEngineCard: View {
                         if testingConnection {
                             ProgressView().controlSize(.mini)
                         }
-                        Text(model.t("测试连接", "Test Connection"))
+                        Text(model.tr("settings.test_connection_580f6a"))
                     }
                 }
                 .buttonStyle(LumenSecondaryButtonStyle())
@@ -489,7 +482,7 @@ struct TextEmbeddingEngineCard: View {
 
                 Spacer()
 
-                Button(model.t("应用配置", "Apply")) {
+                Button(model.tr("ui.apply_cfea41")) {
                     applyDraft()
                 }
                 .buttonStyle(LumenPrimaryButtonStyle())
@@ -506,14 +499,8 @@ struct TextEmbeddingEngineCard: View {
                         .padding(.top, 1)
                         .accessibilityHidden(true)
                     Text(model.allowLanHttp
-                        ? model.t(
-                            "已开启局域网 / 内网 HTTP 端点（允许 RFC1918 内网 IP、IPv6 ULA 与 *.local），仍拒绝公网与云元数据地址。如需鉴权请设置环境变量 LUMEN_EMBEDDING_API_KEY。以文搜图仍独立由内置 Gemma 2 多模态模型驱动。",
-                            "Private LAN HTTP is enabled (RFC1918, IPv6 ULA, and *.local); public hosts and cloud metadata remain blocked. Set LUMEN_EMBEDDING_API_KEY in the environment if your server requires auth. Image search remains independently powered by built-in Gemma 2."
-                        )
-                        : model.t(
-                            "仅连接本机回环地址（127.0.0.1 / localhost / [::1] / unix://），文档正文绝不离开本机。如需鉴权请设置环境变量 LUMEN_EMBEDDING_API_KEY。以文搜图仍独立由内置 Gemma 2 多模态模型驱动。",
-                            "Strictly loopback-only (127.0.0.1, localhost, [::1], or unix://) so document text never leaves this Mac. Set LUMEN_EMBEDDING_API_KEY in the environment if your server requires auth. Image search remains independently powered by built-in Gemma 2."
-                        )
+                        ? model.tr("embedding.mac.lan_enabled_notice")
+                        : model.tr("settings.strictly_loopback_only_127_0_6ddfee")
                     )
                     .font(.system(size: 11.5))
                     .foregroundStyle(SettingsTheme.textSecondary)
@@ -565,7 +552,7 @@ struct TextEmbeddingEngineCard: View {
                     draft.model = first
                 }
                 if models.isEmpty {
-                    fetchError = model.t("服务未返回可用模型。", "The server returned no models.")
+                    fetchError = model.tr("settings.the_server_returned_no_models_5bb9ea")
                 }
             case .failure(let error):
                 discoveredModels = []
@@ -595,11 +582,10 @@ struct TextEmbeddingEngineCard: View {
                         succeeded: true,
                         dimensions: status.dimensions,
                         signature: status.signature,
-                        message: model.t("连通成功（\(sigNote)）。点击「应用配置」开始使用。",
-                                         "Connected (\(sigNote)). Click Apply to activate.")
+                        message: model.tr("embedding.mac.connected_apply", ["sig": "\(sigNote)"])
                     )
                 } else {
-                    let detail = status.diagnostic ?? model.t("端点未通过验证。", "Endpoint verification failed.")
+                    let detail = status.diagnostic ?? model.tr("settings.endpoint_verification_failed_3e93e7")
                     verificationResult = VerificationResult(
                         baseURL: targetURL,
                         model: targetModel,

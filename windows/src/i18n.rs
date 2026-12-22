@@ -225,7 +225,6 @@ impl AppLocale {
 
 struct LocaleCatalog {
     by_key: HashMap<String, String>,
-    by_en: HashMap<String, String>,
 }
 
 struct CatalogStore {
@@ -245,18 +244,7 @@ fn store() -> &'static CatalogStore {
                 serde_json::from_str(locale.raw_json())
                     .expect("embedded locale catalog must be valid JSON")
             };
-            let mut by_en = HashMap::new();
-            if locale != AppLocale::En {
-                by_en.reserve(en_map.len());
-                for (key, en_val) in &en_map {
-                    if let Some(localized) = by_key.get(key)
-                        && !localized.is_empty()
-                    {
-                        by_en.insert(en_val.clone(), localized.clone());
-                    }
-                }
-            }
-            LocaleCatalog { by_key, by_en }
+            LocaleCatalog { by_key }
         };
         CatalogStore {
             catalogs: [
@@ -302,20 +290,6 @@ pub fn t_fmt(locale: &str, key: &str, vars: &[(&str, &str)]) -> String {
     out
 }
 
-/// Resolves a bilingual `(zh_hans, en)` literal into all 8 supported locales using the shared catalog.
-pub fn pick<'a>(locale: &str, zh: &'a str, en: &'a str) -> &'a str {
-    let resolved = AppLocale::from_locale_str(locale);
-    match resolved {
-        AppLocale::ZhHans => zh,
-        AppLocale::En => en,
-        other => store().catalogs[other.index()]
-            .by_en
-            .get(en)
-            .map(String::as_str)
-            .unwrap_or(en),
-    }
-}
-
 /// Returns the embedded JSON bytes for a locale file served over `UI_ORIGIN` (`/locales/<tag>.json`).
 pub fn serve_locale_json(filename: &str) -> Option<&'static [u8]> {
     let stem = filename.strip_suffix(".json")?;
@@ -354,7 +328,7 @@ mod tests {
     }
 
     #[test]
-    fn embedded_catalogs_resolve_keys_and_bilingual_pick_across_all_locales() {
+    fn embedded_catalogs_resolve_keys_across_all_locales() {
         for loc in AppLocale::ALL {
             let code = loc.code();
             let title = t(code, "settings.language.title");
@@ -363,16 +337,17 @@ mod tests {
                 "empty settings.language.title for {code}"
             );
             assert_ne!(title, "settings.language.title");
-            let picked = pick(code, "打开设置…", "Open Settings…");
-            assert!(!picked.is_empty());
+            let tray_settings = t(code, "tray.settings");
+            assert!(!tray_settings.is_empty());
+            assert_ne!(tray_settings, "tray.settings");
             assert!(serve_locale_json(&format!("{code}.json")).is_some());
             let js = serve_locale_js(&format!("{code}.js")).expect("js catalog exists");
             let js_str = std::str::from_utf8(js).expect("valid utf-8 js");
             assert!(js_str.starts_with("(window.__LUMEN_LOCALES__="));
             assert!(js_str.contains(&format!("\"{code}\"")));
         }
-        assert_eq!(pick("zh-Hans", "打开设置…", "Open Settings…"), "打开设置…");
-        assert_eq!(pick("en", "打开设置…", "Open Settings…"), "Open Settings…");
+        assert_eq!(t("zh-Hans", "tray.settings"), "打开设置…");
+        assert_eq!(t("en", "tray.settings"), "Open Settings…");
         let fmt = t_fmt("en", "rag.page_label", &[("page", "12")]);
         assert_eq!(fmt, "P.12");
     }

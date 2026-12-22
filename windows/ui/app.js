@@ -359,13 +359,6 @@
     return /^zh/i.test(state.locale || "zh-CN");
   }
 
-  function t(zhText, enText) {
-    if (window.LumenI18n) {
-      return window.LumenI18n.t(zhText, enText);
-    }
-    return isZh() ? zhText : enText;
-  }
-
   function tKey(key, vars) {
     return window.LumenI18n ? window.LumenI18n.tKey(key, vars) : key;
   }
@@ -542,7 +535,7 @@
         {
           id: "files_ask",
           shortcut: kbLabel("panel.quick_action_1", "Ctrl+1"),
-          label: t("用这些文件问 AI", "Ask AI with files"),
+          label: tKey("launcher.ask_ai_with_files"),
           primary: true,
           run: () => {
             postToHost({
@@ -555,7 +548,7 @@
         {
           id: "files_summarize",
           shortcut: kbLabel("panel.quick_action_2", "Ctrl+2"),
-          label: t("总结这些文件", "Summarize files"),
+          label: tKey("launcher.summarize_files"),
           primary: false,
           run: () => {
             postToHost({
@@ -576,7 +569,7 @@
       {
         id: "text_translate",
         shortcut: kbLabel("panel.quick_action_1", "Ctrl+1"),
-        label: t("翻译", "Translate"),
+        label: tKey("ui.translate_2be17a"),
         primary: true,
         run: () => {
           postToHost({
@@ -590,7 +583,7 @@
       {
         id: "text_ask_ai",
         shortcut: kbLabel("panel.quick_action_2", "Ctrl+2"),
-        label: t("问 AI", "Ask AI"),
+        label: tKey("window.ask_ai_8dbaeb"),
         primary: false,
         run: () => {
           if (!dom.searchInput) return;
@@ -606,7 +599,7 @@
       {
         id: "text_summarize",
         shortcut: kbLabel("panel.quick_action_3", "Ctrl+3"),
-        label: t("总结要点", "Summarize"),
+        label: tKey("launcher.summarize"),
         primary: false,
         run: () => {
           const prefix = isZh()
@@ -623,7 +616,7 @@
       {
         id: "text_snippet",
         shortcut: kbLabel("panel.quick_action_4", "Ctrl+4"),
-        label: t("存为短语", "Save Snippet"),
+        label: tKey("settings.save_snippet_3d76cc"),
         primary: false,
         run: () => {
           postToHost({
@@ -859,7 +852,7 @@
     const id = state.clipboardEditingId;
     const text = String(dom.clipboardEditTextarea.value || "");
     if (!text.trim()) {
-      showToast(t("剪贴板文本不能为空", "Clipboard text cannot be empty"), true);
+      showToast(tKey("clipboard.text_cannot_be_empty"), true);
       return;
     }
     state.clipboardEditingId = null;
@@ -919,36 +912,33 @@
     ).length;
 
     if (dom.clipboardMultiCount) {
-      dom.clipboardMultiCount.textContent = t(
-        `已选 ${selectedCount} 项（${selectedTextCount} 条文本）`,
-        `${selectedCount} selected (${selectedTextCount} text)`
-      );
+      dom.clipboardMultiCount.textContent = tKey("clipboard.selected_with_text", { count: selectedCount, text_count: selectedTextCount });
     }
     if (dom.clipboardMergeSep) {
-      const sepLabels = [
-        { val: "\n", zh: "换行 (\\n)", en: "Newline (\\n)" },
-        { val: "\n\n", zh: "空行 (\\n\\n)", en: "Blank line (\\n\\n)" },
-        { val: " ", zh: "空格", en: "Space" },
-        { val: ", ", zh: "逗号 (, )", en: "Comma (, )" },
+      const sepKeys = [
+        "clipboard.sep_newline",
+        "clipboard.sep_blank_line",
+        "clipboard.sep_space",
+        "clipboard.sep_comma",
       ];
       const opts = dom.clipboardMergeSep.children || [];
-      for (let i = 0; i < opts.length && i < sepLabels.length; i++) {
-        opts[i].textContent = t(sepLabels[i].zh, sepLabels[i].en);
+      for (let i = 0; i < opts.length && i < sepKeys.length; i++) {
+        opts[i].textContent = tKey(sepKeys[i]);
       }
       if (dom.clipboardMergeSep.value !== state.clipboardMergeSeparator) {
         dom.clipboardMergeSep.value = state.clipboardMergeSeparator;
       }
     }
     if (dom.clipboardMergeBtn) {
-      dom.clipboardMergeBtn.textContent = t("合并并复制", "Merge & Copy");
+      dom.clipboardMergeBtn.textContent = tKey("clipboard.merge_copy");
       dom.clipboardMergeBtn.disabled = selectedTextCount < 2;
     }
     if (dom.clipboardDeleteManyBtn) {
-      dom.clipboardDeleteManyBtn.textContent = t("删除所选", "Delete Selected");
+      dom.clipboardDeleteManyBtn.textContent = tKey("common.delete_selected");
       dom.clipboardDeleteManyBtn.disabled = selectedCount < 1;
     }
     if (dom.clipboardMultiDoneBtn) {
-      dom.clipboardMultiDoneBtn.textContent = t("完成", "Done");
+      dom.clipboardMultiDoneBtn.textContent = tKey("common.done");
     }
   }
 
@@ -1068,13 +1058,6 @@
     }
     lastAppliedLocaleTag = fallbackLang;
     dom.root.lang = fallbackLang;
-    const attr = isZh() ? "data-aria-zh" : "data-aria-en";
-    document.querySelectorAll("[data-aria-zh], [data-aria-en]").forEach((el) => {
-      const val = el.getAttribute(attr);
-      if (val) {
-        el.setAttribute("aria-label", val);
-      }
-    });
   }
 
   function createSvgElement(viewBox, paths) {
@@ -1666,11 +1649,8 @@
     dom.quickSwitchBanner.hidden = false;
 
     const isSave = String(banner.kind || "").toLowerCase() === "save";
-    const kindLabel = isSave ? t("保存", "Save") : t("打开", "Open");
-    dom.quickSwitchTitle.textContent = t(
-      `文件弹窗快速切换 · ${banner.app_name}`,
-      `Quick Switch · ${banner.app_name}`
-    );
+    const kindLabel = isSave ? tKey("common.save") : tKey("common.open");
+    dom.quickSwitchTitle.textContent = tKey("launcher.quick_switch_banner", { app: banner.app_name });
     dom.quickSwitchKind.textContent = kindLabel;
 
     dom.quickSwitchPills.textContent = "";
@@ -1701,7 +1681,7 @@
       dom.quickSwitchPills.appendChild(btn);
     }
 
-    const dismissLabel = t("关闭快速切换", "Dismiss Quick Switch");
+    const dismissLabel = tKey("ui.dismiss_quick_switch_fc9218");
     dom.quickSwitchDismiss.title = dismissLabel;
     dom.quickSwitchDismiss.setAttribute("aria-label", dismissLabel);
   }
@@ -1714,19 +1694,16 @@
     }
     dom.clipboardMigrationBanner.hidden = false;
     if (dom.clipboardMigrationText) {
-      dom.clipboardMigrationText.textContent = t(
-        "剪贴板历史已改为默认关闭（旧记录已保留）",
-        "Clipboard history is now off by default (existing history kept)"
-      );
+      dom.clipboardMigrationText.textContent = tKey("clipboard.off_by_default_notice");
     }
     if (dom.clipboardMigrationKeepBtn) {
-      dom.clipboardMigrationKeepBtn.textContent = t("保持开启", "Keep Enabled");
+      dom.clipboardMigrationKeepBtn.textContent = tKey("clipboard.keep_enabled");
     }
     if (dom.clipboardMigrationClearBtn) {
-      dom.clipboardMigrationClearBtn.textContent = t("关闭并清空", "Keep Off & Clear");
+      dom.clipboardMigrationClearBtn.textContent = tKey("clipboard.keep_off_clear");
     }
     if (dom.clipboardMigrationDismissBtn) {
-      const dismissLabel = t("保持关闭并保留历史", "Keep Off & Keep History");
+      const dismissLabel = tKey("clipboard.keep_off_keep");
       dom.clipboardMigrationDismissBtn.title = dismissLabel;
       dom.clipboardMigrationDismissBtn.setAttribute("aria-label", dismissLabel);
     }
@@ -1785,7 +1762,7 @@
     const conflict = state.hotkeyStatus && state.hotkeyStatus.conflict;
     if (conflict) {
       dom.hotkeyConflictBadge.hidden = false;
-      dom.hotkeyConflictText.textContent = t("快捷键冲突", "HotKey Conflict");
+      dom.hotkeyConflictText.textContent = tKey("window.hotkey_conflict_b3a377");
       dom.hotkeyConflictBadge.title = `${state.hotkeyStatus.shortcut || ""}: ${conflict}`;
     } else {
       dom.hotkeyConflictBadge.hidden = true;
@@ -1793,12 +1770,12 @@
     }
 
     dom.searchInput.placeholder = state.scopeStack.length > 0
-      ? t("在当前目录内搜索…", "Search inside folder…")
-      : t("搜索文件、应用、命令、img 搜图或计算式…", "Search files, apps, img <keywords>, or math…");
+      ? tKey("window.search_inside_folder_74f362")
+      : tKey("window.search_files_apps_img_keywords_a51c19");
 
     const hasInput = dom.searchInput.value.length > 0;
     dom.clearQueryBtn.hidden = !hasInput;
-    dom.clearQueryBtn.title = t("清除输入", "Clear Query");
+    dom.clearQueryBtn.title = tKey("window.clear_query_c53948");
 
     const hasResults = state.results.length > 0;
     const selectedRow = hasResults ? state.results[state.selectedIndex] : null;
@@ -1806,11 +1783,11 @@
 
     dom.headerPreviewBtn.hidden = !canPreview && !isInlinePreviewOpen();
     dom.headerPreviewBtn.classList.toggle("is-active", isInlinePreviewOpen());
-    dom.headerPreviewLabel.textContent = t("预览", "Preview");
+    dom.headerPreviewLabel.textContent = tKey("clipboard.preview_f1fbb2");
 
     dom.headerActionsBtn.hidden = !hasResults && !isContextMenuOpen();
     dom.headerActionsBtn.classList.toggle("is-active", isContextMenuOpen());
-    dom.headerActionsLabel.textContent = t("动作", "Actions");
+    dom.headerActionsLabel.textContent = tKey("ui.actions_c3cd63");
   }
 
   function renderContextStrip() {
@@ -1826,13 +1803,13 @@
     let badgeText = "";
     if (hasFiles) {
       const fileCount = (Array.isArray(ctx.paths) && ctx.paths.length) || ctx.char_count || 1;
-      badgeText = t(`已选 ${fileCount} 个文件`, `${fileCount} ${fileCount === 1 ? "file" : "files"}`);
+      badgeText = tKey(fileCount === 1 ? "launcher.selected_file_singular" : "launcher.selected_file_plural", { count: fileCount });
     } else if (kindLower.includes("clip")) {
       const chars = ctx.char_count || (ctx.text ? ctx.text.length : String(ctx.preview || "").length);
-      badgeText = t(`剪贴板 ${chars} 字`, `Clipboard · ${chars} chars`);
+      badgeText = tKey("launcher.clipboard_chars", { count: chars });
     } else {
       const chars = ctx.char_count || (ctx.text ? ctx.text.length : String(ctx.preview || "").length);
-      badgeText = t(`已选 ${chars} 字`, `Selected · ${chars} chars`);
+      badgeText = tKey("launcher.selected_chars", { count: chars });
     }
     dom.contextBadge.textContent = badgeText;
 
@@ -1854,13 +1831,13 @@
     const hasQuickBar = getContextQuickActions().length > 0;
     dom.contextTrBtn.hidden = !hasText || hasQuickBar;
     dom.contextQaBtn.hidden = !hasText || hasQuickBar;
-    dom.contextTrBtn.textContent = t("翻译 tr", "Translate tr");
-    dom.contextQaBtn.textContent = t("问答 qa", "Ask qa");
+    dom.contextTrBtn.textContent = tKey("window.translate_tr_d6edfe");
+    dom.contextQaBtn.textContent = tKey("window.ask_qa_9b2e19");
 
     const stripKey = kbLabel("panel.strip_context", "Ctrl+Shift+⌫");
     const clearTitle = stripKey
-      ? t(`移除上下文 (${stripKey})`, `Strip Context (${stripKey})`)
-      : t("移除上下文", "Strip Context");
+      ? tKey("launcher.strip_context_with_key", { key: stripKey })
+      : tKey("window.strip_context_c13923");
     dom.contextClearBtn.title = clearTitle;
     dom.contextClearBtn.setAttribute("aria-label", clearTitle);
   }
@@ -1913,21 +1890,15 @@
     dom.multiSelectBar.hidden = !visible;
     if (!visible) return;
 
-    dom.multiSelectCount.textContent = t(
-      `已选 ${count} 项`,
-      `${count} ${count === 1 ? "item" : "items"} selected`
-    );
+    dom.multiSelectCount.textContent = tKey(count === 1 ? "launcher.selected_item_singular" : "launcher.selected_item_plural", { count });
     const askAiKey = kbLabel("panel.ask_ai_selected", "Ctrl+Shift+A");
     dom.multiSelectHint.textContent = askAiKey
-      ? t(
-          `Ctrl/Shift+点击 或 Shift+↑↓ 多选 · ${askAiKey} 问 AI`,
-          `Ctrl/Shift+Click or Shift+↑↓ · ${askAiKey} ask AI`
-        )
-      : t("Ctrl/Shift+点击 或 Shift+↑↓ 多选", "Ctrl/Shift+Click or Shift+↑↓");
+      ? tKey("launcher.multiselect_ask_ai_hint_win", { key: askAiKey })
+      : tKey("launcher.multiselect_hint_win");
     dom.multiSelectAskBtn.textContent = askAiKey
-      ? t(`问 AI (${askAiKey})`, `Ask AI (${askAiKey})`)
-      : t("问 AI", "Ask AI");
-    dom.multiSelectClearBtn.textContent = t("清空", "Clear");
+      ? tKey("launcher.ask_ai_with_key", { key: askAiKey })
+      : tKey("window.ask_ai_8dbaeb");
+    dom.multiSelectClearBtn.textContent = tKey("settings.clear_719ea3");
   }
 
   function finishOnboarding(skipped) {
@@ -1956,12 +1927,12 @@
 
     const step = Math.max(0, Math.min(2, state.onboardingStep || 0));
     state.onboardingStep = step;
-    dom.onboardingStepBadge.textContent = t(`快速上手 ${step + 1}/3`, `Setup ${step + 1}/3`);
-    dom.onboardingSkipBtn.textContent = t("跳过", "Skip");
+    dom.onboardingStepBadge.textContent = tKey("launcher.setup_step", { step: step + 1 });
+    dom.onboardingSkipBtn.textContent = tKey("common.skip");
     dom.onboardingBackBtn.hidden = step === 0;
-    dom.onboardingBackBtn.textContent = t("上一步", "Back");
+    dom.onboardingBackBtn.textContent = tKey("common.back");
     dom.onboardingNextBtn.textContent =
-      step < 2 ? t("下一步", "Next") : t("开始使用", "Get Started");
+      step < 2 ? tKey("common.next") : tKey("launcher.get_started");
 
     dom.onboardingBody.textContent = "";
 
@@ -1970,23 +1941,14 @@
       const hasConflict = Boolean(hs.conflict);
       const isActive = Boolean(hs.active && !hasConflict);
       if (hasConflict) {
-        dom.onboardingTitle.textContent = t("快捷键冲突，需调整", "Hotkey Conflict Detected");
-        dom.onboardingSubtitle.textContent = t(
-          `当前快捷键与系统或其他应用冲突（${hs.conflict}），请修改为未占用的组合键。`,
-          `Your hotkey conflicts with another app (${hs.conflict}). Choose an available shortcut in Settings.`
-        );
+        dom.onboardingTitle.textContent = tKey("launcher.hotkey_conflict_detected");
+        dom.onboardingSubtitle.textContent = tKey("launcher.hotkey_conflict_detail", { conflict: hs.conflict });
       } else if (!isActive) {
-        dom.onboardingTitle.textContent = t("全局快捷键未激活", "Global Hotkey Inactive");
-        dom.onboardingSubtitle.textContent = t(
-          "当前未注册全局呼出快捷键，请在设置中录制一个快捷键以便随时唤醒 Lumen。",
-          "No global hotkey is currently registered. Record a shortcut in Settings to summon Lumen anytime."
-        );
+        dom.onboardingTitle.textContent = tKey("launcher.hotkey_inactive");
+        dom.onboardingSubtitle.textContent = tKey("launcher.hotkey_none_registered");
       } else {
-        dom.onboardingTitle.textContent = t("全局快捷键已就绪", "Global Hotkey Ready");
-        dom.onboardingSubtitle.textContent = t(
-          "在任意窗口按下快捷键，随时搜文件、看预览、划词翻译或直接提问 AI。",
-          "Press your hotkey from any app to search files, preview docs, translate selection, or ask AI."
-        );
+        dom.onboardingTitle.textContent = tKey("launcher.hotkey_ready");
+        dom.onboardingSubtitle.textContent = tKey("launcher.hotkey_press_any_app");
       }
 
       const row = document.createElement("div");
@@ -2000,16 +1962,16 @@
       const status = document.createElement("span");
       status.className = "onboarding-status-pill" + (isActive ? " is-ok" : " is-warn");
       status.textContent = hasConflict
-        ? t("已被占用，建议修改", "Conflict — change recommended")
+        ? tKey("launcher.hotkey_conflict_recommended")
         : isActive
-          ? t("已激活并可随时呼出", "Active and ready")
-          : t("未激活，点击下方修改", "Inactive — configure shortcut");
+          ? tKey("launcher.hotkey_active_ready")
+          : tKey("launcher.hotkey_inactive_hint");
       row.appendChild(status);
 
       const editBtn = document.createElement("button");
       editBtn.type = "button";
       editBtn.className = "panel-btn" + (isActive ? "" : " panel-btn-primary");
-      editBtn.textContent = t("修改快捷键", "Change Hotkey");
+      editBtn.textContent = tKey("launcher.change_hotkey");
       editBtn.addEventListener("click", () => {
         postToHost({ type: "open_settings", tab: "general-hotkey" });
       });
@@ -2017,11 +1979,8 @@
 
       dom.onboardingBody.appendChild(row);
     } else if (step === 1) {
-      dom.onboardingTitle.textContent = t("选择文档全文索引目录", "Choose Content Index Folders");
-      dom.onboardingSubtitle.textContent = t(
-        "开启后可直接按正文关键词检索 PDF、Office 和 Markdown 文档内容。",
-        "Enable full-text search inside PDF, Office, and Markdown files in these folders."
-      );
+      dom.onboardingTitle.textContent = tKey("launcher.onboarding_folders_title");
+      dom.onboardingSubtitle.textContent = tKey("launcher.onboarding_folders_desc");
 
       const grid = document.createElement("div");
       grid.className = "onboarding-choice-grid";
@@ -2029,13 +1988,13 @@
       const folderOptions = [
         {
           key: "onboardingDocs",
-          title: t("文档 (Documents)", "Documents"),
-          desc: t("合同、方案、笔记与学习资料", "Docs, notes, reports & PDFs"),
+          title: tKey("launcher.folder_documents"),
+          desc: tKey("launcher.folder_documents_desc"),
         },
         {
           key: "onboardingDesktop",
-          title: t("桌面 (Desktop)", "Desktop"),
-          desc: t("日常临时文件与高频参考文档", "Active working files on Desktop"),
+          title: tKey("launcher.folder_desktop"),
+          desc: tKey("launcher.folder_desktop_desc"),
         },
       ];
 
@@ -2066,11 +2025,8 @@
 
       dom.onboardingBody.appendChild(grid);
     } else {
-      dom.onboardingTitle.textContent = t("AI 助手快速预设（可选）", "AI Assistant Preset (Optional)");
-      dom.onboardingSubtitle.textContent = t(
-        "可直接按自然语言提问，也可稍后在设置中接入云端 API 或本地大模型。",
-        "Ask natural questions directly, or pick a local model preset now and customize later in Settings."
-      );
+      dom.onboardingTitle.textContent = tKey("launcher.onboarding_ai_title");
+      dom.onboardingSubtitle.textContent = tKey("launcher.onboarding_ai_desc");
 
       const grid = document.createElement("div");
       grid.className = "onboarding-preset-row";
@@ -2078,8 +2034,8 @@
       const presets = [
         {
           id: "later",
-          title: t("稍后在设置中配置", "Configure Later"),
-          desc: t("仅启用本地极速检索与预览", "Fast local search & preview first"),
+          title: tKey("launcher.configure_later"),
+          desc: tKey("launcher.fast_local_first"),
         },
         {
           id: "ollama",
@@ -2140,7 +2096,7 @@
     dom.pinnedSnippets.hidden = !visible;
     if (!visible) return;
 
-    dom.pinnedSnippetsLabel.textContent = t("常用短语", "Snippets");
+    dom.pinnedSnippetsLabel.textContent = tKey("settings.snippets_ae05fb");
     dom.pinnedSnippetsList.textContent = "";
 
     for (const snip of state.pinnedSnippets) {
@@ -2225,8 +2181,8 @@
       clipCheck.setAttribute(
         "aria-label",
         clipOrderIdx >= 0
-          ? t(`已选择第 ${clipOrderIdx + 1} 项`, `Selected #${clipOrderIdx + 1}`)
-          : t("选择剪贴板条目", "Select clipboard item")
+          ? tKey("clipboard.selected_order", { index: clipOrderIdx + 1 })
+          : tKey("clipboard.select_item")
       );
       clipCheck.addEventListener("mousedown", (ev) => ev.preventDefault());
       clipCheck.addEventListener("click", (ev) => {
@@ -2271,7 +2227,7 @@
       const pageNum = Number(row.pdf_page);
       const pagePrefix =
         Number.isInteger(pageNum) && pageNum > 0
-          ? t(`第 ${pageNum} 页 · `, `Page ${pageNum} · `)
+          ? tKey("preview.page_prefix", { page: pageNum })
           : "";
       snipEl.textContent = pagePrefix + row.snippet;
       snipEl.title = snipEl.textContent;
@@ -2296,7 +2252,7 @@
       cloudBadge.className = "row-badge row-badge--cloud";
       cloudBadge.appendChild(createCloudSvg());
       const cloudLabel = document.createElement("span");
-      cloudLabel.textContent = t("仅云端占位 · 零下载", "Cloud Only");
+      cloudLabel.textContent = tKey("window.cloud_only_df69ff");
       cloudBadge.appendChild(cloudLabel);
       badges.appendChild(cloudBadge);
     } else if (row.category_badge) {
@@ -2314,10 +2270,7 @@
       const checkBtn = document.createElement("button");
       checkBtn.type = "button";
       checkBtn.className = "row-check-btn" + (isMultiSelected ? " is-checked" : "");
-      checkBtn.title = t(
-        "勾选用于 AI 问答 (Ctrl+点击 / Shift+↑↓)",
-        "Select for AI (Ctrl+Click / Shift+↑↓)"
-      );
+      checkBtn.title = tKey("launcher.select_for_ai_win");
       checkBtn.setAttribute("aria-label", checkBtn.title);
       checkBtn.setAttribute("aria-pressed", isMultiSelected ? "true" : "false");
       checkBtn.appendChild(createCheckSvg());
@@ -2343,8 +2296,8 @@
       popBtn.className = "row-popout-btn";
       const floatKey = kbLabel("panel.toggle_floating_preview", "F4");
       popBtn.title = floatKey
-        ? t(`独立预览 (Space / ${floatKey})`, `Floating Preview (Space / ${floatKey})`)
-        : t("独立预览 (Space)", "Floating Preview (Space)");
+        ? tKey("preview.floating_space_with_key", { key: floatKey })
+        : tKey("preview.floating_space");
       popBtn.setAttribute("aria-label", popBtn.title);
       popBtn.appendChild(createPopoutSvg());
       popBtn.addEventListener("click", (ev) => {
@@ -2660,7 +2613,7 @@
           path: folder.path,
           kind: "quick_switch_folder",
           availability: "local",
-          category_badge: folder.pinned ? t("置顶目录", "Pinned") : t("当前窗口", "Explorer"),
+          category_badge: folder.pinned ? tKey("window.pinned_f93121") : tKey("window.explorer_8b3ee4"),
           icon_data_uri: null,
           symbol: "folder",
           snippet: null,
@@ -2697,19 +2650,16 @@
             actionBtn.className = "panel-btn empty-state-action";
             actionBtn.textContent =
               diag.kind === "engine_error"
-                ? t("查看索引状态", "Inspect Index Status")
-                : t("前往索引设置", "Open Index Settings");
+                ? tKey("index.inspect_status")
+                : tKey("index.open_settings");
             actionBtn.addEventListener("click", () => {
               postToHost({ type: "open_settings", tab: diag.action_tab });
             });
             dom.emptyState.appendChild(actionBtn);
           }
         } else {
-          dom.emptyStateTitle.textContent = t("未找到匹配结果", "No matching results");
-          dom.emptyStateHint.textContent = t(
-            "可尝试 ext:pdf、kind:folder、img <关键词>、@别名，或缩短关键词。",
-            "Try ext:pdf, kind:folder, img <keywords>, @alias, or a shorter query."
-          );
+          dom.emptyStateTitle.textContent = tKey("window.no_matching_results_274c15");
+          dom.emptyStateHint.textContent = tKey("window.try_ext_pdf_kind_folder_67a6a8");
         }
       } else {
         dom.emptyState.hidden = true;
@@ -2806,12 +2756,12 @@
     }
 
     const pState = state.inlinePreview || { type: "hidden" };
-    dom.previewPopoutLabel.textContent = t("独立预览", "Pop Out");
+    dom.previewPopoutLabel.textContent = tKey("window.pop_out_a1792a");
     const floatPreviewKey = kbLabel("panel.toggle_floating_preview", "F4");
     dom.previewPopoutBtn.title = floatPreviewKey
-      ? t(`独立窗口预览 (Space / ${floatPreviewKey})`, `Open Floating Preview (Space / ${floatPreviewKey})`)
-      : t("独立窗口预览 (Space)", "Open Floating Preview (Space)");
-    dom.previewCloseBtn.title = t("关闭内嵌预览 (Esc)", "Close Inline Preview (Esc)");
+      ? tKey("preview.open_floating_space_with_key", { key: floatPreviewKey })
+      : tKey("preview.open_floating_space");
+    dom.previewCloseBtn.title = tKey("window.close_inline_preview_esc_18a5a9");
 
     dom.previewLoading.hidden = true;
     dom.previewLoading.classList.remove("is-overlay");
@@ -2827,23 +2777,20 @@
     dom.previewFormatBadge.hidden = true;
 
     if (pState.type === "ready") {
-      dom.previewTitle.textContent = pState.title || pState.path || t("预览", "Preview");
+      dom.previewTitle.textContent = pState.title || pState.path || tKey("clipboard.preview_f1fbb2");
       if (pState.format) {
         dom.previewFormatBadge.hidden = false;
         dom.previewFormatBadge.textContent = String(pState.format).toUpperCase();
       }
       if (typeof pState.match_count === "number" && pState.match_count > 0) {
         dom.previewMatchBadge.hidden = false;
-        dom.previewMatchBadge.textContent = t(
-          `${pState.match_count} 处命中`,
-          `${pState.match_count} matches`
-        );
+        dom.previewMatchBadge.textContent = tKey("preview.matches_count", { count: pState.match_count });
       }
 
       const sheets = Array.isArray(pState.sheet_names) ? pState.sheet_names : [];
       if (sheets.length > 1) {
         dom.previewSheets.hidden = false;
-        dom.previewSheets.setAttribute("aria-label", t("工作表", "Sheets"));
+        dom.previewSheets.setAttribute("aria-label", tKey("window.sheets_3a97f9"));
         dom.previewSheets.textContent = "";
         sheets.forEach((name, idx) => {
           const tab = document.createElement("button");
@@ -2867,22 +2814,19 @@
           ? Math.min(totalPages, Math.floor(rawCur))
           : 1;
         dom.previewPages.hidden = false;
-        dom.previewPages.setAttribute("aria-label", t("PDF 页码导航", "PDF page navigation"));
+        dom.previewPages.setAttribute("aria-label", tKey("window.pdf_page_navigation_0a5ebd"));
         if (dom.previewPagePrev) {
           dom.previewPagePrev.disabled = currentPage <= 1;
-          dom.previewPagePrev.title = t("上一页", "Previous page");
-          dom.previewPagePrev.setAttribute("aria-label", t("上一页", "Previous page"));
+          dom.previewPagePrev.title = tKey("window.previous_page_81f547");
+          dom.previewPagePrev.setAttribute("aria-label", tKey("window.previous_page_81f547"));
         }
         if (dom.previewPageNext) {
           dom.previewPageNext.disabled = currentPage >= totalPages;
-          dom.previewPageNext.title = t("下一页", "Next page");
-          dom.previewPageNext.setAttribute("aria-label", t("下一页", "Next page"));
+          dom.previewPageNext.title = tKey("window.next_page_4bfc19");
+          dom.previewPageNext.setAttribute("aria-label", tKey("window.next_page_4bfc19"));
         }
         if (dom.previewPageIndicator) {
-          dom.previewPageIndicator.textContent = t(
-            `第 ${currentPage} / ${totalPages} 页`,
-            `Page ${currentPage} / ${totalPages}`
-          );
+          dom.previewPageIndicator.textContent = tKey("preview.page_of_total", { current: currentPage, total: totalPages });
         }
       }
 
@@ -2895,7 +2839,7 @@
           clearIframeRevealTimer();
           dom.previewLoading.classList.add("is-overlay");
           dom.previewLoading.hidden = false;
-          dom.previewLoadingText.textContent = t("正在渲染预览…", "Rendering preview…");
+          dom.previewLoadingText.textContent = tKey("window.rendering_preview_7d790c");
           dom.previewLoadingPath.textContent = pState.path || "";
           dom.previewFrame.src = pState.url;
           iframeRevealTimer = setTimeout(() => {
@@ -2907,8 +2851,8 @@
         }
       } else {
         dom.previewUnavailable.hidden = false;
-        dom.previewUnavailableTitle.textContent = t("无法加载预览", "Preview blocked");
-        dom.previewUnavailableReason.textContent = t("预览来源未通过本地隔离校验。", "Preview origin failed isolation check.");
+        dom.previewUnavailableTitle.textContent = tKey("window.preview_blocked_c2244f");
+        dom.previewUnavailableReason.textContent = tKey("window.preview_origin_failed_isolation_check_99f754");
         dom.previewUnavailablePath.textContent = pState.path || "";
       }
       return;
@@ -2924,26 +2868,23 @@
 
     if (pState.type === "placeholder") {
       state.currentPlaceholderPath = pState.path || "";
-      dom.previewTitle.textContent = pState.name || t("云端占位文件", "Cloud Placeholder");
+      dom.previewTitle.textContent = pState.name || tKey("window.cloud_placeholder_079047");
       dom.previewPlaceholder.hidden = false;
-      dom.previewPlaceholderBadge.textContent = t("仅云端占位 · 零下载", "Cloud Only · Zero Download");
+      dom.previewPlaceholderBadge.textContent = tKey("window.cloud_only_zero_download_7bfea2");
       dom.previewPlaceholderName.textContent = pState.name || "";
       dom.previewPlaceholderProvider.textContent = pState.provider || "OneDrive";
       dom.previewPlaceholderPath.textContent = pState.path || "";
-      dom.previewPlaceholderNote.textContent = t(
-        "该文件当前仅保存在云端。Lumen 不会自动触发下载，避免占用本地空间或流量。",
-        "This file is stored online-only. Lumen will not hydrate or download it automatically."
-      );
-      dom.previewHydrateBtn.textContent = t("同步并预览", "Download & Preview");
+      dom.previewPlaceholderNote.textContent = tKey("window.this_file_is_stored_online_342df7");
+      dom.previewHydrateBtn.textContent = tKey("window.download_preview_d32a79");
       const inlineKey = kbLabel("panel.toggle_inline_preview", "Ctrl+Y");
       dom.previewPlaceholderHint.textContent = inlineKey
-        ? t(`${inlineKey} / 空格 将同步云端副本`, `${inlineKey} / Space will sync a cloud copy`)
-        : t("空格 将同步云端副本", "Space will sync a cloud copy");
+        ? tKey("preview.key_space_sync_cloud", { key: inlineKey })
+        : tKey("preview.space_sync_cloud");
       return;
     }
 
     if (pState.type === "downloading") {
-      dom.previewTitle.textContent = pState.name || t("正在下载云端副本", "Downloading Cloud Copy");
+      dom.previewTitle.textContent = pState.name || tKey("window.downloading_cloud_copy_9e51aa");
       dom.previewDownloading.hidden = false;
       dom.previewDownloadingProvider.textContent = pState.provider || "OneDrive";
       dom.previewDownloadingName.textContent = pState.name || "";
@@ -2954,16 +2895,16 @@
         dom.previewDownloadingPct.textContent = `${clamped}%`;
       } else {
         dom.previewDownloadingProgress.removeAttribute("value");
-        dom.previewDownloadingPct.textContent = t("同步中…", "Syncing…");
+        dom.previewDownloadingPct.textContent = tKey("window.syncing_221ca6");
       }
-      dom.previewCancelDownloadBtn.textContent = t("取消", "Cancel");
+      dom.previewCancelDownloadBtn.textContent = tKey("common.cancel");
       return;
     }
 
     if (pState.type === "unavailable") {
-      dom.previewTitle.textContent = t("暂不支持预览", "Preview Unavailable");
+      dom.previewTitle.textContent = tKey("window.preview_unavailable_ce7c8b");
       dom.previewUnavailable.hidden = false;
-      dom.previewUnavailableTitle.textContent = t("无法内嵌预览", "Cannot preview inline");
+      dom.previewUnavailableTitle.textContent = tKey("window.cannot_preview_inline_8effd7");
       dom.previewUnavailableReason.textContent = pState.reason || "";
       dom.previewUnavailablePath.textContent = pState.path || "";
       return;
@@ -2971,9 +2912,9 @@
 
     const loadingPath = (pState.path || (state.overlay && state.overlay.path) || "");
     const parts = loadingPath.split(/[\\/]/);
-    dom.previewTitle.textContent = parts[parts.length - 1] || t("预览", "Preview");
+    dom.previewTitle.textContent = parts[parts.length - 1] || tKey("clipboard.preview_f1fbb2");
     dom.previewLoading.hidden = false;
-    dom.previewLoadingText.textContent = t("正在准备本地预览…", "Preparing local preview…");
+    dom.previewLoadingText.textContent = tKey("window.preparing_local_preview_a1dce8");
     dom.previewLoadingPath.textContent = loadingPath;
   }
 
@@ -3554,7 +3495,7 @@
 
     const modeLower = String(ai.mode || "translate").toLowerCase();
     const isTranslate = modeLower.startsWith("tr");
-    dom.aiModeBadge.textContent = isTranslate ? t("AI 翻译", "AI Translate") : t("AI 问答", "AI Q&A");
+    dom.aiModeBadge.textContent = isTranslate ? tKey("window.ai_translate_0eba87") : tKey("window.ai_q_a_dcbf16");
 
     if (ai.provider_name || ai.model) {
       dom.aiProviderBadge.hidden = false;
@@ -3573,17 +3514,17 @@
     dom.aiStatusPill.className = "panel-status-pill";
     if (isBusy) {
       dom.aiStatusPill.classList.add("is-busy");
-      dom.aiStatusPill.textContent = t("生成中…", "Streaming…");
+      dom.aiStatusPill.textContent = tKey("window.streaming_a37cc1");
     } else if (isErr) {
       dom.aiStatusPill.classList.add("is-err");
-      dom.aiStatusPill.textContent = t("失败", "Error");
+      dom.aiStatusPill.textContent = tKey("common.error");
     } else if (isCanceled) {
-      dom.aiStatusPill.textContent = t("已取消", "Canceled");
+      dom.aiStatusPill.textContent = tKey("window.canceled_f840ac");
     } else if (isDone || ai.output) {
       dom.aiStatusPill.classList.add("is-ok");
-      dom.aiStatusPill.textContent = t("已完成", "Done");
+      dom.aiStatusPill.textContent = tKey("common.done");
     } else {
-      dom.aiStatusPill.textContent = t("就绪", "Ready");
+      dom.aiStatusPill.textContent = tKey("settings.ready_20c7c5");
     }
 
     dom.aiTargetLang.hidden = !isTranslate;
@@ -3594,13 +3535,13 @@
     const hasOutput = Boolean(ai.output && ai.output.length > 0);
     const hasSource = Boolean(ai.source_text && ai.source_text.trim().length > 0);
     dom.aiCancelBtn.hidden = !isBusy;
-    dom.aiCancelBtn.textContent = t("取消", "Cancel");
+    dom.aiCancelBtn.textContent = tKey("common.cancel");
 
     dom.aiRetryBtn.hidden = isBusy || !hasSource || (!isErr && !isCanceled);
-    dom.aiRetryBtn.textContent = t("重试", "Retry");
+    dom.aiRetryBtn.textContent = tKey("ui.retry_9f5cd8");
 
     dom.aiReplaceBtn.hidden = isBusy || !hasOutput || !ai.can_replace;
-    dom.aiReplaceBtn.textContent = t("替换原文本", "Replace");
+    dom.aiReplaceBtn.textContent = tKey("ai.replace_a7cf7b");
 
     if (dom.aiOpenWindowBtn) {
       dom.aiOpenWindowBtn.hidden = isTranslate;
@@ -3608,11 +3549,11 @@
     }
 
     dom.aiCopyBtn.hidden = !hasOutput;
-    dom.aiCopyBtn.textContent = t("复制", "Copy");
+    dom.aiCopyBtn.textContent = tKey("common.copy");
 
     if (hasSource) {
       dom.aiSourceLine.hidden = false;
-      dom.aiSourceLine.textContent = `${t("输入：", "Source: ")}${String(ai.source_text).replace(/\s+/g, " ").trim()}`;
+      dom.aiSourceLine.textContent = `${tKey("window.source_f59a85")}${String(ai.source_text).replace(/\s+/g, " ").trim()}`;
     } else {
       dom.aiSourceLine.hidden = true;
       dom.aiSourceLine.textContent = "";
@@ -3636,7 +3577,7 @@
       resetQaMarkdownStreamState();
       dom.aiOutputText.classList.remove("is-markdown");
       delete dom.aiOutputText.dataset.mdSource;
-      dom.aiOutputText.textContent = ai.output || (isBusy ? t("正在等待模型响应…", "Waiting for model response…") : "");
+      dom.aiOutputText.textContent = ai.output || (isBusy ? tKey("window.waiting_for_model_response_5cbc61") : "");
     }
     if (dom.aiCitationsBar && dom.aiCitationsHeader && dom.aiCitationsList) {
       const citations = Array.isArray(ai.citations) ? ai.citations : [];
@@ -3678,7 +3619,7 @@
         dom.aiCitationsList.textContent = "";
       }
     }
-    dom.aiCloseBtn.title = t("关闭 (Esc)", "Close (Esc)");
+    dom.aiCloseBtn.title = tKey("window.close_esc_6ae84e");
   }
 
   function renderScriptOutputCard() {
@@ -3686,14 +3627,14 @@
     dom.scriptOutputCard.hidden = !script;
     if (!script) return;
 
-    dom.scriptTitle.textContent = script.title || script.script_id || t("脚本输出", "Script Output");
+    dom.scriptTitle.textContent = script.title || script.script_id || tKey("window.script_output_5a301a");
     const exitOk = Number(script.exit_code) === 0;
     dom.scriptExitBadge.className = "panel-status-pill " + (exitOk ? "is-ok" : "is-err");
     dom.scriptExitBadge.textContent = `exit ${script.exit_code}`;
 
     if (script.truncated) {
       dom.scriptTruncatedBadge.hidden = false;
-      dom.scriptTruncatedBadge.textContent = t("输出已截断", "Truncated");
+      dom.scriptTruncatedBadge.textContent = tKey("window.truncated_969137");
     } else {
       dom.scriptTruncatedBadge.hidden = true;
       dom.scriptTruncatedBadge.textContent = "";
@@ -3706,11 +3647,11 @@
     dom.scriptStderr.hidden = stderrText.length === 0;
     dom.scriptStderr.textContent = stderrText;
     dom.scriptEmptyNote.hidden = stdoutText.length > 0 || stderrText.length > 0;
-    dom.scriptEmptyNote.textContent = t("脚本执行完成，无输出内容。", "Script finished with no output.");
+    dom.scriptEmptyNote.textContent = tKey("window.script_finished_with_no_output_dc8b76");
 
-    dom.scriptCopyBtn.textContent = t("复制输出", "Copy Output");
+    dom.scriptCopyBtn.textContent = tKey("ui.copy_output_39a5cd");
     dom.scriptCopyBtn.hidden = stdoutText.length === 0 && stderrText.length === 0;
-    dom.scriptCloseBtn.title = t("关闭 (Esc)", "Close (Esc)");
+    dom.scriptCloseBtn.title = tKey("window.close_esc_6ae84e");
   }
 
   function renderScriptArgPromptCard() {
@@ -3719,8 +3660,8 @@
     dom.scriptArgCard.hidden = !prompt;
     if (!prompt) return;
 
-    dom.scriptArgBadge.textContent = t("脚本参数", "Script Argument");
-    dom.scriptArgTitle.textContent = prompt.title || prompt.script_id || t("运行脚本", "Run Script");
+    dom.scriptArgBadge.textContent = tKey("window.script_argument_7d0331");
+    dom.scriptArgTitle.textContent = prompt.title || prompt.script_id || tKey("window.run_script_9c520c");
     if (prompt.alias) {
       dom.scriptArgAlias.hidden = false;
       dom.scriptArgAlias.textContent = prompt.alias;
@@ -3729,11 +3670,11 @@
       dom.scriptArgAlias.textContent = "";
     }
     dom.scriptArgInput.placeholder =
-      prompt.placeholder || t("输入参数后按 Enter 运行…", "Enter argument and press Enter…");
-    dom.scriptArgHint.textContent = t("Enter 运行 · Esc 取消", "Enter to run · Esc to cancel");
-    dom.scriptArgCancelBtn.textContent = t("取消", "Cancel");
-    dom.scriptArgSubmitBtn.textContent = t("运行", "Run");
-    dom.scriptArgCloseBtn.title = t("取消 (Esc)", "Cancel (Esc)");
+      prompt.placeholder || tKey("window.enter_argument_and_press_enter_3e2ca6");
+    dom.scriptArgHint.textContent = tKey("window.enter_to_run_esc_to_2da071");
+    dom.scriptArgCancelBtn.textContent = tKey("common.cancel");
+    dom.scriptArgSubmitBtn.textContent = tKey("ui.run_b1b392");
+    dom.scriptArgCloseBtn.title = tKey("window.cancel_esc_9c2c5e");
   }
 
   function formatClipboardTime(rawTs) {
@@ -3819,10 +3760,7 @@
     dom.clipboardDetailFiles.textContent = "";
 
     if (selection.length > 1) {
-      dom.clipboardDetailSource.textContent = t(
-        `已选 ${selection.length} 项`,
-        `${selection.length} selected`
-      );
+      dom.clipboardDetailSource.textContent = tKey("launcher.selected_count", { count: selection.length });
       dom.clipboardDetailTime.textContent = "";
       dom.clipboardDetailAlias.hidden = true;
       dom.clipboardDetailPinned.hidden = true;
@@ -3834,7 +3772,7 @@
         if (uri) {
           node.className = "clipboard-detail-image";
           node.src = uri;
-          node.alt = clip.preview || t("图片", "Image");
+          node.alt = clip.preview || tKey("clipboard.image_50e19f");
         } else {
           node.textContent =
             clip.text ||
@@ -3849,13 +3787,13 @@
 
     const kindLower = String(item.kind || "").toLowerCase();
     const fallbackSource = kindLower.includes("img") || kindLower.includes("image")
-      ? t("剪贴板图片", "Clipboard Image")
+      ? tKey("tray.clipboard_image_0be8bb")
       : kindLower.includes("file")
-      ? t("剪贴板文件", "Clipboard Files")
-      : t("剪贴板文本", "Clipboard Text");
+      ? tKey("window.clipboard_files_69bb42")
+      : tKey("window.clipboard_text_47b641");
     dom.clipboardDetailSource.textContent = item.source_app || fallbackSource;
     dom.clipboardDetailPinned.hidden = !item.pinned;
-    dom.clipboardDetailPinned.textContent = t("已置顶", "Pinned");
+    dom.clipboardDetailPinned.textContent = tKey("apps.pinned_badge");
 
     if (item.alias) {
       dom.clipboardDetailAlias.hidden = false;
@@ -3880,21 +3818,18 @@
     if (editingThis && dom.clipboardEditWrap) {
       dom.clipboardEditWrap.hidden = false;
       if (dom.clipboardEditHint) {
-        dom.clipboardEditHint.textContent = t(
-          "Ctrl+Enter 保存 · Esc 取消",
-          "Ctrl+Enter Save · Esc Cancel"
-        );
+        dom.clipboardEditHint.textContent = tKey("common.edit_save_cancel_hint_win");
       }
       if (dom.clipboardEditSaveBtn) {
-        dom.clipboardEditSaveBtn.textContent = t("保存", "Save");
+        dom.clipboardEditSaveBtn.textContent = tKey("common.save");
       }
       if (dom.clipboardEditCancelBtn) {
-        dom.clipboardEditCancelBtn.textContent = t("取消", "Cancel");
+        dom.clipboardEditCancelBtn.textContent = tKey("common.cancel");
       }
     } else if (imgUri) {
       dom.clipboardDetailImageWrap.hidden = false;
       dom.clipboardDetailImage.src = imgUri;
-      dom.clipboardDetailImage.alt = item.preview || t("剪贴板图片预览", "Clipboard image preview");
+      dom.clipboardDetailImage.alt = item.preview || tKey("window.clipboard_image_preview_6d4b4e");
     }
     if (!editingThis && paths.length > 0) {
       dom.clipboardDetailFiles.hidden = false;
@@ -3918,8 +3853,8 @@
       const inlineClipKey = kbLabel("panel.toggle_inline_preview", "Ctrl+Y");
       dom.clipboardDetailText.textContent = isImageKind
         ? (inlineClipKey
-            ? t(`剪贴板图片已保存，按 ${inlineClipKey} 或点击下方「放大预览」查看完整图像。`, `Clipboard image captured. Press ${inlineClipKey} or click Preview below for full view.`)
-            : t("剪贴板图片已保存，点击下方「放大预览」查看完整图像。", "Clipboard image captured. Click Preview below for full view."))
+            ? tKey("clipboard.image_captured_with_key", { key: inlineClipKey })
+            : tKey("clipboard.image_captured_no_key"))
         : (item.text || item.preview || "");
     }
 
@@ -3931,31 +3866,31 @@
     const clipCopyKey = kbLabel("panel.clipboard_quick_action", "Shift+↵");
     const clipPreviewKey = kbLabel("panel.toggle_inline_preview", "Ctrl+Y");
     dom.clipboardCopyBtn.textContent = clipCopyKey
-      ? t(`复制 (${clipCopyKey})`, `Copy (${clipCopyKey})`)
-      : t("复制", "Copy");
+      ? tKey("common.copy_with_key", { key: clipCopyKey })
+      : tKey("common.copy");
     if (dom.clipboardEditBtn) {
       dom.clipboardEditBtn.hidden = !isTextKind || editingThis;
-      dom.clipboardEditBtn.textContent = t("编辑", "Edit");
+      dom.clipboardEditBtn.textContent = tKey("ui.edit_530164");
     }
     if (dom.clipboardSelectModeBtn) {
       dom.clipboardSelectModeBtn.textContent = state.clipboardMultiSelect
-        ? t("完成多选", "Done")
-        : t("多选", "Select");
+        ? tKey("common.done")
+        : tKey("ui.select_859822");
       dom.clipboardSelectModeBtn.classList.toggle("is-active", state.clipboardMultiSelect);
     }
     if (dom.clipboardPreviewBtn) {
       dom.clipboardPreviewBtn.hidden = !(Boolean(imgUri) || isImageKind || isFilesKind);
       dom.clipboardPreviewBtn.textContent = clipPreviewKey
-        ? t(`放大预览 (${clipPreviewKey})`, `Preview (${clipPreviewKey})`)
-        : t("放大预览", "Preview");
+        ? tKey("common.preview_with_key", { key: clipPreviewKey })
+        : tKey("clipboard.preview_f1fbb2");
     }
-    dom.clipboardSaveSnippetBtn.textContent = t("存为短语…", "Save as Snippet…");
+    dom.clipboardSaveSnippetBtn.textContent = tKey("clipboard.save_as_snippet_9822d4");
     dom.clipboardSaveSnippetBtn.disabled = !snippetContent.trim();
     dom.clipboardPinBtn.textContent = item.pinned
-      ? t("取消置顶", "Unpin")
-      : t("置顶", "Pin");
-    dom.clipboardDeleteBtn.textContent = t("删除", "Delete");
-    dom.clipboardClearUnpinnedBtn.textContent = t("清空未置顶", "Clear Unpinned");
+      ? tKey("agent.unpin")
+      : tKey("agent.pin");
+    dom.clipboardDeleteBtn.textContent = tKey("clipboard.delete_f6fdbe");
+    dom.clipboardClearUnpinnedBtn.textContent = tKey("window.clear_unpinned_f4270d");
   }
 
   function currentContextTargetPath() {
@@ -4032,12 +3967,12 @@
   function formatScanPhase(phase) {
     const raw = String(phase || "").trim();
     const norm = raw.toLowerCase();
-    if (!norm || norm === "scan" || norm === "scanning") return t("扫描中", "Scanning");
-    if (norm === "walk" || norm === "walking") return t("遍历中", "Walking");
+    if (!norm || norm === "scan" || norm === "scanning") return tKey("window.scanning_e230f6");
+    if (norm === "walk" || norm === "walking") return tKey("window.walking_67f294");
     if (norm === "commit" || norm === "committing" || norm === "write" || norm === "writing") {
-      return t("写入索引", "Committing");
+      return tKey("window.committing_fd5ac9");
     }
-    if (norm === "mft" || norm === "ntfs") return t("MFT 扫描", "MFT Scan");
+    if (norm === "mft" || norm === "ntfs") return tKey("window.mft_scan_f28ec7");
     return raw;
   }
 
@@ -4053,7 +3988,7 @@
     if (state.results.length > 0 && state.searchDiagnostic && state.searchDiagnostic.title) {
       const diag = state.searchDiagnostic;
       dom.statusDot.classList.add(diag.kind === "indexing" ? "is-indexing" : "is-pending");
-      const actionSuffix = diag.action_tab ? t(" · 点击设置", " · Settings") : "";
+      const actionSuffix = diag.action_tab ? tKey("common.dot_settings") : "";
       const summary = diag.title + actionSuffix;
       dom.statusText.textContent = summary;
       dom.statusText.title = diag.detail || diag.title;
@@ -4079,7 +4014,7 @@
       const text =
         i18nVal && i18nVal !== "status.file_indexing_off"
           ? i18nVal
-          : t("文件索引已关闭", "File indexing off");
+          : tKey("status.file_indexing_off");
       dom.statusText.textContent = text;
       dom.statusText.title = text;
       return;
@@ -4088,7 +4023,7 @@
     if (idxStatus.indexing_paused) {
       dom.statusDot.classList.add("is-pending");
       const countPart = idxStatus.total_items > 0 ? ` · ${idxStatus.total_items}` : "";
-      const text = t(`索引已暂停${countPart}`, `Indexing paused${countPart}`);
+      const text = tKey("index.status_paused", { count_part: countPart });
       dom.statusText.textContent = text;
       dom.statusText.title = text;
       return;
@@ -4111,7 +4046,7 @@
         dom.statusText.title = text;
       } else {
         const countPart = idxStatus.total_items > 0 ? ` · ${idxStatus.total_items}` : "";
-        const text = idxStatus.message || t(`索引中${countPart}`, `Indexing${countPart}`);
+        const text = idxStatus.message || tKey("index.status_indexing", { count_part: countPart });
         dom.statusText.textContent = text;
         dom.statusText.title = text;
       }
@@ -4127,8 +4062,8 @@
       const total = Number(content.total) || 0;
       activeParts.push(
         total > 0
-          ? t(`正文 ${checked}/${total}`, `Content ${checked}/${total}`)
-          : t(`正文 ${checked}`, `Content ${checked}`)
+          ? tKey("index.pill_content_progress", { checked, total })
+          : tKey("index.pill_content_count", { checked })
       );
     }
 
@@ -4142,8 +4077,8 @@
       const limit = Number(semantic.chunk_limit) || 0;
       activeParts.push(
         limit > 0
-          ? t(`语义 ${embedded}/${limit}`, `Semantic ${embedded}/${limit}`)
-          : t(`语义 ${embedded}`, `Semantic ${embedded}`)
+          ? tKey("index.pill_semantic_progress", { embedded, limit })
+          : tKey("index.pill_semantic_count", { embedded })
       );
     }
 
@@ -4153,8 +4088,8 @@
       const limit = Number(image.vector_limit) || 0;
       activeParts.push(
         limit > 0
-          ? t(`图片 ${vectors}/${limit}`, `Images ${vectors}/${limit}`)
-          : t(`图片 ${vectors}`, `Images ${vectors}`)
+          ? tKey("index.pill_images_progress", { vectors, limit })
+          : tKey("index.pill_images_count", { vectors })
       );
     }
 
@@ -4169,7 +4104,7 @@
     if (watcherState === "error" || watcherState === "degraded") {
       dom.statusDot.classList.add("is-pending");
       const countPart = idxStatus.total_items > 0 ? ` · ${idxStatus.total_items}` : "";
-      const text = t(`监控异常${countPart}`, `Watcher issue${countPart}`);
+      const text = tKey("index.status_watcher_issue", { count_part: countPart });
       dom.statusText.textContent = text;
       dom.statusText.title = idxStatus.watcher_error || text;
       return;
@@ -4179,14 +4114,14 @@
       const countText = idxStatus.total_items > 0
         ? (window.LumenI18n
             ? window.LumenI18n.tKey("index.ready_count", { count: idxStatus.total_items })
-            : t(`已就绪 · ${idxStatus.total_items} 项`, `Ready · ${idxStatus.total_items} items`))
-        : t("已就绪", "Ready");
+            : tKey("index.ready_count", { count: idxStatus.total_items }))
+        : tKey("settings.ready_20c7c5");
       const text = idxStatus.message || countText;
       dom.statusText.textContent = text;
       dom.statusText.title = text;
     } else {
       dom.statusDot.classList.add("is-pending");
-      const text = idxStatus.message || t("准备索引…", "Preparing index…");
+      const text = idxStatus.message || tKey("ui.preparing_index_c39057");
       dom.statusText.textContent = text;
       dom.statusText.title = text;
     }
@@ -4207,21 +4142,18 @@
 
     const discoverLabel = window.LumenI18n
       ? window.LumenI18n.tKey("footer.commands_filters")
-      : t("命令与筛选", "Commands & Filters");
+      : tKey("footer.commands_filters");
     const discoverHelp = window.LumenI18n
       ? window.LumenI18n.tKey("footer.commands_filters_help")
-      : t(
-          "输入 ? 查看全部命令与筛选语法（s: 大小、m: 时间、kind: 类型、ext: 扩展名）",
-          "Type ? to browse commands & filters (s: size, m: modified, kind:, ext:)"
-        );
-    const scopeLabel = window.LumenI18n ? window.LumenI18n.tKey("footer.scope") : t("进目录", "Scope");
-    const floatLabel = window.LumenI18n ? window.LumenI18n.tKey("footer.float") : t("弹窗", "Float");
-    const escActionLabel = emptyPanel ? t("关闭", "Close") : t("清空", "Clear");
+      : tKey("footer.commands_filters_help");
+    const scopeLabel = window.LumenI18n ? window.LumenI18n.tKey("footer.scope") : tKey("footer.scope");
+    const floatLabel = window.LumenI18n ? window.LumenI18n.tKey("footer.float") : tKey("footer.float");
+    const escActionLabel = emptyPanel ? tKey("common.close") : tKey("settings.clear_719ea3");
     const kbSig = keybindings ? keybindings.signature() : "";
     const history = state.panelMode === "clipboard";
     if (dom.clipboardFooterDeleteBtn) {
       dom.clipboardFooterDeleteBtn.hidden = !history || !state.results.length || isContextMenuOpen();
-      dom.clipboardFooterDeleteBtn.textContent = t("删除 Del", "Delete Del");
+      dom.clipboardFooterDeleteBtn.textContent = tKey("common.delete_del");
     }
     const footerKey = history
       ? `history|${state.locale || ""}`
@@ -4233,10 +4165,7 @@
       lastFooterLegendKey = footerKey;
       dom.footerLegend.textContent = "";
       if (history) {
-        dom.footerLegend.textContent = t(
-          "Ctrl 点选多项 · Shift 连选 · ↵ 粘贴/复制 · Ctrl+↵ 粘贴并返回",
-          "Ctrl+click multi-select · Shift range · ↵ Paste/Copy · Ctrl+↵ Paste & return"
-        );
+        dom.footerLegend.textContent = tKey("clipboard.footer_hint_win");
       } else if (noResultsPanel) {
         const discoverBtn = document.createElement("button");
         discoverBtn.type = "button";
@@ -4281,16 +4210,16 @@
         const previewKey = kbLabel("panel.toggle_inline_preview", "Ctrl+Y");
         const menuKey = kbLabel("panel.toggle_context_menu", "Ctrl+K");
         const pairs = [
-          ["↑↓", t("选择", "Select")],
-          ["↵", isZh() ? "打开/定位" : t("打开", "Open")],
+          ["↑↓", tKey("ui.select_859822")],
+          ["↵", isZh() ? "打开/定位" : tKey("common.open")],
           ["Tab", scopeLabel],
         ];
         if (previewKey) {
-          pairs.push([previewKey, t("预览", "Preview")]);
+          pairs.push([previewKey, tKey("clipboard.preview_f1fbb2")]);
         }
-        pairs.push([t("空格", "Space"), floatLabel]);
+        pairs.push([tKey("ui.space_6d8c9b"), floatLabel]);
         if (menuKey) {
-          pairs.push([menuKey, t("动作", "Actions")]);
+          pairs.push([menuKey, tKey("ui.actions_c3cd63")]);
         }
 
         pairs.forEach(([key, desc], idx) => {
@@ -4315,8 +4244,8 @@
 
     const settingsKey = kbLabel("panel.open_settings", "Ctrl+,");
     const settingsLabel = settingsKey
-      ? t(`设置 (${settingsKey})`, `Settings (${settingsKey})`)
-      : t("设置", "Settings");
+      ? tKey("common.settings_with_key", { key: settingsKey })
+      : tKey("common.settings");
     dom.openSettingsBtn.title = settingsLabel;
     dom.openSettingsBtn.setAttribute("aria-label", settingsLabel);
   }
@@ -4928,10 +4857,10 @@
     if (/^[a-z]:[\\/]/.test(lower)) {
       return [];
     }
-    const labelSize = window.LumenI18n ? window.LumenI18n.tKey("filter.hint_size") : t("大小", "Size");
-    const labelMod = window.LumenI18n ? window.LumenI18n.tKey("filter.hint_modified") : t("修改时间", "Modified");
-    const labelKind = window.LumenI18n ? window.LumenI18n.tKey("filter.hint_kind") : t("类型", "Kind");
-    const labelExt = window.LumenI18n ? window.LumenI18n.tKey("filter.hint_ext") : t("扩展名", "Ext");
+    const labelSize = window.LumenI18n ? window.LumenI18n.tKey("filter.hint_size") : tKey("filter.hint_size");
+    const labelMod = window.LumenI18n ? window.LumenI18n.tKey("filter.hint_modified") : tKey("filter.hint_modified");
+    const labelKind = window.LumenI18n ? window.LumenI18n.tKey("filter.hint_kind") : tKey("filter.hint_kind");
+    const labelExt = window.LumenI18n ? window.LumenI18n.tKey("filter.hint_ext") : tKey("filter.hint_ext");
 
     if (["s", "si", "siz", "size", "sz"].includes(lower)) {
       return [
@@ -5019,7 +4948,7 @@
     if (dom.filterHintsLabel) {
       dom.filterHintsLabel.textContent = window.LumenI18n
         ? window.LumenI18n.tKey("filter.hint_label")
-        : t("筛选", "Filter");
+        : tKey("filter.hint_label");
     }
     dom.filterHintsList.textContent = "";
     const frag = document.createDocumentFragment();
@@ -5485,10 +5414,7 @@
       if (dom.previewPagePrev) dom.previewPagePrev.disabled = page <= 1;
       if (dom.previewPageNext) dom.previewPageNext.disabled = page >= total;
       if (dom.previewPageIndicator) {
-        dom.previewPageIndicator.textContent = t(
-          `第 ${page} / ${total} 页`,
-          `Page ${page} / ${total}`
-        );
+        dom.previewPageIndicator.textContent = tKey("preview.page_of_total", { current: page, total });
       }
     } else if (msg.type === "lumen-preview-key") {
       if (msg.key === "Escape") {
@@ -5753,14 +5679,11 @@
     pendingClipDeletion = ids;
     if (dom.deleteSkip) dom.deleteSkip.checked = false;
     if (dom.deleteTitle) {
-      dom.deleteTitle.textContent = t(
-        `删除选中的 ${ids.length} 条记录？`,
-        `Delete ${ids.length} selected clip(s)?`
-      );
+      dom.deleteTitle.textContent = tKey("clipboard.delete_confirm_title", { count: ids.length });
     }
-    if (dom.deleteLabel) dom.deleteLabel.textContent = t("下次不再提示", "Don’t ask again");
-    if (dom.deleteAccept) dom.deleteAccept.textContent = t("删除", "Delete");
-    if (dom.deleteCancel) dom.deleteCancel.textContent = t("取消", "Cancel");
+    if (dom.deleteLabel) dom.deleteLabel.textContent = tKey("clipboard.dont_ask_again");
+    if (dom.deleteAccept) dom.deleteAccept.textContent = tKey("clipboard.delete_f6fdbe");
+    if (dom.deleteCancel) dom.deleteCancel.textContent = tKey("common.cancel");
     dom.deleteDialog.showModal();
   }
 

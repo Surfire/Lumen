@@ -4,34 +4,26 @@ import SwiftUI
 /// Embed as one region below the selected row, or to the right of the same
 /// results list on wider layouts. The launcher owns focus, keyboard, and selection.
 public struct MacInlinePreviewView: View {
-    public enum Language { case simplifiedChinese, english }
     public let state: InlinePreviewState
     private let image: NSImage?
-    public let language: Language
+    public let locale: LumenLocale
     private let onWebContainerReady: ((DocumentWebPreviewContainer?) -> Void)?
-    public init(state: InlinePreviewState, image: NSImage?, language: Language) {
+    public init(state: InlinePreviewState, image: NSImage?, locale: LumenLocale) {
         self.state = state
         self.image = image
-        self.language = language
+        self.locale = locale
         self.onWebContainerReady = nil
     }
     init(
         state: InlinePreviewState,
         image: NSImage?,
-        language: Language,
+        locale: LumenLocale,
         onWebContainerReady: ((DocumentWebPreviewContainer?) -> Void)?
     ) {
         self.state = state
         self.image = image
-        self.language = language
+        self.locale = locale
         self.onWebContainerReady = onWebContainerReady
-    }
-
-    private func label(_ zh: String, _ en: String) -> String {
-        switch language {
-        case .simplifiedChinese: return zh
-        case .english: return en
-        }
     }
 
     static func pixelOrPointAspectSize(of image: NSImage) -> CGSize {
@@ -74,7 +66,7 @@ public struct MacInlinePreviewView: View {
             case .loading:
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text(label("正在加载本地预览", "Loading local preview"))
+                    Text(L10n.t("preview.loading_local", locale: locale))
                 }
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -90,11 +82,11 @@ public struct MacInlinePreviewView: View {
                         .frame(width: 16, height: 16)
                         .accessibilityHidden(true)
                         let percent = Int((fraction * 100).rounded())
-                        Text(label("正在从云端同步 \(percent)%", "Downloading from cloud \(percent)%"))
+                        Text(L10n.t("preview.downloading_cloud_pct", locale: locale, ["percent": "\(percent)"]))
                             .monospacedDigit()
                     } else {
                         ProgressView().controlSize(.small).accessibilityHidden(true)
-                        Text(label("正在从云端同步…", "Downloading from cloud…"))
+                        Text(L10n.t("preview.downloading_cloud", locale: locale))
                     }
                 }
                 .foregroundStyle(.secondary)
@@ -107,14 +99,14 @@ public struct MacInlinePreviewView: View {
                 if let richHTML = content.richHTML {
                     DocumentWebPreviewRepresentable(
                         content: richHTML,
-                        chinese: language == .simplifiedChinese,
+                        locale: locale,
                         onContainerReady: onWebContainerReady
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if let qlURL = content.quickLookURL {
                     VStack(alignment: .leading, spacing: 8) {
                         if let evidence = content.evidence {
-                            PinnedMatchBannerView(evidence: evidence, chinese: language == .simplifiedChinese)
+                            PinnedMatchBannerView(evidence: evidence, locale: locale)
                         }
                         EmbeddedQuickLookRepresentable(url: qlURL)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -143,7 +135,7 @@ public struct MacInlinePreviewView: View {
                                     fittedBitmap(image: image, size: fitted, accessibilityCaption: captions.accessibility)
                                         .frame(width: proxy.size.width, height: fitted.height, alignment: .center)
                                 } else {
-                                    Text(label("预览无法解码", "Preview could not be decoded"))
+                                    Text(L10n.t("preview.cannot_decode", locale: locale))
                                         .foregroundStyle(.secondary)
                                 }
                                 Divider()
@@ -174,7 +166,7 @@ public struct MacInlinePreviewView: View {
                                 }
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                             } else {
-                                Text(label("预览无法解码", "Preview could not be decoded"))
+                                Text(L10n.t("preview.cannot_decode", locale: locale))
                                     .foregroundStyle(.secondary)
                             }
                         }
@@ -195,11 +187,11 @@ public struct MacInlinePreviewView: View {
     private func visualCaptions(for visual: PreviewDocument.Visual) -> (visible: String?, accessibility: String) {
         switch visual {
         case .image:
-            return (nil, label("图片预览", "Image preview"))
+            return (nil, L10n.t("preview.image_preview", locale: locale))
         case .pdf(_, let displayedPage, let isMatchPage):
             let text = isMatchPage
-                ? label("命中第 \(displayedPage) 页", "Match on page \(displayedPage)")
-                : label("预览第 \(displayedPage) 页（按空格查看完整 PDF）", "Page \(displayedPage) preview (Space for full PDF)")
+                ? L10n.t("preview.match_on_page", locale: locale, ["page": "\(displayedPage)"])
+                : L10n.t("preview.page_preview_space_pdf", locale: locale, ["page": "\(displayedPage)"])
             return (text, text)
         }
     }
@@ -223,7 +215,9 @@ public struct MacInlinePreviewView: View {
         VStack(alignment: .leading, spacing: 10) {
             if let text = content.text {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(content.isCode ? label("代码预览", "Code preview") : label("文本预览", "Text preview"))
+                    Text(content.isCode
+                        ? L10n.t("clipboard.code_preview_82337e", locale: locale)
+                        : L10n.t("clipboard.text_preview_960373", locale: locale))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Text(verbatim: text)
@@ -239,11 +233,11 @@ public struct MacInlinePreviewView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(evidence.context != nil
                         ? (evidence.match == .related
-                            ? label("相关段落上下文", "Related excerpt context")
-                            : label("文字匹配上下文", "Text match context"))
+                            ? L10n.t("preview.related_excerpt_context_a88619", locale: locale)
+                            : L10n.t("preview.text_match_context", locale: locale))
                         : (evidence.match == .related
-                            ? label("相关片段", "Related excerpt")
-                            : label("文字匹配片段", "Text match excerpt")))
+                            ? L10n.t("preview.related_excerpt_b4c451", locale: locale)
+                            : L10n.t("preview.text_match_excerpt", locale: locale)))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Text(highlighted(body, evidence: evidence))
@@ -258,17 +252,17 @@ public struct MacInlinePreviewView: View {
     private func reason(_ error: PreviewFailure) -> String {
         switch error {
         case .notLocal:
-            return label("文件尚未保存在本机", "The file is not available locally.")
+            return L10n.t("preview.err_not_local", locale: locale)
         case .missing:
-            return label("文件已移动、被删除或无法访问", "The file was moved, deleted, or could not be accessed.")
+            return L10n.t("preview.err_missing", locale: locale)
         case .downloadFailed:
-            return label("无法从云端同步此文件", "Could not download this file from the cloud.")
+            return L10n.t("preview.err_download_failed", locale: locale)
         case .invalidContent:
-            return label("这个文件无法内嵌预览", "This file does not support inline preview.")
+            return L10n.t("preview.err_invalid_content", locale: locale)
         case .unavailablePage:
-            return label("无法定位命中页，请打开原文件", "The match page is unavailable. Open the original file.")
+            return L10n.t("preview.err_unavailable_page", locale: locale)
         case .noExcerpt:
-            return label("没有可显示的原文片段", "There is no available source excerpt.")
+            return L10n.t("preview.err_no_excerpt", locale: locale)
         }
     }
 

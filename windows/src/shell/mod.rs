@@ -409,7 +409,7 @@ pub(super) fn settings_window_title(is_zh: bool) -> &'static str {
 
 #[cfg(windows)]
 pub(super) fn settings_window_title_for_locale(locale: &str) -> &'static str {
-    crate::i18n::pick(locale, "Lumen 偏好设置", "Lumen Settings")
+    crate::i18n::t(locale, "tray.lumen_settings_cf194e")
 }
 
 /// Win32 file dialog filter for importing offline Gemma assets (`.gguf` weights or runtime `.zip`).

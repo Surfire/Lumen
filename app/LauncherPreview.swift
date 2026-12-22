@@ -316,7 +316,7 @@ final class LocalPreviewPanel: NSPanel {
         snippet: String? = nil,
         context: String? = nil,
         isRelated: Bool = false,
-        chinese: Bool = true,
+        locale: LumenLocale = L10n.current,
         maxSize: NSSize? = nil,
         backingScale: CGFloat? = nil
     ) {
@@ -391,7 +391,7 @@ final class LocalPreviewPanel: NSPanel {
                 richContent = nil
             }
             if let richContent {
-                let container = DocumentWebPreviewContainer(chinese: chinese)
+                let container = DocumentWebPreviewContainer(locale: locale)
                 container.frame = frame
                 container.load(richContent, interactiveFocus: true)
                 preview = nil
@@ -410,7 +410,7 @@ final class LocalPreviewPanel: NSPanel {
                 webPreviewContainer = nil
                 if let evidence {
                     let wrapper = NSView(frame: frame)
-                    let banner = NSHostingView(rootView: PinnedMatchBannerView(evidence: evidence, chinese: chinese))
+                    let banner = NSHostingView(rootView: PinnedMatchBannerView(evidence: evidence, locale: locale))
                     banner.translatesAutoresizingMaskIntoConstraints = false
                     display.translatesAutoresizingMaskIntoConstraints = false
                     wrapper.addSubview(banner)

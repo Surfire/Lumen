@@ -778,8 +778,8 @@ impl HostCore {
         }
     }
 
-    pub(super) fn t<'a>(&self, zh: &'a str, en: &'a str) -> &'a str {
-        crate::i18n::pick(&self.locale, zh, en)
+    pub(super) fn t<'a>(&self, key: &'a str) -> &'a str {
+        crate::i18n::t(&self.locale, key)
     }
 
     pub(super) fn next_search_gen(&self) -> u64 {

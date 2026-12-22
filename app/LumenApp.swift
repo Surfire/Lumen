@@ -388,11 +388,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         icon.symbolConfiguration = .init(pointSize: 18, weight: .medium)
         icon.translatesAutoresizingMaskIntoConstraints = false
         let close = NSButton(image: NSImage(systemSymbolName: "xmark.circle.fill",
-                                            accessibilityDescription: model.t("关闭搜索", "Close Search")) ?? NSImage(),
+                                            accessibilityDescription: model.tr("tray.close_search_c571b1")) ?? NSImage(),
                              target: self, action: #selector(dismissSearch))
         close.isBordered = false
         close.image?.isTemplate = true
-        close.setAccessibilityLabel(model.t("关闭搜索", "Close Search"))
+        close.setAccessibilityLabel(model.tr("tray.close_search_c571b1"))
         content.appearanceChanged = { [weak icon, weak close, weak content] in
             content?.effectiveAppearance.performAsCurrentDrawingAppearance {
                 let tint = NSColor(cgColor: NSColor.secondaryLabelColor.cgColor) ?? .secondaryLabelColor
@@ -946,7 +946,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                                      panelConflictAction: conflictAction,
                                      panelConflictTitle: conflictAction?.title(model),
                                      conflictingHotKey: configuredClipboardKey,
-                                     conflictingHotKeyTitle: model.t("剪贴板快捷键", "Clipboard Hotkey"),
+                                     conflictingHotKeyTitle: model.tr("clipboard.hotkey_title"),
                                      enforceDefaultCommaGuard: false)
                 model.set(\.hotKey, to: globalHotKey.shortcut)
                 model.set(\.hotKeyIssue, to: nil)
@@ -968,7 +968,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                                         panelConflictAction: conflictAction,
                                         panelConflictTitle: conflictAction?.title(model),
                                         conflictingHotKey: configuredKey,
-                                        conflictingHotKeyTitle: model.t("全局快捷键", "Global Shortcut"),
+                                        conflictingHotKeyTitle: model.tr("settings.mac.global_shortcut"),
                                         enforceDefaultCommaGuard: false)
                 model.set(\.clipboardHotKey, to: clipboardHotKey.shortcut)
                 model.set(\.clipboardHotKeyIssue, to: nil)
@@ -2040,17 +2040,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     private func showClipboardActions() {
         guard let clip = commands.selectedClipboardItem else { return }
         var items: [ContextActions.Item] = [
-            .init(id: "copy-clip", title: model.t("粘贴", "Paste"), symbol: "doc.on.doc") { [weak self] in
+            .init(id: "copy-clip", title: model.tr("clipboard.paste"), symbol: "doc.on.doc") { [weak self] in
                 self?.copyClipboardItem(clip.id)
             },
-            .init(id: "pin-clip", title: clip.pinned ? model.t("取消固定", "Unpin") : model.t("固定", "Pin"),
+            .init(id: "pin-clip", title: clip.pinned ? model.tr("clipboard.unpin_2eba6a") : model.tr("clipboard.pin_9c9184"),
                   symbol: clip.pinned ? "pin.slash" : "pin") { [weak self] in self?.clipboard.togglePin(id: clip.id) },
-            .init(id: "delete-clip", title: model.t("删除", "Delete"), symbol: "trash") { [weak self] in
+            .init(id: "delete-clip", title: model.tr("agent.delete"), symbol: "trash") { [weak self] in
                 self?.deleteSelectedClips()
             }
         ]
         if let text = clip.text {
-            items.append(.init(id: "save-as-snippet", title: model.t("存为短语…", "Save as Snippet…"),
+            items.append(.init(id: "save-as-snippet", title: model.tr("clipboard.save_as_snippet_9822d4"),
                                symbol: "text.badge.plus") { [weak self] in
                 self?.openSnippetsSettings(prefill: text)
             })
@@ -2122,8 +2122,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
 
     private func searchContextItems(for result: LauncherResult, requireSelected: Bool) -> [ContextActions.Item] {
         var items: [ContextActions.Item] = []
-        func item(_ id: String, _ zh: String, _ en: String, _ symbol: String, _ callback: @escaping () -> Void) {
-            items.append(.init(id: id, title: model.t(zh, en), symbol: symbol) { [weak self] in
+        func item(_ id: String, _ key: String, _ args: [String: String] = [:], _ symbol: String, _ callback: @escaping () -> Void) {
+            items.append(.init(id: id, title: model.tr(key, args), symbol: symbol) { [weak self] in
                 guard let self else { return }
                 if requireSelected, self.model.selectedResult?.id != result.id { return }
                 callback()
@@ -2132,66 +2132,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
 
         switch result {
         case .calculation:
-            item("copy", "复制结果", "Copy Result", "doc.on.doc") { [weak self] in self?.open(result) }
+            item("copy", "window.copy_result_a0bac8", [:], "doc.on.doc") { [weak self] in self?.open(result) }
         case .dictionary(let dict):
-            item("show-definition", "查看释义", "Show Definition", "return") { [weak self] in self?.open(result) }
-            item("copy-definition", "复制释义", "Copy Definition", "doc.on.doc") { [weak self] in
+            item("show-definition", "context.show_definition", [:], "return") { [weak self] in self?.open(result) }
+            item("copy-definition", "context.copy_definition", [:], "doc.on.doc") { [weak self] in
                 self?.copyTextAndDismiss(dict.fullText)
             }
-            item("copy-word", "复制单词", "Copy Word", "textformat") { [weak self] in
+            item("copy-word", "context.copy_word", [:], "textformat") { [weak self] in
                 self?.copyTextAndDismiss(dict.word)
             }
         case .bookmark(let bm):
-            item("open-bookmark", "在浏览器中打开", "Open in Browser", "return") { [weak self] in self?.open(result) }
-            item("copy-bookmark-url", "复制链接", "Copy URL", "link") { [weak self] in
+            item("open-bookmark", "ui.open_in_browser_56c8f9", [:], "return") { [weak self] in self?.open(result) }
+            item("copy-bookmark-url", "window.copy_url_1ad646", [:], "link") { [weak self] in
                 self?.copyTextAndDismiss(bm.url)
             }
         case .contact(let contact):
-            item("open-contact", "在通讯录中打开", "Open in Contacts", "return") { [weak self] in self?.open(result) }
+            item("open-contact", "context.open_in_contacts", [:], "return") { [weak self] in self?.open(result) }
             if let phone = contact.primaryPhone, !phone.isEmpty {
-                item("copy-phone", "复制电话", "Copy Phone", "phone") { [weak self] in
+                item("copy-phone", "context.copy_phone", [:], "phone") { [weak self] in
                     self?.copyTextAndDismiss(phone)
                 }
             }
             if let email = contact.primaryEmail, !email.isEmpty {
-                item("copy-email", "复制邮箱", "Copy Email", "envelope") { [weak self] in
+                item("copy-email", "context.copy_email", [:], "envelope") { [weak self] in
                     self?.copyTextAndDismiss(email)
                 }
             }
             if !contact.fullName.isEmpty {
-                item("copy-contact-name", "复制姓名", "Copy Name", "doc.on.doc") { [weak self] in
+                item("copy-contact-name", "ui.copy_name_ba659e", [:], "doc.on.doc") { [weak self] in
                     self?.copyTextAndDismiss(contact.fullName)
                 }
             }
         case .calendarEvent(let event):
             if event.meetingURL != nil {
-                item("join-meeting", "加入会议", "Join Meeting", "return") { [weak self] in self?.open(result) }
-                item("open-calendar", "在日历中打开", "Open in Calendar", "calendar") { [weak self] in
+                item("join-meeting", "context.join_meeting", [:], "return") { [weak self] in self?.open(result) }
+                item("open-calendar", "context.open_in_calendar", [:], "calendar") { [weak self] in
                     self?.openCalendarEvent(event, preferMeetingURL: false)
                 }
             } else {
-                item("open-calendar", "在日历中打开", "Open in Calendar", "return") { [weak self] in self?.open(result) }
+                item("open-calendar", "context.open_in_calendar", [:], "return") { [weak self] in self?.open(result) }
             }
-            item("copy-event-info", "复制日程信息", "Copy Event Info", "doc.on.doc") { [weak self] in
+            item("copy-event-info", "context.copy_event_info", [:], "doc.on.doc") { [weak self] in
                 self?.copyTextAndDismiss(Self.formattedEventInfo(event))
             }
         case .reminder(let reminder):
-            item("complete-reminder", "标记为已完成", "Complete Reminder", "return") { [weak self] in self?.open(result) }
-            item("copy-reminder-title", "复制提醒标题", "Copy Title", "doc.on.doc") { [weak self] in
+            item("complete-reminder", "context.complete_reminder", [:], "return") { [weak self] in self?.open(result) }
+            item("copy-reminder-title", "context.copy_title", [:], "doc.on.doc") { [weak self] in
                 self?.copyTextAndDismiss(reminder.title)
             }
-            item("open-reminders", "在提醒事项中打开", "Open Reminders", "checklist") { [weak self] in
+            item("open-reminders", "context.open_reminders", [:], "checklist") { [weak self] in
                 self?.openRemindersApp(reminder)
             }
         case .file(let hit):
             func addFileAction(_ action: FileAction, primary: Bool) {
                 switch action {
                 case .open:
-                    item("open", "打开", "Open", primary ? "return" : "arrow.up.forward.square") { [weak self] in
+                    item("open", "common.open", [:], primary ? "return" : "arrow.up.forward.square") { [weak self] in
                         self?.perform(.open, on: hit)
                     }
                 case .reveal:
-                    item("reveal", "在 Finder 中显示", "Show in Finder", primary ? "return" : "folder") { [weak self] in
+                    item("reveal", "settings.show_in_finder_f1ec2b", [:], primary ? "return" : "folder") { [weak self] in
                         self?.perform(.reveal, on: hit)
                     }
                 default:
@@ -2203,42 +2203,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             if hit.kind == "file" {
                 if let mediaURL = Self.linkedMediaURL(forSubtitlePath: hit.path) {
                     let ext = mediaURL.pathExtension.lowercased()
-                    item("open-linked-media", "打开关联媒体 (.\(ext))", "Open Linked Media (.\(ext))", "play.rectangle") { [weak self] in
+                    item("open-linked-media", "context.open_linked_media", ["ext": "\(ext)"], "play.rectangle") { [weak self] in
                         self?.openLinkedMedia(mediaURL, for: hit)
                     }
                 }
                 if !hit.name.lowercased().hasSuffix(".app") {
-                    item("preview", "内嵌预览", "Inline Preview", "eye") { [weak self] in
+                    item("preview", "ui.inline_preview_5a0ed8", [:], "eye") { [weak self] in
                         self?.previewFile(hit, allowCloudDownload: true)
                     }
-                    item("quick-look", "在窗口中预览", "Preview in Window", "macwindow") { [weak self] in
+                    item("quick-look", "context.preview_in_window", [:], "macwindow") { [weak self] in
                         self?.previewFile(hit, forceWindow: true, allowCloudDownload: true)
                     }
                 }
             }
-            item("copy-name", "复制名称", "Copy Name", "doc.on.doc") { [weak self] in self?.perform(.copyName, on: hit) }
-            item("copy-path", "复制路径", "Copy Path", "link") { [weak self] in self?.perform(.copyPath, on: hit) }
-            item("copy-file", "复制文件", "Copy File", "doc.on.clipboard") { [weak self] in
+            item("copy-name", "ui.copy_name_ba659e", [:], "doc.on.doc") { [weak self] in self?.perform(.copyName, on: hit) }
+            item("copy-path", "ui.copy_path_dc3431", [:], "link") { [weak self] in self?.perform(.copyPath, on: hit) }
+            item("copy-file", "ui.copy_file_e1199d", [:], "doc.on.clipboard") { [weak self] in
                 self?.perform(.copyFile, on: hit)
             }
             if hit.kind == "file" {
-                item("search-in-folder", "在所在文件夹中搜索", "Search in Parent Folder", "folder.badge.magnifyingglass") { [weak self] in
+                item("search-in-folder", "ui.search_in_parent_folder_c7d3ed", [:], "folder.badge.magnifyingglass") { [weak self] in
                     self?.perform(.searchInFolder, on: hit)
                 }
             }
-            item("open-in-terminal", "在终端中打开", "Open in Terminal", "terminal") { [weak self] in
+            item("open-in-terminal", "agent.open_in_terminal", [:], "terminal") { [weak self] in
                 self?.perform(.openInTerminal, on: hit)
             }
-            item("open-in-ai", "在 AI 工具中打开…", "Open in AI Tool…", "sparkles") { [weak self] in
+            item("open-in-ai", "ui.open_in_ai_tool_ellipsis", [:], "sparkles") { [weak self] in
                 self?.showOpenInAIActions(for: hit)
             }
             if hit.kind == "file" && !hit.name.lowercased().hasSuffix(".app") {
-                item("open-with", "打开方式…", "Open With…", "arrow.up.forward.app") { [weak self] in
+                item("open-with", "ui.open_with_a1d3c7", [:], "arrow.up.forward.app") { [weak self] in
                     self?.showOpenWithActions(for: hit)
                 }
             }
             if hit.isResident && hit.kind == "directory" {
-                item("pin-folder", "固定项目文件夹", "Pin Project Folder", "pin") { [weak self] in
+                item("pin-folder", "context.pin_project_folder", [:], "pin") { [weak self] in
                     guard let self else { return }
                     self.model.resolve(hit, action: .open) { [weak self] url in
                         self?.pin(title: hit.name, target: .folder(url.path))
@@ -2246,62 +2246,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 }
             }
         case .action(let action):
-            item("open", "打开", "Open", "return") { [weak self] in self?.open(result) }
+            item("open", "common.open", [:], "return") { [weak self] in self?.open(result) }
             if case .executable(let command) = action.destination, case .shortcut = command.source {
-                item("shortcut-input", "使用输入文件运行…", "Run with Input File…", "doc") { [weak self] in
+                item("shortcut-input", "context.run_with_input_file", [:], "doc") { [weak self] in
                     self?.prepareExecution(command, withInputFile: true)
                 }
             }
             if case .application = action.destination {
-                item("pin-app", "固定应用", "Pin Application", "pin") { [weak self] in
+                item("pin-app", "context.pin_application", [:], "pin") { [weak self] in
                     guard let self, self.model.containsCurrentAction(action) else { return }
                     self.pin(title: action.title(chinese: self.model.zh), target: .application(action.id))
                 }
             }
         case .shortcut(let shortcut):
-            item("open", "打开", "Open", "return") { [weak self] in self?.open(result) }
+            item("open", "common.open", [:], "return") { [weak self] in self?.open(result) }
             if case .folder(let path) = shortcut.target {
-                item("search-inside", "目录内搜索", "Search Inside", "magnifyingglass") { [weak self] in
+                item("search-inside", "ui.search_inside_525e6f", [:], "magnifyingglass") { [weak self] in
                     self?.enterDirectoryScope(path)
                 }
-                item("open-in-ai", "在 AI 工具中打开…", "Open in AI Tool…", "sparkles") { [weak self] in
+                item("open-in-ai", "ui.open_in_ai_tool_ellipsis", [:], "sparkles") { [weak self] in
                     self?.showOpenInAIActions(forDirectoryPath: path)
                 }
             }
-            item("toggle-pin", shortcut.pinned ? "取消固定" : "固定", shortcut.pinned ? "Unpin" : "Pin", "pin") { [weak self] in
+            item("toggle-pin", shortcut.pinned ? "agent.unpin" : "agent.pin", [:], "pin") { [weak self] in
                 self?.model.shortcuts.togglePin(shortcut)
             }
         case .snippet(let snippet):
-            item("paste-snippet", "粘贴展开内容", "Paste Expanded", "return") { [weak self] in
+            item("paste-snippet", "context.paste_expanded", [:], "return") { [weak self] in
                 self?.open(result)
             }
-            item("copy-snippet", "复制展开内容", "Copy Expanded", "doc.on.doc") { [weak self] in
+            item("copy-snippet", "context.copy_expanded", [:], "doc.on.doc") { [weak self] in
                 self?.copySnippetAndDismiss(snippet)
             }
             item("toggle-snippet-pin",
-                 snippet.pinnedToHome ? "取消首页置顶" : "在首页置顶",
-                 snippet.pinnedToHome ? "Unpin from Home" : "Pin to Home",
+                 snippet.pinnedToHome ? "context.unpin_from_home" : "context.pin_to_home",
+                 [:],
                  "pin") { [weak self] in
                 self?.model.snippets.togglePinToHome(snippet.id)
             }
-            item("manage-snippets", "管理常用短语…", "Manage Snippets…", "text.badge.plus") { [weak self] in
+            item("manage-snippets", "clipboard.manage_snippets_777ec5", [:], "text.badge.plus") { [weak self] in
                 self?.openSnippetsSettings(prefill: nil)
             }
         case .finderFolder(let folder):
             if model.activeFileDialog != nil {
-                item("jump-folder", "跳转此目录", "Jump to Folder", "return") { [weak self] in self?.open(result) }
+                item("jump-folder", "ui.jump_to_folder_9a03b9", [:], "return") { [weak self] in self?.open(result) }
             }
-            item("search-inside", "目录内搜索", "Search Inside", "magnifyingglass") { [weak self] in
+            item("search-inside", "ui.search_inside_525e6f", [:], "magnifyingglass") { [weak self] in
                 self?.enterDirectoryScope(folder.path)
             }
-            item("reveal", "在 Finder 中显示", "Show in Finder", "folder") { [weak self] in
+            item("reveal", "settings.show_in_finder_f1ec2b", [:], "folder") { [weak self] in
                 self?.revealPathInFinder(folder.path)
             }
-            item("copy-path", "复制路径", "Copy Path", "link") { [weak self] in
+            item("copy-path", "ui.copy_path_dc3431", [:], "link") { [weak self] in
                 self?.copyTextAndDismiss(folder.path)
             }
         case .askAI:
-            item("ask-local-ai", "问本机 AI", "Ask Local AI", "sparkles") { [weak self] in self?.open(result) }
+            item("ask-local-ai", "launcher.ask_local_ai", [:], "sparkles") { [weak self] in self?.open(result) }
         }
         return items
     }
@@ -2662,7 +2662,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         resetInlinePreview(clearPin: true)
         let defaultArg = SelectionContextBridge.defaultExecutableArgument(for: model.activeContext)
         if withInputFile {
-            commands.prompt(command, placeholder: model.t("本机文件的绝对路径", "Absolute path to a local file"), required: true)
+            commands.prompt(command, placeholder: model.tr("tray.absolute_path_to_a_local_afce3c"), required: true)
             if case .selectedFiles(let paths, _)? = model.activeContext, let firstPath = paths.first {
                 commands.executionArgument = firstPath
             }
@@ -2995,7 +2995,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         let apps = LauncherFileTools.openWithApplications(for: url)
         #endif
         var submenu: [ContextActions.Item] = [
-            .init(id: "open-with-back", title: model.t("← 返回", "← Back"), symbol: "chevron.left") { [weak self] in
+            .init(id: "open-with-back", title: model.tr("tray.back_c32ae9"), symbol: "chevron.left") { [weak self] in
                 self?.showSearchContextActions()
             }
         ]
@@ -3022,14 +3022,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         let tools = LauncherAITools.discoverAndCacheInstalled()
         #endif
         var submenu: [ContextActions.Item] = [
-            .init(id: "open-in-ai-back", title: model.t("← 返回", "← Back"), symbol: "chevron.left") { [weak self] in
+            .init(id: "open-in-ai-back", title: model.tr("tray.back_c32ae9"), symbol: "chevron.left") { [weak self] in
                 self?.showSearchContextActions()
             }
         ]
         if tools.isEmpty {
             submenu.append(.init(
                 id: "open-in-ai-empty",
-                title: model.t("未检测到已安装的 AI 工具", "No AI tools detected"),
+                title: model.tr("ui.no_ai_tools_detected"),
                 symbol: "sparkles"
             ) { [weak self] in
                 self?.showSearchContextActions()
@@ -3059,14 +3059,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         let tools = LauncherAITools.discoverAndCacheInstalled()
         #endif
         var submenu: [ContextActions.Item] = [
-            .init(id: "open-in-ai-back", title: model.t("← 返回", "← Back"), symbol: "chevron.left") { [weak self] in
+            .init(id: "open-in-ai-back", title: model.tr("tray.back_c32ae9"), symbol: "chevron.left") { [weak self] in
                 self?.showSearchContextActions()
             }
         ]
         if tools.isEmpty {
             submenu.append(.init(
                 id: "open-in-ai-empty",
-                title: model.t("未检测到已安装的 AI 工具", "No AI tools detected"),
+                title: model.tr("ui.no_ai_tools_detected"),
                 symbol: "sparkles"
             ) { [weak self] in
                 self?.showSearchContextActions()
@@ -3411,7 +3411,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             LocalPreviewPanel(url: url, title: hit.name, page: hit.pdf_page,
                               highlight: highlight, snippet: hit.snippet,
                               context: context, isRelated: hit.isSemanticCandidate,
-                              chinese: model.zh,
+                              locale: model.resolvedLocale,
                               maxSize: metrics.maxSize, backingScale: metrics.scale)
         }) else { throw PreviewFailure.invalidContent }
         presentLocalPreview(preview, on: metrics.visible)
@@ -3426,7 +3426,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             do {
                 guard let preview = try inlinePreview.withResidentFile(url, expectedStamp: nil, {
                     LocalPreviewPanel(url: url, title: url.lastPathComponent,
-                                      chinese: model.zh,
+                                      locale: model.resolvedLocale,
                                       maxSize: metrics.maxSize, backingScale: metrics.scale)
                 }) else { model.previewFailed(); return }
                 presentLocalPreview(preview, on: metrics.visible)
@@ -3442,7 +3442,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             await MainActor.run { [weak self] in
                 guard let self, self.searchPresented, self.commands.isClipboardCommand,
                       self.commands.previewableClip?.id == expectedID,
-                      let preview = LocalPreviewPanel(image: image, title: self.model.t("剪贴板图片", "Clipboard Image"),
+                      let preview = LocalPreviewPanel(image: image, title: self.model.tr("tray.clipboard_image_0be8bb"),
                                                       maxSize: metrics.maxSize, backingScale: metrics.scale) else { return }
                 self.presentLocalPreview(preview, on: metrics.visible)
             }
@@ -3607,7 +3607,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             #endif
             settings = window
         }
-        settings?.title = model.t("Lumen 设置", "Lumen Settings")
+        settings?.title = model.tr("tray.lumen_settings_cf194e")
         model.setSettingsPresented(true)
         #if LUMEN_SMOKE
         if smoke == nil { settings?.makeKeyAndOrderFront(nil) }
@@ -3657,9 +3657,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         open.canChooseDirectories = true
         open.allowsMultipleSelection = true
         open.resolvesAliases = false
-        open.prompt = model.t("添加", "Add")
-        open.message = model.t("选择要添加的目录。更改会在应用后生效。",
-                               "Choose folders to add. Changes take effect when you apply them.")
+        open.prompt = model.tr("tray.add_61cc55")
+        open.message = model.tr("tray.choose_folders_to_add_changes_c1b23f")
         open.beginSheetModal(for: settings) { [weak self] result in
             guard result == .OK else { return }
             self?.settingsSession.add(open.urls, to: group)
@@ -3681,8 +3680,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         open.canChooseFiles = true
         open.canChooseDirectories = false
         open.resolvesAliases = false
-        open.prompt = model.t("检查", "Check")
-        open.message = model.t("选择一个要查看索引状态的文件。", "Choose a file to check its indexing status.")
+        open.prompt = model.tr("tray.check_4b5e84")
+        open.message = model.tr("tray.choose_a_file_to_check_64fdf9")
         open.beginSheetModal(for: settings) { [weak self] result in
             guard result == .OK, let file = open.url else { return }
             self?.diagnoseFile(file)
@@ -3698,11 +3697,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         let panel = NSSavePanel()
         panel.nameFieldStringValue = LauncherDiagnostics.defaultFileName()
         panel.allowedContentTypes = [.plainText]
-        panel.title = model.t("导出脱敏诊断报告", "Export Redacted Diagnostics")
-        panel.message = model.t(
-            "报告仅包含版本、硬件架构、状态计数与脱敏错误日志，不含文件名、搜索词、剪贴板或密钥。",
-            "Includes version, hardware/arch, status counts, and redacted errors only — no file names, queries, clipboard, or keys."
-        )
+        panel.title = model.tr("maintenance.export_redacted_title")
+        panel.message = model.tr("settings.mac.diagnostics_panel_desc")
         guard panel.runModal() == .OK, let url = panel.url else { return nil }
         let report = LauncherDiagnostics.buildReport(
             model: model,
@@ -3713,10 +3709,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         )
         do {
             try LauncherDiagnostics.exportReport(report, to: url)
-            return model.t("已导出脱敏诊断报告：\(url.lastPathComponent)", "Exported diagnostics report: \(url.lastPathComponent)")
+            return model.tr("app.diagnostics_exported", ["file": "\(url.lastPathComponent)"])
         } catch {
             LauncherDiagnostics.shared.record(level: "ERROR", component: "diagnostics", message: "export failed: \(error.localizedDescription)")
-            return "error:" + model.t("导出失败：\(error.localizedDescription)", "Export failed: \(error.localizedDescription)")
+            return "error:" + model.tr("app.export_failed", ["error": "\(error.localizedDescription)"])
         }
     }
 
@@ -3822,7 +3818,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         guard searchPresented, commands.isClipboardCommand, let id = commands.editingClipboardID else { return false }
         let draft = commands.editingClipboardDraft
         guard !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            commands.setClipboardEditError(model.t("内容不能为空。", "Text cannot be empty."))
+            commands.setClipboardEditError(model.tr("clipboard.text_empty_error"))
             return true
         }
         if clipboard.updateText(id: id, text: draft) {
@@ -3831,7 +3827,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             commands.chooseClipboard(id)
             focusSearch()
         } else {
-            commands.setClipboardEditError(model.t("无法保存更改。", "Could not save changes."))
+            commands.setClipboardEditError(model.tr("clipboard.save_failed"))
         }
         return true
     }
@@ -3874,7 +3870,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                                  panelConflictAction: conflictAction,
                                  panelConflictTitle: conflictAction?.title(model),
                                  conflictingHotKey: configuredClipboardKey,
-                                 conflictingHotKeyTitle: model.t("剪贴板快捷键", "Clipboard Hotkey"),
+                                 conflictingHotKeyTitle: model.tr("clipboard.hotkey_title"),
                                  enforceDefaultCommaGuard: false)
             configuredKey = key
             model.set(\.hotKey, to: globalHotKey.shortcut)
@@ -3897,7 +3893,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                                      panelConflictAction: conflictAction,
                                      panelConflictTitle: conflictAction?.title(model),
                                      conflictingHotKey: configuredClipboardKey,
-                                     conflictingHotKeyTitle: model.t("剪贴板快捷键", "Clipboard Hotkey"),
+                                     conflictingHotKeyTitle: model.tr("clipboard.hotkey_title"),
                                      enforceDefaultCommaGuard: false)
                 configuredKey = key
                 model.set(\.hotKey, to: globalHotKey.shortcut)
@@ -3921,7 +3917,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                                  panelConflictAction: conflictAction,
                                  panelConflictTitle: conflictAction?.title(model),
                                  conflictingHotKey: configuredClipboardKey,
-                                 conflictingHotKeyTitle: model.t("剪贴板快捷键", "Clipboard Hotkey"),
+                                 conflictingHotKeyTitle: model.tr("clipboard.hotkey_title"),
                                  enforceDefaultCommaGuard: false)
             configuredKey = fallback
             model.set(\.hotKey, to: globalHotKey.shortcut)
@@ -3953,7 +3949,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                                     panelConflictAction: conflictAction,
                                     panelConflictTitle: conflictAction?.title(model),
                                     conflictingHotKey: configuredKey,
-                                    conflictingHotKeyTitle: model.t("全局快捷键", "Global Shortcut"),
+                                    conflictingHotKeyTitle: model.tr("settings.mac.global_shortcut"),
                                     enforceDefaultCommaGuard: false)
             configuredClipboardKey = key
             model.set(\.clipboardHotKey, to: clipboardHotKey.shortcut)
@@ -3992,7 +3988,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                                     panelConflictAction: conflictAction,
                                     panelConflictTitle: conflictAction?.title(model),
                                     conflictingHotKey: configuredKey,
-                                    conflictingHotKeyTitle: model.t("全局快捷键", "Global Shortcut"),
+                                    conflictingHotKeyTitle: model.tr("settings.mac.global_shortcut"),
                                     enforceDefaultCommaGuard: false)
             model.set(\.clipboardHotKey, to: clipboardHotKey.shortcut)
             model.set(\.clipboardHotKeyIssue, to: nil)
@@ -4043,21 +4039,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         updateCatalog()
         updateStatusMenu()
         installEditMenu()
-        settings?.title = model.t("Lumen 设置", "Lumen Settings")
+        settings?.title = model.tr("tray.lumen_settings_cf194e")
     }
 
     private func updateSearchField() {
         let placeholder: String
         if let currentFolder = model.activeScopeBreadcrumbs.last {
-            placeholder = model.t("在「\(currentFolder)」中搜索", "Search in “\(currentFolder)”")
+            placeholder = model.tr("app.search_in_folder", ["folder": "\(currentFolder)"])
         } else {
-            placeholder = model.t("搜索文件、应用和系统设置", "Search files, apps, and system settings")
+            placeholder = model.tr("search.placeholder")
         }
         if lastSearchFieldPlaceholder != placeholder {
             searchField.placeholderString = placeholder
             lastSearchFieldPlaceholder = placeholder
         }
-        let accessibilityLabel = model.t("搜索", "Search")
+        let accessibilityLabel = model.tr("tray.search_bce064")
         if lastSearchFieldAccessibilityLabel != accessibilityLabel {
             searchField.setAccessibilityLabel(accessibilityLabel)
             lastSearchFieldAccessibilityLabel = accessibilityLabel
@@ -4108,8 +4104,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
 
     private func updateStatusMenu() {
         let menu = NSMenu()
-        menu.addItem(withTitle: model.t("打开搜索", "Open Search"), action: #selector(showSearch), keyEquivalent: "").target = self
-        buildIndexItem = menu.addItem(withTitle: model.t("在后台建立索引", "Build Index in Background"),
+        menu.addItem(withTitle: model.tr("tray.open_search_a291d5"), action: #selector(showSearch), keyEquivalent: "").target = self
+        buildIndexItem = menu.addItem(withTitle: model.tr("tray.build_index_in_background_ada2f3"),
                                       action: #selector(startBackgroundIndex), keyEquivalent: "")
         buildIndexItem?.target = self
         menu.addItem(.separator())
@@ -4117,13 +4113,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         metricsItem = menu.addItem(withTitle: "", action: nil, keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: L10n.t("agent.menu_open"), action: #selector(showAgentWindow), keyEquivalent: "").target = self
-        menu.addItem(withTitle: model.t("翻译…", "Translate…"), action: #selector(showTranslation), keyEquivalent: "").target = self
-        menu.addItem(withTitle: model.t("设置…", "Settings…"), action: #selector(showSettings), keyEquivalent: "").target = self
-        updateItem = menu.addItem(withTitle: model.t("检查更新…", "Check for Updates…"),
+        menu.addItem(withTitle: model.tr("tray.translate_523583"), action: #selector(showTranslation), keyEquivalent: "").target = self
+        menu.addItem(withTitle: model.tr("tray.settings_fa67a3"), action: #selector(showSettings), keyEquivalent: "").target = self
+        updateItem = menu.addItem(withTitle: model.tr("tray.check_updates"),
                                   action: #selector(checkForUpdatesFromMenu), keyEquivalent: "")
         updateItem?.target = self
         menu.addItem(.separator())
-        menu.addItem(withTitle: model.t("退出 Lumen", "Quit Lumen"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "").target = NSApp
+        menu.addItem(withTitle: model.tr("tray.quit"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "").target = NSApp
         statusItem?.menu = menu
         statusMenu = menu
         updatePresentation()
@@ -4154,8 +4150,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         #else
         let availableRelease = updateSettings.release
         #endif
-        let updateTitle = availableRelease.map { model.t("发现新版本 \($0.version)…", "Update Available (\($0.version))…") }
-            ?? model.t("检查更新…", "Check for Updates…")
+        let updateTitle = availableRelease.map { model.tr("app.update_available_menu", ["version": "\($0.version)"]) }
+            ?? model.tr("tray.check_updates")
         if updateItem?.title != updateTitle { updateItem?.title = updateTitle }
         if let button = statusItem?.button {
             let silent = commands.visibleExecution == nil ? commands.execution : nil
@@ -4282,26 +4278,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         let main = NSMenu()
         let application = NSMenuItem()
         let appMenu = NSMenu()
-        let settingsItem = appMenu.addItem(withTitle: model.t("设置…", "Settings…"), action: #selector(showSettings),
+        let settingsItem = appMenu.addItem(withTitle: model.tr("tray.settings_fa67a3"), action: #selector(showSettings),
                                            keyEquivalent: ",")
         settingsItem.target = self
         settingsMenuItem = settingsItem
         syncSettingsMenuKeyEquivalent()
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: model.t("退出 Lumen", "Quit Lumen"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: model.tr("tray.quit"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         application.submenu = appMenu
         main.addItem(application)
 
         let edit = NSMenuItem()
-        let commands = NSMenu(title: model.t("编辑", "Edit"))
-        commands.addItem(withTitle: model.t("撤销", "Undo"), action: Selector(("undo:")), keyEquivalent: "z")
-        let redo = commands.addItem(withTitle: model.t("重做", "Redo"), action: Selector(("redo:")), keyEquivalent: "z")
+        let commands = NSMenu(title: model.tr("ui.edit_530164"))
+        commands.addItem(withTitle: model.tr("tray.undo_39fc72"), action: Selector(("undo:")), keyEquivalent: "z")
+        let redo = commands.addItem(withTitle: model.tr("tray.redo_471b94"), action: Selector(("redo:")), keyEquivalent: "z")
         redo.keyEquivalentModifierMask = [.command, .shift]
         commands.addItem(.separator())
-        commands.addItem(withTitle: model.t("剪切", "Cut"), action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-        commands.addItem(withTitle: model.t("复制", "Copy"), action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-        commands.addItem(withTitle: model.t("粘贴", "Paste"), action: #selector(NSText.paste(_:)), keyEquivalent: "v")
-        commands.addItem(withTitle: model.t("全选", "Select All"), action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        commands.addItem(withTitle: model.tr("tray.cut_38d13b"), action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        commands.addItem(withTitle: model.tr("common.copy"), action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        commands.addItem(withTitle: model.tr("clipboard.paste"), action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        commands.addItem(withTitle: model.tr("tray.select_all_86a599"), action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         edit.submenu = commands
         main.addItem(edit)
         NSApp.mainMenu = main

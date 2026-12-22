@@ -93,8 +93,8 @@ def check_winget_manifests(errors: list[str]) -> None:
             errors.append(f"winget: {path.name} does not match PackageVersion: {latest.name}")
 
 
-def check_locale_catalogs(errors: list[str]) -> None:
-    locales_dir = REPO_ROOT / "locales"
+def check_locale_catalogs(errors: list[str], repo_root: Path = REPO_ROOT) -> None:
+    locales_dir = repo_root / "locales"
     if not locales_dir.is_dir():
         return
     en_path = locales_dir / "en.json"
@@ -111,7 +111,7 @@ def check_locale_catalogs(errors: list[str]) -> None:
     for locale in SUPPORTED_LOCALES:
         path = locales_dir / f"{locale}.json"
         if not path.is_file():
-            errors.append(f"locales: missing {path.relative_to(REPO_ROOT)}")
+            errors.append(f"locales: missing {path.relative_to(repo_root)}")
             continue
         data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
@@ -138,21 +138,75 @@ def check_locale_catalogs(errors: list[str]) -> None:
     # Scan Swift, Rust (Windows), and WebView2 UI code for static key references.
     used_keys: set[str] = set()
     scan_specs = [
-        (REPO_ROOT / "app", "*.swift", re.compile(r'L10n\.t\(\s*"([^"]+)"')),
-        (REPO_ROOT / "windows" / "src", "*.rs", re.compile(r'i18n::t(?:_fmt)?\([^,]+,\s*"([^"]+)"')),
-        (REPO_ROOT / "windows" / "ui", "*.html", re.compile(r'data-i18n(?:-(?:aria|title|placeholder))?="([^"]+)"')),
-        (REPO_ROOT / "windows" / "ui", "*.js", re.compile(r'\btKey\(\s*"([^"]+)"')),
+        (repo_root / "app", "*.swift", re.compile(r'(?:\bL10n\.t|\btr)\(\s*"([^"]+)"')),
+        (repo_root / "windows" / "src", "*.rs", re.compile(r'(?:i18n::t(?:_fmt)?\([^,]+,\s*|\bself\.t\(\s*)"([^"]+)"')),
+        (repo_root / "windows" / "ui", "*.html", re.compile(r'data-i18n(?:-(?:aria|title|placeholder))?="([^"]+)"')),
+        (repo_root / "windows" / "ui", "*.js", re.compile(r'\btKey\(\s*"([^"]+)"')),
     ]
     for root, glob_pat, regex in scan_specs:
         if not root.is_dir():
             continue
-        for file_path in sorted(root.glob(glob_pat)):
+        for file_path in sorted(root.rglob(glob_pat)):
+            if "tests" in file_path.relative_to(root).parts:
+                continue
             text = file_path.read_text(encoding="utf-8")
             for match in regex.finditer(text):
                 key = match.group(1)
                 used_keys.add(key)
                 if key not in en_keys:
-                    errors.append(f"{file_path.relative_to(REPO_ROOT)}: references unknown i18n key '{key}'")
+                    errors.append(f"{file_path.relative_to(repo_root)}: references unknown i18n key '{key}'")
+
+    # Reject legacy bilingual reverse-lookup helpers and attributes across all platforms.
+    banned_specs = [
+        (
+            repo_root / "app",
+            "*.swift",
+            [
+                (re.compile(r"\bL10n\.pick\s*\("), "L10n.pick() is forbidden; use keyed L10n.t()"),
+                (re.compile(r"\bbyEnglish\b"), "byEnglish reverse-lookup map is forbidden"),
+                (re.compile(r"(?<![A-Za-z0-9_])(?:model|launcher|self)\.t\s*\("), "bilingual .t(zh, en) call is forbidden; use .tr(key)"),
+                (re.compile(r'(?<![A-Za-z0-9_.])t\s*\(\s*"[^"]*"\s*,\s*"'), "bilingual t(zh, en) call is forbidden; use keyed tr(key)"),
+            ],
+        ),
+        (
+            repo_root / "windows" / "src",
+            "*.rs",
+            [
+                (re.compile(r"\bi18n::pick\s*\("), "i18n::pick() is forbidden; use keyed i18n::t()"),
+                (re.compile(r"\bby_en\b"), "by_en reverse-lookup map is forbidden"),
+            ],
+        ),
+        (
+            repo_root / "windows" / "ui",
+            "*.html",
+            [
+                (re.compile(r"\bdata-(?:i18n|aria|placeholder|title)-(?:zh|en)\s*="), "bilingual data-*-zh/en attribute is forbidden; use keyed data-i18n*"),
+            ],
+        ),
+        (
+            repo_root / "windows" / "ui",
+            "*.js",
+            [
+                (re.compile(r"\bLumenI18n\.t\s*\("), "LumenI18n.t(zh, en) is forbidden; use LumenI18n.tKey(key)"),
+                (re.compile(r"\bbyEn\b"), "byEn reverse-lookup map is forbidden"),
+                (re.compile(r'(?<![A-Za-z0-9_.])t\s*\(\s*"[^"]*"\s*,\s*"'), "bilingual t(zh, en) call is forbidden; use tKey(key)"),
+                (re.compile(r"\bdata-(?:i18n|aria|placeholder|title)-(?:zh|en)\b"), "bilingual data-*-zh/en attribute is forbidden; use keyed data-i18n*"),
+            ],
+        ),
+    ]
+    for root, glob_pat, rules in banned_specs:
+        if not root.is_dir():
+            continue
+        for file_path in sorted(root.rglob(glob_pat)):
+            if "tests" in file_path.relative_to(root).parts:
+                continue
+            text = file_path.read_text(encoding="utf-8")
+            rel = file_path.relative_to(repo_root)
+            for regex, msg in rules:
+                m = regex.search(text)
+                if m:
+                    line_no = text.count("\n", 0, m.start()) + 1
+                    errors.append(f"{rel}:{line_no}: {msg}")
 
 
 def main() -> int:

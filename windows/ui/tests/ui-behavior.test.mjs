@@ -300,8 +300,9 @@ function createSandbox({ navigatorLanguage = "en-US", preloadLocales = false } =
 
   const locales = {};
   if (preloadLocales) {
-    locales.en = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "locales/en.json"), "utf8"));
-    locales["zh-Hans"] = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "locales/zh-Hans.json"), "utf8"));
+    for (const loc of ["en", "zh-Hans", "zh-Hant", "ja", "ko", "fr", "de", "es"]) {
+      locales[loc] = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, `locales/${loc}.json`), "utf8"));
+    }
   }
 
   const sandbox = {
@@ -552,4 +553,51 @@ test("app.js selectFileRange selects contiguous files in both directions, skips 
   }));
   selectFileRange(0, 39);
   assert.equal(state.selectedFilePaths.length, 32);
+});
+
+test("multi-locale spot checks: ja, ko, fr, de, es, and zh-Hant resolve previously missing static & interpolated keys without raw key leaks or reverse-lookup maps", () => {
+  const { sandbox, runScript } = createSandbox({ preloadLocales: true });
+  runScript("i18n.js");
+  const i18n = sandbox.window.LumenI18n;
+
+  // Verify reverse-lookup API is gone.
+  assert.equal(typeof i18n.t, "undefined");
+  assert.equal(typeof i18n.tKey, "function");
+
+  const enCatalog = JSON.parse(
+    fs.readFileSync(path.join(REPO_ROOT, "locales", "en.json"), "utf8"),
+  );
+
+  // Sample of previously missing static and interpolated keys across macOS, Windows UI, and Preview.
+  const sampleKeys = [
+    ["onboarding.welcome", {}],
+    ["preview.loading_local", {}],
+    ["preview.downloading_cloud_pct", { percent: "42" }],
+    ["preview.match_of_total", { index: "2", total: "7" }],
+    ["clipboard.selected_count", { count: "3" }],
+    ["settings.mac.accessibility", {}],
+    ["preview.err_not_local", {}],
+    ["keybindings.customize_panel_shortcuts", {}],
+    ["index.files_summary_more", { first: "Documents", rest: "2" }],
+  ];
+
+  for (const loc of ["ja", "ko", "fr", "de", "es", "zh-Hant"]) {
+    i18n.setLocale(loc);
+    assert.equal(i18n.getLocale(), loc);
+    for (const [key, vars] of sampleKeys) {
+      const rendered = i18n.tKey(key, vars);
+      assert.ok(rendered && rendered !== key, `${loc} leaked raw key for ${key}`);
+      assert.ok(!/\{[a-zA-Z0-9_]+\}/.test(rendered), `${loc} left uninterpolated placeholder in ${key}: ${rendered}`);
+      // Ensure localized copy differs from raw English template (none of these are universal proper nouns).
+      let enRendered = enCatalog[key];
+      for (const [k, v] of Object.entries(vars)) {
+        enRendered = enRendered.replaceAll(`{${k}}`, String(v));
+      }
+      assert.notEqual(
+        rendered,
+        enRendered,
+        `${loc} unexpectedly fell back to English for ${key}: ${rendered}`,
+      );
+    }
+  }
 });

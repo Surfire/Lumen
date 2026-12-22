@@ -367,7 +367,7 @@ enum TrayMenuEntry {
 #[cfg(any(windows, test))]
 fn build_tray_menu_items(state: &TrayMenuState) -> Vec<TrayMenuEntry> {
     let locale = state.effective_locale();
-    let t = |zh: &str, en: &str| crate::i18n::pick(locale, zh, en).to_string();
+    let t = |key: &str| crate::i18n::t(locale, key).to_string();
     let mut items = vec![TrayMenuEntry::Item {
         id: 0,
         label: state.status_line.clone(),
@@ -399,28 +399,28 @@ fn build_tray_menu_items(state: &TrayMenuState) -> Vec<TrayMenuEntry> {
                 format!("Update Available (v{clean})…")
             }
         }
-        None => t("检查更新…", "Check for Updates…"),
+        None => t("tray.check_updates"),
     };
     items.extend([
         TrayMenuEntry::Separator,
         TrayMenuEntry::Item {
             id: CMD_TRAY_SHOW,
-            label: t("显示 Lumen", "Open Lumen"),
+            label: t("window.open_lumen_21a9f6"),
             enabled: true,
         },
         TrayMenuEntry::Item {
             id: CMD_TRAY_TRANSLATE,
-            label: t("翻译…", "Translate…"),
+            label: t("tray.translate_523583"),
             enabled: true,
         },
         TrayMenuEntry::Item {
             id: CMD_TRAY_REINDEX,
-            label: t("立即重建索引", "Reindex Now"),
+            label: t("tray.reindex"),
             enabled: true,
         },
         TrayMenuEntry::Item {
             id: CMD_TRAY_SETTINGS,
-            label: t("设置…", "Settings…"),
+            label: t("tray.settings_fa67a3"),
             enabled: true,
         },
         TrayMenuEntry::Item {
@@ -431,7 +431,7 @@ fn build_tray_menu_items(state: &TrayMenuState) -> Vec<TrayMenuEntry> {
         TrayMenuEntry::Separator,
         TrayMenuEntry::Item {
             id: CMD_TRAY_QUIT,
-            label: t("退出", "Quit"),
+            label: t("window.quit_1a2285"),
             enabled: true,
         },
     ]);

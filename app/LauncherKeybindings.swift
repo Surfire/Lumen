@@ -13,11 +13,11 @@ enum PanelShortcutCategory: String, CaseIterable, Codable, Identifiable {
 
     @MainActor func title(_ model: Launcher) -> String {
         switch self {
-        case .windowNav: return model.t("窗口与导航", "Window & Navigation")
-        case .previewActions: return model.t("预览与操作", "Preview & Actions")
-        case .copyClipboard: return model.t("复制与剪贴板", "Copy & Clipboard")
-        case .aiContext: return model.t("AI 与上下文", "AI & Context")
-        case .quickActions: return model.t("上下文快捷动作", "Context Quick Actions")
+        case .windowNav: return model.tr("keybindings.cat.window_nav")
+        case .previewActions: return model.tr("keybindings.cat.preview_actions")
+        case .copyClipboard: return model.tr("keybindings.cat.copy_clipboard")
+        case .aiContext: return model.tr("keybindings.cat.ai_context")
+        case .quickActions: return model.tr("keybindings.context_quick_actions")
         }
     }
 }
@@ -53,21 +53,21 @@ enum PanelShortcutAction: String, CaseIterable, Codable, Identifiable {
 
     @MainActor func title(_ model: Launcher) -> String {
         switch self {
-        case .openSettings: return model.t("打开偏好设置", "Open Settings")
-        case .focusSearch: return model.t("聚焦并全选搜索框", "Focus & Select Search")
-        case .toggleInlinePreview: return model.t("开关右侧内嵌预览", "Toggle Inline Preview")
-        case .toggleFloatingPreview: return model.t("开关独立悬浮预览", "Toggle Floating Preview")
-        case .toggleContextMenu: return model.t("展开上下文动作菜单", "Toggle Action Menu")
-        case .alternateAction: return model.t("备选动作 / 翻译原位替换", "Alternate Action / Replace Selection")
-        case .copyName: return model.t("复制文件名", "Copy File Name")
-        case .copyPath: return model.t("复制完整路径", "Copy Full Path")
-        case .clipboardQuickAction: return model.t("剪贴板动作菜单", "Clipboard Actions Menu")
-        case .askAiSelected: return model.t("已选文件送入 AI 助手", "Ask AI with Selected Files")
-        case .stripContext: return model.t("清除划词 / 剪贴板横幅", "Strip Captured Context")
-        case .quickAction1: return model.t("上下文快捷动作 1", "Context Quick Action 1")
-        case .quickAction2: return model.t("上下文快捷动作 2", "Context Quick Action 2")
-        case .quickAction3: return model.t("上下文快捷动作 3", "Context Quick Action 3")
-        case .quickAction4: return model.t("上下文快捷动作 4", "Context Quick Action 4")
+        case .openSettings: return model.tr("keybindings.action.open_settings")
+        case .focusSearch: return model.tr("keybindings.action.focus_search")
+        case .toggleInlinePreview: return model.tr("keybindings.action.toggle_inline_preview")
+        case .toggleFloatingPreview: return model.tr("keybindings.action.toggle_floating_preview")
+        case .toggleContextMenu: return model.tr("keybindings.action.toggle_context_menu")
+        case .alternateAction: return model.tr("keybindings.action.alternate_action")
+        case .copyName: return model.tr("keybindings.action.copy_name")
+        case .copyPath: return model.tr("keybindings.action.copy_path")
+        case .clipboardQuickAction: return model.tr("keybindings.mac.clipboard_actions_menu")
+        case .askAiSelected: return model.tr("keybindings.action.ask_ai_selected")
+        case .stripContext: return model.tr("keybindings.action.strip_context")
+        case .quickAction1: return model.tr("keybindings.action.quick_action_1")
+        case .quickAction2: return model.tr("keybindings.action.quick_action_2")
+        case .quickAction3: return model.tr("keybindings.action.quick_action_3")
+        case .quickAction4: return model.tr("keybindings.action.quick_action_4")
         }
     }
 }
@@ -100,33 +100,26 @@ struct KeybindingIssue: Codable, Equatable, Error {
     @MainActor func message(_ model: Launcher) -> String {
         switch code {
         case "missing_modifier":
-            return model.t("请搭配 ⌘、⌃ 或 ⌥ 修饰键，或使用 F1–F12 功能键。",
-                           "Combine with ⌘, ⌃, or ⌥, or use an F1–F12 function key.")
+            return model.tr("keybindings.mac.combine_modifiers")
         case "shift_only_printable_disallowed":
-            return model.t("不可仅用 ⇧ 搭配字符键（会影响搜索框输入大写字母与符号）。",
-                           "Shift alone with a character key cannot be bound (it breaks typing uppercase & symbols).")
+            return model.tr("keybindings.mac.shift_alone_error")
         case "reserved_text_editing":
             let lbl = label ?? ""
-            return model.t("\(lbl) 用于搜索框文本编辑，不可重绑。",
-                           "\(lbl) is reserved for search field text editing.")
+            return model.tr("keybindings.mac.reserved_text_edit", ["shortcut": "\(lbl)"])
         case "reserved_system":
             let lbl = label ?? ""
-            return model.t("\(lbl) 为 macOS 系统保留快捷键，不可重绑。",
-                           "\(lbl) is reserved by macOS.")
+            return model.tr("keybindings.mac.reserved_macos", ["shortcut": "\(lbl)"])
         case "conflicts_with_global_hot_key":
             let lbl = global_label ?? ""
-            return model.t("与全局呼出快捷键（\(lbl)）冲突，请先修改全局快捷键或选择其他组合。",
-                           "Conflicts with the global shortcut (\(lbl)). Choose another combination.")
+            return model.tr("keybindings.mac.conflicts_global", ["shortcut": "\(lbl)"])
         case "conflicts_with_action":
             let actionTitle = existing_action_id
                 .flatMap(PanelShortcutAction.init(rawValue:))
                 .map { $0.title(model) } ?? (existing_action_id ?? "")
             let lbl = existing_label ?? ""
-            return model.t("\(lbl) 已被「\(actionTitle)」占用。",
-                           "\(lbl) is already used by “\(actionTitle)”.")
+            return model.tr("keybindings.mac.used_by_action", ["shortcut": "\(lbl)", "action": "\(actionTitle)"])
         default:
-            return model.t("不支持此按键组合，请使用修饰键搭配字母、数字、常用符号、空格、回车、退格或 F1–F12。",
-                           "Unsupported shortcut. Use modifiers with letters, digits, punctuation, Space, Return, Backspace, or F1–F12.")
+            return model.tr("keybindings.mac.unsupported")
         }
     }
 }
@@ -815,10 +808,10 @@ struct KeyChordRecorderControl: NSViewRepresentable {
     }
 
     func updateNSView(_ button: HotKeyRecorder, context: Context) {
-        let idleTitle = model.t("录制", "Record")
-        let activeTitle = model.t("按键… (Esc)", "Press… (Esc)")
+        let idleTitle = model.tr("keybindings.record")
+        let activeTitle = model.tr("keybindings.mac.press_esc")
         if !button.recording { button.title = idleTitle }
-        button.toolTip = model.t("按下新快捷键，Esc 取消。", "Press a new shortcut (Esc cancels).")
+        button.toolTip = model.tr("keybindings.mac.press_new_shortcut")
         button.stopRecording = { [weak button] in
             let wasRecording = button?.recording == true
             button?.recording = false
@@ -867,13 +860,12 @@ struct PanelKeybindingsSettingsSection: View {
         DisclosureGroup(isExpanded: $expanded) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
-                    Text(model.t("点击「录制」修改任意面板快捷键，或清空禁用。修改后底栏与菜单提示将实时同步。",
-                                 "Click Record to customize any in-panel shortcut or clear to disable it. Footer and menu hints update live."))
+                    Text(model.tr("keybindings.mac.click_record_desc"))
                         .font(.system(size: 11.5))
                         .foregroundStyle(SettingsTheme.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 8)
-                    Button(model.t("全部恢复默认", "Reset All")) {
+                    Button(model.tr("common.reset_all")) {
                         store.resetAll(globalHotKeyLabel: model.hotKey?.label, clipboardHotKeyLabel: model.clipboardHotKey?.label)
                     }
                     .buttonStyle(LumenSecondaryButtonStyle())
@@ -893,10 +885,7 @@ struct PanelKeybindingsSettingsSection: View {
 
                 if !store.externalConflicts.isEmpty {
                     Label(
-                        model.t(
-                            "检测到 \(store.externalConflicts.count) 项快捷键与系统或其他软件的全局热键冲突（已标注），按键可能被提前拦截，建议改键。",
-                            "Detected \(store.externalConflicts.count) shortcut(s) conflicting with macOS or another app's global hotkey (marked below). Rebinding is recommended."
-                        ),
+                        model.tr("keybindings.mac.external_conflicts_banner", ["count": "\(store.externalConflicts.count)"]),
                         systemImage: "exclamationmark.triangle.fill"
                     )
                     .font(.system(size: 11.5, weight: .medium))
@@ -904,10 +893,7 @@ struct PanelKeybindingsSettingsSection: View {
                     .fixedSize(horizontal: false, vertical: true)
                 } else {
                     Label(
-                        model.t(
-                            "已检测：当前面板快捷键与 macOS 系统快捷键及标准全局热键 0 冲突（面板快捷键仅在 Lumen 聚焦时生效，不干扰其他软件）。",
-                            "Checked: 0 conflicts with enabled macOS shortcuts or standard global hotkeys (panel shortcuts apply only while Lumen is focused)."
-                        ),
+                        model.tr("keybindings.mac.zero_conflicts"),
                         systemImage: "checkmark.circle"
                     )
                     .font(.system(size: 11))
@@ -934,7 +920,7 @@ struct PanelKeybindingsSettingsSection: View {
                                 .foregroundStyle(SettingsTheme.textSecondary)
                             let customQuick = quickItems.filter(\.is_customized).count
                             if customQuick > 0 {
-                                Text(model.t("已自定义 \(customQuick)", "\(customQuick) customized"))
+                                Text(model.tr("keybindings.customized_count", ["count": "\(customQuick)"]))
                                     .font(.system(size: 10.5, weight: .medium))
                                     .foregroundStyle(SettingsTheme.amber)
                             }
@@ -943,8 +929,7 @@ struct PanelKeybindingsSettingsSection: View {
                     .padding(.top, 2)
                 }
 
-                Text(model.t("导航与文本编辑保护键（Esc、Enter、Tab、↑↓、PgUp/PgDn、浏览态空格、⌘C/V/X/A/Z、⌘Q/W/H/M）固定保留，防止误操作导致无法输入或退出。",
-                             "Core navigation and editing shortcuts (Esc, Return, Tab, arrows, Page Up/Down, browse Space, ⌘C/V/X/A/Z, ⌘Q/W/H/M) remain locked for safety."))
+                Text(model.tr("keybindings.mac.locked_nav_desc"))
                     .font(.system(size: 11))
                     .foregroundStyle(SettingsTheme.textTertiary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -953,23 +938,22 @@ struct PanelKeybindingsSettingsSection: View {
             .padding(.top, 8)
         } label: {
             HStack(spacing: 8) {
-                Text(model.t("自定义面板快捷键", "Customize Panel Shortcuts"))
+                Text(model.tr("keybindings.customize_panel_shortcuts"))
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(SettingsTheme.textPrimary)
                 Spacer(minLength: 4)
                 if !store.externalConflicts.isEmpty {
                     LumenStatusPill(
-                        text: model.t("\(store.externalConflicts.count) 项外部冲突", "\(store.externalConflicts.count) OS conflict"),
+                        text: model.tr("keybindings.mac.os_conflict_count", ["count": "\(store.externalConflicts.count)"]),
                         color: SettingsTheme.amber
                     )
                 }
                 if store.customizedCount > 0 {
-                    Text(model.t("已自定义 \(store.customizedCount) 项", "\(store.customizedCount) customized"))
+                    Text(model.tr("keybindings.customized_count", ["count": "\(store.customizedCount)"]))
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(SettingsTheme.amber)
                 } else {
-                    Text(model.t("预览、菜单、复制路径等 \(store.resolved.count) 项",
-                                 "\(store.resolved.count) actions (preview, menu, copy…)"))
+                    Text(model.tr("keybindings.actions_summary", ["count": "\(store.resolved.count)"]))
                         .font(.system(size: 11))
                         .foregroundStyle(SettingsTheme.textSecondary)
                 }
@@ -1028,17 +1012,15 @@ struct PanelKeybindingsSettingsSection: View {
                     Circle()
                         .fill(SettingsTheme.amber)
                         .frame(width: 5, height: 5)
-                        .accessibilityLabel(model.t("已自定义", "Customized"))
+                        .accessibilityLabel(model.tr("keybindings.customized"))
                 }
                 if let external = store.externalConflicts[action] {
                     let badgeText = external == .systemSymbolic
-                        ? model.t("系统冲突", "System")
-                        : model.t("外部占用", "In Use")
+                        ? model.tr("settings.system_bc0792")
+                        : model.tr("keybindings.in_use")
                     let badgeHelp = external == .systemSymbolic
-                        ? model.t("与当前已启用的 macOS 系统快捷键冲突，按键可能被系统提前拦截，建议改键。",
-                                  "Conflicts with an enabled macOS system shortcut and may be intercepted before reaching Lumen.")
-                        : model.t("已被其他软件注册为全局热键，在 Lumen 内按下可能被拦截，建议改键。",
-                                  "Registered globally by another running app and may be intercepted before reaching Lumen.")
+                        ? model.tr("keybindings.mac.system_conflict")
+                        : model.tr("keybindings.mac.other_app_conflict")
                     Label(badgeText, systemImage: "exclamationmark.triangle.fill")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(SettingsTheme.amber)
@@ -1055,19 +1037,18 @@ struct PanelKeybindingsSettingsSection: View {
                     ShortcutKeycaps(tokens: item.current_keycaps, accessibilityLabel: item.current_label ?? "")
                         .fixedSize()
                     if action == .toggleFloatingPreview {
-                        Text(model.t("+ 浏览态 ␣", "+ Space"))
+                        Text(model.tr("keybindings.plus_space"))
                             .font(.system(size: 10, weight: .medium))
                             .foregroundStyle(SettingsTheme.textTertiary)
-                            .help(model.t("在结果列表浏览态按空格依然可触发独立悬浮预览。",
-                                          "Pressing Space while browsing results still toggles Floating Preview."))
+                            .help(model.tr("keybindings.mac.space_floating_hint"))
                             .fixedSize()
                     }
                 }
             } else if action == .toggleFloatingPreview {
                 HStack(spacing: 5) {
-                    ShortcutKeycaps(tokens: ["␣"], accessibilityLabel: model.t("空格（浏览态）", "Space (Browse)"))
+                    ShortcutKeycaps(tokens: ["␣"], accessibilityLabel: model.tr("keybindings.mac.space_browse"))
                         .fixedSize()
-                    Text(model.t("浏览态", "Browse"))
+                    Text(model.tr("keybindings.browse"))
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(SettingsTheme.textSecondary)
                         .padding(.horizontal, 5)
@@ -1076,10 +1057,9 @@ struct PanelKeybindingsSettingsSection: View {
                         .overlay(Capsule().strokeBorder(SettingsTheme.hairline, lineWidth: 0.75))
                         .fixedSize()
                 }
-                .help(model.t("选中结果条目后按空格即可开关独立悬浮预览；点「录制」可额外绑定输入态直接快捷键。",
-                              "Select a result row and press Space to toggle Floating Preview. Click Record to add a direct shortcut usable while typing."))
+                .help(model.tr("keybindings.mac.space_floating_record"))
             } else {
-                Text(model.t("未设置", "Unbound"))
+                Text(model.tr("keybindings.unbound"))
                     .font(.system(size: 11.5))
                     .foregroundStyle(SettingsTheme.textTertiary)
             }
@@ -1093,7 +1073,7 @@ struct PanelKeybindingsSettingsSection: View {
             )
             .fixedSize()
             if item.current_canonical != nil {
-                Button(model.t("清除", "Clear")) {
+                Button(model.tr("settings.clear_719ea3")) {
                     store.clear(action: action, globalHotKeyLabel: model.hotKey?.label, clipboardHotKeyLabel: model.clipboardHotKey?.label)
                 }
                 .buttonStyle(LumenSecondaryButtonStyle())
@@ -1101,7 +1081,7 @@ struct PanelKeybindingsSettingsSection: View {
                 .fixedSize()
             }
             if item.is_customized {
-                Button(model.t("复位", "Reset")) {
+                Button(model.tr("common.reset")) {
                     store.resetOne(action: action, globalHotKeyLabel: model.hotKey?.label, clipboardHotKeyLabel: model.clipboardHotKey?.label, model: model)
                 }
                 .buttonStyle(LumenSecondaryButtonStyle())
@@ -1117,28 +1097,25 @@ struct PanelKeybindingsSettingsSection: View {
         LumenSettingsWell(padding: 10) {
             VStack(alignment: .leading, spacing: 8) {
                 Label(
-                    model.t(
-                        "\(conflict.candidateLabel) 已被「\(conflict.existingAction.title(model))」占用。",
-                        "\(conflict.candidateLabel) is already assigned to “\(conflict.existingAction.title(model))”."
-                    ),
+                    model.tr("keybindings.conflict_assigned_to", ["shortcut": "\(conflict.candidateLabel)", "action": "\(conflict.existingAction.title(model))"]),
                     systemImage: "exclamationmark.triangle"
                 )
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(SettingsTheme.amber)
                 HStack(spacing: 8) {
                     if conflict.canSwap {
-                        Button(model.t("一键互换", "Swap")) {
+                        Button(model.tr("keybindings.swap")) {
                             store.resolvePendingConflict(mode: "swap", globalHotKeyLabel: model.hotKey?.label, clipboardHotKeyLabel: model.clipboardHotKey?.label, model: model)
                         }
                         .buttonStyle(LumenPrimaryButtonStyle())
                         .controlSize(.small)
                     }
-                    Button(model.t("覆盖（对方置空）", "Replace (Unbind Other)")) {
+                    Button(model.tr("keybindings.replace_unbind")) {
                         store.resolvePendingConflict(mode: "replace", globalHotKeyLabel: model.hotKey?.label, clipboardHotKeyLabel: model.clipboardHotKey?.label, model: model)
                     }
                     .buttonStyle(LumenSecondaryButtonStyle())
                     .controlSize(.small)
-                    Button(model.t("取消", "Cancel")) {
+                    Button(model.tr("common.cancel")) {
                         store.resolvePendingConflict(mode: "cancel", globalHotKeyLabel: model.hotKey?.label, clipboardHotKeyLabel: model.clipboardHotKey?.label, model: model)
                     }
                     .buttonStyle(LumenSecondaryButtonStyle())

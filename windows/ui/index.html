@@ -25,7 +25,7 @@
         <span id="quick-switch-kind" class="quick-switch-kind"></span>
       </div>
       <div id="quick-switch-pills" class="quick-switch-pills" role="list"></div>
-      <button id="quick-switch-dismiss" class="icon-btn icon-btn--sm" type="button" title="关闭快速切换" aria-label="关闭快速切换" data-aria-zh="关闭快速切换" data-aria-en="Dismiss Quick Switch">
+      <button id="quick-switch-dismiss" class="icon-btn icon-btn--sm" type="button" title="关闭快速切换" aria-label="关闭快速切换" data-i18n-aria="ui.dismiss_quick_switch_fc9218">
         <svg viewBox="0 0 16 16" aria-hidden="true">
           <path d="M4.5 4.5l7 7m0-7l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
         </svg>
@@ -41,7 +41,7 @@
         </svg>
       </div>
 
-      <div id="scope-chips" class="scope-chips" role="navigation" aria-label="目录范围" data-aria-zh="目录范围" data-aria-en="Folder Scope" hidden></div>
+      <div id="scope-chips" class="scope-chips" role="navigation" aria-label="目录范围" data-i18n-aria="window.folder_scope_d65f8b" hidden></div>
 
       <input
         id="search-input"
@@ -51,9 +51,7 @@
         autocapitalize="off"
         spellcheck="false"
         placeholder="搜索文件、应用、命令或计算式…"
-        aria-label="搜索"
-        data-aria-zh="搜索"
-        data-aria-en="Search"
+        aria-label="搜索" data-i18n-aria="tray.search_bce064"
       />
 
       <div class="header-actions">
@@ -65,7 +63,7 @@
           <span id="hotkey-conflict-text"></span>
         </span>
 
-        <button id="clear-query-btn" class="icon-btn" type="button" title="清除输入" aria-label="清除输入" data-aria-zh="清除输入" data-aria-en="Clear Query" hidden>
+        <button id="clear-query-btn" class="icon-btn" type="button" title="清除输入" aria-label="清除输入" data-i18n-aria="window.clear_query_c53948" hidden>
           <svg viewBox="0 0 16 16" aria-hidden="true">
             <circle cx="8" cy="8" r="6" fill="currentColor" opacity="0.16"/>
             <path d="M5.6 5.6l4.8 4.8m0-4.8l-4.8 4.8" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>
@@ -90,7 +88,7 @@
       <div class="clipboard-migration-actions">
         <button id="clipboard-migration-keep-btn" class="panel-btn panel-btn--primary" type="button">保持开启</button>
         <button id="clipboard-migration-clear-btn" class="panel-btn panel-btn--danger" type="button">关闭并清空</button>
-        <button id="clipboard-migration-dismiss-btn" class="icon-btn icon-btn--sm" type="button" title="保持关闭" aria-label="保持关闭" data-aria-zh="保持关闭" data-aria-en="Dismiss">
+        <button id="clipboard-migration-dismiss-btn" class="icon-btn icon-btn--sm" type="button" title="保持关闭" aria-label="保持关闭" data-i18n-aria="common.dismiss">
           <svg viewBox="0 0 16 16" aria-hidden="true">
             <path d="M4.5 4.5l7 7m0-7l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
           </svg>
@@ -108,7 +106,7 @@
       <div class="context-strip-actions">
         <button id="context-tr-btn" class="context-action-btn" type="button" hidden>翻译 tr</button>
         <button id="context-qa-btn" class="context-action-btn" type="button" hidden>问答 qa</button>
-        <button id="context-clear-btn" class="icon-btn icon-btn--sm" type="button" title="移除上下文 (Ctrl+Shift+Backspace)" aria-label="移除上下文" data-aria-zh="移除上下文" data-aria-en="Strip Context">
+        <button id="context-clear-btn" class="icon-btn icon-btn--sm" type="button" title="移除上下文 (Ctrl+Shift+Backspace)" aria-label="移除上下文" data-i18n-aria="window.strip_context_c13923">
           <svg viewBox="0 0 16 16" aria-hidden="true">
             <path d="M4.5 4.5l7 7m0-7l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
           </svg>
@@ -117,7 +115,7 @@
     </div>
 
     <!-- Context Quick Action Pills (Ctrl+1..4 when query empty & context captured) -->
-    <div id="context-quick-actions" class="context-quick-actions" role="toolbar" aria-label="快捷动作" data-aria-zh="快捷动作" data-aria-en="Quick Actions" hidden></div>
+    <div id="context-quick-actions" class="context-quick-actions" role="toolbar" aria-label="快捷动作" data-i18n-aria="launcher.quick_actions" hidden></div>
 
     <!-- Multi-File Selection Bar (Shift+Arrow / Checkbox -> Ctrl+Shift+A) -->
     <div id="multi-select-bar" class="multi-select-bar" hidden>
@@ -137,7 +135,7 @@
         <span id="clipboard-multi-count" class="clipboard-multi-count"></span>
       </div>
       <div class="clipboard-multi-actions">
-        <select id="clipboard-merge-sep" class="panel-select clipboard-merge-sep" aria-label="合并分隔符" data-aria-zh="合并分隔符" data-aria-en="Merge Separator">
+        <select id="clipboard-merge-sep" class="panel-select clipboard-merge-sep" aria-label="合并分隔符" data-i18n-aria="clipboard.merge_separator">
           <option value="&#10;">换行 (\n)</option>
           <option value="&#10;&#10;">空行 (\n\n)</option>
           <option value=" ">空格</option>
@@ -150,20 +148,20 @@
     </div>
 
     <!-- Pinned Snippets Shelf -->
-    <div id="pinned-snippets" class="pinned-snippets" aria-label="置顶短语" data-aria-zh="置顶短语" data-aria-en="Pinned Snippets" hidden>
+    <div id="pinned-snippets" class="pinned-snippets" aria-label="置顶短语" data-i18n-aria="window.pinned_snippets_547cc2" hidden>
       <span id="pinned-snippets-label" class="pinned-snippets-label"></span>
       <div id="pinned-snippets-list" class="pinned-snippets-list" role="list"></div>
     </div>
 
     <!-- Structured Filter Autocomplete Bar -->
-    <div id="filter-hints-strip" class="filter-hints-strip" aria-label="筛选补全" data-aria-zh="筛选补全" data-aria-en="Filter Suggestions" hidden>
+    <div id="filter-hints-strip" class="filter-hints-strip" aria-label="筛选补全" data-i18n-aria="launcher.filter_suggestions" hidden>
       <span id="filter-hints-label" class="filter-hints-label"></span>
       <div id="filter-hints-list" class="filter-hints-list" role="list"></div>
     </div>
 
     <!-- Main Body -->
     <main id="main-body" class="main-body">
-      <section id="results-pane" class="results-pane" aria-label="搜索结果" data-aria-zh="搜索结果" data-aria-en="Search Results">
+      <section id="results-pane" class="results-pane" aria-label="搜索结果" data-i18n-aria="window.search_results_5e0544">
         <div id="results-list" class="results-list" role="listbox" tabindex="0"></div>
         <div id="empty-state" class="empty-state" hidden>
           <div id="empty-state-title" class="empty-state-title"></div>
@@ -172,7 +170,7 @@
       </section>
 
       <!-- First-Run Compact Onboarding Card -->
-      <section id="onboarding-card" class="onboarding-card" aria-label="快速上手" data-aria-zh="快速上手" data-aria-en="Quick Setup" hidden>
+      <section id="onboarding-card" class="onboarding-card" aria-label="快速上手" data-i18n-aria="launcher.quick_setup" hidden>
         <div class="onboarding-head">
           <div class="onboarding-head-left">
             <span id="onboarding-step-badge" class="panel-mode-badge"></span>
@@ -192,7 +190,7 @@
       </section>
 
       <!-- Streaming AI Translation / Q&A Card -->
-      <section id="ai-stream-card" class="panel-card" aria-label="AI 助手输出" data-aria-zh="AI 助手输出" data-aria-en="AI Assistant Output" hidden>
+      <section id="ai-stream-card" class="panel-card" aria-label="AI 助手输出" data-i18n-aria="window.ai_assistant_output_4f3e71" hidden>
         <div class="panel-card-header">
           <div class="panel-card-title-wrap">
             <span id="ai-mode-badge" class="panel-mode-badge"></span>
@@ -200,7 +198,7 @@
             <span id="ai-status-pill" class="panel-status-pill"></span>
           </div>
           <div class="panel-card-controls">
-            <select id="ai-target-lang" class="panel-select" aria-label="目标语言" data-aria-zh="目标语言" data-aria-en="Target Language" hidden>
+            <select id="ai-target-lang" class="panel-select" aria-label="目标语言" data-i18n-aria="window.target_language_ec8afa" hidden>
               <option value="simplified_chinese">简体中文</option>
               <option value="traditional_chinese">繁體中文</option>
               <option value="english">English</option>
@@ -219,7 +217,7 @@
             <button id="ai-replace-btn" class="panel-btn panel-btn--primary" type="button" hidden>替换原文本</button>
             <button id="ai-open-window-btn" class="panel-btn" type="button" hidden>AI 窗口</button>
             <button id="ai-copy-btn" class="panel-btn" type="button" hidden>复制</button>
-            <button id="ai-close-btn" class="icon-btn icon-btn--sm" type="button" title="关闭 (Esc)" aria-label="关闭" data-aria-zh="关闭" data-aria-en="Close">
+            <button id="ai-close-btn" class="icon-btn icon-btn--sm" type="button" title="关闭 (Esc)" aria-label="关闭" data-i18n-aria="common.close">
               <svg viewBox="0 0 16 16" aria-hidden="true">
                 <path d="M4.5 4.5l7 7m0-7l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
               </svg>
@@ -236,7 +234,7 @@
       </section>
 
       <!-- Script Argument Inline Prompt Card -->
-      <section id="script-arg-card" class="panel-card panel-card--compact" aria-label="脚本参数输入" data-aria-zh="脚本参数输入" data-aria-en="Script Argument Prompt" hidden>
+      <section id="script-arg-card" class="panel-card panel-card--compact" aria-label="脚本参数输入" data-i18n-aria="window.script_argument_prompt_0bc0e4" hidden>
         <div class="panel-card-header">
           <div class="panel-card-title-wrap">
             <span id="script-arg-badge" class="panel-mode-badge">脚本参数</span>
@@ -244,7 +242,7 @@
             <span id="script-arg-alias" class="panel-meta-pill" hidden></span>
           </div>
           <div class="panel-card-controls">
-            <button id="script-arg-close-btn" class="icon-btn icon-btn--sm" type="button" title="取消 (Esc)" aria-label="关闭" data-aria-zh="关闭" data-aria-en="Close">
+            <button id="script-arg-close-btn" class="icon-btn icon-btn--sm" type="button" title="取消 (Esc)" aria-label="关闭" data-i18n-aria="common.close">
               <svg viewBox="0 0 16 16" aria-hidden="true">
                 <path d="M4.5 4.5l7 7m0-7l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
               </svg>
@@ -259,9 +257,7 @@
             autocomplete="off"
             autocapitalize="off"
             spellcheck="false"
-            aria-label="脚本参数"
-            data-aria-zh="脚本参数"
-            data-aria-en="Script Argument"
+            aria-label="脚本参数" data-i18n-aria="window.script_argument_7d0331"
           />
           <div class="script-arg-actions">
             <span id="script-arg-hint" class="script-arg-hint">Enter 运行 · Esc 取消</span>
@@ -274,7 +270,7 @@
       </section>
 
       <!-- Script Output Card -->
-      <section id="script-output-card" class="panel-card" aria-label="脚本输出" data-aria-zh="脚本输出" data-aria-en="Script Output" hidden>
+      <section id="script-output-card" class="panel-card" aria-label="脚本输出" data-i18n-aria="window.script_output_5a301a" hidden>
         <div class="panel-card-header">
           <div class="panel-card-title-wrap">
             <span id="script-title" class="panel-card-title"></span>
@@ -283,7 +279,7 @@
           </div>
           <div class="panel-card-controls">
             <button id="script-copy-btn" class="panel-btn" type="button">复制输出</button>
-            <button id="script-close-btn" class="icon-btn icon-btn--sm" type="button" title="关闭 (Esc)" aria-label="关闭" data-aria-zh="关闭" data-aria-en="Close">
+            <button id="script-close-btn" class="icon-btn icon-btn--sm" type="button" title="关闭 (Esc)" aria-label="关闭" data-i18n-aria="common.close">
               <svg viewBox="0 0 16 16" aria-hidden="true">
                 <path d="M4.5 4.5l7 7m0-7l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
               </svg>
@@ -298,7 +294,7 @@
       </section>
 
       <!-- Clipboard History Split Detail Pane -->
-      <aside id="clipboard-detail-pane" class="clipboard-detail-pane" aria-label="剪贴板详情" data-aria-zh="剪贴板详情" data-aria-en="Clipboard Details" hidden>
+      <aside id="clipboard-detail-pane" class="clipboard-detail-pane" aria-label="剪贴板详情" data-i18n-aria="window.clipboard_details_2d9b23" hidden>
         <div class="clipboard-detail-header">
           <div class="clipboard-detail-meta">
             <span id="clipboard-detail-source" class="clipboard-detail-source"></span>
@@ -314,9 +310,7 @@
               id="clipboard-edit-textarea"
               class="clipboard-edit-textarea"
               spellcheck="false"
-              aria-label="编辑剪贴板文本"
-              data-aria-zh="编辑剪贴板文本"
-              data-aria-en="Edit Clipboard Text"
+              aria-label="编辑剪贴板文本" data-i18n-aria="clipboard.edit_text_title"
             ></textarea>
             <div class="clipboard-edit-actions">
               <span id="clipboard-edit-hint" class="clipboard-edit-hint">Ctrl+Enter 保存 · Esc 取消</span>
@@ -344,7 +338,7 @@
       </aside>
 
       <!-- Right Inline Preview Split Pane -->
-      <aside id="preview-pane" class="preview-pane" aria-label="内嵌预览" data-aria-zh="内嵌预览" data-aria-en="Inline Preview" hidden>
+      <aside id="preview-pane" class="preview-pane" aria-label="内嵌预览" data-i18n-aria="ui.inline_preview_5a0ed8" hidden>
         <div class="preview-header">
           <div class="preview-title-wrap">
             <span id="preview-format-badge" class="preview-format-badge" hidden></span>
@@ -359,7 +353,7 @@
               <span id="preview-popout-label">独立预览</span>
               <kbd>Space</kbd>
             </button>
-            <button id="preview-close-btn" class="icon-btn icon-btn--sm" type="button" title="关闭内嵌预览 (Esc)" aria-label="关闭内嵌预览" data-aria-zh="关闭内嵌预览" data-aria-en="Close Inline Preview">
+            <button id="preview-close-btn" class="icon-btn icon-btn--sm" type="button" title="关闭内嵌预览 (Esc)" aria-label="关闭内嵌预览" data-i18n-aria="window.close_inline_preview_e3b9ef">
               <svg viewBox="0 0 16 16" aria-hidden="true">
                 <path d="M4.5 4.5l7 7m0-7l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
               </svg>
@@ -367,7 +361,7 @@
           </div>
         </div>
 
-        <div id="preview-sheets" class="preview-sheets" role="tablist" aria-label="工作表" data-aria-zh="工作表" data-aria-en="Sheets" hidden></div>
+        <div id="preview-sheets" class="preview-sheets" role="tablist" aria-label="工作表" data-i18n-aria="window.sheets_3a97f9" hidden></div>
 
         <div id="preview-pages" class="preview-pages" role="navigation" hidden>
           <button id="preview-page-prev" class="preview-page-btn" type="button">
@@ -436,7 +430,7 @@
       </aside>
 
       <!-- Context Menu Overlay (Ctrl+K / Alt+Enter) -->
-      <section id="context-overlay" class="context-overlay" role="menu" aria-label="上下文动作" data-aria-zh="上下文动作" data-aria-en="Context Actions" hidden>
+      <section id="context-overlay" class="context-overlay" role="menu" aria-label="上下文动作" data-i18n-aria="window.context_actions_d2b51b" hidden>
         <div id="context-list" class="context-list"></div>
       </section>
     </main>
@@ -474,7 +468,7 @@
           <span class="legend-item"><kbd>Ctrl+K</kbd><span>动作</span></span>
         </div>
         <button id="clipboard-footer-delete-btn" class="panel-btn panel-btn--danger" type="button" hidden>删除 Del</button>
-        <button id="open-settings-btn" class="footer-settings-btn" type="button" title="设置 (Ctrl+,)" aria-label="设置 (Ctrl+,)" data-aria-zh="设置 (Ctrl+,)" data-aria-en="Settings (Ctrl+,)">
+        <button id="open-settings-btn" class="footer-settings-btn" type="button" title="设置 (Ctrl+,)" aria-label="设置 (Ctrl+,)" data-i18n-aria="window.settings_ctrl_ea5e4c">
           <svg viewBox="0 0 16 16" aria-hidden="true">
             <path d="M8 2.4l1.1 1.6 1.9-.3.5 1.8 1.7.9-.7 1.8.7 1.8-1.7.9-.5 1.8-1.9-.3L8 13.6l-1.1-1.6-1.9.3-.5-1.8-1.7-.9.7-1.8-.7-1.8 1.7-.9.5-1.8 1.9.3L8 2.4Z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/>
             <circle cx="8" cy="8" r="1.9" fill="none" stroke="currentColor" stroke-width="1.2"/>

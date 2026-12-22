@@ -793,9 +793,9 @@ struct LauncherCommandOutputCard: View {
                 Spacer(minLength: 8)
                 if execution.running {
                     ProgressView().controlSize(.small)
-                    Button(t("取消", "Cancel"), action: cancel)
+                    Button(tr("common.cancel"), action: cancel)
                 } else if execution.hasOutput {
-                    Button(commands.outputCopied ? t("已复制", "Copied") : t("复制输出", "Copy Output"), action: copy)
+                    Button(commands.outputCopied ? tr("agent.copied") : tr("ui.copy_output_39a5cd"), action: copy)
                         .accessibilityIdentifier("command-copy-output")
                 }
             }
@@ -805,17 +805,17 @@ struct LauncherCommandOutputCard: View {
                         .accessibilityIdentifier("command-argument").focused($argumentFocused)
                         .onAppear { argumentFocused = true }
                         .onSubmit(run)
-                    Button(t("运行", "Run"), action: run)
+                    Button(tr("ui.run_b1b392"), action: run)
                         .disabled(required && commands.executionArgument.isEmpty)
                         .accessibilityIdentifier("command-run")
                 }
-                if !required { Text(t("留空则不传入参数。", "Leave empty to run without an argument.")).foregroundStyle(.secondary) }
+                if !required { Text(tr("ui.leave_empty_to_run_without_c26ed2")).foregroundStyle(.secondary) }
             } else {
                 Text(execution.status(chinese: chinese)).font(.callout).foregroundStyle(.secondary)
                     .lineLimit(1).accessibilityIdentifier("command-output-status")
                 if execution.hasOutput {
                     if execution.command.mode == .fullOutput {
-                        LauncherScrollableText(text: execution.output, label: t("命令输出", "Command Output"),
+                        LauncherScrollableText(text: execution.output, label: tr("ui.command_output_a19124"),
                                                identifier: "command-output-scroll", page: commands.outputPage)
                     } else {
                         Text(execution.output.prefix(300).split(whereSeparator: \.isNewline).first.map(String.init) ?? "")
@@ -829,7 +829,7 @@ struct LauncherCommandOutputCard: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en, locale: effectiveLocale) }
+    private func tr(_ key: String, _ args: [String: String] = [:]) -> String { L10n.t(key, locale: effectiveLocale, args) }
 }
 
 @MainActor
@@ -853,21 +853,21 @@ struct LauncherDefinitionCard: View {
                 if loading {
                     ProgressView().controlSize(.small)
                 } else if let text, !text.isEmpty {
-                    Button(commands.definitionCopied ? t("已复制", "Copied") : t("复制", "Copy"), action: copy)
+                    Button(commands.definitionCopied ? tr("agent.copied") : tr("common.copy"), action: copy)
                         .accessibilityIdentifier("definition-copy")
                 }
-                Button(t("关闭", "Close"), action: close)
+                Button(tr("common.close"), action: close)
                     .accessibilityIdentifier("definition-close")
             }
             if loading {
-                Text(t("正在查询系统词典…", "Looking up in Dictionary…"))
+                Text(tr("ui.looking_up_in_dictionary_2e8a8e"))
                     .font(.callout).foregroundStyle(.secondary)
                 Spacer(minLength: 0)
             } else if let text, !text.isEmpty {
-                LauncherScrollableText(text: text, label: t("词典释义", "Dictionary Definition"),
+                LauncherScrollableText(text: text, label: tr("ui.dictionary_definition_658bbf"),
                                        identifier: "definition-scroll", page: commands.definitionPage)
             } else {
-                Text(t("系统词典中没有找到释义。", "No definition was found in the system dictionaries."))
+                Text(tr("ui.no_definition_was_found_in_381368"))
                     .font(.callout).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
@@ -877,7 +877,7 @@ struct LauncherDefinitionCard: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en, locale: effectiveLocale) }
+    private func tr(_ key: String, _ args: [String: String] = [:]) -> String { L10n.t(key, locale: effectiveLocale, args) }
 }
 
 @MainActor
@@ -920,7 +920,7 @@ struct LauncherCommandCard: View {
                     }
                     if commands.answer == .loading {
                         ProgressView().controlSize(.small)
-                        Button(t("取消", "Cancel"), action: commands.invalidateAnswer)
+                        Button(tr("common.cancel"), action: commands.invalidateAnswer)
                     } else if canActivate {
                         Button(actionTitle, action: activate).accessibilityIdentifier("launcher-command-action")
                     }
@@ -943,7 +943,7 @@ struct LauncherCommandCard: View {
                 if !commands.answerText.isEmpty {
                     LauncherMarkdownScrollView(
                         markdown: commands.answerText,
-                        label: t("模型回答", "Model Answer"),
+                        label: tr("ui.model_answer_7f2e9a"),
                         identifier: "qa-answer-scroll",
                         page: commands.answerPage
                     )
@@ -1005,9 +1005,9 @@ struct LauncherCommandCard: View {
                         .fixedSize(horizontal: false, vertical: true)
                     if case .question = commands.resolution {
                         if provider.answerWithSavedProvider() == nil {
-                            Button(t("配置提供商…", "Configure Provider…"), action: openSettings)
+                            Button(tr("ui.configure_provider_9e7504"), action: openSettings)
                         } else if commands.answer == .failed {
-                            Button(t("检查提供商设置…", "Check Provider Settings…"), action: openSettings)
+                            Button(tr("ui.check_provider_settings_bc5580"), action: openSettings)
                         }
                     }
                     Spacer(minLength: 0)
@@ -1027,7 +1027,7 @@ struct LauncherCommandCard: View {
                             HStack(spacing: 6) {
                                 Image(systemName: "line.3.horizontal.decrease")
                                     .font(.system(size: 10, weight: .semibold))
-                                Text(t("搜索筛选", "Search Filters"))
+                                Text(tr("discovery.section_filters"))
                                     .font(.system(size: 10.5, weight: .semibold))
                                 Rectangle().fill(.primary.opacity(0.08)).frame(height: 0.75)
                             }
@@ -1072,20 +1072,20 @@ struct LauncherCommandCard: View {
 
     private func localizedTitle(_ id: String, fallback: String) -> String {
         switch id {
-        case "discover": return t("命令列表", "Browse Commands")
+        case "discover": return tr("ui.browse_commands_1408ba")
         case "qa": return tr("agent.command_title")
-        case "translate": return t("翻译", "Translate")
-        case "google": return t("搜索 Google", fallback)
-        case "github": return t("搜索 GitHub", fallback)
-        case "wikipedia": return t("搜索维基百科", fallback)
-        case "maps": return t("搜索 Google 地图", fallback)
-        case "img": return t("按画面搜索图片", "Search Images by Description")
-        case "clipboard": return t("剪贴板历史", "Clipboard History")
-        case "window": return t("窗口管理与自动分屏", "Window Management & Auto-Tile")
-        case "filter:size": return t("按文件大小筛选", "Filter by Size")
-        case "filter:modified": return t("按修改时间筛选", "Filter by Modified Date")
-        case "filter:kind": return t("按文件类型筛选", "Filter by File Kind")
-        case "filter:ext": return t("按扩展名筛选", "Filter by Extension")
+        case "translate": return tr("ui.translate_2be17a")
+        case "google": return tr("cmd.search_google")
+        case "github": return tr("cmd.search_github")
+        case "wikipedia": return tr("cmd.search_wikipedia")
+        case "maps": return tr("cmd.search_maps")
+        case "img": return tr("ui.search_images_by_description_9513d6")
+        case "clipboard": return tr("clipboard.clipboard_history_7e969d")
+        case "window": return tr("ui.window_management_auto_tile_f3b5ea")
+        case "filter:size": return tr("discovery.filter_size")
+        case "filter:modified": return tr("discovery.filter_modified")
+        case "filter:kind": return tr("discovery.filter_kind")
+        case "filter:ext": return tr("discovery.filter_ext")
         default: return fallback
         }
     }
@@ -1101,7 +1101,7 @@ struct LauncherCommandCard: View {
         case .question: return tr("agent.command_title")
         case .missingArgument(let id) where id == "qa": return tr("agent.command_title")
         case .web(let id, let title, _): return localizedTitle(id, fallback: title)
-        default: return t("启动器命令", "Launcher Command")
+        default: return tr("ui.launcher_command_09abc9")
         }
     }
 
@@ -1123,55 +1123,54 @@ struct LauncherCommandCard: View {
         if case .missingArgument(let id) = commands.resolution, id == "qa" {
             return tr("agent.open_window_action")
         }
-        if case .answer = commands.answer { return t("复制", "Copy") }
-        if case .web = commands.resolution { return t("在浏览器中打开", "Open in Browser") }
-        if commands.answer == .failed { return t("重试", "Retry") }
-        return t("发送", "Send")
+        if case .answer = commands.answer { return tr("common.copy") }
+        if case .web = commands.resolution { return tr("ui.open_in_browser_56c8f9") }
+        if commands.answer == .failed { return tr("ui.retry_9f5cd8") }
+        return tr("agent.send")
     }
 
     private var message: String {
         switch commands.resolution {
         case .question:
             if commands.answer == .failed {
-                return t("请求失败。检查模型和服务设置后可重试。", "Request failed. Check the model and provider settings, then retry.")
+                return tr("ui.request_failed_check_the_model_969180")
             }
             guard let active = provider.provider, provider.answerWithSavedProvider() != nil,
                   let endpoint = try? TranslationEndpoint(active.endpoint, allowLanHttp: provider.allowLanHttp) else {
-                return t("请先选择提供商和模型。", "Choose a provider and model first.")
+                return tr("ui.choose_a_provider_and_model_b99e4b")
             }
             let host = endpoint.url.host() ?? ""
             let local = ["localhost", "127.0.0.1", "::1", "[::1]"].contains(host)
             let isLan = !local && endpoint.url.scheme?.lowercased() == "http"
                 && TextEmbeddingBackendConfig.isAllowedLocalHTTPHost(host, allowLanHttp: provider.allowLanHttp)
             let destination = local
-                ? t("本机 · \(active.name)", "On this Mac · \(active.name)")
+                ? tr("cmd.on_this_mac", ["name": "\(active.name)"])
                 : isLan
-                    ? t("局域网 · \(active.name) (\(host))", "LAN · \(active.name) (\(host))")
+                    ? tr("cmd.lan_provider", ["name": "\(active.name)", "host": "\(host)"])
                     : "\(active.name) · \(host)"
-            if commands.answer == .loading { return t("正在等待 \(destination)…", "Waiting for \(destination)…") }
+            if commands.answer == .loading { return tr("cmd.waiting_for", ["destination": "\(destination)"]) }
             if let contextBadge, !contextBadge.isEmpty {
                 return tr("rag.scoped_ready_hint", ["destination": destination])
             }
             return tr("agent.quick_ready_hint", ["destination": destination])
         case .web(_, _, let url):
-            if commands.webFailed { return t("未能打开浏览器。请检查默认浏览器后重试。", "Could not open the browser. Check your default browser and retry.") }
-            return t("按回车将搜索词发送至 \(url.host() ?? "")。", "Press Return to send the search terms to \(url.host() ?? "").")
+            if commands.webFailed { return tr("ui.could_not_open_the_browser_2cc2fa") }
+            return tr("cmd.send_search_to_host", ["host": "\(url.host() ?? "")"])
         case .missingArgument(let id):
-            if id == "img" { return t("输入「img 红色帆船」按画面搜索。", "Try “img red sailboat” to search by image content.") }
+            if id == "img" { return tr("ui.try_img_red_sailboat_to_2b09ec") }
             if id == "qa", let contextBadge, !contextBadge.isEmpty {
                 return tr("rag.scoped_prompt_hint")
             }
             if id == "qa" {
                 return tr("agent.empty_prompt_hint")
             }
-            return t("在命令后输入内容。", "Enter text after the command.")
+            return tr("ui.enter_text_after_the_command_1dc40c")
         case .argumentTooLong(_, let max):
-            return t("内容超出 \(max) 字节。", "The input exceeds \(max) bytes.")
+            return tr("cmd.input_exceeds_bytes", ["max": "\(max)"])
         default: return ""
         }
     }
 
-    private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en, locale: effectiveLocale) }
 }
 
 // A native non-editable text view preserves wrapping and text selection for plain output & definitions.

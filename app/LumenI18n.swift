@@ -12,7 +12,7 @@ final class LumenLocaleState: ObservableObject {
     }
 }
 
-enum LumenLocale: String, CaseIterable, Identifiable, Sendable {
+public enum LumenLocale: String, CaseIterable, Identifiable, Sendable {
     case en = "en"
     case zhHans = "zh-Hans"
     case zhHant = "zh-Hant"
@@ -22,9 +22,9 @@ enum LumenLocale: String, CaseIterable, Identifiable, Sendable {
     case de = "de"
     case es = "es"
 
-    var id: String { rawValue }
+    public var id: String { rawValue }
 
-    var nativeName: String {
+    public var nativeName: String {
         switch self {
         case .en: return "English"
         case .zhHans: return "简体中文"
@@ -37,11 +37,11 @@ enum LumenLocale: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    var foundationLocale: Locale {
+    public var foundationLocale: Locale {
         Locale(identifier: rawValue)
     }
 
-    static func parseTag(_ raw: String) -> LumenLocale? {
+    public static func parseTag(_ raw: String) -> LumenLocale? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         let norm = trimmed.replacingOccurrences(of: "_", with: "-").lowercased()
@@ -61,7 +61,7 @@ enum LumenLocale: String, CaseIterable, Identifiable, Sendable {
         return nil
     }
 
-    static func normalizeSetting(_ raw: String) -> String {
+    public static func normalizeSetting(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty || trimmed.lowercased() == "system" {
             return "system"
@@ -69,7 +69,7 @@ enum LumenLocale: String, CaseIterable, Identifiable, Sendable {
         return parseTag(trimmed)?.rawValue ?? "system"
     }
 
-    static func resolve(
+    public static func resolve(
         setting: String,
         preferredLanguages: [String] = Locale.preferredLanguages
     ) -> LumenLocale {
@@ -87,15 +87,10 @@ enum LumenLocale: String, CaseIterable, Identifiable, Sendable {
 }
 
 final class L10n {
-    private struct LoadedCatalog {
-        let byKey: [String: String]
-        let byEnglish: [String: String]
-    }
-
     private static let lock = NSLock()
     private static var currentLocale: LumenLocale = LumenLocale.resolve(setting: "system")
     private static var enByKeyCache: [String: String]?
-    private static var catalogs: [LumenLocale: LoadedCatalog] = [:]
+    private static var catalogs: [LumenLocale: [String: String]] = [:]
 
     static var current: LumenLocale {
         lock.lock()
@@ -113,40 +108,27 @@ final class L10n {
         setCurrent(LumenLocale.resolve(setting: setting, preferredLanguages: preferredLanguages))
     }
 
+    static func locale(chinese: Bool) -> LumenLocale {
+        let target = current
+        switch target {
+        case .en, .zhHans:
+            return chinese ? .zhHans : .en
+        default:
+            return target
+        }
+    }
+
     static func t(_ key: String, locale: LumenLocale? = nil, _ args: [String: String] = [:]) -> String {
         let target = locale ?? current
         let catalog = catalogFor(target)
         let enMap = englishByKey()
-        var text = catalog.byKey[key] ?? enMap[key] ?? key
+        var text = catalog[key] ?? enMap[key] ?? key
         if !args.isEmpty {
             for (name, value) in args {
                 text = text.replacingOccurrences(of: "{\(name)}", with: value)
             }
         }
         return text
-    }
-
-    static func pick(_ zh: String, _ en: String, locale: LumenLocale? = nil) -> String {
-        let target = locale ?? current
-        switch target {
-        case .zhHans:
-            return zh
-        case .en:
-            return en
-        default:
-            let catalog = catalogFor(target)
-            return catalog.byEnglish[en] ?? en
-        }
-    }
-
-    static func pick(_ zh: String, _ en: String, chinese: Bool) -> String {
-        let target = current
-        switch target {
-        case .en, .zhHans:
-            return chinese ? zh : en
-        default:
-            return pick(zh, en, locale: target)
-        }
     }
 
     private static func localesDirectory() -> URL? {
@@ -186,7 +168,7 @@ final class L10n {
         return loaded
     }
 
-    private static func catalogFor(_ locale: LumenLocale) -> LoadedCatalog {
+    private static func catalogFor(_ locale: LumenLocale) -> [String: String] {
         lock.lock()
         if let cached = catalogs[locale] {
             lock.unlock()
@@ -194,21 +176,10 @@ final class L10n {
         }
         lock.unlock()
 
-        let enMap = englishByKey()
-        let targetMap = locale == .en ? enMap : loadJSON(locale)
-        var byEn: [String: String] = [:]
-        if locale != .en {
-            byEn.reserveCapacity(enMap.count)
-            for (key, enText) in enMap {
-                if let translated = targetMap[key], !translated.isEmpty {
-                    byEn[enText] = translated
-                }
-            }
-        }
-        let built = LoadedCatalog(byKey: targetMap, byEnglish: byEn)
+        let targetMap = locale == .en ? englishByKey() : loadJSON(locale)
         lock.lock()
-        catalogs[locale] = built
+        catalogs[locale] = targetMap
         lock.unlock()
-        return built
+        return targetMap
     }
 }

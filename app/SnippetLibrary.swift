@@ -464,11 +464,8 @@ struct SnippetSettingsView: View {
         VStack(alignment: .leading, spacing: SettingsTheme.spacingLG) {
             LumenSettingsHeader(
                 kicker: "SNIPPETS",
-                title: model.t("常用短语", "Snippets"),
-                description: model.t(
-                    "常用短语保存在独立短语库中永久保留，永远不会被剪贴板历史条数上限或清空操作清除。在搜索框输入别名即可直接匹配并展开动态变量。",
-                    "Snippets are permanently saved in a dedicated library and are never evicted or cleared by clipboard history. Type an alias in search to match and expand variables."
-                )
+                title: model.tr("settings.snippets_ae05fb"),
+                description: model.tr("snippets.snippets_are_permanently_saved_in_23e2ca")
             )
 
             editorCard
@@ -481,37 +478,34 @@ struct SnippetSettingsView: View {
 
     private var editorCard: some View {
         LumenSettingsCard(
-            title: editingID == nil ? model.t("新建常用短语", "New Snippet") : model.t("编辑常用短语", "Edit Snippet"),
+            title: editingID == nil ? model.tr("snippets.new_snippet_ef30f0") : model.tr("snippets.edit_snippet_a7687a"),
             icon: editingID == nil ? "plus.circle" : "pencil.circle",
             helpID: "help.snippets"
         ) {
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 5) {
-                    fieldLabel(model.t("别名（必填）", "Alias (Required)"))
-                    TextField("", text: $alias, prompt: Text(model.t("例如：fapiao / ribao", "e.g. fapiao / ribao")))
+                    fieldLabel(model.tr("snippets.alias_required_c63c4a"))
+                    TextField("", text: $alias, prompt: Text(model.tr("snippets.e_g_fapiao_ribao_290ec6")))
                         .lumenWellField()
                         .accessibilityIdentifier("settings.snippets.alias")
                         .onChange(of: alias) { _, _ in errorMessage = nil }
                 }
                 VStack(alignment: .leading, spacing: 5) {
-                    fieldLabel(model.t("标题（可选）", "Title (Optional)"))
-                    TextField("", text: $title, prompt: Text(model.t("留空则取正文首行", "Optional; defaults to first line")))
+                    fieldLabel(model.tr("snippets.title_optional_03834a"))
+                    TextField("", text: $title, prompt: Text(model.tr("snippets.optional_defaults_to_first_line_727a87")))
                         .lumenWellField()
                         .accessibilityIdentifier("settings.snippets.title")
                 }
             }
 
-            Text(model.t(
-                "1–32 个小写字符，不含空格或保留命令（qa、tr、translate、img、cb、clip、win）。",
-                "1–32 lowercase characters with no spaces or built-in verbs (qa, tr, translate, img, cb, clip, win)."
-            ))
+            Text(model.tr("snippets.1_32_lowercase_characters_with_9ffb24"))
             .font(.system(size: 11))
             .foregroundStyle(SettingsTheme.textTertiary)
             .fixedSize(horizontal: false, vertical: true)
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
-                    fieldLabel(model.t("短语正文", "Snippet Content"))
+                    fieldLabel(model.tr("snippets.snippet_content_ac7bbe"))
                     Spacer(minLength: 4)
                     ForEach(Self.placeholderTokens, id: \.self) { token in
                         Button(token) {
@@ -543,10 +537,7 @@ struct SnippetSettingsView: View {
                         .accessibilityIdentifier("settings.snippets.content")
                         .onChange(of: content) { _, _ in errorMessage = nil }
                     if content.isEmpty {
-                        Text(model.t(
-                            "输入常用短语正文，支持点击上方 {{date}}、{{time}}、{{datetime}}、{{clipboard}} 插入变量",
-                            "Enter snippet text. Click {{date}}, {{time}}, {{datetime}}, or {{clipboard}} above to insert variables."
-                        ))
+                        Text(model.tr("snippets.enter_snippet_text_click_date_040312"))
                         .font(.system(size: 12.5))
                         .foregroundStyle(SettingsTheme.textTertiary)
                         .padding(.horizontal, 11)
@@ -570,11 +561,11 @@ struct SnippetSettingsView: View {
                 let preview = ClipboardTemplateExpander.expand(content, clipboardText: clipboardPreviewText())
                 LumenSettingsWell(padding: 8) {
                     HStack(alignment: .top, spacing: 8) {
-                        Text(model.t("实时预览", "Live Preview").uppercased())
+                        Text(model.tr("snippets.live_preview_a62da9").uppercased())
                             .font(.system(size: 10, weight: .semibold))
                             .tracking(0.8)
                             .foregroundStyle(SettingsTheme.amber)
-                        Text(verbatim: preview.isEmpty ? model.t("（展开后为空）", "(empty after expansion)") : preview)
+                        Text(verbatim: preview.isEmpty ? model.tr("snippets.empty_after_expansion_62e4ce") : preview)
                             .font(.system(size: 12))
                             .foregroundStyle(SettingsTheme.textSecondary)
                             .lineLimit(3)
@@ -587,20 +578,20 @@ struct SnippetSettingsView: View {
             LumenSettingsHairline()
 
             HStack(spacing: 10) {
-                Toggle(model.t("在空搜索框首页置顶显示", "Pin to empty search home"), isOn: $pinnedToHome)
+                Toggle(model.tr("snippets.pin_to_empty_search_home_a3b2bc"), isOn: $pinnedToHome)
                     .toggleStyle(.checkbox)
                     .font(.system(size: 12.5))
                     .foregroundStyle(SettingsTheme.textPrimary)
                     .accessibilityIdentifier("settings.snippets.pinToHome")
                 Spacer()
                 if editingID != nil {
-                    Button(model.t("取消编辑", "Cancel Editing")) {
+                    Button(model.tr("ui.cancel_editing_b8f293")) {
                         resetDraft()
                     }
                     .buttonStyle(LumenSecondaryButtonStyle())
                     .accessibilityIdentifier("settings.snippets.cancel")
                 }
-                Button(model.t("保存", "Save")) {
+                Button(model.tr("agent.save_memory")) {
                     saveDraft()
                 }
                 .buttonStyle(LumenPrimaryButtonStyle())
@@ -619,7 +610,7 @@ struct SnippetSettingsView: View {
 
     private var savedListCard: some View {
         LumenSettingsCard(
-            title: model.t("已保存短语", "Saved Snippets"),
+            title: model.tr("snippets.saved_snippets_b17352"),
             icon: "text.quote",
             trailing: {
                 if !library.snippets.isEmpty {
@@ -636,10 +627,7 @@ struct SnippetSettingsView: View {
                             .font(.system(size: 13))
                             .foregroundStyle(SettingsTheme.textTertiary)
                             .accessibilityHidden(true)
-                        Text(model.t(
-                            "暂无常用短语。在上方填写别名和正文即可永久保存。",
-                            "No snippets saved yet. Add an alias and content above to save one permanently."
-                        ))
+                        Text(model.tr("snippets.no_snippets_saved_yet_add_3b38d8"))
                         .font(.system(size: 12.5))
                         .foregroundStyle(SettingsTheme.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -693,7 +681,7 @@ struct SnippetSettingsView: View {
                     Image(systemName: snippet.pinnedToHome ? "pin.fill" : "pin")
                         .font(.system(size: 11))
                     if snippet.pinnedToHome {
-                        Text(model.t("首页置顶", "Home"))
+                        Text(model.tr("snippets.home_70f8bb"))
                             .font(.system(size: 10.5, weight: .medium))
                     }
                 }
@@ -707,19 +695,19 @@ struct SnippetSettingsView: View {
             }
             .buttonStyle(.plain)
             .help(snippet.pinnedToHome
-                ? model.t("已在空搜索框首页置顶，点击取消置顶", "Pinned to empty search home; click to unpin")
-                : model.t("点击在空搜索框首页置顶显示", "Pin to empty search home"))
+                ? model.tr("snippets.pinned_to_empty_search_home_af0217")
+                : model.tr("snippets.pin_to_empty_search_home_a3b2bc"))
             .accessibilityLabel(snippet.pinnedToHome
-                ? model.t("取消首页置顶", "Unpin from home")
-                : model.t("在空搜索框首页置顶显示", "Pin to empty search home"))
+                ? model.tr("snippets.unpin_from_home_91115b")
+                : model.tr("snippets.pin_to_empty_search_home_a3b2bc"))
 
-            Button(model.t("编辑", "Edit")) {
+            Button(model.tr("ui.edit_530164")) {
                 startEditing(snippet)
             }
             .buttonStyle(LumenSecondaryButtonStyle())
             .controlSize(.small)
 
-            Button(model.t("删除", "Delete")) {
+            Button(model.tr("agent.delete")) {
                 library.remove(snippet.id)
                 if editingID == snippet.id { resetDraft() }
             }
@@ -784,27 +772,15 @@ struct SnippetSettingsView: View {
         case .saved:
             resetDraft()
         case .emptyContent:
-            errorMessage = model.t("短语内容不能为空。", "Snippet content cannot be empty.")
+            errorMessage = model.tr("snippets.snippet_content_cannot_be_empty_6873af")
         case .invalidAlias:
-            errorMessage = model.t(
-                "别名需为 1–32 个小写字符，且不能包含空格或控制字符。",
-                "Alias must be 1–32 characters with no spaces or control characters."
-            )
+            errorMessage = model.tr("snippets.alias_must_be_1_32_16e306")
         case .reservedAlias(let verb):
-            errorMessage = model.t(
-                "别名不能使用保留命令「\(verb)」。",
-                "Alias cannot use reserved command “\(verb)”."
-            )
+            errorMessage = model.tr("snippets.alias_reserved", ["verb": "\(verb)"])
         case .aliasInUse(let used):
-            errorMessage = model.t(
-                "别名「\(used)」已被其他短语占用，请更换别名。",
-                "The alias “\(used)” is already in use. Choose another alias."
-            )
+            errorMessage = model.tr("snippets.alias_in_use", ["alias": "\(used)"])
         case .storageFailed:
-            errorMessage = model.t(
-                "无法写入短语库文件，请检查 Application Support 目录权限。",
-                "Could not save snippets. Check Application Support directory permissions."
-            )
+            errorMessage = model.tr("snippets.could_not_save_snippets_check_e91437")
         }
     }
 }

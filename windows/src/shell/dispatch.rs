@@ -105,9 +105,7 @@ impl HostCore {
                 if let Some(dialog) = self.active_dialog.clone() {
                     self.execute_quick_switch_target(dialog, &path, is_dir)
                 } else {
-                    vec![toast_error(
-                        self.t("当前没有活动的文件对话框", "No active file dialog"),
-                    )]
+                    vec![toast_error(self.t("window.no_active_file_dialog_419fe9"))]
                 }
             }
             UiToHost::QuickSwitchDismiss => {
@@ -123,7 +121,7 @@ impl HostCore {
                 effects.push(self.state_update_effect());
                 effects.push(self.settings_snapshot_effect());
                 effects.push(toast_info(
-                    self.t("已更新默认文件操作", "Updated default file action"),
+                    self.t("window.updated_default_file_action_707881"),
                 ));
                 effects
             }
@@ -132,10 +130,7 @@ impl HostCore {
                     .settings_mut()
                     .set_folder_alias(&alias, PathBuf::from(&path))
                 {
-                    return vec![toast_error(self.t(
-                        "文件夹别名不能为空或包含空格",
-                        "Folder alias cannot be empty or contain spaces",
-                    ))];
+                    return vec![toast_error(self.t("toast.folder_alias_invalid"))];
                 }
                 let normalized = alias.trim().trim_start_matches('@').to_ascii_lowercase();
                 let mut effects = self.persist_settings();
@@ -268,9 +263,7 @@ impl HostCore {
                     let mut effects = self.persist_settings();
                     effects.push(self.settings_snapshot_effect());
                     effects.push(HostEffect::RebindClipboardHotKey(None));
-                    effects.push(toast_info(
-                        self.t("已清除剪贴板快捷键", "Cleared clipboard hotkey"),
-                    ));
+                    effects.push(toast_info(self.t("clipboard.hotkey_cleared_toast")));
                     return effects;
                 };
                 let Some(candidate) = HotKeyConfig::parse(spec) else {
@@ -494,9 +487,7 @@ impl HostCore {
                 effects.push(HostEffect::UpdateLocale(self.is_zh()));
                 effects.push(self.state_update_effect());
                 effects.push(self.settings_snapshot_effect());
-                effects.push(toast_info(
-                    self.t("已更新界面语言", "Updated display language"),
-                ));
+                effects.push(toast_info(self.t("window.updated_display_language_485600")));
                 effects
             }
             UiToHost::SetShowRecentFiles { enabled } => {
@@ -529,9 +520,9 @@ impl HostCore {
             {
                 Ok(()) => {
                     let mut effects = vec![toast_info(if enabled {
-                        self.t("已开启开机自启动", "Enabled launch at sign-in")
+                        self.t("window.enabled_launch_at_sign_in_b9dff2")
                     } else {
-                        self.t("已关闭开机自启动", "Disabled launch at sign-in")
+                        self.t("window.disabled_launch_at_sign_in_96849d")
                     })];
                     self.push_settings_snapshot_into(&mut effects);
                     effects
@@ -593,14 +584,9 @@ impl HostCore {
                 effects.push(self.settings_snapshot_effect());
                 effects.push(HostEffect::ResizePanel);
                 if keep_enabled {
-                    effects.push(toast_info(
-                        self.t("已保持开启剪贴板历史", "Kept clipboard history enabled"),
-                    ));
+                    effects.push(toast_info(self.t("clipboard.kept_enabled_toast")));
                 } else if clear_history {
-                    effects.push(toast_info(self.t(
-                        "已保持关闭并清空剪贴板历史",
-                        "Kept clipboard history off and cleared history",
-                    )));
+                    effects.push(toast_info(self.t("toast.clipboard_off_cleared")));
                 }
                 effects
             }
@@ -720,10 +706,10 @@ impl HostCore {
                     vec![
                         self.state_update_effect(),
                         self.settings_snapshot_effect(),
-                        toast_info(self.t("已删除短语", "Deleted snippet")),
+                        toast_info(self.t("window.deleted_snippet_ac93cc")),
                     ]
                 }
-                Ok(false) => vec![toast_error(self.t("未找到该短语", "Snippet not found"))],
+                Ok(false) => vec![toast_error(self.t("window.snippet_not_found_703e19"))],
                 Err(err) => vec![toast_error(err.to_string())],
             },
             UiToHost::ToggleSnippetPin { id } => match self.snippets.toggle_pin(&id) {
@@ -747,9 +733,7 @@ impl HostCore {
                 self.refresh_results();
                 effects.push(self.state_update_effect());
                 effects.push(self.settings_snapshot_effect());
-                effects.push(toast_info(
-                    self.t("已移除快速切换置顶目录", "Removed Quick Switch pin"),
-                ));
+                effects.push(toast_info(self.t("window.removed_quick_switch_pin_063ed7")));
                 effects
             }
             UiToHost::AddQuickSwitchPin { path, name } => {
@@ -758,7 +742,7 @@ impl HostCore {
                     .add_quick_switch_pin(PathBuf::from(&path), name)
                 {
                     return vec![toast_error(
-                        self.t("文件夹路径不能为空", "Folder path cannot be empty"),
+                        self.t("window.folder_path_cannot_be_empty_e955bd"),
                     )];
                 }
                 let mut effects = self.persist_settings();
@@ -766,7 +750,7 @@ impl HostCore {
                 effects.push(self.state_update_effect());
                 effects.push(self.settings_snapshot_effect());
                 effects.push(toast_info(
-                    self.t("已置顶到快速切换", "Pinned folder for Quick Switch"),
+                    self.t("window.pinned_folder_for_quick_switch_e975e6"),
                 ));
                 effects
             }
@@ -795,9 +779,7 @@ impl HostCore {
                 let mut effects = self.persist_settings();
                 effects.push(self.settings_snapshot_effect());
                 if removed {
-                    effects.push(toast_info(
-                        self.t("已移除 AI 服务商", "Removed AI provider"),
-                    ));
+                    effects.push(toast_info(self.t("window.removed_ai_provider_7283c7")));
                 }
                 effects
             }
@@ -844,7 +826,7 @@ impl HostCore {
                     vec![HostEffect::CopyText {
                         text,
                         toast_message: Some(
-                            self.t("已复制到剪贴板", "Copied to clipboard").to_string(),
+                            self.t("window.copied_to_clipboard_0e7383").to_string(),
                         ),
                     }]
                 }
@@ -887,15 +869,9 @@ impl HostCore {
                 effects.push(self.settings_snapshot_effect());
                 effects.push(HostEffect::RefreshSettingsProbes);
                 effects.push(toast_info(if enabled {
-                    self.t(
-                        "已启用 NTFS MFT 快速首建（下次建库或重建索引生效，权限不足自动回退常规扫描）",
-                        "Enabled NTFS MFT acceleration for next initial build or reindex (auto-falls back without UAC)",
-                    )
+                    self.t("toast.mft_enabled")
                 } else {
-                    self.t(
-                        "已禁用 NTFS MFT 快速首建（下次建库或重建索引使用常规扫描）",
-                        "Disabled NTFS MFT acceleration (next build or reindex will use standard scan)",
-                    )
+                    self.t("toast.mft_disabled")
                 }));
                 effects
             }
@@ -906,12 +882,9 @@ impl HostCore {
                 effects.push(self.settings_snapshot_effect());
                 effects.push(HostEffect::RefreshSettingsProbes);
                 effects.push(toast_info(if enabled {
-                    self.t(
-                        "已启用本地 EmbeddingGemma 2 语义搜索",
-                        "Enabled local EmbeddingGemma 2 semantic search",
-                    )
+                    self.t("toast.gemma_semantic_enabled")
                 } else {
-                    self.t("已禁用本地语义搜索", "Disabled local semantic search")
+                    self.t("window.disabled_local_semantic_search_ed9201")
                 }));
                 effects
             }
@@ -928,20 +901,11 @@ impl HostCore {
                     )];
                 }
                 if self.gemma_downloading {
-                    return vec![toast_info(self.t(
-                        "EmbeddingGemma 2 模型正在下载中",
-                        "EmbeddingGemma 2 download already in progress",
-                    ))];
+                    return vec![toast_info(self.t("toast.gemma_download_in_progress"))];
                 }
                 self.gemma_downloading = true;
                 self.gemma_progress_pct = Some(0);
-                self.gemma_status_msg = Some(
-                    self.t(
-                        "正在开始下载 EmbeddingGemma 2…",
-                        "Starting EmbeddingGemma 2 download...",
-                    )
-                    .to_string(),
-                );
+                self.gemma_status_msg = Some(self.t("toast.gemma_download_starting").to_string());
                 self.gemma_cancel = Arc::new(AtomicBool::new(false));
                 let cancel = Arc::clone(&self.gemma_cancel);
                 vec![
@@ -956,10 +920,8 @@ impl HostCore {
             UiToHost::CancelGemmaDownload => {
                 self.gemma_cancel.store(true, Ordering::Release);
                 if self.gemma_downloading {
-                    self.gemma_status_msg = Some(
-                        self.t("正在取消下载…", "Cancelling download...")
-                            .to_string(),
-                    );
+                    self.gemma_status_msg =
+                        Some(self.t("window.cancelling_download_ff8b03").to_string());
                 }
                 vec![self.settings_snapshot_effect()]
             }
@@ -990,23 +952,14 @@ impl HostCore {
                     )];
                 }
                 if self.gemma_indexing {
-                    return vec![toast_info(self.t(
-                        "语义索引正在建立中",
-                        "Semantic indexing already in progress",
-                    ))];
+                    return vec![toast_info(self.t("toast.semantic_indexing_in_progress"))];
                 }
                 self.gemma_indexing = true;
                 self.gemma_status_msg = Some(
                     if self.settings.embedding_backend == "local_openai" {
-                        self.t(
-                            "正在通过本地 OpenAI 服务建立语义索引…",
-                            "Indexing semantic embeddings via local OpenAI...",
-                        )
+                        self.t("toast.semantic_indexing_openai")
                     } else {
-                        self.t(
-                            "正在校验 EmbeddingGemma 2 模型文件并建立索引…",
-                            "Verifying EmbeddingGemma 2 assets and indexing...",
-                        )
+                        self.t("toast.gemma_verifying_indexing")
                     }
                     .to_string(),
                 );
@@ -1040,18 +993,13 @@ impl HostCore {
                 let mut effects = self.persist_settings();
                 effects.push(self.settings_snapshot_effect());
                 effects.push(toast_info(
-                    self.t("已更新语义模型设置", "Updated embedding settings"),
+                    self.t("window.updated_embedding_settings_767020"),
                 ));
                 effects
             }
             UiToHost::TestLocalOpenAiEmbedding { url, model } => {
-                self.local_openai_test_result = Some(
-                    self.t(
-                        "正在测试本地 Embedding 服务…",
-                        "Testing local embedding endpoint...",
-                    )
-                    .to_string(),
-                );
+                self.local_openai_test_result =
+                    Some(self.t("toast.testing_local_embedding").to_string());
                 vec![
                     self.settings_snapshot_effect(),
                     HostEffect::TestLocalOpenAiEmbedding { url, model },
@@ -1075,10 +1023,7 @@ impl HostCore {
                     )];
                 }
                 if self.gemma_downloading {
-                    return vec![toast_info(self.t(
-                        "EmbeddingGemma 2 模型正在下载中",
-                        "EmbeddingGemma 2 download already in progress",
-                    ))];
+                    return vec![toast_info(self.t("toast.gemma_download_in_progress"))];
                 }
                 vec![HostEffect::PickOfflineGemmaFile]
             }
@@ -1095,14 +1040,8 @@ impl HostCore {
                 let mut effects = self.persist_settings();
                 effects.push(self.settings_snapshot_effect());
                 let msg = match channel {
-                    UpdateChannel::Stable => self.t(
-                        "已切换为稳定版更新通道",
-                        "Switched to Stable update channel",
-                    ),
-                    UpdateChannel::Prerelease => self.t(
-                        "已切换为预发布版更新通道",
-                        "Switched to Pre-release update channel",
-                    ),
+                    UpdateChannel::Stable => self.t("toast.update_channel_stable"),
+                    UpdateChannel::Prerelease => self.t("toast.update_channel_prerelease"),
                 };
                 effects.push(toast_info(msg));
                 effects
@@ -1120,14 +1059,11 @@ impl HostCore {
             UiToHost::DownloadVerifiedUpdate => {
                 if self.update_status.state == "downloading" {
                     return vec![toast_info(
-                        self.t("正在下载更新中", "Update download already in progress"),
+                        self.t("window.update_download_already_in_progress_449b01"),
                     )];
                 }
                 let Some(manifest) = self.update_manifest.clone() else {
-                    return vec![toast_error(self.t(
-                        "请先检查更新后再下载安装包",
-                        "Check for updates first before downloading",
-                    ))];
+                    return vec![toast_error(self.t("toast.update_check_first"))];
                 };
                 let (artifact_kind, scoped_manifest) =
                     match crate::updater::manifest_for_artifact_mode(
@@ -1165,22 +1101,13 @@ impl HostCore {
             }
             UiToHost::LaunchVerifiedUpdate => {
                 let Some(path) = self.update_status.installer_path.clone() else {
-                    return vec![toast_error(self.t(
-                        "请先下载并校验更新安装包",
-                        "Download and verify an update installer first",
-                    ))];
+                    return vec![toast_error(self.t("toast.update_download_verify_first"))];
                 };
                 let Some(expected_sha256) = self.update_status.expected_sha256.clone() else {
-                    return vec![toast_error(self.t(
-                        "缺少安装包校验 SHA-256",
-                        "Missing expected SHA-256 for installer",
-                    ))];
+                    return vec![toast_error(self.t("toast.update_missing_sha256"))];
                 };
                 if !self.update_status.sha256_verified {
-                    return vec![toast_error(self.t(
-                        "安装包 SHA-256 尚未校验通过",
-                        "Installer SHA-256 has not been verified",
-                    ))];
+                    return vec![toast_error(self.t("toast.update_unverified_sha256"))];
                 }
                 if crate::paths::is_portable()
                     || self.update_status.artifact_kind.as_deref() == Some("portable_zip")
@@ -1206,15 +1133,9 @@ impl HostCore {
                 effects.push(HostEffect::SyncQuickLookHook(enabled));
                 effects.push(self.settings_snapshot_effect());
                 effects.push(toast_info(if enabled {
-                    self.t(
-                        "已启用资源管理器空格快速预览",
-                        "Enabled Explorer Quick Look",
-                    )
+                    self.t("toast.explorer_quicklook_enabled")
                 } else {
-                    self.t(
-                        "已禁用资源管理器空格快速预览",
-                        "Disabled Explorer Quick Look",
-                    )
+                    self.t("toast.explorer_quicklook_disabled")
                 }));
                 effects
             }
@@ -1224,9 +1145,9 @@ impl HostCore {
                     self.state_update_effect(),
                     self.settings_snapshot_effect(),
                     toast_info(if paused {
-                        self.t("已暂停后台索引", "Paused background indexing")
+                        self.t("window.paused_background_indexing_53a27a")
                     } else {
-                        self.t("已恢复后台索引", "Resumed background indexing")
+                        self.t("window.resumed_background_indexing_d26182")
                     }),
                 ];
                 if !paused {
@@ -1243,12 +1164,9 @@ impl HostCore {
                 effects.push(self.state_update_effect());
                 effects.push(self.settings_snapshot_effect());
                 effects.push(toast_info(if enabled {
-                    self.t("已启用文件索引", "File indexing enabled")
+                    self.t("index.enabled_toast")
                 } else {
-                    self.t(
-                        "已关闭文件索引并释放索引内存",
-                        "File indexing disabled and index memory released",
-                    )
+                    self.t("toast.file_indexing_disabled_win")
                 }));
                 effects
             }
@@ -1261,7 +1179,7 @@ impl HostCore {
                 vec![
                     self.state_update_effect(),
                     self.settings_snapshot_effect(),
-                    toast_info(self.t("正在重启文件监听服务…", "Restarting file watcher...")),
+                    toast_info(self.t("window.restarting_file_watcher_94e4f3")),
                 ]
             }
             UiToHost::RequestContentScopePreview { scope } => {
@@ -1316,9 +1234,7 @@ impl HostCore {
                     }
                 }
                 if deduped.is_empty() {
-                    return vec![toast_error(
-                        self.t("请先选择至少一个文件", "Select at least one file first"),
-                    )];
+                    return vec![toast_error(self.t("launcher.select_at_least_one_file"))];
                 }
                 let clean_prompt = prompt
                     .as_deref()
@@ -2078,7 +1994,7 @@ impl HostCore {
             else {
                 effects.push(self.state_update_effect());
                 effects.push(toast_error(
-                    self.t("无法确定父目录", "Parent folder unavailable"),
+                    self.t("window.parent_folder_unavailable_ef9a1a"),
                 ));
                 return effects;
             };
@@ -2092,7 +2008,7 @@ impl HostCore {
             if target_key.is_empty() {
                 effects.push(self.state_update_effect());
                 effects.push(toast_error(
-                    self.t("文件夹路径不能为空", "Folder path cannot be empty"),
+                    self.t("window.folder_path_cannot_be_empty_e955bd"),
                 ));
                 return effects;
             }
@@ -2110,7 +2026,7 @@ impl HostCore {
                 effects.push(self.state_update_effect());
                 effects.push(self.settings_snapshot_effect());
                 effects.push(toast_info(
-                    self.t("已取消置顶到快速切换", "Unpinned folder from Quick Switch"),
+                    self.t("window.unpinned_folder_from_quick_switch_8eadcb"),
                 ));
             } else if self
                 .settings_mut()
@@ -2121,12 +2037,12 @@ impl HostCore {
                 effects.push(self.state_update_effect());
                 effects.push(self.settings_snapshot_effect());
                 effects.push(toast_info(
-                    self.t("已置顶到快速切换", "Pinned folder for Quick Switch"),
+                    self.t("window.pinned_folder_for_quick_switch_e975e6"),
                 ));
             } else {
                 effects.push(self.state_update_effect());
                 effects.push(toast_error(
-                    self.t("文件夹路径不能为空", "Folder path cannot be empty"),
+                    self.t("window.folder_path_cannot_be_empty_e955bd"),
                 ));
             }
             effects.push(HostEffect::ResizePanel);
@@ -2188,7 +2104,7 @@ impl HostCore {
             };
             let Some(snippet) = self.snippets.get(&snip_id).cloned() else {
                 effects.push(self.state_update_effect());
-                effects.push(toast_error(self.t("未找到该短语", "Snippet not found")));
+                effects.push(toast_error(self.t("window.snippet_not_found_703e19")));
                 return effects;
             };
             let safe_clip = read_safe_clipboard_for_snippet();
@@ -2220,9 +2136,9 @@ impl HostCore {
                 Ok(Some(pinned)) => {
                     self.refresh_results();
                     let msg = if pinned {
-                        self.t("已置顶到首页", "Pinned snippet to home")
+                        self.t("window.pinned_snippet_to_home_d907e9")
                     } else {
-                        self.t("已取消首页置顶", "Unpinned snippet from home")
+                        self.t("window.unpinned_snippet_from_home_db4348")
                     };
                     effects.push(self.state_update_effect());
                     effects.push(self.settings_snapshot_effect());
@@ -2231,7 +2147,7 @@ impl HostCore {
                 }
                 Ok(None) => {
                     effects.push(self.state_update_effect());
-                    effects.push(toast_error(self.t("未找到该短语", "Snippet not found")));
+                    effects.push(toast_error(self.t("window.snippet_not_found_703e19")));
                 }
                 Err(err) => {
                     effects.push(self.state_update_effect());
@@ -2264,9 +2180,7 @@ impl HostCore {
                 .map(|r| r.id.clone())
                 .unwrap_or_else(|| path.clone());
             if let Some(item) = self.clipboard.get_item(&lookup_id).cloned() {
-                let toast_msg = self
-                    .t("已复制到剪贴板", "Copied clipboard entry")
-                    .to_string();
+                let toast_msg = self.t("window.copied_clipboard_entry_df96c4").to_string();
                 self.mark_clipboard_consumed_or_stripped();
                 if item.kind != "text" {
                     effects.push(HostEffect::CopyClipboardItem {
@@ -2291,9 +2205,7 @@ impl HostCore {
                 .filter(|p| !p.trim().is_empty())
                 .unwrap_or(path);
             if !fallback.trim().is_empty() {
-                let toast_msg = self
-                    .t("已复制到剪贴板", "Copied clipboard entry")
-                    .to_string();
+                let toast_msg = self.t("window.copied_clipboard_entry_df96c4").to_string();
                 self.mark_clipboard_consumed_or_stripped();
                 effects.push(HostEffect::CopyText {
                     text: fallback,
@@ -2303,10 +2215,7 @@ impl HostCore {
                 return effects;
             }
             effects.push(self.state_update_effect());
-            effects.push(toast_error(self.t(
-                "该剪贴板条目没有可复制的内容",
-                "Clipboard entry has no content to copy",
-            )));
+            effects.push(toast_error(self.t("toast.clipboard_no_content_copy")));
             return effects;
         }
         if action_id == "clipboard_save_snippet" {
@@ -2336,10 +2245,7 @@ impl HostCore {
                 .unwrap_or(path);
             if resolved_text.trim().is_empty() {
                 effects.push(self.state_update_effect());
-                effects.push(toast_error(self.t(
-                    "该剪贴板条目没有可保存为短语的文本",
-                    "Clipboard entry has no text to save as a snippet",
-                )));
+                effects.push(toast_error(self.t("toast.clipboard_no_text_snippet")));
                 return effects;
             }
             self.dismiss_transient_state();
@@ -2381,10 +2287,7 @@ impl HostCore {
             && row.availability.as_deref() == Some("placeholder")
         {
             effects.push(self.state_update_effect());
-            effects.push(toast_error(self.t(
-                "云端占位文件不可直接以管理员运行",
-                "Online-only cloud files cannot run as administrator",
-            )));
+            effects.push(toast_error(self.t("window.cloud_placeholder_no_admin")));
             effects.push(HostEffect::ResizePanel);
             return effects;
         }
@@ -2630,9 +2533,7 @@ impl HostCore {
 
     pub(super) fn handle_cancel_preview_hydration(&mut self) -> Vec<HostEffect> {
         self.cancel_preview_hydration();
-        let toast_msg = self
-            .t("已取消云端文件下载", "Cancelled cloud download")
-            .to_string();
+        let toast_msg = self.t("window.cancelled_cloud_download_061958").to_string();
         if self.floating_preview_open
             && let PreviewUiState::Downloading {
                 name,

@@ -120,14 +120,13 @@ struct SearchWindow: View {
                 )
             case (.imageSetup, _):
                 VStack(alignment: .leading, spacing: 8) {
-                    Label(model.t("图像搜索", "Image Search"), systemImage: "photo")
+                    Label(model.tr("ui.image_search_6a8fba"), systemImage: "photo")
                         .font(.headline)
                     Text(imageSearch.loading
-                         ? model.t("正在读取图像设置…", "Checking image settings…")
-                         : model.t("在「索引与隐私」选择本地目录和图像模型，再建立图像索引。",
-                                   "Choose a local folder and image model in Index & Privacy, then build the image index."))
+                         ? model.tr("ui.checking_image_settings_99ca76")
+                         : model.tr("ui.choose_a_local_folder_and_ab8adb"))
                         .foregroundStyle(.secondary)
-                    Button(model.t("打开图像设置…", "Open Image Settings…"), action: showSettings)
+                    Button(model.tr("ui.open_image_settings_0f26c3"), action: showSettings)
                     Spacer(minLength: 0)
                 }
                 .padding(.horizontal, 16).padding(.vertical, 10)
@@ -206,13 +205,13 @@ struct SearchWindow: View {
                 ZStack {
                     Color.black.opacity(0.25)
                     VStack(alignment: .leading, spacing: 14) {
-                        Text(model.t("删除选中的 \(count) 条记录？", "Delete \(count) selected clip(s)?")).font(.headline)
-                        Toggle(model.t("下次不再提示", "Don’t ask again"), isOn: $clipboard.skipNextConfirmation)
+                        Text(model.tr("clipboard.delete_selected_confirm", ["count": "\(count)"])).font(.headline)
+                        Toggle(model.tr("clipboard.dont_ask_again"), isOn: $clipboard.skipNextConfirmation)
                             .toggleStyle(.checkbox)
                         HStack {
                             Spacer()
-                            Button(model.t("取消", "Cancel")) { clipboard.finishDeletion(confirm: false) }
-                            Button(model.t("删除", "Delete")) { clipboard.finishDeletion(confirm: true) }
+                            Button(model.tr("common.cancel")) { clipboard.finishDeletion(confirm: false) }
+                            Button(model.tr("agent.delete")) { clipboard.finishDeletion(confirm: true) }
                                 .buttonStyle(.borderedProminent).tint(.red)
                         }
                     }
@@ -258,25 +257,25 @@ struct SearchWindow: View {
                 Text(previewTitle).font(.headline).lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 2)
                 Button(action: closeInlinePreview) {
-                    keyHint(model.keybindings.label(for: .toggleInlinePreview) ?? "", model.t("收起", "Hide"))
+                    keyHint(model.keybindings.label(for: .toggleInlinePreview) ?? "", model.tr("launcher.hide"))
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.borderless)
-                .accessibilityLabel(model.t("关闭预览", "Close Preview"))
+                .accessibilityLabel(model.tr("ui.close_preview_ed326d"))
             }
             if case .inlinePreview = state.overlay {
                 MacInlinePreviewView(
                     state: inlinePreview.state,
                     image: inlinePreview.image,
-                    language: model.zh ? .simplifiedChinese : .english,
+                    locale: model.resolvedLocale,
                     onWebContainerReady: { [weak inlinePreview] container in
                         inlinePreview?.activeWebContainer = container
                     }
                 )
             } else {
                 Spacer(minLength: 0)
-                Text(model.t("此条目不支持内嵌预览", "Inline preview is not available for this item."))
+                Text(model.tr("ui.inline_preview_is_not_available_ee72a9"))
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .center)
@@ -294,31 +293,31 @@ struct SearchWindow: View {
         return HStack(spacing: 12) {
             switch state.mode {
             case .scriptOutput(let execution):
-                keyHint("esc", execution.running ? model.t("取消", "Cancel") : model.t("关闭结果", "Close Result"))
+                keyHint("esc", execution.running ? model.tr("common.cancel") : model.tr("ui.close_result_da9291"))
                 if execution.command.mode == .fullOutput && execution.hasOutput {
-                    keyHint("PgUp/PgDn", model.t("翻页", "Scroll"))
+                    keyHint("PgUp/PgDn", model.tr("ui.scroll_090a3c"))
                 }
                 Spacer(minLength: 8)
             case .translation:
                 if translation.activity == .translating {
-                    keyHint("esc", model.t("取消", "Cancel"))
+                    keyHint("esc", model.tr("common.cancel"))
                 } else if !translation.output.isEmpty {
-                    keyHint("↵", model.t("复制", "Copy"))
+                    keyHint("↵", model.tr("common.copy"))
                     if model.activeContext?.canReplaceInPlace == true,
                        let altLabel = model.keybindings.label(for: .alternateAction) {
-                        keyHint(altLabel, model.t("替换原文本", "Replace Selection"))
+                        keyHint(altLabel, model.tr("ui.replace_selection_883b75"))
                     }
-                    if translation.copied { Text(model.t("已复制", "Copied")).accessibilityIdentifier("translation-copied") }
+                    if translation.copied { Text(model.tr("agent.copied")).accessibilityIdentifier("translation-copied") }
                 } else if translation.canTranslate {
-                    keyHint("↵", model.t("翻译", "Translate"))
+                    keyHint("↵", model.tr("ui.translate_2be17a"))
                 }
                 Spacer(minLength: 8)
             case .definition(_, let text, let loading):
-                keyHint("esc", model.t("关闭", "Close"))
+                keyHint("esc", model.tr("common.close"))
                 if !loading, let text, !text.isEmpty {
-                    keyHint("↵", model.t("复制", "Copy"))
-                    keyHint("PgUp/PgDn", model.t("翻页", "Scroll"))
-                    if commands.definitionCopied { Text(model.t("已复制", "Copied")) }
+                    keyHint("↵", model.tr("common.copy"))
+                    keyHint("PgUp/PgDn", model.tr("ui.scroll_090a3c"))
+                    if commands.definitionCopied { Text(model.tr("agent.copied")) }
                 }
                 Spacer(minLength: 8)
             case .imageSetup, .clipboard, .window, .commandCard:
@@ -330,9 +329,9 @@ struct SearchWindow: View {
                 Image(systemName: "gearshape").font(.system(size: 12))
             }
             .buttonStyle(.borderless)
-            .accessibilityLabel(model.t("设置", "Settings"))
-            .help(isTranslation ? model.t("翻译设置", "Translation Settings")
-                  : model.t("设置与索引详情", "Settings and index details"))
+            .accessibilityLabel(model.tr("common.settings"))
+            .help(isTranslation ? model.tr("ui.translation_settings_759809")
+                  : model.tr("ui.settings_and_index_details_da8bdb"))
         }
         .font(.system(size: 11, weight: .medium))
         .foregroundStyle(.secondary)
@@ -345,57 +344,57 @@ struct SearchWindow: View {
     @ViewBuilder private func commandFooter(overlay: PanelOverlay) -> some View {
         switch commands.resolution {
         case .discovery:
-            keyHint("↑↓", model.t("选择", "Select"))
-            keyHint("↵", model.t("填入命令", "Fill Command"))
+            keyHint("↑↓", model.tr("ui.select_859822"))
+            keyHint("↵", model.tr("ui.fill_command_a84610"))
         case .clipboard:
             if case .contextMenu = overlay {
-                keyHint("↑↓", model.t("选择操作", "Select Action"))
-                keyHint("↵", model.t("执行", "Run"))
+                keyHint("↑↓", model.tr("ui.select_action_f78d25"))
+                keyHint("↵", model.tr("ui.run_b1b392"))
             } else {
                 HStack(spacing: 8) {
-                    keyHint("⌃/⌘", model.t("点选多项", "Multi-click"))
-                    keyHint("⇧", model.t("连选", "Range"))
-                    keyHint("↵", model.t("粘贴 / 复制", "Paste / Copy"))
-                    keyHint("⌃/⌘↵", model.t("粘贴并返回", "Paste & return"))
+                    keyHint("⌃/⌘", model.tr("clipboard.footer_multi_click"))
+                    keyHint("⇧", model.tr("clipboard.footer_range"))
+                    keyHint("↵", model.tr("clipboard.footer_paste_copy"))
+                    keyHint("⌃/⌘↵", model.tr("clipboard.footer_paste_return"))
                     if commands.previewableClip != nil {
-                        keyHint("␣", model.t("预览", "Preview"))
+                        keyHint("␣", model.tr("clipboard.preview_f1fbb2"))
                     }
                 }
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
                 Button(action: deleteClipboard) {
-                    keyHint("⌫", model.t("删除", "Delete"))
+                    keyHint("⌫", model.tr("agent.delete"))
                 }
                 .buttonStyle(.borderless)
                 .disabled(commands.effectiveSelectedClipIDs.isEmpty)
                 Button(action: toggleContextActions) {
-                    keyHint(model.keybindings.label(for: .toggleContextMenu) ?? "", model.t("操作", "Actions"))
+                    keyHint(model.keybindings.label(for: .toggleContextMenu) ?? "", model.tr("ui.actions_c3cd63"))
                 }
                     .buttonStyle(.borderless)
             }
         case .window:
-            keyHint("↑↓", model.t("选择", "Select"))
-            keyHint("↵", model.t("应用布局", "Apply"))
+            keyHint("↑↓", model.tr("ui.select_859822"))
+            keyHint("↵", model.tr("ui.apply_cfea41"))
         case .question:
             switch commands.answer {
-            case .loading: keyHint("esc", model.t("取消", "Cancel"))
+            case .loading: keyHint("esc", model.tr("common.cancel"))
             case .answer:
-                keyHint("↵", model.t("复制", "Copy"))
-                keyHint("PgUp/PgDn", model.t("翻页", "Scroll"))
-                if commands.copied { Text(model.t("已复制", "Copied")) }
-            case .failed: keyHint("↵", model.t("重试", "Retry"))
+                keyHint("↵", model.tr("common.copy"))
+                keyHint("PgUp/PgDn", model.tr("ui.scroll_090a3c"))
+                if commands.copied { Text(model.tr("agent.copied")) }
+            case .failed: keyHint("↵", model.tr("ui.retry_9f5cd8"))
             case .idle: EmptyView()
             }
         default: EmptyView()
         }
         Spacer(minLength: 8)
-        Button(model.t("搜索文件", "Search Files"), action: searchCommandAsFiles)
+        Button(model.tr("ui.search_files_6687d7"), action: searchCommandAsFiles)
             .buttonStyle(.borderless)
     }
 
     @ViewBuilder private func searchFooter(overlay: PanelOverlay) -> some View {
         if model.isImageSearch {
-            Label(model.t("图像内容", "Image Content"), systemImage: "photo")
+            Label(model.tr("ui.image_content_1cd803"), systemImage: "photo")
         }
         if showsResults {
             if let dialog = model.activeFileDialog {
@@ -403,36 +402,36 @@ struct SearchWindow: View {
                 case .file(let file):
                     let isDir = file.kind == "directory"
                     let enterLabel = (isDir || dialog.kind == .save)
-                        ? model.t("跳转此目录", "Jump to Folder")
-                        : model.t("在弹窗中选中", "Select in Dialog")
+                        ? model.tr("ui.jump_to_folder_9a03b9")
+                        : model.tr("ui.select_in_dialog_fb42c9")
                     keyHint("↵", enterLabel)
                     if isDir && !file.name.lowercased().hasSuffix(".app") {
-                        keyHint("⇥", model.t("目录内搜索", "Search Inside"))
+                        keyHint("⇥", model.tr("ui.search_inside_525e6f"))
                     }
                 case .finderFolder:
-                    keyHint("↵", model.t("跳转此目录", "Jump to Folder"))
-                    keyHint("⇥", model.t("目录内搜索", "Search Inside"))
+                    keyHint("↵", model.tr("ui.jump_to_folder_9a03b9"))
+                    keyHint("⇥", model.tr("ui.search_inside_525e6f"))
                 case .shortcut(let shortcut):
                     if case .folder = shortcut.target {
-                        keyHint("↵", model.t("跳转此目录", "Jump to Folder"))
-                        keyHint("⇥", model.t("目录内搜索", "Search Inside"))
+                        keyHint("↵", model.tr("ui.jump_to_folder_9a03b9"))
+                        keyHint("⇥", model.tr("ui.search_inside_525e6f"))
                     } else {
                         keyHint("↵", fileActionTitle(.open))
                     }
                 case .snippet:
-                    keyHint("↵", model.t("粘贴", "Paste"))
+                    keyHint("↵", model.tr("clipboard.paste"))
                 case .calculation:
-                    keyHint("↵", model.t("复制", "Copy"))
+                    keyHint("↵", model.tr("common.copy"))
                 case .dictionary:
-                    keyHint("↵", model.t("查看释义", "Define"))
+                    keyHint("↵", model.tr("ui.define_9954e1"))
                 case .bookmark:
-                    keyHint("↵", model.t("打开链接", "Open"))
+                    keyHint("↵", model.tr("common.open"))
                 case .calendarEvent(let event):
-                    keyHint("↵", event.meetingURL != nil ? model.t("入会", "Join") : model.t("打开", "Open"))
+                    keyHint("↵", event.meetingURL != nil ? model.tr("ui.join_e0d731") : model.tr("common.open"))
                 case .reminder:
-                    keyHint("↵", model.t("完成", "Complete"))
+                    keyHint("↵", model.tr("ui.complete_1f5a1a"))
                 case .askAI:
-                    keyHint("↵", model.t("问本机 AI", "Ask Local AI"))
+                    keyHint("↵", model.tr("launcher.ask_local_ai"))
                 case .contact, .action, .none:
                     keyHint("↵", fileActionTitle(.open))
                 }
@@ -441,35 +440,35 @@ struct SearchWindow: View {
                 case .file(let file):
                     keyHint("↵", fileActionTitle(model.primaryFileAction(for: file)))
                     if file.kind == "directory", !file.name.lowercased().hasSuffix(".app") {
-                        keyHint("⇥", model.t("目录内搜索", "Search Inside"))
+                        keyHint("⇥", model.tr("ui.search_inside_525e6f"))
                     } else if file.kind == "file" {
                         if let previewLabel = model.keybindings.label(for: .toggleInlinePreview) {
-                            keyHint(previewLabel, model.t("预览", "Preview"))
+                            keyHint(previewLabel, model.tr("clipboard.preview_f1fbb2"))
                         }
-                        keyHint("⇧↓", model.t("多选", "Multi-Select"))
+                        keyHint("⇧↓", model.tr("launcher.multi_select"))
                     }
                 case .finderFolder:
                     keyHint("↵", fileActionTitle(.open))
-                    keyHint("⇥", model.t("目录内搜索", "Search Inside"))
+                    keyHint("⇥", model.tr("ui.search_inside_525e6f"))
                 case .shortcut(let shortcut):
                     keyHint("↵", fileActionTitle(.open))
                     if case .folder = shortcut.target {
-                        keyHint("⇥", model.t("目录内搜索", "Search Inside"))
+                        keyHint("⇥", model.tr("ui.search_inside_525e6f"))
                     }
                 case .snippet:
-                    keyHint("↵", model.t("粘贴", "Paste"))
+                    keyHint("↵", model.tr("clipboard.paste"))
                 case .calculation:
-                    keyHint("↵", model.t("复制", "Copy"))
+                    keyHint("↵", model.tr("common.copy"))
                 case .dictionary:
-                    keyHint("↵", model.t("查看释义", "Define"))
+                    keyHint("↵", model.tr("ui.define_9954e1"))
                 case .bookmark:
-                    keyHint("↵", model.t("打开链接", "Open"))
+                    keyHint("↵", model.tr("common.open"))
                 case .calendarEvent(let event):
-                    keyHint("↵", event.meetingURL != nil ? model.t("入会", "Join") : model.t("打开", "Open"))
+                    keyHint("↵", event.meetingURL != nil ? model.tr("ui.join_e0d731") : model.tr("common.open"))
                 case .reminder:
-                    keyHint("↵", model.t("完成", "Complete"))
+                    keyHint("↵", model.tr("ui.complete_1f5a1a"))
                 case .askAI:
-                    keyHint("↵", model.t("问本机 AI", "Ask Local AI"))
+                    keyHint("↵", model.tr("launcher.ask_local_ai"))
                 case .contact, .action, .none:
                     keyHint("↵", fileActionTitle(.open))
                 }
@@ -477,13 +476,13 @@ struct SearchWindow: View {
         }
         if !model.fileIndexingEnabled {
             Label(
-                model.tr("status.file_indexing_off", fallbackChinese: "文件索引已关闭", fallbackEnglish: "File indexing off"),
+                model.tr("status.file_indexing_off"),
                 systemImage: "internaldrive"
             )
             .lineLimit(1)
             .accessibilityIdentifier("file-indexing-off-status")
         } else if !model.canSearch {
-            Label(model.t("索引启动盘上的可访问文件", "Index accessible files on this Mac"), systemImage: "internaldrive")
+            Label(model.tr("ui.index_accessible_files_on_this_b49b24"), systemImage: "internaldrive")
                 .lineLimit(1)
         }
         if let issue = windowManagement.issue, issue != .permissionRequired {
@@ -494,14 +493,13 @@ struct SearchWindow: View {
         }
         Spacer(minLength: 8)
         Button(action: { applyFilterHint("?") }) {
-            keyHint("?", showsResults ? model.t("命令", "Help") : model.t("命令与筛选", "Commands & Filters"))
+            keyHint("?", showsResults ? model.tr("launcher.help_commands") : model.tr("footer.commands_filters"))
         }
         .buttonStyle(.borderless)
-        .help(model.t("输入 ? 查看全部命令与筛选语法（s: 大小、m: 时间、kind: 类型、ext: 扩展名）",
-                      "Type ? to browse commands & filters (s: size, m: modified, kind:, ext:)"))
+        .help(model.tr("footer.commands_filters_help"))
         .accessibilityIdentifier("query-filter-hints")
         if !model.canSearch && model.fileIndexingEnabled {
-            Button(model.t("在后台建立索引", "Build in Background"), action: beginIndex)
+            Button(model.tr("ui.build_in_background_da7d59"), action: beginIndex)
                 .buttonStyle(.borderless).fontWeight(.semibold)
                 .accessibilityIdentifier("build-index")
         } else {
@@ -509,20 +507,20 @@ struct SearchWindow: View {
         }
         if model.selectedResult != nil {
             Button(action: toggleContextActions) {
-                keyHint(model.keybindings.label(for: .toggleContextMenu) ?? "", model.t("操作", "Actions"))
+                keyHint(model.keybindings.label(for: .toggleContextMenu) ?? "", model.tr("ui.actions_c3cd63"))
             }
             .buttonStyle(.borderless)
         }
     }
 
     private func escapeHintLabel(overlay: PanelOverlay) -> String {
-        if overlay.isInlinePreview { return model.t("关闭预览", "Close Preview") }
-        if case .contextMenu = overlay { return model.t("关闭操作", "Close Actions") }
+        if overlay.isInlinePreview { return model.tr("ui.close_preview_ed326d") }
+        if case .contextMenu = overlay { return model.tr("ui.close_actions_e7cb91") }
         if model.activeScopedDirectory != nil && model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return model.t("退出目录", "Exit Folder")
+            return model.tr("ui.exit_folder_a883ff")
         }
-        if model.hasQuery { return model.t("清除", "Clear") }
-        return model.t("关闭", "Close")
+        if model.hasQuery { return model.tr("settings.clear_719ea3") }
+        return model.tr("common.close")
     }
 
     private func keyHint(_ key: String, _ action: String) -> some View {
@@ -560,53 +558,53 @@ struct SearchWindow: View {
                         case .shortcut(let shortcut):
                             utilityRow(result, title: shortcut.title, detail: shortcut.detail, symbol: shortcut.symbol,
                                        highlight: highlight, selected: selected,
-                                       badge: (model.t("快捷链接", "Quicklink"), "bolt", false)).id(result.id)
+                                       badge: (model.tr("ui.quicklink_61c9eb"), "bolt", false)).id(result.id)
                         case .calculation(let calculation):
                             utilityRow(result, title: calculation.display,
-                                       detail: calculation.detail ?? model.t("回车复制", "Return to Copy"),
+                                       detail: calculation.detail ?? model.tr("ui.return_to_copy_499ed8"),
                                        symbol: "plus.forwardslash.minus", highlight: nil, selected: selected,
-                                       badge: calculation.detail != nil ? (model.t("汇率", "FX"), "banknote", false) : nil)
+                                       badge: calculation.detail != nil ? (model.tr("ui.fx_b66179"), "banknote", false) : nil)
                             .id(result.id)
                         case .dictionary(let dict):
                             utilityRow(result, title: dict.word, detail: dict.summary, symbol: "book.closed",
                                        highlight: highlight, highlightDetail: false, selected: selected,
                                        detailTruncation: .tail,
-                                       badge: (model.t("词典", "Dict"), "book.closed", false)).id(result.id)
+                                       badge: (model.tr("ui.dict_3550a4"), "book.closed", false)).id(result.id)
                         case .bookmark(let bookmark):
                             utilityRow(result, title: bookmark.title.isEmpty ? bookmark.domain : bookmark.title,
                                        detail: bookmark.domain.isEmpty ? bookmark.browser : "\(bookmark.domain) · \(bookmark.browser)",
                                        symbol: "safari", highlight: highlight, selected: selected,
-                                       badge: (model.t("书签", "Bookmark"), "bookmark", false)).id(result.id)
+                                       badge: (model.tr("ui.bookmark_441da1"), "bookmark", false)).id(result.id)
                         case .contact(let contact):
                             utilityRow(result, title: contact.fullName, detail: contact.subtitle,
                                        symbol: "person.crop.circle", highlight: highlight, selected: selected,
                                        detailTruncation: .tail,
-                                       badge: (model.t("通讯录", "Contact"), "person.crop.circle", false)).id(result.id)
+                                       badge: (model.tr("ui.contact_b37456"), "person.crop.circle", false)).id(result.id)
                         case .calendarEvent(let event):
                             utilityRow(result, title: event.title, detail: "\(event.dateSummary) · \(event.calendarTitle)",
                                        symbol: "calendar", highlight: highlight, selected: selected,
                                        detailTruncation: .tail,
                                        badge: event.meetingURL != nil
-                                           ? (model.t("入会", "Join"), "video", true)
-                                           : (model.t("日程", "Event"), "calendar", false)).id(result.id)
+                                           ? (model.tr("ui.join_e0d731"), "video", true)
+                                           : (model.tr("ui.event_ad8919"), "calendar", false)).id(result.id)
                         case .reminder(let reminder):
                             utilityRow(result, title: reminder.title, detail: "\(reminder.dueSummary) · \(reminder.listTitle)",
                                        symbol: reminder.isCompleted ? "checkmark.circle.fill" : "checklist",
                                        highlight: highlight, selected: selected, detailTruncation: .tail,
-                                       badge: (model.t("提醒", "Reminder"), "checklist", false)).id(result.id)
+                                       badge: (model.tr("ui.reminder_b87a19"), "checklist", false)).id(result.id)
                         case .snippet(let snippet):
                             snippetRow(snippet, highlight: highlight, selected: selected).id(result.id)
                         case .finderFolder(let folder):
                             utilityRow(result, title: folder.name,
                                        detail: (folder.path as NSString).abbreviatingWithTildeInPath,
                                        symbol: "folder.fill", highlight: highlight, selected: selected,
-                                       badge: (model.t("访达窗口", "Finder"), "macwindow", true)).id(result.id)
+                                       badge: (model.tr("ui.finder_85d939"), "macwindow", true)).id(result.id)
                         case .askAI(let prompt):
                             utilityRow(result, title: prompt,
-                                       detail: model.t("↵ 问本机 AI（智能问答）", "↵ Ask Local AI"),
+                                       detail: model.tr("launcher.ask_local_ai_return"),
                                        symbol: "sparkles", highlight: nil, highlightDetail: false, selected: selected,
                                        detailTruncation: .tail,
-                                       badge: (model.t("AI 问答", "Ask AI"), "sparkles", true)).id(result.id)
+                                       badge: (model.tr("window.ask_ai_8dbaeb"), "sparkles", true)).id(result.id)
                         }
                     }
                 }
@@ -706,7 +704,7 @@ struct SearchWindow: View {
             if ClipboardTemplateExpander.containsVariables(snippet.content) {
                 return rawSingleLine
             }
-            return model.t("常用短语", "Snippet")
+            return model.tr("ui.snippet_657d1e")
         }()
 
         return HStack(spacing: 10) {
@@ -727,7 +725,7 @@ struct SearchWindow: View {
                     Image(systemName: "pin.fill")
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
-                        .accessibilityLabel(model.t("首页置顶", "Pinned to Home"))
+                        .accessibilityLabel(model.tr("ui.pinned_to_home_82ec46"))
                 }
                 Text(verbatim: snippet.alias)
                     .font(.system(size: 10.5, weight: .medium, design: .monospaced))
@@ -753,7 +751,7 @@ struct SearchWindow: View {
         }
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(selected ? .isSelected : [])
-        .accessibilityAction(named: Text(model.t("粘贴", "Paste"))) { open(.snippet(snippet)) }
+        .accessibilityAction(named: Text(model.tr("clipboard.paste"))) { open(.snippet(snippet)) }
     }
 
     private func utilityRow(_ result: LauncherResult, title: String, detail: String, symbol: String,
@@ -797,39 +795,39 @@ struct SearchWindow: View {
         }
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(selected ? .isSelected : [])
-        .accessibilityAction(named: Text(model.t("执行", "Run"))) { open(result) }
+        .accessibilityAction(named: Text(model.tr("ui.run_b1b392"))) { open(result) }
     }
 
     private var emptyResultsLabel: String {
         if let notice = model.searchNotice {
             if model.isImageSearch {
-                return model.t("图像搜索失败。请检查本机图像模型。", "Image search failed. Check the local image model.")
+                return model.tr("ui.image_search_failed_check_the_b86637")
             }
             return model.title(for: notice)
         }
         if !model.canSearch && model.fileIndexingEnabled {
             if model.isIndexing || model.watchState == .starting {
-                return model.t("正在建立本地文件索引，完成后即可搜索文件…", "Building local file index — file results will appear shortly…")
+                return model.tr("launcher.building_index")
             }
             switch model.indexPhase {
             case .checking:
-                return model.t("正在检查本地索引…", "Checking local index…")
+                return model.tr("launcher.checking_index")
             case .needsIndex:
-                return model.t("尚未建立文件索引，点击底部「在后台建立索引」后即可搜索本机文件。", "File index not built yet — click “Build in Background” below to index this Mac.")
+                return model.tr("launcher.index_not_built")
             case .unreadable:
-                return model.t("本地索引暂不可读，请在设置中更新或重建索引。", "Local index is temporarily unreadable — update or rebuild it in Settings.")
+                return model.tr("launcher.index_unreadable")
             case .ready:
                 break
             }
         }
         if model.searching {
-            return model.t("正在搜索…", "Searching…")
+            return model.tr("ui.searching_1a6a5b")
         }
         if model.semanticBusy {
-            return model.t("未找到字面匹配，正在查找相关原文…", "No literal matches — checking related excerpts…")
+            return model.tr("ui.no_literal_matches_checking_related_7c7b5d")
         }
-        return model.isImageSearch ? model.t("没有足够接近的图像", "No close image matches")
-            : model.t("没有匹配结果", "No matches")
+        return model.isImageSearch ? model.tr("ui.no_close_image_matches_63f73c")
+            : model.tr("ui.no_matches_cd0af6")
     }
 
     private func actionRow(_ action: LaunchAction, highlight: LauncherHighlight, selected: Bool) -> some View {
@@ -837,25 +835,25 @@ struct SearchWindow: View {
         let detail: String?
         switch action.destination {
         case .application(let url, _):
-            category = ResultCategory(title: model.t("应用", "App"), symbol: "app")
+            category = ResultCategory(title: model.tr("ui.app_fc4a69"), symbol: "app")
             detail = (url.path as NSString).abbreviatingWithTildeInPath
         case .settings:
-            category = ResultCategory(title: model.t("系统设置", "System Settings"), symbol: "gearshape")
+            category = ResultCategory(title: model.tr("ui.system_settings_142fad"), symbol: "gearshape")
             detail = nil
         case .system(let operation):
-            category = ResultCategory(title: model.t("系统操作", "System Action"), symbol: "bolt")
+            category = ResultCategory(title: model.tr("ui.system_action_2b8752"), symbol: "bolt")
             if case .define(let word) = operation { detail = word }
             else { detail = nil }
         case .window:
-            category = ResultCategory(title: model.t("窗口管理", "Window Management"), symbol: "macwindow")
+            category = ResultCategory(title: model.tr("ui.window_management_483e7a"), symbol: "macwindow")
             detail = nil
         case .executable(let command):
             switch command.source {
             case .script(_, _, let name, _):
-                category = ResultCategory(title: model.t("本地脚本", "Local Script"), symbol: "terminal")
+                category = ResultCategory(title: model.tr("ui.local_script_2e1668"), symbol: "terminal")
                 detail = command.description.isEmpty ? (command.alias.isEmpty ? name : command.alias) : command.description
             case .shortcut:
-                category = ResultCategory(title: model.t("快捷指令", "Apple Shortcut"), symbol: "square.stack")
+                category = ResultCategory(title: model.tr("ui.apple_shortcut_fe588b"), symbol: "square.stack")
                 detail = nil
             }
         }
@@ -881,7 +879,7 @@ struct SearchWindow: View {
         .overlay { ActionRowClickView { selectRow(.action(action), $0 == 2) }.accessibilityHidden(true) }
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(selected ? .isSelected : [])
-        .accessibilityAction(named: Text(model.t("打开", "Open"))) { open(.action(action)) }
+        .accessibilityAction(named: Text(model.tr("common.open"))) { open(.action(action)) }
         .accessibilityIdentifier(action.id)
     }
 
@@ -949,8 +947,8 @@ struct SearchWindow: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(isMultiSelected
-                                    ? model.t("取消勾选 \(hit.name)", "Deselect \(hit.name)")
-                                    : model.t("勾选 \(hit.name) 用于 AI 问答", "Select \(hit.name) for AI"))
+                                    ? model.tr("launcher.deselect_item", ["name": "\(hit.name)"])
+                                    : model.tr("launcher.select_item_for_ai", ["name": "\(hit.name)"]))
             }
             FileTypeIcon(hit: hit, directory: folder, size: hit.hasPreview ? 32 : 28)
             VStack(alignment: .leading, spacing: 2) {
@@ -970,7 +968,7 @@ struct SearchWindow: View {
                     let cleanSnippet = Self.cleanedSnippet(snippet)
                     HStack(spacing: 6) {
                         if let page = hit.pdf_page {
-                            Text(model.t("第 \(page) 页", "Page \(page)")).fontWeight(.medium).fixedSize()
+                            Text(model.tr("launcher.page_number", ["page": "\(page)"])).fontWeight(.medium).fixedSize()
                         }
                         Text(highlight.text(cleanSnippet, size: 11, colorScheme: colorScheme, selected: selected)).lineLimit(1)
                     }.font(.system(size: 11)).foregroundStyle(.secondary)
@@ -978,7 +976,7 @@ struct SearchWindow: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             if hit.isPlaceholder {
-                Label(model.t("仅在线", "Online only"), systemImage: "icloud")
+                Label(model.tr("ui.online_only_f79cb9"), systemImage: "icloud")
                     .font(.caption).foregroundStyle(.secondary).fixedSize()
             }
         }
@@ -993,35 +991,35 @@ struct SearchWindow: View {
         .accessibilityAction(named: Text(fileActionTitle(.reveal))) { fileAction(.reveal, hit) }
         .accessibilityActions {
             if hit.kind == "file" && !hit.name.lowercased().hasSuffix(".app") {
-                Button(model.t("内嵌预览", "Inline Preview")) { fileAction(.preview, hit) }
+                Button(model.tr("ui.inline_preview_5a0ed8")) { fileAction(.preview, hit) }
             }
-            Button(model.t("复制名称", "Copy Name")) { fileAction(.copyName, hit) }
-            Button(model.t("复制路径", "Copy Path")) { fileAction(.copyPath, hit) }
+            Button(model.tr("ui.copy_name_ba659e")) { fileAction(.copyName, hit) }
+            Button(model.tr("ui.copy_path_dc3431")) { fileAction(.copyPath, hit) }
         }
         .contextMenu {
             let primary = model.primaryFileAction(for: hit)
             let secondary = model.secondaryFileAction(for: hit)
             Button("\(fileActionTitle(primary)) · ↵") { fileAction(primary, hit) }
             Button("\(fileActionTitle(secondary)) · ⌘↵") { fileAction(secondary, hit) }
-            Button(model.t("内嵌预览 · ⌘Y", "Inline Preview · ⌘Y")) { fileAction(.preview, hit) }
+            Button(model.tr("ui.inline_preview_y_4fde24")) { fileAction(.preview, hit) }
                 .disabled(hit.kind != "file" || hit.name.lowercased().hasSuffix(".app"))
             if hit.kind == "file" {
                 Button(fileActionTitle(.searchInFolder)) { fileAction(.searchInFolder, hit) }
             }
             Divider()
             Button(isMultiSelected
-                   ? model.t("取消勾选（多选）", "Deselect File")
-                   : model.t("勾选用于 AI 问答 · ⇧↓", "Select for AI · ⇧↓")) {
+                   ? model.tr("launcher.deselect_file")
+                   : model.tr("launcher.select_for_ai_hint")) {
                 toggleFileSelection(hit.path)
             }
-            Button(model.t("复制名称 · ⇧⌘C", "Copy Name · ⇧⌘C")) { fileAction(.copyName, hit) }
-            Button(model.t("复制路径 · ⌥⌘C", "Copy Path · ⌥⌘C")) { fileAction(.copyPath, hit) }
+            Button(model.tr("ui.copy_name_c_f946e6")) { fileAction(.copyName, hit) }
+            Button(model.tr("ui.copy_path_c_152b5c")) { fileAction(.copyPath, hit) }
             Button(fileActionTitle(.copyFile)) { fileAction(.copyFile, hit) }
             Button(fileActionTitle(.openInTerminal)) { fileAction(.openInTerminal, hit) }
-            Menu(model.t("在 AI 工具中打开", "Open in AI Tool")) {
+            Menu(model.tr("ui.open_in_ai_tool")) {
                 let aiTools = installedAITools
                 if aiTools.isEmpty {
-                    Text(model.t("未检测到已安装的 AI 工具", "No AI tools detected"))
+                    Text(model.tr("ui.no_ai_tools_detected"))
                 } else {
                     ForEach(aiTools) { tool in
                         Button(tool.displayName) { fileAction(.openInAITool(tool), hit) }
@@ -1033,16 +1031,16 @@ struct SearchWindow: View {
 
     private func fileActionTitle(_ action: FileAction) -> String {
         switch action {
-        case .open: return model.t("打开", "Open")
-        case .reveal: return model.t("在 Finder 中显示", "Show in Finder")
-        case .preview: return model.t("内嵌预览", "Inline Preview")
-        case .copyName: return model.t("复制名称", "Copy Name")
-        case .copyPath: return model.t("复制路径", "Copy Path")
-        case .copyFile: return model.t("复制文件", "Copy File")
-        case .openInTerminal: return model.t("在终端中打开", "Open in Terminal")
+        case .open: return model.tr("common.open")
+        case .reveal: return model.tr("settings.show_in_finder_f1ec2b")
+        case .preview: return model.tr("ui.inline_preview_5a0ed8")
+        case .copyName: return model.tr("ui.copy_name_ba659e")
+        case .copyPath: return model.tr("ui.copy_path_dc3431")
+        case .copyFile: return model.tr("ui.copy_file_e1199d")
+        case .openInTerminal: return model.tr("agent.open_in_terminal")
         case .openInAITool(let tool): return tool.displayName
-        case .openWith: return model.t("打开方式…", "Open With…")
-        case .searchInFolder: return model.t("在所在文件夹中搜索", "Search in Parent Folder")
+        case .openWith: return model.tr("ui.open_with_a1d3c7")
+        case .searchInFolder: return model.tr("ui.search_in_parent_folder_c7d3ed")
         }
     }
 
@@ -1050,7 +1048,7 @@ struct SearchWindow: View {
         if hit.isSemanticCandidate {
             return ResultCategory(title: model.relatedExcerptsLabel, symbol: "text.quote", emphasized: true)
         }
-        if hit.isImageMatch { return ResultCategory(title: model.t("图像内容", "Image Content"), symbol: "photo") }
+        if hit.isImageMatch { return ResultCategory(title: model.tr("ui.image_content_1cd803"), symbol: "photo") }
         return nil
     }
 
@@ -1279,27 +1277,27 @@ extension Launcher {
 
     var activityTitle: String {
         if !fileIndexingEnabled {
-            return tr("status.file_indexing_off", fallbackChinese: "文件索引已关闭", fallbackEnglish: "File indexing off")
+            return tr("status.file_indexing_off")
         }
         if isIndexing || watchProgress != nil || watchState == .starting {
             switch activeProgress?.phase {
-            case "preparing": return t("正在准备索引…", "Preparing index…")
-            case "finalizing", "done": return t("正在保存索引…", "Saving index…")
-            case "scanning": return t("正在扫描文件…", "Scanning files…")
-            default: return t("正在后台更新索引…", "Indexing in background…")
+            case "preparing": return tr("ui.preparing_index_c39057")
+            case "finalizing", "done": return tr("ui.saving_index_528d9c")
+            case "scanning": return tr("ui.scanning_files_8aca42")
+            default: return tr("ui.indexing_in_background_ce1300")
             }
         }
-        if contentRunning { return t("正在索引文档内容…", "Indexing document content…") }
-        if indexWork == .embeddings { return t("正在生成语义索引…", "Building semantic index…") }
-        if scopePending || indexPhase == .unreadable { return t("索引需要更新", "Index needs attention") }
+        if contentRunning { return tr("ui.indexing_document_content_8a9d83") }
+        if indexWork == .embeddings { return tr("ui.building_semantic_index_c7c5b3") }
+        if scopePending || indexPhase == .unreadable { return tr("ui.index_needs_attention_0f5663") }
         switch indexPhase {
-        case .checking: return t("正在检查索引…", "Checking index…")
-        case .needsIndex: return t("索引启动盘上的可访问文件", "Index accessible files on this Mac")
+        case .checking: return tr("ui.checking_index_a4cbca")
+        case .needsIndex: return tr("ui.index_accessible_files_on_this_b49b24")
         case .ready, .unreadable:
-            if watchState == .running { return t("正在监听文件变化", "Watching file changes") }
-            if watchState == .failed { return t("文件监听已停止", "File watching stopped") }
-            if watchState == .needsSetup { return t("重建后可开启实时更新", "Rebuild to enable live updates") }
-            return t("索引就绪", "Index ready")
+            if watchState == .running { return tr("ui.watching_file_changes_4f4362") }
+            if watchState == .failed { return tr("ui.file_watching_stopped_8aefdb") }
+            if watchState == .needsSetup { return tr("ui.rebuild_to_enable_live_updates_721a5e") }
+            return tr("ui.index_ready_5207f2")
         }
     }
 
@@ -1309,9 +1307,9 @@ extension Launcher {
         let entries = progress.entries.formatted()
         let eta = progress.eta.map {
             let duration = durationText($0)
-            return t("约余 \(duration)", "About \(duration) left")
-        } ?? t("剩余时间待估", "ETA unavailable")
-        return t("\(entries) 项 · 已用 \(elapsed) · \(eta)", "\(entries) entries · \(elapsed) elapsed · \(eta)")
+            return tr("launcher.about_duration_left", ["duration": "\(duration)"])
+        } ?? tr("ui.eta_unavailable_bac218")
+        return tr("launcher.index_progress_stats", ["entries": "\(entries)", "elapsed": "\(elapsed)", "eta": "\(eta)"])
     }
 
     private func durationText(_ seconds: TimeInterval) -> String {
@@ -1331,11 +1329,11 @@ struct FileDialogBanner: View {
     private var effectiveLocale: LumenLocale { locale ?? (chinese ? .zhHans : .en) }
 
     var body: some View {
-        let modeLabel = L10n.pick(dialog.kind == .save ? "保存" : "打开", dialog.kind == .save ? "Save" : "Open", locale: effectiveLocale)
-        let title = L10n.pick(
-            "文件弹窗快速切换 · \(dialog.appName)「\(modeLabel)」",
-            "Quick Switch · \(dialog.appName) “\(modeLabel)”",
-            locale: effectiveLocale
+        let modeLabel = L10n.t(dialog.kind == .save ? "common.save" : "common.open", locale: effectiveLocale)
+        let title = L10n.t(
+            "launcher.quick_switch_title",
+            locale: effectiveLocale,
+            ["app": dialog.appName, "mode": modeLabel]
         )
         HStack(spacing: 8) {
             Image(systemName: "folder.badge.gearshape")
@@ -1508,16 +1506,14 @@ struct WindowAccessibilityBanner: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
                 Text(clipboard
-                     ? model.t("已复制，可按 Esc 后用 ⌘V 粘贴。自动粘贴需要辅助功能权限。",
-                               "Copied. Press Esc, then ⌘V. Auto-paste needs Accessibility access.")
+                     ? model.tr("clipboard.accessibility_denied_paste")
                      : WindowActionIssue.permissionRequired.title(model))
                     .font(.callout.weight(.semibold))
-                Text(model.t("请在「隐私与安全性」→「辅助功能」中启用 Lumen（更新或重签后如已开启，请先选中点「-」移除再重新添加）。",
-                             "Enable Lumen in Privacy & Security → Accessibility (if already enabled after an update, remove with '-' and re-add)."))
+                Text(model.tr("ui.enable_lumen_in_privacy_security_ea528c"))
                     .font(.caption).foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
-            Button(model.t("打开辅助功能设置…", "Open Accessibility Settings…"), action: openSettings)
+            Button(model.tr("ui.open_accessibility_settings_84bfba"), action: openSettings)
                 .accessibilityIdentifier("window-accessibility-settings")
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
@@ -1538,19 +1534,14 @@ struct FullDiskAccessBanner: View {
     private var detailText: String {
         var parts: [String] = []
         if unreadableCount > 0 {
-            parts.append(model.t("\(unreadableCount.formatted()) 个目录无法读取",
-                                 "\(unreadableCount.formatted()) folders could not be read"))
+            parts.append(model.tr("launcher.folders_unreadable", ["count": "\(unreadableCount.formatted())"]))
         }
         if unverifiedCount > 0 {
-            parts.append(model.t("\(unverifiedCount.formatted()) 个项目暂不可访问",
-                                 "\(unverifiedCount.formatted()) items currently unavailable"))
+            parts.append(model.tr("launcher.items_unavailable", ["count": "\(unverifiedCount.formatted())"]))
         }
         let summary = parts.joined(separator: model.zh ? "，" : ", ")
         let prefix = summary.isEmpty ? "" : "\(summary)\(model.zh ? "。" : ". ")"
-        return prefix + model.t(
-            "如需检索微信/QQ 容器等受系统保护的位置，请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中启用 Lumen（更新后如已开启，请先选中点「-」移除再重新添加，并按提示重新打开 Lumen）。",
-            "To index protected locations such as sandboxed app containers, enable Lumen in System Settings → Privacy & Security → Full Disk Access (after an update, remove with '-' and re-add if already enabled, then reopen Lumen)."
-        )
+        return prefix + model.tr("launcher.fda_banner_desc")
     }
 
     var body: some View {
@@ -1561,8 +1552,7 @@ struct FullDiskAccessBanner: View {
                 .padding(.top, 2)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
-                Text(model.t("部分受保护目录需要「完全磁盘访问权限」",
-                             "Some protected folders need Full Disk Access"))
+                Text(model.tr("launcher.fda_banner_title"))
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(SettingsTheme.textPrimary)
                 Text(detailText)
@@ -1571,7 +1561,7 @@ struct FullDiskAccessBanner: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 8)
-            Button(model.t("打开完全磁盘访问权限…", "Open Full Disk Access…"), action: openSettings)
+            Button(model.tr("launcher.fda_banner_open"), action: openSettings)
                 .buttonStyle(LumenSecondaryButtonStyle())
                 .fixedSize()
                 .accessibilityIdentifier("settings.full-disk-access.open")
@@ -1759,15 +1749,15 @@ struct ContextQuickActionsBar: View {
     private var pills: [(action: ContextQuickAction, title: String, symbol: String, shortcut: String?)] {
         if context.textPayload != nil {
             return [
-                (.translate, t("翻译", "Translate"), "translate", slotLabel(0)),
-                (.askAI, t("问 AI", "Ask AI"), "sparkles", slotLabel(1)),
-                (.summarize, t("总结要点", "Summarize"), "text.alignleft", slotLabel(2)),
-                (.saveAsSnippet, t("存为短语", "Save as Snippet"), "text.badge.plus", slotLabel(3)),
+                (.translate, tr("ui.translate_2be17a"), "translate", slotLabel(0)),
+                (.askAI, tr("window.ask_ai_8dbaeb"), "sparkles", slotLabel(1)),
+                (.summarize, tr("launcher.summarize"), "text.alignleft", slotLabel(2)),
+                (.saveAsSnippet, tr("launcher.save_as_snippet"), "text.badge.plus", slotLabel(3)),
             ]
         }
         return [
-            (.askAI, t("用这些文件问 AI", "Ask AI"), "sparkles", slotLabel(0)),
-            (.summarize, t("总结这些文件", "Summarize"), "doc.text.magnifyingglass", slotLabel(1)),
+            (.askAI, tr("window.ask_ai_8dbaeb"), "sparkles", slotLabel(0)),
+            (.summarize, tr("launcher.summarize"), "doc.text.magnifyingglass", slotLabel(1)),
         ]
     }
 
@@ -1813,7 +1803,7 @@ struct ContextQuickActionsBar: View {
         .accessibilityIdentifier("context-quick-actions-bar")
     }
 
-    private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en, chinese: chinese) }
+    private func tr(_ key: String, _ args: [String: String] = [:]) -> String { L10n.t(key, locale: L10n.locale(chinese: chinese), args) }
 }
 
 /// Multi-select action bar enabling 1-key handoff of N selected files directly into `AgentStore`.
@@ -1831,7 +1821,7 @@ struct MultiSelectActionBar: View {
                 .font(.system(size: 12))
                 .foregroundStyle(LumenTheme.amber)
                 .accessibilityHidden(true)
-            Text(t("已选择 \(count) 个文件", "\(count) \(count == 1 ? "file" : "files") selected"))
+            Text(tr(count == 1 ? "launcher.files_selected_one" : "launcher.files_selected_other", ["count": "\(count)"]))
                 .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(LumenTheme.textPrimary)
             Spacer(minLength: 8)
@@ -1840,7 +1830,7 @@ struct MultiSelectActionBar: View {
                     Image(systemName: "sparkles")
                         .font(.system(size: 10.5, weight: .semibold))
                         .accessibilityHidden(true)
-                    Text(t("用已选 \(count) 个文件问 AI", "Ask AI with \(count) selected \(count == 1 ? "file" : "files")"))
+                    Text(tr(count == 1 ? "launcher.ask_ai_selected_one" : "launcher.ask_ai_selected_other", ["count": "\(count)"]))
                         .font(.system(size: 11.5, weight: .semibold))
                     if let askAIShortcutLabel, !askAIShortcutLabel.isEmpty {
                         Text(verbatim: askAIShortcutLabel)
@@ -1862,7 +1852,7 @@ struct MultiSelectActionBar: View {
                     .foregroundStyle(LumenTheme.textSecondary)
             }
             .buttonStyle(.borderless)
-            .accessibilityLabel(t("清除多选", "Clear selection"))
+            .accessibilityLabel(tr("launcher.clear_selection"))
         }
         .padding(.horizontal, 14)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1872,5 +1862,5 @@ struct MultiSelectActionBar: View {
         .accessibilityIdentifier("multi-select-action-bar")
     }
 
-    private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en, chinese: chinese) }
+    private func tr(_ key: String, _ args: [String: String] = [:]) -> String { L10n.t(key, locale: L10n.locale(chinese: chinese), args) }
 }

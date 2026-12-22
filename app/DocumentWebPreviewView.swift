@@ -216,7 +216,7 @@ private final class LocalPreviewSchemeHandler: NSObject, WKURLSchemeHandler {
 
 @MainActor
 final class DocumentWebPreviewContainer: NSView, WKNavigationDelegate, WKUIDelegate {
-    var chinese: Bool {
+    var locale: LumenLocale {
         didSet { updateMatchBar() }
     }
 
@@ -232,8 +232,8 @@ final class DocumentWebPreviewContainer: NSView, WKNavigationDelegate, WKUIDeleg
     private var currentContent: RichPreviewContent?
     private var lastLayoutWidth: CGFloat = 0
 
-    init(chinese: Bool = true) {
-        self.chinese = chinese
+    init(locale: LumenLocale = L10n.current) {
+        self.locale = locale
 
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
@@ -506,9 +506,11 @@ final class DocumentWebPreviewContainer: NSView, WKNavigationDelegate, WKUIDeleg
             return
         }
         let shownIndex = min(max(activeIndex + 1, 1), matchCount)
-        matchLabel.stringValue = chinese
-            ? "命中 \(shownIndex) / \(matchCount)"
-            : "Match \(shownIndex) / \(matchCount)"
+        matchLabel.stringValue = L10n.t(
+            "preview.match_of_total",
+            locale: locale,
+            ["index": "\(shownIndex)", "total": "\(matchCount)"]
+        )
         prevButton.isEnabled = matchCount > 1
         nextButton.isEnabled = matchCount > 1
         matchBar.isHidden = false
@@ -710,16 +712,16 @@ final class DocumentWebPreviewContainer: NSView, WKNavigationDelegate, WKUIDeleg
 
 struct DocumentWebPreviewRepresentable: NSViewRepresentable {
     let content: RichPreviewContent
-    let chinese: Bool
+    let locale: LumenLocale
     var onContainerReady: ((DocumentWebPreviewContainer?) -> Void)? = nil
 
     init(
         content: RichPreviewContent,
-        chinese: Bool,
+        locale: LumenLocale,
         onContainerReady: ((DocumentWebPreviewContainer?) -> Void)? = nil
     ) {
         self.content = content
-        self.chinese = chinese
+        self.locale = locale
         self.onContainerReady = onContainerReady
     }
 
@@ -731,7 +733,7 @@ struct DocumentWebPreviewRepresentable: NSViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeNSView(context: Context) -> DocumentWebPreviewContainer {
-        let container = DocumentWebPreviewContainer(chinese: chinese)
+        let container = DocumentWebPreviewContainer(locale: locale)
         context.coordinator.lastContent = content
         context.coordinator.onContainerReady = onContainerReady
         container.load(content, interactiveFocus: false)
@@ -740,7 +742,7 @@ struct DocumentWebPreviewRepresentable: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: DocumentWebPreviewContainer, context: Context) {
-        nsView.chinese = chinese
+        nsView.locale = locale
         context.coordinator.onContainerReady = onContainerReady
         if context.coordinator.lastContent != content {
             context.coordinator.lastContent = content
@@ -828,24 +830,24 @@ struct EmbeddedQuickLookRepresentable: NSViewRepresentable {
 
 struct PinnedMatchBannerView: View {
     let evidence: PreviewEvidence
-    let chinese: Bool
+    let locale: LumenLocale
 
-    init(evidence: PreviewEvidence, chinese: Bool) {
+    init(evidence: PreviewEvidence, locale: LumenLocale) {
         self.evidence = evidence
-        self.chinese = chinese
+        self.locale = locale
     }
 
     private var caption: String {
         if evidence.context != nil {
             if evidence.match == .related {
-                return chinese ? "相关段落上下文" : "Related excerpt context"
+                return L10n.t("preview.related_excerpt_context_a88619", locale: locale)
             }
-            return chinese ? "命中段落上下文" : "Matched excerpt context"
+            return L10n.t("preview.matched_excerpt_context_b20609", locale: locale)
         }
         if evidence.match == .related {
-            return chinese ? "相关片段" : "Related excerpt"
+            return L10n.t("preview.related_excerpt_b4c451", locale: locale)
         }
-        return chinese ? "命中片段" : "Matched excerpt"
+        return L10n.t("preview.matched_excerpt_f04ba6", locale: locale)
     }
 
     var body: some View {

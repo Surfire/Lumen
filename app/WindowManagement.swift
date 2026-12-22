@@ -570,19 +570,17 @@ enum WindowActionIssue: Error, Equatable {
 
     @MainActor func title(_ model: Launcher) -> String {
         switch self {
-        case .permissionRequired: return model.t("窗口管理需要辅助功能权限", "Window management needs Accessibility access")
-        case .noWindow: return model.t("没有可调整的窗口", "No resizable window in the previous app")
-        case .noPreviousFrame: return model.t("此窗口没有可恢复的位置和大小", "No previous frame for this window")
-        case .noOtherDisplay: return model.t("没有其他显示器", "No other display")
-        case .couldNotMove: return model.t("此窗口无法应用所选布局", "This window could not apply the requested layout")
+        case .permissionRequired: return model.tr("window.window_management_needs_accessibility_access_27a913")
+        case .noWindow: return model.tr("window.no_resizable_window_in_the_b408eb")
+        case .noPreviousFrame: return model.tr("window.no_previous_frame_for_this_ea8549")
+        case .noOtherDisplay: return model.tr("window.no_other_display_1e14b6")
+        case .couldNotMove: return model.tr("window.this_window_could_not_apply_80397a")
         case .appAccessibilityUnavailable(let appName):
             let name = appName?.trimmingCharacters(in: .whitespacesAndNewlines)
             if let name, !name.isEmpty {
-                return model.t("\(name) 暂无法响应窗口控制（若刚自动更新请重启该应用）",
-                               "\(name) is not responding to window controls (relaunch it if recently updated)")
+                return model.tr("window.not_responding", ["name": "\(name)"])
             }
-            return model.t("当前应用暂无法响应窗口控制（若刚自动更新请重启该应用）",
-                           "App is not responding to window controls (relaunch it if recently updated)")
+            return model.tr("window.app_is_not_responding_to_4f71c6")
         }
     }
 }

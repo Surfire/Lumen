@@ -929,7 +929,7 @@ struct GemmaAssetSettings: View {
                             Spacer()
                         }
                         if assets.phase != .uninstalling {
-                            Button(launcher.t("取消", "Cancel"), action: assets.cancel)
+                            Button(launcher.tr("common.cancel"), action: assets.cancel)
                                 .buttonStyle(LumenSecondaryButtonStyle())
                                 .accessibilityIdentifier("settings.gemma.cancel")
                         }
@@ -955,13 +955,12 @@ struct GemmaAssetSettings: View {
             }
 
             if assets.phase == .unrecognizedImport {
-                Text(launcher.t("未识别所选文件。请同时选择模型 .gguf 与 llama 运行库压缩包。",
-                                "The selected files were not recognized. Choose the model .gguf and the llama runtime archive."))
+                Text(launcher.tr("semantic.the_selected_files_were_not_4bf597"))
                     .font(.system(size: 12))
                     .foregroundStyle(SettingsTheme.red)
                     .fixedSize(horizontal: false, vertical: true)
             } else if case .failed(let message) = assets.phase {
-                Text(launcher.t("安装失败：\(message)", "Install failed: \(message)"))
+                Text(launcher.tr("gemma.install_failed", ["message": "\(message)"]))
                     .font(.system(size: 12))
                     .foregroundStyle(SettingsTheme.red)
                     .fixedSize(horizontal: false, vertical: true)
@@ -976,10 +975,10 @@ struct GemmaAssetSettings: View {
 
     private var phaseLabel: String {
         switch assets.phase {
-        case .verifying: return launcher.t("正在校验 SHA-256…", "Verifying SHA-256…")
-        case .installing: return launcher.t("正在安装…", "Installing…")
+        case .verifying: return launcher.tr("semantic.verifying_sha_256_23b193")
+        case .installing: return launcher.tr("semantic.installing_8d2788")
         case .uninstalling: return launcher.tr("gemma.uninstalling_status")
-        default: return launcher.t("正在准备…", "Preparing…")
+        default: return launcher.tr("semantic.preparing_0b1d6c")
         }
     }
 
@@ -996,7 +995,7 @@ struct GemmaAssetSettings: View {
             "source": sourceLabel,
         ])
         alert.addButton(withTitle: launcher.tr("gemma.confirm_download_btn"))
-        alert.addButton(withTitle: launcher.t("取消", "Cancel"))
+        alert.addButton(withTitle: launcher.tr("common.cancel"))
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         assets.install(component) { ok in if ok { installed(component) } }
     }
@@ -1021,7 +1020,7 @@ struct GemmaAssetSettings: View {
         alert.informativeText = launcher.tr(bodyKey, ["size": sizeText])
         let confirmButton = alert.addButton(withTitle: launcher.tr("gemma.confirm_uninstall_btn"))
         confirmButton.hasDestructiveAction = true
-        alert.addButton(withTitle: launcher.t("取消", "Cancel"))
+        alert.addButton(withTitle: launcher.tr("common.cancel"))
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         assets.uninstall(component, beforeDelete: { removeText, removeImage in
             await prepareUninstall?(removeText, removeImage)
@@ -1094,7 +1093,7 @@ struct GemmaAdvancedControls: View {
             HStack(spacing: 10) {
                 mirrorSelector
                 Spacer(minLength: 8)
-                Button(launcher.t("从本地导入…", "Import Local Files…")) {
+                Button(launcher.tr("semantic.import_local_files_9c29ae")) {
                     assets.importLocalFiles { ok in
                         if ok { installed(scope == .imageOnly ? .image : .text) }
                     }

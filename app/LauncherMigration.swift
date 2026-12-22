@@ -276,7 +276,7 @@ struct MigrationSettingsCard: View {
                     "scripts": "\(bundle.scripts.count)",
                 ])
                 alert.addButton(withTitle: model.tr("migration.confirm_action"))
-                alert.addButton(withTitle: model.t("取消", "Cancel"))
+                alert.addButton(withTitle: model.tr("common.cancel"))
                 guard alert.runModal() == .alertFirstButtonReturn else { return }
                 let report = model.applyMigrationBundle(bundle)
                 isError = false

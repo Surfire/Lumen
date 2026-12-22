@@ -171,7 +171,7 @@ pub fn build_context_actions_localized(
     )
 }
 
-/// Builds context menu actions localized across all 8 supported locales via `crate::i18n::pick`.
+/// Builds context menu actions localized across all 8 supported locales via `crate::i18n::t`.
 pub fn build_context_actions_for_locale(
     row: &ResultRow,
     default_file_action: DefaultFileAction,
@@ -188,13 +188,13 @@ pub fn build_context_actions_for_locale_with_pin(
     locale: &str,
     app_pinned: bool,
 ) -> Vec<ContextActionItem> {
-    let t = |zh: &str, en: &str| crate::i18n::pick(locale, zh, en).to_string();
+    let t = |key: &str| crate::i18n::t(locale, key).to_string();
     match row.kind {
         ResultKind::File => {
             let mut items = Vec::new();
             let open_item = ContextActionItem {
                 id: "open".to_string(),
-                label: t("打开", "Open"),
+                label: t("common.open"),
                 shortcut: Some(if default_file_action == DefaultFileAction::Open {
                     "Enter".to_string()
                 } else {
@@ -204,7 +204,7 @@ pub fn build_context_actions_for_locale_with_pin(
             };
             let reveal_item = ContextActionItem {
                 id: "reveal".to_string(),
-                label: t("在资源管理器中显示", "Reveal in Explorer"),
+                label: t("settings.reveal_in_explorer_abe97f"),
                 shortcut: Some(if default_file_action == DefaultFileAction::Reveal {
                     "Enter".to_string()
                 } else {
@@ -224,7 +224,7 @@ pub fn build_context_actions_for_locale_with_pin(
             if supports_run_as_admin(row) {
                 items.push(ContextActionItem {
                     id: "run_as_admin".to_string(),
-                    label: t("以管理员身份运行", "Run as Administrator"),
+                    label: t("keybindings.action.run_as_admin"),
                     shortcut: Some("Ctrl+Shift+Enter".to_string()),
                     destructive: false,
                 });
@@ -233,27 +233,27 @@ pub fn build_context_actions_for_locale_with_pin(
             if is_folder_row(row) {
                 items.push(ContextActionItem {
                     id: "scope_into".to_string(),
-                    label: t("浏览文件夹", "Browse Folder"),
+                    label: t("window.browse_folder_d8477b"),
                     shortcut: Some("Tab".to_string()),
                     destructive: false,
                 });
                 items.push(ContextActionItem {
                     id: "open_terminal_here".to_string(),
-                    label: t("在此处打开终端", "Open Terminal Here"),
+                    label: t("window.open_terminal_here_ab2d0c"),
                     shortcut: None,
                     destructive: false,
                 });
                 items.push(ContextActionItem {
                     id: "pin_folder".to_string(),
-                    label: t("固定目录", "Pin Folder"),
+                    label: t("window.pin_folder_71df71"),
                     shortcut: None,
                     destructive: false,
                 });
             } else {
                 let preview_label = if row.availability.as_deref() == Some("placeholder") {
-                    t("同步并预览", "Sync & Preview")
+                    t("window.sync_preview_a37d29")
                 } else {
-                    t("内嵌预览", "Preview")
+                    t("clipboard.preview_f1fbb2")
                 };
                 items.push(ContextActionItem {
                     id: "preview".to_string(),
@@ -263,13 +263,13 @@ pub fn build_context_actions_for_locale_with_pin(
                 });
                 items.push(ContextActionItem {
                     id: "open_with".to_string(),
-                    label: t("打开方式…", "Open With…"),
+                    label: t("ui.open_with_a1d3c7"),
                     shortcut: None,
                     destructive: false,
                 });
                 items.push(ContextActionItem {
                     id: "open_terminal_here".to_string(),
-                    label: t("在此处打开终端", "Open Terminal Here"),
+                    label: t("window.open_terminal_here_ab2d0c"),
                     shortcut: None,
                     destructive: false,
                 });
@@ -284,25 +284,25 @@ pub fn build_context_actions_for_locale_with_pin(
 
             items.push(ContextActionItem {
                 id: "search_in_parent".to_string(),
-                label: t("在父目录中搜索", "Search in Parent Folder"),
+                label: t("ui.search_in_parent_folder_c7d3ed"),
                 shortcut: None,
                 destructive: false,
             });
             items.push(ContextActionItem {
                 id: "copy_file".to_string(),
-                label: t("复制文件", "Copy File"),
+                label: t("ui.copy_file_e1199d"),
                 shortcut: None,
                 destructive: false,
             });
             items.push(ContextActionItem {
                 id: "copy_path".to_string(),
-                label: t("复制路径", "Copy Path"),
+                label: t("ui.copy_path_dc3431"),
                 shortcut: Some("Ctrl+Alt+C".to_string()),
                 destructive: false,
             });
             items.push(ContextActionItem {
                 id: "copy_name".to_string(),
-                label: t("复制名称", "Copy Name"),
+                label: t("ui.copy_name_ba659e"),
                 shortcut: Some("Ctrl+Shift+C".to_string()),
                 destructive: false,
             });
@@ -311,14 +311,14 @@ pub fn build_context_actions_for_locale_with_pin(
         ResultKind::App => {
             let mut items = vec![ContextActionItem {
                 id: "launch_app".to_string(),
-                label: t("启动应用", "Launch App"),
+                label: t("window.launch_app_bb2d22"),
                 shortcut: Some("Enter".to_string()),
                 destructive: false,
             }];
             if supports_run_as_admin(row) {
                 items.push(ContextActionItem {
                     id: "run_as_admin".to_string(),
-                    label: t("以管理员身份运行", "Run as Administrator"),
+                    label: t("keybindings.action.run_as_admin"),
                     shortcut: Some("Ctrl+Shift+Enter".to_string()),
                     destructive: false,
                 });
@@ -326,34 +326,33 @@ pub fn build_context_actions_for_locale_with_pin(
             if row.path.as_deref().is_some_and(|p| !is_uwp_target(p)) {
                 items.push(ContextActionItem {
                     id: "open_location".to_string(),
-                    label: t("打开文件位置", "Open File Location"),
+                    label: t("window.open_file_location_74a81b"),
                     shortcut: Some("Ctrl+Enter".to_string()),
                     destructive: false,
                 });
             }
             items.push(ContextActionItem {
                 id: "copy_name".to_string(),
-                label: t("复制名称", "Copy Name"),
+                label: t("ui.copy_name_ba659e"),
                 shortcut: Some("Ctrl+Shift+C".to_string()),
                 destructive: false,
             });
             items.push(ContextActionItem {
                 id: "copy_path".to_string(),
-                label: t("复制目标路径", "Copy Target"),
+                label: t("window.copy_target_b5e691"),
                 shortcut: Some("Ctrl+Alt+C".to_string()),
                 destructive: false,
             });
             if row.path.as_deref().is_some_and(|p| !p.trim().is_empty()) {
                 items.push(ContextActionItem {
                     id: if app_pinned { "unpin_app" } else { "pin_app" }.to_string(),
-                    label: crate::i18n::pick(
+                    label: crate::i18n::t(
                         locale,
                         if app_pinned {
-                            "取消置顶应用"
+                            "apps.unpin_app"
                         } else {
-                            "置顶应用"
+                            "apps.pin_app"
                         },
-                        if app_pinned { "Unpin App" } else { "Pin App" },
                     )
                     .to_string(),
                     shortcut: None,
@@ -364,20 +363,20 @@ pub fn build_context_actions_for_locale_with_pin(
         }
         ResultKind::Calculation => vec![ContextActionItem {
             id: "copy_value".to_string(),
-            label: t("复制结果", "Copy Result"),
+            label: t("window.copy_result_a0bac8"),
             shortcut: Some("Enter".to_string()),
             destructive: false,
         }],
         ResultKind::WebQuicklink => vec![
             ContextActionItem {
                 id: "open_url".to_string(),
-                label: t("在浏览器中打开", "Open in Browser"),
+                label: t("ui.open_in_browser_56c8f9"),
                 shortcut: Some("Enter".to_string()),
                 destructive: false,
             },
             ContextActionItem {
                 id: "copy_value".to_string(),
-                label: t("复制链接", "Copy URL"),
+                label: t("window.copy_url_1ad646"),
                 shortcut: None,
                 destructive: false,
             },
@@ -391,19 +390,19 @@ pub fn build_context_actions_for_locale_with_pin(
         ResultKind::QuickSwitchFolder => vec![
             ContextActionItem {
                 id: "open".to_string(),
-                label: t("打开文件夹", "Open Folder"),
+                label: t("settings.open_folder_027760"),
                 shortcut: Some("Enter".to_string()),
                 destructive: false,
             },
             ContextActionItem {
                 id: "reveal".to_string(),
-                label: t("在资源管理器中显示", "Reveal in Explorer"),
+                label: t("settings.reveal_in_explorer_abe97f"),
                 shortcut: Some("Ctrl+Enter".to_string()),
                 destructive: false,
             },
             ContextActionItem {
                 id: "scope_into".to_string(),
-                label: t("浏览文件夹", "Browse Folder"),
+                label: t("window.browse_folder_d8477b"),
                 shortcut: Some("Tab".to_string()),
                 destructive: false,
             },
@@ -415,7 +414,7 @@ pub fn build_context_actions_for_locale_with_pin(
             },
             ContextActionItem {
                 id: "copy_path".to_string(),
-                label: t("复制路径", "Copy Path"),
+                label: t("ui.copy_path_dc3431"),
                 shortcut: Some("Ctrl+Alt+C".to_string()),
                 destructive: false,
             },
@@ -423,25 +422,25 @@ pub fn build_context_actions_for_locale_with_pin(
         ResultKind::Snippet => vec![
             ContextActionItem {
                 id: "activate_snippet".to_string(),
-                label: t("使用短语", "Use Snippet"),
+                label: t("window.use_snippet_86fee0"),
                 shortcut: Some("Enter".to_string()),
                 destructive: false,
             },
             ContextActionItem {
                 id: "copy_snippet".to_string(),
-                label: t("复制短语", "Copy Snippet"),
+                label: t("window.copy_snippet_382596"),
                 shortcut: Some("Shift+Enter".to_string()),
                 destructive: false,
             },
             ContextActionItem {
                 id: "toggle_snippet_pin".to_string(),
-                label: t("置顶 / 取消置顶首页", "Pin / Unpin Home"),
+                label: t("window.pin_unpin_home_7679d3"),
                 shortcut: None,
                 destructive: false,
             },
             ContextActionItem {
                 id: "manage_snippets".to_string(),
-                label: t("管理常用短语…", "Manage Snippets…"),
+                label: t("clipboard.manage_snippets_777ec5"),
                 shortcut: None,
                 destructive: false,
             },
@@ -449,57 +448,57 @@ pub fn build_context_actions_for_locale_with_pin(
         ResultKind::ClipboardItem => vec![
             ContextActionItem {
                 id: "paste_clipboard".to_string(),
-                label: t("粘贴", "Paste"),
+                label: t("clipboard.paste"),
                 shortcut: Some("Enter".to_string()),
                 destructive: false,
             },
             ContextActionItem {
                 id: "copy_clipboard".to_string(),
-                label: t("复制", "Copy"),
+                label: t("common.copy"),
                 shortcut: Some("Shift+Enter".to_string()),
                 destructive: false,
             },
             ContextActionItem {
                 id: "clipboard_save_snippet".to_string(),
-                label: t("保存为常用短语…", "Save as Snippet…"),
+                label: t("clipboard.save_as_snippet_9822d4"),
                 shortcut: None,
                 destructive: false,
             },
             ContextActionItem {
                 id: "clipboard_toggle_pin".to_string(),
-                label: t("置顶 / 取消置顶", "Pin / Unpin"),
+                label: t("window.pin_unpin_1b32f7"),
                 shortcut: None,
                 destructive: false,
             },
             ContextActionItem {
                 id: "clipboard_delete".to_string(),
-                label: t("删除此条", "Delete Entry"),
+                label: t("window.delete_entry_46ca45"),
                 shortcut: None,
                 destructive: true,
             },
             ContextActionItem {
                 id: "clipboard_clear".to_string(),
-                label: t("清空未置顶历史", "Clear Unpinned"),
+                label: t("window.clear_unpinned_f4270d"),
                 shortcut: None,
                 destructive: true,
             },
         ],
         ResultKind::Dictionary => vec![ContextActionItem {
             id: "copy_value".to_string(),
-            label: t("复制", "Copy"),
+            label: t("common.copy"),
             shortcut: Some("Enter".to_string()),
             destructive: false,
         }],
         ResultKind::Translation => vec![
             ContextActionItem {
                 id: "run_ai_translate".to_string(),
-                label: t("翻译", "Translate"),
+                label: t("ui.translate_2be17a"),
                 shortcut: Some("Enter".to_string()),
                 destructive: false,
             },
             ContextActionItem {
                 id: "copy_value".to_string(),
-                label: t("复制文本", "Copy Text"),
+                label: t("window.copy_text_93f95b"),
                 shortcut: None,
                 destructive: false,
             },
@@ -507,13 +506,13 @@ pub fn build_context_actions_for_locale_with_pin(
         ResultKind::QuickAnswer => vec![
             ContextActionItem {
                 id: "run_ai_qa".to_string(),
-                label: t("询问 AI", "Ask AI"),
+                label: t("window.ask_ai_8dbaeb"),
                 shortcut: Some("Enter".to_string()),
                 destructive: false,
             },
             ContextActionItem {
                 id: "copy_value".to_string(),
-                label: t("复制问题", "Copy Question"),
+                label: t("window.copy_question_bb0af5"),
                 shortcut: None,
                 destructive: false,
             },
@@ -521,13 +520,13 @@ pub fn build_context_actions_for_locale_with_pin(
         ResultKind::Bookmark => vec![
             ContextActionItem {
                 id: "open_url".to_string(),
-                label: t("在浏览器中打开", "Open in Browser"),
+                label: t("ui.open_in_browser_56c8f9"),
                 shortcut: Some("Enter".to_string()),
                 destructive: false,
             },
             ContextActionItem {
                 id: "copy_value".to_string(),
-                label: t("复制链接", "Copy URL"),
+                label: t("window.copy_url_1ad646"),
                 shortcut: None,
                 destructive: false,
             },
@@ -546,7 +545,7 @@ pub fn build_context_actions_for_locale_with_pin(
             } else {
                 "open_settings".to_string()
             },
-            label: t("打开偏好设置", "Open Settings"),
+            label: t("keybindings.action.open_settings"),
             shortcut: Some("Enter".to_string()),
             destructive: false,
         }],
@@ -554,7 +553,7 @@ pub fn build_context_actions_for_locale_with_pin(
             if row.path.as_deref().is_some_and(|p| !p.is_empty()) {
                 vec![ContextActionItem {
                     id: "fill_query".to_string(),
-                    label: t("填入指令前缀", "Fill Command Prefix"),
+                    label: t("window.fill_command_prefix_6381db"),
                     shortcut: Some("Enter".to_string()),
                     destructive: false,
                 }]
@@ -572,7 +571,7 @@ pub fn build_open_in_ai_submenu_for_locale(
 ) -> Vec<ContextActionItem> {
     let mut items = vec![ContextActionItem {
         id: "open_in_ai_back".to_string(),
-        label: crate::i18n::pick(locale, "← 返回", "← Back").to_string(),
+        label: crate::i18n::t(locale, "tray.back_c32ae9").to_string(),
         shortcut: None,
         destructive: false,
     }];

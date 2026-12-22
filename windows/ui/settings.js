@@ -384,6 +384,7 @@
     openDataDirBtn: document.getElementById("open-data-dir-btn"),
     aboutMeta: document.getElementById("about-meta"),
     aboutColophon: document.getElementById("about-colophon"),
+    aboutColophonPrefix: document.getElementById("about-colophon-prefix"),
     aboutColophonSuffix: document.getElementById("about-colophon-suffix"),
     aboutDataDir: document.getElementById("about-data-dir"),
     aboutPortableBadge: document.getElementById("about-portable-badge"),
@@ -538,8 +539,8 @@
     if (dom.clipboardCountLabel) {
       dom.clipboardCountLabel.textContent =
         count == null
-          ? t("统计中…", "Counting…")
-          : t(`符合条件 ${count} 条`, `${count} matching clips`);
+          ? tKey("clipboard.cleanup_counting")
+          : tKey("clipboard.cleanup_matching_count", { count });
     }
     if (dom.clipboardClearBtn) dom.clipboardClearBtn.disabled = !count;
     if (dom.clipboardClearConfirmBtn) dom.clipboardClearConfirmBtn.disabled = !count;
@@ -585,13 +586,6 @@
       return window.LumenI18n.resolveLocale(loc) === "zh-Hans";
     }
     return /^zh/i.test(loc);
-  }
-
-  function t(zhText, enText) {
-    if (window.LumenI18n) {
-      return window.LumenI18n.t(zhText, enText);
-    }
-    return isZh() ? zhText : enText;
   }
 
   function tKey(key, vars, fallback) {
@@ -773,21 +767,21 @@
     const allowHttps = Boolean(options && options.allowHttps);
     const trimmed = String(rawUrl || "").trim();
     if (!trimmed) {
-      return { ok: false, error: t("请填写服务地址 (Base URL)。", "Enter an endpoint Base URL.") };
+      return { ok: false, error: tKey("url.enter_base_url") };
     }
     if (trimmed.length > 1024 || /[\x00-\x20\x7f\\]/.test(trimmed)) {
-      return { ok: false, error: t("URL 包含非法字符或过长。", "Endpoint URL contains disallowed characters or is too long.") };
+      return { ok: false, error: tKey("url.disallowed_chars") };
     }
     if (trimmed.includes("?") || trimmed.includes("#")) {
-      return { ok: false, error: t("URL 不能包含查询参数 (?) 或片段 (#)。", "Endpoint URL must not contain query (?) or fragment (#) components.") };
+      return { ok: false, error: tKey("url.no_query_fragment") };
     }
     const sep = trimmed.indexOf("://");
     if (sep <= 0) {
       return {
         ok: false,
         error: allowHttps
-          ? t("URL 必须以 HTTP 或 HTTPS 协议开头。", "URL must start with an HTTP or HTTPS scheme.")
-          : t("本地 Embedding 服务 URL 必须使用本地 HTTP 协议。", "Local embedding URL must use a local HTTP scheme."),
+          ? tKey("url.must_be_http_https")
+          : tKey("url.local_embedding_http"),
       };
     }
     const scheme = trimmed.slice(0, sep).toLowerCase();
@@ -797,36 +791,33 @@
     const rawPath = slash >= 0 ? rest.slice(slash) : "";
 
     if (!authority || authority.includes("@")) {
-      return { ok: false, error: t("URL 主机部分无效或包含用户信息。", "Invalid URL host or disallowed userinfo (@).") };
+      return { ok: false, error: tKey("url.invalid_host_userinfo") };
     }
     if (rawPath.split("/").some((seg) => seg === "..")) {
-      return { ok: false, error: t("URL 路径不能包含 '..'。", "URL path must not contain '..'.") };
+      return { ok: false, error: tKey("url.no_parent_path") };
     }
 
     if (scheme === "https") {
       if (!allowHttps) {
         return {
           ok: false,
-          error: t(
-            "本地 Embedding 服务仅支持本机或局域网 HTTP 地址。",
-            "Local embedding endpoints only accept local HTTP URLs."
-          ),
+          error: tKey("url.local_embedding_only_http"),
         };
       }
       if (authority.startsWith("[")) {
         const close = authority.indexOf("]");
         if (close <= 1 || !isValidPortTail(authority.slice(close + 1))) {
-          return { ok: false, error: t("HTTPS IPv6 地址或端口格式无效。", "Invalid HTTPS IPv6 address or port.") };
+          return { ok: false, error: tKey("url.invalid_https_ipv6") };
         }
       } else {
         if (authority.includes("[") || authority.includes("]")) {
-          return { ok: false, error: t("HTTPS 主机名格式无效。", "Malformed HTTPS host.") };
+          return { ok: false, error: tKey("url.malformed_https_host") };
         }
         const colon = authority.indexOf(":");
         const host = colon >= 0 ? authority.slice(0, colon) : authority;
         const tail = colon >= 0 ? authority.slice(colon) : "";
         if (!host || !isValidPortTail(tail)) {
-          return { ok: false, error: t("HTTPS 主机或端口无效。", "Invalid HTTPS host or port.") };
+          return { ok: false, error: tKey("url.invalid_https_host_port") };
         }
       }
       return { ok: true };
@@ -836,38 +827,29 @@
       return {
         ok: false,
         error: allowHttps
-          ? t("仅支持 HTTPS 或本地/局域网 HTTP 地址。", "Only HTTPS or local/private-LAN HTTP URLs are supported.")
-          : t("仅支持本机或局域网 HTTP 地址。", "Only local/private-LAN HTTP URLs are supported."),
+          ? tKey("url.only_https_or_lan")
+          : tKey("url.only_local_or_lan"),
       };
     }
 
-    const lanDisabledHint = t(
-      "检测到内网 HTTP 地址。请先开启「允许局域网 / 内网 HTTP 端点」，或改用 HTTPS。",
-      "Private LAN HTTP requires enabling \"Allow LAN / Private-Network HTTP\" first (or use HTTPS)."
-    );
+    const lanDisabledHint = tKey("url.lan_http_requires_opt_in");
     const publicHttpRejectedHint = allowHttps
-      ? t(
-          "公网地址或受限网段 (如 169.254.x.x / 0.0.0.0) 不允许明文 HTTP，请使用 HTTPS 或本机/私网地址。",
-          "Plaintext HTTP is rejected for public domains, public IPs, 169.254.x.x, and 0.0.0.0. Use HTTPS or a loopback/RFC1918/ULA/.local host."
-        )
-      : t(
-          "本地 Embedding 拒绝公网或受限明文 HTTP (如 169.254.x.x / 0.0.0.0)；请使用 127.0.0.1 / localhost 或开启局域网选项后的内网地址。",
-          "Plaintext HTTP is rejected for public domains, public IPs, 169.254.x.x, and 0.0.0.0. Use loopback or an opt-in RFC1918/ULA/.local address."
-        );
+      ? tKey("url.plaintext_http_rejected")
+      : tKey("url.plaintext_http_rejected_embedding");
 
     if (authority.startsWith("[")) {
       const close = authority.indexOf("]");
       if (close <= 1) {
-        return { ok: false, error: t("IPv6 地址括号未闭合。", "Unclosed IPv6 bracket in URL.") };
+        return { ok: false, error: tKey("url.unclosed_ipv6_bracket") };
       }
       const inner = authority.slice(1, close);
       const tail = authority.slice(close + 1);
       if (!isValidPortTail(tail)) {
-        return { ok: false, error: t("URL 端口号无效。", "Invalid port in URL.") };
+        return { ok: false, error: tKey("url.invalid_port") };
       }
       const groups = parseIpv6Groups(inner);
       if (!groups) {
-        return { ok: false, error: t("IPv6 地址格式无效。", "Invalid IPv6 literal in URL.") };
+        return { ok: false, error: tKey("url.invalid_ipv6_literal") };
       }
       if (isIpv6Loopback(groups)) {
         return { ok: true };
@@ -879,13 +861,13 @@
     }
 
     if (authority.includes("[") || authority.includes("]")) {
-      return { ok: false, error: t("URL 主机括号格式无效。", "Malformed brackets in URL host.") };
+      return { ok: false, error: tKey("url.malformed_brackets") };
     }
     const colon = authority.indexOf(":");
     const host = (colon >= 0 ? authority.slice(0, colon) : authority).toLowerCase();
     const tail = colon >= 0 ? authority.slice(colon) : "";
     if (!host || !isValidPortTail(tail)) {
-      return { ok: false, error: t("URL 主机或端口号无效。", "Invalid URL host or port.") };
+      return { ok: false, error: tKey("url.invalid_host_port") };
     }
 
     if (host === "127.0.0.1" || host === "localhost") {
@@ -1000,38 +982,26 @@
       lower.includes("choose a document folder below the volume root") ||
       lower.includes("content folders cannot be a whole drive root")
     ) {
-      return t(
-        "正文内容目录不能直接选择整个盘符（如 C:\\ 或 D:\\），请选择具体的文档子文件夹（例如 D:\\文档）。",
-        "Content folders cannot be a whole drive root (such as C:\\ or D:\\). Please choose a specific subfolder instead."
-      );
+      return tKey("index.content_root_no_drive_root");
     }
     if (
       lower.includes("document indexing requires an explicit folder") ||
       lower.includes("--content-root") ||
       lower.includes("when document content indexing is enabled with a whole drive root")
     ) {
-      return t(
-        "启用「文档正文内容索引」并包含整个盘符（如 C:\\ 或 D:\\）时，请先在下方「内容目录」中添加具体的文档子文件夹，或先关闭文档正文内容索引。",
-        "When document content indexing is enabled with a whole drive root (such as C:\\ or D:\\), add at least one specific subfolder under Content Folders below, or turn off document content indexing."
-      );
+      return tKey("index.docs_drive_root_requires_content_folder");
     }
     if (
       lower.includes("image ocr requires an explicit content folder") ||
       lower.includes("offline image ocr requires at least one specific subfolder")
     ) {
-      return t(
-        "开启离线图像文字识别（OCR）前，请先在「内容目录」中添加至少一个具体文件夹。",
-        "Offline image OCR requires at least one specific subfolder in Content Folders."
-      );
+      return tKey("index.ocr_requires_content_folder");
     }
     if (
       lower.includes("external volumes require the explicit index-volume command") ||
       lower.includes("cannot be added to primary scan roots")
     ) {
-      return t(
-        "外置盘、移动硬盘或网络共享不能加入主索引目录，请到下方「外置卷」卡片中单独建立索引。",
-        "External, removable, or network volumes cannot be added to primary scan roots. Please index them from the External Volumes section below."
-      );
+      return tKey("index.external_volumes_rejected");
     }
     return trimmed
       .replace(/;\s*pass --content-root/gi, "")
@@ -1068,10 +1038,7 @@
     if (contentRoots.some(isWindowsVolumeRoot)) {
       return {
         ok: false,
-        error: t(
-          "正文内容目录不能直接选择整个盘符（如 C:\\ 或 D:\\），请选择具体的文档子文件夹（例如 D:\\文档）。",
-          "Content folders cannot be a whole drive root (such as C:\\ or D:\\). Please choose a specific subfolder instead."
-        ),
+        error: tKey("index.content_root_no_drive_root"),
       };
     }
 
@@ -1080,10 +1047,7 @@
     if (Boolean(s.documents) && contentRoots.length === 0 && containsVolume) {
       return {
         ok: false,
-        error: t(
-          "启用「文档正文内容索引」并包含整个盘符（如 C:\\ 或 D:\\）时，请先在下方「内容目录」中添加具体的文档子文件夹，或先关闭文档正文内容索引。",
-          "When document content indexing is enabled with a whole drive root (such as C:\\ or D:\\), add at least one specific subfolder under Content Folders below, or turn off document content indexing."
-        ),
+        error: tKey("index.docs_drive_root_requires_content_folder"),
       };
     }
 
@@ -1091,10 +1055,7 @@
     if (Boolean(s.image_ocr) && (!effectiveDocuments || contentRoots.length === 0)) {
       return {
         ok: false,
-        error: t(
-          "开启离线图像文字识别（OCR）前，请先在「内容目录」中添加至少一个具体文件夹。",
-          "Offline image OCR requires at least one specific subfolder in Content Folders."
-        ),
+        error: tKey("index.ocr_requires_content_folder"),
       };
     }
 
@@ -1107,10 +1068,7 @@
           if (norm === extRoot || norm.startsWith(extRoot + "\\")) {
             return {
               ok: false,
-              error: t(
-                `外置盘、移动硬盘或网络共享（${rawPath}）不能加入主索引目录，请到下方「外置卷」卡片中单独建立索引。`,
-                `External, removable, or network path (${rawPath}) cannot be added to primary scan roots. Please index it from the External Volumes section below.`
-              ),
+              error: tKey("index.external_path_rejected", { path: rawPath }),
             };
           }
         }
@@ -1198,16 +1156,16 @@
     const ms = Number(rawMs);
     if (!Number.isFinite(ms) || ms < 0) return "";
     const totalSec = Math.round(ms / 1000);
-    if (totalSec < 1) return t("< 1 秒", "< 1s");
-    if (totalSec < 60) return t(`${totalSec} 秒`, `${totalSec}s`);
+    if (totalSec < 1) return tKey("settings.1s_5741f9");
+    if (totalSec < 60) return tKey("common.duration_sec", { sec: totalSec });
     const mins = Math.floor(totalSec / 60);
     const secs = totalSec % 60;
     if (mins < 60) {
-      return secs > 0 ? t(`${mins} 分 ${secs} 秒`, `${mins}m ${secs}s`) : t(`${mins} 分`, `${mins}m`);
+      return secs > 0 ? tKey("common.duration_min_sec", { min: mins, sec: secs }) : tKey("common.duration_min", { min: mins });
     }
     const hrs = Math.floor(mins / 60);
     const remMins = mins % 60;
-    return t(`${hrs} 小时 ${remMins} 分`, `${hrs}h ${remMins}m`);
+    return tKey("common.duration_hr_min", { hr: hrs, min: remMins });
   }
 
   function normalizeTab(rawHash) {
@@ -1388,20 +1346,10 @@
       if (lastSettingsLocaleTag !== fallbackLang) {
         lastSettingsLocaleTag = fallbackLang;
         dom.root.lang = fallbackLang;
-        document.querySelectorAll("[data-i18n-zh]").forEach((el) => {
-          const zhVal = el.getAttribute("data-i18n-zh");
-          const enVal = el.getAttribute("data-i18n-en");
-          el.textContent = isZh() ? zhVal : enVal;
-        });
-        document.querySelectorAll("[data-aria-zh]").forEach((el) => {
-          const zhVal = el.getAttribute("data-aria-zh");
-          const enVal = el.getAttribute("data-aria-en");
-          el.setAttribute("aria-label", isZh() ? zhVal : enVal);
-        });
       }
     }
-    document.title = t("Lumen 偏好设置", "Lumen Settings");
-    dom.sidebarHeading.textContent = t("偏好设置", "Preferences");
+    document.title = tKey("tray.lumen_settings_cf194e");
+    dom.sidebarHeading.textContent = tKey("settings.preferences_9dfd34");
     if (window.LumenSettingsAssist && typeof window.LumenSettingsAssist.updateLocale === "function") {
       window.LumenSettingsAssist.updateLocale();
     }
@@ -1412,25 +1360,25 @@
       dom.sidebarVersion.textContent = verWithBuild;
     }
     if (dom.aboutMeta) {
-      dom.aboutMeta.textContent = t(
-        `版本 ${verPlain} · Windows 原生搜索启动器 · MIT 许可证`,
-        `Version ${verPlain} · Native Windows Launcher · MIT License`
-      );
+      dom.aboutMeta.textContent = tKey("about.version_meta_win", { version: verPlain });
     }
 
+    const colophonParts = tKey("about.colophon_template", { brand: "\0" }).split("\0");
+    if (dom.aboutColophonPrefix) {
+      dom.aboutColophonPrefix.textContent = (colophonParts[0] || "").trim();
+    }
     if (dom.aboutColophonSuffix) {
-      dom.aboutColophonSuffix.hidden = !isZh();
+      const suffix = (colophonParts[1] || "").trim();
+      dom.aboutColophonSuffix.textContent = suffix;
+      dom.aboutColophonSuffix.hidden = !suffix;
     }
     if (dom.aboutColophon) {
-      dom.aboutColophon.setAttribute("aria-label", t("用爱和 Gemini 打造", "Built with love and Gemini"));
+      dom.aboutColophon.setAttribute("aria-label", tKey("settings.built_with_love_and_gemini_c13c2c"));
     }
 
-    dom.aiApikeyInput.placeholder = t("留空则保留已保存的密钥", "Leave blank to keep saved key");
-    dom.snippetTitleInput.placeholder = t("留空则取正文首行", "Optional; defaults to first line");
-    dom.snippetContentInput.placeholder = t(
-      "输入短语正文，点击上方变量按钮可插入动态占位符…",
-      "Enter snippet body. Click variable chips above to insert placeholders…"
-    );
+    dom.aiApikeyInput.placeholder = tKey("settings.leave_blank_to_keep_saved_7e43b6");
+    dom.snippetTitleInput.placeholder = tKey("snippets.optional_defaults_to_first_line_727a87");
+    dom.snippetContentInput.placeholder = tKey("settings.enter_snippet_body_click_variable_0da4d8");
   }
 
   function applyThemeAndLocale() {
@@ -1544,11 +1492,8 @@
     dom.hotkeyKeycaps.textContent = "";
     if (recordingHotkey) {
       dom.hotkeyKeycaps.classList.add("is-recording");
-      dom.hotkeyKeycaps.textContent = t(
-        "请按下快捷键，或双击 Ctrl / Alt / Shift、单按 Win（Esc 取消）",
-        "Press shortcut, double-tap Ctrl/Alt/Shift, or tap Win (Esc cancels)"
-      );
-      dom.hotkeyRecordBtn.textContent = t("取消录制", "Cancel");
+      dom.hotkeyKeycaps.textContent = tKey("keybindings.press_combo_global_win");
+      dom.hotkeyRecordBtn.textContent = tKey("common.cancel");
     } else {
       dom.hotkeyKeycaps.classList.remove("is-recording");
       const tokens = shortcutText.split("+").filter(Boolean);
@@ -1557,7 +1502,7 @@
         kbd.textContent = tok;
         dom.hotkeyKeycaps.appendChild(kbd);
       }
-      dom.hotkeyRecordBtn.textContent = t("录制…", "Record…");
+      dom.hotkeyRecordBtn.textContent = tKey("settings.record_c52d7a");
     }
 
     if (dom.hotkeyDoubleTapLabel) {
@@ -1593,7 +1538,7 @@
     const conflict = snapshot.hotkey_status && snapshot.hotkey_status.conflict;
     if (conflict) {
       dom.hotkeyConflictBanner.hidden = false;
-      dom.hotkeyConflictBanner.textContent = `${t("快捷键冲突：", "Shortcut conflict: ")}${conflict}`;
+      dom.hotkeyConflictBanner.textContent = `${tKey("settings.shortcut_conflict_aae8e1")}${conflict}`;
     } else {
       dom.hotkeyConflictBanner.hidden = true;
       dom.hotkeyConflictBanner.textContent = "";
@@ -1612,11 +1557,8 @@
     dom.clipboardHotkeyKeycaps.textContent = "";
     if (recordingClipboardHotkey) {
       dom.clipboardHotkeyKeycaps.classList.add("is-recording");
-      dom.clipboardHotkeyKeycaps.textContent = t(
-        "请按下组合键或功能键（Esc 取消）",
-        "Press a modifier combo or F-key (Esc cancels)"
-      );
-      dom.clipboardHotkeyRecordBtn.textContent = t("取消录制", "Cancel");
+      dom.clipboardHotkeyKeycaps.textContent = tKey("keybindings.press_combo_fkey_win");
+      dom.clipboardHotkeyRecordBtn.textContent = tKey("common.cancel");
     } else {
       dom.clipboardHotkeyKeycaps.classList.remove("is-recording");
       if (shortcutText) {
@@ -1629,14 +1571,14 @@
       } else {
         const unset = document.createElement("span");
         unset.className = "hotkey-unset-label";
-        unset.textContent = t("未设置", "Not set");
+        unset.textContent = tKey("common.not_set");
         dom.clipboardHotkeyKeycaps.appendChild(unset);
       }
-      dom.clipboardHotkeyRecordBtn.textContent = t("录制…", "Record…");
+      dom.clipboardHotkeyRecordBtn.textContent = tKey("settings.record_c52d7a");
     }
 
     if (dom.clipboardHotkeyClearBtn) {
-      dom.clipboardHotkeyClearBtn.textContent = t("清除", "Clear");
+      dom.clipboardHotkeyClearBtn.textContent = tKey("settings.clear_719ea3");
       dom.clipboardHotkeyClearBtn.disabled = !shortcutText && !(status && status.conflict);
     }
 
@@ -1644,7 +1586,7 @@
       const conflict = status && status.conflict;
       if (conflict) {
         dom.clipboardHotkeyConflictBanner.hidden = false;
-        dom.clipboardHotkeyConflictBanner.textContent = `${t("快捷键冲突：", "Shortcut conflict: ")}${conflict}`;
+        dom.clipboardHotkeyConflictBanner.textContent = `${tKey("settings.shortcut_conflict_aae8e1")}${conflict}`;
       } else {
         dom.clipboardHotkeyConflictBanner.hidden = true;
         dom.clipboardHotkeyConflictBanner.textContent = "";
@@ -1662,23 +1604,20 @@
     const labelWrap = document.createElement("div");
     labelWrap.className = "kb-row-label";
     const nameSpan = document.createElement("span");
-    nameSpan.textContent = KB ? KB.actionLabel(item.action_id, t) : item.action_id;
+    nameSpan.textContent = KB ? KB.actionLabel(item.action_id, tKey) : item.action_id;
     labelWrap.appendChild(nameSpan);
     if (item.is_customized) {
       const dot = document.createElement("span");
       dot.className = "kb-dot";
-      dot.title = t("已自定义", "Customized");
+      dot.title = tKey("keybindings.customized");
       labelWrap.appendChild(dot);
     }
     const extConflicts = snapshot.keybinding_external_conflicts || {};
     if (extConflicts[item.action_id]) {
       const extBadge = document.createElement("span");
       extBadge.className = "kb-ext-badge";
-      extBadge.textContent = t("外部占用", "In Use");
-      extBadge.title = t(
-        "已被 Windows 系统或其他运行中的软件注册为全局热键，在 Lumen 内按下可能被拦截，建议改键。",
-        "Registered globally by Windows or another running app and may be intercepted before reaching Lumen."
-      );
+      extBadge.textContent = tKey("keybindings.in_use");
+      extBadge.title = tKey("keybindings.in_use_tooltip");
       labelWrap.appendChild(extBadge);
     }
     row.appendChild(labelWrap);
@@ -1689,7 +1628,7 @@
     const caps = document.createElement("div");
     caps.className = "keycaps" + (isRecordingThis ? " is-recording" : "");
     if (isRecordingThis) {
-      caps.textContent = t("请按键… (Esc 取消)", "Press key… (Esc)");
+      caps.textContent = tKey("keybindings.press_key_esc");
     } else if (Array.isArray(item.current_keycaps) && item.current_keycaps.length > 0) {
       for (const tok of item.current_keycaps) {
         const kbd = document.createElement("kbd");
@@ -1699,8 +1638,8 @@
       if (item.action_id === "panel.toggle_floating_preview") {
         const hint = document.createElement("span");
         hint.className = "kb-space-hint";
-        hint.textContent = t("+ 浏览态 Space", "+ Space");
-        hint.title = t("在结果列表浏览态按空格同样可开关独立悬浮预览。", "Pressing Space while browsing results also toggles Floating Preview.");
+        hint.textContent = tKey("keybindings.plus_space");
+        hint.title = tKey("keybindings.space_floating_hint");
         caps.appendChild(hint);
       }
     } else if (item.action_id === "panel.toggle_floating_preview") {
@@ -1708,14 +1647,14 @@
       kbd.textContent = "Space";
       const browsePill = document.createElement("span");
       browsePill.className = "kb-browse-pill";
-      browsePill.textContent = t("浏览态", "Browse");
+      browsePill.textContent = tKey("keybindings.browse");
       caps.appendChild(kbd);
       caps.appendChild(browsePill);
-      caps.title = t("选中结果条目后按空格即可开关独立悬浮预览；点「录制」可额外绑定输入态直接快捷键。", "Select a result row and press Space to toggle Floating Preview. Click Record to add a direct shortcut.");
+      caps.title = tKey("keybindings.space_floating_record_hint");
     } else {
       const unbound = document.createElement("span");
       unbound.className = "kb-unbound";
-      unbound.textContent = t("未设置", "Unbound");
+      unbound.textContent = tKey("keybindings.unbound");
       caps.appendChild(unbound);
     }
     controls.appendChild(caps);
@@ -1723,7 +1662,7 @@
     const recBtn = document.createElement("button");
     recBtn.type = "button";
     recBtn.className = "btn btn-secondary btn-sm";
-    recBtn.textContent = isRecordingThis ? t("取消", "Cancel") : t("录制", "Record");
+    recBtn.textContent = isRecordingThis ? tKey("common.cancel") : tKey("keybindings.record");
     recBtn.addEventListener("click", () => {
       if (recordingPanelActionId === item.action_id) {
         stopPanelKeybindingRecording(true);
@@ -1737,7 +1676,7 @@
       const clearBtn = document.createElement("button");
       clearBtn.type = "button";
       clearBtn.className = "btn btn-secondary btn-sm";
-      clearBtn.textContent = t("清除", "Clear");
+      clearBtn.textContent = tKey("settings.clear_719ea3");
       clearBtn.addEventListener("click", () => {
         stopPanelKeybindingRecording(true);
         postToHost({ type: "set_keybinding", action_id: item.action_id, chord: null, conflict_mode: "reject" });
@@ -1749,7 +1688,7 @@
       const resetBtn = document.createElement("button");
       resetBtn.type = "button";
       resetBtn.className = "btn btn-secondary btn-sm";
-      resetBtn.textContent = t("复位", "Reset");
+      resetBtn.textContent = tKey("common.reset");
       resetBtn.addEventListener("click", () => {
         stopPanelKeybindingRecording(true);
         postToHost({ type: "reset_keybinding", action_id: item.action_id });
@@ -1776,23 +1715,17 @@
     if (dom.panelKeybindingsSummaryMeta) {
       dom.panelKeybindingsSummaryMeta.classList.toggle("is-customized", customCount > 0 || extConflictCount > 0);
       const conflictPrefix = extConflictCount > 0
-        ? t(`${extConflictCount} 项外部冲突 · `, `${extConflictCount} OS conflict · `)
+        ? tKey("keybindings.os_conflict_prefix", { count: extConflictCount })
         : "";
       dom.panelKeybindingsSummaryMeta.textContent = customCount > 0
-        ? conflictPrefix + t(`已自定义 ${customCount} 项`, `${customCount} customized`)
-        : conflictPrefix + t(`预览、菜单、复制路径等 ${entries.length} 项`, `${entries.length} actions (preview, menu, copy…)`);
+        ? conflictPrefix + tKey("keybindings.customized_count", { count: customCount })
+        : conflictPrefix + tKey("keybindings.actions_summary", { count: entries.length });
     }
     if (dom.keybindingsExternalStatus) {
       dom.keybindingsExternalStatus.classList.toggle("is-warn", extConflictCount > 0);
       dom.keybindingsExternalStatus.textContent = extConflictCount > 0
-        ? t(
-            `检测到 ${extConflictCount} 项快捷键已被系统或其他软件注册为全局热键（已标注），建议改键。`,
-            `Detected ${extConflictCount} shortcut(s) currently registered globally by Windows or another app (marked below).`
-          )
-        : t(
-            "已检测：当前面板快捷键与系统及标准全局热键 0 冲突（面板快捷键仅在 Lumen 聚焦时生效，不干扰其他软件）。",
-            "Checked: 0 conflicts with Windows or standard global hotkeys (panel shortcuts apply only while Lumen is focused)."
-          );
+        ? tKey("keybindings.os_conflict_notice", { count: extConflictCount })
+        : tKey("keybindings.zero_conflicts_notice");
     }
     if (dom.keybindingsResetAllBtn) {
       dom.keybindingsResetAllBtn.disabled = customCount === 0;
@@ -1803,13 +1736,10 @@
       if (conflict && conflict.target_action_id && conflict.existing_action_id) {
         dom.keybindingConflictBanner.hidden = false;
         dom.keybindingConflictBanner.textContent = "";
-        const existingName = KB.actionLabel(conflict.existing_action_id, t);
+        const existingName = KB.actionLabel(conflict.existing_action_id, tKey);
         const msg = document.createElement("div");
         msg.className = "kb-conflict-text";
-        msg.textContent = t(
-          `${conflict.candidate_label} 已被「${existingName}」占用。`,
-          `${conflict.candidate_label} is already assigned to “${existingName}”.`
-        );
+        msg.textContent = tKey("keybindings.conflict_assigned_to", { shortcut: conflict.candidate_label, action: existingName });
         dom.keybindingConflictBanner.appendChild(msg);
 
         const actions = document.createElement("div");
@@ -1818,7 +1748,7 @@
           const swapBtn = document.createElement("button");
           swapBtn.type = "button";
           swapBtn.className = "btn btn-primary btn-sm";
-          swapBtn.textContent = t("一键互换", "Swap");
+          swapBtn.textContent = tKey("keybindings.swap");
           swapBtn.addEventListener("click", () => {
             postToHost({
               type: "set_keybinding",
@@ -1832,7 +1762,7 @@
         const replaceBtn = document.createElement("button");
         replaceBtn.type = "button";
         replaceBtn.className = "btn btn-secondary btn-sm";
-        replaceBtn.textContent = t("覆盖（对方置空）", "Replace (Unbind Other)");
+        replaceBtn.textContent = tKey("keybindings.replace_unbind");
         replaceBtn.addEventListener("click", () => {
           postToHost({
             type: "set_keybinding",
@@ -1846,7 +1776,7 @@
         const cancelBtn = document.createElement("button");
         cancelBtn.type = "button";
         cancelBtn.className = "btn btn-secondary btn-sm";
-        cancelBtn.textContent = t("取消", "Cancel");
+        cancelBtn.textContent = tKey("common.cancel");
         cancelBtn.addEventListener("click", () => {
           postToHost({ type: "dismiss_keybinding_conflict" });
         });
@@ -1867,7 +1797,7 @@
       groupEl.className = "kb-group";
       const titleEl = document.createElement("div");
       titleEl.className = "kb-group-title";
-      titleEl.textContent = KB.categoryLabel(cat, t);
+      titleEl.textContent = KB.categoryLabel(cat, tKey);
       groupEl.appendChild(titleEl);
 
       const well = document.createElement("div");
@@ -1884,7 +1814,7 @@
       const quickCustom = quickItems.filter((item) => item.is_customized).length;
       if (dom.panelQuickKeybindingsMeta) {
         dom.panelQuickKeybindingsMeta.textContent = quickCustom > 0
-          ? t(`已自定义 ${quickCustom}`, `${quickCustom} customized`)
+          ? tKey("keybindings.customized_count", { count: quickCustom })
           : "";
       }
       dom.panelQuickKeybindingsList.textContent = "";
@@ -1894,28 +1824,19 @@
     }
 
     if (dom.fileActionHelpNote) {
-      const altKey = kbRegistry.label("panel.alternate_action") || t("备选快捷键", "the alternate shortcut");
-      dom.fileActionHelpNote.textContent = t(
-        `按 Enter 执行默认动作，${altKey} 互换另一项；文件夹与应用始终直接打开。`,
-        `Enter runs the default action and ${altKey} swaps to the other. Folders and apps always open directly.`
-      );
+      const altKey = kbRegistry.label("panel.alternate_action") || tKey("keybindings.alternate_shortcut_noun");
+      dom.fileActionHelpNote.textContent = tKey("keybindings.enter_alt_swap_desc", { key: altKey });
     }
 
     if (dom.aboutKeybindingsSummary) {
       dom.aboutKeybindingsSummary.textContent = customCount > 0
-        ? t(
-            `已自定义 ${customCount} 项面板快捷键，所有面板内操作快捷键均可在「通用 → 启动与快捷键」中录制与互换。`,
-            `${customCount} panel shortcut(s) customized. Manage or swap all shortcuts in General → Startup & Shortcut.`
-          )
-        : t(
-            "所有面板内操作快捷键（预览、动作菜单、复制路径、管理员运行等）均可在「通用 → 启动与快捷键」中自由录制与互换。",
-            "All in-panel shortcuts (preview, action menu, copy path, run as admin, etc.) can be customized or swapped in General → Startup & Shortcut."
-          );
+        ? tKey("keybindings.panel_customized_desc", { count: customCount })
+        : tKey("keybindings.all_panel_shortcuts_desc");
     }
   }
 
   function formatTimestamp(rawTs) {
-    if (!rawTs) return t("内置基准汇率", "Built-in baseline rates");
+    if (!rawTs) return tKey("settings.built_in_baseline_rates_02e7e9");
     const ms = rawTs > 1e12 ? rawTs : rawTs * 1000;
     try {
       const dateLocale = (dom.root && dom.root.lang) || (isZh() ? "zh-CN" : "en-US");
@@ -1967,10 +1888,7 @@
       const migrationPending = Boolean(snapshot.clipboard_migration_pending);
       dom.clipboardMigrationBanner.hidden = !migrationPending;
       if (migrationPending && dom.clipboardMigrationText) {
-        dom.clipboardMigrationText.textContent = t(
-          "出于隐私保护，剪贴板历史已改为默认关闭并暂停新记录；您此前的历史记录已完整保留。",
-          "For privacy, clipboard history is now off by default and new capture is paused. Your existing history was preserved."
-        );
+        dom.clipboardMigrationText.textContent = tKey("clipboard.off_by_default_desc");
       }
     }
 
@@ -1982,10 +1900,7 @@
 
     const clipItems = Array.isArray(snapshot.clipboard_items) ? snapshot.clipboard_items : [];
     if (!confirmClearClipboard) refreshCleanupCount();
-    dom.clipboardItemsSummary.textContent = `${t(
-      "查看最近剪贴板记录",
-      "Inspect Recent Clipboard Entries"
-    )} (${clipItems.length})`;
+    dom.clipboardItemsSummary.textContent = `${tKey("settings.inspect_recent_clipboard_entries_f82d04")} (${clipItems.length})`;
 
     dom.clipboardClearBtn.hidden = confirmClearClipboard;
     if (dom.clipAge) dom.clipAge.disabled = confirmClearClipboard;
@@ -1997,7 +1912,7 @@
     if (clipItems.length === 0) {
       const empty = document.createElement("div");
       empty.className = "empty-note";
-      empty.textContent = t("暂无剪贴板记录。", "No clipboard history yet.");
+      empty.textContent = tKey("settings.no_clipboard_history_yet_da472e");
       dom.clipboardItemsList.appendChild(empty);
     } else {
       for (const item of clipItems.slice(0, 30)) {
@@ -2017,7 +1932,7 @@
           const thumb = document.createElement("img");
           thumb.className = "clip-item-thumb";
           thumb.src = imageUri;
-          thumb.alt = t("剪贴板图片预览", "Clipboard image thumbnail");
+          thumb.alt = tKey("settings.clipboard_image_thumbnail_2dff8b");
           row.appendChild(thumb);
         }
 
@@ -2029,12 +1944,12 @@
         if (isFiles) {
           const filesBadge = document.createElement("span");
           filesBadge.className = "badge";
-          filesBadge.textContent = t("文件", "FILES");
+          filesBadge.textContent = tKey("settings.files_9fb4f1");
           top.appendChild(filesBadge);
         } else if (hasImageThumb || kindLower === "image") {
           const imgBadge = document.createElement("span");
           imgBadge.className = "badge";
-          imgBadge.textContent = t("图片", "IMAGE");
+          imgBadge.textContent = tKey("settings.image_e1003c");
           top.appendChild(imgBadge);
         }
 
@@ -2044,12 +1959,9 @@
           const firstPath = paths[0] || String(item.file_path || "").trim();
           const firstName = firstPath ? firstPath.split(/[\\/]/).filter(Boolean).pop() || firstPath : "";
           if (paths.length > 1 && firstName) {
-            title.textContent = t(
-              `${firstName} 等 ${paths.length} 个文件`,
-              `${firstName} (+${paths.length - 1} files)`
-            );
+            title.textContent = tKey("index.files_summary_more", { first: firstName, rest: paths.length - 1 });
           } else {
-            title.textContent = item.preview || firstName || item.file_path || t("文件", "Files");
+            title.textContent = item.preview || firstName || item.file_path || tKey("settings.files_6ce6c5");
           }
         } else {
           title.textContent = item.preview || item.text || item.file_path || item.kind;
@@ -2058,7 +1970,7 @@
         if (item.pinned) {
           const pin = document.createElement("span");
           pin.className = "badge badge-accent";
-          pin.textContent = t("已置顶", "Pinned");
+          pin.textContent = tKey("apps.pinned_badge");
           top.appendChild(pin);
         }
         main.appendChild(top);
@@ -2089,7 +2001,7 @@
         const pinBtn = document.createElement("button");
         pinBtn.type = "button";
         pinBtn.className = "btn btn-secondary btn-sm";
-        pinBtn.textContent = item.pinned ? t("取消置顶", "Unpin") : t("置顶", "Pin");
+        pinBtn.textContent = item.pinned ? tKey("agent.unpin") : tKey("agent.pin");
         pinBtn.addEventListener("click", () => {
           postToHost({
             type: "clipboard_action",
@@ -2102,7 +2014,7 @@
         delBtn.type = "button";
         const isConfirming = pendingItemDeleteId === item.id;
         delBtn.className = isConfirming ? "btn btn-danger btn-sm" : "btn btn-secondary btn-sm";
-        delBtn.textContent = isConfirming ? t("确认删除", "Confirm Delete") : t("删除", "Delete");
+        delBtn.textContent = isConfirming ? tKey("common.confirm_delete") : tKey("clipboard.delete_f6fdbe");
         delBtn.addEventListener("click", () => {
           if (snapshot.skip_clip_delete_confirmation || pendingItemDeleteId === item.id) {
             pendingItemDeleteId = null;
@@ -2125,7 +2037,7 @@
     const formattedTime = formatTimestamp(snapshot.currency_updated_at);
     dom.currencyUpdatedLabel.textContent = window.LumenI18n
       ? window.LumenI18n.tKey("currency.last_updated", { time: formattedTime })
-      : t(`最近更新：${formattedTime}`, `Last updated: ${formattedTime}`);
+      : tKey("currency.last_updated", { time: formattedTime });
   }
 
   function isFileIndexingEnabled() {
@@ -2138,12 +2050,8 @@
     return true;
   }
 
-  function tKeyWithFallback(key, zhFallback, enFallback) {
-    if (window.LumenI18n && typeof window.LumenI18n.tKey === "function") {
-      const val = window.LumenI18n.tKey(key);
-      if (val && val !== key) return val;
-    }
-    return t(zhFallback, enFallback);
+  function tKeyWithFallback(key) {
+    return tKey(key);
   }
 
   function renderSidebarStatusDot() {
@@ -2202,46 +2110,46 @@
     const summaryText = !fileIndexingEnabled
       ? tKeyWithFallback("status.file_indexing_off", "文件索引已关闭", "File indexing off")
       : isPaused
-        ? t("索引已暂停", "Indexing paused")
+        ? tKey("settings.indexing_paused_aedd69")
         : idx.indexing
-          ? t("正在建立索引…", "Indexing in progress…")
+          ? tKey("settings.indexing_in_progress_447744")
           : idx.ready
-            ? t("索引已就绪", "Index ready")
-            : t("索引准备中", "Preparing index");
+            ? tKey("ui.index_ready_5207f2")
+            : tKey("settings.preparing_index_e23764");
 
     dom.indexStatusDot.className = dotClass ? "status-dot " + dotClass : "status-dot";
     dom.indexStatusSummary.textContent = summaryText;
     dom.indexTotalPill.textContent = !fileIndexingEnabled
       ? tKeyWithFallback("status.file_indexing_off", "文件索引已关闭", "File indexing off")
-      : t(`${idx.total_items || 0} 项`, `${idx.total_items || 0} items`);
+      : tKey("index.items_count", { count: idx.total_items || 0 });
 
     if (dom.indexReindexBtn) {
       dom.indexReindexBtn.disabled = Boolean(!fileIndexingEnabled || idx.indexing || scopeApplyPending);
       if (scopeApplyPending) {
         dom.indexReindexBtn.className = "btn btn-secondary";
-        dom.indexReindexBtn.textContent = t("正在应用范围…", "Applying Scope…");
+        dom.indexReindexBtn.textContent = tKey("index.applying_scope");
       } else if (idx.indexing) {
         dom.indexReindexBtn.className = "btn btn-secondary";
-        dom.indexReindexBtn.textContent = t("正在重建索引…", "Reindexing…");
+        dom.indexReindexBtn.textContent = tKey("settings.reindexing_6d4416");
       } else if (scopeDirty) {
         dom.indexReindexBtn.className = "btn btn-primary";
-        dom.indexReindexBtn.textContent = t("应用范围并重建索引", "Apply Scope & Reindex");
+        dom.indexReindexBtn.textContent = tKey("index.apply_scope_reindex");
       } else {
         dom.indexReindexBtn.className = "btn btn-secondary";
-        dom.indexReindexBtn.textContent = t("立即重建索引", "Reindex Now");
+        dom.indexReindexBtn.textContent = tKey("tray.reindex");
       }
     }
     if (dom.scopeApplyBtn) {
       dom.scopeApplyBtn.disabled = Boolean(!fileIndexingEnabled || idx.indexing || scopeApplyPending);
       dom.scopeApplyBtn.textContent = scopeApplyPending
-        ? t("正在应用…", "Applying…")
-        : t("应用范围", "Apply Scope");
+        ? tKey("common.applying")
+        : tKey("settings.apply_scope_fc7e6f");
     }
     if (dom.aboutReindexBtn) {
       dom.aboutReindexBtn.disabled = Boolean(!fileIndexingEnabled || idx.indexing);
       dom.aboutReindexBtn.textContent = idx.indexing
-        ? t("正在重建索引…", "Reindexing…")
-        : t("立即重建索引", "Reindex Now");
+        ? tKey("settings.reindexing_6d4416")
+        : tKey("tray.reindex");
     }
 
     if (fileIndexingEnabled && idx.message) {
@@ -2258,22 +2166,22 @@
       const backendLabel =
         (semCov && semCov.backend_label) ||
         (String(snapshot.embedding_backend || "gemma").toLowerCase() === "local_openai"
-          ? t("本地 OpenAI 向量", "Local OpenAI")
+          ? tKey("settings.local_openai_73063e")
           : "Gemma 2");
       const semChunks = semCov ? Number(semCov.embedded_chunks) || 0 : Number(g.semantic_chunks) || 0;
       let semCls = "badge badge-btn";
       let semText = "";
       if (semCov && semCov.error) {
         semCls += " badge-err";
-        semText = t(`语义异常 · ${backendLabel}`, `Semantic Error · ${backendLabel}`);
+        semText = tKey("index.semantic_error_backend", { backend: backendLabel });
       } else if (semCov && semCov.running) {
         semCls += " badge-warn";
-        semText = t(`语义索引中 · ${backendLabel}`, `Semantic Indexing · ${backendLabel}`);
+        semText = tKey("index.semantic_indexing_backend", { backend: backendLabel });
       } else if (snapshot.gemma_semantic_enabled || semChunks > 0) {
         semCls += " badge-ok";
         semText = `${backendLabel} · ${semChunks}`;
       } else {
-        semText = t("语义引擎未启用 →", "Semantic Off →");
+        semText = tKey("settings.semantic_off_240aed");
       }
       dom.indexSemanticBadge.className = semCls;
       dom.indexSemanticBadge.textContent = semText;
@@ -2281,11 +2189,11 @@
 
     const formatScanPhaseLabel = (rawPhase) => {
       const norm = String(rawPhase || "").trim().toLowerCase();
-      if (norm === "preparing") return t("准备中", "Preparing");
-      if (norm === "scanning" || norm === "scan") return t("扫描目录", "Scanning");
-      if (norm === "finalizing") return t("写入索引", "Finalizing");
-      if (norm === "done") return t("已完成", "Done");
-      return rawPhase ? String(rawPhase) : t("扫描目录", "Scanning");
+      if (norm === "preparing") return tKey("settings.preparing_96a9b7");
+      if (norm === "scanning" || norm === "scan") return tKey("window.scanning_e230f6");
+      if (norm === "finalizing") return tKey("settings.finalizing_d42837");
+      if (norm === "done") return tKey("common.done");
+      return rawPhase ? String(rawPhase) : tKey("window.scanning_e230f6");
     };
     const sp = idx.scan_progress || null;
     const spPhaseNorm = sp ? String(sp.phase || "").trim().toLowerCase() : "";
@@ -2358,15 +2266,15 @@
           const total = sp && typeof sp.total === "number" && Number.isFinite(sp.total) && sp.total > 0 ? sp.total : null;
           if (dom.pipelineScanLabel) {
             dom.pipelineScanLabel.textContent = sp
-              ? t(`文件扫描（${formatScanPhaseLabel(sp.phase)}）`, `File Scan (${formatScanPhaseLabel(sp.phase)})`)
-              : t("文件扫描（准备中）", "File Scan (Preparing)");
+              ? tKey("index.file_scan_phase", { phase: formatScanPhaseLabel(sp.phase) })
+              : tKey("settings.file_scan_preparing_91ed3f");
           }
           const parts = [
             total !== null
               ? `${processed} / ${total}`
               : processed > 0
-                ? t(`已扫描 ${processed} 项`, `${processed} scanned`)
-                : t("正在扫描…", "Scanning…"),
+                ? tKey("index.scanned_count", { count: processed })
+                : tKey("settings.scanning_36c4a0"),
           ];
           if (total !== null) {
             const pct = Math.max(0, Math.min(100, Math.round((processed / total) * 100)));
@@ -2376,7 +2284,7 @@
             dom.pipelineScanBar.removeAttribute("value");
           }
           if (sp && typeof sp.eta_ms === "number" && Number.isFinite(sp.eta_ms)) {
-            parts.push(t(`预计剩余 ${formatDurationMs(sp.eta_ms)}`, `ETA ${formatDurationMs(sp.eta_ms)}`));
+            parts.push(tKey("index.eta", { duration: formatDurationMs(sp.eta_ms) }));
           }
           dom.pipelineScanText.textContent = parts.join(" · ");
         }
@@ -2384,8 +2292,8 @@
 
       if (dom.indexPauseResumeBtn) {
         dom.indexPauseResumeBtn.textContent = isPaused
-          ? t("继续索引", "Resume Indexing")
-          : t("暂停索引", "Pause Indexing");
+          ? tKey("settings.resume_indexing_83138d")
+          : tKey("settings.pause_indexing_071cac");
       }
 
       if (dom.pipelineContentRow) {
@@ -2396,10 +2304,10 @@
           const pct = total > 0 ? Math.max(0, Math.min(100, Math.round((checked / total) * 100))) : 0;
           dom.pipelineContentBar.value = pct;
           const parts = [`${checked} / ${total}`];
-          if (contentCov.paused) parts.push(t("已暂停", "Paused"));
+          if (contentCov.paused) parts.push(tKey("settings.paused_c7dfb6"));
           else if (contentCov.running) parts.push(`${pct}%`);
           if (contentCov.failed > 0) {
-            parts.push(t(`失败 ${contentCov.failed}`, `${contentCov.failed} failed`));
+            parts.push(tKey("index.failed_count", { count: contentCov.failed }));
           }
           dom.pipelineContentText.textContent = parts.join(" · ");
           if (contentCov.error) {
@@ -2420,12 +2328,12 @@
           const pct = limit > 0 ? Math.max(0, Math.min(100, Math.round((embedded / limit) * 100))) : 0;
           dom.pipelineSemanticBar.value = pct;
           dom.pipelineSemanticLabel.textContent = semCov.backend_label
-            ? `${t("语义向量", "Semantic Vectors")} (${semCov.backend_label})`
-            : t("语义向量", "Semantic Vectors");
+            ? `${tKey("settings.semantic_vectors_c259fb")} (${semCov.backend_label})`
+            : tKey("settings.semantic_vectors_c259fb");
           const parts = [limit > 0 ? `${embedded} / ${limit}` : String(embedded)];
-          if (semCov.paused) parts.push(t("已暂停", "Paused"));
-          else if (semCov.limited) parts.push(t("已达上限", "Limit reached"));
-          else if (semCov.running) parts.push(t("运行中", "Running"));
+          if (semCov.paused) parts.push(tKey("settings.paused_c7dfb6"));
+          else if (semCov.limited) parts.push(tKey("settings.limit_reached_068bb7"));
+          else if (semCov.running) parts.push(tKey("settings.running_73989d"));
           dom.pipelineSemanticText.textContent = parts.join(" · ");
           if (semCov.error) {
             dom.pipelineSemanticErr.hidden = false;
@@ -2443,9 +2351,9 @@
           const vecs = Number(imgCov.vectors) || 0;
           const vLimit = Number(imgCov.vector_limit) || 0;
           const parts = [vLimit > 0 ? `${vecs} / ${vLimit}` : String(vecs)];
-          if (imgCov.limited) parts.push(t("已达上限", "Limit reached"));
-          else if (imgCov.running) parts.push(t("运行中", "Running"));
-          else if (imgCov.pending) parts.push(t("等待中", "Pending"));
+          if (imgCov.limited) parts.push(tKey("settings.limit_reached_068bb7"));
+          else if (imgCov.running) parts.push(tKey("settings.running_73989d"));
+          else if (imgCov.pending) parts.push(tKey("settings.pending_96f608"));
           dom.pipelineImageText.textContent = parts.join(" · ");
         }
       }
@@ -2484,7 +2392,7 @@
         : Number((snapshot.gemma_status && snapshot.gemma_status.image_vectors) || 0);
       if (imgCount > 0 || (imgCov && imgCov.vector_limit > 0)) {
         dom.aboutImagesSub.hidden = false;
-        dom.aboutImagesSub.textContent = t(`图像向量 ${imgCount}`, `${imgCount} image vectors`);
+        dom.aboutImagesSub.textContent = tKey("index.image_vectors_count", { count: imgCount });
       } else {
         dom.aboutImagesSub.hidden = true;
         dom.aboutImagesSub.textContent = "";
@@ -2514,19 +2422,19 @@
     if (dom.aboutWatcherPill) {
       const ws = String(idx.watcher_state || "idle").toLowerCase();
       let wCls = "badge";
-      let wText = t("空闲", "Idle");
+      let wText = tKey("settings.idle_cc1ebd");
       if (ws === "watching") {
         wCls = "badge badge-ok";
-        wText = t("监听中", "Watching");
+        wText = tKey("settings.watching_96d9e0");
       } else if (ws === "scanning") {
         wCls = "badge badge-warn";
-        wText = t("扫描中", "Scanning");
+        wText = tKey("window.scanning_e230f6");
       } else if (ws === "paused") {
         wCls = "badge badge-warn";
-        wText = t("已暂停", "Paused");
+        wText = tKey("settings.paused_c7dfb6");
       } else if (ws === "failed" || ws === "error") {
         wCls = "badge badge-err";
-        wText = t("监听异常", "Failed");
+        wText = tKey("settings.failed_09fef5");
       }
       dom.aboutWatcherPill.className = wCls;
       dom.aboutWatcherPill.textContent = wText;
@@ -2548,13 +2456,13 @@
     if (dom.aboutScanProgressWrap) {
       if (showScan) {
         dom.aboutScanProgressWrap.hidden = false;
-        const phaseLabel = sp ? formatScanPhaseLabel(sp.phase) : t("准备中", "Preparing");
-        dom.aboutScanPhase.textContent = t(`正在扫描：${phaseLabel}`, `Scanning: ${phaseLabel}`);
+        const phaseLabel = sp ? formatScanPhaseLabel(sp.phase) : tKey("settings.preparing_96a9b7");
+        dom.aboutScanPhase.textContent = tKey("index.scanning_phase", { phase: phaseLabel });
         const processed = sp ? Number(sp.processed) || 0 : 0;
         const total = sp && typeof sp.total === "number" && Number.isFinite(sp.total) && sp.total > 0 ? sp.total : null;
-        const metaParts = [total !== null ? `${processed} / ${total}` : t(`已处理 ${processed}`, `${processed} processed`)];
+        const metaParts = [total !== null ? `${processed} / ${total}` : tKey("index.processed_count", { count: processed })];
         if (sp && typeof sp.eta_ms === "number" && Number.isFinite(sp.eta_ms)) {
-          metaParts.push(t(`预计剩余 ${formatDurationMs(sp.eta_ms)}`, `ETA ${formatDurationMs(sp.eta_ms)}`));
+          metaParts.push(tKey("index.eta", { duration: formatDurationMs(sp.eta_ms) }));
         }
         dom.aboutScanMeta.textContent = metaParts.join(" · ");
         if (total !== null) {
@@ -2594,7 +2502,7 @@
       const removeBtn = document.createElement("button");
       removeBtn.type = "button";
       removeBtn.className = "btn btn-secondary btn-sm";
-      removeBtn.textContent = t("移除", "Remove");
+      removeBtn.textContent = tKey("ui.remove_e96390");
       removeBtn.addEventListener("click", () => {
         scopeDraft[groupKey] = scopeDraft[groupKey].filter((item) => item !== p);
         scopeDirty = true;
@@ -2693,7 +2601,7 @@
         (scopeDraft.filename_deny_folders || []).length;
       dom.scopeFilenameFilterBadge.hidden = fnRuleCount === 0;
       dom.scopeFilenameFilterBadge.textContent =
-        fnRuleCount > 0 ? t(`已配置 ${fnRuleCount} 项`, `${fnRuleCount} active`) : "";
+        fnRuleCount > 0 ? tKey("index.active_rules_count", { count: fnRuleCount }) : "";
     }
 
     const ocr = snapshot.ocr_status || {};
@@ -2710,8 +2618,8 @@
       const fallback = document.createElement("span");
       fallback.className = "empty-note";
       fallback.textContent = ocr.available
-        ? t("系统 OCR 可用，暂未列出语言包。", "System OCR available; no languages reported.")
-        : t("未检测到 Windows OCR 语言包（可在系统语言设置中添加）。", "No Windows OCR language packs detected (add in Windows Language settings).");
+        ? tKey("settings.system_ocr_available_no_languages_514439")
+        : tKey("settings.no_windows_ocr_language_packs_6653f2");
       dom.ocrLanguagesList.appendChild(fallback);
     }
 
@@ -2719,7 +2627,7 @@
       dom.scopeRootsList,
       scopeDraft.roots,
       "roots",
-      t("尚未添加索引目录，将使用默认用户主目录。", "No scan roots added; default user locations will be used.")
+      tKey("settings.no_scan_roots_added_default_121f42")
     );
 
     if (dom.scopeLocalDrivesWrap && dom.scopeLocalDrivesList) {
@@ -2774,10 +2682,7 @@
           const note = document.createElement("div");
           note.className = "empty-note";
           note.style.flexBasis = "100%";
-          note.textContent = t(
-            `已检测为外置固定盘（${names}）：请前往下方「外置卷」卡片单独建立索引。`,
-            `Detected as external fixed drive(s) (${names}): index from the External Volumes section below.`
-          );
+          note.textContent = tKey("index.external_fixed_drives_detected", { names });
           dom.scopeLocalDrivesList.appendChild(note);
         }
       } else {
@@ -2789,7 +2694,7 @@
       dom.scopeContentList,
       scopeDraft.content_roots,
       "content_roots",
-      t("尚未选择内容索引目录。", "No content folders selected.")
+      tKey("settings.no_content_folders_selected_796d7b")
     );
 
     if (dom.scopePreviewWrap) {
@@ -2798,13 +2703,13 @@
       if (hasContentRoots && preview) {
         dom.scopePreviewWrap.hidden = false;
         const total = Number(preview.total_files) || 0;
-        dom.scopePreviewTotal.textContent = t(`共 ${total} 个文件`, `${total} files`);
+        dom.scopePreviewTotal.textContent = tKey("index.files_count", { count: total });
         dom.scopePreviewSummary.textContent =
           `PDF ${Number(preview.pdf) || 0} · ` +
           `Office ${Number(preview.docx) || 0} · ` +
-          `${t("文本", "Text")} ${Number(preview.text) || 0} · ` +
-          `${t("图片", "Images")} ${Number(preview.images) || 0} · ` +
-          `${t("代码", "Code")} ${Number(preview.code) || 0}`;
+          `${tKey("clipboard.text_c3328c")} ${Number(preview.text) || 0} · ` +
+          `${tKey("settings.images_09e871")} ${Number(preview.images) || 0} · ` +
+          `${tKey("settings.code_adac69")} ${Number(preview.code) || 0}`;
 
         const subfolders = Array.isArray(preview.top_subfolders) ? preview.top_subfolders : [];
         const deniedSet = new Set((scopeDraft.deny_folders || []).map((f) => String(f).trim().toLowerCase()));
@@ -2849,13 +2754,13 @@
       dom.scopeAllowList,
       scopeDraft.allow,
       "allow",
-      t("留空则索引用户主目录与系统默认可访问位置。", "Leave empty to scan default user locations.")
+      tKey("settings.leave_empty_to_scan_default_0e3b89")
     );
     renderScopeFolderList(
       dom.scopeDenyList,
       scopeDraft.deny,
       "deny",
-      t("尚未添加手动排除目录。", "No excluded folders added.")
+      tKey("settings.no_excluded_folders_added_3fe33e")
     );
 
     dom.scopeDirtyPill.hidden = !scopeDirty;
@@ -2867,7 +2772,7 @@
     if (vols.length === 0) {
       const empty = document.createElement("div");
       empty.className = "empty-note";
-      empty.textContent = t("未检测到可索引的外置卷或网络共享。", "No external or network volumes detected.");
+      empty.textContent = tKey("settings.no_external_or_network_volumes_07dd39");
       dom.externalVolumesList.appendChild(empty);
     } else {
       for (const vol of vols) {
@@ -2893,18 +2798,18 @@
 
         const mountBadge = document.createElement("span");
         mountBadge.className = "badge " + (vol.available ? "badge-ok" : "badge-warn");
-        mountBadge.textContent = vol.available ? t("已挂载", "Mounted") : t("未挂载", "Offline");
+        mountBadge.textContent = vol.available ? tKey("settings.mounted_44042a") : tKey("settings.offline_e01fa7");
         top.appendChild(mountBadge);
 
         const idxBadge = document.createElement("span");
         idxBadge.className = "badge " + (vol.indexed ? "badge-accent" : "");
-        idxBadge.textContent = vol.indexed ? t("已索引", "Indexed") : t("未索引", "Not Indexed");
+        idxBadge.textContent = vol.indexed ? tKey("settings.indexed_ec8be4") : tKey("settings.not_indexed_abb400");
         top.appendChild(idxBadge);
 
         if (vol.needs_refresh) {
           const refBadge = document.createElement("span");
           refBadge.className = "badge badge-warn";
-          refBadge.textContent = t("待刷新", "Needs Refresh");
+          refBadge.textContent = tKey("settings.needs_refresh_868dc3");
           top.appendChild(refBadge);
         }
 
@@ -2921,7 +2826,7 @@
         indexBtn.type = "button";
         indexBtn.className = "btn btn-secondary btn-sm";
         indexBtn.disabled = !vol.available;
-        indexBtn.textContent = vol.indexed ? t("刷新索引", "Reindex") : t("建立索引", "Index");
+        indexBtn.textContent = vol.indexed ? tKey("settings.reindex_247a3d") : tKey("settings.index_c2df9b");
         indexBtn.addEventListener("click", () => {
           postToHost({ type: "volume_action", action: "index", path: vol.path });
         });
@@ -2931,7 +2836,7 @@
           const forgetBtn = document.createElement("button");
           forgetBtn.type = "button";
           forgetBtn.className = "btn btn-danger btn-sm";
-          forgetBtn.textContent = t("忘记", "Forget");
+          forgetBtn.textContent = tKey("settings.forget_03d5d8");
           forgetBtn.addEventListener("click", () => {
             postToHost({ type: "volume_action", action: "forget", path: vol.path });
           });
@@ -2964,7 +2869,7 @@
     if (mftVols.length === 0) {
       const empty = document.createElement("div");
       empty.className = "empty-note";
-      empty.textContent = t("未检测到固定 NTFS 驱动器。", "No fixed NTFS drives detected.");
+      empty.textContent = tKey("settings.no_fixed_ntfs_drives_detected_7c520d");
       dom.mftVolumesList.appendChild(empty);
     } else {
       for (const vol of mftVols) {
@@ -2992,19 +2897,16 @@
         const accessBadge = document.createElement("span");
         if (vol.mft_accessible) {
           accessBadge.className = "badge badge-ok";
-          accessBadge.textContent = t("MFT 可用 (免 UAC)", "MFT Ready (No UAC)");
+          accessBadge.textContent = tKey("settings.mft.ready_no_uac");
         } else if (vol.usn_journal_readable) {
           accessBadge.className = "badge badge-warn";
-          accessBadge.textContent = t(
-            "常规扫描 + USN 增量 (无 UAC)",
-            "Standard + USN Replay (No UAC)"
-          );
+          accessBadge.textContent = tKey("settings.mft.standard_usn");
         } else if (vol.access_state === "not_ntfs") {
           accessBadge.className = "badge";
-          accessBadge.textContent = t("非 NTFS · 常规扫描", "Non-NTFS · Standard");
+          accessBadge.textContent = tKey("settings.mft.non_ntfs");
         } else {
           accessBadge.className = "badge badge-warn";
-          accessBadge.textContent = t("常规目录监听 (无 UAC)", "Standard Watcher (No UAC)");
+          accessBadge.textContent = tKey("settings.standard_watcher_no_uac_e4f448");
         }
         top.appendChild(accessBadge);
 
@@ -3026,10 +2928,7 @@
         }
         if (tel) {
           parts.push(
-            t(
-              `索引 ${tel.indexed || 0} · 枚举 ${tel.enumerated || 0} · 回放 ${tel.replayed_changes || 0} · ${tel.elapsed_ms || 0}ms`,
-              `indexed ${tel.indexed || 0} · enum ${tel.enumerated || 0} · replayed ${tel.replayed_changes || 0} · ${tel.elapsed_ms || 0}ms`
-            )
+            tKey("settings.mft.telemetry_summary", { indexed: tel.indexed || 0, enumerated: tel.enumerated || 0, replayed: tel.replayed_changes || 0, elapsed: tel.elapsed_ms || 0 })
           );
           if (tel.recovery_reason) {
             parts.push(tel.recovery_reason);
@@ -3052,8 +2951,8 @@
   function loadProviderIntoForm(prov) {
     editingProviderId = prov ? prov.id : null;
     dom.aiFormHeading.textContent = prov
-      ? t("编辑提供商", "Edit Provider")
-      : t("添加提供商", "Add Provider");
+      ? tKey("settings.edit_provider_35c3de")
+      : tKey("settings.add_provider_eb3851");
     dom.aiNameInput.value = prov ? prov.name || "" : "";
     dom.aiBaseurlInput.value = prov ? prov.base_url || "" : "";
     if (dom.aiApiFormatSelect) {
@@ -3072,7 +2971,7 @@
 
   function setGemmaAssetBadge(el, ready, label) {
     el.className = "badge " + (ready ? "badge-ok" : "");
-    el.textContent = `${label} · ${ready ? t("已就绪", "Ready") : t("未安装", "Missing")}`;
+    el.textContent = `${label} · ${ready ? tKey("settings.ready_20c7c5") : tKey("settings.missing_92185d")}`;
   }
 
   function formatGemmaBytes(bytes) {
@@ -3162,19 +3061,19 @@
         dom.gemmaAdviceBanner.className = "advice-banner advice-banner--ok";
         dom.gemmaAdviceBanner.textContent = window.LumenI18n
           ? window.LumenI18n.tKey("gemma.advice_recommended", { gpu: gpuLabel })
-          : t(`推荐开启 · 检测到 ${gpuLabel} 独立显卡，本地语义与以文搜图可流畅运行。`, `Recommended · Detected ${gpuLabel} GPU for smooth local semantic and image search.`);
+          : tKey("gemma.advice_recommended", { gpu: gpuLabel });
       } else if (advice === "caution") {
         dom.gemmaAdviceBanner.hidden = false;
         dom.gemmaAdviceBanner.className = "advice-banner advice-banner--warn";
         dom.gemmaAdviceBanner.textContent = window.LumenI18n
           ? window.LumenI18n.tKey("gemma.advice_caution", { gpu: gpuLabel })
-          : t(`按需开启 · 检测到 ${gpuLabel}，后台索引速度可能较慢；日常文件名与正文搜索无需此模型。`, `Optional · Detected ${gpuLabel}; indexing may be slower. Filename & full-text search work without it.`);
+          : tKey("gemma.advice_caution_win", { gpu: gpuLabel });
       } else if (advice === "not_recommended") {
         dom.gemmaAdviceBanner.hidden = false;
         dom.gemmaAdviceBanner.className = "advice-banner advice-banner--warn";
         dom.gemmaAdviceBanner.textContent = window.LumenI18n
           ? window.LumenI18n.tKey("gemma.advice_not_recommended", { ram: String(ramGb || 8) })
-          : t(`建议保持关闭 · 未检测到 ≥4 GB 独立显卡（或内存偏低），无需此模型即可极速搜索文件名与正文。`, `Not recommended on this PC · No >=4 GB discrete GPU (or low RAM); filename & full-text search stay ultra-fast without it.`);
+          : tKey("gemma.advice_not_recommended_win");
       } else {
         dom.gemmaAdviceBanner.hidden = true;
       }
@@ -3198,8 +3097,8 @@
     if (dom.allowLanHttpToggle) {
       dom.allowLanHttpToggle.checked = Boolean(snapshot.allow_lan_http);
     }
-    setGemmaAssetBadge(dom.gemmaAssetModel, Boolean(g.has_model), t("文本模型 309 MB", "Text Model 309 MB"));
-    setGemmaAssetBadge(dom.gemmaAssetProjector, Boolean(g.has_projector), t("图像投影器 555 MB", "Image Projector 555 MB"));
+    setGemmaAssetBadge(dom.gemmaAssetModel, Boolean(g.has_model), tKey("settings.text_model_309_mb_b69492"));
+    setGemmaAssetBadge(dom.gemmaAssetProjector, Boolean(g.has_projector), tKey("settings.image_projector_555_mb_062d62"));
     setGemmaAssetBadge(dom.gemmaAssetRuntime, Boolean(g.has_runtime), "llama-server.exe");
 
     const idxStatus = snapshot.index_status || {};
@@ -3310,19 +3209,19 @@
     }
     if (!statusText) {
       if (downloading) {
-        statusText = t("正在下载并校验 Gemma 2 模型文件…", "Downloading and verifying Gemma 2 assets…");
+        statusText = tKey("settings.downloading_and_verifying_gemma_2_1ac9f8");
       } else if (semCov && semCov.error) {
         statusText = semCov.error;
       } else if (semRunning || indexing) {
         const backendName = (semCov && semCov.backend_label) || (embeddingBackend === "local_openai" ? "Local OpenAI" : "Gemma 2");
         statusText = chunkLimit > 0
-          ? t(`正在建立语义向量 (${backendName})：${liveChunks} / ${chunkLimit}`, `Building semantic vectors (${backendName}): ${liveChunks} / ${chunkLimit}`)
-          : t("正在生成本地语义与图像向量索引…", "Building local semantic and image vectors…");
+          ? tKey("gemma.building_vectors", { backend: backendName, current: liveChunks, limit: chunkLimit })
+          : tKey("settings.building_local_semantic_and_image_b01ebe");
       } else if (semCov && semCov.paused) {
-        statusText = t("语义索引已暂停。", "Semantic indexing paused.");
+        statusText = tKey("settings.semantic_indexing_paused_b7db87");
       } else if (embeddingBackend === "local_openai" && chunkLimit > 0) {
         const backendName = (semCov && semCov.backend_label) || snapshot.local_openai_model || "Local OpenAI";
-        statusText = t(`本地 OpenAI 向量 (${backendName})：${liveChunks} / ${chunkLimit}`, `Local OpenAI (${backendName}): ${liveChunks} / ${chunkLimit}`);
+        statusText = tKey("gemma.local_openai_vectors", { backend: backendName, current: liveChunks, limit: chunkLimit });
       }
     }
 
@@ -3354,13 +3253,13 @@
       if (dom.gemmaDownloadConfirm) dom.gemmaDownloadConfirm.hidden = true;
       dom.gemmaDownloadBtn.hidden = false;
       dom.gemmaDownloadBtn.className = "btn btn-danger";
-      dom.gemmaDownloadBtn.textContent = t("取消下载", "Cancel Download");
+      dom.gemmaDownloadBtn.textContent = tKey("settings.cancel_download_00e0fd");
     } else if (!assetsReady) {
       dom.gemmaDownloadBtn.hidden = false;
       dom.gemmaDownloadBtn.className = "btn btn-primary";
       dom.gemmaDownloadBtn.textContent = window.LumenI18n
         ? window.LumenI18n.tKey("gemma.one_click_setup")
-        : t("一键下载并配置", "Download & Configure");
+        : tKey("gemma.one_click_setup");
     } else {
       if (dom.gemmaDownloadConfirm) dom.gemmaDownloadConfirm.hidden = true;
       dom.gemmaDownloadBtn.hidden = true;
@@ -3377,7 +3276,7 @@
     if (providers.length === 0) {
       const empty = document.createElement("div");
       empty.className = "empty-note";
-      empty.textContent = t("暂无已保存的 AI 提供商，请在下方添加。", "No AI providers configured yet. Add one below.");
+      empty.textContent = tKey("settings.no_ai_providers_configured_yet_a17a43");
       dom.aiProvidersList.appendChild(empty);
     } else {
       for (const p of providers) {
@@ -3397,7 +3296,7 @@
         if (p.active) {
           const activeBadge = document.createElement("span");
           activeBadge.className = "badge badge-ok";
-          activeBadge.textContent = t("当前启用", "Active");
+          activeBadge.textContent = tKey("settings.active_a733b8");
           top.appendChild(activeBadge);
         }
 
@@ -3410,7 +3309,7 @@
 
         const keyBadge = document.createElement("span");
         keyBadge.className = "badge " + (p.has_api_key ? "badge-accent" : "");
-        keyBadge.textContent = p.has_api_key ? t("已存密钥", "Key Saved") : t("无密钥", "No Key");
+        keyBadge.textContent = p.has_api_key ? tKey("settings.key_saved_a7e158") : tKey("settings.no_key_d5b4cf");
         top.appendChild(keyBadge);
 
         main.appendChild(top);
@@ -3426,7 +3325,7 @@
           const useBtn = document.createElement("button");
           useBtn.type = "button";
           useBtn.className = "btn btn-secondary btn-sm";
-          useBtn.textContent = t("启用", "Use");
+          useBtn.textContent = tKey("settings.use_1d4d43");
           useBtn.addEventListener("click", () => {
             postToHost({
               type: "save_ai_provider",
@@ -3446,7 +3345,7 @@
         const testBtn = document.createElement("button");
         testBtn.type = "button";
         testBtn.className = "btn btn-secondary btn-sm";
-        testBtn.textContent = t("测试", "Test");
+        testBtn.textContent = tKey("settings.test_640ab2");
         testBtn.addEventListener("click", () => {
           postToHost({ type: "test_ai_provider", id: p.id });
         });
@@ -3455,14 +3354,14 @@
         const editBtn = document.createElement("button");
         editBtn.type = "button";
         editBtn.className = "btn btn-secondary btn-sm";
-        editBtn.textContent = t("编辑", "Edit");
+        editBtn.textContent = tKey("ui.edit_530164");
         editBtn.addEventListener("click", () => loadProviderIntoForm(p));
         btns.appendChild(editBtn);
 
         const delBtn = document.createElement("button");
         delBtn.type = "button";
         delBtn.className = "btn btn-danger btn-sm";
-        delBtn.textContent = t("删除", "Delete");
+        delBtn.textContent = tKey("clipboard.delete_f6fdbe");
         delBtn.addEventListener("click", () => {
           postToHost({ type: "delete_ai_provider", id: p.id });
           if (editingProviderId === p.id) {
@@ -3489,7 +3388,7 @@
     if (aliases.length === 0) {
       const empty = document.createElement("div");
       empty.className = "empty-note";
-      empty.textContent = t("暂无目录别名。上方输入别名并选择文件夹即可添加。", "No folder aliases yet. Enter an alias and folder above.");
+      empty.textContent = tKey("settings.no_folder_aliases_yet_enter_c46a01");
       dom.folderAliasesList.appendChild(empty);
     } else {
       aliases.sort((a, b) => a[0].localeCompare(b[0]));
@@ -3515,7 +3414,7 @@
         const remBtn = document.createElement("button");
         remBtn.type = "button";
         remBtn.className = "btn btn-secondary btn-sm";
-        remBtn.textContent = t("移除", "Remove");
+        remBtn.textContent = tKey("ui.remove_e96390");
         remBtn.addEventListener("click", () => {
           postToHost({ type: "remove_folder_alias", alias });
         });
@@ -3529,7 +3428,7 @@
     if (qsFolders.length === 0) {
       const empty = document.createElement("div");
       empty.className = "empty-note";
-      empty.textContent = t("暂无置顶快速切换目录。", "No Quick Switch pinned folders yet.");
+      empty.textContent = tKey("settings.no_quick_switch_pinned_folders_4f765f");
       dom.quickSwitchList.appendChild(empty);
     } else {
       for (const folder of qsFolders) {
@@ -3547,7 +3446,7 @@
         if (folder.pinned) {
           const pin = document.createElement("span");
           pin.className = "badge badge-accent";
-          pin.textContent = t("已置顶", "Pinned");
+          pin.textContent = tKey("apps.pinned_badge");
           top.appendChild(pin);
         }
         main.appendChild(top);
@@ -3560,7 +3459,7 @@
         const remBtn = document.createElement("button");
         remBtn.type = "button";
         remBtn.className = "btn btn-secondary btn-sm";
-        remBtn.textContent = t("移除", "Remove");
+        remBtn.textContent = tKey("ui.remove_e96390");
         remBtn.addEventListener("click", () => {
           postToHost({ type: "remove_quick_switch_pin", path: folder.path });
         });
@@ -3721,15 +3620,15 @@
       if (tok === "date") return dateStr;
       if (tok === "time") return timeStr;
       if (tok === "datetime") return `${dateStr} ${timeStr}`;
-      return t("[当前剪贴板内容]", "[Clipboard Text]");
+      return tKey("settings.clipboard_text_f1da25");
     });
     dom.snippetLivePreview.hidden = false;
-    dom.snippetLivePreview.textContent = `${t("变量预览：", "Preview: ")}${expanded}`;
+    dom.snippetLivePreview.textContent = `${tKey("settings.preview_a23570")}${expanded}`;
   }
 
   function resetSnippetForm() {
     editingSnippetId = null;
-    dom.snippetFormHeading.textContent = t("新建常用短语", "New Snippet");
+    dom.snippetFormHeading.textContent = tKey("snippets.new_snippet_ef30f0");
     dom.snippetAliasInput.value = "";
     dom.snippetTitleInput.value = "";
     dom.snippetContentInput.value = "";
@@ -3746,7 +3645,7 @@
     if (snippets.length === 0) {
       const empty = document.createElement("div");
       empty.className = "empty-note";
-      empty.textContent = t("暂无常用短语，请在上方创建。", "No saved snippets yet. Create one above.");
+      empty.textContent = tKey("settings.no_saved_snippets_yet_create_13e753");
       dom.snippetsList.appendChild(empty);
       return;
     }
@@ -3774,7 +3673,7 @@
       if (snip.pinned_to_home) {
         const pinPill = document.createElement("span");
         pinPill.className = "badge badge-ok";
-        pinPill.textContent = t("首页置顶", "Pinned");
+        pinPill.textContent = tKey("window.pinned_f93121");
         top.appendChild(pinPill);
       }
 
@@ -3791,7 +3690,7 @@
       const pinBtn = document.createElement("button");
       pinBtn.type = "button";
       pinBtn.className = "btn btn-secondary btn-sm";
-      pinBtn.textContent = snip.pinned_to_home ? t("取消置顶", "Unpin") : t("置顶", "Pin");
+      pinBtn.textContent = snip.pinned_to_home ? tKey("agent.unpin") : tKey("agent.pin");
       pinBtn.addEventListener("click", () => {
         postToHost({ type: "toggle_snippet_pin", id: snip.id });
       });
@@ -3799,10 +3698,10 @@
       const editBtn = document.createElement("button");
       editBtn.type = "button";
       editBtn.className = "btn btn-secondary btn-sm";
-      editBtn.textContent = t("编辑", "Edit");
+      editBtn.textContent = tKey("ui.edit_530164");
       editBtn.addEventListener("click", () => {
         editingSnippetId = snip.id;
-        dom.snippetFormHeading.textContent = t("编辑常用短语", "Edit Snippet");
+        dom.snippetFormHeading.textContent = tKey("snippets.edit_snippet_a7687a");
         dom.snippetAliasInput.value = snip.alias || "";
         dom.snippetTitleInput.value = snip.title || "";
         dom.snippetContentInput.value = snip.content || "";
@@ -3814,7 +3713,7 @@
       const delBtn = document.createElement("button");
       delBtn.type = "button";
       delBtn.className = "btn btn-danger btn-sm";
-      delBtn.textContent = t("删除", "Delete");
+      delBtn.textContent = tKey("clipboard.delete_f6fdbe");
       delBtn.addEventListener("click", () => {
         postToHost({ type: "delete_snippet", id: snip.id });
         if (editingSnippetId === snip.id) {
@@ -3833,7 +3732,7 @@
   function renderScriptsTab() {
     dom.scriptsEnabledToggle.checked = Boolean(snapshot.scripts_enabled);
     dom.scriptsFolderPath.textContent =
-      snapshot.scripts_folder || t("未选择脚本文件夹", "No scripts folder selected");
+      snapshot.scripts_folder || tKey("settings.no_scripts_folder_selected_735618");
 
     const scripts = Array.isArray(snapshot.scripts) ? snapshot.scripts : [];
     dom.scriptsCountBadge.textContent = String(scripts.length);
@@ -3842,7 +3741,7 @@
     if (scripts.length === 0) {
       const empty = document.createElement("div");
       empty.className = "empty-note";
-      empty.textContent = t("未发现脚本。请在所选目录中放置带 @lumen.title 注释头的 .ps1 / .cmd / .bat 文件。", "No scripts found. Place .ps1 / .cmd / .bat scripts with @lumen.title headers in the selected folder.");
+      empty.textContent = tKey("settings.no_scripts_found_place_ps1_db1051");
       dom.scriptsList.appendChild(empty);
       return;
     }
@@ -3899,28 +3798,28 @@
 
   function diagnosisLabel(reason) {
     switch (reason) {
-      case "indexed": return { text: t("已索引", "Indexed"), cls: "badge-ok" };
-      case "not_indexed": return { text: t("尚未索引", "Not yet indexed"), cls: "" };
-      case "stale": return { text: t("文件已变化，等待更新", "Stale, pending update"), cls: "badge-warn" };
-      case "unverified": return { text: t("等待访问验证", "Awaiting verification"), cls: "badge-warn" };
-      case "index_unavailable": return { text: t("索引不可用", "Index unavailable"), cls: "badge-err" };
-      case "scope_unknown": return { text: t("已保存范围不可用", "Saved scope unknown"), cls: "badge-warn" };
-      case "excluded": return { text: t("已被范围规则排除", "Excluded by scope"), cls: "" };
-      case "outside_scope": return { text: t("不在索引范围内", "Outside scope"), cls: "" };
-      case "missing": return { text: t("文件不存在", "Missing"), cls: "badge-err" };
-      case "unreadable": return { text: t("无法访问文件", "Unreadable"), cls: "badge-err" };
-      case "symlink": return { text: t("符号链接", "Symbolic link"), cls: "" };
-      case "not_file": return { text: t("非常规文件", "Not a regular file"), cls: "" };
-      case "cloud_ancestor": return { text: t("云端目录尚未下载", "Cloud folder online-only"), cls: "badge-warn" };
-      case "cloud_name_only": return { text: t("云端占位 · 仅索引名称", "Cloud placeholder (name-only)"), cls: "badge-accent" };
-      case "outside_content_scope": return { text: t("不在正文目录内", "Outside content scope"), cls: "" };
-      case "text_disabled": return { text: t("正文索引已关闭", "Document text off"), cls: "" };
-      case "unsupported": return { text: t("文件类型不支持", "Unsupported type"), cls: "" };
-      case "pdf_helper_unconfigured": return { text: t("PDF 提取器未配置", "PDF helper unconfigured"), cls: "badge-warn" };
-      case "pending_gemma": return { text: t("等待语义索引", "Pending semantic"), cls: "badge-warn" };
-      case "gemma_limited": return { text: t("语义索引达上限", "Semantic limit reached"), cls: "badge-err" };
-      case "gemma_skipped": return { text: t("语义索引已跳过", "Semantic skipped"), cls: "" };
-      case "skipped": return { text: t("已跳过", "Skipped"), cls: "" };
+      case "indexed": return { text: tKey("settings.indexed_ec8be4"), cls: "badge-ok" };
+      case "not_indexed": return { text: tKey("settings.not_yet_indexed_3072a1"), cls: "" };
+      case "stale": return { text: tKey("settings.stale_pending_update_8d4b39"), cls: "badge-warn" };
+      case "unverified": return { text: tKey("settings.awaiting_verification_e2a592"), cls: "badge-warn" };
+      case "index_unavailable": return { text: tKey("settings.index_unavailable_54449a"), cls: "badge-err" };
+      case "scope_unknown": return { text: tKey("settings.saved_scope_unknown_7f53f7"), cls: "badge-warn" };
+      case "excluded": return { text: tKey("settings.excluded_by_scope_67b29f"), cls: "" };
+      case "outside_scope": return { text: tKey("settings.outside_scope_75e6b4"), cls: "" };
+      case "missing": return { text: tKey("settings.missing_92185d"), cls: "badge-err" };
+      case "unreadable": return { text: tKey("settings.unreadable_e6d35c"), cls: "badge-err" };
+      case "symlink": return { text: tKey("settings.symbolic_link_8f0852"), cls: "" };
+      case "not_file": return { text: tKey("settings.not_a_regular_file_e91295"), cls: "" };
+      case "cloud_ancestor": return { text: tKey("settings.cloud_folder_online_only_43ad88"), cls: "badge-warn" };
+      case "cloud_name_only": return { text: tKey("settings.cloud_placeholder_name_only_d87f3e"), cls: "badge-accent" };
+      case "outside_content_scope": return { text: tKey("settings.outside_content_scope_ed773c"), cls: "" };
+      case "text_disabled": return { text: tKey("settings.document_text_off_1fa572"), cls: "" };
+      case "unsupported": return { text: tKey("settings.unsupported_type_fba200"), cls: "" };
+      case "pdf_helper_unconfigured": return { text: tKey("settings.pdf_helper_unconfigured_228bea"), cls: "badge-warn" };
+      case "pending_gemma": return { text: tKey("settings.pending_semantic_5aab9a"), cls: "badge-warn" };
+      case "gemma_limited": return { text: tKey("settings.semantic_limit_reached_26351e"), cls: "badge-err" };
+      case "gemma_skipped": return { text: tKey("settings.semantic_skipped_ba864b"), cls: "" };
+      case "skipped": return { text: tKey("settings.skipped_5a000a"), cls: "" };
       default: return { text: reason || "—", cls: "" };
     }
   }
@@ -3933,7 +3832,7 @@
     if (dom.updateChannelSelect) {
       const ch = String(snapshot.update_channel || "stable").toLowerCase();
       dom.updateChannelSelect.value = ch === "prerelease" ? "prerelease" : "stable";
-      dom.updateChannelSelect.setAttribute("aria-label", t("更新通道", "Update Channel"));
+      dom.updateChannelSelect.setAttribute("aria-label", tKey("settings.update_channel_6fabb4"));
     }
     if (dom.updateLastCheckRow && dom.updateLastCheckVal) {
       const lastTs = snapshot.last_update_check_at;
@@ -3951,29 +3850,29 @@
     const latest = String(upd.latest_version || "").trim().replace(/^v/i, "");
 
     let badgeCls = "";
-    let badgeText = t("尚未检查", "Not Checked");
+    let badgeText = tKey("settings.not_checked_368f40");
     if (st === "checking") {
       badgeCls = "badge-warn";
-      badgeText = t("正在检查…", "Checking…");
+      badgeText = tKey("settings.checking_820d60");
     } else if (st === "up_to_date") {
       badgeCls = "badge-ok";
-      badgeText = t("已是最新", "Up to Date");
+      badgeText = tKey("settings.up_to_date_482e9b");
     } else if (st === "available") {
       badgeCls = "badge-accent";
       badgeText = latest
-        ? `${t("发现新版本：", "Update Available: ")}v${latest}`
-        : t("发现新版本", "Update Available");
+        ? `${tKey("settings.update_available_f32a45")}v${latest}`
+        : tKey("settings.update_available_67fd3a");
     } else if (st === "downloading") {
       badgeCls = "badge-warn";
-      badgeText = t("正在下载校验…", "Downloading…");
+      badgeText = tKey("settings.downloading_c177e4");
     } else if (st === "downloaded") {
       badgeCls = upd.sha256_verified ? "badge-ok" : "badge-warn";
       badgeText = upd.sha256_verified
-        ? t("已通过 SHA-256 校验", "Verified SHA-256")
-        : t("已下载待校验", "Downloaded");
+        ? tKey("settings.verified_sha_256_a69fa6")
+        : tKey("settings.downloaded_c61970");
     } else if (st === "error") {
       badgeCls = "badge-err";
-      badgeText = t("更新错误", "Error");
+      badgeText = tKey("updates.error_badge");
     }
     dom.updateStatusBadge.className = ("badge " + badgeCls).trim();
     dom.updateStatusBadge.textContent = badgeText;
@@ -4016,12 +3915,12 @@
     const canDownload = (st === "available" || (st === "error" && Boolean(upd.download_url))) && st !== "downloading";
     dom.updateDownloadBtn.hidden = !canDownload;
     dom.updateDownloadBtn.textContent = isPortableMode
-      ? t("下载便携更新包", "Download Portable ZIP")
-      : t("下载更新", "Download Update");
+      ? tKey("updates.download_portable_zip")
+      : tKey("updates.download_update");
     dom.updateInstallBtn.hidden = !(upd.sha256_verified && upd.installer_path);
     dom.updateInstallBtn.textContent = isPortableMode
-      ? t("应用便携更新", "Apply Portable Update")
-      : t("安装更新", "Install Update");
+      ? tKey("updates.apply_portable")
+      : tKey("settings.install_update_eb9aa0");
   }
 
   function renderAboutTab() {
@@ -4032,8 +3931,8 @@
       const isPortable = Boolean(snapshot.is_portable);
       dom.aboutPortableBadge.className = isPortable ? "badge badge-accent" : "badge";
       dom.aboutPortableBadge.textContent = isPortable
-        ? t("便携模式", "Portable Mode")
-        : t("标准安装", "Standard");
+        ? tKey("settings.portable_mode_f45823")
+        : tKey("settings.standard_2dfa66");
     }
 
     const diag = snapshot.file_diagnosis;
@@ -4310,7 +4209,7 @@
 
         const placeholderOpt = document.createElement("option");
         placeholderOpt.value = "";
-        placeholderOpt.textContent = t(`选择已发现模型 (${models.length})…`, `Choose a model (${models.length})…`);
+        placeholderOpt.textContent = tKey("ai.choose_model_count", { count: models.length });
         dom.aiDiscoveredSelect.appendChild(placeholderOpt);
 
         for (const m of models) {
@@ -4326,10 +4225,7 @@
 
         dom.aiDiscoveredWrap.hidden = models.length === 0;
         dom.aiModelsStatus.hidden = false;
-        dom.aiModelsStatus.textContent = t(
-          `已获取 ${models.length} 个可用模型。`,
-          `Discovered ${models.length} models.`
-        );
+        dom.aiModelsStatus.textContent = tKey("ai.discovered_models_count", { count: models.length });
         break;
       }
 
@@ -4540,10 +4436,7 @@
         stopPanelKeybindingRecording(true);
         if (!spec) {
           showToast(
-            t(
-              "不支持此按键组合，请使用修饰键搭配字母、数字、常用符号、空格、回车、退格或 F1–F12。",
-              "Unsupported shortcut. Use modifiers with letters, digits, punctuation, Space, Enter, Backspace, or F1–F12."
-            ),
+            tKey("keybindings.unsupported_shortcut_win"),
             true
           );
           return;
@@ -4589,16 +4482,13 @@
 
         const vk = domEventToVk(e);
         if (!vk) {
-          showToast(t("不支持此按键，请使用字母、数字、空格或功能键。", "Unsupported key. Use letters, digits, Space, or F-keys."), true);
+          showToast(tKey("settings.unsupported_key_use_letters_digits_27a7aa"), true);
           return;
         }
         const isFunctionKey = vk >= 0x70 && vk <= 0x87;
         if (modifiers === 0 && !isFunctionKey) {
           showToast(
-            t(
-              "请搭配 Ctrl / Alt / Shift / Win 修饰键，或使用功能键。",
-              "Combine with Ctrl, Alt, Shift, or Win, or use an F-key."
-            ),
+            tKey("keybindings.combine_fkey"),
             true
           );
           return;
@@ -4682,16 +4572,13 @@
 
       const vk = domEventToVk(e);
       if (!vk) {
-        showToast(t("不支持此按键，请使用字母、数字、空格或功能键。", "Unsupported key. Use letters, digits, Space, or F-keys."), true);
+        showToast(tKey("settings.unsupported_key_use_letters_digits_27a7aa"), true);
         return;
       }
       const isFunctionKey = vk >= 0x70 && vk <= 0x87;
       if (modifiers === 0 && !isFunctionKey) {
         showToast(
-          t(
-            "请搭配 Ctrl / Alt / Shift / Win 修饰键，或单按 Win / 功能键。",
-            "Combine with Ctrl, Alt, Shift, or Win, or tap Win / F-key."
-          ),
+          tKey("keybindings.combine_win_fkey"),
           true
         );
         return;
@@ -5127,11 +5014,11 @@
         if (dom.gemmaDeleteConfirm) dom.gemmaDeleteConfirm.hidden = true;
         const effective = String(g.effective_mirror || "huggingface").toLowerCase();
         const sourceLabel = effective === "hf_mirror"
-          ? (window.LumenI18n ? window.LumenI18n.tKey("gemma.source_hf_mirror") : t("HF-Mirror（中国大陆镜像）", "HF-Mirror (China Mirror)"))
+          ? (window.LumenI18n ? window.LumenI18n.tKey("gemma.source_hf_mirror") : tKey("gemma.source_hf_mirror"))
           : "Hugging Face";
         dom.gemmaDownloadConfirmText.textContent = window.LumenI18n
           ? window.LumenI18n.tKey("gemma.confirm_download_body", { size: "~898 MB", source: sourceLabel })
-          : t(`将自动从 ${sourceLabel} 下载约 898 MB 模型与运行库，完成后自动校验并启用本地语义与以文搜图。`, `Will download ~898 MB from ${sourceLabel}, then automatically verify and configure local semantic & image search.`);
+          : tKey("gemma.download_confirm_win", { source: sourceLabel });
         dom.gemmaDownloadConfirm.hidden = false;
       } else {
         postToHost({ type: "download_gemma_assets", include_projector: true });
@@ -5235,7 +5122,7 @@
         if (backend === "local_openai") {
           if (!url || !model) {
             showToast(
-              t("请填写本地服务基址和向量模型名称。", "Enter both Local Base URL and Embedding Model."),
+              tKey("settings.enter_both_local_base_url_355ec6"),
               true
             );
             return;
@@ -5262,7 +5149,7 @@
         const model = dom.localOpenAiModelInput ? dom.localOpenAiModelInput.value.trim() : "";
         if (!url || !model) {
           showToast(
-            t("请先填写本地服务基址和向量模型名称。", "Enter Local Base URL and Embedding Model first."),
+            tKey("settings.enter_local_base_url_and_4b9e44"),
             true
           );
           return;
@@ -5278,7 +5165,7 @@
         }
         if (dom.localOpenAiStatus) {
           dom.localOpenAiStatus.hidden = false;
-          dom.localOpenAiStatus.textContent = t("正在测试本地向量连接…", "Testing local embedding connection…");
+          dom.localOpenAiStatus.textContent = tKey("settings.testing_local_embedding_connection_eb05a5");
         }
         postToHost({
           type: "test_local_openai_embedding",
@@ -5310,7 +5197,7 @@
     dom.aiFetchModelsBtn.addEventListener("click", () => {
       const baseUrl = dom.aiBaseurlInput.value.trim();
       if (!baseUrl) {
-        showToast(t("请先填写 API 基址。", "Enter an API Base URL first."), true);
+        showToast(tKey("settings.enter_an_api_base_url_91f2bd"), true);
         return;
       }
       const check = validateEndpointUrlClient(baseUrl, effectiveAllowLanHttp(), { allowHttps: true });
@@ -5322,7 +5209,7 @@
       }
       const apiKey = dom.aiApikeyInput.value.trim();
       dom.aiModelsStatus.hidden = false;
-      dom.aiModelsStatus.textContent = t("正在获取模型列表…", "Fetching available models…");
+      dom.aiModelsStatus.textContent = tKey("settings.fetching_available_models_bf2347");
       postToHost({
         type: "fetch_ai_models",
         base_url: baseUrl,
@@ -5343,7 +5230,7 @@
       const model = dom.aiModelInput.value.trim();
       const apiKey = dom.aiApikeyInput.value.trim();
       if (!name || !baseUrl) {
-        showToast(t("请填写提供商名称与 API 基址。", "Name and Base URL are required."), true);
+        showToast(tKey("settings.name_and_base_url_are_217b01"), true);
         return;
       }
       const check = validateEndpointUrlClient(baseUrl, effectiveAllowLanHttp(), { allowHttps: true });
@@ -5375,7 +5262,7 @@
       const alias = dom.aliasNameInput.value.trim();
       const path = dom.aliasPathInput.value.trim();
       if (!alias || !path) {
-        showToast(t("请填写别名与文件夹路径。", "Alias and folder path are required."), true);
+        showToast(tKey("settings.alias_and_folder_path_are_ad8c3e"), true);
         return;
       }
       postToHost({ type: "set_folder_alias", alias, path });
@@ -5442,7 +5329,7 @@
       const title = dom.snippetTitleInput.value.trim();
       const content = dom.snippetContentInput.value;
       if (!alias || !content.trim()) {
-        showToast(t("短语别名与正文不能为空。", "Alias and snippet content are required."), true);
+        showToast(tKey("settings.alias_and_snippet_content_are_0a8983"), true);
         return;
       }
       postToHost({
@@ -5519,8 +5406,8 @@
         } else if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
           navigator.clipboard
             .writeText(errText)
-            .then(() => showToast(t("已复制到剪贴板", "Copied to clipboard"), false))
-            .catch(() => showToast(t("复制失败", "Copy failed"), true));
+            .then(() => showToast(tKey("window.copied_to_clipboard_0e7383"), false))
+            .catch(() => showToast(tKey("common.copy_failed"), true));
         }
       });
     }

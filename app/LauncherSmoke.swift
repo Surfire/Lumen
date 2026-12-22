@@ -2048,7 +2048,7 @@ final class LauncherSmoke {
         let wave2Fixtures = try makeWave2CorpusFixtures()
         app.startBackgroundIndex()
         try await until("the isolated file index became available alongside actions") { model.canSearch && model.watchState == .running }
-        try check(model.launcherActivityTitle == nil && model.activityTitle == model.t("正在监听文件变化", "Watching file changes"),
+        try check(model.launcherActivityTitle == nil && model.activityTitle == model.tr("ui.watching_file_changes_4f4362"),
                   "normal watching remained in the launcher or was lost from diagnostics")
         app.showSearch()
         try type("lumen action probe", into: app)
@@ -4497,7 +4497,7 @@ final class LauncherSmoke {
                 rootView: MacInlinePreviewView(
                     state: .ready(selection, document),
                     image: image,
-                    language: .simplifiedChinese
+                    locale: .zhHans
                 )
                 .frame(width: paneSize.width, height: paneSize.height)
                 .background(Color.white)
@@ -5687,7 +5687,7 @@ final class LauncherSmoke {
         ), !htmlWithHits.primaryHighlights.isEmpty else {
             throw Failure("DocumentPreviewRenderer HTML did not preserve primaryHighlights")
         }
-        let hitHost = DocumentWebPreviewContainer(chinese: true)
+        let hitHost = DocumentWebPreviewContainer(locale: .zhHans)
         hitHost.frame = NSRect(x: 0, y: 0, width: 680, height: 480)
         hitHost.load(htmlWithHits, interactiveFocus: false)
         defer { hitHost.teardown() }
@@ -6022,7 +6022,7 @@ final class LauncherSmoke {
         try signal("fail-watch")
         try await until("Settings and menu still report when watching fails while launcher stays calm") {
             model.watchState == .failed &&
-                model.activityTitle == model.t("文件监听已停止", "File watching stopped") &&
+                model.activityTitle == model.tr("ui.file_watching_stopped_8aefdb") &&
                 model.launcherActivityTitle == nil
         }
         let leaseTitle = model.title(
@@ -6139,7 +6139,7 @@ final class LauncherSmoke {
             try signal("update-watch")
             try await until("watch progress streamed independently without leaking into search footer or menu bar") {
                 model.watchProgress?.entries == 6 && model.watchState == .running && model.hits.isEmpty &&
-                    model.activityTitle == model.t("正在扫描文件…", "Scanning files…") &&
+                    model.activityTitle == model.tr("ui.scanning_files_8aca42") &&
                     model.launcherActivityTitle == nil &&
                     app.statusBarSymbol == "magnifyingglass" && app.statusBarTitle == ""
             }
@@ -8082,7 +8082,7 @@ final class LauncherSmoke {
         model.buildEmbeddings()
         try await waitForEmbeddingBatch(1)
         try check(model.launcherActivityTitle == nil &&
-                  model.activityTitle == model.t("正在生成语义索引…", "Building semantic index…") &&
+                  model.activityTitle == model.tr("ui.building_semantic_index_c7c5b3") &&
                   app.statusBarSymbol == "magnifyingglass" && app.statusBarTitle == "",
                   "background embeddings leaked into search footer or menu bar")
         try type("duringbatch", into: app)
@@ -9636,9 +9636,9 @@ final class LauncherSmoke {
         let revealMenu = app.contextActions.items
         try check(app.contextActions.isOpen &&
                   revealMenu.prefix(2).map(\.id) == ["reveal", "open"] &&
-                  revealMenu[0].title == model.t("在 Finder 中显示", "Show in Finder") &&
+                  revealMenu[0].title == model.tr("settings.show_in_finder_f1ec2b") &&
                   revealMenu[0].symbol == "return" &&
-                  revealMenu[1].title == model.t("打开", "Open") &&
+                  revealMenu[1].title == model.tr("common.open") &&
                   revealMenu[1].symbol == "arrow.up.forward.square" &&
                   revealMenu.contains { $0.id == "preview" } &&
                   revealMenu.contains { $0.id == "copy-name" } &&

@@ -536,16 +536,8 @@ pub fn render_placeholder_html_localized(
     locale: &str,
 ) -> String {
     let html_lang = crate::i18n::AppLocale::from_locale_str(locale).html_lang();
-    let pill_suffix = crate::i18n::pick(
-        locale,
-        "仅云端占位 · 零下载",
-        "Cloud Placeholder · Zero Download",
-    );
-    let desc = crate::i18n::pick(
-        locale,
-        "此文件当前仅保存在云端，未下载到本地。为避免自动触发流量下载，Lumen 不会读取其内容；按 Enter 可在默认应用中打开并按需同步。",
-        "This file is stored in the cloud only and has not been downloaded locally. To avoid automatic downloads, Lumen will not read its contents; press Enter to open it in the default app and sync on demand.",
-    );
+    let pill_suffix = crate::i18n::t(locale, "preview.cloud_placeholder_pill");
+    let desc = crate::i18n::t(locale, "preview.cloud_placeholder_desc_win");
     let csp = build_csp_meta(nonce, false);
     let css = base_document_css();
     let esc_name = escape_html(name);

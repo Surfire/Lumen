@@ -593,7 +593,7 @@ final class Launcher: ObservableObject {
     var isIndexing: Bool { indexWork == .names || indexWork == .documents }
     var activeProgress: IndexProgress? { isIndexing ? scanProgress : watchProgress }
     var activityBusy: Bool { contentRunning || indexWork != nil || watchState == .starting || watchProgress != nil }
-    var relatedExcerptsLabel: String { t("相关原文", "Related Excerpts") }
+    var relatedExcerptsLabel: String { tr("ui.related_excerpts_31bbc1") }
     var canBuildEmbeddings: Bool {
         canSearch && !scopePending && !contentRunning && indexWork == nil && localModelState != .checking && embeddingState != .verifying &&
             (textEmbeddingBackend.mode == .builtin || textEmbeddingBackend.isValidLocalOpenAI(allowLanHttp: allowLanHttp)) &&
@@ -902,17 +902,8 @@ final class Launcher: ObservableObject {
         watchRetryTask = nil
     }
 
-    func t(_ chinese: String, _ english: String) -> String {
-        L10n.pick(chinese, english, locale: resolvedLocale)
-    }
-
     func tr(_ key: String, _ args: [String: String] = [:]) -> String {
         L10n.t(key, locale: resolvedLocale, args)
-    }
-
-    func tr(_ key: String, fallbackChinese: String, fallbackEnglish: String, _ args: [String: String] = [:]) -> String {
-        let value = tr(key, args)
-        return value == key ? t(fallbackChinese, fallbackEnglish) : value
     }
 
     func refreshRecentFiles() {
@@ -965,48 +956,40 @@ final class Launcher: ObservableObject {
 
     func title(for notice: LauncherNotice) -> String {
         switch notice.problem {
-        case .status: return t("无法读取已有索引。你可以重新建立索引。", "The existing index could not be read. You can rebuild it.")
-        case .indexing: return t("索引建立失败。请查看详情后重试。", "Indexing failed. Check the details and try again.")
-        case .search: return t("搜索引擎暂时无法返回结果。请重试。", "The search engine could not return results. Try again.")
-        case .embeddings: return t("本机语义索引生成失败。已保存的片段可在再次开始时继续使用。",
-                                   "Local semantic indexing failed. Saved chunks are kept for the next run.")
-        case .embeddingNoProgress: return t("本批没有新增或跳过片段，已停止生成。已完成的进度已保存。",
-                                           "Indexing stopped after a batch made no progress. Completed work is saved.")
-        case .preview: return t("无法快速查看此文件。", "Could not preview the file.")
-        case .copiedName: return t("已复制名称", "Name copied")
-        case .copiedPath: return t("已复制路径", "Path copied")
-        case .copiedFile: return t("已复制文件", "File copied")
-        case .cloudCopyBlocked: return t("此文件仅在云端，未下载，无法复制文件。", "This file is cloud-only and cannot be copied without downloading.")
-        case .opening: return t("macOS 无法打开这个项目。", "macOS could not open this item.")
-        case .scope: return t("索引范围中的路径必须以 / 开头。", "Index scope paths must start with /.")
-        case .scopeState: return t("无法保存索引范围更新状态。请检查索引目录权限后重试。", "Could not save the scope update state. Check index directory permissions and try again.")
+        case .status: return tr("ui.the_existing_index_could_not_1471b8")
+        case .indexing: return tr("ui.indexing_failed_check_the_details_0eb696")
+        case .search: return tr("ui.the_search_engine_could_not_bcaefc")
+        case .embeddings: return tr("ui.local_semantic_indexing_failed_saved_f08d12")
+        case .embeddingNoProgress: return tr("ui.indexing_stopped_after_a_batch_c6cd36")
+        case .preview: return tr("ui.could_not_preview_the_file_21c419")
+        case .copiedName: return tr("ui.name_copied_a24ae2")
+        case .copiedPath: return tr("ui.path_copied_12ec0d")
+        case .copiedFile: return tr("ui.file_copied_4a6bc2")
+        case .cloudCopyBlocked: return tr("ui.this_file_is_cloud_only_08ba29")
+        case .opening: return tr("ui.macos_could_not_open_this_444ded")
+        case .scope: return tr("ui.index_scope_paths_must_start_5bb611")
+        case .scopeState: return tr("ui.could_not_save_the_scope_162be3")
         case .watch:
             if notice.detail.contains("cannot acquire index writer lease") {
-                return t("另一个索引或文件监听进程正在占用写锁，暂无法启动监听。",
-                         "Another index or file watcher is holding the index lock.")
+                return tr("ui.another_index_or_file_watcher_db0e76")
             }
             return canSearch
-                ? t("文件监听已停止，仍可搜索已验证的索引。", "File watching stopped. You can still search the verified index.")
-                : t("未能核对现有索引的访问权限。", "Lumen could not verify access to the saved index.")
-        case .online: return t("此项目仅索引名称和路径，可使用「在 Finder 中显示」。", "Only the name and path were indexed. Use Show in Finder to locate this item.")
-        case .stale: return t("此结果已变化或无法访问。请重新搜索。", "This result changed or became unavailable. Search again.")
+                ? tr("ui.file_watching_stopped_you_can_5836f3")
+                : tr("ui.lumen_could_not_verify_access_3363a2")
+        case .online: return tr("ui.only_the_name_and_path_a7ad68")
+        case .stale: return tr("ui.this_result_changed_or_became_5d8a5c")
         }
     }
 
     func modelDiagnostic(_ issue: LocalModelProblem) -> String {
         if textEmbeddingBackend.mode == .localOpenAI {
-            return t("无法连接本机嵌入服务，请检查服务是否启动以及地址和模型配置。",
-                     "Could not reach the local embedding endpoint. Check that the server is running and the URL/model are valid.")
+            return tr("ui.could_not_reach_the_local_9a3905")
         }
         switch issue {
-        case .unsupported: return t("当前设备或搜索引擎不支持本机 EmbeddingGemma 2。",
-                                     "This device or search engine does not support local EmbeddingGemma 2.")
-        case .runtime: return t("本机 Gemma 运行环境缺失或无法启动。准备离线资源后可重试。",
-                                 "The local Gemma runtime is missing or cannot start. Prepare the offline resources and try again.")
-        case .assets: return t("本机 Gemma 模型文件缺失或校验失败。准备离线模型后可重试。",
-                                "Local Gemma model files are missing or failed verification. Prepare the offline model and try again.")
-        case .verification: return t("本机 Gemma 校验失败。请检查离线模型和运行环境。",
-                                     "Local Gemma verification failed. Check the offline model and runtime.")
+        case .unsupported: return tr("ui.this_device_or_search_engine_5201f8")
+        case .runtime: return tr("ui.the_local_gemma_runtime_is_f72fb9")
+        case .assets: return tr("ui.local_gemma_model_files_are_8a746c")
+        case .verification: return tr("ui.local_gemma_verification_failed_check_86662f")
         }
     }
 
@@ -1224,7 +1207,7 @@ final class Launcher: ObservableObject {
         }
         let generation = dictionaryGeneration
         let lookup = definitionLookup
-        let subtitle = t("词典释义", "Dictionary")
+        let subtitle = tr("ui.dictionary_860e1f")
         dictionaryTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(120))
             guard !Task.isCancelled, let self, !self.closed, self.dictionaryGeneration == generation else { return }
@@ -1847,8 +1830,8 @@ final class Launcher: ObservableObject {
         let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
         guard TextEmbeddingBackendConfig.isAllowedEndpointURL(trimmedURL, allowLanHttp: allowLanHttp) else {
             let message = allowLanHttp
-                ? t("仅支持本机回环、私有局域网 HTTP 或 unix:// 地址。", "Only loopback, private LAN HTTP, or unix:// addresses are supported.")
-                : t("仅支持本机回环地址。", "Only loopback addresses are supported.")
+                ? tr("embedding.mac.only_loopback_lan_unix")
+                : tr("ui.only_loopback_addresses_are_supported_1dd648")
             return .failure(SearchFailure(message))
         }
         struct ModelsReply: Decodable { let models: [String] }
@@ -1874,8 +1857,8 @@ final class Launcher: ObservableObject {
         let allowLan = allowLanHttp
         guard probeConfig.isValidLocalOpenAI(allowLanHttp: allowLan) else {
             let message = allowLan
-                ? t("请填写有效的本机或局域网 HTTP 端点地址和模型 ID。", "Enter a valid loopback or private LAN endpoint URL and model ID.")
-                : t("请填写有效的本机回环地址和模型 ID。", "Enter a valid loopback endpoint URL and model ID.")
+                ? tr("embedding.mac.invalid_endpoint_model")
+                : tr("ui.enter_a_valid_loopback_endpoint_41959c")
             return .failure(SearchFailure(message))
         }
         return await withCheckedContinuation { continuation in

@@ -10,7 +10,7 @@ enum LauncherSystemActions {
     }
 
     static func perform(_ operation: Operation, chinese: Bool, completion: @escaping (Bool) -> Void) {
-        func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en, chinese: chinese) }
+        func tr(_ key: String, _ args: [String: String] = [:]) -> String { L10n.t(key, locale: L10n.locale(chinese: chinese), args) }
         switch operation {
         case .lock:
             // The system's lock-screen shortcut, delivered by macOS (requires Accessibility approval).
@@ -23,10 +23,10 @@ enum LauncherSystemActions {
         case .emptyTrash:
             let confirm = NSAlert()
             confirm.alertStyle = .warning
-            confirm.messageText = t("永久清倒废纸篓？", "Permanently empty the Trash?")
-            confirm.informativeText = t("此操作无法撤销。", "This cannot be undone.")
-            confirm.addButton(withTitle: t("取消", "Cancel"))
-            confirm.addButton(withTitle: t("清倒废纸篓", "Empty Trash"))
+            confirm.messageText = tr("actions.permanently_empty_the_trash_188d96")
+            confirm.informativeText = tr("actions.this_cannot_be_undone_ad2526")
+            confirm.addButton(withTitle: tr("common.cancel"))
+            confirm.addButton(withTitle: tr("actions.empty_trash_cb42d7"))
             NSApp.activate()
             guard confirm.runModal() == .alertSecondButtonReturn else { completion(false); return }
             script("tell application id \"com.apple.finder\" to empty trash", completion: completion)
@@ -50,10 +50,10 @@ enum LauncherSystemActions {
             let picker = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 260, height: 28), pullsDown: false)
             picker.addItems(withTitles: volumes.map { "\($0.1) — \($0.0.path)" })
             let alert = NSAlert()
-            alert.messageText = t("选择要推出的外置卷", "Choose an external volume to eject")
+            alert.messageText = tr("actions.choose_an_external_volume_to_a9d638")
             alert.accessoryView = picker
-            alert.addButton(withTitle: t("推出", "Eject"))
-            alert.addButton(withTitle: t("取消", "Cancel"))
+            alert.addButton(withTitle: tr("actions.eject_2c13f5"))
+            alert.addButton(withTitle: tr("common.cancel"))
             NSApp.activate()
             guard alert.runModal() == .alertFirstButtonReturn, volumes.indices.contains(picker.indexOfSelectedItem) else {
                 completion(false); return

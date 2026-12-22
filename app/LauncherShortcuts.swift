@@ -360,21 +360,19 @@ struct QuicklinksView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: SettingsTheme.spacingLG) {
-            LumenSettingsCard(title: model.t("内置网页搜索", "Built-in Web Search"), icon: "globe") {
-                Toggle(model.t("启用 GitHub、维基百科和 Google 地图搜索",
-                               "Enable GitHub, Wikipedia, and Google Maps Search"),
+            LumenSettingsCard(title: model.tr("ui.built_in_web_search_a5f494"), icon: "globe") {
+                Toggle(model.tr("ui.enable_github_wikipedia_and_google_8ef978"),
                        isOn: $library.includeOptionalLinks)
-                Text(model.t("输入 gh、wiki 或 map，空一格后输入搜索词，按回车在浏览器中打开。已保存的自定义查询别名优先。",
-                             "Type gh, wiki, or map followed by a search term, then press Return to open it in your browser. Saved custom query aliases take precedence."))
+                Text(model.tr("ui.type_gh_wiki_or_map_9d72ff"))
                     .font(.system(size: 11.5))
                     .foregroundStyle(SettingsTheme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            LumenSettingsCard(title: model.t("已保存", "Saved"), icon: "bookmark") {
+            LumenSettingsCard(title: model.tr("agent.saved"), icon: "bookmark") {
                 if library.entries.isEmpty {
                     LumenSettingsWell {
-                        Text(model.t("暂无自定义快捷链接", "No Quicklinks yet"))
+                        Text(model.tr("ui.no_quicklinks_yet_1defd5"))
                             .font(.system(size: 12.5))
                             .foregroundStyle(SettingsTheme.textSecondary)
                     }
@@ -397,10 +395,10 @@ struct QuicklinksView: View {
                                             .background(SettingsTheme.amber.opacity(0.12), in: Capsule())
                                     }
                                     Spacer(minLength: 8)
-                                    Button(model.t("编辑", "Edit")) { edit(shortcut) }
+                                    Button(model.tr("ui.edit_530164")) { edit(shortcut) }
                                         .buttonStyle(LumenSecondaryButtonStyle())
                                         .controlSize(.small)
-                                    Button(model.t("移除", "Remove")) {
+                                    Button(model.tr("ui.remove_e96390")) {
                                         library.remove(shortcut)
                                         if editing?.id == shortcut.id { reset() }
                                     }
@@ -415,14 +413,14 @@ struct QuicklinksView: View {
                 }
             }
 
-            LumenSettingsCard(title: editing == nil ? model.t("添加快捷链接", "Add Quicklink") : model.t("编辑快捷链接", "Edit Quicklink"),
+            LumenSettingsCard(title: editing == nil ? model.tr("ui.add_quicklink_129fb3") : model.tr("ui.edit_quicklink_3c78f8"),
                               icon: editing == nil ? "plus.circle" : "pencil.circle",
                               helpID: "help.quicklinks") {
-                LabeledContent(model.t("目标类型", "Destination")) {
-                    Picker(model.t("目标类型", "Destination"), selection: $kind) {
-                        Text(model.t("应用程序", "Application")).tag(Kind.application)
-                        Text(model.t("项目文件夹", "Project Folder")).tag(Kind.folder)
-                        Text(model.t("网页", "Website")).tag(Kind.web)
+                LabeledContent(model.tr("ui.destination_d42713")) {
+                    Picker(model.tr("ui.destination_d42713"), selection: $kind) {
+                        Text(model.tr("ui.application_b291be")).tag(Kind.application)
+                        Text(model.tr("ui.project_folder_6d4b44")).tag(Kind.folder)
+                        Text(model.tr("ui.website_2e8a57")).tag(Kind.web)
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
@@ -436,24 +434,24 @@ struct QuicklinksView: View {
 
                 HStack(alignment: .top, spacing: 12) {
                     VStack(alignment: .leading, spacing: 5) {
-                        fieldLabel(model.t("名称", "Name"))
+                        fieldLabel(model.tr("quicklinks.name_label"))
                         TextField("", text: $title,
-                                  prompt: Text(model.t("例如：GitHub 问题", "e.g. GitHub Issues")))
+                                  prompt: Text(model.tr("ui.e_g_github_issues_1fee23")))
                             .lumenWellField()
                     }
                     VStack(alignment: .leading, spacing: 5) {
-                        fieldLabel(model.t("搜索别名（可选）", "Search Alias (Optional)"))
+                        fieldLabel(model.tr("ui.search_alias_optional_68722f"))
                         TextField("", text: $alias,
-                                  prompt: Text(kind == .folder ? model.t("例如：kh", "e.g. kh") : model.t("例如：gh", "e.g. gh")))
+                                  prompt: Text(kind == .folder ? model.tr("ui.e_g_kh_be259c") : model.tr("ui.e_g_gh_03197c")))
                             .lumenWellField()
                     }
                 }
 
                 switch kind {
                 case .application:
-                    LabeledContent(model.t("应用程序", "Application")) {
-                        Picker(model.t("应用程序", "Application"), selection: $destination) {
-                            Text(model.t("选择应用", "Choose an App")).tag("")
+                    LabeledContent(model.tr("ui.application_b291be")) {
+                        Picker(model.tr("ui.application_b291be"), selection: $destination) {
+                            Text(model.tr("ui.choose_an_app_f8fabc")).tag("")
                             ForEach(model.installedActions) { action in
                                 Text(action.title(chinese: model.zh)).tag(action.id)
                             }
@@ -462,40 +460,38 @@ struct QuicklinksView: View {
                         .frame(maxWidth: 260)
                     }
                 case .folder:
-                    LabeledContent(model.t("项目文件夹", "Project Folder")) {
+                    LabeledContent(model.tr("ui.project_folder_6d4b44")) {
                         HStack(spacing: 8) {
-                            Text(destination.isEmpty ? model.t("未选择", "None selected") : (destination as NSString).abbreviatingWithTildeInPath)
+                            Text(destination.isEmpty ? model.tr("ui.none_selected_579894") : (destination as NSString).abbreviatingWithTildeInPath)
                                 .font(.system(size: 12))
                                 .foregroundStyle(SettingsTheme.textSecondary)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
-                            Button(model.t("选择…", "Choose…")) { chooseFolder { destination = IndexScope.folderPath($0) } }
+                            Button(model.tr("settings.choose_c3b69e")) { chooseFolder { destination = IndexScope.folderPath($0) } }
                                 .buttonStyle(LumenSecondaryButtonStyle())
                                 .controlSize(.small)
                         }
                     }
-                    Text(model.t("别名（可选，例如 kh；输入「kh 报价」可仅在此目录搜索）",
-                                 "Alias (optional, e.g. kh; type \"kh quote\" to search inside this folder)"))
+                    Text(model.tr("ui.alias_optional_e_g_kh_859773"))
                         .font(.system(size: 11.5))
                         .foregroundStyle(SettingsTheme.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 case .web:
                     HStack(alignment: .top, spacing: 12) {
                         VStack(alignment: .leading, spacing: 5) {
-                            fieldLabel(model.t("网页地址", "Website URL"))
+                            fieldLabel(model.tr("ui.website_url_b32233"))
                             TextField("", text: $destination, prompt: Text(verbatim: "https://example.com"))
                                 .lumenWellField()
                         }
                         VStack(alignment: .leading, spacing: 5) {
-                            fieldLabel(model.t("查询参数（可选）", "Query Parameter (Optional)"))
+                            fieldLabel(model.tr("ui.query_parameter_optional_a0f9a1"))
                             TextField("", text: $queryParameter, prompt: Text(verbatim: "q"))
                                 .lumenWellField()
                         }
                         .frame(width: 170)
                     }
                     if !queryParameter.isEmpty {
-                        Text(model.t("用「别名 搜索词」打开 HTTPS 网页。网址请填写不含查询参数的地址。",
-                                     "Type the alias and a query to open an HTTPS page. Use a base URL without a query string."))
+                        Text(model.tr("ui.type_the_alias_and_a_e2de92"))
                             .font(.system(size: 11.5))
                             .foregroundStyle(SettingsTheme.textSecondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -505,24 +501,23 @@ struct QuicklinksView: View {
                 LumenSettingsHairline()
 
                 HStack(spacing: 10) {
-                    Toggle(model.t("固定在空搜索页", "Pin to Empty Search"), isOn: $pinned)
+                    Toggle(model.tr("ui.pin_to_empty_search_120b4a"), isOn: $pinned)
                         .font(.system(size: 12.5))
                     Spacer()
                     if editing != nil {
-                        Button(model.t("取消编辑", "Cancel Editing")) { reset() }
+                        Button(model.tr("ui.cancel_editing_b8f293")) { reset() }
                             .buttonStyle(LumenSecondaryButtonStyle())
                     }
-                    Button(model.t("保存", "Save")) { save() }
+                    Button(model.tr("agent.save_memory")) { save() }
                         .buttonStyle(LumenPrimaryButtonStyle())
                 }
 
                 if case .aliasInUse(let alias) = saveResult {
-                    Text(model.t("查询别名「\(alias)」已被使用。请选择其他别名。",
-                                 "The query alias “\(alias)” is already in use. Choose a different alias."))
+                    Text(model.tr("shortcuts.alias_in_use", ["alias": "\(alias)"]))
                         .font(.system(size: 12))
                         .foregroundStyle(SettingsTheme.amber)
                 } else if saveResult == .invalid {
-                    Text(model.t("请检查名称、别名或目标地址。", "Check the name, alias, or destination."))
+                    Text(model.tr("ui.check_the_name_alias_or_fb8dcb"))
                         .font(.system(size: 12))
                         .foregroundStyle(SettingsTheme.red)
                 }

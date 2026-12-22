@@ -103,10 +103,7 @@ struct LauncherExternalVolumes: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top, spacing: 10) {
-                Text(launcher.t(
-                    "选择要搜索的外置卷或网络共享（SMB、NFS、AFP、WebDAV）。Lumen 只索引文件名，文件有变化时可手动更新。",
-                    "Choose an external volume or network share (SMB, NFS, AFP, WebDAV) to search. Lumen indexes file names. Refresh the index when files change."
-                ))
+                Text(launcher.tr("ui.choose_an_external_volume_or_b831d8"))
                 .font(.system(size: 12))
                 .foregroundStyle(SettingsTheme.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -114,7 +111,7 @@ struct LauncherExternalVolumes: View {
                 Button {
                     catalog.reload()
                 } label: {
-                    Label(launcher.t("刷新", "Refresh"), systemImage: "arrow.clockwise")
+                    Label(launcher.tr("ui.refresh_56e3ba"), systemImage: "arrow.clockwise")
                 }
                 .buttonStyle(LumenSecondaryButtonStyle())
                 .disabled(catalog.refreshing || catalog.editing != nil)
@@ -122,12 +119,12 @@ struct LauncherExternalVolumes: View {
             }
 
             if !canIndex {
-                Text(launcher.t("主索引就绪后可添加或更新外置卷。", "You can add or refresh volumes when the main index is ready."))
+                Text(launcher.tr("ui.you_can_add_or_refresh_f40186"))
                     .font(.system(size: 12))
                     .foregroundStyle(SettingsTheme.textTertiary)
             }
             if catalog.failed {
-                Text(launcher.t("外置卷操作失败。请检查连接或系统授权，然后重试。", "The volume operation failed. Check the connection or system permissions and try again."))
+                Text(launcher.tr("ui.the_volume_operation_failed_check_222a6b"))
                     .font(.system(size: 12))
                     .foregroundStyle(SettingsTheme.red)
             }
@@ -137,14 +134,14 @@ struct LauncherExternalVolumes: View {
                     HStack(spacing: 8) {
                         if catalog.refreshing {
                             ProgressView().controlSize(.small)
-                            Text(launcher.t("正在扫描外置卷…", "Scanning volumes…"))
+                            Text(launcher.tr("ui.scanning_volumes_7e00d0"))
                                 .font(.system(size: 12))
                                 .foregroundStyle(SettingsTheme.textSecondary)
                         } else {
                             Image(systemName: "externaldrive.badge.questionmark")
                                 .foregroundStyle(SettingsTheme.textTertiary)
                                 .accessibilityHidden(true)
-                            Text(launcher.t("没有可用的外置卷或网络共享。", "No external volumes or network shares available."))
+                            Text(launcher.tr("ui.no_external_volumes_or_network_365ece"))
                                 .font(.system(size: 12))
                                 .foregroundStyle(SettingsTheme.textSecondary)
                         }
@@ -191,14 +188,14 @@ struct LauncherExternalVolumes: View {
             }
             Spacer(minLength: 8)
             if volume.available {
-                Button(volume.indexed || volume.needs_refresh ? launcher.t("更新", "Refresh") : launcher.t("添加索引", "Add Index")) {
+                Button(volume.indexed || volume.needs_refresh ? launcher.tr("ui.refresh_56e3ba") : launcher.tr("ui.add_index_a0269e")) {
                     catalog.index(volume, changed: changed)
                 }
                 .buttonStyle(LumenSecondaryButtonStyle())
                 .disabled(!canIndex || catalog.editing != nil || catalog.refreshing)
             }
             if volume.indexed || volume.needs_refresh {
-                Button(launcher.t("移除索引", "Remove Index")) {
+                Button(launcher.tr("ui.remove_index_3ecf22")) {
                     catalog.forget(volume, changed: changed)
                 }
                 .buttonStyle(LumenSecondaryButtonStyle())
@@ -218,12 +215,12 @@ struct LauncherExternalVolumes: View {
 
     private func label(_ volume: ExternalVolume) -> String {
         if catalog.editing == volume.id {
-            if let progress = catalog.progress { return "\(launcher.t("已检查", "Checked")) \(progress.entries.formatted())" }
-            return launcher.t("正在处理…", "Working…")
+            if let progress = catalog.progress { return "\(launcher.tr("ui.checked_b2bc0c")) \(progress.entries.formatted())" }
+            return launcher.tr("agent.working_live")
         }
-        if !volume.available { return launcher.t("已断开", "Disconnected") }
-        if volume.indexed { return launcher.t("可搜索", "Searchable") }
-        if volume.needs_refresh { return launcher.t("需要更新", "Refresh needed") }
-        return launcher.t("未加入搜索", "Available to add")
+        if !volume.available { return launcher.tr("ui.disconnected_771e05") }
+        if volume.indexed { return launcher.tr("ui.searchable_69601c") }
+        if volume.needs_refresh { return launcher.tr("ui.refresh_needed_f55d00") }
+        return launcher.tr("ui.available_to_add_cf1ccc")
     }
 }

@@ -199,17 +199,17 @@ struct TranslationResultCard: View {
                 Spacer()
                 if model.activity == .translating {
                     ProgressView().controlSize(.small)
-                        .accessibilityLabel(t("正在翻译", "Translating"))
-                    Button(t("取消", "Cancel"), action: model.cancel)
+                        .accessibilityLabel(tr("ai.translating_b8faf2"))
+                    Button(tr("common.cancel"), action: model.cancel)
                 } else if !model.output.isEmpty {
                     if canReplaceSelection, let onReplaceSelection {
-                        Button(t("替换原文本", "Replace"), action: onReplaceSelection)
+                        Button(tr("ai.replace_a7cf7b"), action: onReplaceSelection)
                             .accessibilityIdentifier("translation-replace")
                     }
-                    Button(t("复制", "Copy"), action: activate)
+                    Button(tr("common.copy"), action: activate)
                         .accessibilityIdentifier("translation-copy")
                 } else if model.canTranslate {
-                    Button(t("翻译", "Translate"), action: activate)
+                    Button(tr("ui.translate_2be17a"), action: activate)
                         .accessibilityIdentifier("translation-submit")
                 }
             }
@@ -233,39 +233,37 @@ struct TranslationResultCard: View {
 
     private var heading: String {
         if command.unsupportedLanguage != nil || command.text.isEmpty {
-            return t("翻译", "Translate")
+            return tr("ui.translate_2be17a")
         }
         let target = command.target.name(chinese: chinese)
-        return t("翻译为\(target)", "Translate to \(target)")
+        return tr("translation.translate_to", ["target": "\(target)"])
     }
 
     private var message: String {
         if let alias = command.unsupportedLanguage {
-            if alias.isEmpty { return t("请指定目标语言，例如 tr:it 你好。", "Specify a target language, for example tr:it 你好.") }
-            return t("无法识别目标语言「\(alias)」。请修改语言，或去掉 tr: 后的语言标记来自动判断。",
-                     "Unrecognized target “\(alias)”. Edit the language or use tr with your source text for automatic direction.")
+            if alias.isEmpty { return tr("ai.specify_a_target_language_for_3e41ed") }
+            return tr("translation.unrecognized_target", ["alias": "\(alias)"])
         }
         if command.text.isEmpty {
-            return t("例如「译 今天下午三点开会」「tr see you tomorrow」或「tr 法 谢谢」。",
-                     "Try “译 今天下午三点开会”, “tr see you tomorrow”, or “tr French 谢谢”.")
+            return tr("ai.try_tr_see_you_tomorrow_a92493")
         }
         if command.text.utf8.count > 16_384 {
-            return t("文本超过 16,384 字节。", "Text exceeds 16,384 bytes.")
+            return tr("ai.text_exceeds_16_384_bytes_1e5c72")
         }
-        if model.activity == .translating { return t("正在翻译…", "Translating…") }
-        if model.activity != nil { return t("提供商设置操作进行中。", "A provider settings operation is in progress.") }
+        if model.activity == .translating { return tr("ai.translating_ae47b9") }
+        if model.activity != nil { return tr("ai.a_provider_settings_operation_is_52d354") }
         switch model.status {
         case .failure(let failure): return failure.message(chinese: chinese)
-        case .canceled: return t("已取消。按回车可重试。", "Canceled. Press Return to retry.")
+        case .canceled: return tr("ai.canceled_press_return_to_retry_91275b")
         default: break
         }
         guard let provider = model.provider, model.canTranslate else {
-            return t("请在翻译设置中选择提供商和模型。", "Choose a provider and model in Translation Settings.")
+            return tr("ai.choose_a_provider_and_model_23955a")
         }
-        return t("按回车发送至 \(provider.name)。", "Press Return to send to \(provider.name).")
+        return tr("translation.press_return_send_to", ["provider": "\(provider.name)"])
     }
 
-    private func t(_ cn: String, _ en: String) -> String { L10n.pick(cn, en, chinese: chinese) }
+    private func tr(_ key: String, _ args: [String: String] = [:]) -> String { L10n.t(key, locale: L10n.locale(chinese: chinese), args) }
 }
 
 @MainActor
@@ -278,14 +276,14 @@ struct TranslationSettingsView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(t("已保存的提供商", "SAVED PROVIDER").uppercased())
+                    Text(tr("ai.saved_provider_148e47").uppercased())
                         .font(.system(size: 10, weight: .semibold))
                         .tracking(0.8)
                         .foregroundStyle(LumenTheme.textTertiary)
-                    Picker(t("已保存的提供商", "Saved Provider"), selection: Binding(
+                    Picker(tr("ai.saved_provider_a91dba"), selection: Binding(
                         get: { model.selected }, set: { model.choose($0) }
                     )) {
-                        if model.providers.isEmpty { Text(t("暂无提供商", "No Saved Providers")).tag(model.selected) }
+                        if model.providers.isEmpty { Text(tr("ai.no_saved_providers_9e0324")).tag(model.selected) }
                         ForEach(model.providers) { provider in
                             Text(verbatim: provider.name).tag(provider.id)
                         }
@@ -295,12 +293,12 @@ struct TranslationSettingsView: View {
                 }
                 Spacer(minLength: 8)
                 HStack(spacing: 6) {
-                    Button(t("新建提供商", "New Provider"), action: model.newProvider)
+                    Button(tr("ai.new_provider_c5bd42"), action: model.newProvider)
                         .buttonStyle(TranslationSecondaryButtonStyle())
-                    Button(t("恢复已保存设置", "Restore")) { model.choose(model.selected) }
+                    Button(tr("ai.restore_3cbe6d")) { model.choose(model.selected) }
                         .buttonStyle(TranslationSecondaryButtonStyle())
                         .disabled(model.provider == nil || (model.draft == model.provider && model.keyInput.isEmpty))
-                    Button(t("删除提供商", "Delete"), role: .destructive, action: model.removeProvider)
+                    Button(tr("agent.delete"), role: .destructive, action: model.removeProvider)
                         .buttonStyle(TranslationSecondaryButtonStyle(isDestructive: true))
                         .disabled(!model.canRemoveProvider)
                         .accessibilityIdentifier("translation-delete-provider")
@@ -315,26 +313,26 @@ struct TranslationSettingsView: View {
 
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .top, spacing: 12) {
-                    field(t("名称", "Name"), field: \.name, identifier: "translation-provider-name")
+                    field(tr("quicklinks.name_label"), field: \.name, identifier: "translation-provider-name")
                         .frame(maxWidth: .infinity)
-                    field(t("模型 ID", "Model ID"), field: \.model, identifier: "translation-provider-model")
+                    field(tr("settings.model_id_c7eb22"), field: \.model, identifier: "translation-provider-model")
                         .frame(maxWidth: .infinity)
                 }
 
-                field(t("API 基址", "API Base URL"), field: \.endpoint, identifier: "translation-provider-url")
+                field(tr("ai.api_base_url_51cdd4"), field: \.endpoint, identifier: "translation-provider-url")
 
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(t("API 协议格式", "API FORMAT").uppercased())
+                    Text(tr("translation.api_format_upper").uppercased())
                         .font(.system(size: 10, weight: .semibold))
                         .tracking(0.8)
                         .foregroundStyle(LumenTheme.textTertiary)
-                    Picker(t("API 协议格式", "API Format"), selection: Binding(
+                    Picker(tr("translation.api_format"), selection: Binding(
                         get: { model.draft.resolvedApiFormat },
                         set: { model.editDraft(\.resolvedApiFormat, value: $0) }
                     )) {
-                        Text(t("OpenAI 兼容（OpenAI / DeepSeek / Qwen / oMLX）", "OpenAI Compatible (OpenAI / DeepSeek / Qwen / oMLX)"))
+                        Text(tr("translation.openai_compatible"))
                             .tag("openai_chat")
-                        Text(t("Anthropic Messages（Claude）", "Anthropic Messages (Claude)"))
+                        Text(tr("translation.anthropic_messages"))
                             .tag("anthropic_messages")
                     }
                     .labelsHidden()
@@ -343,8 +341,7 @@ struct TranslationSettingsView: View {
 
                 if !model.availableModels.isEmpty {
                     HStack {
-                        Menu(t("使用发现的模型 (\(model.availableModels.count))",
-                               "Use Discovered Model (\(model.availableModels.count))")) {
+                        Menu(tr("translation.use_discovered_model_count", ["count": "\(model.availableModels.count)"])) {
                             ForEach(model.availableModels, id: \.self) { name in
                                 Button { model.editDraft(\.model, value: name) } label: { Text(verbatim: name) }
                             }
@@ -357,11 +354,11 @@ struct TranslationSettingsView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(t("API 密钥（可选）", "API KEY (OPTIONAL)").uppercased())
+                    Text(tr("ai.api_key_optional_1f6af6").uppercased())
                         .font(.system(size: 10, weight: .semibold))
                         .tracking(0.8)
                         .foregroundStyle(LumenTheme.textTertiary)
-                    SecureField(t("留空保留已保存密钥", "Leave blank to keep the saved key"), text: $model.keyInput)
+                    SecureField(tr("ai.leave_blank_to_keep_the_a13048"), text: $model.keyInput)
                         .textFieldStyle(.plain)
                         .font(.system(size: 12.5))
                         .foregroundStyle(LumenTheme.textPrimary)
@@ -380,7 +377,7 @@ struct TranslationSettingsView: View {
                 }
 
                 if let endpoint = try? TranslationEndpoint(model.draft.endpoint) {
-                    Text(t("连接测试和模型列表将请求 ", "Test and model discovery will contact ")
+                    Text(tr("ai.test_and_model_discovery_will_abdfa9")
                          + endpoint.url.absoluteString)
                         .font(.system(size: 11))
                         .foregroundStyle(LumenTheme.textTertiary)
@@ -388,17 +385,17 @@ struct TranslationSettingsView: View {
                 }
 
                 HStack(spacing: 8) {
-                    Button(t("测试连接", "Test Connection")) { model.checkProvider(listModels: false) }
+                    Button(tr("settings.test_connection_580f6a")) { model.checkProvider(listModels: false) }
                         .buttonStyle(TranslationSecondaryButtonStyle())
                         .accessibilityIdentifier("translation-test-connection")
-                    Button(t("列出模型", "List Models")) { model.checkProvider(listModels: true) }
+                    Button(tr("ai.list_models_928381")) { model.checkProvider(listModels: true) }
                         .buttonStyle(TranslationSecondaryButtonStyle())
                         .accessibilityIdentifier("translation-list-models")
                     Spacer()
-                    Button(t("移除 API 密钥", "Remove Key"), action: model.removeKey)
+                    Button(tr("ai.remove_key_007dfa"), action: model.removeKey)
                         .buttonStyle(TranslationSecondaryButtonStyle())
                         .disabled(!model.canRemoveKey)
-                    Button(t("保存提供商", "Save Provider"), action: model.saveProvider)
+                    Button(tr("ai.save_provider_8cdb9b"), action: model.saveProvider)
                         .buttonStyle(TranslationPrimaryButtonStyle())
                         .accessibilityIdentifier("translation-save-provider")
                 }
@@ -413,7 +410,7 @@ struct TranslationSettingsView: View {
                         .font(.system(size: 12))
                         .foregroundStyle(LumenTheme.textSecondary)
                     Spacer()
-                    Button(t("取消", "Cancel"), action: model.cancel)
+                    Button(tr("common.cancel"), action: model.cancel)
                         .buttonStyle(TranslationSecondaryButtonStyle())
                 }
             } else if let status = model.status, model.activity == nil {
@@ -463,25 +460,25 @@ struct TranslationSettingsView: View {
 
     private func activityLabel(_ activity: TranslationPanelModel.Activity) -> String {
         switch activity {
-        case .translating: t("正在翻译…", "Translating…")
-        case .testing: t("正在测试连接…", "Testing connection…")
-        case .listing: t("正在获取模型…", "Listing models…")
+        case .translating: tr("ai.translating_ae47b9")
+        case .testing: tr("ai.testing_connection_5ba95c")
+        case .listing: tr("ai.listing_models_296a8d")
         }
     }
 
     private func statusMessage(_ status: TranslationPanelModel.Status) -> String {
         switch status {
-        case .saved: t("已保存提供商。", "Provider saved.")
-        case .removedProvider: t("已删除提供商。", "Provider deleted.")
-        case .removedKey: t("已移除 API 密钥。", "API key removed.")
-        case .connected: t("已连通模型接口。", "The model endpoint responded.")
-        case .models(let count): t("发现 \(count) 个模型。", "Found \(count) models.")
-        case .canceled: t("已取消。", "Canceled.")
+        case .saved: tr("ai.provider_saved_9b91d9")
+        case .removedProvider: tr("ai.provider_deleted_25d905")
+        case .removedKey: tr("ai.api_key_removed_66dcff")
+        case .connected: tr("ai.the_model_endpoint_responded_566cea")
+        case .models(let count): tr("translation.found_models_count", ["count": "\(count)"])
+        case .canceled: tr("ai.canceled_a341ef")
         case .failure(let failure): failure.message(chinese: chinese)
         }
     }
 
-    private func t(_ cn: String, _ en: String) -> String { L10n.pick(cn, en, chinese: chinese) }
+    private func tr(_ key: String, _ args: [String: String] = [:]) -> String { L10n.t(key, locale: L10n.locale(chinese: chinese), args) }
 }
 
 private struct TranslationPrimaryButtonStyle: ButtonStyle {

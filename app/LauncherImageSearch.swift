@@ -339,24 +339,24 @@ struct LauncherImageSettings: View {
         let vectors = coverage?.enabled == true ? (coverage?.vectors ?? 0) : (images.scope?.vectors ?? coverage?.vectors ?? 0)
         let isLimited = coverage?.limited == true || images.limited
         VStack(alignment: .leading, spacing: 6) {
-            LabeledContent(launcher.t("图像画面", "Image Pixels")) {
+            LabeledContent(launcher.tr("semantic.image_pixels_b6dc9d")) {
                 if images.building {
                     Text(images.progressDescription(reportedVectors: vectors, chinese: launcher.zh))
                 } else if images.projector == nil {
-                    Text(launcher.t("需要图像多模态模型", "Needs the image multimodal model")).foregroundStyle(.secondary)
+                    Text(launcher.tr("semantic.needs_the_image_multimodal_model_9a070d")).foregroundStyle(.secondary)
                 } else if let coverage, coverage.enabled, coverage.vectors > 0, coverage.pending, !isLimited {
-                    Text(launcher.t("已索引 \(vectors) 张 · 后台队列待处理", "Indexed \(vectors) images · more pending"))
+                    Text(launcher.tr("image_search.indexed_more_pending", ["count": "\(vectors)"]))
                         .foregroundStyle(.secondary)
                 } else {
-                    Text(launcher.t("已索引 \(vectors) 张", "Indexed \(vectors) images"))
+                    Text(launcher.tr("image_search.indexed_count", ["count": "\(vectors)"]))
                         .foregroundStyle(.secondary)
                 }
             }
-            if images.failed { Text(launcher.t("图像索引失败。请检查目录和图像模型。", "Image indexing failed. Check the folders and image model, then retry.")).foregroundStyle(.secondary) }
+            if images.failed { Text(launcher.tr("semantic.image_indexing_failed_check_the_9e7457")).foregroundStyle(.secondary) }
             if let coverage, isLimited, coverage.vector_limit > 0 {
-                Text(launcher.t("已达图像索引容量上限（\(coverage.vector_limit) 张）", "Image index limit reached (\(coverage.vector_limit) images)")).foregroundStyle(.secondary)
+                Text(launcher.tr("image_search.limit_reached", ["limit": "\(coverage.vector_limit)"])).foregroundStyle(.secondary)
             } else if isLimited {
-                Text(launcher.t("已达图像索引容量上限。", "The image index is at its storage limit.")).foregroundStyle(.secondary)
+                Text(launcher.tr("semantic.the_image_index_is_at_c23fd1")).foregroundStyle(.secondary)
             }
         }
     }

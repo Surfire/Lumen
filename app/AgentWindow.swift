@@ -519,8 +519,8 @@ struct AgentWorkspaceView: View {
                         .foregroundStyle(LumenTheme.textSecondary)
                 }
                 .buttonStyle(.borderless)
-                .accessibilityLabel(t(showSidebar ? "隐藏侧边栏" : "显示侧边栏", showSidebar ? "Hide Sidebar" : "Show Sidebar"))
-                .help(t(showSidebar ? "隐藏侧边栏" : "显示侧边栏", showSidebar ? "Hide Sidebar" : "Show Sidebar"))
+                .accessibilityLabel(tr(showSidebar ? "agent.hide_sidebar" : "agent.show_sidebar"))
+                .help(tr(showSidebar ? "agent.hide_sidebar" : "agent.show_sidebar"))
 
                 Button {
                     pickWorkspaceDirectory()
@@ -535,8 +535,7 @@ struct AgentWorkspaceView: View {
                 }
                 .buttonStyle(.plain)
                 .help(store.workspaceDir)
-                .accessibilityLabel(t("切换工作目录：\(URL(fileURLWithPath: store.workspaceDir).lastPathComponent)",
-                                      "Choose workspace folder: \(URL(fileURLWithPath: store.workspaceDir).lastPathComponent)"))
+                .accessibilityLabel(tr("agent.choose_workspace_folder", ["name": "\(URL(fileURLWithPath: store.workspaceDir).lastPathComponent)"]))
 
                 if let slug = store.activeSkillSlug {
                     HStack(spacing: 4) {
@@ -549,7 +548,7 @@ struct AgentWorkspaceView: View {
                                 .foregroundStyle(LumenTheme.textSecondary)
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel(t("移除当前技能", "Clear active skill"))
+                        .accessibilityLabel(tr("agent.clear_active_skill"))
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
@@ -678,7 +677,7 @@ struct AgentWorkspaceView: View {
                             HStack(spacing: 4) {
                                 Image(systemName: "arrow.down")
                                     .font(.system(size: 10.5, weight: .semibold))
-                                Text(t("回到底部", "Jump to bottom"))
+                                Text(tr("agent.jump_to_bottom"))
                                     .font(.system(size: 11, weight: .medium))
                             }
                             .foregroundStyle(LumenTheme.textPrimary)
@@ -691,7 +690,7 @@ struct AgentWorkspaceView: View {
                         .buttonStyle(.plain)
                         .padding(.trailing, 18)
                         .padding(.bottom, 12)
-                        .accessibilityLabel(t("滚动到对话底部", "Scroll to bottom of conversation"))
+                        .accessibilityLabel(tr("agent.scroll_to_bottom"))
                         .accessibilityIdentifier("agent-jump-to-bottom")
                     }
                 }
@@ -768,7 +767,7 @@ struct AgentWorkspaceView: View {
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(LumenTheme.amber)
                     .accessibilityHidden(true)
-                Text(t("附加索引文件", "Attach Indexed File"))
+                Text(tr("agent.attach_indexed_file"))
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(LumenTheme.textTertiary)
                 Spacer()
@@ -780,7 +779,7 @@ struct AgentWorkspaceView: View {
                         .foregroundStyle(LumenTheme.textTertiary)
                 }
                 .buttonStyle(.borderless)
-                .accessibilityLabel(t("关闭文件补全", "Dismiss file suggestions"))
+                .accessibilityLabel(tr("agent.dismiss_file_suggestions"))
             }
             .padding(.horizontal, 8)
             .padding(.top, 5)
@@ -847,8 +846,7 @@ struct AgentWorkspaceView: View {
                                         .foregroundStyle(LumenTheme.textTertiary)
                                 }
                                 .buttonStyle(.plain)
-                                .accessibilityLabel(t("移除附件 \((path as NSString).lastPathComponent)",
-                                                      "Remove attachment \((path as NSString).lastPathComponent)"))
+                                .accessibilityLabel(tr("agent.remove_attachment", ["name": "\((path as NSString).lastPathComponent)"]))
                             }
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3.5)
@@ -1355,7 +1353,6 @@ struct AgentWorkspaceView: View {
         }
     }
 
-    private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en, locale: locale) }
 }
 
 // MARK: - Collapsible Process Card (Thinking + Tool Execution Steps)
@@ -1612,11 +1609,11 @@ private struct AgentRiskBadge: View {
     private var accessibilityDescription: String {
         switch level {
         case "L2":
-            return L10n.pick("高风险系统操作（L2）", "High risk system action (L2)", locale: locale)
+            return L10n.t("agent.risk_l2", locale: locale)
         case "L1":
-            return L10n.pick("中风险写入操作（L1）", "Moderate risk write action (L1)", locale: locale)
+            return L10n.t("agent.risk_l1", locale: locale)
         default:
-            return L10n.pick("低风险只读操作（L0）", "Low risk read-only action (L0)", locale: locale)
+            return L10n.t("agent.risk_l0", locale: locale)
         }
     }
 

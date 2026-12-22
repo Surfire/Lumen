@@ -51,31 +51,31 @@
     { action_id: "panel.quick_action_4", category: "quick_actions", default_canonical: "Ctrl+4", default_label: "Ctrl+4", current_canonical: "Ctrl+4", current_label: "Ctrl+4", current_keycaps: ["Ctrl", "4"], match_key: "1:4", is_customized: false, is_disabled: false },
   ];
 
-  const CATEGORY_META = {
-    window_nav: { zh: "窗口与导航", en: "Window & Navigation" },
-    preview_actions: { zh: "预览与操作", en: "Preview & Actions" },
-    copy_clipboard: { zh: "复制与剪贴板", en: "Copy & Clipboard" },
-    ai_context: { zh: "AI 与上下文", en: "AI & Context" },
-    quick_actions: { zh: "上下文快捷动作", en: "Context Quick Actions" },
+  const CATEGORY_KEYS = {
+    window_nav: "keybindings.cat.window_nav",
+    preview_actions: "keybindings.cat.preview_actions",
+    copy_clipboard: "keybindings.cat.copy_clipboard",
+    ai_context: "keybindings.cat.ai_context",
+    quick_actions: "keybindings.context_quick_actions",
   };
 
-  const ACTION_META = {
-    "panel.open_settings": { zh: "打开偏好设置", en: "Open Settings" },
-    "panel.focus_search": { zh: "聚焦并全选搜索框", en: "Focus & Select Search" },
-    "panel.toggle_inline_preview": { zh: "开关右侧内嵌预览", en: "Toggle Inline Preview" },
-    "panel.toggle_floating_preview": { zh: "开关独立悬浮预览", en: "Toggle Floating Preview" },
-    "panel.toggle_context_menu": { zh: "展开上下文动作菜单", en: "Toggle Action Menu" },
-    "panel.alternate_action": { zh: "备选动作 / 翻译原位替换", en: "Alternate Action / Replace Selection" },
-    "panel.run_as_admin": { zh: "以管理员身份运行", en: "Run as Administrator" },
-    "panel.copy_name": { zh: "复制文件名", en: "Copy File Name" },
-    "panel.copy_path": { zh: "复制完整路径", en: "Copy Full Path" },
-    "panel.clipboard_quick_action": { zh: "剪贴板 / 短语仅复制", en: "Copy Clipboard / Snippet Only" },
-    "panel.ask_ai_selected": { zh: "已选文件送入 AI 助手", en: "Ask AI with Selected Files" },
-    "panel.strip_context": { zh: "清除划词 / 剪贴板横幅", en: "Strip Captured Context" },
-    "panel.quick_action_1": { zh: "上下文快捷动作 1", en: "Context Quick Action 1" },
-    "panel.quick_action_2": { zh: "上下文快捷动作 2", en: "Context Quick Action 2" },
-    "panel.quick_action_3": { zh: "上下文快捷动作 3", en: "Context Quick Action 3" },
-    "panel.quick_action_4": { zh: "上下文快捷动作 4", en: "Context Quick Action 4" },
+  const ACTION_KEYS = {
+    "panel.open_settings": "keybindings.action.open_settings",
+    "panel.focus_search": "keybindings.action.focus_search",
+    "panel.toggle_inline_preview": "keybindings.action.toggle_inline_preview",
+    "panel.toggle_floating_preview": "keybindings.action.toggle_floating_preview",
+    "panel.toggle_context_menu": "keybindings.action.toggle_context_menu",
+    "panel.alternate_action": "keybindings.action.alternate_action",
+    "panel.run_as_admin": "keybindings.action.run_as_admin",
+    "panel.copy_name": "keybindings.action.copy_name",
+    "panel.copy_path": "keybindings.action.copy_path",
+    "panel.clipboard_quick_action": "keybindings.action.clipboard_quick_action",
+    "panel.ask_ai_selected": "keybindings.action.ask_ai_selected",
+    "panel.strip_context": "keybindings.action.strip_context",
+    "panel.quick_action_1": "keybindings.action.quick_action_1",
+    "panel.quick_action_2": "keybindings.action.quick_action_2",
+    "panel.quick_action_3": "keybindings.action.quick_action_3",
+    "panel.quick_action_4": "keybindings.action.quick_action_4",
   };
 
   function eventToCanonicalKey(e) {
@@ -201,16 +201,18 @@
     };
   }
 
-  function actionLabel(actionId, translate) {
-    const meta = ACTION_META[actionId];
-    if (!meta) return actionId;
-    return typeof translate === "function" ? translate(meta.zh, meta.en) : meta.en;
+  function actionLabel(actionId, translateKey) {
+    const key = ACTION_KEYS[actionId];
+    if (!key) return actionId;
+    if (typeof translateKey === "function") return translateKey(key);
+    return window.LumenI18n ? window.LumenI18n.tKey(key) : key;
   }
 
-  function categoryLabel(category, translate) {
-    const meta = CATEGORY_META[category];
-    if (!meta) return category;
-    return typeof translate === "function" ? translate(meta.zh, meta.en) : meta.en;
+  function categoryLabel(category, translateKey) {
+    const key = CATEGORY_KEYS[category];
+    if (!key) return category;
+    if (typeof translateKey === "function") return translateKey(key);
+    return window.LumenI18n ? window.LumenI18n.tKey(key) : key;
   }
 
   window.LumenKeybindings = {

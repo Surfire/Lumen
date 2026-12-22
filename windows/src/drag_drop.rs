@@ -354,6 +354,31 @@ mod tests {
             inputs.push(link.to_string_lossy().into_owned());
         }
 
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows::Win32::Storage::FileSystem::{
+                FILE_ATTRIBUTE_OFFLINE, FILE_FLAGS_AND_ATTRIBUTES, SetFileAttributesW,
+            };
+            use windows_core::PCWSTR;
+
+            let cloud_file = root.join("cloud-only.docx");
+            fs::write(&cloud_file, b"stub").unwrap();
+            let wide: Vec<u16> = cloud_file
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            unsafe {
+                SetFileAttributesW(
+                    PCWSTR::from_raw(wide.as_ptr()),
+                    FILE_FLAGS_AND_ATTRIBUTES(FILE_ATTRIBUTE_OFFLINE.0),
+                )
+                .expect("set FILE_ATTRIBUTE_OFFLINE");
+            }
+            inputs.push(cloud_file.to_string_lossy().into_owned());
+        }
+
         let (accepted, rejected) = validate_agent_dropped_files(&inputs);
         assert_eq!(accepted.len(), 2);
         assert_eq!(accepted[0], file_a.to_string_lossy());
@@ -362,6 +387,8 @@ mod tests {
         assert!(rejected.iter().any(|r| r.reason == "invalid"));
         #[cfg(unix)]
         assert!(rejected.iter().any(|r| r.reason == "symlink"));
+        #[cfg(windows)]
+        assert!(rejected.iter().any(|r| r.reason == "cloud_placeholder"));
 
         let _ = fs::remove_dir_all(&root);
     }

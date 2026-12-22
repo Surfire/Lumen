@@ -20,10 +20,122 @@ import tempfile
 import unittest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
-WORKFLOW_PATH = REPO_ROOT / ".github/workflows/release.yml"
+WORKFLOWS_DIR = REPO_ROOT / ".github/workflows"
+WORKFLOW_PATH = WORKFLOWS_DIR / "release.yml"
+PAGES_WORKFLOW_PATH = WORKFLOWS_DIR / "pages.yml"
 READINESS_SCRIPT = REPO_ROOT / "scripts/check-release-readiness.py"
 FEED_SCRIPT = REPO_ROOT / "scripts/publish-update-feed.py"
 PACKAGE_SCRIPT = REPO_ROOT / "scripts/package-release.sh"
+ALLOWED_TOP_LEVEL_PERMISSION_LEVELS = frozenset({"read", "none"})
+
+
+def _strip_yaml_comment(line: str) -> str:
+    return line.split("#", 1)[0].rstrip()
+
+
+def check_workflow_top_level_permissions(name: str, text: str) -> list[str]:
+    """Verify a GitHub Actions workflow declares explicit read-only top-level permissions."""
+    lines = text.splitlines()
+    found = False
+    errors: list[str] = []
+
+    i = 0
+    while i < len(lines):
+        raw = lines[i]
+        stripped = _strip_yaml_comment(raw)
+        m = re.match(r"^permissions\s*:(.*)$", stripped)
+        if not m:
+            i += 1
+            continue
+
+        found = True
+        inline = m.group(1).strip()
+        if inline:
+            if inline in ("read-all", "{}"):
+                pass
+            elif inline == "write-all":
+                errors.append(f"{name}: top-level permissions must not use 'write-all'")
+            elif inline.startswith("{") and inline.endswith("}"):
+                inner = inline[1:-1].strip()
+                if inner:
+                    for part in inner.split(","):
+                        if ":" not in part:
+                            errors.append(f"{name}: malformed top-level permission entry {part.strip()!r}")
+                            continue
+                        scope, level = (p.strip() for p in part.split(":", 1))
+                        if level not in ALLOWED_TOP_LEVEL_PERMISSION_LEVELS:
+                            errors.append(
+                                f"{name}: top-level permission '{scope}: {level}' is not read-only "
+                                f"(allowed: {sorted(ALLOWED_TOP_LEVEL_PERMISSION_LEVELS)})"
+                            )
+            else:
+                errors.append(f"{name}: unsupported top-level permissions value {inline!r}")
+            i += 1
+            continue
+
+        entries = 0
+        i += 1
+        while i < len(lines):
+            sub_raw = lines[i]
+            sub_clean = _strip_yaml_comment(sub_raw)
+            if not sub_clean.strip():
+                i += 1
+                continue
+            if not sub_raw.startswith((" ", "\t")):
+                break
+            entry_m = re.match(r"^\s+([A-Za-z0-9_-]+)\s*:\s*([A-Za-z0-9_-]+)\s*$", sub_clean)
+            if not entry_m:
+                errors.append(f"{name}: malformed top-level permission line: {sub_raw.strip()!r}")
+            else:
+                entries += 1
+                scope, level = entry_m.group(1), entry_m.group(2)
+                if level not in ALLOWED_TOP_LEVEL_PERMISSION_LEVELS:
+                    errors.append(
+                        f"{name}: top-level permission '{scope}: {level}' is not read-only "
+                        f"(allowed: {sorted(ALLOWED_TOP_LEVEL_PERMISSION_LEVELS)})"
+                    )
+            i += 1
+        if entries == 0:
+            errors.append(f"{name}: top-level permissions block is empty")
+
+    if not found:
+        errors.append(f"{name}: missing explicit top-level 'permissions:' block")
+    return errors
+
+
+def _extract_job_permissions(workflow_text: str, job_name: str) -> dict[str, str]:
+    header = _extract_job_header(workflow_text, job_name)
+    lines = header.splitlines()
+    perms: dict[str, str] = {}
+    i = 0
+    while i < len(lines):
+        clean = _strip_yaml_comment(lines[i])
+        m = re.match(r"^    permissions\s*:(.*)$", clean)
+        if not m:
+            i += 1
+            continue
+        inline = m.group(1).strip()
+        if inline.startswith("{") and inline.endswith("}"):
+            inner = inline[1:-1].strip()
+            if inner:
+                for part in inner.split(","):
+                    scope, level = (p.strip() for p in part.split(":", 1))
+                    perms[scope] = level
+            i += 1
+            continue
+        i += 1
+        while i < len(lines):
+            sub_clean = _strip_yaml_comment(lines[i])
+            if not sub_clean.strip():
+                i += 1
+                continue
+            if not lines[i].startswith("      "):
+                break
+            entry_m = re.match(r"^\s+([A-Za-z0-9_-]+)\s*:\s*([A-Za-z0-9_-]+)\s*$", sub_clean)
+            if entry_m:
+                perms[entry_m.group(1)] = entry_m.group(2)
+            i += 1
+    return perms
 
 
 def _load_module(name: str, path: pathlib.Path):
@@ -527,6 +639,46 @@ class ReleasePublishGateTests(unittest.TestCase):
             text=True,
         )
         self.assertEqual(excl_proc.returncode, 2)
+
+    def test_all_workflows_enforce_least_privilege_permissions(self) -> None:
+        workflow_files = sorted(
+            p for p in WORKFLOWS_DIR.iterdir() if p.is_file() and p.suffix in (".yml", ".yaml")
+        )
+        self.assertTrue(workflow_files, "Expected at least one workflow file under .github/workflows/")
+
+        for wf_path in workflow_files:
+            rel = f".github/workflows/{wf_path.name}"
+            with self.subTest(workflow=rel):
+                errs = check_workflow_top_level_permissions(rel, wf_path.read_text(encoding="utf-8"))
+                self.assertEqual(errs, [], f"Least-privilege top-level permissions violation in {rel}: {errs}")
+
+        # Pages workflow must split staging into read-only build job and isolate write scopes to deploy.
+        pages_text = PAGES_WORKFLOW_PATH.read_text(encoding="utf-8")
+        build_perms = _extract_job_permissions(pages_text, "build")
+        self.assertFalse(any(level == "write" for level in build_perms.values()), build_perms)
+        deploy_header = _extract_job_header(pages_text, "deploy")
+        self.assertRegex(deploy_header, r"(?m)^    needs:\s*(\[\s*build\s*\]|build)\s*$")
+        deploy_perms = _extract_job_permissions(pages_text, "deploy")
+        self.assertEqual(deploy_perms.get("pages"), "write")
+        self.assertEqual(deploy_perms.get("id-token"), "write")
+
+        # Negative fixtures: omitted permissions and top-level write scopes MUST fail.
+        missing_perms = "name: Bad\non: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps: []\n"
+        self.assertTrue(
+            any("missing explicit top-level 'permissions:'" in e for e in check_workflow_top_level_permissions("bad.yml", missing_perms))
+        )
+        top_write = "name: Bad\non: [push]\npermissions:\n  contents: write\njobs:\n  test:\n    runs-on: ubuntu-latest\n"
+        self.assertTrue(
+            any("not read-only" in e for e in check_workflow_top_level_permissions("bad.yml", top_write))
+        )
+        top_pages_write = "name: Bad\non: [push]\npermissions:\n  contents: read\n  pages: write\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n"
+        self.assertTrue(
+            any("pages: write" in e for e in check_workflow_top_level_permissions("bad.yml", top_pages_write))
+        )
+        write_all = "name: Bad\non: [push]\npermissions: write-all\njobs:\n  test:\n    runs-on: ubuntu-latest\n"
+        self.assertTrue(
+            any("write-all" in e for e in check_workflow_top_level_permissions("bad.yml", write_all))
+        )
 
 
 if __name__ == "__main__":

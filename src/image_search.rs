@@ -1463,17 +1463,14 @@ fn rank_images(
             .collect();
 
         // Stage 2: Exact f16/f32 dot-product rescore for shortlisted image candidates from SQLite PK.
-        if !candidates.is_empty()
-            && let Ok(mut exact_stmt) = snapshot
-                .prepare_cached("SELECT vector FROM image_embedding WHERE id=?1 AND model=?2")
-        {
+        if !candidates.is_empty() {
+            let ids: Vec<i64> = candidates
+                .iter()
+                .map(|(idx, _)| matrix.rows[*idx].id)
+                .collect();
+            let exact_scores = fetch_exact_image_scores(snapshot, &ids, query);
             for (idx, score) in &mut candidates {
-                let id = matrix.rows[*idx].id;
-                if let Ok(Some(blob)) = exact_stmt
-                    .query_row(params![id, MODEL_ID], |r| r.get::<_, Vec<u8>>(0))
-                    .optional()
-                    && let Some(exact) = dot_blob_f32(&blob, query)
-                {
+                if let Some(&exact) = exact_scores.get(&matrix.rows[*idx].id) {
                     *score = exact;
                 }
             }
@@ -1501,17 +1498,14 @@ fn rank_images(
             shortlist.select_nth_unstable_by(shortlist_cap - 1, |a, b| b.1.total_cmp(&a.1));
             shortlist.truncate(shortlist_cap);
         }
-        if !shortlist.is_empty()
-            && let Ok(mut exact_stmt) = snapshot
-                .prepare_cached("SELECT vector FROM image_embedding WHERE id=?1 AND model=?2")
-        {
+        if !shortlist.is_empty() {
+            let ids: Vec<i64> = shortlist
+                .iter()
+                .map(|(idx, _)| matrix.rows[*idx].id)
+                .collect();
+            let exact_scores = fetch_exact_image_scores(snapshot, &ids, query);
             for (idx, _) in shortlist {
-                let id = matrix.rows[idx].id;
-                if let Ok(Some(blob)) = exact_stmt
-                    .query_row(params![id, MODEL_ID], |r| r.get::<_, Vec<u8>>(0))
-                    .optional()
-                    && let Some(exact) = dot_blob_f32(&blob, query)
-                {
+                if let Some(&exact) = exact_scores.get(&matrix.rows[idx].id) {
                     scores[idx] = exact;
                 }
             }
@@ -1545,6 +1539,37 @@ fn rank_images(
         })
         .take(limit)
         .collect()
+}
+
+fn fetch_exact_image_scores(
+    snapshot: &Connection,
+    ids: &[i64],
+    query: &[f32],
+) -> std::collections::HashMap<i64, f32> {
+    let mut exact_scores = std::collections::HashMap::new();
+    if ids.is_empty() {
+        return exact_scores;
+    }
+    let Ok(ids_json) = serde_json::to_string(ids) else {
+        return exact_scores;
+    };
+    let Ok(mut exact_stmt) = snapshot.prepare_cached(
+        "SELECT id, vector FROM image_embedding WHERE model=?1 AND id IN (SELECT value FROM json_each(?2))",
+    ) else {
+        return exact_scores;
+    };
+    if let Ok(mut rows) = exact_stmt.query(params![MODEL_ID, ids_json]) {
+        exact_scores.reserve(ids.len());
+        while let Ok(Some(row)) = rows.next() {
+            if let Ok(id) = row.get::<_, i64>(0)
+                && let Ok(rusqlite::types::ValueRef::Blob(blob)) = row.get_ref(1)
+                && let Some(exact) = dot_blob_f32(blob, query)
+            {
+                exact_scores.insert(id, exact);
+            }
+        }
+    }
+    exact_scores
 }
 
 #[cfg(test)]
@@ -3136,5 +3161,273 @@ mod tests {
         assert!(read_has_vectors(&reader).unwrap());
         drop(reader);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn batched_rank_images_matches_baseline_including_missing_and_malformed_vectors() {
+        let root = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-img-parity-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let images = root.join("images");
+        fs::create_dir_all(&images).unwrap();
+        let db = root.join("index.sqlite");
+        let (mut writer, _lease) = crate::open_write(&db, false).unwrap();
+
+        let query = query_vector();
+        let make_vec = |alpha: f32, slot: usize| -> Vec<f32> {
+            let mut v = vec![0.0_f32; DIMENSIONS];
+            v[0] = alpha;
+            v[1 + (slot % (DIMENSIONS - 1))] = (1.0 - alpha * alpha).max(0.0).sqrt();
+            v
+        };
+
+        // 0: normal exact vector (0.96)
+        // 1: missing row in image_embedding -> keeps Stage 1 approximate score (~0.93)
+        // 2: malformed blob in image_embedding -> keeps Stage 1 approximate score (~0.91)
+        // 3: wrong model in image_embedding -> keeps Stage 1 approximate score (~0.89)
+        // 4 & 5: exact tie (0.87) -> path ascending tie-break (a_tie.png before b_tie.png)
+        let specs: &[(i64, &str, f32, &str)] = &[
+            (1, "exact.png", 0.96, "exact"),
+            (2, "missing.png", 0.93, "missing"),
+            (3, "malformed.png", 0.91, "malformed"),
+            (4, "wrong_model.png", 0.89, "wrong_model"),
+            (5, "b_tie.png", 0.87, "exact"),
+            (6, "a_tie.png", 0.87, "exact"),
+        ];
+
+        let mut matrix = QuantizedMatrix::<ImageRow>::new(DIMENSIONS);
+        let tx = writer.transaction().unwrap();
+        for &(id, name, alpha, mode) in specs {
+            let path = images.join(name);
+            fs::write(&path, format!("fixture {name}")).unwrap();
+            let stamp = local_stamp(&path, false).unwrap();
+            let blob = pack(&make_vec(alpha, id as usize));
+            match mode {
+                "exact" => {
+                    tx.execute(
+                        "INSERT INTO image_embedding VALUES (?1,?2,?3,?4)",
+                        params![id, MODEL_ID, &stamp, &blob],
+                    )
+                    .unwrap();
+                }
+                "malformed" => {
+                    tx.execute(
+                        "INSERT INTO image_embedding VALUES (?1,?2,?3,?4)",
+                        params![id, MODEL_ID, &stamp, vec![1u8, 2, 3, 4]],
+                    )
+                    .unwrap();
+                }
+                "wrong_model" => {
+                    tx.execute(
+                        "INSERT INTO image_embedding VALUES (?1,?2,?3,?4)",
+                        params![id, "other-model", &stamp, &blob],
+                    )
+                    .unwrap();
+                }
+                "missing" => {}
+                _ => unreachable!(),
+            }
+            assert!(matrix.push_with_id(
+                id,
+                ImageRow {
+                    id,
+                    path: path.to_string_lossy().into_owned().into_boxed_str(),
+                    name: name.into(),
+                    availability: "local".into(),
+                    stamp: stamp.into_boxed_str(),
+                },
+                &blob,
+            ));
+        }
+        tx.commit().unwrap();
+        drop((writer, _lease));
+
+        let reader = open_read(&db).unwrap();
+        let hits = read_snapshot(&reader, |snapshot| {
+            Ok(rank_images(snapshot, &matrix, &query, 10))
+        })
+        .unwrap();
+
+        let names: Vec<&str> = hits.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "exact.png",
+                "missing.png",
+                "malformed.png",
+                "wrong_model.png",
+                "a_tie.png",
+                "b_tie.png",
+            ]
+        );
+        // Exact vector was rescored from SQLite, while missing/malformed/wrong-model kept Stage 1 scores.
+        let stage1_scores: Vec<f32> = matrix.scores(&query).collect();
+        assert_eq!(hits[1].score, Some(f64::from(stage1_scores[1])));
+        assert_eq!(hits[2].score, Some(f64::from(stage1_scores[2])));
+        assert_eq!(hits[3].score, Some(f64::from(stage1_scores[3])));
+        assert_eq!(hits[4].score, hits[5].score);
+
+        drop(reader);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rank_images_stage2_executes_o1_sqlite_queries_across_limits() {
+        use rusqlite::ffi;
+        use std::ffi::{CStr, c_char, c_int, c_void};
+
+        #[derive(Default)]
+        struct StmtCounts {
+            total: usize,
+            vec_fetch: usize,
+        }
+
+        unsafe extern "C" fn count_stmts(
+            _mask: u32,
+            ctx: *mut c_void,
+            _stmt: *mut c_void,
+            sql: *mut c_void,
+        ) -> c_int {
+            if !ctx.is_null() && !sql.is_null() {
+                let counts = unsafe { &mut *ctx.cast::<StmtCounts>() };
+                let s = unsafe { CStr::from_ptr(sql.cast::<c_char>()) }.to_string_lossy();
+                counts.total += 1;
+                if s.contains("FROM image_embedding") {
+                    counts.vec_fetch += 1;
+                }
+            }
+            0
+        }
+        struct TraceGuard(*mut ffi::sqlite3);
+        impl Drop for TraceGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    ffi::sqlite3_trace_v2(self.0, 0, None, std::ptr::null_mut());
+                }
+            }
+        }
+
+        for &(label, rows, use_ivf) in &[("ivf", 4_200usize, true), ("non_ivf", 1_000usize, false)]
+        {
+            let root = fs::canonicalize(std::env::temp_dir())
+                .unwrap()
+                .join(format!("lumen-img-o1-{label}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            let images = root.join("images");
+            fs::create_dir_all(&images).unwrap();
+            let db = root.join("index.sqlite");
+            let (mut writer, _lease) = crate::open_write(&db, false).unwrap();
+
+            let query = query_vector();
+            let mut seed = 0x1a9e_2026_2001_u64;
+            let mut next_f32 = || -> f32 {
+                seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = seed;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                let u = ((z ^ (z >> 31)) >> 40) as f32 / ((1_u32 << 24) as f32);
+                u * 2.0 - 1.0
+            };
+
+            let mut matrix = QuantizedMatrix::<ImageRow>::new(DIMENSIONS);
+            let tx = writer.transaction().unwrap();
+            for idx in 0..rows {
+                let id = (idx + 1) as i64;
+                let name = format!("img_{idx:04}.png");
+                let mut v = vec![0.0_f32; DIMENSIONS];
+                for slot in v.iter_mut().take(32) {
+                    *slot = next_f32();
+                }
+                let is_aligned = idx < 120;
+                let (path_s, stamp_s) = if is_aligned {
+                    let alpha = 0.96 - (idx as f32) * 0.001;
+                    v[0] = 0.0;
+                    let n = v.iter().map(|&x| x * x).sum::<f32>().sqrt().max(1e-6);
+                    let beta = (1.0 - alpha * alpha).sqrt();
+                    for x in &mut v {
+                        *x = (*x / n) * beta;
+                    }
+                    v[0] = alpha;
+                    let path = images.join(&name);
+                    fs::write(&path, format!("fixture image {idx}")).unwrap();
+                    let stamp = local_stamp(&path, false).unwrap();
+                    (path.to_string_lossy().into_owned(), stamp)
+                } else {
+                    v[0] *= 0.08;
+                    let n = v.iter().map(|&x| x * x).sum::<f32>().sqrt().max(1e-6);
+                    for x in &mut v {
+                        *x /= n;
+                    }
+                    (
+                        images.join(&name).to_string_lossy().into_owned(),
+                        "0:0:10:1:0".to_owned(),
+                    )
+                };
+                let blob = pack(&v);
+                if is_aligned {
+                    tx.execute(
+                        "INSERT INTO image_embedding VALUES (?1,?2,?3,?4)",
+                        params![id, MODEL_ID, &stamp_s, &blob],
+                    )
+                    .unwrap();
+                }
+                assert!(matrix.push_with_id(
+                    id,
+                    ImageRow {
+                        id,
+                        path: path_s.into_boxed_str(),
+                        name: name.into_boxed_str(),
+                        availability: "local".into(),
+                        stamp: stamp_s.into_boxed_str(),
+                    },
+                    &blob,
+                ));
+            }
+            tx.commit().unwrap();
+            drop((writer, _lease));
+
+            if use_ivf {
+                matrix.ensure_ivf();
+                assert!(matrix.has_ivf());
+            } else {
+                assert!(!matrix.has_ivf());
+            }
+
+            let reader = open_read(&db).unwrap();
+            let measure = |limit: usize| -> (usize, StmtCounts) {
+                let mut counts = StmtCounts::default();
+                let handle = unsafe { reader.handle() };
+                let guard = TraceGuard(handle);
+                unsafe {
+                    ffi::sqlite3_trace_v2(
+                        handle,
+                        ffi::SQLITE_TRACE_STMT,
+                        Some(count_stmts),
+                        (&raw mut counts).cast(),
+                    );
+                }
+                let hits = read_snapshot(&reader, |snapshot| {
+                    Ok(rank_images(snapshot, &matrix, &query, limit))
+                })
+                .unwrap();
+                drop(guard);
+                (hits.len(), counts)
+            };
+
+            let (len_16, c16) = measure(16);
+            let (len_100, c100) = measure(100);
+            assert_eq!(len_16, 16, "{label}: expected 16 hits");
+            assert_eq!(len_100, 100, "{label}: expected 100 hits");
+            assert_eq!(c16.vec_fetch, 1, "{label} limit=16 vec_fetch");
+            assert_eq!(c100.vec_fetch, 1, "{label} limit=100 vec_fetch");
+            assert_eq!(
+                c16.total, c100.total,
+                "{label}: SQLite statement count must stay O(1) as limit grows 16 -> 100"
+            );
+
+            drop(reader);
+            let _ = fs::remove_dir_all(&root);
+        }
     }
 }

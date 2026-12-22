@@ -185,6 +185,9 @@ pub enum UiToHost {
         enabled: bool,
         limit: usize,
     },
+    SetClipboardIgnoredApps {
+        apps: Vec<String>,
+    },
     ResolveClipboardMigration {
         keep_enabled: bool,
         #[serde(default)]
@@ -1263,6 +1266,8 @@ pub struct SettingsSnapshot {
     #[serde(default)]
     pub skip_clip_delete_confirmation: bool,
     pub clipboard_limit: usize,
+    #[serde(default)]
+    pub clipboard_ignored_apps: Vec<String>,
     pub clipboard_items: Vec<ClipboardItemView>,
     pub selection_enabled: bool,
     pub bookmarks_enabled: bool,
@@ -1351,6 +1356,7 @@ impl Default for SettingsSnapshot {
             clipboard_migration_pending: false,
             skip_clip_delete_confirmation: false,
             clipboard_limit: 0,
+            clipboard_ignored_apps: Vec::new(),
             clipboard_items: Vec::new(),
             selection_enabled: false,
             bookmarks_enabled: false,
@@ -1609,6 +1615,9 @@ mod tests {
             UiToHost::SetClipboardConfig {
                 enabled: true,
                 limit: 200,
+            },
+            UiToHost::SetClipboardIgnoredApps {
+                apps: vec!["1password".to_string(), "keepassxc".to_string()],
             },
             UiToHost::ResolveClipboardMigration {
                 keep_enabled: false,
@@ -1980,6 +1989,7 @@ mod tests {
             clipboard_migration_pending: false,
             skip_clip_delete_confirmation: false,
             clipboard_limit: 250,
+            clipboard_ignored_apps: vec!["1password".to_string()],
             clipboard_items: vec![ClipboardItemView {
                 id: "clip-1".to_string(),
                 kind: "text".to_string(),
@@ -2623,6 +2633,7 @@ mod tests {
                 UiToHost::ExportDiagnosticsReport { .. } => "export_diagnostics_report",
                 UiToHost::SetLaunchAtLogin { .. } => "set_launch_at_login",
                 UiToHost::SetClipboardConfig { .. } => "set_clipboard_config",
+                UiToHost::SetClipboardIgnoredApps { .. } => "set_clipboard_ignored_apps",
                 UiToHost::ResolveClipboardMigration { .. } => "resolve_clipboard_migration",
                 UiToHost::SetClipDeleteConfirmation { .. } => "set_clip_delete_confirmation",
                 UiToHost::CountClips { .. } => "count_clips",

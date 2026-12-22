@@ -561,6 +561,12 @@ impl HostCore {
                 effects.push(HostEffect::ResizePanel);
                 effects
             }
+            UiToHost::SetClipboardIgnoredApps { apps } => {
+                self.settings_mut().set_clipboard_ignored_apps(apps);
+                let mut effects = self.persist_settings();
+                effects.push(self.settings_snapshot_effect());
+                effects
+            }
             UiToHost::ResolveClipboardMigration {
                 keep_enabled,
                 clear_history,

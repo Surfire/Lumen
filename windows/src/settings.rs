@@ -331,6 +331,8 @@ pub struct WinSettings {
     pub skip_clip_delete_confirmation: bool,
     #[serde(default = "default_clipboard_limit")]
     pub clipboard_limit: usize,
+    #[serde(default)]
+    pub clipboard_ignored_apps: Vec<String>,
     #[serde(default = "default_true")]
     pub selection_enabled: bool,
     #[serde(default = "default_true")]
@@ -406,6 +408,7 @@ impl Default for WinSettings {
             clipboard_migration_pending: false,
             skip_clip_delete_confirmation: false,
             clipboard_limit: DEFAULT_CLIPBOARD_LIMIT,
+            clipboard_ignored_apps: Vec::new(),
             selection_enabled: true,
             bookmarks_enabled: true,
             currency_auto_refresh: true,
@@ -490,6 +493,9 @@ impl WinSettings {
     /// Clamps and normalizes bounded configuration fields in place.
     pub fn normalize(&mut self) {
         self.clipboard_limit = clamp_clipboard_limit(self.clipboard_limit);
+        self.clipboard_ignored_apps = crate::clipboard::normalize_clipboard_ignored_apps(
+            std::mem::take(&mut self.clipboard_ignored_apps),
+        );
         self.theme_mode = normalize_theme_mode(&self.theme_mode).to_string();
         let trimmed_lang = self.translation_target_lang.trim();
         if trimmed_lang.is_empty() {
@@ -717,6 +723,11 @@ impl WinSettings {
         self.clipboard_limit = clamp_clipboard_limit(limit);
         self.clipboard_default_migrated = true;
         self.clipboard_migration_pending = false;
+    }
+
+    /// Updates the normalized, deduplicated list of Windows process names excluded from clipboard capture.
+    pub fn set_clipboard_ignored_apps(&mut self, apps: Vec<String>) {
+        self.clipboard_ignored_apps = crate::clipboard::normalize_clipboard_ignored_apps(apps);
     }
 
     /// Resolves the one-time clipboard default-off upgrade migration banner.
@@ -2115,6 +2126,60 @@ mod tests {
         settings.save(&path).expect("save settings");
         let loaded = WinSettings::load(&path).expect("reload settings");
         assert!(!loaded.file_indexing_enabled);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clipboard_ignored_apps_defaults_normalizes_and_persists_json() {
+        let dir = std::env::temp_dir().join(format!(
+            "lumen-win-clipboard-ignored-apps-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Default and legacy JSON without `clipboard_ignored_apps` default to empty.
+        assert!(WinSettings::default().clipboard_ignored_apps.is_empty());
+        let legacy_path = dir.join("legacy.json");
+        fs::write(&legacy_path, r#"{"clipboard_enabled":true}"#).unwrap();
+        let legacy = WinSettings::load(&legacy_path).expect("load legacy settings");
+        assert!(legacy.clipboard_ignored_apps.is_empty());
+
+        // 2. Setter normalizes path prefixes, case, whitespace, `.exe`, and deduplicates.
+        let path = dir.join("ignored.json");
+        let mut settings = WinSettings::default();
+        settings.set_clipboard_ignored_apps(vec![
+            r"  C:\Program Files\1Password\1Password.EXE  ".to_string(),
+            "1password".to_string(),
+            "KeePassXC.exe".to_string(),
+            "   ".to_string(),
+            ".exe".to_string(),
+        ]);
+        assert_eq!(
+            settings.clipboard_ignored_apps,
+            vec!["1password", "keepassxc"]
+        );
+
+        settings.save(&path).expect("save settings");
+        let loaded = WinSettings::load(&path).expect("reload settings");
+        assert_eq!(
+            loaded.clipboard_ignored_apps,
+            vec!["1password", "keepassxc"]
+        );
+
+        // 3. Unnormalized values in JSON on disk are normalized during load().
+        let raw_path = dir.join("raw.json");
+        fs::write(
+            &raw_path,
+            r#"{"clipboard_ignored_apps":["  Bitwarden.EXE ","bitwarden","C:\\Tools\\Secret.exe"]}"#,
+        )
+        .unwrap();
+        let normalized = WinSettings::load(&raw_path).expect("load raw settings");
+        assert_eq!(
+            normalized.clipboard_ignored_apps,
+            vec!["bitwarden", "secret"]
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

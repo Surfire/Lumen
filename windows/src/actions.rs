@@ -253,7 +253,7 @@ pub fn build_context_actions_for_locale_with_pin(
                 let preview_label = if row.availability.as_deref() == Some("placeholder") {
                     t("window.sync_preview_a37d29")
                 } else {
-                    t("clipboard.preview_f1fbb2")
+                    t("ui.inline_preview_5a0ed8")
                 };
                 items.push(ContextActionItem {
                     id: "preview".to_string(),
@@ -284,7 +284,7 @@ pub fn build_context_actions_for_locale_with_pin(
 
             items.push(ContextActionItem {
                 id: "search_in_parent".to_string(),
-                label: t("ui.search_in_parent_folder_c7d3ed"),
+                label: t("window.search_in_parent_folder"),
                 shortcut: None,
                 destructive: false,
             });
@@ -390,7 +390,7 @@ pub fn build_context_actions_for_locale_with_pin(
         ResultKind::QuickSwitchFolder => vec![
             ContextActionItem {
                 id: "open".to_string(),
-                label: t("settings.open_folder_027760"),
+                label: t("window.open_folder"),
                 shortcut: Some("Enter".to_string()),
                 destructive: false,
             },

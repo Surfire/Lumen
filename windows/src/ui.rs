@@ -416,7 +416,12 @@ mod tests {
         assert!(SETTINGS_HTML.contains("update-channel-select"));
         assert!(SETTINGS_HTML.contains("update-copy-error-btn"));
         assert!(SETTINGS_HTML.contains("用爱和"));
-        assert!(SETTINGS_HTML.contains("Built with love and"));
+        assert!(SETTINGS_HTML.contains("settings.built_with_love_and_gemini_c13c2c"));
+        assert!(SETTINGS_JS.contains("about.colophon_template"));
+        assert!(
+            crate::i18n::t("en", "settings.built_with_love_and_gemini_c13c2c")
+                .contains("Built with love and")
+        );
         assert!(SETTINGS_HTML.contains("Gemini"));
         assert!(SETTINGS_HTML.contains("打造"));
         assert!(!SETTINGS_JS.contains("if (!recordingHotkey || isImeActive(e))"));

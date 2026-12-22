@@ -225,6 +225,10 @@ impl AgentRuntime {
                         session_id: real_sid,
                         code: "agent_panic".to_owned(),
                         message: "agent worker thread panicked".to_owned(),
+                        retryable: Some(true),
+                        suggested_action: Some("retry".to_owned()),
+                        retry_after_secs: None,
+                        technical_detail: Some("agent worker thread panicked".to_owned()),
                     });
                 }
                 // Mark thread finished; handle will be joined on next reap or shutdown.

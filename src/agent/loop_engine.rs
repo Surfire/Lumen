@@ -101,11 +101,16 @@ pub(crate) fn execute_run_with_guard(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
+            let classified = classify_agent_error(&err);
             emit(AgentEvent::Error {
                 run_id: run_id.to_owned(),
                 session_id: real_sid,
-                code: classify_error_code(&err),
+                code: classified.code,
                 message: err.to_string(),
+                retryable: Some(classified.retryable),
+                suggested_action: Some(classified.suggested_action),
+                retry_after_secs: classified.retry_after_secs,
+                technical_detail: classified.technical_detail,
             });
         }
     }
@@ -192,15 +197,24 @@ fn execute_run_inner(
         } else {
             REMOTE_CONTEXT_BUDGET_BYTES
         };
-    let mut history: LiveHistory = if let Some(sid) = session_id.as_deref() {
-        if let Some(detail) = deps.store.get_session(sid)? {
-            build_live_history(&detail.messages, context_budget)
+    let (mut history, reused_trailing_user_seq): (LiveHistory, Option<i64>) =
+        if let Some(sid) = session_id.as_deref() {
+            if let Some(detail) = deps.store.get_session(sid)? {
+                let trailing_seq = detail
+                    .messages
+                    .last()
+                    .filter(|m| m.role == "user" && m.content == prompt)
+                    .map(|m| m.seq);
+                (
+                    build_live_history(&detail.messages, context_budget),
+                    trailing_seq,
+                )
+            } else {
+                (LiveHistory::new(), None)
+            }
         } else {
-            LiveHistory::new()
-        }
-    } else {
-        LiveHistory::new()
-    };
+            (LiveHistory::new(), None)
+        };
 
     // Fast-path (<5ms) first-turn pre-assembly for 1..=5 locally resident indexed selected_files.
     let preassembled = if history.is_empty() {
@@ -223,29 +237,32 @@ fn execute_run_inner(
         preassembled.as_ref().map(|p| p.context_block.as_str()),
     );
 
-    let user_msg_seq = if let Some(sid) = session_id.as_deref() {
-        Some(
-            deps.store
-                .append_message(
-                    sid,
-                    "user",
-                    &prompt,
-                    None,
-                    None,
-                    user_ctx_json.as_deref(),
-                    None,
-                )?
-                .seq,
-        )
+    let user_history_idx = if reused_trailing_user_seq.is_some() {
+        // Retry of an unanswered user turn: reuse the persisted user message and its
+        // already-loaded history entry so neither SQLite nor the model sees duplicates.
+        history.len().saturating_sub(1)
     } else {
-        None
+        let seq = if let Some(sid) = session_id.as_deref() {
+            Some(
+                deps.store
+                    .append_message(
+                        sid,
+                        "user",
+                        &prompt,
+                        None,
+                        None,
+                        user_ctx_json.as_deref(),
+                        None,
+                    )?
+                    .seq,
+            )
+        } else {
+            None
+        };
+        let idx = history.len();
+        history.push(ModelMessage::text("user", enriched_user_message), seq);
+        idx
     };
-
-    let user_history_idx = history.len();
-    history.push(
-        ModelMessage::text("user", enriched_user_message),
-        user_msg_seq,
-    );
 
     let memory_text = deps
         .home
@@ -2263,19 +2280,164 @@ fn has_context(ctx: &ContextAttachment) -> bool {
         || ctx.active_skill.is_some()
 }
 
-fn classify_error_code(err: &anyhow::Error) -> String {
-    let msg = err.to_string().to_ascii_lowercase();
-    if msg.contains("http 401") || msg.contains("http 403") {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClassifiedAgentError {
+    pub code: String,
+    pub retryable: bool,
+    pub suggested_action: String,
+    pub retry_after_secs: Option<u64>,
+    pub technical_detail: Option<String>,
+}
+
+const MAX_TECHNICAL_DETAIL_CHARS: usize = 2000;
+
+fn sanitize_technical_detail(raw: &str) -> Option<String> {
+    let mut cleaned = String::with_capacity(raw.len().min(MAX_TECHNICAL_DETAIL_CHARS));
+    for ch in raw.chars() {
+        if ch == '\n' || ch == '\t' || !ch.is_control() {
+            cleaned.push(ch);
+        }
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().count() > MAX_TECHNICAL_DETAIL_CHARS {
+        let truncated: String = trimmed.chars().take(MAX_TECHNICAL_DETAIL_CHARS).collect();
+        Some(format!("{truncated}…"))
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn extract_retry_after_secs(msg_lower: &str) -> Option<u64> {
+    const MARKERS: [&str; 4] = [
+        "retry-after:",
+        "retry-after ",
+        "retry after ",
+        "try again in ",
+    ];
+    for marker in MARKERS {
+        if let Some(pos) = msg_lower.find(marker) {
+            let tail = msg_lower[pos + marker.len()..].trim_start();
+            let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty()
+                && let Ok(secs) = digits.parse::<u64>()
+                && secs > 0
+                && secs <= 3600
+            {
+                return Some(secs);
+            }
+        }
+    }
+    None
+}
+
+fn classify_error_code_from_str(msg: &str) -> String {
+    if msg.contains("http 401")
+        || msg.contains("http 403")
+        || msg.contains("unauthorized")
+        || msg.contains("invalid api key")
+        || msg.contains("authentication failed")
+        || msg.contains("invalid_api_key")
+    {
         "auth".to_owned()
-    } else if msg.contains("timed out") || msg.contains("timeout") {
+    } else if msg.contains("http 429")
+        || msg.contains("rate limit")
+        || msg.contains("rate_limit")
+        || msg.contains("too many requests")
+        || msg.contains("quota exceeded")
+        || msg.contains("throttl")
+    {
+        "rate_limited".to_owned()
+    } else if msg.contains("http 500")
+        || msg.contains("http 502")
+        || msg.contains("http 503")
+        || msg.contains("http 504")
+        || msg.contains("http 529")
+        || msg.contains("internal server error")
+        || msg.contains("bad gateway")
+        || msg.contains("service unavailable")
+        || msg.contains("gateway timeout")
+        || msg.contains("overloaded")
+    {
+        "server_error".to_owned()
+    } else if msg.contains("already has an active run") {
+        "active_run".to_owned()
+    } else if msg.contains("requires native host transport")
+        || msg.contains("unsupported provider url scheme")
+    {
+        "unsupported_transport".to_owned()
+    } else if msg.contains("provider model must not be empty")
+        || msg.contains("configure an ai provider")
+        || msg.contains("no provider")
+        || msg.contains("api key is required")
+        || msg.contains("missing api key")
+        || msg.contains("base_url must not be empty")
+        || msg.contains("base url must not be empty")
+        || msg.contains("provider base_url")
+    {
+        "provider_unconfigured".to_owned()
+    } else if msg.contains("http 400")
+        || msg.contains("http 404")
+        || msg.contains("http 413")
+        || msg.contains("http 422")
+        || msg.contains("prompt must not be empty")
+        || msg.contains("invalid request")
+        || msg.contains("invalid_request")
+        || msg.contains("context length")
+        || msg.contains("too many tokens")
+        || msg.contains("model not found")
+    {
+        "invalid_request".to_owned()
+    } else if msg.contains("timed out") || msg.contains("timeout") || msg.contains("deadline") {
         "timeout".to_owned()
     } else if msg.contains("redirect") {
         "redirected".to_owned()
-    } else if msg.contains("connect") || msg.contains("transport") {
+    } else if msg.contains("connect")
+        || msg.contains("transport")
+        || msg.contains("dns")
+        || msg.contains("tls")
+        || msg.contains("ssl")
+        || msg.contains("network")
+    {
         "transport".to_owned()
     } else {
         "agent_error".to_owned()
     }
+}
+
+pub fn classify_error_code(err: &anyhow::Error) -> String {
+    let msg = err.to_string().to_ascii_lowercase();
+    classify_error_code_from_str(&msg)
+}
+
+pub fn classify_error_message(raw: &str) -> ClassifiedAgentError {
+    let msg_lower = raw.to_ascii_lowercase();
+    let code = classify_error_code_from_str(&msg_lower);
+    let (retryable, suggested_action) = match code.as_str() {
+        "auth" | "provider_unconfigured" | "unsupported_transport" => (false, "open_settings"),
+        "rate_limited" | "active_run" => (true, "wait_and_retry"),
+        "server_error" | "timeout" | "transport" | "redirected" | "agent_error" => (true, "retry"),
+        "invalid_request" => (false, "dismiss"),
+        _ => (true, "retry"),
+    };
+    let retry_after_secs = if code == "rate_limited" {
+        extract_retry_after_secs(&msg_lower)
+    } else {
+        None
+    };
+    ClassifiedAgentError {
+        code,
+        retryable,
+        suggested_action: suggested_action.to_owned(),
+        retry_after_secs,
+        technical_detail: sanitize_technical_detail(raw),
+    }
+}
+
+pub fn classify_agent_error(err: &anyhow::Error) -> ClassifiedAgentError {
+    classify_error_message(&err.to_string())
 }
 
 pub fn validate_request_basics(req: &RunRequest) -> Result<()> {
@@ -2294,4 +2456,91 @@ pub fn validate_request_basics(req: &RunRequest) -> Result<()> {
         anyhow::bail!("provider model must not be empty");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod error_classification_tests {
+    use super::*;
+    use crate::agent::types::AgentEvent;
+
+    #[test]
+    fn classifies_http_and_runtime_errors_with_recovery_metadata() {
+        let rl = classify_error_message("HTTP 429: rate limit exceeded; retry-after: 12");
+        assert_eq!(rl.code, "rate_limited");
+        assert!(rl.retryable);
+        assert_eq!(rl.suggested_action, "wait_and_retry");
+        assert_eq!(rl.retry_after_secs, Some(12));
+        assert!(rl.technical_detail.as_deref().unwrap().contains("HTTP 429"));
+
+        let srv = classify_error_message("HTTP 503: upstream service unavailable");
+        assert_eq!(srv.code, "server_error");
+        assert!(srv.retryable);
+        assert_eq!(srv.suggested_action, "retry");
+
+        let auth401 = classify_error_message("HTTP 401: invalid_api_key");
+        assert_eq!(auth401.code, "auth");
+        assert!(!auth401.retryable);
+        assert_eq!(auth401.suggested_action, "open_settings");
+
+        let auth403 = classify_error_message("HTTP 403: forbidden");
+        assert_eq!(auth403.code, "auth");
+        assert!(!auth403.retryable);
+        assert_eq!(auth403.suggested_action, "open_settings");
+
+        let active =
+            classify_error_message("session 'sess_abc123' already has an active run (run_xyz789)");
+        assert_eq!(active.code, "active_run");
+        assert!(active.retryable);
+        assert_eq!(active.suggested_action, "wait_and_retry");
+
+        let unconf = classify_error_message("provider model must not be empty");
+        assert_eq!(unconf.code, "provider_unconfigured");
+        assert!(!unconf.retryable);
+        assert_eq!(unconf.suggested_action, "open_settings");
+
+        let unsup = classify_error_message(
+            "HTTPS provider requires native host transport (URLSession / WinHTTP)",
+        );
+        assert_eq!(unsup.code, "unsupported_transport");
+        assert!(!unsup.retryable);
+        assert_eq!(unsup.suggested_action, "open_settings");
+
+        let bad_req = classify_error_message("HTTP 400: maximum context length exceeded");
+        assert_eq!(bad_req.code, "invalid_request");
+        assert!(!bad_req.retryable);
+        assert_eq!(bad_req.suggested_action, "dismiss");
+
+        let timeout = classify_error_message("request timed out after 30s");
+        assert_eq!(timeout.code, "timeout");
+        assert!(timeout.retryable);
+        assert_eq!(timeout.suggested_action, "retry");
+    }
+
+    #[test]
+    fn agent_event_error_deserializes_legacy_json_without_optional_fields() {
+        let legacy = r#"{"type":"error","run_id":"run_1","code":"auth","message":"HTTP 401"}"#;
+        let ev: AgentEvent = serde_json::from_str(legacy).expect("legacy error JSON must parse");
+        match ev {
+            AgentEvent::Error {
+                run_id,
+                session_id,
+                code,
+                message,
+                retryable,
+                suggested_action,
+                retry_after_secs,
+                technical_detail,
+            } => {
+                assert_eq!(run_id, "run_1");
+                assert_eq!(session_id, None);
+                assert_eq!(code, "auth");
+                assert_eq!(message, "HTTP 401");
+                assert_eq!(retryable, None);
+                assert_eq!(suggested_action, None);
+                assert_eq!(retry_after_secs, None);
+                assert_eq!(technical_detail, None);
+            }
+            other => panic!("expected Error event, got {other:?}"),
+        }
+    }
 }

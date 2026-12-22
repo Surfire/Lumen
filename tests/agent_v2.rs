@@ -3292,3 +3292,189 @@ fn p1_7_pdf_page_sql_and_multifile_preassembly_first_turn() {
         "read_file(path, page=3) deep read must work seamlessly: {deep_tool_out}"
     );
 }
+
+#[test]
+fn structured_error_events_and_retry_without_duplicate_user_message() {
+    let srv = MockServer::start(vec![
+        MockHttpReply::status(
+            429,
+            "application/json",
+            r#"{"error":{"message":"Rate limit exceeded; try again in 5 seconds"}}"#.to_owned(),
+        ),
+        MockHttpReply::status(
+            503,
+            "application/json",
+            r#"{"error":{"message":"Upstream model overloaded"}}"#.to_owned(),
+        ),
+        MockHttpReply::ok(
+            "text/event-stream",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Recovered cleanly!\"}}]}\n\ndata: [DONE]\n\n"
+                .to_owned(),
+        ),
+        MockHttpReply::status(
+            401,
+            "application/json",
+            r#"{"error":{"message":"Invalid API key"}}"#.to_owned(),
+        ),
+    ]);
+
+    let dir = TempDir::new("structured_err_retry");
+    let ws = dir.0.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let rt = AgentRuntime::open(AgentRuntimeConfig {
+        agent_db_path: dir.0.join("agent.db"),
+        index_db_path: None,
+        agent_home_dir: dir.0.join("home"),
+        scripts_dir: None,
+        remote_transport: None,
+    })
+    .unwrap();
+
+    let make_req = |sid: Option<String>, prompt: &str| RunRequest {
+        session_id: sid,
+        prompt: prompt.to_owned(),
+        mode: AgentRunMode::WorkspaceAgent,
+        approval_policy: ApprovalPolicy::AutoSafe,
+        thinking_level: ThinkingLevel::Auto,
+        workspace_dir: Some(ws.clone()),
+        provider: AgentProviderConfig {
+            id: "local".to_owned(),
+            name: "Local".to_owned(),
+            base_url: srv.base_url.clone(),
+            model: "test-model".to_owned(),
+            api_key: None,
+            api_format: ProviderApiFormat::OpenAiChat,
+            allow_lan_http: false,
+        },
+        context: ContextAttachment::default(),
+        max_steps: None,
+        locale: Some("en".to_owned()),
+    };
+
+    // Attempt 1: HTTP 429 -> rate_limited, retryable, wait_and_retry, retry_after_secs=5
+    let (tx1, rx1) = mpsc::channel();
+    rt.start_run(make_req(None, "Summarize build failures"), move |ev| {
+        let _ = tx1.send(ev);
+    })
+    .unwrap();
+    let mut sid1 = None;
+    let mut saw_429 = false;
+    while let Ok(ev) = rx1.recv_timeout(Duration::from_secs(5)) {
+        if let AgentEvent::Error {
+            session_id,
+            code,
+            retryable,
+            suggested_action,
+            retry_after_secs,
+            technical_detail,
+            ..
+        } = ev
+        {
+            sid1 = session_id;
+            assert_eq!(code, "rate_limited");
+            assert_eq!(retryable, Some(true));
+            assert_eq!(suggested_action.as_deref(), Some("wait_and_retry"));
+            assert_eq!(retry_after_secs, Some(5));
+            assert!(
+                technical_detail
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("HTTP 429")
+            );
+            saw_429 = true;
+            break;
+        }
+    }
+    assert!(saw_429, "expected structured 429 error event");
+    let sid = sid1.expect("session_id must be present on 429 error");
+
+    // Attempt 2 (Retry 1): HTTP 503 -> server_error, retryable, retry
+    let (tx2, rx2) = mpsc::channel();
+    rt.start_run(
+        make_req(Some(sid.clone()), "Summarize build failures"),
+        move |ev| {
+            let _ = tx2.send(ev);
+        },
+    )
+    .unwrap();
+    let mut saw_503 = false;
+    while let Ok(ev) = rx2.recv_timeout(Duration::from_secs(5)) {
+        if let AgentEvent::Error {
+            code,
+            retryable,
+            suggested_action,
+            technical_detail,
+            ..
+        } = ev
+        {
+            assert_eq!(code, "server_error");
+            assert_eq!(retryable, Some(true));
+            assert_eq!(suggested_action.as_deref(), Some("retry"));
+            assert!(
+                technical_detail
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("HTTP 503")
+            );
+            saw_503 = true;
+            break;
+        }
+    }
+    assert!(saw_503, "expected structured 503 error event");
+
+    // Attempt 3 (Retry 2): HTTP 200 -> succeeds and must NOT duplicate the user message in SQLite
+    let (tx3, rx3) = mpsc::channel();
+    rt.start_run(
+        make_req(Some(sid.clone()), "Summarize build failures"),
+        move |ev| {
+            let _ = tx3.send(ev);
+        },
+    )
+    .unwrap();
+    let mut answer = None;
+    while let Ok(ev) = rx3.recv_timeout(Duration::from_secs(5)) {
+        if let AgentEvent::TurnDone { answer: a, .. } = ev {
+            answer = Some(a);
+            break;
+        }
+        if let AgentEvent::Error { message, .. } = ev {
+            panic!("retry attempt 3 should have succeeded: {message}");
+        }
+    }
+    assert_eq!(answer.as_deref(), Some("Recovered cleanly!"));
+    let detail = rt.store().get_session(&sid).unwrap().unwrap();
+    let user_msgs: Vec<_> = detail
+        .messages
+        .iter()
+        .filter(|m| m.role == "user")
+        .collect();
+    assert_eq!(
+        user_msgs.len(),
+        1,
+        "retrying a failed turn must not duplicate the persisted user message"
+    );
+
+    // Attempt 4: HTTP 401 -> auth, not retryable, open_settings
+    let (tx4, rx4) = mpsc::channel();
+    rt.start_run(make_req(Some(sid), "Follow up question"), move |ev| {
+        let _ = tx4.send(ev);
+    })
+    .unwrap();
+    let mut saw_401 = false;
+    while let Ok(ev) = rx4.recv_timeout(Duration::from_secs(5)) {
+        if let AgentEvent::Error {
+            code,
+            retryable,
+            suggested_action,
+            ..
+        } = ev
+        {
+            assert_eq!(code, "auth");
+            assert_eq!(retryable, Some(false));
+            assert_eq!(suggested_action.as_deref(), Some("open_settings"));
+            saw_401 = true;
+            break;
+        }
+    }
+    assert!(saw_401, "expected structured 401 error event");
+}

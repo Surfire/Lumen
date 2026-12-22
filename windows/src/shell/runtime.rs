@@ -1815,8 +1815,10 @@ impl ShellRuntime {
             let err_json = serde_json::json!({
                 "type": "error",
                 "run_id": "",
-                "code": "no_provider",
+                "code": "provider_unconfigured",
                 "message": crate::i18n::t(&locale, "agent.configure_provider_hint"),
+                "retryable": false,
+                "suggested_action": "open_settings",
             })
             .to_string();
             self.agent_window.send_to_ui(&HostToUi::AgentEvent {
@@ -1855,13 +1857,22 @@ impl ShellRuntime {
                 self.agent_window.mark_run_started(&run_id);
             }
             Err(err) => {
-                let err_json = serde_json::json!({
+                let classified = lumen::agent::loop_engine::classify_agent_error(&err);
+                let mut payload = serde_json::json!({
                     "type": "error",
                     "run_id": "",
-                    "code": "start_failed",
+                    "code": classified.code,
                     "message": err.to_string(),
-                })
-                .to_string();
+                    "retryable": classified.retryable,
+                    "suggested_action": classified.suggested_action,
+                });
+                if let Some(secs) = classified.retry_after_secs {
+                    payload["retry_after_secs"] = serde_json::json!(secs);
+                }
+                if let Some(detail) = classified.technical_detail {
+                    payload["technical_detail"] = serde_json::json!(detail);
+                }
+                let err_json = payload.to_string();
                 self.agent_window.send_to_ui(&HostToUi::AgentEvent {
                     event_json: err_json,
                 });

@@ -846,9 +846,12 @@ test("empty-run_id error clears pending-start guard and shows error without clob
   });
   await flushMicrotasks();
 
-  // Error banner is shown and draft can retry, while run-1 is completely untouched.
+  // Error banner is shown with plain-language headline and raw detail in collapsed Details,
+  // while run-1 is completely untouched.
   assert.equal(dom.errorBanner.hidden, false);
-  assert.equal(dom.errorText.textContent, "Provider unavailable");
+  assert.equal(dom.errorText.textContent, "Something went wrong while running your request");
+  assert.equal(dom.errorDetailsText.textContent, "Provider unavailable");
+  assert.equal(dom.errorDetailsPanel.hidden, true);
   assert.equal(dom.btnSend.hidden, false);
   assert.equal(dom.btnSend.disabled, false);
   assert.equal(runsById.has("run-1"), true);
@@ -925,7 +928,8 @@ test("pre-run_started error with non-empty run_id clears pendingStarts for draft
   assert.equal(state.pendingStarts.length, 0);
   assert.equal(dom.btnSend.disabled, false);
   assert.equal(dom.errorBanner.hidden, false);
-  assert.equal(dom.errorText.textContent, "Failed to create session");
+  assert.equal(dom.errorText.textContent, "Something went wrong while running your request");
+  assert.equal(dom.errorDetailsText.textContent, "Failed to create session");
   assert.equal(runsById.has("run-1"), true);
 
   // Case 2: Start in existing sess-2, switch back to sess-1 before run_started, then sess-2 fails pre-run_started.
@@ -1046,3 +1050,139 @@ test("IME composition guards Enter key in Agent composer so pinyin confirm never
   assert.equal(prevented, true);
   assert.equal(countRuns(), 1);
 });
+
+test("structured rate_limited and server_error show Retry, Details, Dismiss and retry once without duplicating user bubble", async () => {
+  const h = createAgentHarness();
+  const { agent, postedMessages, emitAgentEvent, flushMicrotasks, upsertSession } = h;
+  const { dom, state } = agent;
+
+  dom.composerInput.value = "Summarize the failing unit tests in src/agent";
+  dom.btnSend.click();
+  assert.equal(state.messages.filter((m) => m.role === "user").length, 1);
+
+  upsertSession("sess-rl", "Inspect build logs", [
+    { id: 1, role: "user", content: "Summarize the failing unit tests in src/agent" },
+  ]);
+  emitAgentEvent({ type: "run_started", run_id: "run-rl-1", session_id: "sess-rl", mode: "workspace_agent" });
+  emitAgentEvent({
+    type: "error",
+    run_id: "run-rl-1",
+    session_id: "sess-rl",
+    code: "rate_limited",
+    message: 'HTTP 429: {"error":{"message":"Rate limit reached; retry-after: 15"}}',
+    retryable: true,
+    suggested_action: "wait_and_retry",
+    retry_after_secs: 15,
+    technical_detail: 'HTTP 429: {"error":{"message":"Rate limit reached; retry-after: 15"}}',
+  });
+  await flushMicrotasks();
+
+  assert.equal(dom.errorBanner.hidden, false);
+  assert.equal(dom.errorText.textContent, "Model service is temporarily rate-limited");
+  assert.ok(dom.errorHint.textContent.includes("15s"), "hint should include retry_after_secs");
+  assert.ok(!dom.errorText.textContent.includes("HTTP 429"), "headline must not leak raw HTTP string");
+  assert.equal(dom.btnErrorRetry.hidden, false);
+  assert.equal(dom.btnErrorSettings.hidden, true);
+  assert.equal(dom.btnErrorDetails.hidden, false);
+  assert.equal(dom.errorDetailsPanel.hidden, true);
+
+  // Expanding Details reveals full technical text without truncation
+  dom.btnErrorDetails.click();
+  assert.equal(dom.errorDetailsPanel.hidden, false);
+  assert.equal(dom.btnErrorDetails.getAttribute("aria-expanded"), "true");
+  assert.ok(dom.errorDetailsText.textContent.includes("HTTP 429"));
+
+  // Clicking Retry re-submits once with saved prompt, clears banner, and does NOT duplicate user bubble
+  postedMessages.length = 0;
+  dom.btnErrorRetry.click();
+  const starts = postedMessages.filter((m) => m.type === "agent_start_run");
+  assert.equal(starts.length, 1);
+  assert.equal(starts[0].prompt, "Summarize the failing unit tests in src/agent");
+  assert.equal(starts[0].session_id, "sess-rl");
+  assert.equal(dom.errorBanner.hidden, true);
+  assert.equal(
+    state.messages.filter((m) => m.role === "user").length,
+    1,
+    "Retry must not duplicate the user bubble"
+  );
+});
+
+test("auth, provider_unconfigured, and unsupported_transport show AI Settings instead of Retry; active_run hides internal IDs", async () => {
+  const h = createAgentHarness();
+  const { agent, postedMessages, emitAgentEvent, flushMicrotasks } = h;
+  const { dom } = agent;
+
+  // 1. Auth 401 -> AI Settings primary, Retry hidden
+  dom.composerInput.value = "Check repo";
+  dom.btnSend.click();
+  emitAgentEvent({ type: "run_started", run_id: "run-auth", session_id: null, mode: "workspace_agent" });
+  emitAgentEvent({
+    type: "error",
+    run_id: "run-auth",
+    code: "auth",
+    message: "HTTP 401: invalid_api_key",
+    retryable: false,
+    suggested_action: "open_settings",
+    technical_detail: "HTTP 401: invalid_api_key",
+  });
+  await flushMicrotasks();
+
+  assert.equal(dom.errorBanner.hidden, false);
+  assert.equal(dom.errorText.textContent, "Authentication failed");
+  assert.equal(dom.btnErrorSettings.hidden, false);
+  assert.equal(dom.btnErrorRetry.hidden, true);
+  assert.equal(dom.btnErrorDetails.hidden, false);
+
+  postedMessages.length = 0;
+  dom.btnErrorSettings.click();
+  assert.ok(postedMessages.some((m) => m.type === "open_settings" && m.tab === "ai"));
+
+  // Dismiss clears banner immediately
+  dom.btnErrorDismiss.click();
+  assert.equal(dom.errorBanner.hidden, true);
+
+  // 2. Active-run conflict hides internal session/run IDs from headline and hint
+  dom.composerInput.value = "Concurrent prompt";
+  dom.btnSend.click();
+  emitAgentEvent({
+    type: "error",
+    run_id: "",
+    code: "active_run",
+    message: "session 'sess_secret_99' already has an active run (run_internal_77)",
+    retryable: true,
+    suggested_action: "wait_and_retry",
+    technical_detail: "session 'sess_secret_99' already has an active run (run_internal_77)",
+  });
+  await flushMicrotasks();
+
+  assert.equal(dom.errorBanner.hidden, false);
+  assert.equal(dom.errorText.textContent, "Another request is still running in this chat");
+  assert.ok(!dom.errorText.textContent.includes("sess_secret_99"));
+  assert.ok(!dom.errorText.textContent.includes("run_internal_77"));
+  assert.ok(!dom.errorHint.textContent.includes("sess_secret_99"));
+  assert.equal(dom.btnErrorRetry.hidden, false);
+  assert.equal(dom.btnErrorSettings.hidden, true);
+  assert.ok(dom.errorDetailsText.textContent.includes("sess_secret_99"));
+
+  // 3. Unsupported transport hides Rust transport names from headline and highlights AI Settings
+  dom.btnErrorDismiss.click();
+  dom.composerInput.value = "Remote prompt";
+  dom.btnSend.click();
+  emitAgentEvent({
+    type: "error",
+    run_id: "",
+    code: "unsupported_transport",
+    message: "HTTPS provider requires native host transport (URLSession / WinHTTP)",
+    retryable: false,
+    suggested_action: "open_settings",
+    technical_detail: "HTTPS provider requires native host transport (URLSession / WinHTTP)",
+  });
+  await flushMicrotasks();
+
+  assert.equal(dom.errorText.textContent, "Provider connection type is not supported");
+  assert.ok(!dom.errorText.textContent.includes("URLSession"));
+  assert.ok(!dom.errorText.textContent.includes("WinHTTP"));
+  assert.equal(dom.btnErrorSettings.hidden, false);
+  assert.equal(dom.btnErrorRetry.hidden, true);
+});
+

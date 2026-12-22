@@ -550,7 +550,8 @@ final class Launcher: ObservableObject {
             ? [.askAI(prompt: query.trimmingCharacters(in: .whitespacesAndNewlines))]
             : []
         guard !commands.isEmpty || !extras.isEmpty else {
-            return result + hits.map(LauncherResult.file) + askAISuggestion
+            let base = result + hits.map(LauncherResult.file) + askAISuggestion
+            return base.isEmpty ? webFallbackResults() : base
         }
         let files: [(LauncherResult, Double)] = hits.map { hit in
             // Keep lexical order on ties. Regular use can move a direct file above a partial command match.
@@ -563,6 +564,66 @@ final class Launcher: ObservableObject {
             return lhs.offset < rhs.offset
         }.map(\.element.0)
         return result + merged + askAISuggestion
+    }
+
+    static func isEligibleWebFallbackQuery(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed.utf8.count <= LumenCommandCatalog.maximumURLArgumentBytes,
+              !trimmed.contains(where: { $0 == "\r" || $0 == "\n" || $0 == "\0" }) else {
+            return false
+        }
+        if trimmed == "?" || trimmed == "？"
+            || trimmed == "~"
+            || trimmed.hasPrefix("/")
+            || trimmed.hasPrefix("~/")
+            || trimmed.hasPrefix("\\") {
+            return false
+        }
+        let utf8 = Array(trimmed.utf8)
+        if utf8.count >= 3,
+           ((utf8[0] >= 65 && utf8[0] <= 90) || (utf8[0] >= 97 && utf8[0] <= 122)),
+           utf8[1] == 58,
+           (utf8[2] == 92 || utf8[2] == 47) {
+            return false
+        }
+        if LauncherFileQuery(trimmed).isFiltered {
+            return false
+        }
+        return true
+    }
+
+    private static func localizedWebFallbackTitle(commandID: String, fallback: String, chinese: Bool) -> String {
+        switch commandID {
+        case "google": return chinese ? "Google 搜索" : "Search Google"
+        case "github": return chinese ? "GitHub 搜索" : "Search GitHub"
+        case "wikipedia": return chinese ? "维基百科搜索" : "Search Wikipedia"
+        case "maps": return chinese ? "地图搜索" : "Search Maps"
+        default: return fallback
+        }
+    }
+
+    private func webFallbackResults() -> [LauncherResult] {
+        guard !isImageSearch,
+              activeScopedDirectory == nil,
+              activeAliasFolder == nil,
+              searchNotice == nil,
+              !searching,
+              !semanticBusy,
+              (!fileIndexingEnabled || canSearch) else {
+            return []
+        }
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Self.isEligibleWebFallbackQuery(trimmed) else { return [] }
+        let links = LumenCommandCatalog.fallbackLinks(
+            includeOptionalLinks: shortcuts.includeOptionalLinks,
+            chinese: zh
+        )
+        return links.compactMap { link in
+            guard let url = link.url(for: trimmed) else { return nil }
+            let localizedTitle = Self.localizedWebFallbackTitle(commandID: link.commandID, fallback: link.title, chinese: zh)
+            return .webFallback(commandID: link.commandID, title: localizedTitle, query: trimmed, url: url)
+        }
     }
 
     private func rebuildVisibleResults() {
@@ -587,7 +648,12 @@ final class Launcher: ObservableObject {
     private func syncCanSearch() {
         let ready = fileIndexingEnabled && indexStatus.indexPhase == .ready &&
             (firstNamesReady || (!indexStatus.scopePending && scopeTrustedForLookup))
+        guard ready != canSearchFlag else { return }
         set(\.canSearchFlag, to: ready)
+        if hasQuery {
+            rebuildVisibleResults()
+            reconcileSelection()
+        }
     }
 
     var isIndexing: Bool { indexWork == .names || indexWork == .documents }
@@ -1370,7 +1436,6 @@ final class Launcher: ObservableObject {
             self.presentedScope = scope
             self.directHits = lexical
             self.resultsRevision = revision
-            self.publishWithRelated(self.shouldFindRelatedExcerpts(directCount: lexical.count) ? related : [])
             if complete {
                 self.set(\.searching, to: false)
                 if case .failure(let error) = names, bodyHits.isEmpty {
@@ -1380,6 +1445,7 @@ final class Launcher: ObservableObject {
                 }
                 self.queueRelatedExcerpts()
             }
+            self.publishWithRelated(self.shouldFindRelatedExcerpts(directCount: lexical.count) ? related : [])
         }
 
         if !oldRelated.isEmpty {
@@ -1713,8 +1779,17 @@ final class Launcher: ObservableObject {
             if !self.requiresTextModel(for: kind) || self.canUseLocalTextModel {
                 self.searchRelatedExcerpts(revision: current, kind: kind)
             } else if self.localModelState != .checking {
-                self.set(\.semanticBusy, to: false)
+                self.clearSemanticBusyAndRefresh()
             }
+        }
+    }
+
+    private func clearSemanticBusyAndRefresh() {
+        guard semanticBusy else { return }
+        set(\.semanticBusy, to: false)
+        if hasQuery && visibleResults.isEmpty {
+            rebuildVisibleResults()
+            reconcileSelection()
         }
     }
 
@@ -1735,7 +1810,7 @@ final class Launcher: ObservableObject {
         switch kind {
         case .semantic:
             guard gemmaCoverage?.hasResults == true else {
-                set(\.semanticBusy, to: false)
+                clearSemanticBusyAndRefresh()
                 return
             }
             relatedRevision = revision
@@ -1744,12 +1819,12 @@ final class Launcher: ObservableObject {
             engine.searchSemantic(query, complete: complete)
         case .imageOnly:
             guard imageCoverage?.hasResults == true else {
-                set(\.semanticBusy, to: false)
+                clearSemanticBusyAndRefresh()
                 return
             }
             if textEmbeddingBackend.mode == .localOpenAI {
                 guard let projector = installedImageProjector else {
-                    set(\.semanticBusy, to: false)
+                    clearSemanticBusyAndRefresh()
                     return
                 }
                 relatedRevision = revision
@@ -1774,8 +1849,8 @@ final class Launcher: ObservableObject {
             if tracksTextModel && localModelState != .ready { indexStatus.set(\.localModelState, to: .ready) }
             validatePreviews(hits.filter(\.isRelatedHit), revision: revision) { [weak self] available in
                 guard let self, !self.closed, self.relatedRevision == revision else { return }
-                self.publishWithRelated(available)
                 self.set(\.semanticBusy, to: false)
+                self.publishWithRelated(available)
             }
         case .failure(let error):
             if tracksTextModel {
@@ -1784,8 +1859,8 @@ final class Launcher: ObservableObject {
                     indexStatus.set(\.localModelState, to: .unavailable(.verification))
                 }
             }
-            publishWithRelated([])
             set(\.semanticBusy, to: false)
+            publishWithRelated([])
             refreshCoverage()
         }
     }
@@ -1896,7 +1971,7 @@ final class Launcher: ObservableObject {
         if textEmbeddingBackend.mode == .localOpenAI && !textEmbeddingBackend.isValidLocalOpenAI(allowLanHttp: allowLanHttp) {
             indexStatus.set(\.localModelState, to: .unavailable(.verification))
             if relatedSearchInFlightKind != .imageOnly {
-                set(\.semanticBusy, to: false)
+                clearSemanticBusyAndRefresh()
             }
             return
         }
@@ -1913,7 +1988,7 @@ final class Launcher: ObservableObject {
             self.indexStatus.set(\.localModelState, to: nextState)
             if self.localModelState == .available { self.queueRelatedExcerpts() }
             else if self.textEmbeddingBackend.mode == .builtin || self.relatedSearchInFlightKind != .imageOnly {
-                self.set(\.semanticBusy, to: false)
+                self.clearSemanticBusyAndRefresh()
             }
         }
     }
@@ -1975,7 +2050,7 @@ final class Launcher: ObservableObject {
                 engine.discardQueuedSemantic()
                 relatedRevision = nil
                 relatedSearchInFlightKind = nil
-                set(\.semanticBusy, to: false)
+                clearSemanticBusyAndRefresh()
             }
             if hits.contains(where: \.isSemanticCandidate) {
                 publishWithRelated(hits.filter(\.isImageMatch))

@@ -2302,6 +2302,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             }
         case .askAI:
             item("ask-local-ai", "问本机 AI", "Ask Local AI", "sparkles") { [weak self] in self?.open(result) }
+        case .webFallback(_, _, _, let url):
+            item("open-web", "在浏览器中打开", "Open in Browser", "globe") { [weak self] in self?.open(result) }
+            item("copy-url", "复制链接", "Copy URL", "link") { [weak self] in self?.copyTextAndDismiss(url.absoluteString) }
         }
         return items
     }
@@ -2506,6 +2509,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             guard searchPresented else { return }
             setSearchFieldAndRoute("qa \(prompt)")
             activateCommand()
+        case .webFallback(_, _, _, let url):
+            guard searchPresented, model.visibleResults.contains(result) else { return }
+            openExternalURLAndDismiss(url)
         }
     }
 

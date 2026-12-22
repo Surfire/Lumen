@@ -240,13 +240,17 @@ mod tests {
             );
         }
 
+        let lower_tokens = TOKENS_CSS.to_ascii_lowercase();
+        assert!(lower_tokens.contains("#faf8f5"));
+        assert!(lower_tokens.contains("#18181b"));
+
         let lower_styles = STYLES_CSS.to_ascii_lowercase();
-        assert!(lower_styles.contains("#f7f3ec"));
-        assert!(lower_styles.contains("#1c1b18"));
+        assert!(lower_styles.contains("var(--lumen-canvas"));
+        assert!(lower_styles.contains("#faf8f5"));
 
         let lower_settings_css = SETTINGS_CSS.to_ascii_lowercase();
+        assert!(lower_settings_css.contains("var(--lumen-canvas"));
         assert!(lower_settings_css.contains("#faf8f5"));
-        assert!(lower_settings_css.contains("#1c1c1f"));
 
         assert_no_external_http_urls("keybindings.js", KEYBINDINGS_JS);
         assert_no_external_http_urls("settings-assist.js", SETTINGS_ASSIST_JS);
@@ -254,8 +258,10 @@ mod tests {
         assert_no_external_http_urls("settings.js", SETTINGS_JS);
         assert_no_external_http_urls("preview.js", PREVIEW_JS);
         assert_no_external_http_urls("agent.js", AGENT_JS);
-        assert!(PREVIEW_CSS.to_ascii_lowercase().contains("#f7f3ec"));
-        assert!(PREVIEW_CSS.to_ascii_lowercase().contains("#1c1b18"));
+
+        let lower_preview_css = PREVIEW_CSS.to_ascii_lowercase();
+        assert!(lower_preview_css.contains("var(--lumen-canvas"));
+        assert!(lower_preview_css.contains("#faf8f5"));
     }
 
     #[test]

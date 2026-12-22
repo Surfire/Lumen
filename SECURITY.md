@@ -32,3 +32,17 @@ Lumen runs locally with access to local file metadata, optional clipboard histor
 - **Credential & clipboard privacy**: Bypassing password-field hard-abort or unintended leakage/retention of sensitive clipboard contents
 - **Local data & network isolation**: Unintended telemetry, unexpected outbound network requests, or plaintext path/data leaks outside documented local storage
 - **Release & updater integrity**: Tampering or verification bypasses in update manifests, checksums, or installers
+
+## Verifying Release Provenance
+
+Official release binaries, archives, and `SHA256SUMS.txt` are accompanied by GitHub Artifact Attestations (SLSA Build Provenance) signed via short-lived OIDC certificates during the official release workflow.
+
+1. Verify SHA-256 checksums against `SHA256SUMS.txt`:
+   ```sh
+   shasum -a 256 -c SHA256SUMS.txt
+   ```
+2. Verify build provenance with the [GitHub CLI](https://cli.github.com/):
+   ```sh
+   gh attestation verify <ARTIFACT_PATH> --repo Surfire/Lumen
+   ```
+

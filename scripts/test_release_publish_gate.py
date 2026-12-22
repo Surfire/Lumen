@@ -212,13 +212,23 @@ class ReleasePublishGateTests(unittest.TestCase):
         top = self.workflow.split("\njobs:", 1)[0]
         self.assertIn("contents: read", top)
         self.assertNotIn("contents: write", top)
+        self.assertNotIn("id-token: write", top)
+        self.assertNotIn("attestations: write", top)
 
         mac_header = _extract_job_header(self.workflow, "build-macos")
         win_header = _extract_job_header(self.workflow, "build-windows")
         pub_header = _extract_job_header(self.workflow, "publish")
-        self.assertNotIn("contents: write", mac_header)
-        self.assertNotIn("contents: write", win_header)
+        for build_header in (mac_header, win_header):
+            self.assertNotIn("contents: write", build_header)
+            self.assertNotIn("id-token: write", build_header)
+            self.assertNotIn("attestations: write", build_header)
         self.assertIn("contents: write", pub_header)
+        self.assertIn("id-token: write", pub_header)
+        self.assertIn("attestations: write", pub_header)
+
+        attest_step = _extract_step_block(self.workflow, "Generate build provenance attestations")
+        self.assertRegex(attest_step, r"uses:\s*actions/attest-build-provenance@[0-9a-f]{40}\b")
+        self.assertIn("subject-path: release-assets/*", attest_step)
         self.assertEqual(
             re.search(r"(?m)^    if:\s*(.+)$", pub_header).group(1).strip(),
             "${{ github.event_name != 'workflow_dispatch' || !inputs.allow_unsigned_update_feed }}",

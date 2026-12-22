@@ -1774,6 +1774,53 @@ fn pdf_page_for_byte_span(
         .map(|p| p.number)
 }
 
+const PASS2B_SCOPE_SCAN_SQL: &str = "WITH scoped AS (
+    SELECT i.id, i.path, i.display, coalesce(i.mtime, 0) AS mtime
+    FROM document d
+    JOIN item i ON i.id = d.id
+    WHERE i.availability IN ('local','provider_metadata_only')
+      AND instr(i.searchable_path, ?1) = 1
+    ORDER BY i.mtime DESC
+    LIMIT 120
+)
+SELECT s.id, s.path, s.display, d.body, s.mtime
+FROM scoped s
+JOIN document d ON d.id = s.id
+WHERE NOT EXISTS (SELECT 1 FROM json_each(?3) seen WHERE seen.value = s.id)
+  AND EXISTS (SELECT 1 FROM json_each(?2) t WHERE instr(d.normalized, t.value) > 0)
+ORDER BY s.mtime DESC";
+
+fn scope_scan_fallback_rows(
+    conn: &Connection,
+    scope_prefix: &str,
+    terms: &[String],
+    seen_ids: &HashSet<i64>,
+) -> Vec<(i64, String, String, String, i64)> {
+    if terms.is_empty() {
+        return Vec::new();
+    }
+    let Ok(terms_json) = serde_json::to_string(terms) else {
+        return Vec::new();
+    };
+    let seen_vec: Vec<i64> = seen_ids.iter().copied().collect();
+    let seen_json = serde_json::to_string(&seen_vec).unwrap_or_else(|_| "[]".to_string());
+    let Ok(mut stmt) = conn.prepare_cached(PASS2B_SCOPE_SCAN_SQL) else {
+        return Vec::new();
+    };
+    let Ok(mapped) = stmt.query_map(params![scope_prefix, terms_json, seen_json], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, i64>(4)?,
+        ))
+    }) else {
+        return Vec::new();
+    };
+    mapped.flatten().collect()
+}
+
 /// Retrieves grounded local excerpts for `qa` strictly respecting `SF_DATALESS` / cloud boundaries
 /// and hardware-adaptive low-RAM byte caps. Fuses FTS5 lexical candidates with local dense
 /// `semantic_vector` matches via Reciprocal Rank Fusion (`RRF`) whenever local vectors exist.
@@ -1945,34 +1992,9 @@ pub fn retrieve_with_query_vector(
             }
 
             // Pass 2b: Short CJK / exact substring scan inside the scope directory if needed.
-            if rows_found.len() < max_excerpts
-                && !terms.is_empty()
-                && let Ok(mut stmt) = conn.prepare_cached(
-                    "SELECT i.id, i.path, i.display, d.body, coalesce(i.mtime, 0)
-                     FROM document d
-                     JOIN item i ON i.id=d.id
-                     WHERE i.availability IN ('local','provider_metadata_only')
-                       AND instr(i.searchable_path, ?1)=1
-                     ORDER BY i.mtime DESC
-                     LIMIT 120",
-                )
-                && let Ok(mapped) = stmt.query_map([&scope_prefix], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, i64>(4)?,
-                    ))
-                })
-            {
-                for row in mapped.flatten() {
-                    if seen_ids.contains(&row.0) {
-                        continue;
-                    }
-                    let lowered = norm(&row.3);
-                    if terms.iter().any(|t| lowered.contains(t.as_str())) {
-                        seen_ids.insert(row.0);
+            if rows_found.len() < max_excerpts && !terms.is_empty() {
+                for row in scope_scan_fallback_rows(conn, &scope_prefix, &terms, &seen_ids) {
+                    if seen_ids.insert(row.0) {
                         rows_found.push((row.0, row.1, row.2, row.3, row.4, "scope_scan"));
                     }
                 }
@@ -3117,6 +3139,437 @@ mod tests {
         )?;
         assert_eq!(ctx3.citations.len(), 1);
         assert_eq!(ctx3.citations[0].name, "resilience.md");
+
+        drop(reader);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    fn insert_scoped_test_doc(
+        conn: &Connection,
+        id: i64,
+        path: &Path,
+        display: &str,
+        body: &str,
+        mtime: i64,
+    ) -> Result<()> {
+        let path_str = path.to_string_lossy();
+        let searchable_path = norm(&path_str);
+        let normalized_name = norm(display);
+        conn.execute(
+            "INSERT INTO item(id, path, display, kind, availability, name, full, initials, searchable_path, mtime)
+             VALUES(?1, ?2, ?3, 'file', 'local', ?4, ?4, '', ?5, ?6)",
+            params![id, path_str.as_ref(), display, normalized_name, searchable_path, mtime],
+        )?;
+        conn.execute(
+            "INSERT INTO document(id, body, normalized) VALUES(?1, ?2, ?3)",
+            params![id, body, norm(body)],
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn pass2b_sql_filter_matches_ascii_and_cjk_ordering_and_window() -> Result<()> {
+        let dir = std::fs::canonicalize(std::env::temp_dir())?
+            .join(format!("lumen-rag-pass2b-parity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let scope_dir = dir.join("scoped");
+        let other_dir = dir.join("other");
+        std::fs::create_dir_all(&scope_dir)?;
+        std::fs::create_dir_all(&other_dir)?;
+        let db = dir.join("index.sqlite");
+
+        let (writer, _lease) = crate::open_write(&db, false)?;
+
+        // Seed 120 recent documents in scope (mtime 2001..=2120) plus 1 older doc outside the top-120 window (mtime 1000).
+        // Short 2-char ASCII ("ai") and 2-char CJK ("预算") bypass Pass 2a FTS5 trigram recall and exercise Pass 2b directly.
+        insert_scoped_test_doc(
+            &writer,
+            1,
+            &scope_dir.join("older-outside-window.txt"),
+            "older-outside-window.txt",
+            "This older file mentions AI and 预算 but sits outside the top-120 mtime window.",
+            1000,
+        )?;
+        insert_scoped_test_doc(
+            &writer,
+            2,
+            &other_dir.join("outside-scope.txt"),
+            "outside-scope.txt",
+            "Outside scope mentions AI and 预算 with high mtime.",
+            9999,
+        )?;
+
+        for i in 0..116_i64 {
+            let id = 10 + i;
+            let name = format!("filler-{i:03}.txt");
+            insert_scoped_test_doc(
+                &writer,
+                id,
+                &scope_dir.join(&name),
+                &name,
+                "Unrelated meeting notes about logistics and office supplies.",
+                2001 + i,
+            )?;
+        }
+
+        // 4 matching docs inside top-120 window with distinct mtimes and mixed case / NFKC full-width characters.
+        insert_scoped_test_doc(
+            &writer,
+            200,
+            &scope_dir.join("ascii-older.txt"),
+            "ascii-older.txt",
+            "Quarterly ＡＩ roadmap review for local indexing.",
+            2117,
+        )?;
+        insert_scoped_test_doc(
+            &writer,
+            201,
+            &scope_dir.join("ascii-newer.txt"),
+            "ascii-newer.txt",
+            "Latest AI latency targets and memory budget.",
+            2120,
+        )?;
+        insert_scoped_test_doc(
+            &writer,
+            202,
+            &scope_dir.join("cjk-older.txt"),
+            "cjk-older.txt",
+            "第一季度预算复盘与人力成本控制。",
+            2118,
+        )?;
+        insert_scoped_test_doc(
+            &writer,
+            203,
+            &scope_dir.join("cjk-newer.txt"),
+            "cjk-newer.txt",
+            "最新年度预算分配方案与审批流程。",
+            2119,
+        )?;
+        drop((writer, _lease));
+
+        let reader = crate::open_read(&db)?;
+        let scope_prefix = normalize_scope_prefix(&scope_dir);
+
+        // 1. Short ASCII query ("AI") — full-width "ＡＩ" and "AI" both match in mtime DESC order; outside-window & outside-scope excluded.
+        let ascii_terms = extract_query_terms("AI");
+        let ascii_rows =
+            scope_scan_fallback_rows(&reader, &scope_prefix, &ascii_terms, &HashSet::new());
+        let ascii_ids: Vec<i64> = ascii_rows.iter().map(|r| r.0).collect();
+        assert_eq!(ascii_ids, vec![201, 200]);
+
+        let ascii_ctx = retrieve(
+            Some(&reader),
+            &RagRequest {
+                query: "AI".to_string(),
+                scope_dir: Some(scope_dir.clone()),
+                ..Default::default()
+            },
+        )?;
+        let ascii_names: Vec<&str> = ascii_ctx
+            .citations
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(ascii_names, vec!["ascii-newer.txt", "ascii-older.txt"]);
+        assert!(
+            ascii_ctx
+                .citations
+                .iter()
+                .all(|c| c.matched_by == "scope_scan")
+        );
+        assert!(
+            ascii_ctx.citations[0]
+                .excerpt
+                .contains("AI latency targets")
+        );
+        assert!(ascii_ctx.citations[1].excerpt.contains("ＡＩ roadmap"));
+
+        // 2. Short CJK query ("预算") — matches in mtime DESC order; outside-window & outside-scope excluded.
+        let cjk_terms = extract_query_terms("预算");
+        let cjk_rows =
+            scope_scan_fallback_rows(&reader, &scope_prefix, &cjk_terms, &HashSet::new());
+        let cjk_ids: Vec<i64> = cjk_rows.iter().map(|r| r.0).collect();
+        assert_eq!(cjk_ids, vec![203, 202]);
+
+        let cjk_ctx = retrieve(
+            Some(&reader),
+            &RagRequest {
+                query: "预算".to_string(),
+                scope_dir: Some(scope_dir.clone()),
+                ..Default::default()
+            },
+        )?;
+        let cjk_names: Vec<&str> = cjk_ctx.citations.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(cjk_names, vec!["cjk-newer.txt", "cjk-older.txt"]);
+        assert!(
+            cjk_ctx
+                .citations
+                .iter()
+                .all(|c| c.matched_by == "scope_scan")
+        );
+        assert!(cjk_ctx.citations[0].excerpt.contains("年度预算"));
+        assert!(cjk_ctx.citations[1].excerpt.contains("第一季度预算"));
+
+        // 3. Passing seen_ids excludes already-seen rows without expanding the top-120 window to id=1.
+        let seen = HashSet::from([201_i64]);
+        let dedup_rows = scope_scan_fallback_rows(&reader, &scope_prefix, &ascii_terms, &seen);
+        let dedup_ids: Vec<i64> = dedup_rows.iter().map(|r| r.0).collect();
+        assert_eq!(dedup_ids, vec![200]);
+
+        drop(reader);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn pass2b_sql_filter_avoids_overfetching_non_matching_bodies() -> Result<()> {
+        let dir = std::fs::canonicalize(std::env::temp_dir())?
+            .join(format!("lumen-rag-pass2b-reg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let scope_dir = dir.join("large-scope");
+        std::fs::create_dir_all(&scope_dir)?;
+        let db = dir.join("index.sqlite");
+
+        let (writer, _lease) = crate::open_write(&db, false)?;
+        let chunk_512k = "lorem ipsum dolor sit amet consectetur adipiscing elit. ".repeat(9363);
+        assert!(chunk_512k.len() >= 512 * 1024);
+
+        for i in 0..118_i64 {
+            let name = format!("large-miss-{i:03}.txt");
+            insert_scoped_test_doc(
+                &writer,
+                100 + i,
+                &scope_dir.join(&name),
+                &name,
+                &chunk_512k,
+                3000 + i,
+            )?;
+        }
+        let matching_body_a = format!("{chunk_512k}\n预算审批说明 A");
+        let matching_body_b = format!("{chunk_512k}\n预算审批说明 B");
+        insert_scoped_test_doc(
+            &writer,
+            501,
+            &scope_dir.join("match-older.txt"),
+            "match-older.txt",
+            &matching_body_a,
+            4001,
+        )?;
+        insert_scoped_test_doc(
+            &writer,
+            502,
+            &scope_dir.join("match-newer.txt"),
+            "match-newer.txt",
+            &matching_body_b,
+            4002,
+        )?;
+        drop((writer, _lease));
+
+        let reader = crate::open_read(&db)?;
+        let scope_prefix = normalize_scope_prefix(&scope_dir);
+        let terms = extract_query_terms("预算");
+        let terms_json = serde_json::to_string(&terms)?;
+
+        // Verify EXPLAIN QUERY PLAN evaluates the CTE window and json_each virtual table filters in SQLite.
+        let plan_details: Vec<String> = reader
+            .prepare(&format!("EXPLAIN QUERY PLAN {PASS2B_SCOPE_SCAN_SQL}"))?
+            .query_map(params![&scope_prefix, &terms_json, "[]"], |r| {
+                r.get::<_, String>(3)
+            })?
+            .flatten()
+            .collect();
+        assert!(
+            plan_details.iter().any(|d| d.contains("scoped"))
+                && plan_details.iter().any(|d| d.contains("VIRTUAL TABLE")),
+            "expected SQLite query plan to use scoped CTE and json_each virtual table filter, got: {plan_details:?}"
+        );
+
+        // Execute Pass 2b SQL directly and assert SQLite returns only the 2 matching bodies,
+        // keeping fetched body count and hydrated bytes proportional to matching docs.
+        let mut fetched_rows = 0usize;
+        let mut fetched_body_bytes = 0usize;
+        let mut ids = Vec::new();
+        {
+            let mut stmt = reader.prepare_cached(PASS2B_SCOPE_SCAN_SQL)?;
+            let rows = stmt.query_map(params![&scope_prefix, &terms_json, "[]"], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(3)?))
+            })?;
+            for row in rows {
+                let (id, body) = row?;
+                fetched_rows += 1;
+                fetched_body_bytes += body.len();
+                ids.push(id);
+            }
+        }
+
+        assert_eq!(
+            fetched_rows, 2,
+            "Pass 2b SQL must only hydrate matching documents (got {fetched_rows} rows)"
+        );
+        assert_eq!(ids, vec![502, 501]);
+        let expected_matching_bytes = matching_body_a.len() + matching_body_b.len();
+        assert_eq!(
+            fetched_body_bytes, expected_matching_bytes,
+            "hydrated body bytes must match only the 2 matching docs, not the 118 non-matching docs"
+        );
+        assert!(
+            fetched_body_bytes < 2 * 1024 * 1024,
+            "fetched body bytes ({fetched_body_bytes}) exceeded proportional budget"
+        );
+
+        // End-to-end retrieve() returns the exact 2 citations via scope_scan.
+        let ctx = retrieve(
+            Some(&reader),
+            &RagRequest {
+                query: "预算".to_string(),
+                scope_dir: Some(scope_dir),
+                ..Default::default()
+            },
+        )?;
+        let names: Vec<&str> = ctx.citations.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["match-newer.txt", "match-older.txt"]);
+        assert!(ctx.citations.iter().all(|c| c.matched_by == "scope_scan"));
+
+        drop(reader);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "controlled A/B performance benchmark; run with --release -- --ignored --nocapture"]
+    fn pass2b_sql_filter_ab_benchmark_120x512k() -> Result<()> {
+        let dir = std::fs::canonicalize(std::env::temp_dir())?
+            .join(format!("lumen-rag-pass2b-bench-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let scope_dir = dir.join("bench-scope");
+        std::fs::create_dir_all(&scope_dir)?;
+        let db = dir.join("index.sqlite");
+
+        let (writer, _lease) = crate::open_write(&db, false)?;
+        // Mix ASCII and CJK (~512 KiB per doc) so norm() exercises its NFKC path just like real multilingual docs.
+        let unit = "项目周报：系统稳定性与性能跟踪记录 latency budget review notes. ";
+        let chunk_512k = unit.repeat((512 * 1024_usize).div_ceil(unit.len()));
+        assert!(chunk_512k.len() >= 512 * 1024);
+
+        for i in 0..118_i64 {
+            let name = format!("doc-{i:03}.txt");
+            insert_scoped_test_doc(
+                &writer,
+                100 + i,
+                &scope_dir.join(&name),
+                &name,
+                &chunk_512k,
+                5000 + i,
+            )?;
+        }
+        let match_a = format!("{chunk_512k}\n预算审批结论 A");
+        let match_b = format!("{chunk_512k}\n预算审批结论 B");
+        insert_scoped_test_doc(
+            &writer,
+            901,
+            &scope_dir.join("match-a.txt"),
+            "match-a.txt",
+            &match_a,
+            6001,
+        )?;
+        insert_scoped_test_doc(
+            &writer,
+            902,
+            &scope_dir.join("match-b.txt"),
+            "match-b.txt",
+            &match_b,
+            6002,
+        )?;
+        drop((writer, _lease));
+
+        let reader = crate::open_read(&db)?;
+        let scope_prefix = normalize_scope_prefix(&scope_dir);
+        let terms = extract_query_terms("预算");
+        let seen_ids = HashSet::new();
+        let legacy_sql = "SELECT i.id, i.path, i.display, d.body, coalesce(i.mtime, 0)
+                          FROM document d
+                          JOIN item i ON i.id=d.id
+                          WHERE i.availability IN ('local','provider_metadata_only')
+                            AND instr(i.searchable_path, ?1)=1
+                          ORDER BY i.mtime DESC
+                          LIMIT 120";
+
+        let run_legacy = || -> Result<(Vec<i64>, usize, usize)> {
+            let mut stmt = reader.prepare_cached(legacy_sql)?;
+            let mapped = stmt.query_map([&scope_prefix], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            })?;
+            let mut ids = Vec::new();
+            let mut fetched_rows = 0usize;
+            let mut hydrated_bytes = 0usize;
+            for row in mapped.flatten() {
+                fetched_rows += 1;
+                hydrated_bytes += row.3.len();
+                if seen_ids.contains(&row.0) {
+                    continue;
+                }
+                let lowered = norm(&row.3);
+                if terms.iter().any(|t| lowered.contains(t.as_str())) {
+                    ids.push(row.0);
+                }
+            }
+            Ok((ids, fetched_rows, hydrated_bytes))
+        };
+
+        let run_sql_filtered = || -> (Vec<i64>, usize, usize) {
+            let rows = scope_scan_fallback_rows(&reader, &scope_prefix, &terms, &seen_ids);
+            let fetched_rows = rows.len();
+            let hydrated_bytes: usize = rows.iter().map(|r| r.3.len()).sum();
+            let ids = rows.into_iter().map(|r| r.0).collect();
+            (ids, fetched_rows, hydrated_bytes)
+        };
+
+        // Warmup & parity check.
+        let (legacy_ids, legacy_rows, legacy_bytes) = run_legacy()?;
+        let (new_ids, new_rows, new_bytes) = run_sql_filtered();
+        assert_eq!(legacy_ids, vec![902, 901]);
+        assert_eq!(new_ids, legacy_ids);
+
+        let iters = 15usize;
+        let mut legacy_ms = Vec::with_capacity(iters);
+        let mut new_ms = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t0 = std::time::Instant::now();
+            let _ = run_legacy()?;
+            legacy_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+            let t1 = std::time::Instant::now();
+            let _ = run_sql_filtered();
+            new_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+        }
+        legacy_ms.sort_by(|a, b| a.total_cmp(b));
+        new_ms.sort_by(|a, b| a.total_cmp(b));
+        let p50 = |v: &[f64]| v[v.len() / 2];
+        let p95 = |v: &[f64]| v[((v.len() * 95) / 100).min(v.len() - 1)];
+
+        println!(
+            "Pass 2b A/B benchmark (120 x 512 KiB docs, 2 matching, {iters} iters):\n  \
+             BEFORE (unfiltered + Rust norm): p50={:.2}ms p95={:.2}ms rows_hydrated={} bytes_hydrated={:.2} MiB\n  \
+             AFTER  (SQL document.normalized): p50={:.2}ms p95={:.2}ms rows_hydrated={} bytes_hydrated={:.2} MiB\n  \
+             SPEEDUP: p50={:.1}x bytes_reduction={:.1}x",
+            p50(&legacy_ms),
+            p95(&legacy_ms),
+            legacy_rows,
+            legacy_bytes as f64 / (1024.0 * 1024.0),
+            p50(&new_ms),
+            p95(&new_ms),
+            new_rows,
+            new_bytes as f64 / (1024.0 * 1024.0),
+            p50(&legacy_ms) / p50(&new_ms).max(0.001),
+            legacy_bytes as f64 / new_bytes.max(1) as f64,
+        );
 
         drop(reader);
         let _ = std::fs::remove_dir_all(&dir);

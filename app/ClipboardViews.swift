@@ -18,6 +18,7 @@ struct ClipboardHistoryView: View {
     var onOpenPreview: ((ClipboardItem) -> Void)? = nil
     /// Opens Snippet settings (optionally prefilled with a clip's text).
     var onOpenSnippets: ((String?) -> Void)? = nil
+    @State private var mergeTask: Task<Void, Never>?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -112,6 +113,11 @@ struct ClipboardHistoryView: View {
                     batchToolbar
                 }
             }
+        }
+        .onDisappear {
+            mergeTask?.cancel()
+            mergeTask = nil
+            commands.setMergingClipboard(false)
         }
     }
 
@@ -228,11 +234,23 @@ struct ClipboardHistoryView: View {
             Spacer(minLength: 4)
 
             Button(t("合并并复制", "Merge & Copy")) {
-                if let merged = clipboard.mergeItems(
-                    ids: textIDs,
-                    separator: commands.clipboardMergeSeparator.rawValue,
-                    copyMerged: true
-                ) {
+                guard mergeTask == nil, !commands.isMergingClipboard, textIDs.count >= 2 else { return }
+                let separator = commands.clipboardMergeSeparator.rawValue
+                let expectedGeneration = clipboard.clearGeneration
+                commands.setMergingClipboard(true)
+                mergeTask = Task { @MainActor in
+                    defer {
+                        mergeTask = nil
+                        commands.setMergingClipboard(false)
+                    }
+                    let merged = await clipboard.mergeItems(
+                        ids: textIDs,
+                        separator: separator,
+                        copyMerged: true
+                    )
+                    guard !Task.isCancelled,
+                          clipboard.clearGeneration == expectedGeneration,
+                          let merged else { return }
                     commands.exitClipboardMultiSelect()
                     commands.updateClipboard(clipboard.items)
                     select(merged.id)
@@ -240,7 +258,7 @@ struct ClipboardHistoryView: View {
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
-            .disabled(textIDs.count < 2)
+            .disabled(textIDs.count < 2 || commands.isMergingClipboard || mergeTask != nil)
             .accessibilityIdentifier("clipboard-merge-copy")
 
             Button(t("删除所选", "Delete Selected"), role: .destructive) {
@@ -349,6 +367,7 @@ private struct ClipboardItemPreview: View {
     @State private var loadingThumbnail = true
     @State private var imageCaption: String?
     @State private var filePreview: ClipboardFilePreviewResult?
+    @State private var saveEditTask: Task<Void, Never>?
     @FocusState private var isEditorFocused: Bool
 
     private var isEditableText: Bool { item.text != nil && item.filePath == nil }
@@ -429,9 +448,11 @@ private struct ClipboardItemPreview: View {
                 HStack(spacing: 6) {
                     Button(t("保存", "Save"), action: saveEdit)
                         .buttonStyle(.borderedProminent)
-                        .disabled(commands.editingClipboardDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(commands.isSavingClipboardEdit || saveEditTask != nil || commands.editingClipboardDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         .accessibilityIdentifier("clipboard-edit-save")
                     Button(t("取消", "Cancel")) {
+                        saveEditTask?.cancel()
+                        saveEditTask = nil
                         commands.cancelClipboardEdit()
                     }
                     .accessibilityIdentifier("clipboard-edit-cancel")
@@ -473,6 +494,15 @@ private struct ClipboardItemPreview: View {
         .padding(12)
         .onChange(of: isEditing) { _, editing in
             isEditorFocused = editing
+            if !editing {
+                saveEditTask?.cancel()
+                saveEditTask = nil
+            }
+        }
+        .onDisappear {
+            saveEditTask?.cancel()
+            saveEditTask = nil
+            commands.setSavingClipboardEdit(false)
         }
     }
 
@@ -496,17 +526,31 @@ private struct ClipboardItemPreview: View {
     }
 
     private func saveEdit() {
+        guard saveEditTask == nil, !commands.isSavingClipboardEdit else { return }
         let draft = commands.editingClipboardDraft
         guard !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             commands.setClipboardEditError(t("内容不能为空。", "Text cannot be empty."))
             return
         }
-        if clipboard.updateText(id: item.id, text: draft) {
-            commands.cancelClipboardEdit()
-            commands.updateClipboard(clipboard.items)
-            select(item.id)
-        } else {
-            commands.setClipboardEditError(t("无法保存更改。", "Could not save changes."))
+        let targetID = item.id
+        let expectedGeneration = clipboard.clearGeneration
+        commands.setSavingClipboardEdit(true)
+        saveEditTask = Task { @MainActor in
+            defer {
+                saveEditTask = nil
+                commands.setSavingClipboardEdit(false)
+            }
+            let updated = await clipboard.updateText(id: targetID, text: draft)
+            guard !Task.isCancelled,
+                  clipboard.clearGeneration == expectedGeneration,
+                  commands.editingClipboardID == targetID else { return }
+            if updated {
+                commands.cancelClipboardEdit()
+                commands.updateClipboard(clipboard.items)
+                select(targetID)
+            } else {
+                commands.setClipboardEditError(t("无法保存更改。", "Could not save changes."))
+            }
         }
     }
 

@@ -67,8 +67,9 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS,
     KEYBDINPUT, KEYEVENTF_KEYUP, LASTINPUTINFO, ReleaseCapture, SendInput, SetActiveWindow,
-    SetFocus, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
-    VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_UP, VK_V,
+    VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LBUTTON, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
+    VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+    VK_SPACE, VK_UP, VK_V,
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
@@ -1040,7 +1041,9 @@ pub(super) struct ShellRuntime {
     pub(super) engine_events: Arc<AtomicU8>,
     pub(super) last_engine_indexing: Cell<bool>,
     pub(super) last_bookmarks_refresh: Cell<Option<Instant>>,
+    pub(super) last_shown_at: Cell<Option<Instant>>,
     pub(super) last_inactive_hide_at: Cell<Option<Instant>>,
+    pub(super) acquiring_foreground: Cell<bool>,
     pub(super) clipboard_coalescer: RefCell<ClipboardUpdateCoalescer>,
     pub(super) last_active_hotkey: Cell<Option<HotKeyConfig>>,
     pub(super) last_active_clipboard_hotkey: Cell<Option<HotKeyConfig>>,
@@ -2262,7 +2265,11 @@ impl ShellRuntime {
         if let Some(wv) = self.main_webview.borrow().as_ref() {
             let _ = wv.set_visible(true);
         }
-        let used_fg_fallback = acquire_launcher_foreground(hwnd);
+        self.last_shown_at.set(Some(Instant::now()));
+        let used_fg_fallback = {
+            let _fg_guard = CellFlagGuard::enter(&self.acquiring_foreground);
+            acquire_launcher_foreground(hwnd)
+        };
         self.core
             .borrow_mut()
             .wake_telemetry_mut()
@@ -2274,6 +2281,7 @@ impl ShellRuntime {
                 let _ = wv.set_normal_memory_target();
             }
         }
+        self.send_to_ui(HostToUi::FocusSearchInput);
         if wake.resume_main || !dom_ready || used_fg_fallback {
             self.arm_focus_retry_timer();
         }
@@ -2303,6 +2311,7 @@ impl ShellRuntime {
 
     fn hide_panel(&self) {
         self.cancel_focus_retry_timer();
+        self.last_shown_at.set(None);
         let was_visible = self
             .main_hwnd()
             .is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() });
@@ -2504,7 +2513,11 @@ impl ShellRuntime {
         if let Some(wv) = self.main_webview.borrow().as_ref() {
             let _ = wv.set_visible(true);
         }
-        let used_fg_fallback = acquire_launcher_foreground(hwnd);
+        self.last_shown_at.set(Some(Instant::now()));
+        let used_fg_fallback = {
+            let _fg_guard = CellFlagGuard::enter(&self.acquiring_foreground);
+            acquire_launcher_foreground(hwnd)
+        };
         self.core
             .borrow_mut()
             .wake_telemetry_mut()
@@ -2515,6 +2528,7 @@ impl ShellRuntime {
                 let _ = wv.set_normal_memory_target();
             }
         }
+        self.send_to_ui(HostToUi::FocusSearchInput);
         if wake.resume_main || !dom_ready || used_fg_fallback {
             self.arm_focus_retry_timer();
         }
@@ -4300,7 +4314,6 @@ fn acquire_launcher_foreground(hwnd: HWND) -> bool {
         let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
         let _ = SetActiveWindow(hwnd);
-        let _ = SetFocus(Some(hwnd));
     }
     true
 }
@@ -4465,7 +4478,9 @@ pub fn run_desktop_shell(start_hidden: bool) -> Result<()> {
         engine_events: Arc::new(AtomicU8::new(0)),
         last_engine_indexing: Cell::new(false),
         last_bookmarks_refresh: Cell::new(None),
+        last_shown_at: Cell::new(None),
         last_inactive_hide_at: Cell::new(None),
+        acquiring_foreground: Cell::new(false),
         clipboard_coalescer: RefCell::new(ClipboardUpdateCoalescer::default()),
         last_active_hotkey: Cell::new(None),
         last_active_clipboard_hotkey: Cell::new(None),
@@ -5090,18 +5105,71 @@ fn handle_main_message(
                     .map(|core| core.ime_composing())
                     .unwrap_or(false);
                 let other = HWND(lparam.0 as *mut core::ffi::c_void);
-                if !ime_composing
-                    && !runtime.returning_to_history.get()
-                    && !runtime.dragging_panel.get()
-                    && !runtime.dragging_file.get()
-                    && !runtime.is_main_or_floating_family(other)
-                {
+                let fg = unsafe { GetForegroundWindow() };
+                let other_is_null = other.0.is_null();
+                let other_is_family = runtime.is_main_or_floating_family(other);
+                let fg_is_family = runtime.is_main_or_floating_family(fg);
+                let pointer_button_down = unsafe {
+                    GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0
+                        || GetAsyncKeyState(i32::from(VK_RBUTTON.0)) < 0
+                        || GetAsyncKeyState(i32::from(VK_MBUTTON.0)) < 0
+                };
+                let now = Instant::now();
+                let last_shown_at = runtime.last_shown_at.get();
+                let acquiring_foreground = runtime.acquiring_foreground.get();
+                let should_hide = should_hide_on_inactive(InactiveHideInput {
+                    acquiring_foreground,
+                    last_shown_at,
+                    now,
+                    other_is_null,
+                    other_is_family,
+                    fg_is_family,
+                    pointer_button_down,
+                    ime_composing,
+                    returning_to_history: runtime.returning_to_history.get(),
+                    dragging_panel: runtime.dragging_panel.get(),
+                    dragging_file: runtime.dragging_file.get(),
+                });
+                if let Some(shown_at) = last_shown_at {
+                    let elapsed = now.saturating_duration_since(shown_at);
+                    if elapsed < Duration::from_millis(250)
+                        && !other_is_family
+                        && !fg_is_family
+                        && let Ok(mut core) = runtime.core.try_borrow_mut()
+                    {
+                        core.record_diagnostic(
+                            "INFO",
+                            "focus",
+                            format!(
+                                "early WA_INACTIVE elapsed={}ms hide={} acquiring={} other_null={} ptr_down={}",
+                                elapsed.as_millis(),
+                                should_hide,
+                                acquiring_foreground,
+                                other_is_null,
+                                pointer_button_down
+                            ),
+                        );
+                    }
+                }
+                if should_hide {
                     if unsafe { IsWindowVisible(hwnd).as_bool() } {
-                        runtime.last_inactive_hide_at.set(Some(Instant::now()));
+                        runtime.last_inactive_hide_at.set(Some(now));
                     }
                     runtime.hide_panel();
+                } else if !acquiring_foreground
+                    && !other_is_family
+                    && !fg_is_family
+                    && last_shown_at.is_some_and(|shown_at| {
+                        now.saturating_duration_since(shown_at)
+                            < Duration::from_millis(INACTIVE_HIDE_GRACE_MS)
+                    })
+                    && fg != hwnd
+                {
+                    runtime.arm_focus_retry_timer();
                 }
-            } else if state == WA_ACTIVE || state == WA_CLICKACTIVE {
+            } else if (state == WA_ACTIVE || state == WA_CLICKACTIVE)
+                && !runtime.acquiring_foreground.get()
+            {
                 if let Some(wv) = runtime.main_webview.borrow().as_ref() {
                     let _ = wv.focus();
                 }

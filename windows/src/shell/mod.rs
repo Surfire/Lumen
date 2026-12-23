@@ -762,11 +762,7 @@ pub(super) fn should_hide_on_inactive(input: InactiveHideInput) -> bool {
         input.now.saturating_duration_since(shown_at)
             < std::time::Duration::from_millis(INACTIVE_HIDE_GRACE_MS)
     });
-    if in_grace && (input.other_is_null || input.fg_is_family || !input.pointer_button_down) {
-        return false;
-    }
-
-    true
+    !(in_grace && (input.other_is_null || input.fg_is_family || !input.pointer_button_down))
 }
 
 /// Maximum session MRU directories retained for Open/Save Quick Switch.

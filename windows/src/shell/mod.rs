@@ -718,6 +718,57 @@ pub(super) fn build_tray_menu_state(
     }
 }
 
+/// Grace window after showing the launcher during which spurious, non-click
+/// `WM_ACTIVATE(WA_INACTIVE)` notifications (e.g. `AttachThreadInput` detach,
+/// IME transitions, or lone-Ctrl listeners reacting to forwarded `Ctrl UP`)
+/// are ignored so the panel never flash-hides on wake.
+#[cfg(any(windows, test))]
+pub(super) const INACTIVE_HIDE_GRACE_MS: u64 = 180;
+
+/// Inputs evaluated when deciding whether `WM_ACTIVATE(WA_INACTIVE)` on the
+/// main launcher window should dismiss the panel.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct InactiveHideInput {
+    pub acquiring_foreground: bool,
+    pub last_shown_at: Option<std::time::Instant>,
+    pub now: std::time::Instant,
+    pub other_is_null: bool,
+    pub other_is_family: bool,
+    pub fg_is_family: bool,
+    pub pointer_button_down: bool,
+    pub ime_composing: bool,
+    pub returning_to_history: bool,
+    pub dragging_panel: bool,
+    pub dragging_file: bool,
+}
+
+/// Pure policy deciding whether `WM_ACTIVATE(WA_INACTIVE)` should hide the launcher.
+/// Explicit dismissal (`Esc`, `ClosePanel`, repeated global hotkey toggle) always
+/// bypasses this helper and calls `hide_panel()` directly.
+#[cfg(any(windows, test))]
+pub(super) fn should_hide_on_inactive(input: InactiveHideInput) -> bool {
+    if input.acquiring_foreground
+        || input.ime_composing
+        || input.returning_to_history
+        || input.dragging_panel
+        || input.dragging_file
+        || input.other_is_family
+    {
+        return false;
+    }
+
+    let in_grace = input.last_shown_at.is_some_and(|shown_at| {
+        input.now.saturating_duration_since(shown_at)
+            < std::time::Duration::from_millis(INACTIVE_HIDE_GRACE_MS)
+    });
+    if in_grace && (input.other_is_null || input.fg_is_family || !input.pointer_button_down) {
+        return false;
+    }
+
+    true
+}
+
 /// Maximum session MRU directories retained for Open/Save Quick Switch.
 pub(super) const MAX_QUICK_SWITCH_MRU: usize = 8;
 /// Maximum total deduplicated candidate folders displayed in Quick Switch.

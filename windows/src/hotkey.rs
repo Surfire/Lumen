@@ -1401,6 +1401,45 @@ mod tests {
     }
 
     #[test]
+    fn double_tap_ctrl_emits_single_trigger_across_mixed_sides_repeat_and_bounce() {
+        let mut machine = TapHookMachine::double_tap(DoubleTapModifier::Control);
+        let events = [
+            // Tap 1: LControl down + auto-repeat + up (total hold 120ms <= 300ms)
+            (true, VK_LCONTROL, 1_000),
+            (true, VK_LCONTROL, 1_060),
+            (false, VK_LCONTROL, 1_120),
+            // Tap 2: RControl down + auto-repeat + up (gap 80ms, hold 90ms) -> single Trigger
+            (true, VK_RCONTROL, 1_200),
+            (true, VK_RCONTROL, 1_240),
+            (false, VK_RCONTROL, 1_290),
+            // Duplicate trailing key-up / syskeyup notifications on both Ctrl sides
+            (false, VK_RCONTROL, 1_291),
+            (false, VK_LCONTROL, 1_292),
+            // <250ms switch bounce / rapid triple-tap (starts at +50ms, +140ms < 250ms cooldown)
+            (true, VK_LCONTROL, 1_340),
+            (false, VK_LCONTROL, 1_380),
+            (true, VK_RCONTROL, 1_430),
+            (false, VK_RCONTROL, 1_470),
+        ];
+
+        let triggers: Vec<_> = events
+            .into_iter()
+            .filter_map(
+                |(is_down, vk, ts)| match machine.on_key_event(is_down, vk, ts, false) {
+                    TapHookAction::TriggerDoubleTap { modifier, vk } => Some((modifier, vk, ts)),
+                    _ => None,
+                },
+            )
+            .collect();
+
+        assert_eq!(
+            triggers,
+            vec![(DoubleTapModifier::Control, VK_RCONTROL, 1_290)],
+            "mixed-side double-tap with repeat, duplicate up, and <250ms bounce must trigger once"
+        );
+    }
+
+    #[test]
     fn status_view_preserves_conflict_fields() {
         let status = HotKeyStatus {
             active: false,

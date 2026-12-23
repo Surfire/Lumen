@@ -6670,3 +6670,134 @@ fn set_file_indexing_enabled_persists_disables_files_keeps_calc_and_no_error_ban
             .is_empty()
     );
 }
+
+#[test]
+fn should_hide_on_inactive_boundary_matrix_and_explicit_close() {
+    use std::time::{Duration, Instant};
+
+    let shown = Instant::now();
+    let base = InactiveHideInput {
+        acquiring_foreground: false,
+        last_shown_at: Some(shown),
+        now: shown + Duration::from_millis(50),
+        other_is_null: false,
+        other_is_family: false,
+        fg_is_family: false,
+        pointer_button_down: false,
+        ime_composing: false,
+        returning_to_history: false,
+        dragging_panel: false,
+        dragging_file: false,
+    };
+
+    // 1. Re-entrant WA_INACTIVE while acquiring foreground must NEVER hide, even past grace or on click/null.
+    for delta_ms in [0, 50, INACTIVE_HIDE_GRACE_MS, 500] {
+        for (other_is_null, pointer_button_down) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            assert!(
+                !should_hide_on_inactive(InactiveHideInput {
+                    acquiring_foreground: true,
+                    now: shown + Duration::from_millis(delta_ms),
+                    other_is_null,
+                    pointer_button_down,
+                    ..base
+                }),
+                "must not hide while acquiring_foreground (delta={delta_ms}, null={other_is_null}, ptr={pointer_button_down})"
+            );
+        }
+    }
+
+    // 2. Within 180ms grace window, non-click / null-other / family-fg transitions must NOT hide.
+    for delta_ms in [0, 10, 50, INACTIVE_HIDE_GRACE_MS - 1] {
+        let now = shown + Duration::from_millis(delta_ms);
+        assert!(!should_hide_on_inactive(InactiveHideInput {
+            now,
+            other_is_null: true,
+            pointer_button_down: false,
+            ..base
+        }));
+        assert!(!should_hide_on_inactive(InactiveHideInput {
+            now,
+            other_is_null: true,
+            pointer_button_down: true,
+            ..base
+        }));
+        assert!(!should_hide_on_inactive(InactiveHideInput {
+            now,
+            fg_is_family: true,
+            pointer_button_down: true,
+            ..base
+        }));
+        assert!(!should_hide_on_inactive(InactiveHideInput {
+            now,
+            other_is_null: false,
+            fg_is_family: false,
+            pointer_button_down: false,
+            ..base
+        }));
+        // Explicit click onto an external window inside grace window dismisses immediately.
+        assert!(should_hide_on_inactive(InactiveHideInput {
+            now,
+            other_is_null: false,
+            fg_is_family: false,
+            pointer_button_down: true,
+            ..base
+        }));
+    }
+
+    // 3. At/after grace boundary (180ms+), external WA_INACTIVE hides normally.
+    for delta_ms in [INACTIVE_HIDE_GRACE_MS, INACTIVE_HIDE_GRACE_MS + 20, 1_000] {
+        let now = shown + Duration::from_millis(delta_ms);
+        assert!(should_hide_on_inactive(InactiveHideInput { now, ..base }));
+        assert!(should_hide_on_inactive(InactiveHideInput {
+            now,
+            other_is_null: true,
+            ..base
+        }));
+    }
+
+    // 4. Without last_shown_at, external WA_INACTIVE hides normally.
+    assert!(should_hide_on_inactive(InactiveHideInput {
+        last_shown_at: None,
+        ..base
+    }));
+
+    // 5. Existing guards (IME, history return, drag, family target) always suppress auto-hide.
+    let after_grace = shown + Duration::from_millis(INACTIVE_HIDE_GRACE_MS + 200);
+    assert!(!should_hide_on_inactive(InactiveHideInput {
+        now: after_grace,
+        ime_composing: true,
+        ..base
+    }));
+    assert!(!should_hide_on_inactive(InactiveHideInput {
+        now: after_grace,
+        returning_to_history: true,
+        ..base
+    }));
+    assert!(!should_hide_on_inactive(InactiveHideInput {
+        now: after_grace,
+        dragging_panel: true,
+        ..base
+    }));
+    assert!(!should_hide_on_inactive(InactiveHideInput {
+        now: after_grace,
+        dragging_file: true,
+        ..base
+    }));
+    assert!(!should_hide_on_inactive(InactiveHideInput {
+        now: after_grace,
+        other_is_family: true,
+        ..base
+    }));
+
+    // 6. Explicit ClosePanel always emits HidePanel regardless of grace window.
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+    let close_effects = core.handle_ui_message(UiToHost::ClosePanel);
+    assert!(
+        close_effects
+            .iter()
+            .any(|e| matches!(e, HostEffect::HidePanel))
+    );
+}

@@ -7492,6 +7492,9 @@ fn portable_manifest_uses_launcher_build_number() -> Result<()> {
             "-SkipBuild",
             "-SkipInstaller",
         ]);
+        // Cargo sits between pwsh and Windows PowerShell, so the latter would
+        // inherit PowerShell 7 modules instead of loading its own Get-FileHash.
+        command.env_remove("PSModulePath");
         command.env_remove("LUMEN_BUILD_NUMBER");
         if let Some(value) = build_env {
             command.env("LUMEN_BUILD_NUMBER", value);

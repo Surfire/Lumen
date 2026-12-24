@@ -103,6 +103,7 @@ struct PanelState: Equatable {
                     case .calendarEvent(let event): return event.title
                     case .reminder(let reminder): return reminder.title
                     case .askAI(let prompt): return prompt
+                    case .webFallback(_, let title, let queryText, _): return "\(title): \(queryText)"
                     case .none: return ""
                     }
                 }()

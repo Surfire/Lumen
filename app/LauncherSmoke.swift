@@ -7398,8 +7398,83 @@ final class LauncherSmoke {
             throw Failure("wiki command failed to resolve under locale catalogs")
         }
 
+        // 8. Fallback web search rows: eligibility guards, URL encoding, optional links, and zero-match activation.
+        try check(Launcher.isEligibleWebFallbackQuery("rust tokio select") &&
+                  Launcher.isEligibleWebFallbackQuery("c++ & rust+async") &&
+                  Launcher.isEligibleWebFallbackQuery(String(repeating: "a", count: LumenCommandCatalog.maximumURLArgumentBytes)) &&
+                  !Launcher.isEligibleWebFallbackQuery("") &&
+                  !Launcher.isEligibleWebFallbackQuery("   \t ") &&
+                  !Launcher.isEligibleWebFallbackQuery("?") &&
+                  !Launcher.isEligibleWebFallbackQuery("？") &&
+                  !Launcher.isEligibleWebFallbackQuery("~") &&
+                  !Launcher.isEligibleWebFallbackQuery("line1\nline2") &&
+                  !Launcher.isEligibleWebFallbackQuery(String(repeating: "a", count: LumenCommandCatalog.maximumURLArgumentBytes + 1)) &&
+                  !Launcher.isEligibleWebFallbackQuery("/usr/local/bin") &&
+                  !Launcher.isEligibleWebFallbackQuery("~/Documents") &&
+                  !Launcher.isEligibleWebFallbackQuery("\\Windows\\System32") &&
+                  !Launcher.isEligibleWebFallbackQuery("C:\\Users\\alice") &&
+                  !Launcher.isEligibleWebFallbackQuery("ext:pdf quarterly") &&
+                  !Launcher.isEligibleWebFallbackQuery("kind:folder notes") &&
+                  !Launcher.isEligibleWebFallbackQuery("s:>10mb archive") &&
+                  !Launcher.isEligibleWebFallbackQuery("m:7d report"),
+                  "Launcher.isEligibleWebFallbackQuery misclassified input")
+        let defaultFallbackLinks = LumenCommandCatalog.fallbackLinks(includeOptionalLinks: false, chinese: false)
+        let optionalFallbackLinksEN = LumenCommandCatalog.fallbackLinks(includeOptionalLinks: true, chinese: false)
+        let optionalFallbackLinksZH = LumenCommandCatalog.fallbackLinks(includeOptionalLinks: true, chinese: true)
+        try check(defaultFallbackLinks.map(\.commandID) == ["google"] &&
+                  optionalFallbackLinksEN.map(\.commandID) == ["google", "github", "wikipedia", "maps"] &&
+                  optionalFallbackLinksEN.first?.url(for: "rust tokio+select&foo=bar")?.absoluteString ==
+                      "https://www.google.com/search?q=rust%20tokio%2Bselect%26foo%3Dbar" &&
+                  optionalFallbackLinksZH.first(where: { $0.commandID == "wikipedia" })?.destinationHost == "zh.wikipedia.org" &&
+                  optionalFallbackLinksEN.first(where: { $0.commandID == "wikipedia" })?.destinationHost == "en.wikipedia.org",
+                  "LumenCommandCatalog.fallbackLinks or URL encoding mismatch")
+        let savedOptionalLinks = app.model.shortcuts.includeOptionalLinks
+        defer { app.model.shortcuts.includeOptionalLinks = savedOptionalLinks }
+        app.model.shortcuts.includeOptionalLinks = false
+        let fallbackProbeQuery = "zzzxq_web_fallback_probe+1&k=v"
+        try type(fallbackProbeQuery, into: app)
+        try await until("zero-match bare query emitted Google webFallback row") {
+            if case .webFallback(let id, _, let q, let url)? = app.model.visibleResults.first,
+               app.model.visibleResults.count == 1,
+               app.model.selectedResult == app.model.visibleResults.first {
+                return id == "google" && q == fallbackProbeQuery &&
+                    url.absoluteString == "https://www.google.com/search?q=zzzxq_web_fallback_probe%2B1%26k%3Dv"
+            }
+            return false
+        }
+        app.model.shortcuts.includeOptionalLinks = true
+        try await until("enabling includeOptionalLinks added optional webFallback rows") {
+            app.model.visibleResults.compactMap { result -> String? in
+                if case .webFallback(let id, _, _, _) = result { return id }
+                return nil
+            } == ["google", "github", "wikipedia", "maps"]
+        }
+        app.model.shortcuts.includeOptionalLinks = false
+        try type("ext:pdf zzzxq_web_fallback_probe", into: app)
+        try await until("structured filter suppressed webFallback rows") {
+            !app.model.searching && !app.model.visibleResults.contains {
+                if case .webFallback = $0 { return true }
+                return false
+            }
+        }
+        try type(fallbackProbeQuery, into: app)
+        try await until("Google webFallback row reappeared before Return activation") {
+            if case .webFallback(let id, _, _, _)? = app.model.selectedResult {
+                return id == "google"
+            }
+            return false
+        }
+        let fallbackDispatchBefore = dispatchedQuicklinks.count
+        try key(kVK_Return, "\r", in: app)
+        try check(dispatchedQuicklinks.count == fallbackDispatchBefore + 1 &&
+                  dispatchedQuicklinks.last?.absoluteString ==
+                      "https://www.google.com/search?q=zzzxq_web_fallback_probe%2B1%26k%3Dv",
+                  "Return on .webFallback did not dispatch encoded HTTPS URL via openExternalURLAndDismiss")
+        dispatchedQuicklinks.removeLast()
+        app.showSearch()
+
         try type("", into: app)
-        print("Phase 2 core regressions passed (HotKey, PanelGeometry, ranking, 2-Han semantic trigger, image-status retry, Tab, calc ^/commas, wiki locale)")
+        print("Phase 2 core regressions passed (HotKey, PanelGeometry, ranking, 2-Han semantic trigger, image-status retry, Tab, calc ^/commas, wiki locale, web fallback)")
     }
 
     private func verifyPhase3Regressions(_ app: AppDelegate) async throws {

@@ -406,6 +406,7 @@ pub(crate) fn fuse_lane2_lexical_rows(
 
     let mut icon_by_key: HashMap<String, String> = HashMap::new();
     let mut trailing_nl: Option<ResultRow> = None;
+    let mut fallback_rows: Vec<ResultRow> = Vec::new();
     let mut non_file_rows: Vec<ResultRow> = Vec::new();
     let mut non_file_paths: HashSet<String> = HashSet::new();
 
@@ -415,6 +416,8 @@ pub(crate) fn fuse_lane2_lexical_rows(
         }
         if row.id == "ai:nl-suggest" {
             trailing_nl = Some(row);
+        } else if is_web_fallback_row(&row) {
+            fallback_rows.push(row);
         } else if row.kind != ResultKind::File {
             if matches!(row.kind, ResultKind::App | ResultKind::QuickSwitchFolder)
                 && let Some(path) = row.path.as_deref()
@@ -532,6 +535,10 @@ pub(crate) fn fuse_lane2_lexical_rows(
     if let Some(nl) = trailing_nl {
         rows.push(nl);
     }
+    if rows.is_empty() && !fallback_rows.is_empty() {
+        fallback_rows.truncate(limit);
+        rows.extend(fallback_rows);
+    }
     disambiguate_file_subtitles(&mut rows);
 
     Lane2LexicalFusion {
@@ -586,6 +593,10 @@ pub(crate) fn merge_semantic_hits_into_rows(
     }
 
     candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let had_fallback = merged_rows.iter().any(is_web_fallback_row);
+    if had_fallback {
+        merged_rows.retain(|r| !is_web_fallback_row(r));
+    }
     let trailing_nl = merged_rows
         .iter()
         .position(|r| r.id == "ai:nl-suggest")
@@ -1193,7 +1204,52 @@ fn evaluate_search_core(
         has_file_hits,
         is_zh,
     );
+    if out.is_empty()
+        && diagnostic.is_none()
+        && !(options.fast_lane_only && requested_mode == Mode::Text)
+        && !file_query.is_filtered()
+        && is_eligible_web_fallback_query(raw_trimmed)
+        && let Some(row) =
+            build_builtin_web_quicklink_row("g", raw_trimmed, "web-fallback", false, is_zh)
+    {
+        out.push(row);
+    }
     (out, diagnostic)
+}
+
+/// Returns `true` when `row` is a synthesized zero-match web search fallback row.
+pub(crate) fn is_web_fallback_row(row: &ResultRow) -> bool {
+    row.kind == ResultKind::WebQuicklink && row.id.starts_with("web-fallback:")
+}
+
+/// Returns `true` when bare search input is eligible for a synthesized fallback web search row
+/// on zero local matches. Rejects empty input, control characters, payloads over 2,048 UTF-8
+/// bytes, command-discovery `?`, filesystem path prefixes, and structured file filters.
+pub fn is_eligible_web_fallback_query(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed.chars().any(|c| c == '\r' || c == '\n' || c == '\0')
+    {
+        return false;
+    }
+    if trimmed == "?"
+        || trimmed == "？"
+        || trimmed == "~"
+        || trimmed.starts_with('/')
+        || trimmed.starts_with("~/")
+        || trimmed.starts_with('\\')
+        || (trimmed.len() >= 3
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':'
+            && (trimmed.as_bytes()[2] == b'\\' || trimmed.as_bytes()[2] == b'/'))
+    {
+        return false;
+    }
+    if ParsedFileQuery::parse(trimmed, None).is_filtered() {
+        return false;
+    }
+    true
 }
 
 /// Returns `true` when bare search input looks like a natural-language question that benefits from
@@ -1713,6 +1769,16 @@ fn match_web_quicklink(
         payload_owned.as_str()
     };
 
+    build_builtin_web_quicklink_row(lower_kw.as_str(), payload, "quicklink", from_context, is_zh)
+}
+
+fn build_builtin_web_quicklink_row(
+    lower_kw: &str,
+    payload: &str,
+    id_prefix: &str,
+    from_context: bool,
+    is_zh: bool,
+) -> Option<ResultRow> {
     if payload.is_empty()
         || payload.len() > 2048
         || payload.chars().any(|c| c == '\r' || c == '\n' || c == '\0')
@@ -1721,9 +1787,9 @@ fn match_web_quicklink(
     }
 
     let encoded = percent_encode_query(payload);
-    let (id, label, url) = match lower_kw.as_str() {
+    let (engine_id, label, url) = match lower_kw {
         "g" => (
-            "quicklink:google",
+            "google",
             if is_zh {
                 "Google 搜索"
             } else {
@@ -1732,7 +1798,7 @@ fn match_web_quicklink(
             format!("https://www.google.com/search?q={encoded}"),
         ),
         "gh" => (
-            "quicklink:github",
+            "github",
             if is_zh {
                 "GitHub 搜索"
             } else {
@@ -1747,7 +1813,7 @@ fn match_web_quicklink(
                 "en.wikipedia.org"
             };
             (
-                "quicklink:wikipedia",
+                "wikipedia",
                 if is_zh {
                     "维基百科搜索"
                 } else {
@@ -1757,12 +1823,12 @@ fn match_web_quicklink(
             )
         }
         "map" => (
-            "quicklink:maps",
+            "maps",
             if is_zh { "地图搜索" } else { "Search Maps" },
             format!("https://www.google.com/maps/search/?api=1&query={encoded}"),
         ),
         "bd" => (
-            "quicklink:baidu",
+            "baidu",
             if is_zh {
                 "百度搜索"
             } else {
@@ -1771,7 +1837,7 @@ fn match_web_quicklink(
             format!("https://www.baidu.com/s?wd={encoded}"),
         ),
         "zh" => (
-            "quicklink:zhihu",
+            "zhihu",
             if is_zh {
                 "知乎搜索"
             } else {
@@ -1792,7 +1858,7 @@ fn match_web_quicklink(
     let payload_utf16 = display_payload.encode_utf16().count();
 
     Some(ResultRow {
-        id: id.to_string(),
+        id: format!("{id_prefix}:{engine_id}"),
         title,
         subtitle: url.clone(),
         path: Some(url),
@@ -5698,5 +5764,248 @@ mod tests {
             compute_highlight_ranges("ht合同.pdf", &["ht".into()]),
             vec![(0, 2)]
         );
+    }
+
+    #[test]
+    fn web_fallback_eligibility_guards_reject_filters_paths_and_oversize_queries() {
+        assert!(is_eligible_web_fallback_query("rust tokio select"));
+        assert!(is_eligible_web_fallback_query("c++ & rust+async"));
+        assert!(is_eligible_web_fallback_query("异步运行时"));
+        assert!(is_eligible_web_fallback_query(&"a".repeat(2048)));
+
+        // Empty, control characters, command discovery, and oversize payloads.
+        assert!(!is_eligible_web_fallback_query(""));
+        assert!(!is_eligible_web_fallback_query("   \t "));
+        assert!(!is_eligible_web_fallback_query("?"));
+        assert!(!is_eligible_web_fallback_query("？"));
+        assert!(!is_eligible_web_fallback_query("line1\nline2"));
+        assert!(!is_eligible_web_fallback_query("line1\rline2"));
+        assert!(!is_eligible_web_fallback_query("null\0byte"));
+        assert!(!is_eligible_web_fallback_query(&"a".repeat(2049)));
+
+        // Filesystem paths.
+        assert!(!is_eligible_web_fallback_query("/usr/local/bin"));
+        assert!(!is_eligible_web_fallback_query("~/Documents"));
+        assert!(!is_eligible_web_fallback_query("~"));
+        assert!(!is_eligible_web_fallback_query(r"\\server\share"));
+        assert!(!is_eligible_web_fallback_query(r"\Windows\System32"));
+        assert!(!is_eligible_web_fallback_query(r"C:\Users\alice"));
+        assert!(!is_eligible_web_fallback_query("D:/Projects/Lumen"));
+
+        // Structured file filters.
+        assert!(!is_eligible_web_fallback_query("ext:pdf quarterly"));
+        assert!(!is_eligible_web_fallback_query("kind:folder notes"));
+        assert!(!is_eligible_web_fallback_query("s:>10mb archive"));
+        assert!(!is_eligible_web_fallback_query("m:7d report"));
+    }
+
+    #[test]
+    fn web_fallback_synthesizes_encoded_google_row_only_on_eligible_zero_match_without_diagnostic()
+    {
+        let root =
+            std::env::temp_dir().join(format!("lumen-win-web-fallback-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let db = root.join("index.db");
+        let engine = EngineHandle::open(&db).unwrap();
+        let sample = root.join("alpha-report.txt");
+        fs::write(&sample, b"alpha report body").unwrap();
+        engine.index_directory(&root, false).unwrap();
+
+        let apps = AppCatalog::new(vec![]);
+        let file_icons = FileIconCache::new();
+        let settings = WinSettings::default();
+        let rates = CurrencyRateSnapshot::fallback();
+        let snippets = SnippetLibrary::load(root.join("snippets.json")).unwrap();
+        let clipboard = ClipboardHistoryStore::load(root.join("clipboard.json"), 50).unwrap();
+        let bookmarks = BookmarkLibrary::new(false);
+        let scripts = ScriptCatalog::default();
+
+        let en_services = SearchServices {
+            engine: &engine,
+            apps: &apps,
+            file_icons: &file_icons,
+            settings: &settings,
+            currency_rates: &rates,
+            snippets: &snippets,
+            clipboard: &clipboard,
+            bookmarks: &bookmarks,
+            scripts: &scripts,
+            captured_context: None,
+            resolved_locale: Some("en-US"),
+        };
+
+        // 1. Bare query with zero local matches emits selectable Google fallback row with strict encoding.
+        let (rows, diag) = evaluate_search_with_diagnostics(
+            &QueryState {
+                query: "rust tokio+select&foo=bar".to_string(),
+                ..Default::default()
+            },
+            &en_services,
+            SearchEvalOptions::default(),
+        );
+        assert!(diag.is_none());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, ResultKind::WebQuicklink);
+        assert_eq!(rows[0].id, "web-fallback:google");
+        assert_eq!(rows[0].symbol.as_deref(), Some("globe"));
+        assert_eq!(rows[0].category_badge.as_deref(), Some("Web"));
+        assert!(!rows[0].has_preview);
+        assert!(frecency_key_for_row(&rows[0]).is_none());
+        let expected_url = "https://www.google.com/search?q=rust%20tokio%2Bselect%26foo%3Dbar";
+        assert_eq!(rows[0].path.as_deref(), Some(expected_url));
+        assert!(crate::actions::validate_http_url(expected_url).is_ok());
+
+        // 2. Chinese locale uses localized label and badge.
+        let zh_services = SearchServices {
+            resolved_locale: Some("zh-Hans"),
+            ..en_services
+        };
+        let (zh_rows, zh_diag) = evaluate_search_with_diagnostics(
+            &QueryState {
+                query: "rust tokio select".to_string(),
+                ..Default::default()
+            },
+            &zh_services,
+            SearchEvalOptions::default(),
+        );
+        assert!(zh_diag.is_none());
+        assert_eq!(zh_rows.len(), 1);
+        assert_eq!(zh_rows[0].category_badge.as_deref(), Some("网页"));
+        assert!(zh_rows[0].title.starts_with("Google 搜索:"));
+
+        // 3. Query with local match keeps existing ranking and emits zero fallback rows.
+        let (matched_rows, matched_diag) = evaluate_search_with_diagnostics(
+            &QueryState {
+                query: "alpha-report".to_string(),
+                ..Default::default()
+            },
+            &en_services,
+            SearchEvalOptions::default(),
+        );
+        assert!(matched_diag.is_none());
+        assert!(!matched_rows.is_empty());
+        assert!(!matched_rows.iter().any(is_web_fallback_row));
+
+        // 4. Structured filters, filesystem paths, directory scopes, and image search emit zero fallback rows.
+        for suppressed in [
+            "ext:pdf nonexistent",
+            "kind:folder nonexistent",
+            "s:>10mb nonexistent",
+            "m:7d nonexistent",
+            r"C:\nonexistent\path",
+            "/nonexistent/path",
+            "~/nonexistent",
+        ] {
+            let (sup_rows, _) = evaluate_search_with_diagnostics(
+                &QueryState {
+                    query: suppressed.to_string(),
+                    ..Default::default()
+                },
+                &en_services,
+                SearchEvalOptions::default(),
+            );
+            assert!(
+                !sup_rows.iter().any(is_web_fallback_row),
+                "fallback must be suppressed for `{suppressed}`"
+            );
+        }
+
+        let (scoped_rows, _) = evaluate_search_with_diagnostics(
+            &QueryState {
+                query: "rust tokio select".to_string(),
+                scope_stack: vec![crate::protocol::ScopeBreadcrumb {
+                    path: root.to_string_lossy().into_owned(),
+                    name: "root".to_string(),
+                }],
+                ..Default::default()
+            },
+            &en_services,
+            SearchEvalOptions::default(),
+        );
+        assert!(!scoped_rows.iter().any(is_web_fallback_row));
+
+        let (img_rows, _) = evaluate_search_with_diagnostics(
+            &QueryState {
+                query: "img rust tokio".to_string(),
+                ..Default::default()
+            },
+            &en_services,
+            SearchEvalOptions::default(),
+        );
+        assert!(!img_rows.iter().any(is_web_fallback_row));
+
+        // 5. Natural-language AI question keeps QuickAnswer row and emits zero fallback rows.
+        let (nl_rows, _) = evaluate_search_with_diagnostics(
+            &QueryState {
+                query: "how does tokio select work?".to_string(),
+                ..Default::default()
+            },
+            &en_services,
+            SearchEvalOptions::default(),
+        );
+        assert_eq!(nl_rows.len(), 1);
+        assert_eq!(nl_rows[0].kind, ResultKind::QuickAnswer);
+
+        // 6. Active search diagnostic (empty unindexed catalog) suppresses fallback web rows.
+        let empty_db = root.join("empty-index.db");
+        let empty_engine = EngineHandle::open(&empty_db).unwrap();
+        let empty_services = SearchServices {
+            engine: &empty_engine,
+            ..en_services
+        };
+        let (diag_rows, active_diag) = evaluate_search_with_diagnostics(
+            &QueryState {
+                query: "rust tokio select".to_string(),
+                ..Default::default()
+            },
+            &empty_services,
+            SearchEvalOptions::default(),
+        );
+        assert!(active_diag.is_some());
+        assert!(diag_rows.is_empty());
+
+        // 7. Lane 2 lexical fusion drops fallback row when real hits arrive, and keeps it when still empty.
+        let fallback_row = rows[0].clone();
+        let fused_empty = fuse_lane2_lexical_rows(
+            vec![fallback_row.clone()],
+            vec![],
+            vec![],
+            &[],
+            &file_icons,
+            false,
+            None,
+            0,
+            MAX_RESULTS,
+        );
+        assert_eq!(fused_empty.rows.len(), 1);
+        assert!(is_web_fallback_row(&fused_empty.rows[0]));
+
+        let real_hit = Hit {
+            path: sample.to_string_lossy().into_owned(),
+            name: "alpha-report.txt".to_string(),
+            kind: "file".to_string(),
+            matched_by: "text".to_string(),
+            score: Some(1.0),
+            snippet: Some("alpha report body".to_string()),
+            pdf_page: None,
+            availability: "local".to_string(),
+            document_stamp: None,
+        };
+        let fused_with_hit = fuse_lane2_lexical_rows(
+            vec![fallback_row],
+            vec![],
+            vec![real_hit],
+            &["alpha".to_string()],
+            &file_icons,
+            false,
+            None,
+            0,
+            MAX_RESULTS,
+        );
+        assert_eq!(fused_with_hit.rows.len(), 1);
+        assert_eq!(fused_with_hit.rows[0].kind, ResultKind::File);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

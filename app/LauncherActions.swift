@@ -210,6 +210,7 @@ enum LauncherResult: Identifiable, Equatable {
     case calendarEvent(CalendarEventHit), reminder(ReminderHit)
     case snippet(SavedSnippet), finderFolder(OpenFinderFolder)
     case askAI(prompt: String)
+    case webFallback(commandID: String, title: String, query: String, url: URL)
 
     var id: String {
         switch self {
@@ -225,6 +226,7 @@ enum LauncherResult: Identifiable, Equatable {
         case .snippet(let snippet): return snippet.rowID
         case .finderFolder(let folder): return "finder:\(folder.path)"
         case .askAI(let prompt): return "ask-ai:\(prompt)"
+        case .webFallback(let commandID, _, let query, _): return "web-fallback:\(commandID):\(query)"
         }
     }
 }

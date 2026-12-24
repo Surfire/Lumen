@@ -108,7 +108,7 @@ mod win32 {
 
     const API_ID: usize = 0x454b_5241;
     const MAX_REPLY: u32 = 256 * 1024;
-    const TIMEOUT_MS: u32 = 250;
+    const TIMEOUT_MS: u32 = 100;
 
     pub(super) fn local_drive(path: &str) -> bool {
         let root = [u16::from(path.as_bytes()[0]), 58, 92, 0];

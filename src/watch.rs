@@ -1987,6 +1987,25 @@ mod engine {
         )
     }
 
+    pub(super) const MAX_PRE_READY_RETRIES: usize = 2;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum PreReadyLossAction {
+        RetryNow { next_retries: usize },
+        PublishReadyAndScheduleRecovery,
+    }
+
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    pub(super) fn next_pre_ready_loss_action(retries_so_far: usize) -> PreReadyLossAction {
+        if retries_so_far < MAX_PRE_READY_RETRIES {
+            PreReadyLossAction::RetryNow {
+                next_retries: retries_so_far + 1,
+            }
+        } else {
+            PreReadyLossAction::PublishReadyAndScheduleRecovery
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn maintain_with_stop<S>(
         conn: &mut Connection,
@@ -2082,11 +2101,16 @@ mod engine {
             }
         }
         // Start from a verified journal when possible. If any Windows stream
-        // loses notifications before Ready, re-arm first and repeat this same
-        // recovery path. A stale catalog must not be advertised during cooldown.
+        // loses notifications before Ready, re-arm up to MAX_PRE_READY_RETRIES
+        // times; if churn persists, publish Ready and let recovery_cooldown
+        // reconcile cleanly without livelocking startup.
         #[cfg(windows)]
         let mut attempt_resume = attempt_resume;
-        #[cfg_attr(target_os = "macos", allow(clippy::never_loop))]
+        #[cfg(windows)]
+        let mut pre_ready_retries = 0usize;
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut startup_loss_deferred = false;
+        #[cfg_attr(not(windows), allow(clippy::never_loop))]
         loop {
             if stopped() {
                 return Ok(());
@@ -2160,16 +2184,30 @@ mod engine {
                         if stopped() {
                             return Ok(());
                         }
-                        coverage = Arc::new(coverage.refreshed()?);
-                        restrict_scope(conn, &coverage)
-                            .context("refresh Windows watch after startup loss")?;
-                        (sub, attempt_resume) =
-                            Subscription::start(conn, &coverage, persistent, true, &start)?;
-                        if let Some(signal) = stop {
-                            signal.attach(&sub.sink.sender);
+                        match next_pre_ready_loss_action(pre_ready_retries) {
+                            PreReadyLossAction::RetryNow { next_retries } => {
+                                pre_ready_retries = next_retries;
+                                coverage = Arc::new(coverage.refreshed()?);
+                                restrict_scope(conn, &coverage)
+                                    .context("refresh Windows watch after startup loss")?;
+                                (sub, attempt_resume) =
+                                    Subscription::start(conn, &coverage, persistent, true, &start)?;
+                                if let Some(signal) = stop {
+                                    signal.attach(&sub.sink.sender);
+                                }
+                                resumed = false;
+                                continue;
+                            }
+                            PreReadyLossAction::PublishReadyAndScheduleRecovery => {
+                                for event in sub.receiver.try_iter().take(QUEUE_CAPACITY) {
+                                    if matches!(event, Event::Stop) {
+                                        break;
+                                    }
+                                }
+                                sub.sink.lost.store(false, Ordering::Release);
+                                startup_loss_deferred = true;
+                            }
                         }
-                        resumed = false;
-                        continue;
                     }
                 }
             }
@@ -2204,7 +2242,8 @@ mod engine {
         let mut last_emitted = Instant::now();
         // Restarts cannot defer the repair of a silently missed event forever.
         // The age bound is separate from the normal in-session periodic check.
-        let mut pending_recovery = startup_unreadable_overflow
+        let mut pending_recovery = startup_loss_deferred
+            || startup_unreadable_overflow
             || (persistent
                 && resumed
                 && crate::index::reconciliation_overdue(conn, MAX_PERSISTED_RECONCILIATION_AGE)?);
@@ -3056,6 +3095,91 @@ mod engine {
             drop(conn);
             drop(lease);
             fs::remove_dir_all(base).unwrap();
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn windows_persistent_startup_loss_caps_pre_ready_retries_and_recovers_after_cooldown() {
+            let base =
+                std::env::temp_dir().join(format!("lumen-startup-loss-cap-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&base);
+            let root = base.join("files");
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join("initial.txt"), "seed").unwrap();
+            let db = base.join("watch.sqlite");
+            let scope = Scope {
+                roots: vec![root.clone()],
+                ..Scope::default()
+            };
+            let coverage = Arc::new(Coverage::new(db.clone(), &scope).unwrap());
+            let (mut conn, lease) = open_write(&db, true).unwrap();
+            restrict_scope(&mut conn, &coverage).unwrap();
+            let stop = WatchStop::new();
+            let recovered_file = coverage.scope.roots[0].join("after-churn.txt");
+            let policy = MaintenancePolicy {
+                periodic: Duration::from_secs(3600),
+                recovery_cooldown: Duration::from_millis(40),
+                persistent: true,
+                guarded_cache: false,
+                min_update_interval: Duration::from_millis(10),
+                burst_quiet: BURST_QUIET,
+                burst_max_hold: BURST_MAX_HOLD,
+                periodic_clock: None,
+            };
+            let arms = std::cell::Cell::new(0usize);
+            let mut saw_ready = false;
+            let mut recovered = false;
+            maintain_with_stop(
+                &mut conn,
+                coverage,
+                policy,
+                &WindowsInitialIndexPolicy::default(),
+                None,
+                Some(StopSignal::Control(&stop)),
+                |sink, _| {
+                    let arm = arms.get() + 1;
+                    arms.set(arm);
+                    if arm <= MAX_PRE_READY_RETRIES + 1 {
+                        // Inject persistent Event::Lost across initial start + 2 retries.
+                        sink.lost();
+                    }
+                    Ok(())
+                },
+                |event| {
+                    match event {
+                        WatchEvent::Ready => {
+                            saw_ready = true;
+                            assert_eq!(arms.get(), MAX_PRE_READY_RETRIES + 1);
+                            assert!(
+                                !crate::index_is_complete(&db),
+                                "deferred startup loss must keep snapshot unverified until recovery"
+                            );
+                            fs::write(root.join("after-churn.txt"), "recovered")?;
+                        }
+                        WatchEvent::Updated => {
+                            let reader = crate::open_read(&db)?;
+                            let count: i64 = reader.query_row(
+                                "SELECT count(*) FROM item WHERE path=?",
+                                [recovered_file.to_str().unwrap()],
+                                |r| r.get(0),
+                            )?;
+                            if count == 1 && crate::index_is_complete(&db) {
+                                recovered = true;
+                                stop.stop();
+                            }
+                        }
+                        WatchEvent::Cached => unreachable!(),
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(saw_ready, "must emit Ready instead of livelocking startup");
+            assert!(recovered, "must recover via recovery_cooldown after Ready");
+            assert_eq!(arms.get(), MAX_PRE_READY_RETRIES + 2);
+            drop(conn);
+            drop(lease);
+            let _ = fs::remove_dir_all(base);
         }
 
         #[cfg(windows)]
@@ -4546,6 +4670,110 @@ mod macos {
                 result.unwrap_err().root_cause().to_string(),
                 "recovered_targeted"
             );
+        }
+
+        #[test]
+        fn persistent_startup_event_lost_reaches_ready_and_schedules_recovery() {
+            assert_eq!(
+                next_pre_ready_loss_action(0),
+                PreReadyLossAction::RetryNow { next_retries: 1 }
+            );
+            assert_eq!(
+                next_pre_ready_loss_action(1),
+                PreReadyLossAction::RetryNow { next_retries: 2 }
+            );
+            assert_eq!(
+                next_pre_ready_loss_action(MAX_PRE_READY_RETRIES),
+                PreReadyLossAction::PublishReadyAndScheduleRecovery
+            );
+
+            let dir = TestDirectory::new();
+            let root = dir.0.join("root");
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join("initial.txt"), "seed").unwrap();
+            let db = absolute(&dir.0.join("index.sqlite")).unwrap();
+            let (mut conn, _lease) = open_write(&db, true).unwrap();
+            let coverage = Arc::new(
+                Coverage::new(
+                    db.clone(),
+                    &Scope {
+                        roots: vec![root.clone()],
+                        ..Scope::default()
+                    },
+                )
+                .unwrap(),
+            );
+            let stop = crate::WatchStop::new();
+            let starts = std::cell::Cell::new(0usize);
+            let mut saw_ready = false;
+            let mut saw_recovery = false;
+
+            maintain_with_stop(
+                &mut conn,
+                coverage,
+                MaintenancePolicy {
+                    periodic: Duration::from_secs(3600),
+                    recovery_cooldown: Duration::from_millis(35),
+                    persistent: false,
+                    guarded_cache: false,
+                    min_update_interval: Duration::from_millis(10),
+                    burst_quiet: BURST_QUIET,
+                    burst_max_hold: BURST_MAX_HOLD,
+                    periodic_clock: None,
+                },
+                &crate::WindowsInitialIndexPolicy::default(),
+                None,
+                Some(StopSignal::Control(&stop)),
+                |sink, _| {
+                    let attempt = starts.get() + 1;
+                    starts.set(attempt);
+                    if attempt == 1 {
+                        // Drop notifications during startup before Ready.
+                        fs::write(root.join("missed_at_start.txt"), "churn").unwrap();
+                        sink.lost();
+                    }
+                    Ok(())
+                },
+                |event| {
+                    match event {
+                        WatchEvent::Ready => {
+                            saw_ready = true;
+                            // Mutate without emitting a change event so only scheduled
+                            // recovery_cooldown reconciliation can discover this file.
+                            fs::write(root.join("recovered_by_cooldown.txt"), "ok")?;
+                        }
+                        WatchEvent::Updated => {
+                            let reader = crate::open_read(&db)?;
+                            if crate::search(
+                                &reader,
+                                "recovered_by_cooldown",
+                                crate::Mode::Name,
+                                10,
+                                None,
+                            )?
+                            .len()
+                                == 1
+                            {
+                                saw_recovery = true;
+                                stop.stop();
+                            }
+                        }
+                        WatchEvent::Cached => unreachable!(),
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+            assert!(
+                saw_ready,
+                "persistent startup loss must reach WatchEvent::Ready"
+            );
+            assert!(
+                saw_recovery,
+                "post-Ready recovery_cooldown must reconcile missed startup changes"
+            );
+            assert!(starts.get() >= 2, "expected recovery subscription re-arm");
         }
     }
 }

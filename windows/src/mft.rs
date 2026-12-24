@@ -189,6 +189,7 @@ pub struct MftEmitStats {
     pub enumerated: u64,
     pub emitted: u64,
     pub skipped_cyclic_or_deep: u64,
+    pub incomplete_in_scope: bool,
     pub cancelled: bool,
 }
 
@@ -280,6 +281,11 @@ impl CompactMftGraph {
             "USN FileNameLength {} must be even UTF-16 byte count",
             name_utf16_le.len()
         );
+        if self.directories_only && file_attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+            // Discarded non-directory records must not intern out-of-scope parent FRNs
+            // or inflate ingest-skip counters on unrelated volume churn.
+            return Ok(());
+        }
         let unit_count = name_utf16_le.len() / 2;
         if unit_count == 0 || unit_count > u16::MAX as usize {
             self.skipped_invalid_at_ingest += 1;
@@ -311,7 +317,11 @@ impl CompactMftGraph {
         }
         for pair in pairs {
             let unit = u16::from_le_bytes(*pair);
-            if unit == 0 || unit == SLASH || unit == BACKSLASH || unit == b':' as u16 {
+            if unit == b':' as u16 {
+                // Benign NTFS alternate data stream (`:Zone.Identifier`, etc.).
+                return Ok(());
+            }
+            if unit == 0 || unit == SLASH || unit == BACKSLASH {
                 self.skipped_invalid_at_ingest += 1;
                 return Ok(());
             }
@@ -324,11 +334,6 @@ impl CompactMftGraph {
         }
 
         let parent_frn_id = self.intern_frn(parent_file_ref)?;
-        if self.directories_only && file_attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
-            // Retain the parent reference even without a file node. A missing
-            // directory record must still invalidate the enumeration.
-            return Ok(());
-        }
 
         let name_offset = u32::try_from(self.utf16_arena.len())
             .map_err(|_| anyhow::anyhow!("MFT UTF-16 name arena exceeded u32 capacity"))?;
@@ -511,19 +516,9 @@ impl CompactMftGraph {
             enumerated: self.total_raw_records as u64,
             emitted: 0,
             skipped_cyclic_or_deep: self.skipped_invalid_at_ingest as u64,
+            incomplete_in_scope: false,
             cancelled: false,
         };
-
-        if self.directories_only
-            && self
-                .dir_node_by_frn_id
-                .iter()
-                .zip(&self.frn_values)
-                .any(|(&node, &frn)| node == NONE_NODE && !matches_root_frn(frn, known_root_frn))
-        {
-            stats.skipped_cyclic_or_deep += 1;
-            return Ok(stats);
-        }
 
         for (idx, &node) in self.nodes.iter().enumerate() {
             if (idx & 0xFF) == 0 && cancel.load(Ordering::Acquire) {
@@ -539,6 +534,7 @@ impl CompactMftGraph {
                 known_root_frn,
                 &mut dir_states,
                 &mut chain,
+                &mut stats.incomplete_in_scope,
             );
 
             // The chain lists only newly resolved parents. Limit the lifetime
@@ -641,6 +637,7 @@ impl CompactMftGraph {
         known_root_frn: Option<u128>,
         states: &mut [DirResolveState],
         chain: &mut Vec<u32>,
+        incomplete_in_scope: &mut bool,
     ) -> DirResolveState {
         chain.clear();
         if !matches!(states[start_frn_id as usize], DirResolveState::Unresolved) {
@@ -688,16 +685,26 @@ impl CompactMftGraph {
 
         // Unwind from topmost ancestor down to `start_frn_id`, memoizing every directory once.
         for &frn_id in chain.iter().rev() {
+            if matches!(base, DirResolveState::Outside | DirResolveState::Invalid) {
+                states[frn_id as usize] = base.clone();
+                continue;
+            }
             current_depth += 1;
             if current_depth >= MAX_MFT_PATH_DEPTH {
+                if matches!(
+                    base,
+                    DirResolveState::Inside(_) | DirResolveState::Ancestor(_)
+                ) || (whole_drive && matches!(base, DirResolveState::Root))
+                {
+                    *incomplete_in_scope = true;
+                }
                 base = DirResolveState::Invalid;
                 states[frn_id as usize] = DirResolveState::Invalid;
                 continue;
             }
             let node = self.nodes[self.dir_node_by_frn_id[frn_id as usize] as usize];
             base = match base {
-                DirResolveState::Invalid => DirResolveState::Invalid,
-                DirResolveState::Outside => DirResolveState::Outside,
+                DirResolveState::Invalid | DirResolveState::Outside => unreachable!(),
                 DirResolveState::Root => {
                     let name = self.decode_node_name(node);
                     let mut path = String::with_capacity(root_prefix.len() + 1 + name.len());
@@ -782,6 +789,52 @@ fn classify_dir_path(
         return DirResolveState::Ancestor(Arc::from(path));
     }
     DirResolveState::Outside
+}
+
+#[cfg(any(windows, test))]
+fn mark_seen_scope_roots(
+    batch: &[MftCandidateEntry],
+    norm_scope_roots: &[String],
+    seen_scope_roots: &mut [bool],
+) {
+    if seen_scope_roots.iter().all(|&seen| seen) {
+        return;
+    }
+    for entry in batch {
+        let Some(entry_str) = entry.path.to_str() else {
+            continue;
+        };
+        for (seen, root) in seen_scope_roots.iter_mut().zip(norm_scope_roots) {
+            if !*seen && !root.is_empty() && path_starts_with_ci(entry_str, root) {
+                *seen = true;
+            }
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn should_fallback_incomplete_mft_paths(
+    stats: &MftEmitStats,
+    drive_root: &str,
+    scope_roots: &[PathBuf],
+    norm_scope_roots: &[String],
+    seen_scope_roots: &[bool],
+    mut is_live_dir: impl FnMut(&Path) -> bool,
+) -> bool {
+    if stats.incomplete_in_scope {
+        return true;
+    }
+    let root_prefix = drive_root.trim().trim_end_matches(['\\', '/']);
+    scope_roots
+        .iter()
+        .zip(norm_scope_roots)
+        .zip(seen_scope_roots)
+        .any(|((raw_root, norm_root), &seen)| {
+            !seen
+                && !norm_root.is_empty()
+                && !norm_root.eq_ignore_ascii_case(root_prefix)
+                && is_live_dir(raw_root)
+        })
 }
 
 // A size probe must not traverse a junction, symlink or online-only folder.
@@ -1186,6 +1239,7 @@ pub fn reconstruct_mft_paths(
     let mut chain = Vec::with_capacity(32);
     let mut out = Vec::with_capacity(graph.nodes.len());
     let mut skipped_cyclic_or_deep = graph.skipped_invalid_at_ingest;
+    let mut incomplete_in_scope = false;
 
     for (idx, &node) in graph.nodes.iter().enumerate() {
         let state = graph.resolve_dir_state(
@@ -1196,6 +1250,7 @@ pub fn reconstruct_mft_paths(
             None,
             &mut dir_states,
             &mut chain,
+            &mut incomplete_in_scope,
         );
         let full_path = match state {
             DirResolveState::Invalid | DirResolveState::Outside => {
@@ -1845,13 +1900,22 @@ fn enumerate_volume_batches_windows(
     drop(volume);
 
     let peak_working_set_bytes = current_peak_working_set_bytes();
+    let norm_scope_roots: Vec<String> = req
+        .roots
+        .iter()
+        .map(|r| normalize_windows_filter_path(&r.to_string_lossy()))
+        .collect();
+    let mut seen_scope_roots = vec![false; norm_scope_roots.len()];
     let emit_stats = graph.emit_batches(
         &root_path,
         &req.roots,
         known_root_frn,
         MFT_STREAM_BATCH_SIZE,
         cancel,
-        on_batch,
+        &mut |batch| {
+            mark_seen_scope_roots(&batch, &norm_scope_roots, &mut seen_scope_roots);
+            on_batch(batch)
+        },
     )?;
     drop(graph);
 
@@ -1859,9 +1923,16 @@ fn enumerate_volume_batches_windows(
         return Ok(MftEnumOutcome::Cancelled);
     }
 
-    if emit_stats.skipped_cyclic_or_deep != 0 {
-        // A broken parent chain can hide an entire subtree. Never let a partial
-        // enumeration retire existing rows or publish a journal checkpoint.
+    if should_fallback_incomplete_mft_paths(
+        &emit_stats,
+        &root_path,
+        &req.roots,
+        &norm_scope_roots,
+        &seen_scope_roots,
+        probe_directory,
+    ) {
+        // An in-scope ancestor chain could not be reconstructed in the MFT graph.
+        // Fall back rather than retiring existing rows or advancing a checkpoint.
         return Ok(MftEnumOutcome::Fallback {
             reason: "mft_incomplete_paths".into(),
         });
@@ -2510,17 +2581,105 @@ mod tests {
         let (stats, paths) = emit(&graph);
         assert_eq!(stats.enumerated, 5);
         assert_eq!(stats.skipped_cyclic_or_deep, 0);
+        assert!(!stats.incomplete_in_scope);
         assert_eq!(
             paths,
             [PathBuf::from(r"C:\Corpus"), PathBuf::from(r"C:\Corpus\Sub")]
         );
 
-        let mut orphan = 100u64.to_le_bytes().to_vec();
-        orphan.extend_from_slice(&encode_usn_v2_record(60, 55, 0, "lost.txt"));
-        assert_eq!(graph.advance_page(&orphan, 90, GRAPH_BUDGET), Ok(100));
-        let (stats, paths) = emit(&graph);
-        assert_ne!(stats.skipped_cyclic_or_deep, 0);
-        assert!(paths.is_empty());
+        // Out-of-scope `%TEMP%` churn (orphan file, orphan directory with missing parent
+        // FRN `NONE_NODE`, and NTFS `:` alternate data streams) must NOT poison the graph
+        // or trigger `mft_incomplete_paths` abort for `C:\Corpus`.
+        let mut churn = 100u64.to_le_bytes().to_vec();
+        churn.extend_from_slice(&encode_usn_v2_record(60, 55, 0, "lost.txt"));
+        churn.extend_from_slice(&encode_usn_v2_record(
+            61,
+            55,
+            FILE_ATTRIBUTE_DIRECTORY,
+            "temp-orphan-dir",
+        ));
+        churn.extend_from_slice(&encode_usn_v2_record(
+            62,
+            10,
+            FILE_ATTRIBUTE_DIRECTORY,
+            "Sub:Zone.Identifier",
+        ));
+        churn.extend_from_slice(&encode_usn_v2_record(
+            63,
+            30,
+            0,
+            "in-scope.txt:Zone.Identifier",
+        ));
+        assert_eq!(graph.advance_page(&churn, 90, GRAPH_BUDGET), Ok(100));
+        assert_eq!(graph.skipped_invalid_at_ingest(), 0);
+        let scope_roots = vec![PathBuf::from(r"\\?\C:\Corpus")];
+        let norm_roots = vec![normalize_windows_filter_path(r"\\?\C:\Corpus")];
+        let mut seen_roots = vec![false; 1];
+        let mut paths_after_churn = Vec::new();
+        let stats = graph
+            .emit_batches(
+                "C:\\",
+                &scope_roots,
+                Some(5),
+                1,
+                &AtomicBool::new(false),
+                &mut |batch| {
+                    mark_seen_scope_roots(&batch, &norm_roots, &mut seen_roots);
+                    paths_after_churn.extend(batch.into_iter().map(|row| row.path));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            paths_after_churn,
+            [PathBuf::from(r"C:\Corpus"), PathBuf::from(r"C:\Corpus\Sub")]
+        );
+        assert!(!stats.incomplete_in_scope);
+        assert!(!should_fallback_incomplete_mft_paths(
+            &stats,
+            "C:\\",
+            &scope_roots,
+            &norm_roots,
+            &seen_roots,
+            |_| true,
+        ));
+
+        // Conversely, if a live configured scope root itself has a broken parent chain
+        // (`NONE_NODE`) in `$MFT`, `should_fallback_incomplete_mft_paths` DOES detect it.
+        let mut broken_scope_graph = CompactMftGraph::for_directory_scan();
+        let mut broken_page = 50u64.to_le_bytes().to_vec();
+        broken_page.extend_from_slice(&encode_usn_v2_record(
+            10,
+            999,
+            FILE_ATTRIBUTE_DIRECTORY,
+            "Corpus",
+        ));
+        assert_eq!(
+            broken_scope_graph.advance_page(&broken_page, 0, GRAPH_BUDGET),
+            Ok(50)
+        );
+        let mut broken_seen = vec![false; 1];
+        let broken_stats = broken_scope_graph
+            .emit_batches(
+                "C:\\",
+                &scope_roots,
+                Some(5),
+                8,
+                &AtomicBool::new(false),
+                &mut |batch| {
+                    mark_seen_scope_roots(&batch, &norm_roots, &mut broken_seen);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(should_fallback_incomplete_mft_paths(
+            &broken_stats,
+            "C:\\",
+            &scope_roots,
+            &norm_roots,
+            &broken_seen,
+            |_| true,
+        ));
     }
 
     #[test]

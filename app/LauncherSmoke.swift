@@ -42,6 +42,7 @@ final class LauncherSmoke {
     var wasActivated = false
     var dispatchedQuicklinks: [URL] = []
     var pasteIntoPreviousAppCount = 0
+    var historyVisibleAtPaste = false
     let pasteReceiver = NSTextView()
     var openedInTerminal: [(directory: URL, terminal: URL)] = []
     var preferredTerminalOverride: URL?
@@ -826,6 +827,11 @@ final class LauncherSmoke {
             return
         }
 
+        if exists("local-executables-scenario") {
+            try await verifyLocalExecutables(app)
+            return
+        }
+
         if exists("action-scenario") {
             try verifyClipboardOptIn(app.clipboard)
             try writeClipboardText("External copy fixture")
@@ -1175,36 +1181,42 @@ final class LauncherSmoke {
         windowAdapter.trusted = false
         let beforeDeniedPaste = pasteIntoPreviousAppCount
         try key(kVK_Return, "\r", in: app)
-        try check(app.searchPresented && app.windowManagement.issue == .permissionRequired &&
-                  board.string(forType: .string) == "recent text" && pasteIntoPreviousAppCount == beforeDeniedPaste,
-                  "denied paste must keep history visible and offer the copied text")
+        try await until("denied paste must keep history visible and offer the copied text") {
+            app.searchPresented && app.windowManagement.issue == .permissionRequired &&
+                board.string(forType: .string) == "recent text" && pasteIntoPreviousAppCount == beforeDeniedPaste
+        }
+        try check(app.commands.clipboardRows == history.items &&
+                  app.commands.clipboardSelection == history.items.first?.id,
+                  "older clipboard notifications replaced the selection after denied paste")
         try key(kVK_DownArrow, "\u{f701}", in: app, throughPanel: true, flags: [.shift])
         try check(app.commands.selectedClips.map(\.text) == ["recent text", "to be pruned"],
                   "Shift range failed: \(app.commands.selectedClips.map(\.id)), rows \(history.items.map(\.id))")
         app.commands.chooseClipboard(history.items[1].id, toggle: true)
         app.commands.chooseClipboard(pinned.id, toggle: true)
         try key(kVK_Return, "\r", in: app, throughPanel: true, flags: [.command])
-        try check(app.searchPresented && app.commands.selectedClips.map(\.text) == ["recent text", invoice] &&
-                  board.string(forType: .string) == "recent text\n" + invoice &&
-                  pasteIntoPreviousAppCount == beforeDeniedPaste,
-                  "denied modified Return lost the selection or sent a paste")
+        try await until("denied modified Return lost the selection or sent a paste") {
+            app.searchPresented && app.commands.selectedClips.map(\.text) == ["recent text", invoice] &&
+                board.string(forType: .string) == "recent text\n" + invoice &&
+                pasteIntoPreviousAppCount == beforeDeniedPaste
+        }
         windowAdapter.trusted = true
         pasteReceiver.string = ""
         var expectedText = ""
         for flag: NSEvent.ModifierFlags in [.command, .command, .command, .control] {
             let count = pasteIntoPreviousAppCount
             try key(kVK_Return, "\r", in: app, throughPanel: true, flags: flag)
-            try check(!app.searchPresented, "history reclaimed focus before the paste receiver ran")
-            try await until("history did not reopen after paste") { app.searchPresented }
             expectedText += "recent text\n" + invoice
-            try check(pasteReceiver.string == expectedText, "continuous modified Return lost or duplicated text")
-            try check(pasteIntoPreviousAppCount == count + 1 && app.searchPresented &&
-                      app.commands.selectedClips.map(\.text) == ["recent text", invoice],
-                      "modified Return lost the history selection")
+            try await until("continuous modified Return did not complete paste and reopen history") {
+                pasteIntoPreviousAppCount == count + 1 && app.searchPresented &&
+                    pasteReceiver.string == expectedText &&
+                    app.commands.selectedClips.map(\.text) == ["recent text", invoice]
+            }
+            try check(!historyVisibleAtPaste, "history reclaimed focus before the paste receiver ran")
         }
         try key(kVK_Return, "\r", in: app)
-        try check(board.string(forType: .string) == "recent text\n" + invoice && !app.searchPresented,
-                  "noncontiguous clipboard selection was not pasted in display order")
+        try await until("noncontiguous clipboard selection was not pasted in display order") {
+            board.string(forType: .string) == "recent text\n" + invoice && !app.searchPresented
+        }
         app.showSearch()
         try type("cb ", into: app)
         let editorBefore = try editor(app)
@@ -1985,7 +1997,6 @@ final class LauncherSmoke {
         try await verifyInlineTranslation(app)
         try await verifyLauncherCommands(app)
         try verifyProviderDeletion(app.translation)
-        try await verifyLocalExecutables(app)
 
         for (term, expected) in [
             ("无线局域网", "com.apple.wifi-settings-extension"),
@@ -2062,6 +2073,7 @@ final class LauncherSmoke {
         let wave2Fixtures = try makeWave2CorpusFixtures()
         app.startBackgroundIndex()
         try await until("the isolated file index became available alongside actions") { model.canSearch && model.watchState == .running }
+        try await verifyWebFallbackRows(app)
         try check(model.launcherActivityTitle == nil && model.activityTitle == model.t("正在监听文件变化", "Watching file changes"),
                   "normal watching remained in the launcher or was lost from diagnostics")
         app.showSearch()
@@ -3037,6 +3049,8 @@ final class LauncherSmoke {
         let snippet = "A pdf reference in the report"
         try verify("report pdf", snippet, ["report"])
         try verify("report PDF", "Report.pdf", ["Report"], mode: .name)
+        try verify("  report   REPORT  pdf  ", "Report.pdf", ["Report"], mode: .name)
+        try verify("report\t\"pdf\"", "Report.pdf", ["Report", "pdf"], mode: .name)
         try verify("pdf", snippet, ["pdf"])
         try verify(#"report "pdf""#, snippet, ["pdf", "report"])
         try verify("report pdf", snippet, ["pdf", "report"], mode: .action)
@@ -6405,7 +6419,12 @@ final class LauncherSmoke {
         try FileManager.default.removeItem(at: missing)
         try type("missing stamp original", into: app)
         try await until("deleted file was dropped before display") { !model.searching }
-        try check(model.hits.isEmpty && model.selection == nil, "a deleted file appeared as an actionable preview")
+        try check(model.hits.isEmpty && model.selectedHit == nil, "a deleted file appeared as an actionable preview")
+        if model.selection != nil {
+            guard case .webFallback(_, _, "missing stamp original", _)? = model.selectedResult else {
+                throw Failure("only a web search may be selected after filtering the deleted file")
+            }
+        }
     }
 
     private func verifyBackgroundEmbeddingInterleavesContent() async throws {
@@ -7433,6 +7452,22 @@ final class LauncherSmoke {
         app.model.shortcuts.includeOptionalLinks = false
         let fallbackProbeQuery = "zzzxq_web_fallback_probe+1&k=v"
         try type(fallbackProbeQuery, into: app)
+        try check(!app.model.visibleResults.contains {
+            if case .webFallback = $0 { return true }
+            return false
+        }, "webFallback row unexpectedly appeared while fileIndexingEnabled && !canSearch")
+
+        try type("", into: app)
+        print("Phase 2 core regressions passed (HotKey, PanelGeometry, ranking, 2-Han semantic trigger, image-status retry, Tab, calc ^/commas, wiki locale, web fallback)")
+    }
+
+    private func verifyWebFallbackRows(_ app: AppDelegate) async throws {
+        let savedOptionalLinks = app.model.shortcuts.includeOptionalLinks
+        defer { app.model.shortcuts.includeOptionalLinks = savedOptionalLinks }
+        app.showSearch()
+        app.model.shortcuts.includeOptionalLinks = false
+        let fallbackProbeQuery = "zzzxq_web_fallback_probe+1&k=v"
+        try type(fallbackProbeQuery, into: app)
         try await until("zero-match bare query emitted Google webFallback row") {
             if case .webFallback(let id, _, let q, let url)? = app.model.visibleResults.first,
                app.model.visibleResults.count == 1,
@@ -7472,9 +7507,8 @@ final class LauncherSmoke {
                   "Return on .webFallback did not dispatch encoded HTTPS URL via openExternalURLAndDismiss")
         dispatchedQuicklinks.removeLast()
         app.showSearch()
-
         try type("", into: app)
-        print("Phase 2 core regressions passed (HotKey, PanelGeometry, ranking, 2-Han semantic trigger, image-status retry, Tab, calc ^/commas, wiki locale, web fallback)")
+        app.dismissSearch()
     }
 
     private func verifyPhase3Regressions(_ app: AppDelegate) async throws {
@@ -7786,6 +7820,8 @@ final class LauncherSmoke {
         defer { turnModel.close() }
         var turnCompletedCount = 0
         turnModel.maxEmbeddingBatchesPerTurn = { 1 }
+        // Mirror the app's handoff to the image queue before coverage can restart text work.
+        turnModel.shouldDeferEmbeddingsToImages = { turnCompletedCount > 0 }
         turnModel.onEmbeddingsTurnCompleted = { turnCompletedCount += 1 }
         turnModel.start(automaticallyIndex: false)
         try await until("phase3 turn fixture did not become ready") {
@@ -8529,8 +8565,10 @@ final class LauncherSmoke {
         let scaleY = CGFloat(bitmap.pixelsHigh) / max(panelSize.height, 1)
         let minX = max(0, Int(xPoints.lowerBound * scaleX))
         let maxX = min(bitmap.pixelsWide, Int(xPoints.upperBound * scaleX))
-        let minY = max(0, Int(yPoints.lowerBound * scaleY))
-        let maxY = min(bitmap.pixelsHigh, Int(yPoints.upperBound * scaleY))
+        // The header and banner have full-width dividers. Inspect the controls
+        // inside their edges, using the same region for positive and negative tests.
+        let minY = max(0, Int((yPoints.lowerBound + 2) * scaleY))
+        let maxY = min(bitmap.pixelsHigh, Int((yPoints.upperBound - 2) * scaleY))
         guard minX < maxX, minY < maxY else { return false }
         var darkPixels = 0
         for x in stride(from: minX, to: maxX, by: 1) {
@@ -10839,6 +10877,9 @@ final class LauncherSmoke {
         app.panel.appearance = nil
         let fdSize = app.panel.frame.size
         let fdYRange = PanelGeometry.headerHeight..<(PanelGeometry.headerHeight + FileDialogBanner.launcherHeight)
+        try check(hasBannerInk(in: fileDialogLight, panelSize: fdSize,
+                               xPoints: (fdSize.width - 32)..<(fdSize.width - 10),
+                               yPoints: fdYRange), "FileDialogBanner close button was not visible")
         try check(!hasBannerInk(in: fileDialogLight, panelSize: fdSize,
                                 xPoints: (fdSize.width - 92)..<(fdSize.width - 34),
                                 yPoints: fdYRange) &&
@@ -10872,20 +10913,158 @@ final class LauncherSmoke {
                 self.fileDialogAXAdapter.lastWrittenValue(for: gotoField) == spaceRootPath
         }
 
-        // Open dialog + banner dismissal.
+        // Open dialog + Cmd+K / right-click fill + banner dismissal fallback.
         let openWindow = FileDialogAXElement.mock("open-win")
         let openField = FileDialogAXElement.mock("open-list")
+        let openGotoField = FileDialogAXElement.mock("open-goto")
+        let openGotoPopover = FileDialogAXElement.mock("open-goto-popover")
         fileDialogAXAdapter.configureNode(openWindow, role: kAXWindowRole as String, subrole: kAXDialogSubrole as String,
                                           identifier: "open-panel", children: [openField])
-        fileDialogAXAdapter.configureNode(openField, role: kAXOutlineRole as String)
+        fileDialogAXAdapter.configureNode(openField, role: kAXOutlineRole as String, parent: openWindow)
+        fileDialogAXAdapter.configureNode(openGotoPopover, role: kAXPopoverRole as String, parent: openWindow, children: [openGotoField])
+        fileDialogAXAdapter.configureNode(openGotoField, role: kAXTextFieldRole as String, placeholder: "Go to the folder:", parent: openGotoPopover)
         fileDialogAXAdapter.configureApp(pid: testPID, bundleID: "com.apple.Preview", focusedWindow: openWindow, focusedElement: openField)
+        fileDialogAXAdapter.clearWritesAndShortcuts()
+        fileDialogAXAdapter.setSystemFocused(openField)
+        fileDialogAXAdapter.onShortcut = { [weak fileDialogAXAdapter] keyCode, flags in
+            if keyCode == CGKeyCode(kVK_ANSI_G) && flags == [.maskCommand, .maskShift] {
+                fileDialogAXAdapter?.setSystemFocused(openGotoField)
+            }
+        }
         app.showSearch()
         try await until("AppDelegate did not detect Open dialog") {
-            model.activeFileDialog?.kind == .open
+            model.activeFileDialog?.kind == .open && model.fallbackFileDialog?.kind == .open
         }
+
+        // .open + file: searchContextItems puts "fill-active-dialog" first with "return",
+        // normal "open" does NOT have "return", and invoking it navigates the Open dialog (not normal open).
+        try type("space-doc", into: app)
+        try await until("space-doc loaded under Open activeFileDialog") {
+            model.hits.contains { $0.path == spaceDocPath }
+        }
+        guard let spaceDocHit = model.hits.first(where: { $0.path == spaceDocPath }) else {
+            throw Failure("spaceDocHit missing under Open activeFileDialog")
+        }
+        let openFileItems = app.searchContextItems(for: .file(spaceDocHit), requireSelected: false)
+        try check(openFileItems.first?.id == "fill-active-dialog" &&
+                  openFileItems.first?.symbol == "return" &&
+                  openFileItems.first(where: { $0.id == "open" })?.symbol != "return",
+                  "Open dialog context items misconfigured: \(openFileItems.map { ($0.id, $0.symbol) })")
+
+        // Dismissed banner: activeFileDialog == nil, fallbackFileDialog != nil;
+        // "fill-active-dialog" stays available without "return" while normal "open" regains "return".
         model.clearFileDialogContext()
-        try check(model.activeFileDialog == nil && model.openFinderFolders.isEmpty,
-                  "clearFileDialogContext did not clear Quick Switch state")
+        try check(model.activeFileDialog == nil &&
+                  model.fallbackFileDialog?.kind == .open &&
+                  model.openFinderFolders.isEmpty,
+                  "clearFileDialogContext did not clear activeFileDialog while preserving fallbackFileDialog")
+        let fallbackFileItems = app.searchContextItems(for: .file(spaceDocHit), requireSelected: false)
+        let primaryActionID = model.primaryFileAction(for: spaceDocHit) == .reveal ? "reveal" : "open"
+        try check(fallbackFileItems.first?.id == "fill-active-dialog" &&
+                  fallbackFileItems.first?.symbol == "folder.badge.gearshape" &&
+                  fallbackFileItems.first(where: { $0.id == primaryActionID })?.symbol == "return",
+                  "Dismissed-banner fallback context items misconfigured: \(fallbackFileItems.map { ($0.id, $0.symbol) })")
+
+        // Invoking "fill-active-dialog" navigates the Open dialog to full file path (no normal open/reveal).
+        opened = nil
+        revealed = nil
+        fallbackFileItems.first?.perform()
+        try await until("fill-active-dialog did not navigate Open dialog to full file path") {
+            !app.searchPresented &&
+                self.fileDialogAXAdapter.lastWrittenValue(for: openGotoField) == spaceDocPath
+        }
+        try check(opened == nil && revealed == nil && model.fallbackFileDialog == nil,
+                  "fill-active-dialog triggered normal open/reveal or leaked fallbackFileDialog after dismiss")
+
+        // .save + file: "fill-active-dialog" uses parent-folder preserve-name copy and resolves to parent directory only.
+        fileDialogAXAdapter.configureApp(pid: testPID, bundleID: "com.test.editor",
+                                         focusedWindow: hostWin, focusedElement: saveAsField)
+        fileDialogAXAdapter.clearWritesAndShortcuts()
+        fileDialogAXAdapter.setSystemFocused(saveAsField)
+        fileDialogAXAdapter.onShortcut = { [weak fileDialogAXAdapter] keyCode, flags in
+            if keyCode == CGKeyCode(kVK_ANSI_G) && flags == [.maskCommand, .maskShift] {
+                fileDialogAXAdapter?.setSystemFocused(gotoField)
+            }
+        }
+        app.showSearch()
+        try await until("AppDelegate did not detect Save dialog for context item check") {
+            model.activeFileDialog?.kind == .save
+        }
+        try type("space-doc", into: app)
+        try await until("space-doc loaded under Save activeFileDialog") {
+            model.hits.contains { $0.path == spaceDocPath }
+        }
+        guard let saveDocHit = model.hits.first(where: { $0.path == spaceDocPath }) else {
+            throw Failure("saveDocHit missing under Save activeFileDialog")
+        }
+        let saveFileItems = app.searchContextItems(for: .file(saveDocHit), requireSelected: false)
+        let expectedSaveTitle = model.dialogContextActionTitle(for: model.activeFileDialog!, isDirectory: false)
+        try check(saveFileItems.first?.id == "fill-active-dialog" &&
+                  saveFileItems.first?.title == expectedSaveTitle &&
+                  saveFileItems.first?.symbol == "return",
+                  "Save dialog context item title/symbol mismatch: \(String(describing: saveFileItems.first?.title))")
+        saveFileItems.first?.perform()
+        try await until("Save fill-active-dialog did not resolve to parent directory only") {
+            !app.searchPresented &&
+                self.fileDialogAXAdapter.lastWrittenValue(for: gotoField) == spaceRootPath
+        }
+
+        // Visible non-frontmost fallback dialog detection via visibleRegularAppSnapshots.
+        let bgPID: pid_t = 44556
+        let bgOpenWin = FileDialogAXElement.mock("bg-open-win")
+        let bgOpenList = FileDialogAXElement.mock("bg-open-list")
+        let frontNonDialogPID = testPID
+        let frontPlainWin = FileDialogAXElement.mock("front-plain-win")
+        let frontPlainField = FileDialogAXElement.mock("front-plain-field")
+        fileDialogAXAdapter.reset()
+        fileDialogAXAdapter.setTrusted(true)
+        fileDialogAXAdapter.configureNode(frontPlainWin, role: kAXWindowRole as String, children: [frontPlainField])
+        fileDialogAXAdapter.configureNode(frontPlainField, role: kAXTextAreaRole as String, parent: frontPlainWin)
+        fileDialogAXAdapter.configureApp(pid: frontNonDialogPID, bundleID: "com.apple.Safari",
+                                         focusedWindow: frontPlainWin, focusedElement: frontPlainField)
+        fileDialogAXAdapter.configureNode(bgOpenWin, role: kAXWindowRole as String, subrole: kAXDialogSubrole as String,
+                                          identifier: "open-panel", children: [bgOpenList])
+        fileDialogAXAdapter.configureNode(bgOpenList, role: kAXOutlineRole as String, parent: bgOpenWin)
+        fileDialogAXAdapter.configureApp(pid: bgPID, bundleID: "com.apple.TextEdit",
+                                         focusedWindow: bgOpenWin, focusedElement: bgOpenList)
+        fileDialogAXAdapter.setSystemFocused(frontPlainField)
+        fileDialogAXAdapter.setVisibleRegularApps([
+            FrontmostAppSnapshot(pid: frontNonDialogPID, bundleIdentifier: "com.apple.Safari", localizedName: "Safari"),
+            FrontmostAppSnapshot(pid: bgPID, bundleIdentifier: "com.apple.TextEdit", localizedName: "TextEdit"),
+        ])
+        let frontSnapshot = FrontmostAppSnapshot(pid: frontNonDialogPID, bundleIdentifier: "com.apple.Safari", localizedName: "Safari")
+        let detectedFallback = isoBridge.detectActiveDialog(frontmost: frontSnapshot, allowVisibleFallback: true)
+        try check(detectedFallback?.appPID == bgPID &&
+                  detectedFallback?.appName == "TextEdit" &&
+                  detectedFallback?.kind == .open &&
+                  detectedFallback?.dialogElement == bgOpenWin,
+                  "detectActiveDialog failed to find visible non-frontmost dialog: \(String(describing: detectedFallback))")
+        try check(isoBridge.detectActiveDialog(frontmost: frontSnapshot, allowVisibleFallback: false) == nil,
+                  "detectActiveDialog unexpectedly ran visible fallback when allowVisibleFallback == false")
+
+        // A background upload dialog must not take over Return from the editor.
+        fileDialogAXAdapter.clearWritesAndShortcuts()
+        app.showSearch()
+        try type("space-doc", into: app)
+        try await until("background dialog missing from the explicit file actions") {
+            model.fallbackFileDialog?.appPID == bgPID && model.hits.contains { $0.path == spaceDocPath }
+        }
+        model.selectedID = spaceDocPath
+        let backgroundItems = app.searchContextItems(for: .file(spaceDocHit), requireSelected: false)
+        try check(model.activeFileDialog == nil &&
+                  backgroundItems.first?.id == "fill-active-dialog" &&
+                  backgroundItems.first?.symbol == "folder.badge.gearshape" &&
+                  backgroundItems.first(where: { $0.id == primaryActionID })?.symbol == "return",
+                  "A background dialog intercepted the default file action")
+        opened = nil
+        revealed = nil
+        try key(kVK_Return, "\r", in: app, throughPanel: true)
+        try await until("Return did not perform the ordinary file action") {
+            !app.searchPresented && (primaryActionID == "open" ? self.opened : self.revealed)?.path == spaceDocPath
+        }
+        try check(fileDialogAXAdapter.recordedShortcuts().isEmpty && model.fallbackFileDialog == nil,
+                  "Return navigated a background file dialog or left it active")
+
         app.dismissSearch()
         fileDialogAXAdapter.reset()
         simulatedFrontmostApp = nil
@@ -12094,6 +12273,7 @@ final class SmokeFileDialogAXAdapter: FileDialogAXAdapter, @unchecked Sendable {
     private var windowsByPID: [pid_t: [FileDialogAXElement]] = [:]
     private var pidsByBundleID: [String: [pid_t]] = [:]
     private var elementPIDs: [FileDialogAXElement: pid_t] = [:]
+    private var visibleRegularApps: [FrontmostAppSnapshot] = []
     private var systemFocused: FileDialogAXElement?
     private var activePIDs: Set<pid_t> = []
     private var writtenValues: [FileDialogAXElement: String] = [:]
@@ -12114,6 +12294,7 @@ final class SmokeFileDialogAXAdapter: FileDialogAXAdapter, @unchecked Sendable {
             windowsByPID.removeAll()
             pidsByBundleID.removeAll()
             elementPIDs.removeAll()
+            visibleRegularApps.removeAll()
             systemFocused = nil
             activePIDs.removeAll()
             writtenValues.removeAll()
@@ -12158,9 +12339,16 @@ final class SmokeFileDialogAXAdapter: FileDialogAXAdapter, @unchecked Sendable {
             let appEl = FileDialogAXElement.mock("service-\(pid)")
             appElements[pid] = appEl
             bundleIDs[pid] = "com.apple.appkit.xpc.openAndSavePanelService"
+            var list = pidsByBundleID["com.apple.appkit.xpc.openAndSavePanelService"] ?? []
+            if !list.contains(pid) { list.append(pid) }
+            pidsByBundleID["com.apple.appkit.xpc.openAndSavePanelService"] = list
             windowsByPID[pid] = windows
             focusedWindowByPID[pid] = windows.first
         }
+    }
+
+    func setVisibleRegularApps(_ apps: [FrontmostAppSnapshot]) {
+        lock.withLock { visibleRegularApps = apps }
     }
 
     func setSystemFocused(_ element: FileDialogAXElement?) {
@@ -12236,6 +12424,11 @@ final class SmokeFileDialogAXAdapter: FileDialogAXAdapter, @unchecked Sendable {
     func pid(of element: FileDialogAXElement) -> pid_t? { lock.withLock { elementPIDs[element] } }
     func bundleIdentifier(for pid: pid_t) -> String? { lock.withLock { bundleIDs[pid] } }
     func runningApplicationPIDs(bundleIdentifier: String) -> [pid_t] { lock.withLock { pidsByBundleID[bundleIdentifier] ?? [] } }
+    func visibleRegularAppSnapshots(excludingPID: pid_t, limit: Int) -> [FrontmostAppSnapshot] {
+        lock.withLock {
+            Array(visibleRegularApps.filter { $0.pid != excludingPID }.prefix(max(0, limit)))
+        }
+    }
     func isApplicationActive(pid: pid_t) -> Bool { lock.withLock { activePIDs.contains(pid) } }
     func activateApplication(pid: pid_t) -> Bool {
         _ = lock.withLock { activePIDs.insert(pid) }

@@ -51,9 +51,31 @@ impl SwitchOutcome {
 /// Default bounded wait timeout when verifying final dialog directory navigation (`800 ms`).
 pub const DIALOG_NAV_TIMEOUT_MS: u64 = 800;
 
-/// Returns `true` when `live` matches both the HWND and owning process ID of `expected`.
+/// Sentinel reason returned when `WM_SETTEXT` / `BM_CLICK` is blocked by UIPI or rejected by the dialog.
+pub const UIPI_OR_REJECTED_SENTINEL: &str = "__UIPI_OR_REJECTED__";
+
+/// Normalizes a file path for native Win32 dialog edit controls:
+/// strips `\\?\` / `\\?\UNC\` extended prefixes and normalizes separators to `\`.
+pub fn normalize_dialog_file_path(file: &Path) -> String {
+    let raw = file.to_string_lossy();
+    let trimmed = raw.trim();
+    let stripped = if let Some(unc) = trimmed.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        trimmed.to_string()
+    };
+    stripped.replace('/', "\\")
+}
+
+/// Returns `true` when `live` matches the HWND, owning process and action of `expected`.
 pub fn verify_dialog_identity(expected: &DialogContext, live: &DialogContext) -> bool {
-    expected.hwnd != 0 && expected.hwnd == live.hwnd && expected.process_id == live.process_id
+    expected.hwnd != 0
+        && expected.hwnd == live.hwnd
+        && expected.process_id != 0
+        && expected.process_id == live.process_id
+        && expected.kind == live.kind
 }
 
 /// Normalizes a folder path into a comparable lowercase key without trailing separators.
@@ -122,6 +144,9 @@ pub trait DialogAdapter {
         let _ = target_hwnd;
         self.active_dialog()
     }
+    fn visible_file_dialog(&self) -> Option<DialogContext> {
+        None
+    }
     fn switch_folder(&self, dialog: &DialogContext, folder: &Path) -> Result<SwitchOutcome>;
     fn select_file(&self, dialog: &DialogContext, file: &Path) -> Result<SwitchOutcome>;
 
@@ -163,8 +188,9 @@ pub fn execute_quick_switch(
     if !adapter.is_foreground(dialog) {
         return Ok(SwitchOutcome::AbortedFocusLost);
     }
-    if let Some(live) = adapter.active_dialog_for_hwnd(dialog.hwnd)
-        && !verify_dialog_identity(dialog, &live)
+    if !adapter
+        .active_dialog_for_hwnd(dialog.hwnd)
+        .is_some_and(|live| verify_dialog_identity(dialog, &live))
     {
         return Ok(SwitchOutcome::AbortedFocusLost);
     }
@@ -261,83 +287,75 @@ pub fn open_explorer_folders() -> Vec<QuickSwitchFolder> {
     }
 }
 
-/// Infers `DialogKind::Save` vs `DialogKind::Open` from dialog title, OK button label, and static labels.
+/// The button is authoritative. Unknown actions get Save's directory-only behavior.
+/// A localized title can identify the dialog when the passive scan lacks button text.
+/// Only a live Open button may be clicked at execution time.
 pub fn classify_dialog_kind(title: &str, ok_button: &str, labels: &[&str]) -> DialogKind {
-    let clean_button = ok_button.replace('&', "").trim().to_ascii_lowercase();
-    if is_save_keyword(&clean_button) {
-        return DialogKind::Save;
-    }
-    if is_open_keyword(&clean_button) {
-        return DialogKind::Open;
-    }
-
-    let clean_title = title.replace('&', "").trim().to_ascii_lowercase();
-    if clean_title.contains("save as")
-        || clean_title.contains("save")
-        || clean_title.contains("export")
-        || clean_title.contains("另存为")
-        || clean_title.contains("保存")
-        || clean_title.contains("导出")
-    {
-        return DialogKind::Save;
-    }
-    if clean_title.contains("open")
-        || clean_title.contains("choose")
-        || clean_title.contains("select")
-        || clean_title.contains("打开")
-        || clean_title.contains("选择")
-        || clean_title.contains("选取")
-    {
-        return DialogKind::Open;
-    }
-
-    for label in labels {
-        let lower = label.replace('&', "").trim().to_ascii_lowercase();
-        if lower.contains("save as type") || lower.contains("保存类型") {
+    let action = if ok_button.trim().is_empty() {
+        if labels.iter().any(|label| {
+            let text = label.replace('&', "").to_ascii_lowercase();
+            text.contains("save as type") || text.contains("保存类型") || text.contains("存檔類型")
+        }) {
             return DialogKind::Save;
         }
+        title
+    } else {
+        ok_button
+    };
+    if is_open_action(action) {
+        DialogKind::Open
+    } else {
+        DialogKind::Save
     }
-    DialogKind::Open
 }
 
-fn is_save_keyword(lower: &str) -> bool {
+fn is_open_action(text: &str) -> bool {
+    let text = text.trim().trim_end_matches(['.', '…']);
+    // East Asian Win32 resources often suffix a shortcut, e.g. "開く(&O)".
+    let text = match text.rsplit_once("(&") {
+        Some((label, shortcut)) if shortcut.len() == 2 && shortcut.ends_with(')') => {
+            label.trim_end()
+        }
+        _ => text,
+    };
     matches!(
-        lower,
-        "save"
-            | "save as"
-            | "save as..."
-            | "save as…"
-            | "export"
-            | "replace"
-            | "保存"
-            | "另存为"
-            | "导出"
-            | "替换"
-    ) || lower.starts_with("save ")
-        || lower.starts_with("保存")
-        || lower.starts_with("另存为")
-}
-
-fn is_open_keyword(lower: &str) -> bool {
-    matches!(
-        lower,
+        text.replace('&', "").to_lowercase().as_str(),
         "open"
+            | "open file"
             | "choose"
+            | "choose file"
             | "select"
+            | "select file"
             | "select folder"
             | "upload"
+            | "file upload"
             | "import"
             | "attach"
             | "打开"
+            | "打开文件"
             | "选择"
             | "选取"
             | "选择文件夹"
             | "上传"
+            | "文件上传"
             | "导入"
-    ) || lower.starts_with("open ")
-        || lower.starts_with("select ")
-        || lower.starts_with("打开")
-        || lower.starts_with("选择")
+            | "開啟"
+            | "開啟檔案"
+            | "選擇"
+            | "選取"
+            | "選取資料夾"
+            | "上傳"
+            | "檔案上傳"
+            | "匯入"
+            | "開く"
+            | "ファイルを開く"
+            | "열기"
+            | "파일 열기"
+            | "öffnen"
+            | "datei öffnen"
+            | "ouvrir"
+            | "abrir"
+    )
 }
 
 /// Filters, deduplicates (case-insensitively), and orders Explorer folder candidates by `z_rank`.
@@ -479,6 +497,10 @@ impl DialogAdapter for Win32DialogAdapter {
         win32::detect_dialog_for_hwnd(target_hwnd)
     }
 
+    fn visible_file_dialog(&self) -> Option<DialogContext> {
+        win32::find_visible_file_dialog()
+    }
+
     fn is_foreground(&self, dialog: &DialogContext) -> bool {
         win32::is_dialog_foreground(dialog.hwnd, dialog.process_id)
     }
@@ -525,7 +547,12 @@ impl DialogAdapter for Win32DialogAdapter {
     }
 
     fn open_explorer_folders(&self) -> Vec<QuickSwitchFolder> {
-        let candidates = win32::enumerate_explorer_window_folders();
+        let mut candidates = win32::enumerate_explorer_window_folders();
+        if let Some(folder) = crate::file_manager::preferred_folder() {
+            // Stable z-rank sort puts the configured active pane first. Share the
+            // Explorer resident-directory, reparse and deduplication checks.
+            candidates.insert(0, (0, folder));
+        }
         finalize_explorer_folders(candidates, is_verified_local_directory)
     }
 }
@@ -537,33 +564,31 @@ mod win32 {
     use std::mem::ManuallyDrop;
     use std::os::windows::ffi::OsStrExt;
     use std::time::Duration;
-    use windows::Win32::Foundation::{
-        CloseHandle, HANDLE, HWND, LPARAM, RPC_E_CHANGED_MODE, S_FALSE, S_OK, WPARAM,
-    };
+    use windows::Win32::Foundation::{HWND, LPARAM, RPC_E_CHANGED_MODE, S_FALSE, S_OK, WPARAM};
     use windows::Win32::System::Com::{
         CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
         CoUninitialize, IServiceProvider,
     };
-    use windows::Win32::System::Threading::{
-        AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_FORMAT,
-        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-    };
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_I4};
-    use windows::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, SetFocus, VK_RETURN};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, IsWindowEnabled, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+        KEYEVENTF_KEYUP, SendInput, SetFocus, VIRTUAL_KEY, VK_MENU, VK_RETURN,
+    };
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows::Win32::UI::Shell::{
         IFolderView, IPersistFolder2, IShellBrowser, IShellWindows, IWebBrowserApp,
         SHGetPathFromIDListW, SID_STopLevelBrowser, ShellWindows,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        AllowSetForegroundWindow, BM_CLICK, BS_DEFPUSHBUTTON, EnumChildWindows, GA_ROOT,
-        GW_HWNDNEXT, GWL_ID, GWL_STYLE, GetAncestor, GetClassNameW, GetDlgItem,
-        GetForegroundWindow, GetTopWindow, GetWindow, GetWindowLongW, GetWindowTextLengthW,
-        GetWindowTextW, GetWindowThreadProcessId, IDOK, IsIconic, IsWindow, IsWindowVisible,
-        PostMessageW, SendMessageW, SetForegroundWindow, WM_GETTEXT, WM_GETTEXTLENGTH, WM_KEYDOWN,
-        WM_KEYUP, WM_SETTEXT,
+        AllowSetForegroundWindow, BM_CLICK, BS_DEFPUSHBUTTON, BringWindowToTop, EnumChildWindows,
+        GA_ROOT, GUITHREADINFO, GW_HWNDNEXT, GWL_ID, GWL_STYLE, GetAncestor, GetClassNameW,
+        GetDlgItem, GetForegroundWindow, GetGUIThreadInfo, GetTopWindow, GetWindow, GetWindowLongW,
+        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IDOK, IsIconic, IsWindow,
+        IsWindowVisible, PostMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, SetForegroundWindow,
+        WM_GETTEXT, WM_SETTEXT,
     };
-    use windows_core::{BOOL, Interface, PWSTR};
+    use windows_core::{BOOL, Interface};
 
     const CMB13_ID: i32 = 0x047C;
     const EDT1_ID: i32 = 0x0480;
@@ -602,17 +627,6 @@ mod win32 {
         fn drop(&mut self) {
             if !self.0.is_null() {
                 unsafe { CoTaskMemFree(Some(self.0.cast())) };
-            }
-        }
-    }
-
-    struct HandleGuard(HANDLE);
-    impl Drop for HandleGuard {
-        fn drop(&mut self) {
-            if !self.0.is_invalid() {
-                unsafe {
-                    let _ = CloseHandle(self.0);
-                }
             }
         }
     }
@@ -733,26 +747,7 @@ mod win32 {
         scan
     }
 
-    pub(super) fn detect_active_dialog() -> Option<DialogContext> {
-        detect_dialog_for_hwnd(0)
-    }
-
-    pub(super) fn detect_dialog_for_hwnd(target_hwnd: isize) -> Option<DialogContext> {
-        let seed = if target_hwnd != 0 {
-            let candidate = HWND(target_hwnd as *mut _);
-            if unsafe { IsWindow(Some(candidate)).as_bool() } {
-                candidate
-            } else {
-                unsafe { GetForegroundWindow() }
-            }
-        } else {
-            unsafe { GetForegroundWindow() }
-        };
-        if seed.is_invalid() {
-            return None;
-        }
-        let root = unsafe { GetAncestor(seed, GA_ROOT) };
-        let hwnd = if root.is_invalid() { seed } else { root };
+    fn inspect_dialog_hwnd(hwnd: HWND) -> Option<DialogContext> {
         if !unsafe { IsWindowVisible(hwnd).as_bool() } || unsafe { IsIconic(hwnd).as_bool() } {
             return None;
         }
@@ -785,6 +780,60 @@ mod win32 {
         })
     }
 
+    pub(super) fn detect_active_dialog() -> Option<DialogContext> {
+        detect_dialog_for_hwnd(0)
+    }
+
+    pub(super) fn detect_dialog_for_hwnd(target_hwnd: isize) -> Option<DialogContext> {
+        let seed = if target_hwnd != 0 {
+            let candidate = HWND(target_hwnd as *mut _);
+            // A stale wake target must never transfer Enter to a new foreground app.
+            if !unsafe { IsWindow(Some(candidate)).as_bool() } {
+                return None;
+            }
+            candidate
+        } else {
+            unsafe { GetForegroundWindow() }
+        };
+        if seed.is_invalid() {
+            return None;
+        }
+        let root = unsafe { GetAncestor(seed, GA_ROOT) };
+        let hwnd = if root.is_invalid() { seed } else { root };
+        inspect_dialog_hwnd(hwnd)
+    }
+
+    /// Scans top-level windows in Z-order (bounded to 256) for the frontmost visible,
+    /// non-minimized `#32770` native file dialog belonging to another process.
+    pub(super) fn find_visible_file_dialog() -> Option<DialogContext> {
+        let self_pid = std::process::id();
+        let mut cur = match unsafe { GetTopWindow(None) } {
+            Ok(hwnd) => hwnd,
+            Err(_) => return None,
+        };
+        let mut scanned = 0usize;
+        while !cur.is_invalid() && scanned < 256 {
+            scanned += 1;
+            let mut pid = 0u32;
+            unsafe {
+                GetWindowThreadProcessId(cur, Some(&mut pid));
+            }
+            if pid != self_pid
+                && unsafe { IsWindowVisible(cur).as_bool() }
+                && !unsafe { IsIconic(cur).as_bool() }
+                && window_class_name(cur) == "#32770"
+                && let Some(dialog) = inspect_dialog_hwnd(cur)
+            {
+                return Some(dialog);
+            }
+            cur = match unsafe { GetWindow(cur, GW_HWNDNEXT) } {
+                Ok(next) => next,
+                Err(_) => break,
+            };
+        }
+        None
+    }
+
     pub(super) fn restore_dialog_focus_and_wait(
         dialog: &DialogContext,
         hide_launcher: impl FnOnce(),
@@ -802,8 +851,22 @@ mod win32 {
                 let _ = AllowSetForegroundWindow(dialog.process_id);
             }
         }
-        unsafe {
-            let _ = SetForegroundWindow(hwnd);
+        let raise_and_focus = || {
+            let _attach = ThreadAttachGuard::attach(hwnd);
+            unsafe {
+                let _ = BringWindowToTop(hwnd);
+                let _ = SetForegroundWindow(hwnd);
+            }
+        };
+        // Transfer foreground before hiding Lumen while Lumen still holds foreground rights;
+        // otherwise hiding Lumen hands focus back to whatever unrelated window sits directly behind it.
+        raise_and_focus();
+        for _ in 0..8 {
+            if is_dialog_foreground(dialog.hwnd, dialog.process_id) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            raise_and_focus();
         }
         hide_launcher();
         for _ in 0..12 {
@@ -811,9 +874,7 @@ mod win32 {
                 return true;
             }
             std::thread::sleep(Duration::from_millis(10));
-            unsafe {
-                let _ = SetForegroundWindow(hwnd);
-            }
+            raise_and_focus();
         }
         is_dialog_foreground(dialog.hwnd, dialog.process_id)
     }
@@ -844,7 +905,7 @@ mod win32 {
         let hwnd = HWND(dialog_hwnd_raw as *mut _);
         let scan = scan_dialog_children(hwnd);
         let edit = scan.filename_edit.or(scan.fallback_edit)?;
-        Some(edit_text(edit))
+        control_text(edit)
     }
 
     pub(super) fn read_dialog_current_folder(dialog_hwnd_raw: isize) -> Option<PathBuf> {
@@ -914,7 +975,12 @@ mod win32 {
         };
 
         let saved_name = if dialog.kind == DialogKind::Save {
-            Some(edit_text(edit))
+            let Some(name) = control_text(edit) else {
+                return Ok(SwitchOutcome::Unsupported(
+                    UIPI_OR_REJECTED_SENTINEL.to_string(),
+                ));
+            };
+            Some(name)
         } else {
             None
         };
@@ -923,34 +989,61 @@ mod win32 {
             return Ok(SwitchOutcome::AbortedFocusLost);
         }
 
-        let folder_str = normalize_folder_display_path(folder);
-        let wide_folder = encode_wide_null(&folder_str);
+        let folder_str =
+            normalize_dialog_file_path(Path::new(&normalize_folder_display_path(folder)));
 
-        {
-            let _attach = ThreadAttachGuard::attach(hwnd);
-            unsafe {
-                let _ = SetFocus(Some(edit));
-            }
+        // Navigate strictly via the Common File Dialog Address Bar (Alt+D -> Address Edit -> Enter).
+        // Never touch IDOK ("Save") or overwrite the filename box, so Save dialogs cannot accidentally save.
+        if !send_key_combo(&[
+            (VK_MENU, false),
+            (VIRTUAL_KEY(0x44), false),
+            (VIRTUAL_KEY(0x44), true),
+            (VK_MENU, true),
+        ]) {
+            return Ok(SwitchOutcome::Unsupported(
+                UIPI_OR_REJECTED_SENTINEL.to_string(),
+            ));
         }
-        unsafe {
-            SendMessageW(
-                edit,
-                WM_SETTEXT,
-                None,
-                Some(LPARAM(wide_folder.as_ptr() as isize)),
-            );
-            let _ = PostMessageW(
-                Some(edit),
-                WM_KEYDOWN,
-                WPARAM(usize::from(VK_RETURN.0)),
-                LPARAM(0x001C_0001),
-            );
-            let _ = PostMessageW(
-                Some(edit),
-                WM_KEYUP,
-                WPARAM(usize::from(VK_RETURN.0)),
-                LPARAM(0xC01C_0001_u32 as isize),
-            );
+
+        let mut addr_edit: Option<HWND> = None;
+        let wait_start = std::time::Instant::now();
+        while wait_start.elapsed() < Duration::from_millis(350) {
+            if !is_dialog_foreground(dialog.hwnd, dialog.process_id) {
+                return Ok(SwitchOutcome::AbortedFocusLost);
+            }
+            if let Some(focused) = focused_dialog_control(hwnd)
+                && focused != edit
+                && unsafe { IsWindowVisible(focused).as_bool() }
+                && window_class_name(focused) == "Edit"
+            {
+                addr_edit = Some(focused);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        let Some(addr_edit) = addr_edit else {
+            return Ok(SwitchOutcome::Unsupported(
+                "File dialog address bar did not activate for folder navigation".to_string(),
+            ));
+        };
+
+        if !set_edit_text(addr_edit, &folder_str) {
+            return Ok(SwitchOutcome::Unsupported(
+                UIPI_OR_REJECTED_SENTINEL.to_string(),
+            ));
+        }
+        // WM_SETTEXT and readback can pump messages. Never route Enter to a
+        // different window or to the filename field of a Save dialog.
+        if !is_dialog_foreground(dialog.hwnd, dialog.process_id)
+            || focused_dialog_control(hwnd) != Some(addr_edit)
+        {
+            return Ok(SwitchOutcome::AbortedFocusLost);
+        }
+        if !send_key_combo(&[(VK_RETURN, false), (VK_RETURN, true)]) {
+            return Ok(SwitchOutcome::Unsupported(
+                UIPI_OR_REJECTED_SENTINEL.to_string(),
+            ));
         }
 
         let confirm = wait_for_dialog_folder_confirmation(
@@ -961,61 +1054,35 @@ mod win32 {
             || is_dialog_foreground(dialog.hwnd, dialog.process_id),
             |ms| std::thread::sleep(Duration::from_millis(ms)),
         );
-        match confirm {
-            DialogFolderConfirm::FocusLost => return Ok(SwitchOutcome::AbortedFocusLost),
-            DialogFolderConfirm::TimedOutMismatch => {
-                if let Some(ref name) = saved_name {
-                    let wide_name = encode_wide_null(name);
-                    unsafe {
-                        SendMessageW(
-                            edit,
-                            WM_SETTEXT,
-                            None,
-                            Some(LPARAM(wide_name.as_ptr() as isize)),
-                        );
-                    }
-                }
-                return Ok(SwitchOutcome::Unsupported(format!(
-                    "File dialog did not confirm navigation to {}",
-                    folder.display()
-                )));
-            }
-            DialogFolderConfirm::Confirmed(_) => {}
-            DialogFolderConfirm::Unreadable => {
-                // Fallback for dialogs without an Address ToolbarWindow32: verify edit box settled away from raw path.
-                let start = std::time::Instant::now();
-                while start.elapsed() < Duration::from_millis(DIALOG_NAV_TIMEOUT_MS) {
-                    if !is_dialog_foreground(dialog.hwnd, dialog.process_id) {
-                        return Ok(SwitchOutcome::AbortedFocusLost);
-                    }
-                    if edit_text(edit) != folder_str {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-            }
+        if confirm == DialogFolderConfirm::FocusLost
+            || !is_dialog_foreground(dialog.hwnd, dialog.process_id)
+        {
+            return Ok(SwitchOutcome::AbortedFocusLost);
         }
-
-        if let Some(name) = saved_name {
-            let wide_name = encode_wide_null(&name);
-            unsafe {
-                SendMessageW(
-                    edit,
-                    WM_SETTEXT,
-                    None,
-                    Some(LPARAM(wide_name.as_ptr() as isize)),
-                );
-            }
-            let restored = edit_text(edit);
-            if restored != name {
-                return Ok(SwitchOutcome::Unsupported(
-                    "Save dialog failed to restore original filename".to_string(),
-                ));
-            }
-            return Ok(SwitchOutcome::SwitchedDirectoryPreservingName);
+        if let Some(name) = &saved_name
+            && !control_text(edit)
+                .is_some_and(|current| current == *name || set_edit_text(edit, name))
+        {
+            return Ok(SwitchOutcome::Unsupported(
+                "Save dialog failed to restore original filename".to_string(),
+            ));
         }
-
-        Ok(SwitchOutcome::SwitchedFolder)
+        // Some dialogs have no readable breadcrumb. An address edit still
+        // active after Enter is not evidence that navigation succeeded.
+        if confirm == DialogFolderConfirm::TimedOutMismatch
+            || (confirm == DialogFolderConfirm::Unreadable
+                && focused_dialog_control(hwnd) == Some(addr_edit))
+        {
+            return Ok(SwitchOutcome::Unsupported(format!(
+                "File dialog did not confirm navigation to {}",
+                folder.display()
+            )));
+        }
+        Ok(if saved_name.is_some() {
+            SwitchOutcome::SwitchedDirectoryPreservingName
+        } else {
+            SwitchOutcome::SwitchedFolder
+        })
     }
 
     pub(super) fn select_dialog_file(dialog: &DialogContext, file: &Path) -> Result<SwitchOutcome> {
@@ -1032,25 +1099,55 @@ mod win32 {
             ));
         };
 
-        if !is_dialog_foreground(dialog.hwnd, dialog.process_id) {
+        // GetWindowTextW may omit a foreign control's caption. Request it
+        // directly only for an explicit selection, never during launcher wake.
+        let has_open_button = || {
+            (unsafe { GetAncestor(ok_button, GA_ROOT) == hwnd })
+                && control_text(ok_button).is_some_and(|text| is_open_action(&text))
+        };
+        if dialog.kind != DialogKind::Open
+            || !has_open_button()
+            || !is_dialog_foreground(dialog.hwnd, dialog.process_id)
+        {
             return Ok(SwitchOutcome::AbortedFocusLost);
         }
 
-        let wide_file = encode_wide_null(&file.to_string_lossy());
         {
             let _attach = ThreadAttachGuard::attach(hwnd);
             unsafe {
                 let _ = SetFocus(Some(edit));
             }
         }
-        unsafe {
-            SendMessageW(
-                edit,
-                WM_SETTEXT,
-                None,
-                Some(LPARAM(wide_file.as_ptr() as isize)),
-            );
-            SendMessageW(ok_button, BM_CLICK, None, None);
+        // Editable file-name combos can report focus on the combo or its inner edit.
+        let filename_has_focus = || {
+            focused_dialog_control(hwnd).is_some_and(|focused| {
+                focused == edit
+                    || (unsafe { windows::Win32::UI::WindowsAndMessaging::GetParent(edit) }.ok()
+                        == Some(focused)
+                        && matches!(
+                            window_class_name(focused).as_str(),
+                            "ComboBox" | "ComboBoxEx32"
+                        ))
+            })
+        };
+        if !filename_has_focus() {
+            return Ok(SwitchOutcome::AbortedFocusLost);
+        }
+        if !set_edit_text(edit, &normalize_dialog_file_path(file)) {
+            return Ok(SwitchOutcome::Unsupported(
+                UIPI_OR_REJECTED_SENTINEL.to_string(),
+            ));
+        }
+        if !has_open_button()
+            || !is_dialog_foreground(dialog.hwnd, dialog.process_id)
+            || !filename_has_focus()
+        {
+            return Ok(SwitchOutcome::AbortedFocusLost);
+        }
+        if unsafe { PostMessageW(Some(ok_button), BM_CLICK, WPARAM(0), LPARAM(0)) }.is_err() {
+            return Ok(SwitchOutcome::Unsupported(
+                UIPI_OR_REJECTED_SENTINEL.to_string(),
+            ));
         }
         Ok(SwitchOutcome::SelectedFile)
     }
@@ -1170,27 +1267,76 @@ mod win32 {
         String::from_utf16_lossy(&buf[..copied as usize])
     }
 
-    fn edit_text(hwnd: HWND) -> String {
-        let len = unsafe { SendMessageW(hwnd, WM_GETTEXTLENGTH, None, None) }.0;
-        if len <= 0 {
-            return String::new();
-        }
-        let mut buf = vec![0u16; (len as usize) + 2];
-        let copied = unsafe {
-            SendMessageW(
+    fn focused_dialog_control(hwnd: HWND) -> Option<HWND> {
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe { GetGUIThreadInfo(0, &mut info) }.ok()?;
+        (info.hwndActive == hwnd && unsafe { GetAncestor(info.hwndFocus, GA_ROOT) } == hwnd)
+            .then_some(info.hwndFocus)
+    }
+
+    fn control_text(hwnd: HWND) -> Option<String> {
+        // Allow a full Win32 path plus a spare character to detect truncation.
+        let mut buf = vec![0u16; 32769];
+        let mut copied = 0;
+        let result = unsafe {
+            SendMessageTimeoutW(
                 hwnd,
                 WM_GETTEXT,
-                Some(WPARAM(buf.len())),
-                Some(LPARAM(buf.as_mut_ptr() as isize)),
+                WPARAM(buf.len()),
+                LPARAM(buf.as_mut_ptr() as isize),
+                SMTO_ABORTIFHUNG,
+                500,
+                Some(&mut copied),
             )
+        };
+        if result.0 == 0 || copied >= buf.len() - 1 {
+            return None;
         }
-        .0;
-        if copied <= 0 {
-            return String::new();
-        }
-        let actual = (copied as usize).min(buf.len());
-        let nul = buf[..actual].iter().position(|&c| c == 0).unwrap_or(actual);
-        String::from_utf16_lossy(&buf[..nul])
+        String::from_utf16(&buf[..copied]).ok()
+    }
+
+    fn set_edit_text(hwnd: HWND, text: &str) -> bool {
+        let wide = encode_wide_null(text);
+        let mut accepted = 0;
+        let sent = unsafe {
+            SendMessageTimeoutW(
+                hwnd,
+                WM_SETTEXT,
+                WPARAM(0),
+                LPARAM(wide.as_ptr() as isize),
+                SMTO_ABORTIFHUNG,
+                500,
+                Some(&mut accepted),
+            )
+        };
+        sent.0 != 0 && accepted != 0 && control_text(hwnd).as_deref() == Some(text)
+    }
+
+    fn send_key_combo(events: &[(VIRTUAL_KEY, bool)]) -> bool {
+        let inputs: Vec<INPUT> = events
+            .iter()
+            .map(|&(vk, key_up)| INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        wScan: 0,
+                        dwFlags: if key_up {
+                            KEYEVENTF_KEYUP
+                        } else {
+                            KEYBD_EVENT_FLAGS(0)
+                        },
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            })
+            .collect();
+        let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+        sent as usize == inputs.len()
     }
 
     fn encode_wide_null(text: &str) -> Vec<u16> {
@@ -1200,23 +1346,7 @@ mod win32 {
     }
 
     fn process_display_name(pid: u32) -> Option<String> {
-        if pid == 0 {
-            return None;
-        }
-        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-        let _guard = HandleGuard(handle);
-        let mut buf = [0u16; 512];
-        let mut size = buf.len() as u32;
-        unsafe {
-            QueryFullProcessImageNameW(
-                handle,
-                PROCESS_NAME_FORMAT(0),
-                PWSTR(buf.as_mut_ptr()),
-                &mut size,
-            )
-        }
-        .ok()?;
-        let exe_path = String::from_utf16_lossy(&buf[..size as usize]);
+        let exe_path = crate::security::process_image_path(pid)?;
         let stem = Path::new(&exe_path)
             .file_stem()
             .and_then(|s| s.to_str())
@@ -1377,6 +1507,99 @@ mod tests {
         assert_eq!(adapter.state.borrow().current_dir, Path::new(r"D:\Archive"));
         assert_eq!(adapter.state.borrow().filename, "QuarterlyReport.docx");
         assert!(!adapter.state.borrow().save_committed);
+    }
+
+    #[test]
+    fn localized_dialog_buttons_take_priority_and_only_open_can_commit() {
+        for (open, save) in [
+            ("&Open", "&Save"),
+            ("打开(&O)", "保存(&S)"),
+            ("開啟(&O)", "儲存(&S)"),
+            ("開く(&O)", "保存(&S)"),
+            ("열기(&O)", "저장(&S)"),
+            ("&Öffnen", "&Speichern"),
+            ("&Ouvrir", "&Enregistrer"),
+            ("&Abrir", "&Guardar"),
+        ] {
+            assert_eq!(
+                classify_dialog_kind("Save As", open, &[]),
+                DialogKind::Open,
+                "{open}"
+            );
+            assert_eq!(
+                classify_dialog_kind("Open", save, &[]),
+                DialogKind::Save,
+                "{save}"
+            );
+        }
+    }
+
+    #[test]
+    fn ambiguous_dialog_never_commits_or_replaces_the_filename() {
+        for (title, button) in [
+            ("Speichern unter", ""),
+            ("Open", "Publish"),
+            ("Open", "Open and overwrite"),
+            ("", ""),
+        ] {
+            let dialog = DialogContext {
+                hwnd: 2002,
+                process_id: 88,
+                app_name: "Writer".to_string(),
+                kind: classify_dialog_kind(title, button, &[]),
+            };
+            let adapter =
+                MockDialogAdapter::new(dialog.clone(), "Draft.docx", PathBuf::from(r"C:\Temp"));
+            let outcome = execute_quick_switch(
+                &adapter,
+                &dialog,
+                Path::new(r"D:\Archive\existing.docx"),
+                false,
+            )
+            .unwrap();
+            assert_eq!(
+                outcome,
+                SwitchOutcome::SwitchedDirectoryPreservingName,
+                "{title} / {button}"
+            );
+            let state = adapter.state.borrow();
+            assert_eq!(state.current_dir, Path::new(r"D:\Archive"));
+            assert_eq!(state.filename, "Draft.docx");
+            assert!(state.open_committed.is_none());
+        }
+    }
+
+    #[test]
+    fn stale_open_dialog_cannot_commit_after_kind_change_or_disappearance() {
+        let dialog = DialogContext {
+            hwnd: 2002,
+            process_id: 88,
+            app_name: "Writer".to_string(),
+            kind: DialogKind::Open,
+        };
+        for live in [
+            Some(DialogContext {
+                kind: DialogKind::Save,
+                ..dialog.clone()
+            }),
+            None,
+        ] {
+            let adapter =
+                MockDialogAdapter::new(dialog.clone(), "Draft.docx", PathBuf::from(r"C:\Temp"));
+            adapter.state.borrow_mut().dialog = live;
+            let outcome = execute_quick_switch(
+                &adapter,
+                &dialog,
+                Path::new(r"D:\Archive\existing.docx"),
+                false,
+            )
+            .unwrap();
+            assert_eq!(outcome, SwitchOutcome::AbortedFocusLost);
+            let state = adapter.state.borrow();
+            assert_eq!(state.current_dir, Path::new(r"C:\Temp"));
+            assert_eq!(state.filename, "Draft.docx");
+            assert!(state.open_committed.is_none());
+        }
     }
 
     #[test]
@@ -1606,5 +1829,21 @@ mod tests {
         let res2 =
             execute_quick_switch(&mutated_name, &dialog, Path::new(r"D:\Wanted"), true).unwrap();
         assert!(matches!(res2, SwitchOutcome::Unsupported(_)));
+    }
+
+    #[test]
+    fn normalize_dialog_file_path_strips_extended_prefixes_and_normalizes_separators() {
+        assert_eq!(
+            normalize_dialog_file_path(Path::new(r"\\?\C:\Users\Alice/Docs/report.pdf")),
+            r"C:\Users\Alice\Docs\report.pdf"
+        );
+        assert_eq!(
+            normalize_dialog_file_path(Path::new(r"\\?\UNC\server\share/a/b.txt")),
+            r"\\server\share\a\b.txt"
+        );
+        assert_eq!(
+            normalize_dialog_file_path(Path::new("D:/Work/slides.pptx")),
+            r"D:\Work\slides.pptx"
+        );
     }
 }

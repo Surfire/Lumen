@@ -418,6 +418,7 @@ impl HostCore {
                 self.selected_index = 0;
                 self.overlay = OverlayState::None;
                 self.context_items.clear();
+                self.context_menu_dialog = None;
                 let search_gen = self.next_search_gen();
                 self.refresh_results_with_options(true, true);
                 let mut effects = Vec::new();
@@ -924,21 +925,17 @@ impl HostCore {
                         path: Some(folder.path.clone()),
                         kind: ResultKind::QuickSwitchFolder,
                         availability: Some("local".to_string()),
-                        category_badge: Some(if folder.pinned {
-                            if self.is_zh() {
-                                "置顶目录"
-                            } else {
-                                "Pinned"
-                            }
-                            .to_string()
-                        } else {
-                            if self.is_zh() {
-                                "当前窗口"
-                            } else {
-                                "Explorer"
-                            }
-                            .to_string()
-                        }),
+                        category_badge: Some(
+                            crate::i18n::t(
+                                &self.locale,
+                                if folder.pinned {
+                                    "window.pinned_f93121"
+                                } else {
+                                    "ui.folder_30baa2"
+                                },
+                            )
+                            .to_string(),
+                        ),
                         icon_data_uri,
                         symbol: Some("folder".to_string()),
                         snippet: None,
@@ -1649,6 +1646,7 @@ impl HostCore {
         self.captured_context = None;
         self.overlay = OverlayState::None;
         self.context_items.clear();
+        self.context_menu_dialog = None;
         self.preview_state = PreviewUiState::Hidden;
         self.floating_preview_open = false;
         self.floating_preview_state = PreviewUiState::Hidden;

@@ -96,6 +96,7 @@ python3 -B scripts/check-release-readiness.py
 Before cutting any RC or GA release (NEVER auto-tag or auto-publish without explicit user confirmation):
 
 ```sh
+python3 -B -m unittest scripts/test_release_publish_gate.py -v  # workflow permissions & publish gate checks
 python3 -B scripts/check-release-readiness.py --self-test
 python3 -B scripts/check-release-readiness.py --version <X.Y.Z>
 ```

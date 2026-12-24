@@ -490,27 +490,43 @@ mod windows_impl {
     use std::sync::OnceLock;
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
-        BLACK_BRUSH, BeginPaint, EndPaint, FillRect, GetMonitorInfoW, GetStockObject, HBRUSH, HDC,
-        MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT,
+        BLACK_BRUSH, BeginPaint, EndPaint, FillRect, GetStockObject, HBRUSH, HDC,
+        MONITOR_DEFAULTTONEAREST, MonitorFromWindow, PAINTSTRUCT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::WindowsAndMessaging::{
         CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, GWLP_USERDATA, GetClientRect,
-        GetWindowLongPtrW, ICON_BIG, ICON_SMALL, IDC_ARROW, IsIconic, LoadCursorW, MINMAXINFO,
-        PostMessageW, RegisterClassExW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
-        SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE,
-        WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_MOVE, WM_PAINT,
-        WM_SETFOCUS, WM_SETICON, WM_SIZE, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW,
+        GetWindowLongPtrW, ICON_BIG, ICON_SMALL, IDC_ARROW, IsIconic, IsWindowVisible, IsZoomed,
+        LoadCursorW, MINMAXINFO, PostMessageW, RegisterClassExW, SPI_SETWORKAREA, SW_HIDE,
+        SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED,
+        WM_ERASEBKGND, WM_GETMINMAXINFO, WM_MOVE, WM_PAINT, WM_SETFOCUS, WM_SETICON,
+        WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW,
         WS_OVERLAPPEDWINDOW,
     };
     use windows::core::{HSTRING, PCWSTR};
 
     static CLASS_REGISTERED: OnceLock<()> = OnceLock::new();
 
-    fn scale_dip(dip: i32, dpi: u32) -> i32 {
-        let effective = i64::from(dpi.max(96));
-        ((i64::from(dip) * effective + 48) / 96) as i32
+    fn position_for_owner(hwnd: HWND, owner: HWND) {
+        let (_, (left, top, right, bottom), dpi) = crate::shell::window_monitor_info_and_dpi(owner);
+        let rect = crate::window_mgmt::centered_rect(
+            crate::shell::scale_logical_px(AGENT_LOGICAL_WIDTH, dpi),
+            crate::shell::scale_logical_px(AGENT_LOGICAL_HEIGHT, dpi),
+            &crate::window_mgmt::RectPx::new(left, top, right, bottom),
+        );
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                rect.left,
+                rect.top,
+                rect.width(),
+                rect.height(),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
     }
 
     fn ensure_class_registered() -> Result<()> {
@@ -559,6 +575,18 @@ mod windows_impl {
         let existing_raw = inner.hwnd.get();
         if existing_raw != 0 {
             let hwnd = HWND(existing_raw as *mut core::ffi::c_void);
+            // Preserve a visible window's user placement. A hidden window follows
+            // its owner when the launcher is next opened on a different monitor.
+            if let Some(anchor) = owner
+                && unsafe {
+                    !IsWindowVisible(hwnd).as_bool()
+                        && !IsZoomed(hwnd).as_bool()
+                        && MonitorFromWindow(anchor, MONITOR_DEFAULTTONEAREST)
+                            != MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+                }
+            {
+                position_for_owner(hwnd, anchor);
+            }
             let active = crate::settings_window::apply_window_theme_and_corners(hwnd, dark_mode);
             inner.backdrop_active.set(active);
             if let Ok(guard) = inner.webview.try_borrow()
@@ -642,27 +670,7 @@ mod windows_impl {
             }
         }
 
-        let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
-        let w = scale_dip(AGENT_LOGICAL_WIDTH, dpi);
-        let h = scale_dip(AGENT_LOGICAL_HEIGHT, dpi);
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        let anchor = owner.unwrap_or(hwnd);
-        let mon = unsafe { MonitorFromWindow(anchor, MONITOR_DEFAULTTONEAREST) };
-        let (x, y) = if unsafe { GetMonitorInfoW(mon, &mut mi).as_bool() } {
-            let wr = mi.rcWork;
-            (
-                wr.left + ((wr.right - wr.left - w) / 2).max(0),
-                wr.top + ((wr.bottom - wr.top - h) / 2).max(0),
-            )
-        } else {
-            (120, 80)
-        };
-        unsafe {
-            let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER);
-        }
+        position_for_owner(hwnd, owner.unwrap_or(hwnd));
         let active = crate::settings_window::apply_window_theme_and_corners(hwnd, dark_mode);
         inner.backdrop_active.set(active);
 
@@ -765,7 +773,10 @@ mod windows_impl {
                 }
                 LRESULT(0)
             }
-            WM_DISPLAYCHANGE => {
+            WM_DISPLAYCHANGE | WM_SETTINGCHANGE
+                if msg == WM_DISPLAYCHANGE || wparam.0 == SPI_SETWORKAREA.0 as usize =>
+            {
+                crate::shell::fit_current_window(hwnd);
                 if let Ok(guard) = inner.webview.try_borrow()
                     && let Some(wv) = guard.as_ref()
                 {
@@ -773,28 +784,12 @@ mod windows_impl {
                 }
                 LRESULT(0)
             }
-            WM_DPICHANGED => {
-                let suggested = unsafe { &*(lparam.0 as *const RECT) };
-                unsafe {
-                    let _ = SetWindowPos(
-                        hwnd,
-                        None,
-                        suggested.left,
-                        suggested.top,
-                        (suggested.right - suggested.left).max(1),
-                        (suggested.bottom - suggested.top).max(1),
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                }
-                let mut client = RECT::default();
-                unsafe {
-                    let _ = GetClientRect(hwnd, &mut client);
-                }
+            WM_DPICHANGED if lparam.0 != 0 => {
+                crate::shell::apply_suggested_rect(hwnd, unsafe { &*(lparam.0 as *const RECT) });
                 if let Ok(guard) = inner.webview.try_borrow()
                     && let Some(wv) = guard.as_ref()
                 {
-                    let _ = wv.resize(client.right.max(1), client.bottom.max(1));
-                    let _ = wv.notify_parent_window_position_changed();
+                    let _ = wv.sync_parent_geometry(hwnd);
                 }
                 LRESULT(0)
             }
@@ -803,8 +798,10 @@ mod windows_impl {
                 if !mmi.is_null() {
                     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
                     unsafe {
-                        (*mmi).ptMinTrackSize.x = scale_dip(AGENT_MIN_WIDTH, dpi);
-                        (*mmi).ptMinTrackSize.y = scale_dip(AGENT_MIN_HEIGHT, dpi);
+                        (*mmi).ptMinTrackSize.x =
+                            crate::shell::scale_logical_px(AGENT_MIN_WIDTH, dpi);
+                        (*mmi).ptMinTrackSize.y =
+                            crate::shell::scale_logical_px(AGENT_MIN_HEIGHT, dpi);
                     }
                 }
                 LRESULT(0)

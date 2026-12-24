@@ -3101,9 +3101,8 @@
         const sub = document.createElement("div");
         sub.className = "mono-path";
         const parts = [vol.root_path || ""];
-        if (!vol.mft_accessible && vol.fallback_reason) {
-          parts.push(vol.fallback_reason);
-        }
+        const fallback = tel ? tel.fallback_reason : (!vol.mft_accessible && vol.fallback_reason);
+        if (fallback) parts.push(fallback);
         if (tel) {
           parts.push(
             t(
@@ -3111,7 +3110,11 @@
               `indexed ${tel.indexed || 0} · enum ${tel.enumerated || 0} · replayed ${tel.replayed_changes || 0} · ${tel.elapsed_ms || 0}ms`
             )
           );
-          if (tel.recovery_reason) {
+          if (tel.peak_working_set_bytes > 0) {
+            const peak = (tel.peak_working_set_bytes / 1048576).toFixed(1);
+            parts.push(t(`进程峰值 ${peak} MiB`, `process peak ${peak} MiB`));
+          }
+          if (tel.recovery_reason && tel.recovery_reason !== fallback) {
             parts.push(tel.recovery_reason);
           }
         }

@@ -104,7 +104,7 @@ final class ClipboardManager: ObservableObject {
     }
 
     private static let skipDeleteKey = "clipboard.skipDeleteConfirmation"
-    static let maxRichSelectionImageBytes = 32 * 1024 * 1024
+    nonisolated static let maxRichSelectionImageBytes = 32 * 1024 * 1024
 
     @Published private(set) var enabled: Bool
     @Published var confirmDeletion: Bool {

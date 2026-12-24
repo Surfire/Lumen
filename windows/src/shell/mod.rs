@@ -17,13 +17,15 @@ mod tests;
 #[cfg(windows)]
 mod workers;
 
+#[cfg(windows)]
+pub(crate) use runtime::{apply_suggested_rect, fit_current_window, window_monitor_info_and_dpi};
 pub use state::HostCore;
 
 #[allow(unused_imports)]
 use crate::actions::{
-    ActionOutcome, activate_result_localized, build_context_actions_for_locale_with_pin,
-    build_open_in_ai_submenu_for_locale, execute_action_localized, extract_copy_name,
-    format_copied_toast,
+    ActionOutcome, activate_result_localized, build_context_actions_for_locale_with_context,
+    build_context_actions_for_locale_with_pin, build_open_in_ai_submenu_for_locale,
+    execute_action_localized, extract_copy_name, format_copied_toast,
 };
 use crate::apps::AppCatalog;
 use crate::bookmarks::BookmarkLibrary;
@@ -930,8 +932,8 @@ pub fn compute_panel_window_rect(
     dpi: u32,
 ) -> (i32, i32, i32, i32) {
     let (left, top, right, bottom) = work_area;
-    let avail_w = (right - left).max(320);
-    let avail_h = (bottom - top).max(240);
+    let avail_w = (right - left).max(1);
+    let avail_h = (bottom - top).max(1);
 
     let phys_w = scale_logical_px(logical_size.0, dpi).min(avail_w);
     let phys_h = scale_logical_px(logical_size.1, dpi).min(avail_h);
@@ -988,30 +990,16 @@ pub fn compute_resized_window_rect(
     logical_size: (i32, i32),
     dpi: u32,
 ) -> (i32, i32, i32, i32) {
-    let (left, top, right, bottom) = work_area;
-    let avail_w = (right - left).max(320);
-    let avail_h = (bottom - top).max(240);
-
-    let phys_w = scale_logical_px(logical_size.0, dpi).min(avail_w);
-    let phys_h = scale_logical_px(logical_size.1, dpi).min(avail_h);
-
-    let max_x = (right - phys_w).max(left);
-    let max_y = (bottom - phys_h).max(top);
-    let preferred_y = top + ((avail_h as f64) * 0.20) as i32;
-
-    let (raw_x, raw_y) = match current_rect {
-        Some((cur_left, cur_top, cur_width)) => {
-            let anchor_center_x = cur_left + cur_width.max(1) / 2;
-            (anchor_center_x - phys_w / 2, cur_top)
-        }
-        None => (left + (avail_w - phys_w) / 2, preferred_y),
+    let Some((left, top, width)) = current_rect else {
+        return compute_panel_window_rect(work_area, logical_size, dpi);
     };
-
-    (
-        raw_x.clamp(left, max_x),
-        raw_y.clamp(top, max_y),
-        phys_w,
-        phys_h,
+    let new_width = scale_logical_px(logical_size.0, dpi).min((work_area.2 - work_area.0).max(1));
+    let center = left + width.max(1) / 2;
+    compute_restored_panel_rect(
+        work_area,
+        Some((center - new_width / 2, top)),
+        logical_size,
+        dpi,
     )
 }
 

@@ -2491,7 +2491,6 @@ private func testPhase2BCalculationBookmarksAndLauncherModel() async throws {
                 sys.exit(1)
             signal.signal(signal.SIGTERM, on_term)
             print(json.dumps({"new_embeddings": 1, "skipped_chunks": 0, "has_more": True}), flush=True)
-            (tmp / "inv81-started").touch()
             while True:
                 time.sleep(0.2)
         elif (tmp / "inv82-rollover-mode").exists():
@@ -2525,7 +2524,9 @@ private func testPhase2BCalculationBookmarksAndLauncherModel() async throws {
     try propCheck(m81.canBuildEmbeddings, "INV-81 launcher never became ready")
     m81.buildEmbeddings()
     let d81Started = ContinuousClock.now + .seconds(3)
-    while !FileManager.default.fileExists(atPath: tmp.appendingPathComponent("inv81-started").path)
+    // Flushing stdout in the child can precede publication on the main actor.
+    // Exercise the backend switch only after the launcher has consumed batch 1.
+    while !(m81.embeddingState == .running && m81.embeddingBatch?.new_embeddings == 1)
             && ContinuousClock.now < d81Started {
         try await Task.sleep(for: .milliseconds(20))
     }

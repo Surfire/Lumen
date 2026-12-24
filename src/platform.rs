@@ -286,14 +286,7 @@ pub(crate) fn directory_id(path: &Path) -> Option<(u64, u128)> {
 pub(crate) fn inspect_windows_directory(path: &Path) -> io::Result<Option<(u64, u128)>> {
     windows::inspect_directory_for_walk(path)
 }
-#[cfg(windows)]
-pub(crate) fn stat_mft_regular_file(path: &Path) -> io::Result<Option<(FastInfo, u32)>> {
-    windows::stat_mft_regular_file(path)
-}
-#[cfg(windows)]
-pub(crate) fn enumerate_hard_link_paths(path: &Path) -> Vec<PathBuf> {
-    windows::enumerate_hard_link_paths(path)
-}
+#[cfg(any(windows, test))]
 pub(crate) fn check_directory_list_access(path: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {

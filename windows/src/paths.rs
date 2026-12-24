@@ -16,9 +16,6 @@ pub(crate) fn is_regular_non_reparse_file(path: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return false;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -33,7 +30,7 @@ pub(crate) fn is_regular_non_reparse_file(path: &Path) -> bool {
             return false;
         }
     }
-    true
+    !meta.file_type().is_symlink() && meta.is_file()
 }
 
 fn current_exe_dir() -> Option<PathBuf> {

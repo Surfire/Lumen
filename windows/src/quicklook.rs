@@ -189,6 +189,52 @@ impl SpaceInterceptGuard {
     }
 }
 
+// WH_KEYBOARD_LL is delivered on the installing (shell) thread. Keep the actual
+// request here so a delayed or unsolicited WM_APP cannot nominate a selection.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ProbeOwner {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub tab: isize,
+}
+
+#[cfg(any(windows, test))]
+thread_local! {
+    static PENDING: std::cell::Cell<(usize, Option<ProbeOwner>)> = const { std::cell::Cell::new((0, None)) };
+}
+
+#[cfg(any(windows, test))]
+fn begin_probe(owner: ProbeOwner) -> usize {
+    let next = PENDING.get().0.wrapping_add(1).max(1);
+    PENDING.set((next, Some(owner)));
+    next
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn cancel_probe() {
+    PENDING.set((PENDING.get().0, None));
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn probe_owner(generation: usize) -> Option<ProbeOwner> {
+    let (current, owner) = PENDING.get();
+    owner.filter(|_| generation == current)
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn finish_probe(
+    generation: usize,
+    foreground: Option<ProbeOwner>,
+) -> Option<ProbeOwner> {
+    let owner = probe_owner(generation)?;
+    cancel_probe();
+    (foreground == Some(owner)).then_some(owner)
+}
+
+#[cfg(windows)]
+pub(crate) use win32::current_owner;
+
 /// Low-level `WH_KEYBOARD_LL` hook guarding Spacebar QuickLook activation in Explorer & Desktop.
 #[derive(Debug, Default)]
 pub struct QuickLookHook {
@@ -318,6 +364,7 @@ mod win32 {
     }
 
     pub(super) fn uninstall_hook(raw_hook: isize) {
+        cancel_probe();
         if raw_hook != 0 {
             let _ = unsafe { UnhookWindowsHookEx(HHOOK(raw_hook as *mut core::ffi::c_void)) };
         }
@@ -443,6 +490,17 @@ mod win32 {
         false
     }
 
+    pub(crate) fn current_owner(hwnd: isize) -> Option<ProbeOwner> {
+        let target = HWND(hwnd as *mut _);
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(target, Some(&mut pid)) };
+        if pid == 0 {
+            return None;
+        }
+        let tab = active_explorer_tab_hwnd(target).map_or(0, |h| h.0 as isize);
+        Some(ProbeOwner { hwnd, pid, tab })
+    }
+
     pub(super) fn resolve_quicklook_selected_paths_for_tab(
         fg_hwnd: isize,
         active_tab_hwnd: isize,
@@ -510,6 +568,10 @@ mod win32 {
         }
 
         let preview_open = FLOATING_PREVIEW_FROM_EXPLORER.load(Ordering::Acquire);
+        if is_escape && !preview_open {
+            // Escape during the STA query cancels this preview but still belongs to Explorer.
+            cancel_probe();
+        }
         if (is_escape || nav_delta.is_some()) && !preview_open {
             return unsafe { CallNextHookEx(hook, ncode, wparam, lparam) };
         }
@@ -640,27 +702,43 @@ mod win32 {
             return unsafe { CallNextHookEx(hook, ncode, wparam, lparam) };
         }
 
-        let active_tab_raw = if is_explorer_window_class(&fg_class) && !gui.hwndFocus.is_invalid() {
-            focused_explorer_tab_hwnd(fg_hwnd, gui.hwndFocus).map_or(0, |h| h.0 as isize)
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(fg_hwnd, Some(&mut pid)) };
+        if pid == 0 || target_raw == 0 || trigger_msg == 0 {
+            return unsafe { CallNextHookEx(hook, ncode, wparam, lparam) };
+        }
+        let tab = if is_explorer_window_class(&fg_class) {
+            focused_explorer_tab_hwnd(fg_hwnd, gui.hwndFocus)
+                .or_else(|| active_explorer_tab_hwnd(fg_hwnd))
+                .map_or(0, |h| h.0 as isize)
         } else {
             0
         };
-
-        if target_raw != 0
-            && trigger_msg != 0
-            && unsafe {
-                PostMessageW(
-                    Some(HWND(target_raw as *mut core::ffi::c_void)),
-                    trigger_msg,
-                    WPARAM(fg_hwnd.0 as usize),
-                    LPARAM(active_tab_raw),
-                )
-            }
-            .is_ok()
+        let owner = ProbeOwner {
+            hwnd: fg_hwnd.0 as isize,
+            pid,
+            tab,
+        };
+        if PENDING.get().1 == Some(owner) {
+            cancel_probe();
+            INTERCEPTED_SPACE.arm(now_ms, is_packet);
+            return LRESULT(1);
+        }
+        let generation = begin_probe(owner);
+        if unsafe {
+            PostMessageW(
+                Some(HWND(target_raw as *mut core::ffi::c_void)),
+                trigger_msg,
+                WPARAM(generation),
+                LPARAM(0),
+            )
+        }
+        .is_ok()
         {
             INTERCEPTED_SPACE.arm(now_ms, is_packet);
             return LRESULT(1);
         }
+        cancel_probe();
 
         unsafe { CallNextHookEx(hook, ncode, wparam, lparam) }
     }
@@ -669,6 +747,34 @@ mod win32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_selection_cannot_reopen_after_cancellation_or_an_owner_change() {
+        let owner = ProbeOwner {
+            hwnd: 7,
+            pid: 3,
+            tab: 9,
+        };
+        for changed in [
+            None,
+            Some(ProbeOwner { hwnd: 8, ..owner }),
+            Some(ProbeOwner { pid: 4, ..owner }),
+            Some(ProbeOwner { tab: 10, ..owner }),
+        ] {
+            let request = begin_probe(owner);
+            assert_eq!(finish_probe(request, changed), None);
+            assert_eq!(probe_owner(request), None);
+        }
+
+        let closed = begin_probe(owner);
+        cancel_probe();
+        assert_eq!(finish_probe(closed, Some(owner)), None);
+        let stale = begin_probe(owner);
+        let latest = begin_probe(owner);
+        assert_eq!(finish_probe(stale, Some(owner)), None);
+        assert_eq!(finish_probe(latest, Some(owner)), Some(owner));
+        assert_eq!(finish_probe(latest, Some(owner)), None);
+    }
 
     #[test]
     fn class_helpers_recognize_explorer_and_desktop_classes() {

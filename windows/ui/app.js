@@ -1667,11 +1667,18 @@
 
     const isSave = String(banner.kind || "").toLowerCase() === "save";
     const kindLabel = isSave ? t("保存", "Save") : t("打开", "Open");
+    const openHint = !isSave
+      ? window.LumenI18n
+        ? window.LumenI18n.tKey("quick_switch.open_hint")
+        : t("回车或右键填入文件", "Enter or right-click to fill file")
+      : "";
     dom.quickSwitchTitle.textContent = t(
       `文件弹窗快速切换 · ${banner.app_name}`,
       `Quick Switch · ${banner.app_name}`
     );
     dom.quickSwitchKind.textContent = kindLabel;
+    dom.quickSwitchKind.title = openHint;
+    dom.quickSwitchBanner.title = openHint;
 
     dom.quickSwitchPills.textContent = "";
     const folders = state.quickSwitchFolders.slice(0, 6);
@@ -2660,7 +2667,7 @@
           path: folder.path,
           kind: "quick_switch_folder",
           availability: "local",
-          category_badge: folder.pinned ? t("置顶目录", "Pinned") : t("当前窗口", "Explorer"),
+          category_badge: folder.pinned ? t("置顶目录", "Pinned") : t("文件夹", "Folder"),
           icon_data_uri: null,
           symbol: "folder",
           snippet: null,
@@ -4219,6 +4226,16 @@
     const escActionLabel = emptyPanel ? t("关闭", "Close") : t("清空", "Clear");
     const kbSig = keybindings ? keybindings.signature() : "";
     const history = state.panelMode === "clipboard";
+    const isOpenFileDialog = Boolean(
+      !history &&
+        state.fileDialogBanner &&
+        String(state.fileDialogBanner.kind || "").toLowerCase() === "open"
+    );
+    const openDialogHint = isOpenFileDialog
+      ? window.LumenI18n
+        ? window.LumenI18n.tKey("quick_switch.open_hint")
+        : t("回车或右键填入文件", "Enter or right-click to fill file")
+      : "";
     if (dom.clipboardFooterDeleteBtn) {
       dom.clipboardFooterDeleteBtn.hidden = !history || !state.results.length || isContextMenuOpen();
       dom.clipboardFooterDeleteBtn.textContent = t("删除 Del", "Delete Del");
@@ -4226,8 +4243,8 @@
     const footerKey = history
       ? `history|${state.locale || ""}`
       : noResultsPanel
-      ? `nores|${emptyPanel ? "empty" : "zero"}|${discoverLabel}|${escActionLabel}|${kbSig}`
-      : `active|${state.locale || ""}|${scopeLabel}|${floatLabel}|${kbSig}`;
+      ? `nores|${emptyPanel ? "empty" : "zero"}|${discoverLabel}|${escActionLabel}|${kbSig}|${openDialogHint}`
+      : `active|${state.locale || ""}|${scopeLabel}|${floatLabel}|${kbSig}|${openDialogHint}`;
 
     if (footerKey !== lastFooterLegendKey) {
       lastFooterLegendKey = footerKey;
@@ -4268,6 +4285,18 @@
         sep.textContent = "·";
         dom.footerLegend.appendChild(sep);
 
+        if (openDialogHint) {
+          const hintItem = document.createElement("span");
+          hintItem.className = "legend-item";
+          hintItem.textContent = openDialogHint;
+          dom.footerLegend.appendChild(hintItem);
+
+          const hintSep = document.createElement("span");
+          hintSep.className = "legend-sep";
+          hintSep.textContent = "·";
+          dom.footerLegend.appendChild(hintSep);
+        }
+
         const escItem = document.createElement("span");
         escItem.className = "legend-item";
         const escKbd = document.createElement("kbd");
@@ -4280,11 +4309,16 @@
       } else {
         const previewKey = kbLabel("panel.toggle_inline_preview", "Ctrl+Y");
         const menuKey = kbLabel("panel.toggle_context_menu", "Ctrl+K");
-        const pairs = [
-          ["↑↓", t("选择", "Select")],
-          ["↵", isZh() ? "打开/定位" : t("打开", "Open")],
-          ["Tab", scopeLabel],
-        ];
+        const pairs = isOpenFileDialog
+          ? [
+              ["↑↓", t("选择", "Select")],
+              ["↵", openDialogHint],
+            ]
+          : [
+              ["↑↓", t("选择", "Select")],
+              ["↵", isZh() ? "打开/定位" : t("打开", "Open")],
+              ["Tab", scopeLabel],
+            ];
         if (previewKey) {
           pairs.push([previewKey, t("预览", "Preview")]);
         }

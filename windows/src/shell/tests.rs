@@ -998,8 +998,8 @@ fn windows_uat_regressions_cover_hotkey_quick_switch_shell_filter_and_context_l1
         e,
         HostEffect::SendToUi(HostToUi::ContextMenuUpdate { open: true, items })
             if items.iter().any(|i| i.label == "打开")
-                && items.iter().any(|i| i.label == "在资源管理器中显示")
-                && !items.iter().any(|i| i.label == "Reveal in Explorer")
+                && items.iter().any(|i| i.label == "在文件夹中显示")
+                && !items.iter().any(|i| i.label == "Show in Folder")
     )));
 }
 
@@ -3143,6 +3143,68 @@ fn pr42_open_in_ai_lazy_submenu_back_and_copy_path_dispatch() {
         "open_in_ai:antigravity-app must dispatch PerformShellAction"
     );
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn panel_anchor_preserves_center_after_resolution_and_scale_change() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+    let monitor = "monitor:external";
+    // Drag centered on the left-hand monitor at 150%, 80 DIP from the work-area top.
+    let first = (-1920, -100, 0, 980);
+    let x = -960 - scale_logical_px(core.current_logical_size().0, 144) / 2;
+    assert!(
+        core.save_panel_position_anchor(monitor, (x, 20, 1020), first, 144)
+            .is_empty()
+    );
+    let second = (100, 40, 2660, 1480);
+    let (restored_x, restored_y, width, _) =
+        core.restored_panel_rect(monitor, "display:4", second, 120);
+    assert_eq!((restored_x + width / 2, restored_y), (1380, 140));
+    let saved = WinSettings::load(&temp.0.join("settings.json")).unwrap();
+    let anchor = &saved.saved_panel_positions[monitor];
+    assert_eq!(anchor.center_x_ppm, Some(500_000));
+    // Reopen with a different panel width and a 175% monitor.
+    let (wide_x, top) = anchor.panel_origin(second, 168, 1505);
+    assert_eq!((wide_x + 1505 / 2, top), (1380, 180));
+    let odd_width = SavedPanelPosition::from_panel((wide_x, top, 1505), second, 168, monitor);
+    assert_eq!(odd_width.panel_origin(second, 168, 1505), (wide_x, top));
+    assert_eq!(
+        core.restored_panel_rect(monitor, "display:8", first, 144).0,
+        x
+    );
+    // A small work area cannot be overflowed by a fixed minimum size.
+    assert_eq!(
+        compute_panel_window_rect((-200, -70, 0, 80), (680, 400), 192),
+        (-200, -70, 200, 150)
+    );
+
+    // Restore an old monitor without synchronously persisting a migration on wake.
+    let fallback = "display:4";
+    let stable = "monitor:legacy";
+    assert!(core.save_panel_position(fallback, 620, 40).is_empty());
+    let initial = (0, 0, 1920, 1080);
+    assert_eq!(
+        core.restored_panel_rect(stable, fallback, initial, 96).0,
+        620
+    );
+    assert!(core.saved_panel_position(fallback).is_none());
+    let persisted = WinSettings::load(&temp.0.join("settings.json")).unwrap();
+    assert!(persisted.saved_panel_positions.contains_key(fallback));
+    assert!(!persisted.saved_panel_positions.contains_key(stable));
+    // Same monitor with a different adapter name moves to the left at 150%.
+    let (left, top, width, _) =
+        core.restored_panel_rect(stable, "display:6", (-2560, -100, 0, 1340), 144);
+    assert_eq!((left + width / 2, top), (-1280, -40));
+    assert!(core.save_panel_position("display:1", 123, 456).is_empty());
+    let saved = WinSettings::load(&temp.0.join("settings.json")).unwrap();
+    assert_eq!(
+        saved.saved_panel_positions[stable].center_x_ppm,
+        Some(500_000)
+    );
+    assert!(!saved.saved_panel_positions.contains_key(fallback));
+    core.clear_panel_position(stable);
+    assert!(core.saved_panel_position(stable).is_none());
 }
 
 #[test]
@@ -6817,4 +6879,443 @@ fn should_hide_on_inactive_boundary_matrix_and_explicit_close() {
             .iter()
             .any(|e| matches!(e, HostEffect::HidePanel))
     );
+}
+
+#[test]
+fn right_click_fill_active_dialog_open_save_and_dismissed_fallback() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    #[derive(Default)]
+    struct RecordedDialogOps {
+        active: Option<DialogContext>,
+        visible: Option<DialogContext>,
+        foreground_hwnd: isize,
+        filename: String,
+        navigated_folders: Vec<PathBuf>,
+        committed_files: Vec<PathBuf>,
+    }
+
+    struct RecordingDialogAdapter {
+        ops: Rc<RefCell<RecordedDialogOps>>,
+    }
+
+    impl DialogAdapter for RecordingDialogAdapter {
+        fn active_dialog(&self) -> Option<DialogContext> {
+            self.ops.borrow().active.clone()
+        }
+
+        fn visible_file_dialog(&self) -> Option<DialogContext> {
+            self.ops.borrow().visible.clone()
+        }
+
+        fn is_foreground(&self, dialog: &DialogContext) -> bool {
+            self.ops.borrow().foreground_hwnd == dialog.hwnd
+        }
+
+        fn read_filename(&self, _dialog: &DialogContext) -> Option<String> {
+            Some(self.ops.borrow().filename.clone())
+        }
+
+        fn navigate_folder(
+            &self,
+            dialog: &DialogContext,
+            folder: &Path,
+        ) -> anyhow::Result<SwitchOutcome> {
+            let mut ops = self.ops.borrow_mut();
+            if ops.foreground_hwnd != dialog.hwnd {
+                return Ok(SwitchOutcome::AbortedFocusLost);
+            }
+            ops.navigated_folders.push(folder.to_path_buf());
+            Ok(match dialog.kind {
+                DialogKind::Save => SwitchOutcome::SwitchedDirectoryPreservingName,
+                DialogKind::Open => SwitchOutcome::SwitchedFolder,
+            })
+        }
+
+        fn commit_file_selection(
+            &self,
+            dialog: &DialogContext,
+            file: &Path,
+        ) -> anyhow::Result<SwitchOutcome> {
+            let mut ops = self.ops.borrow_mut();
+            if ops.foreground_hwnd != dialog.hwnd {
+                return Ok(SwitchOutcome::AbortedFocusLost);
+            }
+            ops.committed_files.push(file.to_path_buf());
+            Ok(SwitchOutcome::SelectedFile)
+        }
+
+        fn switch_folder(
+            &self,
+            dialog: &DialogContext,
+            folder: &Path,
+        ) -> anyhow::Result<SwitchOutcome> {
+            self.navigate_folder(dialog, folder)
+        }
+
+        fn select_file(
+            &self,
+            dialog: &DialogContext,
+            file: &Path,
+        ) -> anyhow::Result<SwitchOutcome> {
+            self.commit_file_selection(dialog, file)
+        }
+    }
+
+    let temp = create_smoke_temp_dir().unwrap();
+    let sample_dir = temp.0.join("docs");
+    fs::create_dir_all(&sample_dir).unwrap();
+    let sample_file = sample_dir.join("proposal.pdf");
+    fs::write(&sample_file, b"%PDF-1.4").unwrap();
+    let sample_file_str = sample_file.to_string_lossy().into_owned();
+
+    let make_file_row = |path: &str| ResultRow {
+        id: format!("file:{path}"),
+        title: "proposal.pdf".to_string(),
+        subtitle: sample_dir.to_string_lossy().into_owned(),
+        path: Some(path.to_string()),
+        kind: ResultKind::File,
+        availability: None,
+        category_badge: Some("PDF".to_string()),
+        icon_data_uri: None,
+        symbol: None,
+        snippet: None,
+        pdf_page: None,
+        has_preview: true,
+        highlight_ranges: Vec::new(),
+    };
+
+    // 1. Open dialog + file: fill_active_dialog is index 0 with Enter, Enter removed from open,
+    //    and executing fill_active_dialog emits ExecuteQuickSwitch (not PerformShellAction "open")
+    //    and calls commit_file_selection.
+    let open_dialog = DialogContext {
+        hwnd: 8101,
+        process_id: 501,
+        app_name: "Chrome".to_string(),
+        kind: DialogKind::Open,
+    };
+    let fallback_dialog = DialogContext {
+        hwnd: 8103,
+        process_id: 503,
+        app_name: "Firefox".to_string(),
+        kind: DialogKind::Open,
+    };
+    let open_ops = Rc::new(RefCell::new(RecordedDialogOps {
+        active: Some(open_dialog.clone()),
+        visible: Some(fallback_dialog.clone()),
+        foreground_hwnd: open_dialog.hwnd,
+        filename: String::new(),
+        ..Default::default()
+    }));
+    let db_path = temp.0.join("qs-open.db");
+    let settings_path = temp.0.join("qs-open-settings.json");
+    let engine = EngineHandle::open(&db_path).unwrap();
+    let mut core = HostCore::new(
+        engine,
+        AppCatalog::default(),
+        WinSettings {
+            locale: Some("en".to_string()),
+            ..WinSettings::default()
+        },
+        settings_path,
+        Box::new(RecordingDialogAdapter {
+            ops: Rc::clone(&open_ops),
+        }),
+        false,
+        "en-US".to_string(),
+    );
+    let _ = core.prepare_for_show_with_context(open_dialog.hwnd, None);
+    core.results = vec![make_file_row(&sample_file_str)];
+    core.selected_index = 0;
+
+    let menu_effs = core.open_context_menu_for_index(0);
+    let items = menu_effs
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::SendToUi(HostToUi::ContextMenuUpdate { open: true, items }) => {
+                Some(items.clone())
+            }
+            _ => None,
+        })
+        .expect("context menu should open");
+    assert_eq!(items[0].id, "fill_active_dialog");
+    assert_eq!(items[0].label, "Fill into Chrome Dialog");
+    assert_eq!(items[0].shortcut.as_deref(), Some("Enter"));
+    let open_item = items.iter().find(|i| i.id == "open").expect("open action");
+    assert_eq!(open_item.shortcut, None);
+
+    let run_effs = core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: "fill_active_dialog".to_string(),
+        path: sample_file_str.clone(),
+    });
+    assert!(!run_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::PerformShellAction { action_id, .. } if action_id == "open"
+    )));
+    let (eff_dialog, eff_path, eff_is_dir) = run_effs
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::ExecuteQuickSwitch {
+                dialog,
+                path,
+                is_dir,
+            } => Some((dialog.clone(), path.clone(), *is_dir)),
+            _ => None,
+        })
+        .expect("must emit ExecuteQuickSwitch");
+    assert_eq!(eff_dialog, open_dialog);
+    assert_eq!(eff_path, sample_file);
+    assert!(!eff_is_dir);
+
+    let adapter = RecordingDialogAdapter {
+        ops: Rc::clone(&open_ops),
+    };
+    let outcome =
+        crate::quick_switch::execute_quick_switch(&adapter, &eff_dialog, &eff_path, eff_is_dir)
+            .unwrap();
+    assert_eq!(outcome, SwitchOutcome::SelectedFile);
+    assert_eq!(open_ops.borrow().committed_files, vec![sample_file.clone()]);
+
+    // 2. Save dialog + file: label is parent-folder preserve-name; executing navigates parent dir
+    //    only, preserves filename, and never calls commit_file_selection.
+    let save_dialog = DialogContext {
+        hwnd: 8102,
+        process_id: 502,
+        app_name: "Word".to_string(),
+        kind: DialogKind::Save,
+    };
+    let save_ops = Rc::new(RefCell::new(RecordedDialogOps {
+        active: Some(save_dialog.clone()),
+        visible: Some(save_dialog.clone()),
+        foreground_hwnd: save_dialog.hwnd,
+        filename: "draft-v2.docx".to_string(),
+        ..Default::default()
+    }));
+    let db_path2 = temp.0.join("qs-save.db");
+    let settings_path2 = temp.0.join("qs-save-settings.json");
+    let engine2 = EngineHandle::open(&db_path2).unwrap();
+    let mut save_core = HostCore::new(
+        engine2,
+        AppCatalog::default(),
+        WinSettings {
+            locale: Some("en".to_string()),
+            ..WinSettings::default()
+        },
+        settings_path2,
+        Box::new(RecordingDialogAdapter {
+            ops: Rc::clone(&save_ops),
+        }),
+        false,
+        "en-US".to_string(),
+    );
+    let _ = save_core.prepare_for_show_with_context(save_dialog.hwnd, None);
+    save_core.results = vec![make_file_row(&sample_file_str)];
+    save_core.selected_index = 0;
+
+    let save_menu_effs = save_core.open_context_menu_for_index(0);
+    let save_items = save_menu_effs
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::SendToUi(HostToUi::ContextMenuUpdate { open: true, items }) => {
+                Some(items.clone())
+            }
+            _ => None,
+        })
+        .expect("save context menu should open");
+    assert_eq!(save_items[0].id, "fill_active_dialog");
+    assert_eq!(
+        save_items[0].label,
+        "Switch Word to Parent Folder (Keep Name)"
+    );
+    assert_eq!(save_items[0].shortcut.as_deref(), Some("Enter"));
+
+    let save_run_effs = save_core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: "fill_active_dialog".to_string(),
+        path: sample_file_str.clone(),
+    });
+    let (s_dialog, s_path, s_is_dir) = save_run_effs
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::ExecuteQuickSwitch {
+                dialog,
+                path,
+                is_dir,
+            } => Some((dialog.clone(), path.clone(), *is_dir)),
+            _ => None,
+        })
+        .expect("save fill_active_dialog must emit ExecuteQuickSwitch");
+    let save_adapter = RecordingDialogAdapter {
+        ops: Rc::clone(&save_ops),
+    };
+    let save_outcome =
+        crate::quick_switch::execute_quick_switch(&save_adapter, &s_dialog, &s_path, s_is_dir)
+            .unwrap();
+    assert_eq!(save_outcome, SwitchOutcome::SwitchedDirectoryPreservingName);
+    assert_eq!(
+        save_ops.borrow().navigated_folders,
+        vec![sample_dir.clone()]
+    );
+    assert_eq!(save_ops.borrow().filename, "draft-v2.docx");
+    assert!(save_ops.borrow().committed_files.is_empty());
+
+    // 3. Dismissed banner / non-foreground fallback: visible_file_dialog() populates
+    //    fill_active_dialog with shortcut: None (preserving Enter on open) and executes cleanly;
+    //    when no dialog exists, emits localized error toast and execute_quick_switch aborts.
+    let editor_hwnd = 9001;
+    let fallback_ops = Rc::new(RefCell::new(RecordedDialogOps {
+        active: None,
+        visible: Some(fallback_dialog.clone()),
+        foreground_hwnd: editor_hwnd,
+        ..Default::default()
+    }));
+    let db_path3 = temp.0.join("qs-fallback.db");
+    let settings_path3 = temp.0.join("qs-fallback-settings.json");
+    let engine3 = EngineHandle::open(&db_path3).unwrap();
+    let mut fb_core = HostCore::new(
+        engine3,
+        AppCatalog::default(),
+        WinSettings {
+            locale: Some("en".to_string()),
+            ..WinSettings::default()
+        },
+        settings_path3,
+        Box::new(RecordingDialogAdapter {
+            ops: Rc::clone(&fallback_ops),
+        }),
+        false,
+        "en-US".to_string(),
+    );
+    // A text editor was foreground at wake. A browser's visible Open dialog
+    // can be chosen explicitly, but must never take over normal activation.
+    let _ = fb_core.prepare_for_show_with_context(editor_hwnd, None);
+    fb_core.results = vec![make_file_row(&sample_file_str)];
+    let activate = fb_core.handle_ui_message(UiToHost::Activate {
+        index: 0,
+        alternate: false,
+        expected_id: None,
+        results_gen: None,
+    });
+    assert!(activate.iter().any(|e| matches!(e,
+        HostEffect::PerformShellAction { action_id, path } if action_id == "open" && path == &sample_file_str
+    )));
+    assert!(
+        !activate
+            .iter()
+            .any(|e| matches!(e, HostEffect::ExecuteQuickSwitch { .. }))
+    );
+
+    let _ = fb_core.prepare_for_show_with_context(editor_hwnd, None);
+    assert!(fb_core.file_dialog_banner().is_none());
+    fb_core.results = vec![make_file_row(&sample_file_str)];
+    let _ = fb_core.handle_ui_message(UiToHost::ToggleContextMenu);
+    let fill = &fb_core.context_items[0];
+    assert_eq!(fill.id, "fill_active_dialog");
+    assert_eq!(fill.label, "Fill into Firefox Dialog");
+    assert_eq!(fill.shortcut, None);
+    assert!(
+        fb_core
+            .context_items
+            .iter()
+            .any(|item| item.id == "open" && item.shortcut.as_deref() == Some("Enter"))
+    );
+    // A change in Z-order must not replace the Firefox target shown to the user.
+    fallback_ops.borrow_mut().visible = Some(save_dialog.clone());
+    let explicit = fb_core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: "fill_active_dialog".to_string(),
+        path: sample_file_str.clone(),
+    });
+    assert!(explicit.iter().any(|e| matches!(e,
+        HostEffect::ExecuteQuickSwitch { dialog, path, .. } if dialog == &fallback_dialog && path == &sample_file
+    )));
+
+    // A delayed duplicate after the menu closed must not select a newly visible target.
+    let late = fb_core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: "fill_active_dialog".to_string(),
+        path: sample_file_str.clone(),
+    });
+    assert!(
+        !late
+            .iter()
+            .any(|e| matches!(e, HostEffect::ExecuteQuickSwitch { .. }))
+    );
+
+    // A dismissed foreground banner still allows explicit right-click fill.
+    fallback_ops.borrow_mut().visible = Some(fallback_dialog.clone());
+    fallback_ops.borrow_mut().foreground_hwnd = fallback_dialog.hwnd;
+    fallback_ops.borrow_mut().active = Some(fallback_dialog.clone());
+    let _ = fb_core.prepare_for_show_with_context(fallback_dialog.hwnd, None);
+    assert_eq!(fb_core.active_dialog, Some(fallback_dialog.clone()));
+    let _ = fb_core.handle_ui_message(UiToHost::QuickSwitchDismiss);
+    assert!(fb_core.active_dialog.is_none());
+
+    fb_core.results = vec![make_file_row(&sample_file_str)];
+    fb_core.selected_index = 0;
+    let fb_menu_effs = fb_core.handle_ui_message(UiToHost::OpenContextMenuAt {
+        index: 0,
+        expected_id: None,
+        results_gen: None,
+    });
+    let fb_items = fb_menu_effs
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::SendToUi(HostToUi::ContextMenuUpdate { open: true, items }) => {
+                Some(items.clone())
+            }
+            _ => None,
+        })
+        .expect("fallback context menu should open");
+    assert_eq!(fb_items[0].id, "fill_active_dialog");
+    assert_eq!(fb_items[0].shortcut, None);
+    assert_eq!(
+        fb_items
+            .iter()
+            .find(|i| i.id == "open")
+            .and_then(|i| i.shortcut.as_deref()),
+        Some("Enter")
+    );
+
+    let fb_run_effs = fb_core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: "fill_active_dialog".to_string(),
+        path: sample_file_str.clone(),
+    });
+    assert!(fb_run_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::ExecuteQuickSwitch { dialog, .. } if dialog == &fallback_dialog
+    )));
+
+    // Missing / focus-lost dialog: emits localized error toast, and execute_quick_switch returns AbortedFocusLost.
+    fallback_ops.borrow_mut().active = None;
+    fallback_ops.borrow_mut().visible = None;
+    fallback_ops.borrow_mut().foreground_hwnd = 0;
+    let _ = fb_core.prepare_for_show_with_context(editor_hwnd, None);
+    fb_core.results = vec![make_file_row(&sample_file_str)];
+    let _ = fb_core.handle_ui_message(UiToHost::ToggleContextMenu);
+    assert_eq!(fb_core.context_items[0].id, "open");
+    assert!(
+        !fb_core
+            .context_items
+            .iter()
+            .any(|item| item.id == "fill_active_dialog")
+    );
+    let missing_effs = fb_core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: "fill_active_dialog".to_string(),
+        path: sample_file_str,
+    });
+    assert!(missing_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::Toast { message, is_error: true })
+            if message == crate::i18n::t("en", "quick_switch.error_dialog_lost")
+    )));
+    let lost_adapter = RecordingDialogAdapter {
+        ops: Rc::clone(&fallback_ops),
+    };
+    let lost_outcome = crate::quick_switch::execute_quick_switch(
+        &lost_adapter,
+        &fallback_dialog,
+        &sample_file,
+        false,
+    )
+    .unwrap();
+    assert_eq!(lost_outcome, SwitchOutcome::AbortedFocusLost);
 }

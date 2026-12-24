@@ -1,5 +1,20 @@
 # 更新记录
 
+## 0.14.2（build 90）
+
+- **搜索结果右键一键填入当前「打开 / 另存为」文件对话框（macOS & Windows）**：
+  - 双端右键菜单与键盘动作菜单（`Ctrl+K` / `⌘K`）检测到活动文件对话框时自动置顶填入动作，按「打开 / 另存为 × 文件 / 文件夹」精确区分语义并附宿主应用名（如「填入 Chrome 对话框」），同时修正下方「打开」的 `Enter` / `↵` 快捷键归属，并在 8 个语言包完整本地化；Open 对话框横幅/底栏补齐可发现性提示。
+  - 新增非前台可见文件对话框只读兜底探活（Windows 沿 Z-order 扫描可见非最小化 `#32770` 对话框；macOS 在后台线程扫描 `CGWindowList` 常规应用与 `openAndSavePanelService`，SwiftUI `.contextMenu` 零主线程 AX IPC），即使弹窗弹出后误点桌面/托盘或手动关闭横幅，右键仍可一键填入。后台窗口只接受菜单中的显式操作，普通回车仍执行默认文件动作。
+  - 加固 Windows `IFileOpenDialog` 填入流程（剥离 `\\?\` 路径前缀、`SendMessageTimeoutW` 防阻塞、回读输入框拦截 UIPI 提权静默失败、非阻塞 `PostMessageW(BM_CLICK)`），macOS 补齐导航失败本地化反馈；全程零剪贴板污染、拦截云占位符，**Save 对话框严格仅切换目录、保留原文件名、绝不自动保存**。
+- **Windows 双击 `Ctrl` 呼出偶发闪退修复（#139，Windows）**：
+  - 为 `show_panel_foreground()` 增加 `acquiring_foreground` 重入保护与 180ms 非点击 `WA_INACTIVE` 宽限期，消除双击 `Ctrl` 唤起瞬间系统/输入法焦点切换导致的误隐，同时保持面板外左键点击即时收起。
+- **隐私、搜索、AI Agent 与核心性能综合升级（#127–#131、#134、#136–#138）**：
+  - **剪贴板忽略应用名单与主线程脱钩（#127、#134）**：macOS 与 Windows 双端新增剪贴板历史「忽略应用」配置；macOS 将剪贴板存储读写与 32 MiB 富文本编码移出 `MainActor`，并修复 `clipboard.$items` 异步回放旧快照竞态。
+  - **本地零结果网页搜索兜底（#130）**：本地无匹配时自动提供网页搜索兜底行，避免空白死胡同。
+  - **AI Agent 结构化错误恢复卡片（#131）**：将报错升级为可区分「重试 / AI 设置」的恢复横幅（完整 8 语、可展开复制技术详情、重试不重复写入用户消息）。
+  - **核心检索与 PDF/RAG 大幅提速（#136、#137、#138）**：目录限定 RAG 兜底查询下推至 SQL `document.normalized`（p50 1766ms → 113ms）；语义搜索与以图搜图二阶段重排改用 SQLite `json_each` 批量查询消除 N+1；PDF 命中页码定位改为偏移批量查找（100 → 2 次查询）。
+  - **Windows UI 设计 Token 统一、官网语言收口与 CI/发布链加固（#121、#123、#124、#128、#129）**：统一 Windows 暗黑模式层级 Token 与防漂移测试；官网头部语言切换收口至完整译本并新增移动端抽屉导航；CI 取消策略限定在 PR、`release.yml` 改用环境变量传参、`check-release-readiness.py` 动态扫描全部 `windows/ui/*.js`。
+
 ## 0.14.1（build 89）
 
 - **Windows 呼出搜索框零点击直打修复（P0，Windows）**：

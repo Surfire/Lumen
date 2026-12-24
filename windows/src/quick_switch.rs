@@ -999,7 +999,8 @@ mod win32 {
             return Ok(SwitchOutcome::AbortedFocusLost);
         }
 
-        let folder_str = normalize_folder_display_path(folder);
+        let folder_str =
+            normalize_dialog_file_path(Path::new(&normalize_folder_display_path(folder)));
         let wide_folder = encode_wide_null(&folder_str);
 
         {
@@ -1008,25 +1009,57 @@ mod win32 {
                 let _ = SetFocus(Some(edit));
             }
         }
-        unsafe {
-            SendMessageW(
+        let sent = unsafe {
+            SendMessageTimeoutW(
                 edit,
                 WM_SETTEXT,
+                WPARAM(0),
+                LPARAM(wide_folder.as_ptr() as isize),
+                SMTO_ABORTIFHUNG,
+                500,
                 None,
-                Some(LPARAM(wide_folder.as_ptr() as isize)),
-            );
-            let _ = PostMessageW(
-                Some(edit),
-                WM_KEYDOWN,
-                WPARAM(usize::from(VK_RETURN.0)),
-                LPARAM(0x001C_0001),
-            );
-            let _ = PostMessageW(
-                Some(edit),
-                WM_KEYUP,
-                WPARAM(usize::from(VK_RETURN.0)),
-                LPARAM(0xC01C_0001_u32 as isize),
-            );
+            )
+        };
+        if sent.0 == 0 || edit_text(edit).trim() != folder_str {
+            if let Some(ref name) = saved_name {
+                let wide_name = encode_wide_null(name);
+                let _ = unsafe {
+                    SendMessageTimeoutW(
+                        edit,
+                        WM_SETTEXT,
+                        WPARAM(0),
+                        LPARAM(wide_name.as_ptr() as isize),
+                        SMTO_ABORTIFHUNG,
+                        500,
+                        None,
+                    )
+                };
+            }
+            return Ok(SwitchOutcome::Unsupported(
+                UIPI_OR_REJECTED_SENTINEL.to_string(),
+            ));
+        }
+        if let Some(ok_button) = scan.ok_button {
+            if unsafe { PostMessageW(Some(ok_button), BM_CLICK, WPARAM(0), LPARAM(0)) }.is_err() {
+                return Ok(SwitchOutcome::Unsupported(
+                    UIPI_OR_REJECTED_SENTINEL.to_string(),
+                ));
+            }
+        } else {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(edit),
+                    WM_KEYDOWN,
+                    WPARAM(usize::from(VK_RETURN.0)),
+                    LPARAM(0x001C_0001),
+                );
+                let _ = PostMessageW(
+                    Some(edit),
+                    WM_KEYUP,
+                    WPARAM(usize::from(VK_RETURN.0)),
+                    LPARAM(0xC01C_0001_u32 as isize),
+                );
+            }
         }
 
         let confirm = wait_for_dialog_folder_confirmation(

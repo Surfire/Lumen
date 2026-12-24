@@ -1257,5 +1257,19 @@
   "agent.err_invalid_request_title": "Die Anfrage konnte nicht verarbeitet werden",
   "agent.err_invalid_request_hint": "Kürzen Sie Ihre Eingabe oder prüfen Sie das ausgewählte Modell.",
   "agent.err_agent_error_title": "Bei der Ausführung ist ein Fehler aufgetreten",
-  "agent.err_agent_error_hint": "Ihre Eingabe bleibt erhalten. Sie können es erneut versuchen oder die technischen Details prüfen."
+  "agent.err_agent_error_hint": "Ihre Eingabe bleibt erhalten. Sie können es erneut versuchen oder die technischen Details prüfen.",
+  "quick_switch.fill_dialog_app": "In {app}-Dialog einfügen",
+  "quick_switch.fill_dialog": "In Dateidialog einfügen",
+  "quick_switch.select_in_dialog_app": "In {app}-Dialog auswählen",
+  "quick_switch.open_folder_in_dialog_app": "Ordner im {app}-Dialog öffnen",
+  "quick_switch.open_folder_in_dialog": "Ordner im Dateidialog öffnen",
+  "quick_switch.switch_save_folder_app": "{app}-Speicherordner hierher wechseln",
+  "quick_switch.switch_save_folder": "Speicherdialog zu diesem Ordner wechseln",
+  "quick_switch.switch_save_parent_app": "{app} zum übergeordneten Ordner wechseln (Name behalten)",
+  "quick_switch.switch_save_parent": "Zum übergeordneten Ordner wechseln (Name behalten)",
+  "quick_switch.open_hint": "Eingabe oder Rechtsklick zum Einfügen der Datei",
+  "quick_switch.open_hint_macos": "↵ oder Rechtsklick zur Auswahl im Dialog",
+  "quick_switch.error_dialog_lost": "Der Ziel-Dateidialog hat den Fokus verloren oder wurde geschlossen",
+  "quick_switch.error_uipi_or_rejected": "Ziel-Dateidialog konnte nicht ausgefüllt werden (erhöhte Rechte oder abgelehnt)",
+  "quick_switch.error_navigate_failed": "Navigation im Ziel-Dateidialog fehlgeschlagen"
 }

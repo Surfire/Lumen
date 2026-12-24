@@ -29,6 +29,7 @@ Bookmark this page as a compact daily cheat sheet for both **macOS** and **Windo
 | Action | macOS | Windows | Notes |
 | :--- | :--- | :--- | :--- |
 | **Primary Action** | `↩` | `↩` | Open/reveal file, launch app, paste snippet, submit/copy `tr`/`qa`, run Quick Switch |
+| **Fill a file dialog** | Right-click or `⌘K` | Right-click or `Ctrl+K` | Choose the action for the intended app. Save As keeps the filename. Background dialogs require an explicit menu action. |
 | **Secondary Action / Replace Text** | `⌘↩` | `Ctrl+↩` | Swaps Open ↔ Reveal for regular files; replaces editable source text after `tr` |
 | **Context Actions Menu** | `⌘K` | `Ctrl+K` or `Alt+↩` | **Open in AI Tool… (Desktop & CLI)**, Copy File, Open in Terminal, Open With, Search in Folder, Pin App |
 | **Run as Administrator** | — | `Ctrl+Shift+↩` | Elevated on-demand launch for apps & local executables/scripts on Windows (Lumen stays zero-UAC; cloud placeholders blocked) |
@@ -70,9 +71,9 @@ Bookmark this page as a compact daily cheat sheet for both **macOS** and **Windo
 
 ---
 
-## 3. macOS vs. Windows Feature Parity (v0.14.1)
+## 3. macOS vs. Windows Feature Parity (v0.14.2)
 
-| Feature | macOS (`v0.14.1`) | Windows (`v0.14.1`) |
+| Feature | macOS (`v0.14.2`) | Windows (`v0.14.2`) |
 | :--- | :--- | :--- |
 | Rust `mmap` cold start, O(1) recent files, 2-char CJK bigram & non-blocking wake | ✅ `<db>-names.soa` + binary FFI + unified fusion + interruptible text search | ✅ `<db>-names.soa` + unified fusion + `query_gen`/`expected_id` safety + standalone `Win`/`RWin` |
 | Personal Agent 2.0 (`ai` window, parallel sessions, approvals, MCP) | ✅ Native SwiftUI + MRU streaming Markdown + approval-first Quick Ask writes | ✅ Shared WebView2 + **parallel multi-session runs** + O(1) streaming Markdown + MCP pool |

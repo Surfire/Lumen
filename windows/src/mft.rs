@@ -219,11 +219,23 @@ pub struct CompactMftGraph {
     dir_node_by_frn_id: Vec<u32>,
     total_raw_records: usize,
     skipped_invalid_at_ingest: usize,
+    directories_only: bool,
 }
 
 impl CompactMftGraph {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    // One MFT record can represent several directory entries. Production
+    // retains directory FRNs only; the core lists leaves in each eligible
+    // directory with the same bulk metadata API used by the standard walker.
+    #[cfg(any(windows, test))]
+    fn for_directory_scan() -> Self {
+        Self {
+            directories_only: true,
+            ..Self::default()
+        }
     }
 
     pub fn node_count(&self) -> usize {
@@ -311,6 +323,13 @@ impl CompactMftGraph {
             return Ok(());
         }
 
+        let parent_frn_id = self.intern_frn(parent_file_ref)?;
+        if self.directories_only && file_attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+            // Retain the parent reference even without a file node. A missing
+            // directory record must still invalidate the enumeration.
+            return Ok(());
+        }
+
         let name_offset = u32::try_from(self.utf16_arena.len())
             .map_err(|_| anyhow::anyhow!("MFT UTF-16 name arena exceeded u32 capacity"))?;
         self.utf16_arena.reserve(unit_count);
@@ -318,7 +337,6 @@ impl CompactMftGraph {
             self.utf16_arena.push(u16::from_le_bytes(*pair));
         }
 
-        let parent_frn_id = self.intern_frn(parent_file_ref)?;
         let attr_flags = classify_mft_attributes(file_attributes);
         let mut flags = 0u16;
         if attr_flags.is_directory {
@@ -496,6 +514,17 @@ impl CompactMftGraph {
             cancelled: false,
         };
 
+        if self.directories_only
+            && self
+                .dir_node_by_frn_id
+                .iter()
+                .zip(&self.frn_values)
+                .any(|(&node, &frn)| node == NONE_NODE && !matches_root_frn(frn, known_root_frn))
+        {
+            stats.skipped_cyclic_or_deep += 1;
+            return Ok(stats);
+        }
+
         for (idx, &node) in self.nodes.iter().enumerate() {
             if (idx & 0xFF) == 0 && cancel.load(Ordering::Acquire) {
                 stats.cancelled = true;
@@ -630,11 +659,7 @@ impl CompactMftGraph {
             let node_idx = self.dir_node_by_frn_id[curr as usize];
             if node_idx == NONE_NODE {
                 let frn = self.frn_values[curr as usize];
-                let is_root = match known_root_frn {
-                    Some(expected) => frn == expected || frn == NTFS_ROOT_RECORD_INDEX,
-                    None => is_ntfs_root_frn(frn),
-                };
-                let state = if is_root {
+                let state = if matches_root_frn(frn, known_root_frn) {
                     DirResolveState::Root
                 } else {
                     DirResolveState::Invalid
@@ -708,6 +733,13 @@ impl CompactMftGraph {
 
 fn is_ntfs_root_frn(frn: u128) -> bool {
     frn <= u64::MAX as u128 && (frn & NTFS_RECORD_INDEX_MASK) == NTFS_ROOT_RECORD_INDEX
+}
+
+fn matches_root_frn(frn: u128, known_root_frn: Option<u128>) -> bool {
+    match known_root_frn {
+        Some(expected) => frn == expected || frn == NTFS_ROOT_RECORD_INDEX,
+        None => is_ntfs_root_frn(frn),
+    }
 }
 
 fn normalize_windows_filter_path(raw: &str) -> String {
@@ -1760,7 +1792,7 @@ fn enumerate_volume_batches_windows(
         high_usn,
     };
     let mut buffer = vec![0u8; 256 * 1024];
-    let mut graph = CompactMftGraph::new();
+    let mut graph = CompactMftGraph::for_directory_scan();
     let eof_hr = HRESULT::from_win32(ERROR_HANDLE_EOF.0);
 
     loop {
@@ -2364,6 +2396,10 @@ mod tests {
             }
         }
         fs::hard_link(root.join("group-0/item-0.txt"), root.join("alias.txt"))?;
+        // The FRN's original name predates U0 and is outside the scanned root.
+        let outside = dir.join("outside.txt");
+        fs::write(&outside, "visible by alias")?;
+        fs::hard_link(&outside, root.join("group-1/visible.txt"))?;
         let scope = lumen::Scope {
             roots: vec![root],
             ..Default::default()
@@ -2415,7 +2451,7 @@ mod tests {
                         ))
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                assert_eq!(rows.len(), 10_102);
+                assert_eq!(rows.len(), 10_103);
                 if let Some(standard) = &reference {
                     assert!(
                         &rows == standard,
@@ -2427,6 +2463,66 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn production_graph_retains_directory_paths_and_checks_leaf_parents() {
+        let mut page = 90u64.to_le_bytes().to_vec();
+        page.extend_from_slice(&encode_usn_v2_record(40, 20, 0, "origin.txt"));
+        page.extend_from_slice(&encode_usn_v2_record(
+            20,
+            5,
+            FILE_ATTRIBUTE_DIRECTORY,
+            "Outside",
+        ));
+        page.extend_from_slice(&encode_usn_v2_record(
+            10,
+            5,
+            FILE_ATTRIBUTE_DIRECTORY,
+            "Corpus",
+        ));
+        page.extend_from_slice(&encode_usn_v2_record(
+            30,
+            10,
+            FILE_ATTRIBUTE_DIRECTORY,
+            "Sub",
+        ));
+        page.extend_from_slice(&encode_usn_v3_record(50, 30, 0, "in-scope.txt"));
+        let mut graph = CompactMftGraph::for_directory_scan();
+        assert_eq!(graph.advance_page(&page, 0, GRAPH_BUDGET), Ok(90));
+        assert_eq!(graph.node_count(), 3);
+        assert_eq!(graph.arena_units(), "OutsideCorpusSub".len());
+        let emit = |graph: &CompactMftGraph| {
+            let mut paths = Vec::new();
+            let stats = graph
+                .emit_batches(
+                    "C:\\",
+                    &[PathBuf::from(r"\\?\C:\Corpus")],
+                    Some(5),
+                    1,
+                    &AtomicBool::new(false),
+                    &mut |batch| {
+                        paths.extend(batch.into_iter().map(|row| row.path));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            (stats, paths)
+        };
+        let (stats, paths) = emit(&graph);
+        assert_eq!(stats.enumerated, 5);
+        assert_eq!(stats.skipped_cyclic_or_deep, 0);
+        assert_eq!(
+            paths,
+            [PathBuf::from(r"C:\Corpus"), PathBuf::from(r"C:\Corpus\Sub")]
+        );
+
+        let mut orphan = 100u64.to_le_bytes().to_vec();
+        orphan.extend_from_slice(&encode_usn_v2_record(60, 55, 0, "lost.txt"));
+        assert_eq!(graph.advance_page(&orphan, 90, GRAPH_BUDGET), Ok(100));
+        let (stats, paths) = emit(&graph);
+        assert_ne!(stats.skipped_cyclic_or_deep, 0);
+        assert!(paths.is_empty());
     }
 
     #[test]

@@ -1966,6 +1966,19 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[cfg(unix)]
+    fn write_private_test_asset(path: &Path) {
+        // A permissive umask must not make a valid fixture group-writable.
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap()
+            .write_all(b"abc")
+            .unwrap();
+    }
+
+    #[cfg(unix)]
     #[test]
     fn verification_cache_survives_fresh_models_and_invalidates_on_metadata_or_digest_change() {
         let home = std::env::temp_dir().join(format!("lumen-gemma-digest-{}", std::process::id()));
@@ -1976,8 +1989,8 @@ mod tests {
             .unwrap();
         let path = home.join(MODEL_FILE);
         let projector = home.join("projector.gguf");
-        fs::write(&path, b"abc").unwrap();
-        fs::write(&projector, b"abc").unwrap();
+        write_private_test_asset(&path);
+        write_private_test_asset(&projector);
         let sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
         let expected = || Asset {
             size: 3,
@@ -2128,7 +2141,8 @@ mod tests {
         fs::create_dir_all(&runtime).unwrap();
         fs::set_permissions(&ssd, fs::Permissions::from_mode(0o775)).unwrap();
         fs::set_permissions(&runtime, fs::Permissions::from_mode(0o775)).unwrap();
-        fs::write(ssd.join(MODEL_FILE), b"abc").unwrap();
+        let model_path = ssd.join(MODEL_FILE);
+        write_private_test_asset(&model_path);
         let linked_home = root.join("Library/Gemma2");
         fs::create_dir_all(linked_home.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(&ssd, &linked_home).unwrap();
@@ -2151,6 +2165,17 @@ mod tests {
         let model = GemmaModel::installed(Some(&linked_home)).unwrap();
         assert_eq!(model.check_assets(&manifest, true, None).unwrap(), 1);
         assert_eq!(model.check_assets(&manifest, true, None).unwrap(), 0);
+
+        // Even a previously verified file must be rejected if it becomes group-writable.
+        fs::set_permissions(&model_path, fs::Permissions::from_mode(0o660)).unwrap();
+        assert!(
+            model
+                .check_assets(&manifest, true, None)
+                .unwrap_err()
+                .to_string()
+                .contains("permissions")
+        );
+        fs::set_permissions(&model_path, fs::Permissions::from_mode(0o600)).unwrap();
 
         // World-writable directory is still rejected.
         fs::set_permissions(&ssd, fs::Permissions::from_mode(0o777)).unwrap();

@@ -362,6 +362,23 @@ fn phase3_host_core_clipboard_and_snippets_lifecycle() {
         HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s)) if s.clipboard_limit == 25
     )));
 
+    let ignored_eff = core.handle_ui_message(UiToHost::SetClipboardIgnoredApps {
+        apps: vec![
+            r"C:\Program Files\1Password\1Password.EXE".to_string(),
+            "1password".to_string(),
+            "KeePassXC.exe".to_string(),
+        ],
+    });
+    assert!(ignored_eff.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
+            if s.clipboard_ignored_apps == vec!["1password".to_string(), "keepassxc".to_string()]
+    )));
+    assert_eq!(
+        core.settings().clipboard_ignored_apps,
+        vec!["1password".to_string(), "keepassxc".to_string()]
+    );
+
     core.record_system_clipboard_change(
         101,
         false,

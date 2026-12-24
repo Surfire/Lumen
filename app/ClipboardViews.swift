@@ -756,6 +756,72 @@ struct ClipboardSettingsView: View {
                                 .accessibilityIdentifier("settings.clipboard-shortcut.issue")
                         }
                     }
+
+                    LumenSettingsHairline()
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(t("忽略的应用", "Ignored Applications"))
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(LumenTheme.textPrimary)
+                                Text(t("在这些应用处于前台时，Lumen 不会记录剪贴板内容。",
+                                       "Lumen skips capturing clipboard items copied while these apps are frontmost."))
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(LumenTheme.textTertiary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 8)
+                            Button(t("添加应用…", "Add Application…"), action: pickIgnoredApplication)
+                                .buttonStyle(LumenSecondaryButtonStyle())
+                                .fixedSize()
+                                .accessibilityIdentifier("settings.clipboard-ignored-apps.add")
+                        }
+
+                        if clipboard.ignoredBundleIDs.isEmpty {
+                            Text(t("未添加忽略应用。", "No ignored applications."))
+                                .font(.system(size: 12))
+                                .foregroundStyle(LumenTheme.textTertiary)
+                                .accessibilityIdentifier("settings.clipboard-ignored-apps.empty")
+                        } else {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ForEach(clipboard.ignoredBundleIDs, id: \.self) { bundleID in
+                                    let meta = resolvedAppMetadata(for: bundleID)
+                                    HStack(spacing: 8) {
+                                        if let icon = meta.icon {
+                                            Image(nsImage: icon)
+                                                .resizable()
+                                                .frame(width: 18, height: 18)
+                                        } else {
+                                            Image(systemName: "app.dashed")
+                                                .font(.system(size: 14))
+                                                .foregroundStyle(LumenTheme.textTertiary)
+                                                .frame(width: 18, height: 18)
+                                        }
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            if let name = meta.name, !name.isEmpty {
+                                                Text(name)
+                                                    .font(.system(size: 12.5, weight: .medium))
+                                                    .foregroundStyle(LumenTheme.textPrimary)
+                                                    .lineLimit(1)
+                                            }
+                                            Text(bundleID)
+                                                .font(.system(size: 11, design: .monospaced))
+                                                .foregroundStyle(LumenTheme.textSecondary)
+                                                .lineLimit(1)
+                                        }
+                                        Spacer(minLength: 8)
+                                        Button(t("移除", "Remove")) {
+                                            clipboard.removeIgnoredBundleID(bundleID)
+                                        }
+                                        .buttonStyle(LumenSecondaryButtonStyle())
+                                        .fixedSize()
+                                        .accessibilityIdentifier("settings.clipboard-ignored-apps.remove.\(bundleID)")
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -821,6 +887,39 @@ struct ClipboardSettingsView: View {
                     .foregroundStyle(LumenTheme.red)
             }
         }
+    }
+
+    private func pickIgnoredApplication() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.allowedContentTypes = [.application]
+        panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
+        let handleSelection: (NSApplication.ModalResponse) -> Void = { response in
+            guard response == .OK else { return }
+            for url in panel.urls {
+                if let bundleID = Bundle(url: url)?.bundleIdentifier {
+                    clipboard.addIgnoredBundleID(bundleID)
+                }
+            }
+        }
+        if let window = NSApp.keyWindow ?? NSApp.mainWindow {
+            panel.beginSheetModal(for: window, completionHandler: handleSelection)
+        } else {
+            handleSelection(panel.runModal())
+        }
+    }
+
+    private func resolvedAppMetadata(for bundleID: String) -> (name: String?, icon: NSImage?) {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
+            return (nil, nil)
+        }
+        let name = Bundle(url: url)?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
+            ?? Bundle(url: url)?.object(forInfoDictionaryKey: "CFBundleName") as? String
+            ?? url.deletingPathExtension().lastPathComponent
+        let icon = NSWorkspace.shared.icon(forFile: url.path)
+        return (name, icon)
     }
 
     private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en, chinese: chinese) }

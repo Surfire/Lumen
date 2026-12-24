@@ -234,6 +234,7 @@ export type UiToHost =
   | { type: "export_diagnostics_report"; path?: string | null }
   | { type: "set_launch_at_login"; enabled: boolean }
   | { type: "set_clipboard_config"; enabled: boolean; limit: number }
+  | { type: "set_clipboard_ignored_apps"; apps: string[] }
   | { type: "resolve_clipboard_migration"; keep_enabled: boolean; clear_history?: boolean }
   | { type: "clipboard_action"; action: string; id?: string | null }
   | { type: "clipboard_edit_text"; id: string; text: string }

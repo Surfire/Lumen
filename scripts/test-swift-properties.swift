@@ -3224,6 +3224,74 @@ private func testRdpClipboardGuardAndPrereleaseMirrorParity() throws {
         ),
         "Normal local app text copy must continue capturing into clipboard history"
     )
+    try propCheck(
+        ClipboardManager.shouldSkipBackgroundCapture(
+            types: [.string],
+            frontmostBundleID: "  Com.Bitwarden.Desktop \n",
+            ignoredBundleIDs: ["com.bitwarden.desktop"]
+        ),
+        "Expected background capture skip for custom ignored bundle ID with case and whitespace variations"
+    )
+    try propCheck(
+        ClipboardManager.shouldSkipBackgroundCapture(
+            types: [.string],
+            frontmostBundleID: "org.keepassxc.keepassxc",
+            ignoredBundleIDs: ["  ORG.KEEPASSXC.KEEPASSXC  "]
+        ),
+        "Expected background capture skip when ignoredBundleIDs contains unnormalized case/whitespace"
+    )
+    try propCheck(
+        !ClipboardManager.shouldSkipBackgroundCapture(
+            types: [.string],
+            frontmostBundleID: nil,
+            ignoredBundleIDs: ["com.bitwarden.desktop"]
+        ),
+        "Missing frontmostBundleID must preserve existing capture behavior"
+    )
+    try propCheck(
+        !ClipboardManager.shouldSkipBackgroundCapture(
+            types: [.string],
+            frontmostBundleID: "com.apple.TextEdit",
+            ignoredBundleIDs: ["com.bitwarden.desktop"]
+        ),
+        "Non-ignored app must continue capturing when other apps are ignored"
+    )
+
+    let ignoredSuite = "lumen-clipboard-ignored-apps-\(UUID().uuidString)"
+    let ignoredDefaults = UserDefaults(suiteName: ignoredSuite)!
+    defer { ignoredDefaults.removePersistentDomain(forName: ignoredSuite) }
+    let ignoredDir = FileManager.default.temporaryDirectory.appendingPathComponent(ignoredSuite, isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: ignoredDir) }
+    let ignoredBoard = NSPasteboard(name: .init(ignoredSuite))
+    let ignoredManager = ClipboardManager(
+        defaults: ignoredDefaults,
+        pasteboard: ignoredBoard,
+        directory: ignoredDir,
+        automaticPolling: false
+    )
+    ignoredManager.addIgnoredBundleID("  Com.AgileBits.OnePassword7 \n")
+    ignoredManager.addIgnoredBundleID("com.agilebits.onepassword7")
+    ignoredManager.addIgnoredBundleID("   ")
+    ignoredManager.addIgnoredBundleID("com.bitwarden.desktop")
+    try propCheck(
+        ignoredManager.ignoredBundleIDs == ["com.agilebits.onepassword7", "com.bitwarden.desktop"],
+        "addIgnoredBundleID must normalize, ignore blank values, and deduplicate: \(ignoredManager.ignoredBundleIDs)"
+    )
+    let reloadedIgnoredManager = ClipboardManager(
+        defaults: ignoredDefaults,
+        pasteboard: ignoredBoard,
+        directory: ignoredDir,
+        automaticPolling: false
+    )
+    try propCheck(
+        reloadedIgnoredManager.ignoredBundleIDs == ["com.agilebits.onepassword7", "com.bitwarden.desktop"],
+        "ignoredBundleIDs must persist via clipboard.ignoredBundleIDs in UserDefaults"
+    )
+    reloadedIgnoredManager.removeIgnoredBundleID("  COM.AGILEBITS.ONEPASSWORD7 ")
+    try propCheck(
+        reloadedIgnoredManager.ignoredBundleIDs == ["com.bitwarden.desktop"],
+        "removeIgnoredBundleID must normalize and persist removal: \(reloadedIgnoredManager.ignoredBundleIDs)"
+    )
 
     // 2. macOS LauncherUpdater prerelease fallback URL & mirror prefix parity with Windows updater.
     try propCheck(

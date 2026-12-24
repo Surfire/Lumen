@@ -29,21 +29,43 @@ final class ClipboardManager: ObservableObject {
     ]
     private static let excludedTypes: Set<NSPasteboard.PasteboardType> = sensitiveClipboardTypes.union([internalType])
 
+    static func normalizeBundleID(_ raw: String) -> String? {
+        let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return normalized.isEmpty ? nil : normalized
+    }
+
+    static func normalizeBundleIDs(_ raw: [String]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        result.reserveCapacity(raw.count)
+        for entry in raw {
+            guard let normalized = normalizeBundleID(entry), seen.insert(normalized).inserted else { continue }
+            result.append(normalized)
+        }
+        return result
+    }
+
     static func shouldSkipBackgroundCapture(
         types: [NSPasteboard.PasteboardType],
-        frontmostBundleID: String?
+        frontmostBundleID: String?,
+        ignoredBundleIDs: [String] = []
     ) -> Bool {
         if !excludedTypes.isDisjoint(with: types) || !remoteClipboardTypes.isDisjoint(with: types) {
             return true
         }
-        if let bundleID = frontmostBundleID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-           remoteDesktopBundleIdentifiers.contains(bundleID) {
-            return true
+        if let raw = frontmostBundleID, let bundleID = normalizeBundleID(raw) {
+            if remoteDesktopBundleIdentifiers.contains(bundleID) {
+                return true
+            }
+            if ignoredBundleIDs.contains(where: { normalizeBundleID($0) == bundleID }) {
+                return true
+            }
         }
         return false
     }
     private static let enabledKey = "clipboard.enabled"
     private static let limitKey = "clipboard.retentionCount"
+    static let ignoredBundleIDsKey = "clipboard.ignoredBundleIDs"
     private static let thumbnailCacheLimit = 32
     private static let imageTypes: [NSPasteboard.PasteboardType] = [
         .png, .tiff,
@@ -91,6 +113,7 @@ final class ClipboardManager: ObservableObject {
     @Published private(set) var pendingDeletion: Set<Int64> = []
     @Published var skipNextConfirmation = false
     @Published private(set) var limit: Int
+    @Published private(set) var ignoredBundleIDs: [String]
     let cleanupChanged = PassthroughSubject<Void, Never>()
     @Published private(set) var items: [ClipboardItem] = [] {
         didSet { cleanupChanged.send() }
@@ -132,6 +155,7 @@ final class ClipboardManager: ObservableObject {
         enabled = defaults.bool(forKey: Self.enabledKey)
         let limit = defaults.object(forKey: Self.limitKey) as? Int ?? ClipboardStore.defaultLimit
         self.limit = ClipboardStore.boundedLimit(limit)
+        self.ignoredBundleIDs = Self.normalizeBundleIDs(defaults.stringArray(forKey: Self.ignoredBundleIDsKey) ?? [])
         store = ClipboardStore(directory: directory, limit: limit)
     }
 
@@ -166,6 +190,21 @@ final class ClipboardManager: ObservableObject {
         defaults.set(value, forKey: Self.enabledKey)
         enabled = value
         configurePolling()
+    }
+
+    func addIgnoredBundleID(_ raw: String) {
+        guard let normalized = Self.normalizeBundleID(raw) else { return }
+        guard !ignoredBundleIDs.contains(normalized) else { return }
+        ignoredBundleIDs.append(normalized)
+        defaults.set(ignoredBundleIDs, forKey: Self.ignoredBundleIDsKey)
+    }
+
+    func removeIgnoredBundleID(_ raw: String) {
+        guard let normalized = Self.normalizeBundleID(raw) else { return }
+        let before = ignoredBundleIDs.count
+        ignoredBundleIDs.removeAll { $0 == normalized }
+        guard ignoredBundleIDs.count != before else { return }
+        defaults.set(ignoredBundleIDs, forKey: Self.ignoredBundleIDsKey)
     }
 
     func setLimit(_ value: Int) {
@@ -754,7 +793,7 @@ final class ClipboardManager: ObservableObject {
         let bundleID = source?.bundleIdentifier
         let appName = source?.localizedName
         guard let types = pasteboard.types,
-              !Self.shouldSkipBackgroundCapture(types: types, frontmostBundleID: bundleID),
+              !Self.shouldSkipBackgroundCapture(types: types, frontmostBundleID: bundleID, ignoredBundleIDs: ignoredBundleIDs),
               pasteboard.changeCount == count else { return nil }
         let capturedAt = Date.now
         // Copied files win over the icon/preview bitmaps that Finder places beside them.

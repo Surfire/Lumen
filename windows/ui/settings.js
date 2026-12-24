@@ -152,6 +152,9 @@
     clipboardClearBtn: document.getElementById("clipboard-clear-btn"),
     clipboardClearConfirmBtn: document.getElementById("clipboard-clear-confirm-btn"),
     clipboardClearCancelBtn: document.getElementById("clipboard-clear-cancel-btn"),
+    clipboardIgnoredAppInput: document.getElementById("clipboard-ignored-app-input"),
+    clipboardIgnoredAppAddBtn: document.getElementById("clipboard-ignored-app-add-btn"),
+    clipboardIgnoredAppsList: document.getElementById("clipboard-ignored-apps-list"),
     clipboardItemsSummary: document.getElementById("clipboard-items-summary"),
     clipboardItemsList: document.getElementById("clipboard-items-list"),
     bookmarksEnabledToggle: document.getElementById("bookmarks-enabled-toggle"),
@@ -413,6 +416,7 @@
     clipboard_enabled: false,
     clipboard_migration_pending: false,
     clipboard_limit: 200,
+    clipboard_ignored_apps: [],
     clipboard_items: [],
     selection_enabled: true,
     bookmarks_enabled: true,
@@ -1930,6 +1934,80 @@
     }
   }
 
+  function normalizeClipboardIgnoredApp(raw) {
+    const parts = String(raw || "").split(/[\\/]/);
+    const stem = (parts[parts.length - 1] || "").trim().toLowerCase();
+    return stem.replace(/\.exe$/i, "").trim();
+  }
+
+  function currentClipboardIgnoredApps() {
+    return Array.isArray(snapshot.clipboard_ignored_apps)
+      ? snapshot.clipboard_ignored_apps.map((app) => normalizeClipboardIgnoredApp(app)).filter(Boolean)
+      : [];
+  }
+
+  function commitClipboardIgnoredApps(nextApps) {
+    const deduped = [];
+    const seen = new Set();
+    for (const raw of nextApps) {
+      const norm = normalizeClipboardIgnoredApp(raw);
+      if (!norm || seen.has(norm)) continue;
+      seen.add(norm);
+      deduped.push(norm);
+    }
+    snapshot.clipboard_ignored_apps = deduped;
+    renderClipboardIgnoredApps();
+    postToHost({
+      type: "set_clipboard_ignored_apps",
+      apps: deduped,
+    });
+  }
+
+  function renderClipboardIgnoredApps() {
+    if (!dom.clipboardIgnoredAppsList) return;
+    dom.clipboardIgnoredAppsList.textContent = "";
+    const apps = currentClipboardIgnoredApps();
+    if (apps.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "empty-note";
+      empty.textContent = t("未添加忽略应用。", "No ignored applications.");
+      dom.clipboardIgnoredAppsList.appendChild(empty);
+      return;
+    }
+    for (const app of apps) {
+      const row = document.createElement("div");
+      row.className = "list-item";
+
+      const meta = document.createElement("div");
+      meta.className = "list-item-main";
+      const name = document.createElement("div");
+      name.className = "list-item-title";
+      name.textContent = app;
+      meta.appendChild(name);
+
+      const removeBtn = document.createElement("button");
+      removeBtn.type = "button";
+      removeBtn.className = "btn btn-secondary";
+      removeBtn.textContent = t("移除", "Remove");
+      removeBtn.dataset.ignoredApp = app;
+      removeBtn.addEventListener("click", () => {
+        commitClipboardIgnoredApps(currentClipboardIgnoredApps().filter((entry) => entry !== app));
+      });
+
+      row.appendChild(meta);
+      row.appendChild(removeBtn);
+      dom.clipboardIgnoredAppsList.appendChild(row);
+    }
+  }
+
+  function addClipboardIgnoredAppFromInput() {
+    if (!dom.clipboardIgnoredAppInput) return;
+    const norm = normalizeClipboardIgnoredApp(dom.clipboardIgnoredAppInput.value);
+    if (!norm) return;
+    dom.clipboardIgnoredAppInput.value = "";
+    commitClipboardIgnoredApps([...currentClipboardIgnoredApps(), norm]);
+  }
+
   function renderGeneralTab() {
     dom.launchAtLoginToggle.checked = Boolean(snapshot.launch_at_login);
     renderHotkeySection();
@@ -1979,6 +2057,8 @@
       dom.clipboardLimitRange.value = String(limit);
       dom.clipboardLimitInput.value = String(limit);
     }
+
+    renderClipboardIgnoredApps();
 
     const clipItems = Array.isArray(snapshot.clipboard_items) ? snapshot.clipboard_items : [];
     if (!confirmClearClipboard) refreshCleanupCount();
@@ -4856,6 +4936,21 @@
           type: "set_clip_delete_confirmation",
           enabled: dom.clipDeleteConfirm.checked,
         });
+      });
+    }
+
+    if (dom.clipboardIgnoredAppAddBtn) {
+      dom.clipboardIgnoredAppAddBtn.addEventListener("click", () => {
+        addClipboardIgnoredAppFromInput();
+      });
+    }
+
+    if (dom.clipboardIgnoredAppInput) {
+      dom.clipboardIgnoredAppInput.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          addClipboardIgnoredAppFromInput();
+        }
       });
     }
     if (dom.clipAge) dom.clipAge.addEventListener("change", refreshCleanupCount);

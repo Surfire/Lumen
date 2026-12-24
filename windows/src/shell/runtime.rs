@@ -2586,18 +2586,25 @@ impl ShellRuntime {
         let Some(seq) = self.clipboard_coalescer.borrow_mut().take_ready(seq) else {
             return;
         };
-        let Ok((clipboard_enabled, selection_enabled)) = self.core.try_borrow().map(|core| {
-            (
-                core.settings().clipboard_enabled,
-                core.settings().selection_enabled,
-            )
-        }) else {
+        let Ok((clipboard_enabled, selection_enabled, clipboard_ignored_apps)) =
+            self.core.try_borrow().map(|core| {
+                (
+                    core.settings().clipboard_enabled,
+                    core.settings().selection_enabled,
+                    core.settings().clipboard_ignored_apps.clone(),
+                )
+            })
+        else {
             return;
         };
         if !clipboard_enabled && !selection_enabled {
             return;
         }
-        let capture = capture_clipboard_for_background_update(clipboard_enabled, selection_enabled);
+        let capture = capture_clipboard_for_background_update(
+            clipboard_enabled,
+            selection_enabled,
+            &clipboard_ignored_apps,
+        );
         let source_app = if capture.payload.is_some() {
             foreground_app_name()
         } else {

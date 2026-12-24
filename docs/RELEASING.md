@@ -53,9 +53,11 @@ Lumen 支持 **macOS（Path B 社区签名 / Path A Developer ID 公证）** 与
   git tag -a v<X.Y.Z> <main_sha> -m "Lumen v<X.Y.Z> (build <N>)"
   git push origin v<X.Y.Z>
   ```
+- [ ] 手动补发时，选择发布标签作为工作流运行来源。两端构建提交必须与工作流的 `GITHUB_SHA` 一致，才能生成对应的构建来源证明。无签名演练仍跳过发布和证明。
 - [ ] 监控 `Release` 工作流直至 `build-macos`、`build-windows`、`publish` 与 `Surfire/homebrew-tap` 自动同步全部成功。
 
 ### 阶段 5：发版后收尾与线上全链路复核（GA 正式版必做）
+- [ ] 按 [SECURITY.md](../SECURITY.md#verifying-release-provenance) 验证双端产物和 `SHA256SUMS.txt` 的来源证明，保留发布说明中的验证命令。
 - [ ] 用完整双语 Release Notes 更新 GitHub Release 正文（确保附件文件名与实际一致）。
 - [ ] **推送同步线上 GitHub Wiki**：
   ```sh

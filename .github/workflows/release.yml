@@ -35,6 +35,7 @@ jobs:
   build-macos:
     runs-on: macos-15
     outputs:
+      source_sha: ${{ steps.source.outputs.commit }}
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
@@ -42,6 +43,7 @@ jobs:
       has_homebrew_tap_token: ${{ steps.meta.outputs.has_homebrew_tap_token }}
     steps:
       - name: Checkout repository
+        id: source
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref }}
@@ -212,8 +214,11 @@ jobs:
 
   build-windows:
     runs-on: windows-latest
+    outputs:
+      source_sha: ${{ steps.source.outputs.commit }}
     steps:
       - name: Checkout repository
+        id: source
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref }}
@@ -432,16 +437,30 @@ jobs:
     if: ${{ github.event_name != 'workflow_dispatch' || !inputs.allow_unsigned_update_feed }}
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     runs-on: ubuntu-latest
     needs: [build-macos, build-windows]
     concurrency:
       group: release-publish
       cancel-in-progress: false
     steps:
+      # GitHub signs the triggering workflow SHA, which can differ from
+      # inputs.tag on a manual run. Never attest artifacts from another tree.
+      - name: Verify release source commits
+        env:
+          MAC_SHA: ${{ needs.build-macos.outputs.source_sha }}
+          WIN_SHA: ${{ needs.build-windows.outputs.source_sha }}
+        run: |
+          if [ "$MAC_SHA" != "$GITHUB_SHA" ] || [ "$WIN_SHA" != "$GITHUB_SHA" ]; then
+            echo "::error::Both builds must match the workflow commit. Dispatch from the release tag."
+            exit 1
+          fi
+
       - name: Checkout publisher scripts
         uses: actions/checkout@v4
         with:
-          ref: ${{ needs.build-macos.outputs.tag }}
+          ref: ${{ github.sha }}
           path: repo
           fetch-depth: 1
 
@@ -517,6 +536,11 @@ jobs:
             --version "$VERSION" \
             --assets-dir release-assets
 
+      - name: Generate build provenance attestations
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: release-assets/*
+
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -546,6 +570,15 @@ jobs:
           BODY
             fi
             printf '\n#### Windows\n- **Requirements**: Windows 11 / 10 (`x64`) with Microsoft Edge WebView2 Runtime\n- **Installer**: `Lumen-%s-win64-setup.exe` (per-user install, no UAC required)\n- **Portable**: `Lumen-%s-win64-portable.zip`\n- **Update feed**: `lumen-update-windows.json`\n' "$VERSION" "$VERSION"
+            cat <<'VERIFY'
+
+          #### Verification
+          Use the [GitHub CLI](https://cli.github.com/) to verify any release asset. Replace the example filename with your download.
+
+          ```sh
+          VERIFY
+            printf 'gh attestation verify Lumen-macos-universal.zip --repo Surfire/Lumen --signer-workflow Surfire/Lumen/.github/workflows/release.yml --source-digest %s\n' "$GITHUB_SHA"
+            printf '```\n'
           } > /tmp/release-body.md
 
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then

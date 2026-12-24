@@ -32,7 +32,7 @@ PACKAGE_SCRIPT = REPO_ROOT / "scripts/package-release.sh"
 # the workflow default, while an explicit job policy replaces it entirely.
 JOB_WRITES = {
     ("pages.yml", "deploy"): {"pages", "id-token"},
-    ("release.yml", "publish"): {"contents"},
+    ("release.yml", "publish"): {"contents", "id-token", "attestations"},
 }
 
 
@@ -276,6 +276,34 @@ class ReleasePublishGateTests(unittest.TestCase):
             1,
         )
         self.assertTrue(any("continue-on-error" in e for e in READINESS.check_update_signing_contract(workflow_text=bad_order)))
+
+    def test_provenance_covers_verified_assets_and_same_source_builds_only(self) -> None:
+        jobs = yaml.safe_load(self.workflow)["jobs"]
+        for name in ("build-macos", "build-windows"):
+            job = jobs[name]
+            self.assertEqual(job["outputs"]["source_sha"], "${{ steps.source.outputs.commit }}")
+            checkout = next(s for s in job["steps"] if s.get("id") == "source")
+            self.assertTrue(checkout["uses"].startswith("actions/checkout@"))
+
+        steps = jobs["publish"]["steps"]
+        names = [step["name"] for step in steps]
+        verify = names.index("Verify signed release manifests before publishing")
+        attest = names.index("Generate build provenance attestations")
+        self.assertLess(verify, attest)
+        self.assertLess(attest, names.index("Publish GitHub Release"))
+        self.assertRegex(steps[attest]["uses"], r"^actions/attest@[0-9a-f]{40}$")
+        self.assertEqual(steps[attest]["with"], {"subject-path": "release-assets/*"})
+
+        guard = names.index("Verify release source commits")
+        self.assertLess(guard, names.index("Sign update manifests (ECDSA P-256)"))
+        for i in (guard, attest):
+            self.assertNotIn("if", steps[i])
+            self.assertNotIn("continue-on-error", steps[i])
+        for mac, win, valid in (("a", "a", True), ("b", "a", False), ("a", "b", False)):
+            with self.subTest(mac=mac, win=win):
+                env = dict(GITHUB_SHA="a", MAC_SHA=mac, WIN_SHA=win)
+                proc = subprocess.run(["bash", "-eu", "-c", steps[guard]["run"]], env=env, capture_output=True)
+                self.assertEqual(proc.returncode, 0 if valid else 1)
 
     def test_dry_run_isolation_with_and_without_secrets(self) -> None:
         meta_script = _extract_step_run(self.workflow, "Prepare release notes and signing mode")

@@ -160,6 +160,7 @@ final class Launcher: ObservableObject {
     @Published private(set) var activeContext: CapturedContext? = nil
     @Published private(set) var selectedFilePaths: [String] = []
     private var imageProjector: URL?
+    private var imageProjectorIsCustom = false
     @Published private(set) var isImageSearch = false
     @Published private(set) var hits: [SearchHit] = []
     @Published private(set) var visibleResults: [LauncherResult] = []
@@ -825,6 +826,7 @@ final class Launcher: ObservableObject {
             onFileIndexingDisabled?()
             if isImageSearch {
                 imageProjector = nil
+                imageProjectorIsCustom = false
                 set(\.isImageSearch, to: false)
             }
             scanGeneration &+= 1
@@ -1133,8 +1135,9 @@ final class Launcher: ObservableObject {
         guard !normalized.isEmpty, scopedDirectories.last != normalized else { return }
         if isImageSearch {
             imageProjector = nil
+            imageProjectorIsCustom = false
             set(\.isImageSearch, to: false)
-            engine.closeImages()
+            engine.discardQueuedImages()
         }
         scopedDirectories.append(normalized)
         set(\.query, to: "")
@@ -1189,8 +1192,9 @@ final class Launcher: ObservableObject {
         let leavingImages = isImageSearch
         if leavingImages {
             imageProjector = nil
+            imageProjectorIsCustom = false
             set(\.isImageSearch, to: false)
-            engine.closeImages()
+            engine.discardQueuedImages()
         }
         let nextAlias = activeScopedDirectory == nil ? shortcuts.resolveFolderAliasQuery(text)?.shortcut : nil
         let aliasChanged = nextAlias != activeAliasFolder
@@ -1220,11 +1224,62 @@ final class Launcher: ObservableObject {
             || executableMatches.first(where: { $0.action.id == action.id })?.primary == true
     }
 
-    func setImageQuery(_ text: String, projector: URL, preserveDirectoryScope: Bool = false) {
+    func warmImageSearch(projector: URL, customProjector: Bool = false) {
+        guard !closed, fileIndexingEnabled, canSearch, !scopePending else { return }
+        engine.warmImages(projector: projector, customProjector: customProjector)
+    }
+
+    func applyImageOrSearchCommand(
+        _ command: LumenCommandResolution,
+        rawText: String,
+        previousCommand: LumenCommandResolution,
+        imageSearch: LauncherImageSearch,
+        preserveDirectoryScope: Bool
+    ) {
+        if case .image(let term) = command {
+            imageSearch.ensureStatus()
+            if let projector = imageSearch.readyProjector {
+                setImageQuery(
+                    term,
+                    projector: projector,
+                    customProjector: imageSearch.customProjector,
+                    preserveDirectoryScope: preserveDirectoryScope
+                )
+            } else if hasQuery {
+                clear(preserveDirectoryScope: preserveDirectoryScope)
+            }
+        } else if case .missingArgument(let id) = command, id == "img" {
+            imageSearch.ensureStatus()
+            if previousCommand == .search || isImageSearch {
+                clear(preserveDirectoryScope: preserveDirectoryScope)
+            }
+            if let projector = imageSearch.readyProjector {
+                warmImageSearch(projector: projector, customProjector: imageSearch.customProjector)
+            }
+        } else if command == .search {
+            setQuery(rawText)
+        } else if previousCommand == .search || isImageSearch {
+            clear(preserveDirectoryScope: preserveDirectoryScope)
+        }
+    }
+
+    func setImageQuery(
+        _ text: String,
+        projector: URL,
+        customProjector: Bool = false,
+        preserveDirectoryScope: Bool = false
+    ) {
         guard !closed else { return }
-        guard text != query || projector != imageProjector || (!preserveDirectoryScope && !scopedDirectories.isEmpty) || activeAliasFolder != nil else { return }
-        if projector != imageProjector { engine.closeImages() }
+        guard text != query
+            || projector != imageProjector
+            || customProjector != imageProjectorIsCustom
+            || (!preserveDirectoryScope && !scopedDirectories.isEmpty)
+            || activeAliasFolder != nil else { return }
+        if let previous = imageProjector, previous != projector || imageProjectorIsCustom != customProjector {
+            engine.closeImages()
+        }
         imageProjector = projector
+        imageProjectorIsCustom = customProjector
         if !preserveDirectoryScope {
             scopedDirectories = []
         }
@@ -1237,6 +1292,9 @@ final class Launcher: ObservableObject {
         executableMatches = []
         set(\.calculation, to: nil)
         cancelDictionaryLookup(clearResult: true)
+        if !engine.isImageSearchWarm(projector: projector, customProjector: customProjector) {
+            warmImageSearch(projector: projector, customProjector: customProjector)
+        }
         scheduleSearch(clearRows: true)
     }
 
@@ -1276,8 +1334,9 @@ final class Launcher: ObservableObject {
     func clear(preserveDirectoryScope: Bool = false) {
         if isImageSearch {
             imageProjector = nil
+            imageProjectorIsCustom = false
             set(\.isImageSearch, to: false)
-            engine.closeImages()
+            engine.discardQueuedImages()
         }
         if !preserveDirectoryScope {
             scopedDirectories = []
@@ -1504,11 +1563,19 @@ final class Launcher: ObservableObject {
         }
     }
 
+    static func imageSearchDebounceMilliseconds(isWarm: Bool) -> Int {
+        isWarm ? 45 : 110
+    }
+
     private func searchImages(_ query: String, projector: URL, revision: UInt64) {
+        let customProjector = imageProjectorIsCustom
+        let delayMs = Self.imageSearchDebounceMilliseconds(
+            isWarm: engine.isImageSearchWarm(projector: projector, customProjector: customProjector)
+        )
         textDebounce = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(170))
+            try? await Task.sleep(for: .milliseconds(delayMs))
             guard !Task.isCancelled, let self, !self.closed, self.revision == revision else { return }
-            self.engine.searchImages(query, projector: projector) { [weak self] response in
+            self.engine.searchImages(query, projector: projector, customProjector: customProjector) { [weak self] response in
                 guard let self, self.revision == revision, self.isImageSearch, !self.closed else { return }
                 switch response {
                 case .failure:
@@ -1742,6 +1809,12 @@ final class Launcher: ObservableObject {
         return shape.han >= 1 || (shape.words >= 1 && shape.length >= 3)
     }
 
+    private var hasCustomImageProjector: Bool {
+        guard let customPath = defaults?.string(forKey: "launcher.imageProjector.v1"),
+              !customPath.isEmpty else { return false }
+        return SearchHit.existsOnDisk(at: customPath, kind: "file", permitsDatalessLeaf: false)
+    }
+
     private var installedImageProjector: URL? {
         if let customPath = defaults?.string(forKey: "launcher.imageProjector.v1"),
            !customPath.isEmpty,
@@ -1821,7 +1894,7 @@ final class Launcher: ObservableObject {
     private func cancelRelatedExcerpts() {
         semanticDebounce?.cancel()
         semanticDebounce = nil
-        engine.discardQueuedSemantic()
+        engine.discardQueuedSemantic(preservingImages: isImageSearch)
         if !isImageSearch { engine.discardQueuedImages() }
         set(\.semanticBusy, to: false)
         relatedRevision = nil
@@ -1855,7 +1928,13 @@ final class Launcher: ObservableObject {
                 relatedRevision = revision
                 relatedSearchInFlightKind = kind
                 set(\.semanticBusy, to: true)
-                engine.searchImages(query, projector: projector, limit: 3, complete: complete)
+                engine.searchImages(
+                    query,
+                    projector: projector,
+                    limit: 3,
+                    customProjector: hasCustomImageProjector,
+                    complete: complete
+                )
             } else {
                 relatedRevision = revision
                 relatedSearchInFlightKind = kind
@@ -2072,7 +2151,7 @@ final class Launcher: ObservableObject {
             if relatedSearchInFlightKind != .imageOnly {
                 semanticDebounce?.cancel()
                 semanticDebounce = nil
-                engine.discardQueuedSemantic()
+                engine.discardQueuedSemantic(preservingImages: isImageSearch)
                 relatedRevision = nil
                 relatedSearchInFlightKind = nil
                 clearSemanticBusyAndRefresh()
@@ -3009,7 +3088,13 @@ final class Launcher: ObservableObject {
                 case .imageOnly:
                     if self.textEmbeddingBackend.mode == .localOpenAI {
                         if let projector = self.installedImageProjector {
-                            self.engine.searchImages(term, projector: projector, limit: 3, complete: replyHandler)
+                            self.engine.searchImages(
+                                term,
+                                projector: projector,
+                                limit: 3,
+                                customProjector: self.hasCustomImageProjector,
+                                complete: replyHandler
+                            )
                         }
                     } else {
                         self.engine.searchSemanticImages(term, complete: replyHandler)

@@ -1472,18 +1472,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             if commands.isClipboardCommand { clipboard.loadHistory() }
             commands.updateClipboard(clipboard.items, resetSelection: true)
         }
-        if case .image(let term) = next {
-            imageSearch.ensureStatus()
-            if let projector = imageSearch.readyProjector {
-                model.setImageQuery(term, projector: projector, preserveDirectoryScope: routed.preservesDirectoryScope)
-            } else if model.hasQuery {
-                model.clear(preserveDirectoryScope: routed.preservesDirectoryScope)
-            }
-        } else if next == .search {
-            model.setQuery(text)
-        } else if previousCommand == .search || model.isImageSearch {
-            model.clear(preserveDirectoryScope: routed.preservesDirectoryScope)
-        }
+        model.applyImageOrSearchCommand(
+            next,
+            rawText: text,
+            previousCommand: previousCommand,
+            imageSearch: imageSearch,
+            preserveDirectoryScope: routed.preservesDirectoryScope
+        )
         if panelState != previousState || priorRaw != text || previousCommand != next {
             updateSearchPresentation()
         }

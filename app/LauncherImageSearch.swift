@@ -90,6 +90,9 @@ final class LauncherImageSearch: ObservableObject {
         let installed = GemmaAssetManager.installedProjector(home: home)
         guard installed != projector else { return }
         if projector != nil { engine.closeImages() }
+        if projector != nil || engine.hasSemanticLane {
+            engine.closeSemantic()
+        }
         projector = installed
         clearFailure()
     }
@@ -123,6 +126,9 @@ final class LauncherImageSearch: ObservableObject {
     func setFolder(_ url: URL?) {
         guard !loading, !building, engine.hasDatabase else { return }
         engine.closeImages()
+        if !customProjector && engine.hasSemanticLane {
+            engine.closeSemantic()
+        }
         loading = true
         clearFailure()
         let command = url.map { ["image-scope", "--", IndexScope.folderPath($0)] } ?? ["image-scope", "--clear"]
@@ -236,6 +242,9 @@ final class LauncherImageSearch: ObservableObject {
 
     func handleProjectorUninstalled() {
         engine.closeImages()
+        if engine.hasSemanticLane {
+            engine.closeSemantic()
+        }
         if !customProjector {
             adoptInstalledProjector()
             return

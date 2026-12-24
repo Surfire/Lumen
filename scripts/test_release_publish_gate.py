@@ -592,6 +592,35 @@ class ReleasePublishGateTests(unittest.TestCase):
         )
         self.assertEqual(excl_proc.returncode, 2)
 
+    def test_windows_packager_resolves_launcher_build_and_assets_gate_checks_build(self) -> None:
+        ps_src = (REPO_ROOT / "scripts/build-win-installer.ps1").read_text(encoding="utf-8")
+        state_src = (REPO_ROOT / "windows/src/shell/state.rs").read_text(encoding="utf-8")
+        self.assertNotIn("rev-list --count", ps_src)
+        pattern_match = re.search(r"if \(\$state -match '([^']+)'\)", ps_src)
+        self.assertIsNotNone(pattern_match, "Resolve-BuildNumber must parse LUMEN_BUILD_NUMBER from state.rs")
+        build_match = re.search(pattern_match.group(1), state_src)
+        self.assertIsNotNone(build_match, "Resolve-BuildNumber regex did not match windows/src/shell/state.rs")
+        expected_build = build_match.group(1)
+        mac_build_match = re.search(
+            r"<key>CFBundleVersion</key><string>(\d+)</string>",
+            (REPO_ROOT / "scripts/build-app.sh").read_text(encoding="utf-8"),
+        )
+        self.assertIsNotNone(mac_build_match)
+        self.assertEqual(expected_build, mac_build_match.group(1))
+
+        # Verify check_release_assets_dir enforces expected_build when provided.
+        version = "0.15.0-rc.1"
+        assets_dir = self._make_signed_assets("case-build-check", mac_version=version, win_version=version)
+        actual_build = json.loads((assets_dir / "lumen-update.json").read_text(encoding="utf-8"))["build"]
+        self.assertEqual(
+            READINESS.check_release_assets_dir(assets_dir, version, pubkey_pem=self.good_pub, expected_build=actual_build),
+            [],
+        )
+        mismatches = READINESS.check_release_assets_dir(
+            assets_dir, version, pubkey_pem=self.good_pub, expected_build="9999"
+        )
+        self.assertTrue(any("manifest build" in err for err in mismatches), mismatches)
+
 
 @unittest.skipIf(yaml is None, "PyYAML not installed")
 class WorkflowPermissionTests(unittest.TestCase):

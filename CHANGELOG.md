@@ -1,5 +1,22 @@
 # 更新记录
 
+## 0.15.0-rc.1（build 91）
+
+> Pre-release 候选版本：本地 AI 搜图毫秒级响应重构、单汉字视觉检索与增量断点续建、Windows Agent 交互补齐、Arke / 混合 HiDPI / QuickLook 异步增强、NTFS MFT 并发对账与硬链接/USN 修复、Linux 共享核心 Phase 0 与 SLSA 发布来源证明。Windows 提权真卷 MFT 基准与 Arke 实机验收留待 GA 前补齐。
+
+- **本地 AI 搜图毫秒级响应与单汉字语义优化（#141、#149，macOS / Windows / 核心层）**：
+  - **纯文本塔收口与内存直降 555 MB**：实证 EmbeddingGemma 2 纯文本塔（310 MB）与带 `--mmproj`（865 MB）编码查询向量逐比特一致（余弦相似度 `1.0000000`）。macOS 显式 `img <关键词>` 收口至共享 `semanticLane`（120–300s 自适应保活），不再额外拉起 865 MB 视觉进程；移除关闭面板/切换搜索/切目录时对搜图会话的误杀。
+  - **消除冷启动与按键热路径扫描**：Rust 兼容路径与 Windows `image_search_ready()` 统一改用 O(1) `has_vectors()` 替代全表 `count_images()`；将冷启动 4 次双语推理自检（`worker.probe()`）收敛至 `model-status --verify`；新增 `mode: "warm"` 在输入 `img ` / `图 ` 时异步预热模型与图片向量缓存，macOS 防抖改为热态 `45 ms` / 冷态 `110 ms`。本机 29,602 张真实图库实测：`img ` 预热后 `15.4 ms`、连续改词 `6.1–7.7 ms`、重开 `13.2–52.1 ms`、纯冷启 `588.9 ms`。
+  - **单汉字检索与增量续建**：显式搜图输入单汉字（如 `img 鹿`）自动补充视觉上下文；图片修改后自动重排向量；macOS 后台图片索引支持在文本嵌入批次间断点续建。
+- **Windows Agent 交互体验补齐（#133、#149，Windows）**：
+  - 支持原生拖入本地文件、`@` 异步检索已索引附件、会话重命名、回到底部按钮、中文 IME 组合态保护与 8 语本地化；切换会话按会话独立保留内存草稿与附件，新建会话保留默认工作目录，允许安全的本地符号链接附件并保持云占位符零水合与发送前实时校验。
+- **Windows Arke 适配、混合 HiDPI 与 QuickLook 防旧预览（#143、#149，Windows）**：
+  - 支持在 Arke 已注册且运行时作为「在文件夹中显示」与文件对话框快速切换候选目录（`WM_COPYDATA` 超时收紧至 `100 ms`），不可用时无感回退原生资源管理器；改进多屏混合 DPI 面板锚点定位；QuickLook 关联目标窗口/标签页句柄，切换 Explorer 标签自动丢弃过期结果。
+- **Windows NTFS MFT 并发对账、硬链接与 USN 交接加固（#142、#149，Windows & 核心层）**：
+  - 修复 NTFS 首建遗漏跨目录硬链接与启动期变更通知丢失对账；恢复多线程并发 MFT 目录对账与祖先权限缓存，移除无关目录/ADS 流触发的全卷回退，并将 `Ready` 前启动重试限制为有界 2 次以防高盘写入死循环；设置页展示实际回退原因与峰值内存。
+- **Linux 共享核心 Phase 0、插件协议原型与发布供应链加固（#122、#125、#126、#144、#145、#146、#149）**：
+  - 新增 Linux `x86_64` 共享核心与 CLI CI 构建测试；新增插件命令协议 RFC（`docs/plan/PLUGIN_PROTOCOL.md`）与可信单次 Rust MCP 示例；工作流按任务收紧最小权限、发布资产新增 GitHub SLSA 构建来源证明、新增可选 `.githooks/pre-commit`（复用工作区 `CARGO_TARGET_DIR`），并修正 Windows 打包清单默认构建号直接读取 `LUMEN_BUILD_NUMBER`（避免回退至 Git 提交数）。
+
 ## 0.14.2（build 90）
 
 - **搜索结果右键一键填入当前「打开 / 另存为」文件对话框（macOS & Windows）**：

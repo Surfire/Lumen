@@ -71,7 +71,7 @@ jobs:
 
       - name: Verify shell scripts, Python checks, and release readiness
         run: |
-          for f in scripts/build-app.sh scripts/build-swift-core.sh scripts/package-release.sh scripts/run-swift-properties.sh scripts/sync-wiki.sh; do
+          for f in .githooks/pre-commit scripts/*.sh; do
             sh -n "$f"
           done
           python3 -B -m py_compile scripts/*.py

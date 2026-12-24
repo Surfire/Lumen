@@ -2984,8 +2984,11 @@ mod engine {
             let stop = WatchStop::new();
             let sink_slot = Arc::new(Mutex::new(None::<Arc<Sink>>));
             let slot = sink_slot.clone();
-            let missing = root.join("lost-during-handoff.txt");
-            let on_commit = missing.clone();
+            // TEMP can use an 8.3 alias or different case. Mutate via that
+            // path, but assert the exact spelling of the indexed root.
+            let name = "lost-during-handoff.txt";
+            let on_commit = root.join(name);
+            let missing = coverage.scope.roots[0].join(name);
             let initial = WindowsInitialIndexPolicy {
                 on_telemetry: Some(Arc::new(move |_| {
                     if !on_commit.exists() {

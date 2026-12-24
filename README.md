@@ -49,9 +49,14 @@
   <a href="#also-from-surfire">Also from Surfire</a>
 </p>
 
-> Spotlight stalls on fresh files and ignores pinyin initials or local document bodies. Raycast locks AI behind monthly subscriptions. Everything is Windows-only with no document preview or offline RAG.
->
-> **Lumen puts them into one native Rust launcher** (`v0.14.2` · `6.37 MB` installer on Windows, MIT `$0`, zero telemetry). Already on Raycast or Alfred? Keep them on `⌘Space` for SaaS extensions and bind Lumen to `⌥Space`—or single-tap `Win` / double-tap modifier keys.
+## v0.15.0 · build 91
+
+- **Find a photo.** With local image search enabled, try `img 鹿`. The model reads the single Chinese character as “a photo of a deer.” Edited images return to the indexing queue. On Mac, image indexing resumes between batches of text indexing.
+- **Find files on Windows.** The initial NTFS scan picks up hard-link names within your indexed folders. If startup notifications are lost, Lumen checks the index before reporting it ready. The panel also remembers its position on each display.
+- **Switch to an Arke folder.** Enable folder handling in Arke and keep a main window open. Summon Lumen from Save As and choose the active pane’s local folder. Your filename stays intact.
+- **Attach a file in Windows Agent.** Drop a local file or type `@report` to pick one from the index. Each chat keeps its own draft and attachments in memory. Save important drafts elsewhere before closing the window.
+
+[Changelog](CHANGELOG.md) · [Verify a download’s build provenance](SECURITY.md#verifying-release-provenance)
 
 ---
 
@@ -101,8 +106,8 @@ Or install manually (verified against `SHA256SUMS.txt` on every release):
 
 ### Windows (`Windows 10 / 11 x64` · Edge WebView2 Runtime)
 
-- **Zero-UAC Per-User Installer (`6.37 MB`)**: `Lumen-<version>-win64-setup.exe` — installs with **zero admin / UAC prompt**, includes ECDSA P-256 verified auto-updates, optional **single-key `Win` / `RWin` wake** (clean tap suppresses Start Menu while preserving `Win+E/D/L/V/Shift+S/Tab`), and toggleable **File Explorer `Space` QuickLook**.
-- **Portable Archive (`6.67 MB`)**: `Lumen-<version>-win64-portable.zip` — unzip anywhere; `portable.flag` keeps index, settings, and models inside local `data/` with zero registry writes.
+- **Zero-UAC Per-User Installer**: `Lumen-<version>-win64-setup.exe` — installs with **zero admin / UAC prompt**, includes ECDSA P-256 verified auto-updates, optional **single-key `Win` / `RWin` wake** (clean tap suppresses Start Menu while preserving `Win+E/D/L/V/Shift+S/Tab`), and toggleable **File Explorer `Space` QuickLook**.
+- **Portable Archive**: `Lumen-<version>-win64-portable.zip` — unzip anywhere; `portable.flag` keeps index, settings, and models inside local `data/` with zero registry writes.
 
 <details>
 <summary>First-run 60-second setup &amp; core shortcuts</summary>
@@ -111,10 +116,11 @@ Or install manually (verified against `SHA256SUMS.txt` on every release):
 | :--- | :--- |
 | `Q4 plan pdf`, `nf`, `docment`, `report s:>10mb m:week` | Multi-keyword, camelCase initials, 1-char typo tolerance, `0.13–0.29 ms` live index patches, and sub-millisecond `s:` / `m:` / `kind:` / `ext:` filters |
 | `⌘Y` / `Ctrl+Y` or `Space` | Inline preview or auto-scaled floating viewer (Markdown, Word/RTF, multi-sheet Excel, code, and PDFs with amber-highlighted match pages; also works on `Space` in Windows Explorer) |
-| Summon inside Open / Save dialog | **Quick Switch** pins active Finder / Explorer paths or fuzzy-jumps without wiping your Save filename |
+| Summon inside Open / Save dialog | **Quick Switch** lists Finder, Explorer and configured Arke folders while keeping your Save As filename |
 | `ai summarize these files` (`qa` compatible) | Fast inline Q&amp;A with clickable `[1] P.12` PDF page jumps; `⌘↵` / file edits promote to the persistent AI workspace with approval diffs |
 | Multi-select hits (`⇧↓` / `Ctrl+Click`) → `⇧⌘A` / `Ctrl+Shift+A` | Attach local files straight to the AI Assistant as `@filename` context |
 | Select text anywhere → `tr` → `⌘↵` / `Ctrl+↵` | Streaming translation with in-place replacement (also works with empty-bar `⌘1`–`⌘4` quick actions) |
+| `@report` in Windows Agent | Use `↑` / `↓` to choose an attachment and `Tab` or `Enter` to add it. Press `Enter` again once the list closes to send |
 | `ribao` / `sig` / `win 21` / `cb` / `img sailboat` | Permanent Snippets (`{{date}}`, `{{clipboard}}`), orientation-aware window tiling, private clipboard history, and offline image search |
 
 </details>
@@ -122,6 +128,8 @@ Or install manually (verified against `SHA256SUMS.txt` on every release):
 ---
 
 ## Verified Benchmarks
+
+These figures come from the versions and test environments linked below. Timings vary with hardware, indexing scope and system load.
 
 <div align="center">
 <picture>

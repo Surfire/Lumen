@@ -30,6 +30,14 @@ Stop navigating nested folders or dragging directories into tiny Open/Save dialo
    - Press **`↩`** on a pinned open folder to jump there immediately; or
    - Type any folder or file name to fuzzy-search your entire disk and press **`↩`**.
 
+When a dialog is in the background, ordinary Enter still opens or reveals the file according to your default action. To fill that dialog, right-click the result, check the app name and choose the fill action.
+
+### Use Arke on Windows
+
+Enable folder handling in Arke and keep at least one main window open. **Show in Folder** asks Arke to open the parent folder and select the result. In Open or Save dialogs, Quick Switch also lists the local folder in the active pane of the active Arke tab. Folders inside archives, network shares, mapped network drives and online-only folders are excluded.
+
+If Arke closes or times out, Lumen uses native Windows navigation and keeps Explorer folders available. Two windows may open if Arke accepts the request but replies too late.
+
 ### Built-In Safety Guarantees
 - **Save-As filename preserved**: In Save dialogs, Lumen switches **only the directory**, keeps your typed filename intact, and never clicks Save for you.
 - **Open dialogs select the target file**: Picking a specific file inside an Open dialog navigates straight to its folder and selects it.

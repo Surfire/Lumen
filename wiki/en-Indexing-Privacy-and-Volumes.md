@@ -45,7 +45,12 @@ Need to find files received in chat apps or artifacts created by AI coding tools
 Managed separately under **Settings → Index → External & Network Volumes**:
 - **USB & External Drives**: Opt-in manual filename indexing, 1-click refresh, or **Forget Volume**.
 - **Network Shares (SMB / NFS / AFP / WebDAV)**: Never auto-scanned by default; manual filename-only indexing when requested, and **zero stored network credentials**.
-- **Windows Auto Zero-UAC NTFS MFT Acceleration (Enabled by Default in v0.9.0)**: Automatically probes fixed NTFS volumes via `FSCTL_ENUM_USN_DATA` **without triggering a UAC elevation prompt**, silently falling back to multi-threaded `FindFirstFileExW` (paired with `x86_64` AVX2 SIMD) when unprivileged.
+
+### NTFS scans on Windows
+
+On the first scan, Lumen tries to read the master file table (MFT) on fixed NTFS volumes. A file with several hard links can be found under each name inside the indexed folders. If file notifications are lost at startup, Lumen checks the index before reporting it ready.
+
+Open **Settings → Index** to check the scan method by volume. If access is denied or the file table is incomplete, Lumen falls back to a standard scan without requesting elevation. The page shows the reason. When available, **process peak** measures the process’s peak working set over its lifetime.
 
 ---
 

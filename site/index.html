@@ -159,12 +159,12 @@
       <div class="container">
         <div class="hero-copy">
           <div class="hero-badges">
-            <span class="meta-pill" data-i18n="heroBadge">v0.14.2 · macOS 14+ Universal &amp; Windows 10/11 · MIT Open Source</span>
-            <a class="bench-rank-badge" id="bench-rank-slot" href="#benchmarks" hidden data-slot="launcher-benchmark-rank" data-i18n="benchRankBadge">Benchmarked #1 fastest Mac file launcher →</a>
+            <span class="meta-pill" data-i18n="heroBadge">v0.15.0 · macOS 14+ Universal &amp; Windows 10/11 · MIT Open Source</span>
+            <a class="bench-rank-badge" id="bench-rank-slot" href="#benchmarks" hidden data-slot="launcher-benchmark-rank" data-i18n="benchRankBadge">View Mac launcher benchmarks →</a>
           </div>
 
           <h1 class="hero-title" data-i18n="heroTitle">Zero-subscription whole-disk search, Open/Save Quick Switch &amp; offline AI.</h1>
-          <p class="hero-subtitle" data-i18n="heroSubtitle">Spotlight lags. Raycast paywalls AI. Everything skips macOS and previews. Lumen unifies them in native Rust—0.79 ms across 1.67M files, $0 forever.</p>
+          <p class="hero-subtitle" data-i18n="heroSubtitle">Search by name, pinyin or a description. Try img 鹿 for a photo of a deer, jump to an open folder from Save As, or ask the Agent about a local file.</p>
 
           <div class="hero-ctas">
             <a class="btn btn-primary" id="hero-primary-cta" href="https://github.com/Surfire/Lumen/releases/latest/download/Lumen-macos-universal.dmg">
@@ -174,7 +174,7 @@
               <span id="hero-primary-label" data-i18n="ctaMacPrimary">Download macOS Universal (.dmg)</span>
             </a>
             <a class="btn btn-secondary" id="hero-secondary-cta" href="#download">
-              <span id="hero-secondary-label" data-i18n="ctaWinSecondary">Windows Setup (6.37 MB) / Portable</span>
+              <span id="hero-secondary-label" data-i18n="ctaWinSecondary">Windows Setup / Portable</span>
             </a>
             <a class="btn btn-secondary" href="#download" data-i18n="ctaInstallGuide">Homebrew &amp; Gatekeeper Guide</a>
           </div>
@@ -351,7 +351,7 @@
             <div class="win-artifacts">
               <div class="artifact-row">
                 <div>
-                  <strong data-i18n="winSetupTitle">Zero-UAC Per-User Setup (6.37 MB)</strong>
+                  <strong data-i18n="winSetupTitle">Per-User Setup (No Admin Required)</strong>
                   <p data-i18n="winSetupDesc"><code>Lumen-&lt;version&gt;-win64-setup.exe</code> — installs with zero admin prompt and includes ECDSA P-256 verified auto-updates.</p>
                 </div>
                 <a class="btn btn-primary btn-sm" href="https://github.com/Surfire/Lumen/releases/latest" target="_blank" rel="noopener noreferrer" data-i18n="getLatestBtn">Releases ↗</a>
@@ -359,7 +359,7 @@
 
               <div class="artifact-row">
                 <div>
-                  <strong data-i18n="winPortableTitle">Portable Archive (6.67 MB)</strong>
+                  <strong data-i18n="winPortableTitle">Portable Archive</strong>
                   <p data-i18n="winPortableDesc"><code>Lumen-&lt;version&gt;-win64-portable.zip</code> — unzip anywhere; <code>portable.flag</code> stores index, settings, and models in local <code>data/</code> with zero registry writes.</p>
                 </div>
                 <a class="btn btn-secondary btn-sm" href="https://github.com/Surfire/Lumen/releases/latest" target="_blank" rel="noopener noreferrer" data-i18n="getZipBtn">ZIP ↗</a>
@@ -368,7 +368,7 @@
 
             <div class="win-highlights">
               <div class="gatekeeper-head" data-i18n="winHighlightsTitle">Built for Windows workflows</div>
-              <p data-i18n="winHighlightsBody">Optional single-key Win / RWin wake (clean tap suppresses Start Menu while keeping Win+E/D/L/V/Shift+S/Tab), toggleable File Explorer Space QuickLook, and Ctrl+Shift+Enter Run as Admin.</p>
+              <p data-i18n="winHighlightsBody">The panel remembers its position on each display. Press Space in Explorer to preview a file. Switch tabs or press Esc to cancel a pending preview.</p>
             </div>
           </article>
         </div>
@@ -411,7 +411,7 @@
       <div class="container">
         <div class="section-head">
           <h2 data-i18n="benchTitle">Verified benchmarks with strictly separated layers</h2>
-          <p data-i18n="benchLead">Following docs/BENCHMARK.md, cold CLI timing (lumen query vs. mdfind), persistent daemon IPC, and in-memory engine scans are never conflated.</p>
+          <p data-i18n="benchLead">Results reflect the linked test versions and hardware. Cold CLI, resident service and in-memory index timings measure different parts of a search.</p>
         </div>
 
         <div class="stats-strip">
@@ -511,13 +511,13 @@
           <article class="workflow-card">
             <span class="workflow-num">01</span>
             <h3 data-i18n="wf1Title">Whole-Disk Rust Search &amp; Previews</h3>
-            <p data-i18n="wf1Body">Fuses filenames, pinyin/initials, camelCase, typos, CJK bigrams, and semantic vectors via RRF. Preview Markdown, Word/RTF, multi-sheet Excel, code, and amber-highlighted PDFs via ⌘Y / Ctrl+Y or Space.</p>
+            <p data-i18n="wf1Body">Preview a result with ⌘Y or Ctrl+Y. With image search enabled, img 鹿 looks for a photo of a deer. Edited pictures return to the queue, and Mac indexing resumes between text batches.</p>
           </article>
 
           <article class="workflow-card">
             <span class="workflow-num">02</span>
             <h3 data-i18n="wf2Title">Quick Switch &amp; Tab Breadcrumbs</h3>
-            <p data-i18n="wf2Body">Pin active Finder/Explorer folders or jump across disk inside Open/Save panels without wiping your filename. Press Tab on any directory for space-safe drilling or ⌘K / Ctrl+K for AI tools, Terminal, and Admin launch.</p>
+            <p data-i18n="wf2Body">Press Tab to browse a folder. In Save As, jump to a Finder or Explorer folder and keep your filename. On Windows, enable folder handling in Arke and keep it open to include its active local folder.</p>
           </article>
 
           <article class="workflow-card">
@@ -534,8 +534,8 @@
 
           <article class="workflow-card">
             <span class="workflow-num">05</span>
-            <h3 data-i18n="wf5Title">Personal Agent 2.0, Parallel Runs &amp; LAN AI</h3>
-            <p data-i18n="wf5Body">Inline ai / qa answers cite clickable [1] file.pdf · P.12 pages with diff approval cards and Auto Safe backups. Windows now runs parallel multi-session Agent tasks. Supports Gemma 2, oMLX/Ollama, opt-in LAN HTTP (192.168.x.x / *.local), MEMORY.md, SKILL.md, and Rust MCP.</p>
+            <h3 data-i18n="wf5Title">Personal Agent &amp; File Attachments</h3>
+            <p data-i18n="wf5Body">In Windows Agent, drop a local file or type @report to pick an indexed attachment. Switch chats without mixing drafts. Drafts stay in memory while the window is open. Files are checked again before sending.</p>
           </article>
 
           <article class="workflow-card">
@@ -711,7 +711,7 @@
       <div class="footer-top">
         <div class="footer-brand">
           <img src="./assets/readme/lumen-logo.png" alt="Lumen" width="24" height="24">
-          <span data-i18n="footerBrand">Lumen v0.14.2 · MIT License · Zero Telemetry</span>
+          <span data-i18n="footerBrand">Lumen v0.15.0 · MIT License · Zero Telemetry</span>
         </div>
         <div class="footer-links">
           <a href="./SKILL.md">SKILL.md</a>

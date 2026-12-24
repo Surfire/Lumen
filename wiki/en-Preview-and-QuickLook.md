@@ -55,6 +55,8 @@ On **Windows 10 / 11**, Lumen includes a lightweight keyboard hook enabled by de
 4. **Remote Desktop (RDP) ready**: Recognizes both standard `VK_SPACE` and RDP/IME `VK_PACKET` space events.
 5. **1-click toggle**: Turn it off anytime under **Settings (`Ctrl+,`) → General → Explorer Space QuickLook** if you already use another QuickLook utility.
 
+If you switch Explorer tabs, press `Esc` or reopen the launcher before a preview arrives, Lumen discards the pending result. Select a file in the new tab and press Space again to preview it.
+
 ---
 
 ## 4. Zero Silent Cloud Downloads (iCloud / OneDrive / Dropbox / Google Drive)

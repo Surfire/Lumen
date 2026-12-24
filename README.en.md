@@ -1,8 +1,9 @@
-# Lumen Documentation (English-First · Current: `v0.14.2`)
+# Lumen v0.15.0 · English documentation
 
-As of **`v0.12.1`**, the main repository README at [`README.md`](README.md) is **English-first**. The current release is **`v0.14.2` (build 90)**.
+The [main README](README.md) covers setup and shortcuts for macOS and Windows.
 
-- **Main README (English)**: [`README.md`](README.md)
+**Build 91** adds visual context to single-character Chinese image searches such as `img 鹿`. On Windows, try `@report` in an Agent chat to pick a local attachment, or use Quick Switch with an active Arke folder. See the [release notes](CHANGELOG.md) for indexing fixes and the [verification guide](SECURITY.md#verifying-release-provenance) for build provenance.
+
 - **Website**: [`https://surfire.github.io/Lumen/`](https://surfire.github.io/Lumen/)
 - **Agent Setup Skill**: [`SKILL.md`](SKILL.md)
 - **Localized READMEs**:

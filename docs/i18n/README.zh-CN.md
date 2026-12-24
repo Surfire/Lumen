@@ -49,9 +49,14 @@
   <a href="#also-from-surfire">同系列项目</a>
 </p>
 
-> Spotlight 对刚新建的文件经常搜不到，也不懂中文拼音首字母和文档正文；Raycast 把 AI 锁在按月订阅里；Everything 只能在 Windows 上跑，还不带文件预览和本地问答。
->
-> **Lumen 把这些高频操作收进一个纯原生 Rust 启动器**（`v0.14.2` · Windows 安装包仅 `6.37 MB`，MIT 开源 `$0`，零遥测）。如果平时已经用惯 Raycast 或 Alfred，不用卸载——把它们留在 `⌘Space` 跑 SaaS 插件，把 Lumen 绑成 `⌥Space`，或使用双击修饰键 / Windows 单按 `Win` 唤醒。
+## v0.15.0 · build 91
+
+- **搜一张照片**　开启本地图片索引后，试试 `img 鹿`。搜图模型会按「鹿的照片」理解单个汉字。图片修改后会重新排队，Mac 上的图片索引可以在文本索引批次之间继续。
+- **在 Windows 上找文件**　首次扫描 NTFS 时会收录索引范围内的硬链接名称。若启动时丢失文件变更通知，Lumen 会先核对索引。切换显示器时，面板按屏幕记住位置。
+- **从 Arke 切换目录**　在 Arke 中启用「用 Arke 打开文件夹」并打开主窗口。在「另存为」中呼出 Lumen，选择活动窗格的本地目录，原文件名会保留。
+- **给 Windows 助手附上文件**　拖入本地文件，或输入 `@报告` 从索引中选择。切换会话时各自保留草稿和附件，关闭窗口前请另存重要草稿。
+
+[完整更新记录](../../CHANGELOG.md) · [验证安装包的构建来源](../../SECURITY.md#verifying-release-provenance)
 
 ---
 
@@ -101,8 +106,8 @@ Read https://surfire.github.io/Lumen/SKILL.md and set up Lumen on this machine.
 
 ### Windows（`Windows 10 / 11 x64` · 内置 Edge WebView2 运行时）
 
-- **免管理员单用户安装版（`6.37 MB`）**：`Lumen-<version>-win64-setup.exe` —— **零 UAC 弹窗**安装，支持 ECDSA P-256 验签自动更新、可选 **单按 `Win` / `RWin` 唤醒**（短按屏蔽开始菜单，同时保留 `Win+E/D/L/V/Shift+S/Tab` 全部系统键），以及可开关的 **资源管理器空格 QuickLook 预览**。
-- **免安装绿色便携版（`6.67 MB`）**：`Lumen-<version>-win64-portable.zip` —— 解压即用；通过 `portable.flag` 将索引、配置和模型留在本地 `data/`，不写注册表。
+- **免管理员单用户安装版**：`Lumen-<version>-win64-setup.exe` —— **零 UAC 弹窗**安装，支持 ECDSA P-256 验签自动更新、可选 **单按 `Win` / `RWin` 唤醒**（短按屏蔽开始菜单，同时保留 `Win+E/D/L/V/Shift+S/Tab` 全部系统键），以及可开关的 **资源管理器空格 QuickLook 预览**。
+- **免安装绿色便携版**：`Lumen-<version>-win64-portable.zip` —— 解压即用；通过 `portable.flag` 将索引、配置和模型留在本地 `data/`，不写注册表。
 
 <details>
 <summary>首次使用 60 秒速览与核心快捷键</summary>
@@ -111,10 +116,11 @@ Read https://surfire.github.io/Lumen/SKILL.md and set up Lumen on this machine.
 | :--- | :--- |
 | `Q4 plan pdf`、`nf`、`docment`、`report s:>10mb m:week` | 多关键词、驼峰缩写、1 字符拼写容错、`0.13–0.29 ms` 实时增量热更新，以及亚毫秒 `s:` / `m:` / `kind:` / `ext:` 过滤 |
 | `⌘Y` / `Ctrl+Y` 或 `Space` | 内联预览或按比例缩放的独立悬浮预览（Markdown、Word/RTF、多表 Excel、代码，以及命中页琥珀色高亮的 PDF；Windows 资源管理器也支持按 `Space` 直接预览） |
-| 在「打开 / 保存」弹窗中呼出 | **Quick Switch** 自动置顶已打开的访达/资源管理器目录或模糊直达任意路径，已填好的保存文件名原封不动 |
+| 在「打开 / 保存」弹窗中呼出 | **Quick Switch** 自动置顶已打开的访达或资源管理器目录，也可切到已关联的 Arke 活动目录，已填好的保存文件名原封不动 |
 | `ai 总结这几个文件`（兼容 `qa`） | 内联快答附带可点击的 `[1] P.12` PDF 页码直跳；按 `⌘↵` 或触发改文件/跑命令时自动升窗停在 Diff 审批卡 |
 | 多选结果（`⇧↓` / `Ctrl+Click`）→ `⇧⌘A` / `Ctrl+Shift+A` | 从搜索结果直接多选本地文件或文件夹，作为 `@filename` 上下文送入 AI 助手窗口 |
 | 任意应用划词 → `tr` → `⌘↵` / `Ctrl+↵` | 流式翻译并原位替换可编辑文本（空搜索框还会浮现 `⌘1`–`⌘4` 一键动作） |
+| Windows 助手中输入 `@报告` | 用 `↑` / `↓` 选择附件，按 `Tab` 或 `Enter` 添加。候选列表收起后再按 `Enter` 发送 |
 | `ribao` / `sig` / `win 21` / `cb` / `img sailboat` | 永久常用短语（支持 `{{date}}` / `{{clipboard}}`）、横竖屏智能分屏、私密剪贴板历史与离线以文搜图 |
 
 </details>
@@ -123,6 +129,8 @@ Read https://surfire.github.io/Lumen/SKILL.md and set up Lumen on this machine.
 
 <a id="benchmarks"></a>
 ## 实测性能表现
+
+以下数据来自各节所列版本和测试环境。实际耗时会随设备、索引范围和系统负载变化。
 
 <div align="center">
 <picture>

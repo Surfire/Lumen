@@ -2,7 +2,7 @@
 
 # 快速安装与 1 分钟上手
 
-本指南涵盖 **macOS** 与 **Windows** 双平台的安装方式、8 语实时动态切换界面、3 步首次启动轻引导、系统权限中心、双击修饰键与 Windows 单键 `Win`/`RWin` 唤醒、独立剪贴板热键、一键迁移以及防回滚 ECDSA P-256 签名自动更新说明，适用于 **Lumen v0.14.2**。
+本指南涵盖 **macOS** 与 **Windows** 双平台的安装方式、8 语实时动态切换界面、3 步首次启动轻引导、系统权限中心、双击修饰键与 Windows 单键 `Win`/`RWin` 唤醒、独立剪贴板热键、一键迁移以及防回滚 ECDSA P-256 签名自动更新说明，适用于 **Lumen v0.15.0**。
 
 > **更喜欢看视频上手？** 推荐先看 3 分钟作者原声导览：[**▶ Lumen v0.9.1 官方新手导览视频（B 站）**](https://www.bilibili.com/video/BV1r3koznEvo/)（或在 [官网主页](https://surfire.github.io/Lumen/#demos) 免登录直接播放）——23 秒全景速览 + 8 章手把手拆解全部高频快捷键，看完只记 3 个键（热键 · `?` · `Tab`）。
 
@@ -51,7 +51,9 @@ brew install --cask --no-quarantine surfire/tap/lumen
 - 文件名：`Lumen-<version>-win64-setup.exe`
 - **8 种母语自动匹配**：安装向导与主程序统一内置 English、简体中文、繁體中文、日本語、한국어、Français、Deutsch、Español 8 语，默认随系统语言自动切换（可在 **设置 → 通用 → 语言** 手动覆写）。
 - **免 UAC / 无需管理员权限**：采用每用户安装，默认安装至 `%LOCALAPPDATA%\Programs\Lumen`。
-- **装好就快 & Win11 原生质感**：默认自动探测零 UAC 的 NTFS MFT 加速与 `x86_64` AVX2 SIMD 向量内核（普通权限静默回退多线程扫描）；Windows 11 22H2+ 开启系统透明效果时自动呈现原生 Acrylic / Mica 毛玻璃材质，支持标题栏自由拖动、按显示器独立记忆位置与双击归位。
+- **窗口外观**　在 Windows 11 22H2 及以上版本打开系统透明效果后，可显示原生 Acrylic / Mica 材质。
+- **多屏定位**　拖动标题栏可调整搜索面板位置。Lumen 会分别记住各台显示器上的位置，分辨率或缩放比例变化后会把面板放在可见工作区内。双击标题栏可归位。
+- **首次索引**　Lumen 会尝试读取本地 NTFS 卷的文件表。若权限不足，会自动改用标准扫描。可在[索引设置](zh-Indexing-Privacy-and-Volumes)查看原因。
 - 支持可选桌面快捷方式与登录自动启动（写入当前用户 `HKCU\...\Run` 后台静默启动）。
 - 数据、索引与配置存放在 `%LOCALAPPDATA%\Lumen`。
 - 如系统未安装 Microsoft Edge WebView2 Runtime，安装向导会给出提示，也可通过终端安装：

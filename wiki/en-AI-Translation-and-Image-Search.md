@@ -54,6 +54,14 @@ Open **Settings → AI & Models → Translation & Q&A Providers**:
 2. **Custom OpenAI-Compatible HTTPS API**: Click **New Provider**, enter your `https://.../v1` base URL and API key, click **Test Connection** or **List Models** to pick a chat model, and save.
 3. **Key Isolation**: Saved API keys are strictly bound to both the provider and its endpoint URL (changing an endpoint never leaks the old key to the new host). Keys live in user-only `0600` / Keychain storage on macOS and current-user DACL storage on Windows.
 
+### Attach files in Windows Agent
+
+1. Drop a local file into the chat or type `@report`. The list shows up to six indexed matches. Check the parent folder if two files share a name.
+2. Use `↑` / `↓` to move, `Tab` or `Enter` to add a file, and `Esc` to dismiss the list. With a Chinese input method, Enter first confirms the candidate. Once composition ends and the list closes, press `Enter` to send or `Shift+Enter` for a new line.
+3. Remove any unwanted attachments. If a file is deleted, online-only or unsupported, sending stops. Remove it or make it available locally before retrying. If you use a remote provider, check that you can share the selected content with it.
+
+Double-click a chat name to rename it. After scrolling up, use the jump button to return to the latest message. Each chat keeps separate text and attachments in memory. Save important drafts elsewhere before closing the window.
+
 ---
 
 ## 3. Offline Semantic Document Search
@@ -82,8 +90,9 @@ Find screenshots and photos by describing what's inside them—completely offlin
 1. Download/enable the **Gemma 2 Vision Projector** (`mmproj-embeddinggemma-2-Q8_0.gguf`) in **Settings → AI & Models**.
 2. Choose local photo/screenshot folders under **Settings → Index**.
 3. Supported formats: `PNG`, `JPEG/JPG`, `HEIC/HEIF`, `WebP` (up to 12 MiB / 32 MP per image; cloud-only placeholders are never downloaded).
-4. Newest images are indexed first (`mtime DESC`) automatically in the background. On incremental restarts, Settings clearly displays **`existing total + newly added`** (your existing visual index is preserved, never wiped).
+4. Edited images are queued for new embeddings. On Mac, image indexing resumes between text batches. Allow time for the background work to finish before searching for recent edits.
 5. **Search**:
+   - With `img 鹿`, the model reads the single Chinese character as “a photo of a deer.” Longer descriptions, plain text and mixed searches keep the original wording.
    - Explicit image mode: **`img red sailboat`**, **`img whiteboard architecture`**, **`img receipt screenshot`**
    - Main bar auto-recall: natural keywords typed in the main bar also surface high-confidence visual matches below exact filename hits.
 

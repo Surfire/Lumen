@@ -55,7 +55,8 @@ Bookmark this page as a compact daily cheat sheet for both **macOS** and **Windo
 | **`?` / `？`** | Browse all built-in commands, `s:`/`m:`/`kind:`/`ext:` filters, custom quicklinks & window presets (clickable footer) | `?`, `？` |
 | **`tr` / `translate` / `译` / `翻译`** | Streaming translation (auto `zh`↔`en` or 12 target languages) | `tr:zh Launch notes`, `tr:ja Good morning`, bare `tr` with selection |
 | **`ai` / `qa` / `问`** | **Personal Agent 2.0 & Local Folder RAG** (fast inline block Markdown; `⌘↩`/`Ctrl+↩` escalates to persistent AI window with Sessions, `MEMORY.md`, `SKILL.md`, MCP & diff approvals) | `ai summarize this folder`, `qa Explain Rust atomics`, `Tab` into folder → `ai late fee?` |
-| **`img`** | 100% offline natural-language image search | `img red sailboat`, `img architecture whiteboard` |
+| **`@` in Windows Agent** | Browse indexed attachments with `↑` / `↓`, add with `Tab` or `Enter`, close the list with `Esc` | `@report` |
+| **`img`** | 100% offline natural-language image search | `img 鹿`, `img red sailboat`, `img architecture whiteboard` |
 | **`cb` / `clip`** | Private clipboard history (with instant filtering) | `cb`, `cb invoice` |
 | **`win`** (also `分屏` / `窗口` on Win) | Adaptive window tiling, custom ratios & batch restore | `win auto`, `win 21`, `win 70:30`, `win restore` |
 | **`g`** | Google Search (enabled by default) | `g rust soa` |
@@ -71,9 +72,9 @@ Bookmark this page as a compact daily cheat sheet for both **macOS** and **Windo
 
 ---
 
-## 3. macOS vs. Windows Feature Parity (v0.14.2)
+## 3. macOS vs. Windows Feature Parity (v0.15.0)
 
-| Feature | macOS (`v0.14.2`) | Windows (`v0.14.2`) |
+| Feature | macOS (`v0.15.0`) | Windows (`v0.15.0`) |
 | :--- | :--- | :--- |
 | Rust `mmap` cold start, O(1) recent files, 2-char CJK bigram & non-blocking wake | ✅ `<db>-names.soa` + binary FFI + unified fusion + interruptible text search | ✅ `<db>-names.soa` + unified fusion + `query_gen`/`expected_id` safety + standalone `Win`/`RWin` |
 | Personal Agent 2.0 (`ai` window, parallel sessions, approvals, MCP) | ✅ Native SwiftUI + MRU streaming Markdown + approval-first Quick Ask writes | ✅ Shared WebView2 + **parallel multi-session runs** + O(1) streaming Markdown + MCP pool |
@@ -86,7 +87,7 @@ Bookmark this page as a compact daily cheat sheet for both **macOS** and **Windo
 | Battery-First Power Mode & Schema v6 | ✅ `PowerPolicy` + E-core QoS + external `content_fts` + O(1) coverage (`0%` steady) | ✅ `PowerPolicy` + `EcoQoS` + external `content_fts` + O(1) coverage (`0%` steady) |
 | Inline (`⌘Y`/`Ctrl+Y`) & Floating previews | ✅ `960pt` jitter-free glass split + shared `lumen_preview_*` / PDFKit | ✅ Sandboxed WebView2 + async MTA PDF rasterization + LRU + zero-copy media |
 | File Explorer Spacebar QuickLook | Native macOS feature | ✅ **Windows-exclusive** (incl. Win11 tabs & RDP support) |
-| Open/Save Dialog Quick Switch | ✅ Supported (incl. sandboxed sheets) | ✅ Supported (`IFileDialog` / `#32770` + Win11 tabs) |
+| Open/Save Dialog Quick Switch | ✅ Supported (incl. sandboxed sheets) | ✅ Supported (Explorer tabs and [the active folder in a configured Arke window](en-Quick-Switch-and-Selection)) |
 | Selection Pass-Through (incl. Electron/AGY), 60s clipboard & replace | ✅ Dual AX wake + `SystemWide` + deep BFS + `⌘↩` replace | ✅ UIA 64-hop + `FindAll` nested WebView docs + `Ctrl+↩` replace |
 | Dedicated Permanent Snippets (`{{date}}`, `{{clipboard}}`) | ✅ Supported | ✅ Supported |
 | Private Clipboard History (`cb`, off by default, v0.13.0 enhanced) | ✅ Direct hotkey + multi-select + inline edit/merge + RTFD/HTML paste + `⌘↵` return + confirm/cleanup | ✅ Direct hotkey + multi-select + inline edit/merge + `CF_HTML` paste + `Ctrl+↵` return + confirm/cleanup |

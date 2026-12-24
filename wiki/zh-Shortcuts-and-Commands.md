@@ -55,7 +55,8 @@
 | **`?` / `？`** | 浏览全部内置指令、`s:`/`m:`/`kind:`/`ext:` 筛选入口、自定义快捷链接与分屏动作（空面板底栏可直点） | `?`、`？` |
 | **`tr` / `译` / `translate` / `翻译`** | 流式翻译（自动中英互译或指定 12 种语言） | `tr:en 产品发布`、`译日 早上好`、划词后直敲 `tr` |
 | **`ai` / `qa` / `问`** | **个人 AI 助手（Personal Agent 2.0）与本地目录 RAG**（只读快答留在卡片、`⌘↩`/`Ctrl+↩` 升入持久化 AI 窗口，支持会话/记忆/技能/MCP 与审批 Diff） | `ai 帮我总结这个目录`、`qa 用 Rust 怎么写原子写入`、`Tab` 进文件夹后输 `ai 违约金怎么算？` |
-| **`img`** | 100% 离线自然语言以文搜图 | `img 红色帆船`、`img 白板架构图` |
+| **Windows 助手中的 `@`** | 从索引选择附件，按 `↑` / `↓` 切换，`Tab` 或 `Enter` 添加，`Esc` 关闭列表 | `@报告` |
+| **`img`** | 100% 离线自然语言以文搜图 | `img 鹿`、`img 红色帆船`、`img 白板架构图` |
 | **`cb` / `clip`** | 打开私密剪贴板历史（支持关键词过滤） | `cb`、`cb 合同` |
 | **`win`**（Windows 亦支持 `分屏`/`窗口`） | 自适应分屏、自定义比例分屏与一键恢复 | `win auto`、`win 21`、`win 70:30`、`win restore` |
 | **`g`** | Google 搜索（默认启用） | `g rust soa` |
@@ -71,9 +72,9 @@
 
 ---
 
-## 三、macOS 与 Windows 双端能力对照（v0.14.2）
+## 三、macOS 与 Windows 双端能力对照（v0.15.0）
 
-| 能力模块 | macOS (`v0.14.2`) | Windows (`v0.14.2`) |
+| 能力模块 | macOS (`v0.15.0`) | Windows (`v0.15.0`) |
 | :--- | :--- | :--- |
 | Rust `mmap` 冷启、O(1) 最近文件、中文 2 字 Bigram 与零阻塞唤起 | ✅ `<db>-names.soa` + 二进制 FFI + 统一词法融合 + 可中断正文检索 | ✅ `<db>-names.soa` + 统一词法融合 + `query_gen`/`expected_id` 防错位 + 单键 `Win`/`RWin` |
 | Personal Agent 2.0（`ai` 独立窗口 / 并行多会话 / 快答首次写审批 / MCP） | ✅ 原生 SwiftUI 窗口 + MRU 流式 Markdown + 快答首次改文件必先审批 | ✅ 共享 WebView2 窗口 + **并行多会话隔离** + O(1) 流式 Markdown + 持久 MCP 池 |
@@ -86,7 +87,7 @@
 | 电池模式静音降耗与 Schema v6 存储瘦身 | ✅ `PowerPolicy` + E-core QoS + 外置 `content_fts` + O(1) 覆盖率（稳态 `0%`） | ✅ `PowerPolicy` + `EcoQoS` + 外置 `content_fts` + O(1) 覆盖率（稳态 `0%`） |
 | 内嵌预览 (`⌘Y`/`Ctrl+Y`) & 独立悬浮预览 | ✅ `960pt` 无抖动预览 + 统一 `lumen_preview_*` / PDFKit | ✅ WebView2 沙盒 + 后台 MTA 异步光栅化 PDF + LRU 缓存 + 零拷贝媒体 |
 | 文件管理器空格 QuickLook | 系统原生自带 | ✅ **Windows 独享**（含 Win11 标签页 & RDP 兼容） |
-| 打开/保存文件弹窗 Quick Switch | ✅ 支持（含沙盒文件弹窗） | ✅ 支持（`IFileDialog` / `#32770` + Win11 标签页） |
+| 打开/保存文件弹窗 Quick Switch | ✅ 支持（含沙盒文件弹窗） | ✅ 支持（资源管理器标签页和[已关联的 Arke 活动目录](zh-Quick-Switch-and-Selection)） |
 | 划词直通（含 Electron/Antigravity）& 60s 剪贴板 & 原位替换 | ✅ AX 双属性唤醒 + `SystemWide` + 深度 BFS + `⌘↩` 替换 | ✅ UIA 64 跳 + `FindAll` 嵌套 WebView 文档 + `Ctrl+↩` 替换 |
 | 独立常用短语库（含 `{{date}}` 等变量） | ✅ 支持 | ✅ 支持 |
 | 私密剪贴板历史（`cb`，默认关闭，v0.13.0 增强） | ✅ 独立热键无前缀 + 多选/序号 + 行内编辑合并 + RTFD/HTML 混贴 + `⌘↵` 返回 + 确认删除与清理 | ✅ 独立热键无前缀 + 多选/序号 + 行内编辑合并 + `CF_HTML` 混贴 + `Ctrl+↵` 返回 + 确认删除与清理 |

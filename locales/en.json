@@ -1257,5 +1257,19 @@
   "agent.err_invalid_request_title": "The request could not be processed",
   "agent.err_invalid_request_hint": "Try shortening your prompt or checking the selected model.",
   "agent.err_agent_error_title": "Something went wrong while running your request",
-  "agent.err_agent_error_hint": "Your prompt is saved. You can retry or inspect technical details."
+  "agent.err_agent_error_hint": "Your prompt is saved. You can retry or inspect technical details.",
+  "quick_switch.fill_dialog_app": "Fill into {app} Dialog",
+  "quick_switch.fill_dialog": "Fill into File Dialog",
+  "quick_switch.select_in_dialog_app": "Select in {app} Dialog",
+  "quick_switch.open_folder_in_dialog_app": "Open Folder in {app} Dialog",
+  "quick_switch.open_folder_in_dialog": "Open Folder in File Dialog",
+  "quick_switch.switch_save_folder_app": "Switch {app} Save Folder Here",
+  "quick_switch.switch_save_folder": "Switch Save Dialog to Folder",
+  "quick_switch.switch_save_parent_app": "Switch {app} to Parent Folder (Keep Name)",
+  "quick_switch.switch_save_parent": "Switch to Parent Folder (Keep Name)",
+  "quick_switch.open_hint": "Enter or right-click to fill file",
+  "quick_switch.open_hint_macos": "↵ or right-click to select in dialog",
+  "quick_switch.error_dialog_lost": "Target file dialog lost focus or closed",
+  "quick_switch.error_uipi_or_rejected": "Could not fill target file dialog (elevated or rejected)",
+  "quick_switch.error_navigate_failed": "Could not navigate target file dialog"
 }

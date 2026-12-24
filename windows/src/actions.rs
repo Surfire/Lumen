@@ -1,6 +1,7 @@
 //! Result activation, context action menus, and system/shell execution handlers.
 
 use crate::protocol::{ContextActionItem, DefaultFileAction, ResultKind, ResultRow};
+use crate::quick_switch::{DialogContext, DialogKind};
 use anyhow::{Result, bail};
 
 /// Outcome returned to the host shell after running an action.
@@ -188,28 +189,106 @@ pub fn build_context_actions_for_locale_with_pin(
     locale: &str,
     app_pinned: bool,
 ) -> Vec<ContextActionItem> {
+    build_context_actions_for_locale_with_context(
+        row,
+        default_file_action,
+        locale,
+        app_pinned,
+        None,
+        false,
+    )
+}
+
+fn build_fill_dialog_action(
+    dialog: &DialogContext,
+    is_folder: bool,
+    locale: &str,
+    dialog_is_primary: bool,
+) -> ContextActionItem {
+    let app = dialog.app_name.trim();
+    let has_app = !app.is_empty() && app != "App";
+    let label = match (dialog.kind, is_folder, has_app) {
+        (DialogKind::Open, false, true) => {
+            crate::i18n::t_fmt(locale, "quick_switch.fill_dialog_app", &[("app", app)])
+        }
+        (DialogKind::Open, false, false) => {
+            crate::i18n::t(locale, "quick_switch.fill_dialog").to_string()
+        }
+        (DialogKind::Open, true, true) => crate::i18n::t_fmt(
+            locale,
+            "quick_switch.open_folder_in_dialog_app",
+            &[("app", app)],
+        ),
+        (DialogKind::Open, true, false) => {
+            crate::i18n::t(locale, "quick_switch.open_folder_in_dialog").to_string()
+        }
+        (DialogKind::Save, true, true) => crate::i18n::t_fmt(
+            locale,
+            "quick_switch.switch_save_folder_app",
+            &[("app", app)],
+        ),
+        (DialogKind::Save, true, false) => {
+            crate::i18n::t(locale, "quick_switch.switch_save_folder").to_string()
+        }
+        (DialogKind::Save, false, true) => crate::i18n::t_fmt(
+            locale,
+            "quick_switch.switch_save_parent_app",
+            &[("app", app)],
+        ),
+        (DialogKind::Save, false, false) => {
+            crate::i18n::t(locale, "quick_switch.switch_save_parent").to_string()
+        }
+    };
+    ContextActionItem {
+        id: "fill_active_dialog".to_string(),
+        label,
+        shortcut: dialog_is_primary.then(|| "Enter".to_string()),
+        destructive: false,
+    }
+}
+
+/// Builds context menu actions localized across all 8 supported locales, including
+/// app pin/unpin state and optional native file dialog fill action (`fill_active_dialog`).
+pub fn build_context_actions_for_locale_with_context(
+    row: &ResultRow,
+    default_file_action: DefaultFileAction,
+    locale: &str,
+    app_pinned: bool,
+    active_dialog: Option<&DialogContext>,
+    dialog_is_primary: bool,
+) -> Vec<ContextActionItem> {
     let t = |zh: &str, en: &str| crate::i18n::pick(locale, zh, en).to_string();
     match row.kind {
         ResultKind::File => {
             let mut items = Vec::new();
+            if let Some(dialog) = active_dialog {
+                items.push(build_fill_dialog_action(
+                    dialog,
+                    is_folder_row(row),
+                    locale,
+                    dialog_is_primary,
+                ));
+            }
+            let open_shortcut = if default_file_action == DefaultFileAction::Open {
+                (!dialog_is_primary).then(|| "Enter".to_string())
+            } else {
+                Some("Ctrl+Enter".to_string())
+            };
+            let reveal_shortcut = if default_file_action == DefaultFileAction::Reveal {
+                (!dialog_is_primary).then(|| "Enter".to_string())
+            } else {
+                Some("Ctrl+Enter".to_string())
+            };
             let open_item = ContextActionItem {
                 id: "open".to_string(),
                 label: t("打开", "Open"),
-                shortcut: Some(if default_file_action == DefaultFileAction::Open {
-                    "Enter".to_string()
-                } else {
-                    "Ctrl+Enter".to_string()
-                }),
+                shortcut: open_shortcut,
                 destructive: false,
             };
             let reveal_item = ContextActionItem {
                 id: "reveal".to_string(),
                 label: t("在文件夹中显示", "Show in Folder"),
-                shortcut: Some(if default_file_action == DefaultFileAction::Reveal {
-                    "Enter".to_string()
-                } else {
-                    "Ctrl+Enter".to_string()
-                }),
+                shortcut: reveal_shortcut,
                 destructive: false,
             };
 
@@ -388,38 +467,50 @@ pub fn build_context_actions_for_locale_with_pin(
             shortcut: Some("Enter".to_string()),
             destructive: row.id == "system:empty_trash",
         }],
-        ResultKind::QuickSwitchFolder => vec![
-            ContextActionItem {
-                id: "open".to_string(),
-                label: t("打开文件夹", "Open Folder"),
-                shortcut: Some("Enter".to_string()),
-                destructive: false,
-            },
-            ContextActionItem {
-                id: "reveal".to_string(),
-                label: t("在文件夹中显示", "Show in Folder"),
-                shortcut: Some("Ctrl+Enter".to_string()),
-                destructive: false,
-            },
-            ContextActionItem {
-                id: "scope_into".to_string(),
-                label: t("浏览文件夹", "Browse Folder"),
-                shortcut: Some("Tab".to_string()),
-                destructive: false,
-            },
-            ContextActionItem {
-                id: "open_in_ai_menu".to_string(),
-                label: crate::i18n::t(locale, "ui.open_in_ai_tool_ellipsis").to_string(),
-                shortcut: None,
-                destructive: false,
-            },
-            ContextActionItem {
-                id: "copy_path".to_string(),
-                label: t("复制路径", "Copy Path"),
-                shortcut: Some("Ctrl+Alt+C".to_string()),
-                destructive: false,
-            },
-        ],
+        ResultKind::QuickSwitchFolder => {
+            let mut items = Vec::new();
+            if let Some(dialog) = active_dialog {
+                items.push(build_fill_dialog_action(
+                    dialog,
+                    true,
+                    locale,
+                    dialog_is_primary,
+                ));
+            }
+            items.extend([
+                ContextActionItem {
+                    id: "open".to_string(),
+                    label: t("打开文件夹", "Open Folder"),
+                    shortcut: (!dialog_is_primary).then(|| "Enter".to_string()),
+                    destructive: false,
+                },
+                ContextActionItem {
+                    id: "reveal".to_string(),
+                    label: t("在文件夹中显示", "Show in Folder"),
+                    shortcut: Some("Ctrl+Enter".to_string()),
+                    destructive: false,
+                },
+                ContextActionItem {
+                    id: "scope_into".to_string(),
+                    label: t("浏览文件夹", "Browse Folder"),
+                    shortcut: Some("Tab".to_string()),
+                    destructive: false,
+                },
+                ContextActionItem {
+                    id: "open_in_ai_menu".to_string(),
+                    label: crate::i18n::t(locale, "ui.open_in_ai_tool_ellipsis").to_string(),
+                    shortcut: None,
+                    destructive: false,
+                },
+                ContextActionItem {
+                    id: "copy_path".to_string(),
+                    label: t("复制路径", "Copy Path"),
+                    shortcut: Some("Ctrl+Alt+C".to_string()),
+                    destructive: false,
+                },
+            ]);
+            items
+        }
         ResultKind::Snippet => vec![
             ContextActionItem {
                 id: "activate_snippet".to_string(),

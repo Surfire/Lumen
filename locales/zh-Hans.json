@@ -1257,5 +1257,19 @@
   "agent.err_invalid_request_title": "请求无法被模型处理",
   "agent.err_invalid_request_hint": "请尝试精简输入内容或检查当前所选模型。",
   "agent.err_agent_error_title": "执行请求时发生错误",
-  "agent.err_agent_error_hint": "您的提问已保留，可以重试或展开查看技术详情。"
+  "agent.err_agent_error_hint": "您的提问已保留，可以重试或展开查看技术详情。",
+  "quick_switch.fill_dialog_app": "填入 {app} 对话框",
+  "quick_switch.fill_dialog": "填入当前文件对话框",
+  "quick_switch.select_in_dialog_app": "在 {app} 对话框中选中",
+  "quick_switch.open_folder_in_dialog_app": "在 {app} 对话框中打开此文件夹",
+  "quick_switch.open_folder_in_dialog": "在当前对话框中打开此文件夹",
+  "quick_switch.switch_save_folder_app": "将 {app} 保存目录切换到此文件夹",
+  "quick_switch.switch_save_folder": "将保存目录切换到此文件夹",
+  "quick_switch.switch_save_parent_app": "切换 {app} 到所在目录（保留原文件名）",
+  "quick_switch.switch_save_parent": "切换到所在目录（保留原文件名）",
+  "quick_switch.open_hint": "按 Enter 或右键填入文件",
+  "quick_switch.open_hint_macos": "↵ 或右键在弹窗中选中",
+  "quick_switch.error_dialog_lost": "目标文件对话框已失去焦点或已关闭",
+  "quick_switch.error_uipi_or_rejected": "无法写入目标文件对话框（可能为管理员权限窗口或被拒绝）",
+  "quick_switch.error_navigate_failed": "无法跳转到目标文件对话框"
 }

@@ -1257,5 +1257,19 @@
   "agent.err_invalid_request_title": "No se pudo procesar la solicitud",
   "agent.err_invalid_request_hint": "Intenta acortar el mensaje o comprobar el modelo seleccionado.",
   "agent.err_agent_error_title": "Ocurrió un error al ejecutar tu solicitud",
-  "agent.err_agent_error_hint": "Tu mensaje se ha guardado. Puedes reintentar o revisar los detalles técnicos."
+  "agent.err_agent_error_hint": "Tu mensaje se ha guardado. Puedes reintentar o revisar los detalles técnicos.",
+  "quick_switch.fill_dialog_app": "Rellenar en el cuadro de diálogo de {app}",
+  "quick_switch.fill_dialog": "Rellenar en el cuadro de diálogo de archivos",
+  "quick_switch.select_in_dialog_app": "Seleccionar en el cuadro de diálogo de {app}",
+  "quick_switch.open_folder_in_dialog_app": "Abrir carpeta en el cuadro de diálogo de {app}",
+  "quick_switch.open_folder_in_dialog": "Abrir carpeta en el cuadro de diálogo de archivos",
+  "quick_switch.switch_save_folder_app": "Cambiar la carpeta de guardado de {app} aquí",
+  "quick_switch.switch_save_folder": "Cambiar el diálogo de guardado a esta carpeta",
+  "quick_switch.switch_save_parent_app": "Cambiar {app} a la carpeta contenedora (mantener nombre)",
+  "quick_switch.switch_save_parent": "Cambiar a la carpeta contenedora (mantener nombre)",
+  "quick_switch.open_hint": "Intro o clic derecho para rellenar el archivo",
+  "quick_switch.open_hint_macos": "↵ o clic derecho para seleccionar en el diálogo",
+  "quick_switch.error_dialog_lost": "El cuadro de diálogo de archivos de destino perdió el foco o se cerró",
+  "quick_switch.error_uipi_or_rejected": "No se pudo rellenar el cuadro de diálogo de archivos de destino (privilegios elevados o rechazado)",
+  "quick_switch.error_navigate_failed": "No se pudo navegar en el cuadro de diálogo de archivos de destino"
 }

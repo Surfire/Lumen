@@ -418,6 +418,7 @@ impl HostCore {
                 self.selected_index = 0;
                 self.overlay = OverlayState::None;
                 self.context_items.clear();
+                self.context_menu_dialog = None;
                 let search_gen = self.next_search_gen();
                 self.refresh_results_with_options(true, true);
                 let mut effects = Vec::new();
@@ -1645,6 +1646,7 @@ impl HostCore {
         self.captured_context = None;
         self.overlay = OverlayState::None;
         self.context_items.clear();
+        self.context_menu_dialog = None;
         self.preview_state = PreviewUiState::Hidden;
         self.floating_preview_open = false;
         self.floating_preview_state = PreviewUiState::Hidden;

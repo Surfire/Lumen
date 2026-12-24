@@ -23,9 +23,9 @@ pub use state::HostCore;
 
 #[allow(unused_imports)]
 use crate::actions::{
-    ActionOutcome, activate_result_localized, build_context_actions_for_locale_with_pin,
-    build_open_in_ai_submenu_for_locale, execute_action_localized, extract_copy_name,
-    format_copied_toast,
+    ActionOutcome, activate_result_localized, build_context_actions_for_locale_with_context,
+    build_context_actions_for_locale_with_pin, build_open_in_ai_submenu_for_locale,
+    execute_action_localized, extract_copy_name, format_copied_toast,
 };
 use crate::apps::AppCatalog;
 use crate::bookmarks::BookmarkLibrary;

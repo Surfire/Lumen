@@ -66,7 +66,7 @@ enum FileDiagnosisState: Equatable {
 }
 
 enum LauncherProblem: Equatable {
-    case status, indexing, search, embeddings, embeddingNoProgress, opening, scope, scopeState, watch, online, stale, preview, copiedName, copiedPath, copiedFile, cloudCopyBlocked
+    case status, indexing, search, embeddings, embeddingNoProgress, opening, dialogNavigateFailed, scope, scopeState, watch, online, stale, preview, copiedName, copiedPath, copiedFile, cloudCopyBlocked
 }
 
 struct LauncherNotice: Equatable {
@@ -155,6 +155,7 @@ final class Launcher: ObservableObject {
     @Published private(set) var scopedDirectories: [String] = []
     @Published private(set) var activeAliasFolder: SavedShortcut? = nil
     @Published private(set) var activeFileDialog: FileDialogContext? = nil
+    @Published private(set) var fallbackFileDialog: FileDialogContext? = nil
     @Published private(set) var openFinderFolders: [OpenFinderFolder] = []
     @Published private(set) var activeContext: CapturedContext? = nil
     @Published private(set) var selectedFilePaths: [String] = []
@@ -432,13 +433,14 @@ final class Launcher: ObservableObject {
         return query
     }
 
-    func setFileDialogContext(_ dialog: FileDialogContext?, finderFolders: [OpenFinderFolder]) {
+    func setFileDialogContext(_ dialog: FileDialogContext?, fallback: FileDialogContext? = nil, finderFolders: [OpenFinderFolder]) {
         guard !closed else { return }
-        let nextFolders = dialog != nil ? finderFolders : []
-        guard activeFileDialog != dialog || openFinderFolders != nextFolders else { return }
-        let activatedWithFolders = activeFileDialog == nil && dialog != nil && !nextFolders.isEmpty
+        let menuTarget = dialog ?? fallback
+        guard activeFileDialog != dialog || fallbackFileDialog != menuTarget || openFinderFolders != finderFolders else { return }
+        let activatedWithFolders = activeFileDialog == nil && dialog != nil && !finderFolders.isEmpty
         set(\.activeFileDialog, to: dialog)
-        set(\.openFinderFolders, to: nextFolders)
+        set(\.fallbackFileDialog, to: menuTarget)
+        set(\.openFinderFolders, to: finderFolders)
         rebuildVisibleResults()
         if activatedWithFolders && !hasQuery, let firstID = visibleResults.first?.id {
             set(\.selectedID, to: firstID)
@@ -448,14 +450,34 @@ final class Launcher: ObservableObject {
     }
 
     func clearFileDialogContext() {
-        setFileDialogContext(nil, finderFolders: [])
-    }
-
-    func setOpenFinderFolders(_ folders: [OpenFinderFolder]) {
-        guard !closed, openFinderFolders != folders else { return }
-        set(\.openFinderFolders, to: folders)
+        guard !closed else { return }
+        guard activeFileDialog != nil || !openFinderFolders.isEmpty else { return }
+        set(\.activeFileDialog, to: nil)
+        set(\.openFinderFolders, to: [])
         rebuildVisibleResults()
         reconcileSelection()
+    }
+
+    func dialogContextActionTitle(for dialog: FileDialogContext, isDirectory: Bool) -> String {
+        let hasAppName = !dialog.appName.isEmpty && dialog.appName != "App"
+        switch (dialog.kind, isDirectory) {
+        case (.open, false):
+            return hasAppName
+                ? L10n.t("quick_switch.select_in_dialog_app", locale: resolvedLocale, ["app": dialog.appName])
+                : L10n.t("ui.select_in_dialog_fb42c9", locale: resolvedLocale)
+        case (.open, true):
+            return hasAppName
+                ? L10n.t("quick_switch.open_folder_in_dialog_app", locale: resolvedLocale, ["app": dialog.appName])
+                : L10n.t("quick_switch.open_folder_in_dialog", locale: resolvedLocale)
+        case (.save, true):
+            return hasAppName
+                ? L10n.t("quick_switch.switch_save_folder_app", locale: resolvedLocale, ["app": dialog.appName])
+                : L10n.t("quick_switch.switch_save_folder", locale: resolvedLocale)
+        case (.save, false):
+            return hasAppName
+                ? L10n.t("quick_switch.switch_save_parent_app", locale: resolvedLocale, ["app": dialog.appName])
+                : L10n.t("quick_switch.switch_save_parent", locale: resolvedLocale)
+        }
     }
 
     func setActiveContext(_ context: CapturedContext?) {
@@ -1044,6 +1066,7 @@ final class Launcher: ObservableObject {
         case .copiedFile: return t("已复制文件", "File copied")
         case .cloudCopyBlocked: return t("此文件仅在云端，未下载，无法复制文件。", "This file is cloud-only and cannot be copied without downloading.")
         case .opening: return t("macOS 无法打开这个项目。", "macOS could not open this item.")
+        case .dialogNavigateFailed: return L10n.t("quick_switch.error_navigate_failed", locale: resolvedLocale)
         case .scope: return t("索引范围中的路径必须以 / 开头。", "Index scope paths must start with /.")
         case .scopeState: return t("无法保存索引范围更新状态。请检查索引目录权限后重试。", "Could not save the scope update state. Check index directory permissions and try again.")
         case .watch:
@@ -1616,6 +1639,8 @@ final class Launcher: ObservableObject {
     }
 
     func openingFailed() { set(\.searchNotice, to: LauncherNotice(.opening)) }
+
+    func dialogNavigationFailed() { set(\.searchNotice, to: LauncherNotice(.dialogNavigateFailed)) }
 
     func noteActionPerformed(_ action: LaunchAction) {
         if case .application = action.destination { return } // App launches are recorded by the dispatcher.

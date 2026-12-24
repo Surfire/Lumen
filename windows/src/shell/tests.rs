@@ -6716,21 +6716,41 @@ fn agent_workflow_parity_search_drop_and_attached_files_handoff() {
             && attached_files[1] == r"C:\Docs\metrics.csv"
     )));
 
-    // 2. AgentStartRun forwards attached_files to StartAgentWorkspaceRun.
-    let start_effs = core.handle_ui_message(UiToHost::AgentStartRun {
+    let next = core.take_agent_init_state();
+    assert!(matches!(next, HostToUi::AgentInitState {
+        attached_files, draft_prompt: None, ..
+    } if attached_files.is_empty()));
+
+    // 2. Validate again on submission. A file can disappear after it was dropped.
+    let file = root.join("architecture.md");
+    fs::write(&file, "Architecture").unwrap();
+    let start = UiToHost::AgentStartRun {
         session_id: Some("sess-1".to_string()),
         prompt: "Compare files".to_string(),
         workspace_dir: Some(root.to_string_lossy().into_owned()),
         active_skill: None,
-        attached_files: vec![r"C:\Docs\architecture.md".to_string()],
-    });
+        attached_files: vec![file.display().to_string()],
+    };
+    let start_effs = core.handle_ui_message(start.clone());
     assert!(start_effs.iter().any(|e| matches!(
         e,
         HostEffect::StartAgentWorkspaceRun {
             attached_files,
             ..
-        } if attached_files == &vec![r"C:\Docs\architecture.md".to_string()]
+        } if attached_files == &vec![file.display().to_string()]
     )));
+    fs::remove_file(&file).unwrap();
+    assert!(matches!(core.handle_ui_message(start).as_slice(),
+        [HostEffect::SendToAgent(HostToUi::AgentEvent { event_json })]
+            if event_json.contains("attachment_unavailable")));
+    assert!(matches!(
+        core.handle_ui_message(UiToHost::AskAgentWithFiles {
+            paths: vec![file.display().to_string()],
+            prompt: Some("Summarize".to_owned()),
+        })
+        .as_slice(),
+        [HostEffect::SendToUi(HostToUi::Toast { .. })]
+    ));
 
     // 3. AgentSearchFiles returns empty hits for blank query and caps limit to 6.
     let empty_search = core.handle_ui_message(UiToHost::AgentSearchFiles {
@@ -6747,10 +6767,32 @@ fn agent_workflow_parity_search_drop_and_attached_files_handoff() {
         }) if query.is_empty() && hits.is_empty()
     )));
 
+    let corpus = root.join("corpus");
+    fs::create_dir_all(&corpus).unwrap();
+    for i in 0..8 {
+        fs::write(corpus.join(format!("report-{i}.md")), "body").unwrap();
+    }
+    core.engine().index_directory(&corpus, false).unwrap();
+    core.engine().reload().unwrap();
+    let effects = core.handle_ui_message(UiToHost::AgentSearchFiles {
+        request_id: 8,
+        query: " report ".to_owned(),
+        limit: Some(30),
+    });
+    let [HostEffect::SearchAgentFiles(job)] = effects.as_slice() else {
+        panic!("nonempty mentions must be scheduled off the UI thread")
+    };
+    assert!(
+        matches!(job.clone().run(core.engine()), HostToUi::AgentSearchFilesResult {
+        request_id: 8, query, hits,
+    } if query == "report" && hits.len() == 6 && hits.iter().all(|h| h.name.starts_with("report-")))
+    );
+
     // 4. AgentDropFiles validates resident files and rejects UNC / missing paths.
     let local_file = root.join("release-notes.md");
     std::fs::write(&local_file, b"# Release Notes").unwrap();
     let drop_effs = core.handle_ui_message(UiToHost::AgentDropFiles {
+        draft_id: 12,
         paths: vec![
             local_file.to_string_lossy().into_owned(),
             local_file.to_string_lossy().to_ascii_uppercase(),
@@ -6761,6 +6803,7 @@ fn agent_workflow_parity_search_drop_and_attached_files_handoff() {
     assert!(drop_effs.iter().any(|e| matches!(
         e,
         HostEffect::SendToAgent(HostToUi::AgentDroppedFiles {
+            draft_id: 12,
             accepted,
             rejected,
         }) if accepted.len() == 1

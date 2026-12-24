@@ -452,7 +452,9 @@ pub enum UiToHost {
         limit: Option<usize>,
     },
     AgentDropFiles {
-        #[serde(default)]
+        draft_id: u64,
+        // WebView2 supplies these from AdditionalObjects, never from message JSON.
+        #[serde(skip)]
         paths: Vec<String>,
     },
     AgentApprove {
@@ -646,6 +648,7 @@ pub enum HostToUi {
         hits: Vec<AgentIndexedFileHit>,
     },
     AgentDroppedFiles {
+        draft_id: u64,
         accepted: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         rejected: Vec<AgentRejectedFile>,
@@ -2871,6 +2874,7 @@ mod tests {
                 hits: vec![],
             },
             HostToUi::AgentDroppedFiles {
+                draft_id: 1,
                 accepted: vec![],
                 rejected: vec![],
             },

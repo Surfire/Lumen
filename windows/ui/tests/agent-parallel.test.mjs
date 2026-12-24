@@ -1070,7 +1070,8 @@ test("IME composition guards Enter key in Agent composer so pinyin confirm never
   assert.equal(countRuns(), 1);
 });
 
-test("@ mention autocomplete debounces lookup, navigates with keyboard, attaches file, and inserts @filename", async () => {
+test("@ mention autocomplete debounces lookup, navigates with keyboard, attaches file, and inserts @filename", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const h = createAgentHarness();
   const { agent, postedMessages } = h;
   const { dom, state } = agent;
@@ -1086,7 +1087,7 @@ test("@ mention autocomplete debounces lookup, navigates with keyboard, attaches
     0
   );
 
-  await new Promise((r) => setTimeout(r, 110));
+  t.mock.timers.tick(80);
   const searchMsgs = postedMessages.filter((m) => m && m.type === "agent_search_files");
   assert.equal(searchMsgs.length, 1);
   assert.equal(searchMsgs[0].query, "rel");
@@ -1170,6 +1171,7 @@ test("drag-and-drop highlights composer, deduplicates chips, reports cloud rejec
   // Host replies with deduplicated resident file + rejected cloud placeholder
   agent.handleHostMessage({
     type: "agent_dropped_files",
+    draft_id: dropMsgs[0].draft_id,
     accepted: ["C:\\Work\\metrics.csv", "c:\\work\\architecture.md"],
     rejected: [
       {
@@ -1409,4 +1411,132 @@ test("auth, provider_unconfigured, and unsupported_transport show AI Settings in
   assert.ok(!dom.errorText.textContent.includes("WinHTTP"));
   assert.equal(dom.btnErrorSettings.hidden, false);
   assert.equal(dom.btnErrorRetry.hidden, true);
+});
+
+test("IME ownership covers rename and @ lookups, including held Enter after confirm", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { agent, postedMessages, upsertSession } = createAgentHarness();
+  const { dom, state } = agent;
+  const input = dom.composerInput;
+  input.value = "比较 @bao";
+  input.dispatchEvent({ type: "compositionstart" });
+  input.dispatchEvent({ type: "input", isComposing: true });
+  t.mock.timers.tick(80);
+  assert.equal(postedMessages.some((m) => m.type === "agent_search_files"), false);
+  input.value = "比较 @报告";
+  input.dispatchEvent({ type: "compositionend" });
+  input.dispatchEvent({ type: "keydown", key: "Enter", repeat: true });
+  assert.equal(postedMessages.some((m) => m.type === "agent_start_run"), false);
+  t.mock.timers.tick(80);
+  const lookup = postedMessages.find((m) => m.type === "agent_search_files");
+  assert.equal(lookup.query, "报告");
+  const result = {
+    type: "agent_search_files_result",
+    request_id: lookup.request_id,
+    query: lookup.query,
+    hits: [{ name: "报告.pdf", path: "C:\\报告.pdf", kind: "file" }],
+  };
+  agent.handleHostMessage(result);
+  assert.equal(dom.mentionPopover.hidden, false);
+  input.dispatchEvent({ type: "compositionstart" });
+  input.dispatchEvent({ type: "keydown", key: "Enter" });
+  assert.equal(dom.mentionPopover.hidden, true);
+  assert.equal(state.attachedFiles.length, 0);
+  input.dispatchEvent({ type: "compositionend" });
+  agent.handleHostMessage(result);
+  assert.equal(dom.mentionPopover.hidden, true, "late suggestion cannot re-open after IME commit");
+  input.dispatchEvent({ type: "blur" });
+
+  upsertSession("s1", "标题");
+  agent.handleHostMessage({ type: "agent_init_state", locale: "en" });
+  await agent.selectSession("s1");
+  agent.startSessionRename({ id: "s1", title: "标题" });
+  const rename = dom.sessionList.querySelector(".session-rename-input");
+  rename.dispatchEvent({ type: "compositionstart" });
+  rename.dispatchEvent({ type: "keydown", key: "Enter" });
+  rename.dispatchEvent({ type: "keydown", key: "Escape" });
+  assert.equal(state.renamingSessionId, "s1");
+  rename.dispatchEvent({ type: "compositionend" });
+  rename.dispatchEvent({ type: "keydown", key: "Enter" });
+  assert.equal(state.renamingSessionId, null);
+});
+
+test("new session and session switches isolate drafts and delayed WebView2 drops", async () => {
+  const { agent, postedMessages, upsertSession } = createAgentHarness();
+  const { dom, state } = agent;
+  upsertSession("work", "Work");
+  upsertSession("family", "Family");
+  await agent.selectSession("work");
+  dom.composerInput.value = "Work draft";
+  agent.attachFiles(["C:\\Work\\budget.xlsx"]);
+  dom.composer.parentNode.dispatchEvent({
+    type: "drop",
+    dataTransfer: { types: ["Files"], files: [{ name: "notes.txt" }] },
+  });
+  const drop = postedMessages.find((msg) => msg.type === "agent_drop_files");
+  await agent.selectSession("family");
+  agent.handleHostMessage({
+    type: "agent_dropped_files",
+    draft_id: drop.draft_id,
+    accepted: ["C:\\Work\\notes.txt"],
+  });
+  assert.equal(state.attachedFiles.length, 0);
+  assert.equal(dom.composerInput.value, "");
+  await agent.selectSession("work");
+  assert.deepEqual(Array.from(state.attachedFiles), ["C:\\Work\\budget.xlsx"]);
+  assert.equal(dom.composerInput.value, "Work draft");
+  dom.btnNewSession.click();
+  assert.equal(dom.attachmentStrip.hidden, true);
+  assert.equal(dom.composerInput.value, "");
+  dom.composerInput.value = "Family prompt";
+  dom.btnSend.click();
+  assert.equal(postedMessages.find((msg) => msg.type === "agent_start_run").attached_files.length, 0);
+});
+
+test("editing a mention or moving its caret cannot silently attach a stale result", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { agent, postedMessages } = createAgentHarness();
+  const { dom, state } = agent;
+  const input = dom.composerInput;
+  input.value = "Read @sales";
+  input.dispatchEvent({ type: "input" });
+  t.mock.timers.tick(80);
+  const lookup = postedMessages.find((msg) => msg.type === "agent_search_files");
+  agent.handleHostMessage({
+    type: "agent_search_files_result",
+    request_id: lookup.request_id,
+    query: "sales",
+    hits: [{ name: "sales.pdf", path: "C:\\sales.pdf", kind: "file" }],
+  });
+  const choice = dom.mentionList.firstChild;
+  assert.ok(choice);
+  input.selectionStart = 2;
+  choice.click();
+  assert.equal(state.attachedFiles.length, 0);
+  assert.equal(dom.mentionPopover.hidden, true);
+});
+
+test("when an attachment becomes unavailable the prompt remains editable for correction", () => {
+  const { agent, emitAgentEvent } = createAgentHarness();
+  const { dom, state } = agent;
+  dom.composerInput.value = "Summarize this";
+  agent.attachFiles(["C:\\Work\\budget.xlsx"]);
+  dom.btnSend.click();
+  emitAgentEvent({ type: "error", run_id: "", code: "attachment_unavailable", message: "Unavailable" });
+  assert.equal(state.pendingStarts.length, 0);
+  assert.equal(dom.composerInput.value, "Summarize this");
+  assert.equal(dom.attachmentStrip.hidden, false);
+  assert.equal(dom.statusText.textContent, "Unavailable");
+  assert.equal(state.messages.length, 0);
+});
+
+test("oversize drops are visible and do not send a partial file list", () => {
+  const { agent, postedMessages } = createAgentHarness();
+  const { dom } = agent;
+  dom.composer.parentNode.dispatchEvent({
+    type: "drop",
+    dataTransfer: { types: ["Files"], files: Array.from({ length: 33 }, (_, i) => ({ name: String(i) })) },
+  });
+  assert.equal(postedMessages.some((m) => m.type === "agent_drop_files"), false);
+  assert.match(dom.statusText.textContent, /32/);
 });

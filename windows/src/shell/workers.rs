@@ -32,7 +32,7 @@ impl ShellRuntime {
             Ok(g) => g,
             Err(poison) => poison.into_inner(),
         };
-        *guard = Some(job);
+        guard.launcher = Some(job);
         cvar.notify_all();
     }
 
@@ -259,6 +259,7 @@ impl ShellRuntime {
         let search_gen = self.core.borrow().search_gen_handle();
         let shutdown_flag = Arc::clone(&self.shutdown_flag);
         let tx = self.search_tx.clone();
+        let agent_tx = self.agent_tx.clone();
         let hwnd_raw = self.hwnd.get();
 
         let normalize_cmp_key = Self::normalize_cmp_key;
@@ -280,7 +281,10 @@ impl ShellRuntime {
                             Ok(g) => g,
                             Err(poison) => poison.into_inner(),
                         };
-                        while guard.is_none() && !shutdown_flag.load(Ordering::Acquire) {
+                        while guard.launcher.is_none()
+                            && guard.mention.is_none()
+                            && !shutdown_flag.load(Ordering::Acquire)
+                        {
                             guard = match cvar.wait(guard) {
                                 Ok(g) => g,
                                 Err(poison) => poison.into_inner(),
@@ -289,10 +293,17 @@ impl ShellRuntime {
                         if shutdown_flag.load(Ordering::Acquire) {
                             return;
                         }
-                        match guard.take() {
-                            Some(job) => job,
-                            None => continue,
+                        if let Some(mention) = guard.mention.take() {
+                            drop(guard);
+                            let _ = agent_tx
+                                .send(AgentUiMsg::FileResults(Box::new(mention.run(&engine))));
+                            post_wakeup(hwnd_raw, WM_APP_AGENT_EVENT);
+                            continue;
                         }
+                        let Some(job) = guard.launcher.take() else {
+                            continue;
+                        };
+                        job
                     };
 
                     let is_stale = |gen_id: u64| -> bool {
@@ -308,7 +319,7 @@ impl ShellRuntime {
                             Err(poison) => poison.into_inner(),
                         };
                         let deadline = Instant::now() + Duration::from_millis(25);
-                        while guard.is_none() && !is_stale(job.generation) {
+                        while guard.launcher.is_none() && !is_stale(job.generation) {
                             let now = Instant::now();
                             if now >= deadline {
                                 break;
@@ -319,7 +330,7 @@ impl ShellRuntime {
                             };
                             guard = next_guard;
                         }
-                        if is_stale(job.generation) || guard.is_some() {
+                        if is_stale(job.generation) || guard.launcher.is_some() {
                             continue;
                         }
                     }
@@ -580,7 +591,7 @@ impl ShellRuntime {
                                     Err(poison) => poison.into_inner(),
                                 };
                                 let deadline = Instant::now() + Duration::from_millis(95);
-                                while guard.is_none() && !is_stale(job.generation) {
+                                while guard.launcher.is_none() && !is_stale(job.generation) {
                                     let now = Instant::now();
                                     if now >= deadline {
                                         break;
@@ -592,7 +603,7 @@ impl ShellRuntime {
                                         };
                                     guard = next_guard;
                                 }
-                                is_stale(job.generation) || guard.is_some()
+                                is_stale(job.generation) || guard.launcher.is_some()
                             };
                             if abort_semantic {
                                 continue;

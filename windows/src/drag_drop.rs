@@ -1,36 +1,71 @@
 //! Native OLE file drag-out (`DoDragDrop` + `BHID_DataObject`) with strict zero-hydration cloud guards.
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+pub(crate) const MAX_AGENT_FILES: usize = 32;
+
+enum FileRejection {
+    Network,
+    Symlink,
+    Cloud,
+    Invalid,
+}
 
 /// Validates that `path` is an existing resident local file or folder safe for OLE drag-out.
 ///
 /// Strictly rejects missing paths, UNC/network paths, symlinks, disallowed reparse points,
 /// and cloud-only OneDrive/iCloud/File Provider placeholders without hydrating file content.
 pub fn validate_draggable_local_file(path: &Path) -> Result<PathBuf> {
-    let raw = path.to_string_lossy();
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        bail!("drag source path cannot be empty");
-    }
-    if is_disallowed_unc_path(trimmed) {
-        bail!("network or UNC paths cannot be dragged from Lumen");
-    }
+    local_drag_path(&path.to_string_lossy()).map_err(|why| {
+        anyhow::anyhow!(match why {
+            FileRejection::Network => "network or UNC paths cannot be dragged from Lumen",
+            FileRejection::Symlink => "symlinks cannot be dragged",
+            FileRejection::Cloud =>
+                "online-only cloud placeholder cannot be dragged without downloading",
+            FileRejection::Invalid => "only readable local files or folders can be dragged",
+        })
+    })
+}
 
+fn local_drag_path(raw: &str) -> Result<PathBuf, FileRejection> {
+    let trimmed = raw.trim();
+    if is_disallowed_unc_path(trimmed) {
+        return Err(FileRejection::Network);
+    }
     let candidate = Path::new(trimmed);
-    let meta = fs::symlink_metadata(candidate)
-        .map_err(|err| anyhow::anyhow!("drag source does not exist or is unreadable: {err}"))?;
+    if !candidate.is_absolute() {
+        return Err(FileRejection::Invalid);
+    }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+        use windows_core::PCWSTR;
+        let Some(Component::Prefix(prefix)) = candidate.components().next() else {
+            return Err(FileRejection::Invalid);
+        };
+        let (Prefix::Disk(drive) | Prefix::VerbatimDisk(drive)) = prefix.kind() else {
+            return Err(FileRejection::Network);
+        };
+        // Drive letters can also point at network shares.
+        let root = [drive as u16, b':' as u16, b'\\' as u16, 0];
+        const DRIVE_REMOTE: u32 = 4;
+        if unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } == DRIVE_REMOTE {
+            return Err(FileRejection::Network);
+        }
+    }
+    let meta = fs::symlink_metadata(candidate).map_err(|_| FileRejection::Invalid)?;
     if meta.file_type().is_symlink() {
-        bail!("symlinks cannot be dragged");
+        return Err(FileRejection::Symlink);
     }
     if !meta.is_file() && !meta.is_dir() {
-        bail!("only resident local files or folders can be dragged");
+        return Err(FileRejection::Invalid);
     }
-    if crate::preview::is_path_cloud_placeholder_or_disallowed(candidate) {
-        bail!("online-only cloud placeholder cannot be dragged without downloading");
+    if crate::preview::metadata_is_cloud_placeholder_or_disallowed(candidate, &meta) {
+        return Err(FileRejection::Cloud);
     }
-
     Ok(strip_verbatim_local_drive(trimmed))
 }
 
@@ -46,7 +81,7 @@ pub fn validate_agent_dropped_files(
     let mut rejected = Vec::new();
     let mut seen = HashSet::new();
 
-    for raw in paths {
+    for raw in paths.iter().take(MAX_AGENT_FILES) {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             continue;
@@ -55,31 +90,27 @@ pub fn validate_agent_dropped_files(
         if !seen.insert(dedup_key) {
             continue;
         }
-        if accepted.len() >= 32 {
-            break;
-        }
-
-        let candidate = Path::new(trimmed);
         let name = trimmed
             .rsplit(['\\', '/'])
             .find(|seg| !seg.is_empty())
             .unwrap_or(trimmed)
             .to_string();
 
-        match validate_draggable_local_file(candidate) {
+        let path = if lumen::agent::policy::is_blocked_agent_path(Path::new(trimmed)) {
+            Err(FileRejection::Invalid)
+        } else {
+            local_drag_path(trimmed)
+        };
+        match path {
             Ok(clean) => {
                 accepted.push(clean.to_string_lossy().into_owned());
             }
-            Err(err) => {
-                let msg = err.to_string();
-                let reason = if msg.contains("cloud placeholder") {
-                    "cloud_placeholder"
-                } else if msg.contains("symlink") {
-                    "symlink"
-                } else if msg.contains("UNC") || msg.contains("network") {
-                    "network_path"
-                } else {
-                    "invalid"
+            Err(why) => {
+                let reason = match why {
+                    FileRejection::Cloud => "cloud_placeholder",
+                    FileRejection::Symlink => "symlink",
+                    FileRejection::Network => "network_path",
+                    FileRejection::Invalid => "invalid",
                 };
                 rejected.push(crate::protocol::AgentRejectedFile {
                     path: trimmed.to_string(),
@@ -91,6 +122,20 @@ pub fn validate_agent_dropped_files(
     }
 
     (accepted, rejected)
+}
+
+/// Recheck at Send: a drop can have been evicted, deleted or replaced, and
+/// indexed mentions arrive without a prior filesystem check. Never send a
+/// partial selection when the user asked the model to consider all of it.
+pub(crate) fn validate_agent_turn_files(paths: Vec<String>) -> Option<Vec<String>> {
+    if paths.is_empty() {
+        return Some(paths);
+    }
+    if paths.len() > MAX_AGENT_FILES {
+        return None;
+    }
+    let (accepted, rejected) = validate_agent_dropped_files(&paths);
+    (rejected.is_empty() && !accepted.is_empty()).then_some(accepted)
 }
 
 fn is_disallowed_unc_path(raw: &str) -> bool {
@@ -252,7 +297,7 @@ pub fn start_native_file_drag(path: &Path) -> Result<bool> {
 #[cfg(not(windows))]
 pub fn start_native_file_drag(path: &Path) -> Result<bool> {
     let _ = validate_draggable_local_file(path)?;
-    bail!("native OLE drag-out is only supported on Windows")
+    anyhow::bail!("native OLE drag-out is only supported on Windows")
 }
 
 #[cfg(test)]
@@ -326,6 +371,20 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn agent_rejects_private_files_and_limits_failed_drops() {
+        let root = unique_temp_dir("agent-privacy");
+        fs::create_dir_all(&root).unwrap();
+        let secret = root.join("provider-keys.json");
+        fs::write(&secret, b"{}").unwrap();
+        let mut inputs = vec![secret.display().to_string()];
+        inputs.extend((1..40).map(|i| root.join(i.to_string()).display().to_string()));
+        let (accepted, rejected) = validate_agent_dropped_files(&inputs);
+        assert!(accepted.is_empty());
+        assert_eq!(rejected.len(), 32);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

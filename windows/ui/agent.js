@@ -26,6 +26,7 @@
     selectedModelOverride: null,
     attachedFiles: [],
     mentionSuggestions: [],
+    mentionQuery: "",
     mentionSelectedIndex: 0,
     mentionRequestId: 0,
     mentionDebounceTimer: null,
@@ -61,11 +62,28 @@
 
   let lastAppliedLocale = "";
   let selectSessionSeq = 0;
-  let isComposerComposing = false;
+  const sessionDrafts = new Map();
+  let composerId = 1;
+  let composingInput = null;
+
+  function watchComposition(input) {
+    input.addEventListener("compositionstart", () => {
+      composingInput = input;
+      if (input === dom.composerInput) dismissMentionPopover();
+    });
+    input.addEventListener("compositionend", () => {
+      if (composingInput !== input) return;
+      composingInput = null;
+      if (input === dom.composerInput) scheduleMentionLookup();
+    });
+    input.addEventListener("blur", () => {
+      if (composingInput === input) composingInput = null;
+    });
+  }
 
   function isImeComposingEvent(e) {
     return (
-      isComposerComposing ||
+      composingInput === e.currentTarget ||
       Boolean(e && (e.isComposing || e.key === "Process" || e.keyCode === 229 || e.which === 229))
     );
   }
@@ -669,6 +687,27 @@
     } catch (_) {}
   }
 
+  // A background approval can switch conversations while a file drop is in flight.
+  // Keep unsent drafts only in memory, scoped to their own conversation.
+  function switchComposer(id, remember = true) {
+    const previous = state.activeSessionId;
+    if (remember && previous && (dom.composerInput.value || state.attachedFiles.length)) {
+      sessionDrafts.set(previous, { text: dom.composerInput.value, files: state.attachedFiles });
+    }
+    const draft = sessionDrafts.get(id);
+    sessionDrafts.delete(id);
+    composerId++;
+    composingInput = null;
+    dismissMentionPopover();
+    state.activeSessionId = id;
+    dom.composerInput.value = draft ? draft.text : "";
+    state.attachedFiles = draft ? draft.files : [];
+    renderAttachmentStrip();
+    state.lastFailedTurn = null;
+    showError("");
+    showStatus("");
+  }
+
   async function selectSession(id) {
     const reqSeq = ++selectSessionSeq;
     let res = null;
@@ -679,7 +718,7 @@
     }
     if (reqSeq !== selectSessionSeq) return;
     if (!res || !res.detail) return;
-    state.activeSessionId = res.detail.session.id;
+    if (state.activeSessionId !== res.detail.session.id) switchComposer(res.detail.session.id);
     state.messages = res.detail.messages || [];
     state.toolRuns = res.detail.tool_runs || [];
     if (res.detail.session.workspace_dir) {
@@ -755,6 +794,7 @@
   }
 
   function renderSessions() {
+    if (state.renamingSessionId && composingInput?.classList.contains("session-rename-input")) return;
     dom.sessionList.textContent = "";
     if (!state.sessions.length) {
       const empty = document.createElement("p");
@@ -778,12 +818,13 @@
         input.addEventListener("input", () => {
           state.renameDraft = input.value;
         });
+        watchComposition(input);
         input.addEventListener("keydown", (e) => {
           if (isImeComposingEvent(e)) return;
           if (e.key === "Enter") {
             e.preventDefault();
             e.stopPropagation();
-            commitSessionRename(s.id);
+            if (!e.repeat) commitSessionRename(s.id);
           } else if (e.key === "Escape") {
             e.preventDefault();
             e.stopPropagation();
@@ -895,9 +936,10 @@
         }
         state.pendingStarts = state.pendingStarts.filter((p) => p.sessionId !== s.id);
         await callRpc({ op: "delete_session", session_id: s.id });
+        sessionDrafts.delete(s.id);
         if (state.activeSessionId === s.id) {
           selectSessionSeq++;
-          state.activeSessionId = null;
+          switchComposer(null, false);
           state.draftToken++;
           state.messages = [];
           state.toolRuns = [];
@@ -1646,21 +1688,24 @@
   }
 
   function attachFiles(paths) {
-    if (!Array.isArray(paths) || !paths.length) return;
-    const existingKeys = new Set(state.attachedFiles.map((p) => p.toLowerCase()));
-    let changed = false;
+    const keys = new Set(state.attachedFiles.map((p) => p.toLowerCase()));
+    const additions = [];
     for (const raw of paths) {
-      const trimmed = String(raw || "").trim();
-      if (!trimmed || state.attachedFiles.length >= 32) continue;
+      const trimmed = raw.trim();
       const key = trimmed.toLowerCase();
-      if (existingKeys.has(key)) continue;
-      existingKeys.add(key);
-      state.attachedFiles.push(trimmed);
-      changed = true;
+      if (!trimmed || keys.has(key)) continue;
+      if (keys.size >= 32) {
+        showStatus(tKey("agent.attachment_limit"));
+        return false;
+      }
+      keys.add(key);
+      additions.push(trimmed);
     }
-    if (changed) {
+    if (additions.length) {
+      state.attachedFiles.push(...additions);
       renderAttachmentStrip();
     }
+    return true;
   }
 
   function removeAttachedFile(path) {
@@ -1738,6 +1783,8 @@
   }
 
   function dismissMentionPopover() {
+    state.mentionRequestId++;
+    state.mentionQuery = "";
     if (state.mentionDebounceTimer !== null) {
       clearTimeout(state.mentionDebounceTimer);
       state.mentionDebounceTimer = null;
@@ -1798,22 +1845,17 @@
       dom.mentionList.appendChild(btn);
     });
     dom.mentionPopover.hidden = false;
+    dom.mentionList.children[state.mentionSelectedIndex]?.scrollIntoView?.({ block: "nearest" });
   }
 
   function scheduleMentionLookup() {
-    if (state.mentionDebounceTimer !== null) {
-      clearTimeout(state.mentionDebounceTimer);
-      state.mentionDebounceTimer = null;
-    }
+    dismissMentionPopover();
     const token = extractActiveMention(dom.composerInput.value, dom.composerInput.selectionStart);
-    if (!token) {
-      dismissMentionPopover();
-      return;
-    }
+    if (!token) return;
     const query = token.query;
     state.mentionDebounceTimer = setTimeout(() => {
       state.mentionDebounceTimer = null;
-      const reqId = ++state.mentionRequestId;
+      const reqId = state.mentionRequestId;
       postToHost({
         type: "agent_search_files",
         request_id: reqId,
@@ -1825,18 +1867,22 @@
 
   function applyMentionSelection(hit) {
     if (!hit || !hit.path) return;
-    attachFiles([hit.path]);
     const val = dom.composerInput.value;
     const token = extractActiveMention(val, dom.composerInput.selectionStart);
+    if (!token || token.query !== state.mentionQuery || !state.mentionSuggestions.includes(hit)) {
+      dismissMentionPopover();
+      return;
+    }
+    if (!attachFiles([hit.path])) {
+      dismissMentionPopover();
+      return;
+    }
     const displayName = hit.name || basenameOfPath(hit.path);
     const replacement = "@" + displayName + " ";
-    if (token) {
-      const nextVal = val.slice(0, token.start) + replacement + val.slice(token.end);
-      dom.composerInput.value = nextVal;
-      const nextCursor = token.start + replacement.length;
-      if (typeof dom.composerInput.setSelectionRange === "function") {
-        dom.composerInput.setSelectionRange(nextCursor, nextCursor);
-      }
+    dom.composerInput.value = val.slice(0, token.start) + replacement + val.slice(token.end);
+    const nextCursor = token.start + replacement.length;
+    if (typeof dom.composerInput.setSelectionRange === "function") {
+      dom.composerInput.setSelectionRange(nextCursor, nextCursor);
     }
     dismissMentionPopover();
     dom.composerInput.focus();
@@ -1860,24 +1906,20 @@
   }
 
   function handleDroppedFilesEvent(e) {
-    const files = Array.from((e && e.dataTransfer && e.dataTransfer.files) || []);
-    if (!files.length) return;
-    if (
-      window.chrome &&
-      window.chrome.webview &&
-      typeof window.chrome.webview.postMessageWithAdditionalObjects === "function"
-    ) {
-      window.chrome.webview.postMessageWithAdditionalObjects(
-        { type: "agent_drop_files", paths: [] },
-        files
-      );
+    const files = e.dataTransfer.files;
+    if (!files || !files.length) return;
+    if (files.length > 32) {
+      showStatus(tKey("agent.attachment_limit"));
       return;
     }
-    const paths = files
-      .map((f) => (f && typeof f.path === "string" ? f.path : ""))
-      .filter(Boolean);
-    if (paths.length) {
-      postToHost({ type: "agent_drop_files", paths });
+    try {
+      // Paths come only from native ICoreWebView2File objects. No JS path fallback.
+      window.chrome.webview.postMessageWithAdditionalObjects(
+        { type: "agent_drop_files", draft_id: composerId },
+        Array.from(files)
+      );
+    } catch {
+      showStatus(tKey("agent.drop_invalid_rejected", { count: String(files.length) }));
     }
   }
 
@@ -2185,7 +2227,10 @@
     const options = opts || {};
     const text = (overrideText !== undefined ? overrideText : dom.composerInput.value).trim();
     if (!text || isCurrentViewBusy()) return;
-    if (overrideText === undefined) dom.composerInput.value = "";
+    if (overrideText === undefined) {
+      dom.composerInput.value = "";
+      composerId++;
+    }
     dismissMentionPopover();
     const targetAttachedFiles =
       options.attachedFiles !== undefined
@@ -2247,7 +2292,7 @@
       updateWorkspaceLabel();
     }
     if (failed.sessionId && state.activeSessionId !== failed.sessionId) {
-      state.activeSessionId = failed.sessionId;
+      switchComposer(failed.sessionId);
     }
     sendPrompt(failed.prompt, {
       isRetry: true,
@@ -2326,6 +2371,7 @@
           } else if (
             state.activeSessionId === null &&
             state.messages.length === 0 &&
+            !dom.composerInput.value && !state.attachedFiles.length &&
             !isCurrentViewStarting()
           ) {
             state.activeSessionId = sessionId;
@@ -2347,7 +2393,7 @@
         const run = existing || createLiveRunState(ev.run_id, ev.session_id || null, null);
         if (ev.session_id) run.sessionId = ev.session_id;
         state.runsById.set(ev.run_id, run);
-        state.activeSessionId = ev.session_id || state.activeSessionId;
+        if (ev.session_id && ev.session_id !== state.activeSessionId) switchComposer(ev.session_id);
         cancelPendingLiveRender();
         resetLiveNodes();
         updateRunControls();
@@ -2521,6 +2567,23 @@
       }
       case "error": {
         const runId = ev.run_id ? String(ev.run_id).trim() : "";
+        if (!runId && ev.code === "attachment_unavailable") {
+          const pending = consumePendingStartForPreRunError(ev.session_id || null);
+          if (!pending || !isRunVisible(pending)) break;
+          const turn = pending.turnRequest;
+          const last = state.messages[state.messages.length - 1];
+          if (last && last.id < 0 && last.role === "user" && last.content === turn.prompt) {
+            state.messages.pop();
+            renderTimeline();
+          }
+          if (!dom.composerInput.value && !state.attachedFiles.length) {
+            dom.composerInput.value = turn.prompt;
+            attachFiles(turn.attachedFiles);
+          }
+          showStatus(ev.message);
+          updateRunControls();
+          break;
+        }
         if (!runId) {
           const evSessionId = ev.session_id || null;
           const pendingCopy = state.pendingStarts.find((p) =>
@@ -2671,23 +2734,27 @@
           dismissMentionPopover();
           break;
         }
+        state.mentionQuery = msg.query;
         state.mentionSuggestions = Array.isArray(msg.hits) ? msg.hits.slice(0, 6) : [];
         state.mentionSelectedIndex = 0;
         renderMentionPopover();
         break;
       }
       case "agent_dropped_files": {
+        if (msg.draft_id !== composerId) break;
         const accepted = Array.isArray(msg.accepted) ? msg.accepted : [];
         const rejected = Array.isArray(msg.rejected) ? msg.rejected : [];
-        if (accepted.length) {
-          attachFiles(accepted);
-        }
-        if (rejected.length) {
+        const before = state.attachedFiles.length;
+        if (!attachFiles(accepted)) break;
+        const added = state.attachedFiles.length - before;
+        if (!accepted.length && !rejected.length) {
+          showStatus(tKey("agent.drop_unavailable"));
+        } else if (rejected.length) {
           const hasCloud = rejected.some((r) => r && r.reason === "cloud_placeholder");
           let notice = "";
-          if (accepted.length > 0) {
+          if (added > 0) {
             notice = tKey("agent.drop_mixed_rejected", {
-              accepted: String(accepted.length),
+              accepted: String(added),
               rejected: String(rejected.length),
             });
           } else if (hasCloud) {
@@ -2700,6 +2767,8 @@
             });
           }
           showStatus(notice);
+        } else {
+          showStatus("");
         }
         break;
       }
@@ -2744,15 +2813,12 @@
   });
   dom.btnNewSession.addEventListener("click", () => {
     selectSessionSeq++;
-    state.activeSessionId = null;
+    switchComposer(null);
     state.draftToken++;
     state.messages = [];
     state.toolRuns = [];
     cancelPendingLiveRender();
     resetLiveNodes();
-    state.lastFailedTurn = null;
-    showError("");
-    showStatus("");
     renderSessions();
     renderTimeline();
     updateRunControls();
@@ -2835,20 +2901,14 @@
       postToHost({ type: "agent_cancel", run_id: visibleRun.runId });
     }
   });
-  dom.composerInput.addEventListener("compositionstart", () => {
-    isComposerComposing = true;
-  });
-  dom.composerInput.addEventListener("compositionend", () => {
-    isComposerComposing = false;
-  });
-  dom.composerInput.addEventListener("blur", () => {
-    isComposerComposing = false;
-  });
-  dom.composerInput.addEventListener("input", () => {
-    scheduleMentionLookup();
+  watchComposition(dom.composerInput);
+  dom.composerInput.addEventListener("input", (e) => {
+    if (!isImeComposingEvent(e)) scheduleMentionLookup();
   });
   dom.composerInput.addEventListener("keydown", (e) => {
-    if (isImeComposingEvent(e)) {
+    if (isImeComposingEvent(e)) return;
+    if (e.key === "Enter" && e.repeat && !e.shiftKey) {
+      e.preventDefault();
       return;
     }
     if (dom.mentionPopover && !dom.mentionPopover.hidden && state.mentionSuggestions.length > 0) {

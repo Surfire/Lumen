@@ -318,6 +318,12 @@ pub(super) enum PreviewWorkerMsg {
     Render(PreviewRenderResultMsg),
 }
 
+#[derive(Default)]
+pub(super) struct PendingSearch {
+    pub(super) launcher: Option<AsyncSearchJob>,
+    pub(super) mention: Option<AgentFileSearch>,
+}
+
 pub(super) struct AsyncSearchJob {
     pub(super) generation: u64,
     pub(super) state: QueryState,
@@ -349,6 +355,7 @@ pub(super) struct AiStreamMsg {
 
 pub(super) enum AgentUiMsg {
     ForwardEvent(String),
+    FileResults(Box<HostToUi>),
     Escalate {
         session_id: String,
         event_json: String,
@@ -1020,7 +1027,7 @@ pub(super) struct ShellRuntime {
     pub(super) preview_tx: Sender<PreviewWorkerMsg>,
     pub(super) search_rx: Receiver<SearchWorkerEvent>,
     pub(super) search_tx: Sender<SearchWorkerEvent>,
-    pub(super) pending_search: Arc<(Mutex<Option<AsyncSearchJob>>, Condvar)>,
+    pub(super) pending_search: Arc<(Mutex<PendingSearch>, Condvar)>,
     pub(super) pending_preview_render: Arc<(Mutex<Option<PreviewRenderJob>>, Condvar)>,
     pub(super) show_probe_rx: Receiver<ShowProbeResult>,
     pub(super) show_probe_tx: Sender<ShowProbeResult>,
@@ -1706,16 +1713,7 @@ impl ShellRuntime {
     ) {
         self.hide_panel();
         let (dark_mode, is_zh, locale, registry, ws) = {
-            let mut core = self.core.borrow_mut();
-            if let Some(sid) = select_session_id {
-                core.pending_agent_session_id = Some(sid.to_string());
-            }
-            if draft_prompt.is_some() {
-                core.pending_agent_draft_prompt = draft_prompt.clone();
-            }
-            if initial_prompt.is_none() && !attached_files.is_empty() {
-                core.pending_agent_attached_files = attached_files.clone();
-            }
+            let core = self.core.borrow();
             let derived_ws = core
                 .scope_stack
                 .last()
@@ -1752,23 +1750,21 @@ impl ShellRuntime {
             dark_mode,
         ) {
             Ok(()) => {
-                self.core
-                    .borrow_mut()
-                    .set_agent_backdrop_active(self.agent_window.backdrop_active());
-                let init_attached = if initial_prompt
-                    .as_deref()
-                    .is_some_and(|p| !p.trim().is_empty())
                 {
-                    Vec::new()
-                } else {
-                    attached_files.clone()
-                };
-                let init_state = self.core.borrow().build_agent_init_state(
-                    select_session_id.map(str::to_string),
-                    draft_prompt,
-                    init_attached,
-                );
-                self.agent_window.send_to_ui(&init_state);
+                    let mut core = self.core.borrow_mut();
+                    core.set_agent_backdrop_active(self.agent_window.backdrop_active());
+                    core.pending_agent_session_id = select_session_id.map(str::to_owned);
+                    core.pending_agent_draft_prompt = draft_prompt;
+                    core.pending_agent_attached_files = if initial_prompt.is_none() {
+                        attached_files.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    // Cold windows consume the same handoff on AgentWindowReady.
+                    if self.agent_window.is_ready() {
+                        self.agent_window.send_to_ui(&core.take_agent_init_state());
+                    }
+                }
                 if let Some(prompt) = initial_prompt
                     && !prompt.trim().is_empty()
                 {
@@ -3176,6 +3172,11 @@ impl ShellRuntime {
     fn drain_agent_events(&self) {
         while let Ok(msg) = self.agent_rx.try_recv() {
             match msg {
+                AgentUiMsg::FileResults(msg) => {
+                    if self.agent_window.is_ready() {
+                        self.agent_window.send_to_ui(&msg);
+                    }
+                }
                 AgentUiMsg::ForwardEvent(event_json) => {
                     let action = self.agent_window.note_agent_event(&event_json);
                     if action.requires_foreground_approval
@@ -3578,6 +3579,11 @@ impl ShellRuntime {
                 }
                 HostEffect::SendToAgent(msg) => {
                     self.agent_window.send_to_ui(&msg);
+                }
+                HostEffect::SearchAgentFiles(job) => {
+                    let (lock, cvar) = &*self.pending_search;
+                    lock.lock().unwrap_or_else(|e| e.into_inner()).mention = Some(job);
+                    cvar.notify_one();
                 }
                 HostEffect::StartAgentWorkspaceRun {
                     session_id,
@@ -4475,7 +4481,7 @@ pub fn run_desktop_shell(start_hidden: bool) -> Result<()> {
         preview_tx,
         search_rx,
         search_tx,
-        pending_search: Arc::new((Mutex::new(None), Condvar::new())),
+        pending_search: Arc::default(),
         pending_preview_render: Arc::new((Mutex::new(None), Condvar::new())),
         show_probe_rx,
         show_probe_tx,

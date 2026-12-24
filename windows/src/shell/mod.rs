@@ -193,6 +193,14 @@ pub enum SearchWorkerEvent {
     },
 }
 
+/// Latest indexed-name lookup, coalesced independently of launcher searches.
+#[derive(Clone, Debug)]
+pub struct AgentFileSearch {
+    request_id: u64,
+    query: String,
+    limit: usize,
+}
+
 /// Side-effect commands produced by pure `HostCore` state transitions for the native shell.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
@@ -222,6 +230,7 @@ pub enum HostEffect {
         attached_files: Vec<String>,
     },
     SendToAgent(HostToUi),
+    SearchAgentFiles(AgentFileSearch),
     StartAgentWorkspaceRun {
         session_id: Option<String>,
         prompt: String,

@@ -7804,6 +7804,8 @@ final class LauncherSmoke {
         defer { turnModel.close() }
         var turnCompletedCount = 0
         turnModel.maxEmbeddingBatchesPerTurn = { 1 }
+        // Mirror the app's handoff to the image queue before coverage can restart text work.
+        turnModel.shouldDeferEmbeddingsToImages = { turnCompletedCount > 0 }
         turnModel.onEmbeddingsTurnCompleted = { turnCompletedCount += 1 }
         turnModel.start(automaticallyIndex: false)
         try await until("phase3 turn fixture did not become ready") {

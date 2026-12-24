@@ -11,7 +11,7 @@ use crate::engine::EngineEvent;
 use crate::hotkey::{HotKeyRegistration, WinTapRecorderGuard};
 use crate::icons::load_embedded_app_icon;
 use crate::protocol::{IndexStatusView, ScriptOutputView};
-use crate::quicklook::{QuickLookHook, set_quicklook_floating_preview_state};
+use crate::quicklook::{self, ProbeOwner, QuickLookHook, set_quicklook_floating_preview_state};
 use crate::security::ensure_private_dir;
 use crate::selection::Win32SelectionAdapter;
 use crate::settings_window::SettingsWindow;
@@ -280,9 +280,8 @@ pub(super) enum ShowProbeJob {
 }
 
 pub(super) struct QuickLookProbeJob {
-    pub(super) generation: u64,
-    pub(super) fg_hwnd: isize,
-    pub(super) active_tab_hwnd: isize,
+    pub(super) generation: usize,
+    pub(super) owner: ProbeOwner,
 }
 
 #[derive(Default)]
@@ -293,8 +292,7 @@ pub(super) struct ShowProbeQueue {
 
 pub(super) enum ShowProbeResult {
     QuickLookSelection {
-        generation: u64,
-        fg_hwnd: isize,
+        generation: usize,
         paths: Vec<PathBuf>,
     },
     PassiveShow {
@@ -992,7 +990,7 @@ unsafe extern "system" fn foreground_win_event_proc(
 pub(super) struct ShellRuntime {
     pub(super) hwnd: Cell<isize>,
     pub(super) floating_hwnd: Cell<isize>,
-    pub(super) floating_owner_hwnd: Cell<isize>,
+    pub(super) floating_owner: Cell<Option<ProbeOwner>>,
     pub(super) floating_showing: Cell<bool>,
     pub(super) win_event_hook: Cell<isize>,
     pub(super) quicklook_hook: RefCell<QuickLookHook>,
@@ -1025,7 +1023,6 @@ pub(super) struct ShellRuntime {
     pub(super) show_probe_rx: Receiver<ShowProbeResult>,
     pub(super) show_probe_tx: Sender<ShowProbeResult>,
     pub(super) pending_show_probe: Arc<(Mutex<ShowProbeQueue>, Condvar)>,
-    pub(super) quicklook_probe_gen: Cell<u64>,
     pub(super) ai_rx: Receiver<AiStreamMsg>,
     pub(super) ai_tx: Sender<AiStreamMsg>,
     pub(super) script_rx: Receiver<(ScriptMode, ScriptOutputView)>,
@@ -2150,6 +2147,7 @@ impl ShellRuntime {
     }
 
     fn show_panel_with_t0(self: &Rc<Self>, t0: Instant) {
+        quicklook::cancel_probe();
         if self.main_hwnd().is_none() {
             return;
         }
@@ -2699,7 +2697,7 @@ impl ShellRuntime {
             (core.is_zh(), core.floating_preview_from_explorer())
         };
         if !from_explorer {
-            self.floating_owner_hwnd.set(0);
+            self.floating_owner.set(None);
         }
         let Some(floating_hwnd) = self.ensure_floating_window() else {
             crate::quicklook::set_quicklook_floating_preview_state_with_owner(0, 0, false);
@@ -2712,7 +2710,7 @@ impl ShellRuntime {
             return;
         };
         let owner_for_hook = if from_explorer {
-            self.floating_owner_hwnd.get()
+            self.floating_owner.get().map_or(0, |owner| owner.hwnd)
         } else {
             0
         };
@@ -2731,7 +2729,7 @@ impl ShellRuntime {
         }
 
         let owner_hwnd = if from_explorer {
-            let raw = self.floating_owner_hwnd.get();
+            let raw = self.floating_owner.get().map_or(0, |owner| owner.hwnd);
             (raw != 0)
                 .then_some(HWND(raw as *mut core::ffi::c_void))
                 .filter(|h| unsafe { IsWindow(Some(*h)).as_bool() })
@@ -2789,7 +2787,7 @@ impl ShellRuntime {
                     core.set_floating_preview_from_explorer(false);
                     core.set_floating_preview_state(PreviewUiState::Hidden);
                     drop(core);
-                    self.floating_owner_hwnd.set(0);
+                    self.floating_owner.set(None);
                     unsafe {
                         let _ = ShowWindow(floating_hwnd, SW_HIDE);
                     }
@@ -2827,15 +2825,9 @@ impl ShellRuntime {
     }
 
     fn hide_floating_preview(&self, restore_focus: bool) {
-        self.quicklook_probe_gen
-            .set(self.quicklook_probe_gen.get().wrapping_add(1).max(1));
+        quicklook::cancel_probe();
         crate::quicklook::set_quicklook_floating_preview_state_with_owner(0, 0, false);
-        let from_explorer = self
-            .core
-            .try_borrow()
-            .map(|c| c.floating_preview_from_explorer())
-            .unwrap_or(false);
-        let owner_raw = self.floating_owner_hwnd.replace(0);
+        let previous_owner = self.floating_owner.take();
         if let Ok(mut core) = self.core.try_borrow_mut() {
             core.cancel_preview_render();
             core.cancel_preview_hydration();
@@ -2856,15 +2848,15 @@ impl ShellRuntime {
             self.note_aux_window_hidden();
         }
         if restore_focus {
-            if (from_explorer || owner_raw != 0) && owner_raw != 0 {
-                let owner = HWND(owner_raw as *mut core::ffi::c_void);
+            if let Some(origin) = previous_owner {
+                let owner = HWND(origin.hwnd as *mut core::ffi::c_void);
                 let fg = unsafe { GetForegroundWindow() };
                 let floating_raw = self.floating_hwnd.get();
                 let focus_is_ours = fg.is_invalid()
                     || fg.0 as isize == floating_raw
                     || (floating_raw != 0
                         && unsafe { GetAncestor(fg, GA_ROOT) }.0 as isize == floating_raw);
-                if focus_is_ours && unsafe { IsWindow(Some(owner)).as_bool() } {
+                if focus_is_ours && quicklook::current_owner(origin.hwnd) == Some(origin) {
                     unsafe {
                         let _ = SetForegroundWindow(owner);
                     }
@@ -3235,36 +3227,25 @@ impl ShellRuntime {
     fn drain_show_probe_events(self: &Rc<Self>) {
         while let Ok(res) = self.show_probe_rx.try_recv() {
             let effects = match res {
-                ShowProbeResult::QuickLookSelection {
-                    generation,
-                    fg_hwnd,
-                    paths,
-                } => {
-                    if generation != self.quicklook_probe_gen.get() || paths.is_empty() {
-                        Vec::new()
-                    } else {
-                        let fg_now = unsafe { GetForegroundWindow() }.0 as isize;
-                        let target = HWND(fg_hwnd as *mut core::ffi::c_void);
-                        let valid_owner = unsafe { IsWindow(Some(target)).as_bool() }
-                            && (fg_now == fg_hwnd
-                                || fg_now == self.floating_hwnd.get()
-                                || (self.floating_hwnd.get() != 0
-                                    && unsafe { GetAncestor(HWND(fg_now as *mut _), GA_ROOT) }.0
-                                        as isize
-                                        == self.floating_hwnd.get()));
-                        if !valid_owner {
-                            Vec::new()
-                        } else {
-                            self.floating_owner_hwnd.set(fg_hwnd);
-                            let path_strings: Vec<String> = paths
-                                .into_iter()
-                                .map(|p| p.to_string_lossy().into_owned())
-                                .collect();
-                            self.core
-                                .borrow_mut()
-                                .open_explorer_quicklook_snapshot(path_strings, fg_hwnd)
-                        }
+                ShowProbeResult::QuickLookSelection { generation, paths } => {
+                    let foreground = unsafe { GetForegroundWindow() };
+                    let Some(owner) = quicklook::finish_probe(
+                        generation,
+                        quicklook::current_owner(foreground.0 as isize),
+                    ) else {
+                        continue;
+                    };
+                    if paths.is_empty() {
+                        continue;
                     }
+                    self.floating_owner.set(Some(owner));
+                    let path_strings = paths
+                        .into_iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect();
+                    self.core
+                        .borrow_mut()
+                        .open_explorer_quicklook_snapshot(path_strings, owner.hwnd)
                 }
                 ShowProbeResult::PassiveShow {
                     generation,
@@ -4444,7 +4425,7 @@ pub fn run_desktop_shell(start_hidden: bool) -> Result<()> {
     let runtime = Rc::new(ShellRuntime {
         hwnd: Cell::new(0),
         floating_hwnd: Cell::new(0),
-        floating_owner_hwnd: Cell::new(0),
+        floating_owner: Cell::new(None),
         floating_showing: Cell::new(false),
         win_event_hook: Cell::new(0),
         quicklook_hook: RefCell::new(QuickLookHook::new()),
@@ -4477,7 +4458,6 @@ pub fn run_desktop_shell(start_hidden: bool) -> Result<()> {
         show_probe_rx,
         show_probe_tx,
         pending_show_probe: Arc::new((Mutex::new(ShowProbeQueue::default()), Condvar::new())),
-        quicklook_probe_gen: Cell::new(0),
         ai_rx,
         ai_tx,
         script_rx,
@@ -4853,8 +4833,11 @@ fn handle_main_message(
             LRESULT(0)
         }
         WM_APP_QUICKLOOK_TRIGGER => {
-            let fg_hwnd = wparam.0 as isize;
-            let active_tab_hwnd = lparam.0;
+            let generation = wparam.0;
+            let request = quicklook::probe_owner(generation);
+            if generation != 0 && request.is_none() {
+                return LRESULT(0);
+            }
             let floating_visible = runtime
                 .floating_hwnd()
                 .is_some_and(|fh| unsafe { IsWindowVisible(fh).as_bool() });
@@ -4867,16 +4850,9 @@ fn handle_main_message(
                 runtime.hide_floating_preview(true);
                 return LRESULT(0);
             }
-            if fg_hwnd == 0 {
-                return LRESULT(0);
+            if let Some(owner) = request {
+                runtime.schedule_quicklook_probe(QuickLookProbeJob { generation, owner });
             }
-            let next_gen = runtime.quicklook_probe_gen.get().wrapping_add(1).max(1);
-            runtime.quicklook_probe_gen.set(next_gen);
-            runtime.schedule_quicklook_probe(QuickLookProbeJob {
-                generation: next_gen,
-                fg_hwnd,
-                active_tab_hwnd,
-            });
             LRESULT(0)
         }
         WM_APP_QUICKLOOK_NAV => {

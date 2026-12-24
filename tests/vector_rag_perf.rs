@@ -356,60 +356,17 @@ fn rag_hybrid_rrf_surfaces_semantic_hits_without_keyword_overlap_and_preserves_e
     )
     .unwrap();
     let writer = Connection::open(&db).unwrap();
-    writer
-        .execute_batch("INSERT INTO name_fts(name_fts) VALUES('delete-all'); INSERT INTO content_fts(content_fts) VALUES('delete-all'); DELETE FROM item; DELETE FROM document; DELETE FROM semantic_chunk;")
-        .unwrap();
-    let insert_doc = |id: i64,
-                      path: &PathBuf,
-                      name: &str,
-                      avail: &str,
-                      body: Option<&str>,
-                      mtime: i64| {
-        let s = path.to_string_lossy().into_owned();
-        writer
-            .execute(
-                "INSERT INTO item(id,path,display,kind,availability,name,full,initials,searchable_path,mtime)
-                 VALUES(?1,?2,?3,'file',?4,?3,'','',?5,?6)",
-                params![id, s, name, avail, s.to_lowercase(), mtime],
-            )
-            .unwrap();
-        if let Some(text) = body {
-            let lower = text.to_lowercase();
-            writer
-                .execute(
-                    "INSERT INTO document(id,body,normalized) VALUES(?1,?2,?3)",
-                    params![id, text, lower],
-                )
-                .unwrap();
-            writer
-                .execute(
-                    "INSERT INTO content_fts(rowid,normalized) VALUES(?1,?2)",
-                    params![id, lower],
-                )
-                .unwrap();
-            writer
-                .execute(
-                    "INSERT INTO semantic_chunk(id,document_id,start_byte,end_byte) VALUES(?1,?1,0,?2)",
-                    params![id, text.len() as i64],
-                )
-                .unwrap();
-        }
-    };
+    // Keep the scan's document IDs, stamps and FTS rows together. Replacing
+    // item IDs left document_state keyed to filesystem enumeration order.
+    let cloud = p_cloud.to_str().unwrap();
+    writer.execute(
+        "INSERT INTO item(path,display,kind,availability,name,full,initials,searchable_path,mtime)
+         VALUES(?1,'cloud-placeholder.pdf','file','placeholder','cloud-placeholder.pdf','','',?2,300)",
+        params![cloud, cloud.to_lowercase()],
+    ).unwrap();
 
-    insert_doc(1, &p_lex, "exact-keyword.md", "local", Some(body_lex), 100);
-    insert_doc(2, &p_sem, "semantic-only.md", "local", Some(body_sem), 200);
-    insert_doc(3, &p_both, "both-signals.md", "local", Some(body_both), 150);
-    insert_doc(
-        4,
-        &p_cloud,
-        "cloud-placeholder.pdf",
-        "placeholder",
-        None,
-        300,
-    );
-
-    // 16-dim unit vectors: query aligns strongly with doc 2 (semantic-only) and doc 3 (both),
-    // orthogonal to doc 1 (exact-keyword only).
+    // The query aligns with the semantic-only and dual-signal documents,
+    // and is orthogonal to the exact-keyword document.
     let mut qvec = vec![0.0_f32; 16];
     qvec[0] = 1.0;
 
@@ -425,7 +382,20 @@ fn rag_hybrid_rrf_surfaces_semantic_hits_without_keyword_overlap_and_preserves_e
     v_both[3] = (1.0 - 0.90_f32 * 0.90).sqrt(); // cosine 0.90 (both lexical + semantic)
 
     let model = "local-hybrid-test@16";
-    for (id, vec) in [(1_i64, &v_lex), (2, &v_sem), (3, &v_both)] {
+    for (path, vec) in [(&p_lex, &v_lex), (&p_sem, &v_sem), (&p_both, &v_both)] {
+        assert_eq!(
+            writer
+                .execute(
+                    "INSERT INTO semantic_chunk(document_id,start_byte,end_byte)
+                     SELECT d.id,0,length(CAST(d.body AS BLOB))
+                     FROM item i JOIN document d ON i.id=d.id JOIN document_state ds ON ds.id=d.id
+                     WHERE i.path=?1",
+                    [path.to_str().unwrap()],
+                )
+                .unwrap(),
+            1
+        );
+        let id = writer.last_insert_rowid();
         writer
             .execute(
                 "INSERT INTO semantic_vector(model,chunk_id,vector) VALUES(?1,?2,?3)",

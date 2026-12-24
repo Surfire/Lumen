@@ -21,6 +21,17 @@ Thank you for your interest in **Lumen**! Questions, workflow tips, and early de
   - Node.js 20+ (`node --test windows/ui/tests/*.test.mjs`)
   - Inno Setup 6.5+ (only when packaging `scripts/build-win-installer.ps1`)
 
+### Linux shared core (Phase 0)
+
+The Linux CI job runs the root Rust workspace, including the search/indexing core, CLI and shared crates, on `x86_64-unknown-linux-gnu`. Use stable Rust with Clippy, a C toolchain, Git and Python 3. Run as an ordinary user. Containers need an init process for the child-process cleanup tests.
+
+```sh
+cargo clippy --workspace --locked --all-targets -- -D warnings
+cargo test --workspace --locked
+```
+
+Desktop UI, filesystem watcher integration, hotkeys, local model runtime distribution and Linux packaging remain tracked in [#97](https://github.com/Surfire/Lumen/issues/97).
+
 ## Building & Running Locally
 
 ### macOS

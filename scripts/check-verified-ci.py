@@ -108,6 +108,7 @@ def normalize_repo_path(raw: str) -> str:
 def _all_scope_flags(value: bool = True) -> dict[str, str]:
     flag = "true" if value else "false"
     return {
+        "run_linux_core": flag,
         "run_macos_rust": flag,
         "run_macos_app": flag,
         "run_macos_intel": flag,
@@ -149,6 +150,7 @@ def classify_files(paths: list[str], *, force_intel: bool = False) -> dict[str, 
     run_macos_universal = has_macos_packaging or force_intel
 
     return {
+        "run_linux_core": "true" if shared_core else "false",
         "run_macos_rust": "true" if shared_core else "false",
         "run_macos_app": "true" if (shared_core or has_macos_app or force_intel) else "false",
         "run_macos_intel": "true" if run_macos_intel else "false",

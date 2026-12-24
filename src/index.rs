@@ -3728,20 +3728,12 @@ fn open_resident_document(
     path: &Path,
     expected: &fs::Metadata,
 ) -> std::io::Result<Option<fs::File>> {
-    use std::os::unix::fs::OpenOptionsExt;
     let resident =
         |m: &fs::Metadata| m.is_file() && platform::availability(path, m) != "placeholder";
     if !resident(expected) {
         return Ok(None);
     }
-    #[cfg(target_os = "macos")]
-    let flags = libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK;
-    #[cfg(not(target_os = "macos"))]
-    let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(flags)
-        .open(path)?;
+    let file = platform::open_document_no_follow(path)?;
     let opened = file.metadata()?;
     Ok((resident(&opened) && stamp(&opened) == stamp(expected)).then_some(file))
 }
@@ -4397,9 +4389,19 @@ fn run_extractor(
     let text = reader
         .join()
         .map_err(|_| anyhow::anyhow!("extractor output failed"))??;
-    writer
+    let sent = writer
         .join()
-        .map_err(|_| anyhow::anyhow!("extractor input failed"))??;
+        .map_err(|_| anyhow::anyhow!("extractor input failed"))?;
+    // A failed exec can be reported as child exit 127 after spawn returns
+    // (e.g. under Linux emulation). Preserve the permission error even if
+    // writing stdin then failed with EPIPE, so content remains retryable.
+    #[cfg(target_os = "linux")]
+    if status.code() == Some(127)
+        && fs::metadata(command.get_program()).is_ok_and(|meta| !is_executable_file(&meta))
+    {
+        return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into());
+    }
+    sent?;
     ensure!(
         status.success() && text.len() as u64 <= limit,
         "extraction failed or exceeded text limit"
@@ -5798,5 +5800,10 @@ mod tests {
             reconcile_roots_tracked(&mut conn, &coverage, std::slice::from_ref(&root), None)
                 .unwrap();
         assert_eq!(std_outcome.readable_roots, 1);
+        assert!(!std_outcome.unreadable_overflow);
+        #[cfg(unix)]
+        if locked_secret {
+            assert!(std_outcome.unreadable_paths.contains(&secret_dir));
+        }
     }
 }

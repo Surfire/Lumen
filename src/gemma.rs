@@ -40,6 +40,20 @@ use std::{
     },
 };
 
+// Keep the complete Unix socket path short enough for sockaddr_un even
+// when the user's TMPDIR is deep (notably on macOS).
+#[cfg(unix)]
+fn worker_directory(name: &str) -> io::Result<PathBuf> {
+    let base = if cfg!(target_os = "macos") {
+        "/private/tmp"
+    } else {
+        "/tmp"
+    };
+    let private = Path::new(base).join(format!("lumen-gemma-{name}"));
+    DirBuilder::new().mode(0o700).create(&private)?;
+    Ok(private)
+}
+
 pub const DIMENSIONS: usize = 768;
 pub const ID: &str = "gemma2/text/q8_0/b11457/retrieval-v1/768/l2/2188ac1deca4b77dffefd603c2776a9d76d9d74ec01841392982ebb840b09135";
 const MODEL_FILE: &str = "embeddinggemma-2-Q8_0.gguf";
@@ -443,8 +457,7 @@ impl GemmaModel {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        let private = PathBuf::from(format!("/private/tmp/lumen-gemma-{address}"));
-        DirBuilder::new().mode(0o700).create(&private)?;
+        let private = worker_directory(&address)?;
         let socket = private.join("worker.sock");
         let (backend, gpu_layers) = macos_backend_and_gpu_layers(cfg!(target_arch = "x86_64"));
         let cpus = thread::available_parallelism().map_or(4, |n| n.get());
@@ -2187,12 +2200,7 @@ mod tests {
     #[cfg(unix)]
     fn stub_worker(name: &str, reply: Reply) -> (GemmaWorker, std::sync::mpsc::Receiver<usize>) {
         use std::os::unix::net::UnixListener;
-        let private = PathBuf::from(format!(
-            "/private/tmp/lumen-gemma-stub-{}-{name}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&private);
-        DirBuilder::new().mode(0o700).create(&private).unwrap();
+        let private = worker_directory(&format!("stub-{}-{name}", std::process::id())).unwrap();
         let socket = private.join("worker.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let (sizes, received) = std::sync::mpsc::channel();
@@ -2229,12 +2237,7 @@ mod tests {
         F: Fn(&[serde_json::Value]) -> (u16, String) + Send + Sync + 'static,
     {
         use std::os::unix::net::UnixListener;
-        let private = PathBuf::from(format!(
-            "/private/tmp/lumen-gemma-stub-{}-{name}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&private);
-        DirBuilder::new().mode(0o700).create(&private).unwrap();
+        let private = worker_directory(&format!("stub-{}-{name}", std::process::id())).unwrap();
         let socket = private.join("worker.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let reply = std::sync::Arc::new(reply);
@@ -2755,12 +2758,7 @@ mod tests {
         use std::sync::{Arc, mpsc};
 
         // 1. Keep-Alive reuse across multiple requests on one Unix socket.
-        let private = PathBuf::from(format!(
-            "/private/tmp/lumen-gemma-ka-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&private);
-        DirBuilder::new().mode(0o700).create(&private).unwrap();
+        let private = worker_directory(&format!("ka-{}", std::process::id())).unwrap();
         let socket = private.join("worker.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let accepts = Arc::new(AtomicUsize::new(0));
@@ -2807,12 +2805,7 @@ mod tests {
         server.join().unwrap();
 
         // 2. Stale pooled socket closed before request 2 retries once; Connection: close is not pooled.
-        let private2 = PathBuf::from(format!(
-            "/private/tmp/lumen-gemma-stale-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&private2);
-        DirBuilder::new().mode(0o700).create(&private2).unwrap();
+        let private2 = worker_directory(&format!("stale-{}", std::process::id())).unwrap();
         let socket2 = private2.join("worker.sock");
         let listener2 = UnixListener::bind(&socket2).unwrap();
         let stale_accepts = Arc::new(AtomicUsize::new(0));
@@ -2874,12 +2867,7 @@ mod tests {
         use std::os::unix::net::UnixListener;
         use std::sync::{Arc, Condvar};
 
-        let private = PathBuf::from(format!(
-            "/private/tmp/lumen-gemma-dual-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&private);
-        DirBuilder::new().mode(0o700).create(&private).unwrap();
+        let private = worker_directory(&format!("dual-{}", std::process::id())).unwrap();
         let socket = private.join("worker.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         listener.set_nonblocking(true).unwrap();

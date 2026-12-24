@@ -77,6 +77,8 @@ node --test windows/ui/tests/*.test.mjs
 
 ### Scripts, Benchmarks & Preflight (`scripts/` + `benchmarks/launcher-bench/`)
 
+Use a Python 3.10+ test environment with `numpy>=1.26,<3` and `PyYAML>=6,<7` as in CI.
+
 ```sh
 python3 -B -m py_compile scripts/*.py
 python3 -B -m unittest discover -s scripts -p 'test_*.py' -v

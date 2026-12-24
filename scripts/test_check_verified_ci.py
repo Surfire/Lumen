@@ -5,8 +5,11 @@ from __future__ import annotations
 
 import importlib.util
 import pathlib
+import subprocess
 import sys
 import unittest
+
+import yaml
 
 SCRIPT_PATH = pathlib.Path(__file__).resolve().parent / "check-verified-ci.py"
 SPEC = importlib.util.spec_from_file_location("check_verified_ci", SCRIPT_PATH)
@@ -18,6 +21,7 @@ SPEC.loader.exec_module(MOD)
 
 def expected_flags(**overrides: str) -> dict[str, str]:
     base = {
+        "run_linux_core": "false",
         "run_macos_rust": "false",
         "run_macos_app": "false",
         "run_macos_intel": "false",
@@ -51,11 +55,12 @@ class CheckVerifiedCITests(unittest.TestCase):
                 self.assertEqual(MOD.classify_files(paths), expected_flags())
 
     def test_shared_core_paths_skip_intel_and_packaging_on_routine_prs(self) -> None:
-        for path in ("crates/lumen-domain/src/lib.rs", "src/main.rs"):
+        for path in ("crates/lumen-domain/src/lib.rs", "src/main.rs", "Cargo.lock", "tests/cli.rs"):
             with self.subTest(path=path):
                 self.assertEqual(
                     MOD.classify_files([path]),
                     expected_flags(
+                        run_linux_core="true",
                         run_macos_rust="true",
                         run_macos_app="true",
                         run_win_root="true",
@@ -81,6 +86,7 @@ class CheckVerifiedCITests(unittest.TestCase):
         self.assertEqual(
             MOD.classify_files(["Cargo.toml", "scripts/build-app.sh"]),
             expected_flags(
+                run_linux_core="true",
                 run_macos_rust="true",
                 run_macos_app="true",
                 run_macos_intel="true",
@@ -118,6 +124,7 @@ class CheckVerifiedCITests(unittest.TestCase):
         self.assertEqual(
             MOD.classify_files([]),
             {
+                "run_linux_core": "true",
                 "run_macos_rust": "true",
                 "run_macos_app": "true",
                 "run_macos_intel": "true",
@@ -128,10 +135,25 @@ class CheckVerifiedCITests(unittest.TestCase):
             },
         )
 
+    def test_linux_result_reaches_ci_gate(self) -> None:
+        workflow = SCRIPT_PATH.parents[1] / ".github/workflows/ci.yml"
+        jobs = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]
+        gate = jobs["ci-gate"]
+        self.assertIn("verify-linux", gate["needs"])
+        evaluate = gate["steps"][0]
+        env = {key: "success" for key in evaluate["env"]}
+        self.assertEqual(evaluate["env"]["VERIFY_LINUX_RESULT"], "${{ needs.verify-linux.result }}")
+        for result in ("success", "skipped", "failure", "cancelled"):
+            with self.subTest(result=result):
+                env["VERIFY_LINUX_RESULT"] = result
+                proc = subprocess.run(["bash", "-eu", "-c", evaluate["run"]], env=env, capture_output=True)
+                self.assertEqual(proc.returncode, 0 if result in ("success", "skipped") else 1)
+
     def test_ci_workflow_triggers_shared_core_verification(self) -> None:
         self.assertEqual(
             MOD.classify_files([".github/workflows/ci.yml"]),
             expected_flags(
+                run_linux_core="true",
                 run_macos_rust="true",
                 run_macos_app="true",
                 run_win_root="true",

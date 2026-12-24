@@ -1392,6 +1392,11 @@ mod live {
             .collect::<Vec<_>>();
         phases.dedup();
         assert_eq!(phases, ["preparing", "scanning", "finalizing", "done"]);
+        for event in &events {
+            if event["phase"] != "scanning" || event["entries"] == 0 {
+                assert!(event.get("entries_per_second").is_none(), "{event}");
+            }
+        }
         for pair in events.windows(2) {
             for key in ["entries", "elapsed_ms"] {
                 assert!(pair[0][key].as_u64().unwrap() <= pair[1][key].as_u64().unwrap());

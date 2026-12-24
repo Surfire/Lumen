@@ -76,8 +76,12 @@ impl ScanProgressReporter {
                 loop {
                     elapsed_ms = elapsed_ms.max(now.duration_since(started).as_millis());
                     let seconds = now.saturating_duration_since(phase.at).as_secs_f64();
-                    let rate = (phase.stage == ScanPhase::Scanning && seconds > 0.0 && entries > 0)
-                        .then(|| entries as f64 / seconds);
+                    let rate = if phase.stage == ScanPhase::Scanning && seconds > 0.0 && entries > 0
+                    {
+                        Some(entries as f64 / seconds)
+                    } else {
+                        None
+                    };
                     let total = phase
                         .total
                         .filter(|&target| phase.stage != ScanPhase::Scanning || target > entries);

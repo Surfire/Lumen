@@ -998,8 +998,8 @@ fn windows_uat_regressions_cover_hotkey_quick_switch_shell_filter_and_context_l1
         e,
         HostEffect::SendToUi(HostToUi::ContextMenuUpdate { open: true, items })
             if items.iter().any(|i| i.label == "打开")
-                && items.iter().any(|i| i.label == "在资源管理器中显示")
-                && !items.iter().any(|i| i.label == "Reveal in Explorer")
+                && items.iter().any(|i| i.label == "在文件夹中显示")
+                && !items.iter().any(|i| i.label == "Show in Folder")
     )));
 }
 

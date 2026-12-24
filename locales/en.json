@@ -786,7 +786,7 @@
   "settings.appearance_theme_6f63ca": "Appearance theme",
   "settings.interface_language_9407e9": "Interface language",
   "settings.default_file_action_4ca996": "Default file action",
-  "settings.reveal_in_explorer_abe97f": "Reveal in Explorer",
+  "settings.reveal_in_explorer_abe97f": "Show in Folder",
   "settings.enter_runs_the_default_action_10d2fa": "Enter runs the default action and Ctrl+Enter swaps to the other. Folders and apps always open directly.",
   "settings.explorer_desktop_spacebar_quicklook_dfb55f": "Explorer & Desktop Spacebar QuickLook",
   "settings.only_triggers_on_explorer_or_587da7": "Only triggers on Explorer or Desktop file lists; never interferes while typing, renaming, or searching.",

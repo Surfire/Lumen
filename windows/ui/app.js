@@ -2660,7 +2660,7 @@
           path: folder.path,
           kind: "quick_switch_folder",
           availability: "local",
-          category_badge: folder.pinned ? t("置顶目录", "Pinned") : t("当前窗口", "Explorer"),
+          category_badge: folder.pinned ? t("置顶目录", "Pinned") : t("文件夹", "Folder"),
           icon_data_uri: null,
           symbol: "folder",
           snippet: null,

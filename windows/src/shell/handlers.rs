@@ -924,21 +924,17 @@ impl HostCore {
                         path: Some(folder.path.clone()),
                         kind: ResultKind::QuickSwitchFolder,
                         availability: Some("local".to_string()),
-                        category_badge: Some(if folder.pinned {
-                            if self.is_zh() {
-                                "置顶目录"
-                            } else {
-                                "Pinned"
-                            }
-                            .to_string()
-                        } else {
-                            if self.is_zh() {
-                                "当前窗口"
-                            } else {
-                                "Explorer"
-                            }
-                            .to_string()
-                        }),
+                        category_badge: Some(
+                            crate::i18n::t(
+                                &self.locale,
+                                if folder.pinned {
+                                    "window.pinned_f93121"
+                                } else {
+                                    "ui.folder_30baa2"
+                                },
+                            )
+                            .to_string(),
+                        ),
                         icon_data_uri,
                         symbol: Some("folder".to_string()),
                         snippet: None,

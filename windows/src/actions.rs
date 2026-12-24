@@ -204,7 +204,7 @@ pub fn build_context_actions_for_locale_with_pin(
             };
             let reveal_item = ContextActionItem {
                 id: "reveal".to_string(),
-                label: t("在资源管理器中显示", "Reveal in Explorer"),
+                label: t("在文件夹中显示", "Show in Folder"),
                 shortcut: Some(if default_file_action == DefaultFileAction::Reveal {
                     "Enter".to_string()
                 } else {
@@ -397,7 +397,7 @@ pub fn build_context_actions_for_locale_with_pin(
             },
             ContextActionItem {
                 id: "reveal".to_string(),
-                label: t("在资源管理器中显示", "Reveal in Explorer"),
+                label: t("在文件夹中显示", "Show in Folder"),
                 shortcut: Some("Ctrl+Enter".to_string()),
                 destructive: false,
             },
@@ -1955,7 +1955,7 @@ mod tests {
             file_zh.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(),
             vec![
                 "打开",
-                "在资源管理器中显示",
+                "在文件夹中显示",
                 "内嵌预览",
                 "打开方式…",
                 "在此处打开终端",

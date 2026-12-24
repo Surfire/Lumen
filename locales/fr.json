@@ -786,7 +786,7 @@
   "settings.appearance_theme_6f63ca": "Thème d'apparence",
   "settings.interface_language_9407e9": "Langue de l'interface",
   "settings.default_file_action_4ca996": "Action par défaut sur les fichiers",
-  "settings.reveal_in_explorer_abe97f": "Afficher dans Explorer",
+  "settings.reveal_in_explorer_abe97f": "Afficher dans le dossier",
   "settings.enter_runs_the_default_action_10d2fa": "Enter exécute l'action par défaut et Ctrl+Enter bascule vers l'autre. Les dossiers et applications s'ouvrent toujours directement.",
   "settings.explorer_desktop_spacebar_quicklook_dfb55f": "QuickLook avec Space dans Explorer et sur le Bureau",
   "settings.only_triggers_on_explorer_or_587da7": "Se déclenche uniquement dans les listes de fichiers d'Explorer ou du Bureau ; n'interfère jamais lors de la saisie, du renommage ou de la recherche.",

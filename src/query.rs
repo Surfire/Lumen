@@ -1,6 +1,6 @@
 use crate::{
     Hit, Mode, Result, document_stamp_sql, fts_phrase, name_fast, norm, pinyin,
-    read_document_stamp, row_hit, short_snippet,
+    read_document_stamp, row_hit, short_snippet, short_snippet_at,
 };
 use rusqlite::{Connection, params};
 
@@ -1038,27 +1038,23 @@ fn find_text(conn: &Connection, terms: &Terms, words: &str, limit: usize) -> Res
            {filters} AND NOT EXISTS (SELECT 1 FROM json_each(?1) t WHERE instr(d.normalized,t.value)=0)
          ORDER BY {order} LIMIT ?4"
     );
+    type PendingPdfRow = (Hit, Option<(i64, String)>);
     let mut stmt = conn.prepare_cached(&sql)?;
-    let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Hit> {
+    let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<PendingPdfRow> {
         let mut hit = row_hit(row, "text")?;
         let text: String = row.get(4)?;
         hit.document_stamp = read_document_stamp(row)?;
-        let page = if hit.document_stamp.is_some()
+        let is_stamped_pdf = hit.document_stamp.is_some()
             && crate::index::DocumentKind::for_path(std::path::Path::new(&hit.path))
-                == Some(crate::index::DocumentKind::Pdf)
-        {
-            crate::content::matching_page(conn, row.get(6)?, &text, &terms.words)?
+                == Some(crate::index::DocumentKind::Pdf);
+        if is_stamped_pdf {
+            Ok((hit, Some((row.get::<_, i64>(6)?, text))))
         } else {
-            None
-        };
-        hit.pdf_page = page.map(|(number, _)| number);
-        hit.snippet = Some(short_snippet(
-            page.map_or(&text, |(_, page)| page),
-            &terms.words[0],
-        ));
-        Ok(hit)
+            hit.snippet = Some(short_snippet(&text, &terms.words[0]));
+            Ok((hit, None))
+        }
     };
-    let collected: rusqlite::Result<Vec<Hit>> =
+    let collected: rusqlite::Result<Vec<PendingPdfRow>> =
         if let Some(extra_grams) = extra_grams_json.as_deref() {
             stmt.query_map(
                 params![
@@ -1079,15 +1075,51 @@ fn find_text(conn: &Connection, terms: &Terms, words: &str, limit: usize) -> Res
             )?
             .collect()
         };
-    match collected {
-        Ok(hits) => Ok(hits),
+    let rows = match collected {
+        Ok(rows) => rows,
         Err(rusqlite::Error::SqliteFailure(e, _))
             if e.code == rusqlite::ErrorCode::OperationInterrupted =>
         {
-            Ok(Vec::new())
+            return Ok(Vec::new());
         }
-        Err(err) => Err(err.into()),
+        Err(err) => return Err(err.into()),
+    };
+    let mut hits = Vec::with_capacity(rows.len());
+    let mut pending_pdfs: Vec<(usize, i64, String)> = Vec::new();
+    for (hit, pdf_pending) in rows {
+        if let Some((doc_id, text)) = pdf_pending {
+            pending_pdfs.push((hits.len(), doc_id, text));
+        }
+        hits.push(hit);
     }
+    if !pending_pdfs.is_empty() {
+        let doc_ids: Vec<i64> = pending_pdfs.iter().map(|(_, doc_id, _)| *doc_id).collect();
+        let spans_by_doc = match crate::content::pages_for_documents(conn, &doc_ids) {
+            Ok(spans) => spans,
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::OperationInterrupted =>
+            {
+                return Ok(Vec::new());
+            }
+            Err(err) => return Err(err.into()),
+        };
+        let mut norm_buf = String::new();
+        for (hit_idx, doc_id, text) in pending_pdfs {
+            let spans = spans_by_doc.get(&doc_id).map_or(&[][..], Vec::as_slice);
+            if let Some((number, page, match_pos)) = crate::content::matching_page_in_spans_with_buf(
+                spans,
+                &text,
+                &terms.words,
+                &mut norm_buf,
+            ) {
+                hits[hit_idx].pdf_page = Some(number);
+                hits[hit_idx].snippet = Some(short_snippet_at(page, Some(match_pos)));
+            } else {
+                hits[hit_idx].snippet = Some(short_snippet(&text, &terms.words[0]));
+            }
+        }
+    }
+    Ok(hits)
 }
 
 #[cfg(test)]

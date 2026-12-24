@@ -2378,21 +2378,126 @@ pub(super) fn pages(conn: &Connection, id: i64) -> rusqlite::Result<Vec<PageSpan
     .collect::<rusqlite::Result<_>>()
 }
 
+pub(super) fn pages_for_documents(
+    conn: &Connection,
+    doc_ids: &[i64],
+) -> rusqlite::Result<HashMap<i64, Vec<PageSpan>>> {
+    if doc_ids.is_empty() || !has_table(conn, "pdf_page")? {
+        return Ok(HashMap::new());
+    }
+    let mut unique: Vec<i64> = doc_ids.to_vec();
+    unique.sort_unstable();
+    unique.dedup();
+    let mut grouped: HashMap<i64, Vec<PageSpan>> = HashMap::with_capacity(unique.len());
+    const BATCH_LIMIT: usize = 500;
+    for chunk in unique.chunks(BATCH_LIMIT) {
+        let mut sql = String::from(
+            "SELECT document_id, page, start_byte, end_byte FROM pdf_page WHERE document_id IN (",
+        );
+        for i in 0..chunk.len() {
+            if i > 0 {
+                sql.push(',');
+            }
+            sql.push('?');
+        }
+        sql.push_str(") ORDER BY document_id, page");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter().copied()), |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                PageSpan {
+                    number: r.get(1)?,
+                    start: r.get::<_, u32>(2)? as usize,
+                    end: r.get::<_, u32>(3)? as usize,
+                },
+            ))
+        })?;
+        for row in rows {
+            let (doc_id, span) = row?;
+            grouped.entry(doc_id).or_default().push(span);
+        }
+    }
+    Ok(grouped)
+}
+
+pub(super) fn matching_page_in_spans_with_buf<'a>(
+    spans: &[PageSpan],
+    body: &'a str,
+    words: &[impl AsRef<str>],
+    norm_buf: &mut String,
+) -> Option<(u32, &'a str, usize)> {
+    if spans.is_empty() {
+        return None;
+    }
+    let anchor_idx = words.iter().position(|w| !w.as_ref().is_empty());
+    let Some(anchor_idx) = anchor_idx else {
+        for span in spans {
+            if let Some(page) = body.get(span.start..span.end) {
+                return Some((span.number, page, 0));
+            }
+        }
+        return None;
+    };
+    let anchor = words[anchor_idx].as_ref();
+    let mut cursor = 0usize;
+    while cursor < body.len() {
+        let match_start = crate::find_normalized_match_from(body, anchor, cursor, norm_buf)?;
+        let idx = spans.partition_point(|s| s.end <= match_start);
+        let &span = spans.get(idx)?;
+        if match_start < span.start {
+            cursor = span.start;
+            continue;
+        }
+        let Some(page) = body.get(span.start..span.end) else {
+            cursor = span.end.max(match_start.saturating_add(1));
+            continue;
+        };
+        let rel = match_start - span.start;
+        let anchor_in_page = if page.is_ascii() && anchor.is_ascii() {
+            (rel + anchor.len() <= page.len()).then_some(rel)
+        } else {
+            crate::find_normalized_match_from(page, anchor, rel, norm_buf)
+        };
+        if let Some(anchor_pos) = anchor_in_page {
+            let all_match = words.iter().enumerate().all(|(i, word)| {
+                let w = word.as_ref();
+                i == anchor_idx
+                    || w.is_empty()
+                    || crate::find_normalized_match_from(page, w, 0, norm_buf).is_some()
+            });
+            if all_match {
+                let snippet_pos = if anchor_idx == 0 { anchor_pos } else { 0 };
+                return Some((span.number, page, snippet_pos));
+            }
+        }
+        cursor = span.end.max(match_start.saturating_add(1));
+    }
+    None
+}
+
+#[cfg(test)]
+pub(super) fn matching_page_in_spans<'a>(
+    spans: &[PageSpan],
+    body: &'a str,
+    words: &[impl AsRef<str>],
+) -> Option<(u32, &'a str, usize)> {
+    let mut norm_buf = String::new();
+    matching_page_in_spans_with_buf(spans, body, words, &mut norm_buf)
+}
+
+#[allow(dead_code)]
 pub(super) fn matching_page<'a>(
     conn: &Connection,
     id: i64,
     body: &'a str,
     words: &[impl AsRef<str>],
 ) -> rusqlite::Result<Option<(u32, &'a str)>> {
-    for span in pages(conn, id)? {
-        if let Some(page) = body.get(span.start..span.end) {
-            let content = crate::norm(page);
-            if words.iter().all(|word| content.contains(word.as_ref())) {
-                return Ok(Some((span.number, page)));
-            }
-        }
-    }
-    Ok(None)
+    let spans = pages(conn, id)?;
+    let mut norm_buf = String::new();
+    Ok(
+        matching_page_in_spans_with_buf(&spans, body, words, &mut norm_buf)
+            .map(|(number, page, _)| (number, page)),
+    )
 }
 
 #[cfg(test)]
@@ -3579,6 +3684,401 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].pdf_page, Some(2));
         drop(reader);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn build_paged_body(pages: &[&str], separator: &str) -> (String, Vec<PageSpan>) {
+        let mut body = String::new();
+        let mut spans = Vec::with_capacity(pages.len());
+        for (i, text) in pages.iter().enumerate() {
+            let start = body.len();
+            body.push_str(text);
+            let end = body.len();
+            spans.push(PageSpan {
+                number: (i + 1) as u32,
+                start,
+                end,
+            });
+            body.push_str(separator);
+        }
+        (body, spans)
+    }
+
+    struct StmtCounterGuard {
+        handle: *mut rusqlite::ffi::sqlite3,
+    }
+
+    impl Drop for StmtCounterGuard {
+        fn drop(&mut self) {
+            unsafe {
+                rusqlite::ffi::sqlite3_trace_v2(self.handle, 0, None, std::ptr::null_mut());
+            }
+        }
+    }
+
+    unsafe extern "C" fn count_sqlite_stmt(
+        _mask: std::ffi::c_uint,
+        ctx: *mut std::ffi::c_void,
+        _p: *mut std::ffi::c_void,
+        _x: *mut std::ffi::c_void,
+    ) -> std::ffi::c_int {
+        let counter = unsafe { &*(ctx as *const std::sync::atomic::AtomicUsize) };
+        counter.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+
+    fn count_queries<F, R>(conn: &Connection, f: F) -> (R, usize)
+    where
+        F: FnOnce() -> R,
+    {
+        let counter = std::sync::atomic::AtomicUsize::new(0);
+        let handle = unsafe { conn.handle() };
+        let _guard = StmtCounterGuard { handle };
+        unsafe {
+            rusqlite::ffi::sqlite3_trace_v2(
+                handle,
+                rusqlite::ffi::SQLITE_TRACE_STMT,
+                Some(count_sqlite_stmt),
+                (&raw const counter).cast_mut().cast(),
+            );
+        }
+        let result = f();
+        drop(_guard);
+        (result, counter.load(Ordering::Relaxed))
+    }
+
+    #[test]
+    fn pdf_matching_page_in_spans_covers_late_ascii_and_unicode_nfkc() {
+        // 1. Late-page ASCII PDF (match on page 199 of 200).
+        let filler = "The quick brown fox jumps over the lazy dog. ".repeat(12);
+        let target_page =
+            format!("{filler}Summary of QUARTERLY REVENUE projections for fiscal year 2026.");
+        let mut ascii_pages: Vec<&str> = vec![filler.as_str(); 200];
+        ascii_pages[198] = target_page.as_str();
+        let (ascii_body, ascii_spans) = build_paged_body(&ascii_pages, "\n");
+        let q = crate::norm("Quarterly Revenue");
+        let (page_num, page_slice, match_pos) =
+            matching_page_in_spans(&ascii_spans, &ascii_body, &[&q]).unwrap();
+        assert_eq!(page_num, 199);
+        assert_eq!(page_slice, target_page);
+        assert_eq!(
+            crate::short_snippet_at(page_slice, Some(match_pos)),
+            crate::short_snippet(page_slice, &q)
+        );
+
+        // 2. Late-page Unicode NFKC PDF (ligature + fullwidth + combining accents on page 199).
+        let uni_filler = "Résumé café naïve 日本語テスト データ分析 ".repeat(12);
+        let uni_target =
+            format!("{uni_filler}Overview: ﬁnancial Ｒｅｐｏｒｔ for Cafe\u{0301} operations.");
+        let mut uni_pages: Vec<&str> = vec![uni_filler.as_str(); 200];
+        uni_pages[198] = uni_target.as_str();
+        let (uni_body, uni_spans) = build_paged_body(&uni_pages, "\n");
+        let uni_q = crate::norm("financial report");
+        let (uni_num, uni_slice, uni_pos) =
+            matching_page_in_spans(&uni_spans, &uni_body, &[&uni_q]).unwrap();
+        assert_eq!(uni_num, 199);
+        assert_eq!(uni_slice, uni_target);
+        assert_eq!(
+            crate::short_snippet_at(uni_slice, Some(uni_pos)),
+            crate::short_snippet(uni_slice, &uni_q)
+        );
+    }
+
+    #[test]
+    fn pdf_matching_page_in_spans_multi_word_boundary_and_edge_cases() {
+        // Multi-word same-page matching and cross-page boundary exclusion.
+        // Adjacent spans without separator ensure a match straddling span.end is excluded.
+        let (body, spans) = build_paged_body(
+            &[
+                "only alpha here",
+                "only beta here",
+                "ends with alp",
+                "ha and beta on next page",
+                "both Alpha and Beta live on page five",
+            ],
+            "",
+        );
+        let w1 = crate::norm("alpha");
+        let w2 = crate::norm("beta");
+        let (num, slice, pos) = matching_page_in_spans(&spans, &body, &[&w1, &w2]).unwrap();
+        assert_eq!(num, 5);
+        assert_eq!(slice, "both Alpha and Beta live on page five");
+        assert_eq!(&slice[pos..pos + 5], "Alpha");
+
+        // When the only occurrence straddles a page boundary, no page matches.
+        let (straddle_body, straddle_spans) =
+            build_paged_body(&["first half alp", "ha second half"], "");
+        assert!(matching_page_in_spans(&straddle_spans, &straddle_body, &[&w1]).is_none());
+
+        // Empty words slice returns the first valid span at offset 0.
+        let empty_words: [&str; 0] = [];
+        let (num_empty, slice_empty, pos_empty) =
+            matching_page_in_spans(&spans, &body, &empty_words).unwrap();
+        assert_eq!(num_empty, 1);
+        assert_eq!(slice_empty, "only alpha here");
+        assert_eq!(pos_empty, 0);
+
+        // Invalid byte spans (mid-UTF-8 char boundary, start > end, out-of-bounds) are skipped.
+        let utf8_body = "éé alpha";
+        let bad_and_good = vec![
+            PageSpan {
+                number: 1,
+                start: 1,
+                end: 4,
+            },
+            PageSpan {
+                number: 2,
+                start: 5,
+                end: 3,
+            },
+            PageSpan {
+                number: 3,
+                start: 0,
+                end: utf8_body.len(),
+            },
+            PageSpan {
+                number: 4,
+                start: 99,
+                end: 120,
+            },
+        ];
+        let (valid_num, valid_slice, valid_pos) =
+            matching_page_in_spans(&bad_and_good, utf8_body, &[&w1]).unwrap();
+        assert_eq!(valid_num, 3);
+        assert_eq!(valid_slice, utf8_body);
+        assert_eq!(&valid_slice[valid_pos..valid_pos + 5], "alpha");
+    }
+
+    #[test]
+    fn pdf_batch_lookup_handles_multi_hit_and_missing_pdf_page_table() {
+        let root = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-pdf-batch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let docs = root.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        for i in 0..5 {
+            fs::write(docs.join(format!("report-{i}.pdf")), b"%PDF-1.4\n").unwrap();
+        }
+        let database = root.join("index.db");
+        crate::index::scan(
+            &database,
+            &Scope {
+                roots: vec![docs.clone()],
+                ..Scope::default()
+            },
+        )
+        .unwrap();
+        apply_content_scope(&database, vec![docs.clone()], false).unwrap();
+
+        let (conn, _lease) = open_write(&database, false).unwrap();
+        let mut doc_ids = Vec::new();
+        for i in 0..5 {
+            let pdf_path = docs.join(format!("report-{i}.pdf"));
+            let id: i64 = conn
+                .query_row(
+                    "SELECT id FROM item WHERE path=?1",
+                    [pdf_path.to_str().unwrap()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            doc_ids.push(id);
+            let p1 = format!("Cover page {i} with alpha only");
+            let p2 = format!("Appendix {i} with beta only");
+            let p3 = format!("Conclusion {i}: alpha and beta appear together on page three");
+            let (body, pages) = build_paged_body(&[&p1, &p2, &p3], "\n");
+            let normalized = crate::norm(&body);
+            let extracted = Extracted { body, pages };
+            save_document_with_normalized(
+                &conn,
+                id,
+                "0:0:1:2:3:lumen-pdf:builtin-v1",
+                &extracted,
+                &normalized,
+            )
+            .unwrap();
+        }
+        drop((conn, _lease));
+
+        let reader = open_read(&database).unwrap();
+
+        // Batch helper executes exactly 2 SQLite statements (1 has_table + 1 batch SELECT).
+        let (grouped, batch_queries) =
+            count_queries(&reader, || pages_for_documents(&reader, &doc_ids).unwrap());
+        assert_eq!(grouped.len(), 5);
+        assert_eq!(batch_queries, 2);
+
+        // Unstructured single-term search resolves page 1 for all 5 PDFs.
+        let hits = crate::search(&reader, "alpha", crate::Mode::Text, 10, None).unwrap();
+        assert_eq!(hits.len(), 5);
+        assert!(hits.iter().all(|h| h.pdf_page == Some(1)));
+
+        // Structured multi-word search resolves page 3 (same-page match) for all 5 PDFs.
+        let multi = crate::search(&reader, "alpha beta", crate::Mode::Text, 10, None).unwrap();
+        assert_eq!(multi.len(), 5);
+        assert!(multi.iter().all(|h| h.pdf_page == Some(3)));
+        assert!(multi.iter().all(|h| {
+            h.snippet
+                .as_deref()
+                .is_some_and(|s| s.contains("page three"))
+        }));
+        drop(reader);
+
+        // Legacy database lacking pdf_page table still returns hits with pdf_page == None.
+        let (conn, _lease) = open_write(&database, false).unwrap();
+        conn.execute("DROP TABLE pdf_page", []).unwrap();
+        drop((conn, _lease));
+
+        let reader = open_read(&database).unwrap();
+        let (empty_grouped, missing_queries) =
+            count_queries(&reader, || pages_for_documents(&reader, &doc_ids).unwrap());
+        assert!(empty_grouped.is_empty());
+        assert_eq!(missing_queries, 1);
+
+        let legacy_hits =
+            crate::search(&reader, "alpha beta", crate::Mode::Text, 10, None).unwrap();
+        assert_eq!(legacy_hits.len(), 5);
+        assert!(legacy_hits.iter().all(|h| h.pdf_page.is_none()));
+        assert!(legacy_hits.iter().all(|h| h.snippet.is_some()));
+
+        drop(reader);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "controlled before/after performance benchmark; run with --release -- --ignored --nocapture"]
+    fn pdf_matching_benchmark_baseline_vs_optimized() {
+        const DOC_COUNT: usize = 50;
+        const PAGE_COUNT: usize = 200;
+        const TARGET_PAGE_IDX: usize = 198; // page 199 of 200
+        const TARGET_PAGE_BYTES: usize = 7_500; // 200 * 7.5 KiB ~= 1.5 MiB per document
+
+        let root = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-pdf-bench-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let docs = root.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let database = root.join("index.db");
+
+        let conn = Connection::open(&database).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS pdf_page(\
+             document_id INTEGER NOT NULL, page INTEGER NOT NULL, \
+             start_byte INTEGER NOT NULL, end_byte INTEGER NOT NULL, \
+             PRIMARY KEY(document_id, page));",
+        )
+        .unwrap();
+
+        let filler_unit = "Quarterly operational metrics and archival commentary text. ";
+        let filler_page = filler_unit.repeat(TARGET_PAGE_BYTES / filler_unit.len());
+        let target_page = format!(
+            "{}Executive Summary: QUARTERLY REVENUE milestone achieved on page 199.",
+            &filler_page[..filler_page.len().saturating_sub(80)]
+        );
+        let mut page_refs: Vec<&str> = vec![filler_page.as_str(); PAGE_COUNT];
+        page_refs[TARGET_PAGE_IDX] = target_page.as_str();
+        let (template_body, template_spans) = build_paged_body(&page_refs, "\n");
+        assert!(
+            template_body.len() >= 1_450_000,
+            "expected ~1.5 MiB body, got {}",
+            template_body.len()
+        );
+
+        let mut bodies: Vec<(i64, String)> = Vec::with_capacity(DOC_COUNT);
+        let tx = conn.unchecked_transaction().unwrap();
+        {
+            let mut stmt = tx
+                .prepare("INSERT INTO pdf_page(document_id,page,start_byte,end_byte) VALUES(?1,?2,?3,?4)")
+                .unwrap();
+            for i in 0..DOC_COUNT {
+                let doc_id = (i + 1) as i64;
+                for span in &template_spans {
+                    stmt.execute(params![
+                        doc_id,
+                        span.number,
+                        span.start as u32,
+                        span.end as u32
+                    ])
+                    .unwrap();
+                }
+                bodies.push((doc_id, template_body.clone()));
+            }
+        }
+        tx.commit().unwrap();
+
+        let query = crate::norm("Quarterly Revenue");
+
+        // Baseline: per-hit pages() + linear crate::norm(page) + short_snippet().
+        let baseline_alloc_start = crate::test_alloc::alloc_count();
+        let baseline_t0 = Instant::now();
+        let (baseline_out, baseline_queries) = count_queries(&conn, || {
+            let mut out = Vec::with_capacity(DOC_COUNT);
+            for (doc_id, body) in &bodies {
+                let mut matched = None;
+                for span in pages(&conn, *doc_id).unwrap() {
+                    if let Some(page) = body.get(span.start..span.end) {
+                        let content = crate::norm(page);
+                        if content.contains(&query) {
+                            matched = Some((span.number, page));
+                            break;
+                        }
+                    }
+                }
+                let snippet =
+                    crate::short_snippet(matched.map_or(body.as_str(), |(_, p)| p), &query);
+                out.push((matched.map(|(n, _)| n), snippet));
+            }
+            out
+        });
+        let baseline_ms = baseline_t0.elapsed().as_secs_f64() * 1000.0;
+        let baseline_allocs = crate::test_alloc::alloc_count() - baseline_alloc_start;
+
+        // Post-fix: single batch pages_for_documents() + offset-driven matching + short_snippet_at().
+        let opt_alloc_start = crate::test_alloc::alloc_count();
+        let opt_t0 = Instant::now();
+        let (opt_out, opt_queries) = count_queries(&conn, || {
+            let doc_ids: Vec<i64> = bodies.iter().map(|(id, _)| *id).collect();
+            let spans_by_doc = pages_for_documents(&conn, &doc_ids).unwrap();
+            let mut norm_buf = String::new();
+            let mut out = Vec::with_capacity(DOC_COUNT);
+            for (doc_id, body) in &bodies {
+                let spans = spans_by_doc.get(doc_id).map_or(&[][..], Vec::as_slice);
+                if let Some((num, page, match_pos)) =
+                    matching_page_in_spans_with_buf(spans, body, &[&query], &mut norm_buf)
+                {
+                    out.push((Some(num), crate::short_snippet_at(page, Some(match_pos))));
+                } else {
+                    out.push((None, crate::short_snippet(body, &query)));
+                }
+            }
+            out
+        });
+        let opt_ms = opt_t0.elapsed().as_secs_f64() * 1000.0;
+        let opt_allocs = crate::test_alloc::alloc_count() - opt_alloc_start;
+
+        eprintln!(
+            "PDF matching benchmark (50 hits x {:.2} MiB, match on page 199/200):\n  \
+             baseline:  {:8.2} ms | {:5} SQLite queries | {:7} allocations\n  \
+             optimized: {:8.2} ms | {:5} SQLite queries | {:7} allocations\n  \
+             speedup:   {:8.2}x",
+            template_body.len() as f64 / (1024.0 * 1024.0),
+            baseline_ms,
+            baseline_queries,
+            baseline_allocs,
+            opt_ms,
+            opt_queries,
+            opt_allocs,
+            baseline_ms / opt_ms.max(0.001),
+        );
+
+        assert_eq!(opt_out, baseline_out);
+        assert!(opt_out.iter().all(|(p, _)| *p == Some(199)));
+        assert_eq!(baseline_queries, DOC_COUNT * 2);
+        assert_eq!(opt_queries, 2);
+        assert!(opt_allocs < baseline_allocs);
+
+        drop(conn);
         fs::remove_dir_all(root).unwrap();
     }
 

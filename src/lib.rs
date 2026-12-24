@@ -1019,13 +1019,54 @@ fn find_ascii_case_insensitive(hay: &[u8], lower_needle: &[u8]) -> Option<usize>
     if nlen == 0 || nlen > hay.len() {
         return None;
     }
-    let first_lo = lower_needle[0];
-    let first_hi = first_lo.to_ascii_uppercase();
-    for i in 0..=hay.len() - nlen {
-        let b = hay[i];
-        if (b == first_lo || b == first_hi) && hay[i..i + nlen].eq_ignore_ascii_case(lower_needle) {
+    let first_lo = lower_needle[0].to_ascii_lowercase();
+    let first_mask = if first_lo.is_ascii_lowercase() {
+        0x20
+    } else {
+        0
+    };
+    let last_idx = nlen - 1;
+    let last_lo = lower_needle[last_idx].to_ascii_lowercase();
+    let last_mask = if last_lo.is_ascii_lowercase() {
+        0x20
+    } else {
+        0
+    };
+    let limit = hay.len() - nlen + 1;
+
+    const BLOCK: usize = 32;
+    let mut i = 0usize;
+    while i + BLOCK <= limit {
+        let c1 = &hay[i..i + BLOCK];
+        let c2 = &hay[i + last_idx..i + last_idx + BLOCK];
+        let mut any = 0u8;
+        for j in 0..BLOCK {
+            let m1 = (c1[j] | first_mask) == first_lo;
+            let m2 = (c2[j] | last_mask) == last_lo;
+            any |= u8::from(m1 & m2);
+        }
+        if any != 0 {
+            for j in 0..BLOCK {
+                let pos = i + j;
+                if ((c1[j] | first_mask) == first_lo)
+                    && ((c2[j] | last_mask) == last_lo)
+                    && hay[pos..pos + nlen].eq_ignore_ascii_case(lower_needle)
+                {
+                    return Some(pos);
+                }
+            }
+        }
+        i += BLOCK;
+    }
+
+    while i < limit {
+        if ((hay[i] | first_mask) == first_lo)
+            && ((hay[i + last_idx] | last_mask) == last_lo)
+            && hay[i..i + nlen].eq_ignore_ascii_case(lower_needle)
+        {
             return Some(i);
         }
+        i += 1;
     }
     None
 }
@@ -1057,46 +1098,46 @@ fn map_norm_offset_to_source(slice: &str, match_byte: usize) -> usize {
     boundaries[lo]
 }
 
-fn find_normalized_match(text: &str, needle: &str) -> Option<usize> {
-    if let Some(pos) = text.find(needle).filter(|pos| text.is_char_boundary(*pos)) {
-        return Some(pos);
-    }
-    let trimmed = needle.trim();
-    if trimmed.is_empty() {
+pub(crate) fn find_normalized_match_from(
+    text: &str,
+    normalized_needle: &str,
+    start: usize,
+    norm_buf: &mut String,
+) -> Option<usize> {
+    if start > text.len() {
         return None;
     }
-    if trimmed != needle
-        && let Some(pos) = text.find(trimmed).filter(|pos| text.is_char_boundary(*pos))
-    {
-        return Some(pos);
+    let start = ceil_char_boundary(text, start);
+    if normalized_needle.is_empty() {
+        return Some(start);
     }
-    let query_norm = norm(trimmed);
-    if query_norm.is_empty() {
+    if start >= text.len() {
         return None;
     }
-    let scan_end = floor_char_boundary(text, text.len().min(MAX_DOCUMENT as usize));
-    if text.is_ascii() && query_norm.is_ascii() {
-        return find_ascii_case_insensitive(&text.as_bytes()[..scan_end], query_norm.as_bytes());
+    let tail = &text[start..];
+    if tail.is_ascii() && normalized_needle.is_ascii() {
+        return find_ascii_case_insensitive(tail.as_bytes(), normalized_needle.as_bytes())
+            .map(|rel| start + rel);
     }
-    let min_overlap = query_norm.len().saturating_mul(4).max(512);
+    let min_overlap = normalized_needle.len().saturating_mul(4).max(512);
     let chunk_bytes = min_overlap.saturating_mul(2).clamp(16 * 1024, 256 * 1024);
-    let mut norm_buf = String::with_capacity(chunk_bytes.min(32 * 1024));
-    let mut chunk_start = 0usize;
+    let scan_end = text.len();
+    let mut chunk_start = start;
     while chunk_start < scan_end {
         let target_end = (chunk_start + chunk_bytes).min(scan_end);
         let chunk_end = next_safe_boundary(text, target_end, scan_end);
         let slice = &text[chunk_start..chunk_end];
         if slice.is_ascii() {
-            if query_norm.is_ascii()
+            if normalized_needle.is_ascii()
                 && let Some(rel) =
-                    find_ascii_case_insensitive(slice.as_bytes(), query_norm.as_bytes())
+                    find_ascii_case_insensitive(slice.as_bytes(), normalized_needle.as_bytes())
             {
                 return Some(chunk_start + rel);
             }
         } else {
             norm_buf.clear();
             norm_buf.extend(slice.nfkc().flat_map(char::to_lowercase));
-            if let Some(match_byte) = norm_buf.find(&query_norm) {
+            if let Some(match_byte) = norm_buf.find(normalized_needle) {
                 let rel = map_norm_offset_to_source(slice, match_byte);
                 let abs = chunk_start + rel;
                 debug_assert!(text.is_char_boundary(abs));
@@ -1116,8 +1157,31 @@ fn find_normalized_match(text: &str, needle: &str) -> Option<usize> {
     None
 }
 
-fn short_snippet(text: &str, query: &str) -> String {
-    let start_byte = find_normalized_match(text, query)
+fn find_normalized_match(text: &str, needle: &str) -> Option<usize> {
+    if let Some(pos) = text.find(needle).filter(|pos| text.is_char_boundary(*pos)) {
+        return Some(pos);
+    }
+    let trimmed = needle.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed != needle
+        && let Some(pos) = text.find(trimmed).filter(|pos| text.is_char_boundary(*pos))
+    {
+        return Some(pos);
+    }
+    let query_norm = norm(trimmed);
+    if query_norm.is_empty() {
+        return None;
+    }
+    let scan_end = floor_char_boundary(text, text.len().min(MAX_DOCUMENT as usize));
+    let mut norm_buf = String::new();
+    find_normalized_match_from(&text[..scan_end], &query_norm, 0, &mut norm_buf)
+}
+
+pub(crate) fn short_snippet_at(text: &str, match_pos: Option<usize>) -> String {
+    let start_byte = match_pos
+        .filter(|&pos| pos <= text.len() && text.is_char_boundary(pos))
         .map(|pos| {
             text[..pos]
                 .char_indices()
@@ -1127,6 +1191,10 @@ fn short_snippet(text: &str, query: &str) -> String {
         })
         .unwrap_or(0);
     text[start_byte..].chars().take(110).collect()
+}
+
+fn short_snippet(text: &str, query: &str) -> String {
+    short_snippet_at(text, find_normalized_match(text, query))
 }
 
 pub fn search(
@@ -1794,25 +1862,51 @@ fn search_with_names(
                     )
                 };
                 let mut stmt = snapshot.prepare_cached(&sql)?;
+                let mut pending_pdfs: Vec<(usize, i64, String)> = Vec::new();
                 let rows = stmt.query_map(params![fts_phrase(&q), q, lex_limit as i64], |r| {
                     let mut h = row_hit(r, "text")?;
                     let text: String = r.get(4)?;
                     h.document_stamp = read_document_stamp(r)?;
-                    // Attach the page only for a stamped PDF and a same-page match.
-                    let page = if h.document_stamp.is_some()
+                    let is_stamped_pdf = h.document_stamp.is_some()
                         && index::DocumentKind::for_path(Path::new(&h.path))
-                            == Some(index::DocumentKind::Pdf)
-                    {
-                        content::matching_page(snapshot, r.get(6)?, &text, &[&q])?
+                            == Some(index::DocumentKind::Pdf);
+                    if is_stamped_pdf {
+                        Ok((h, Some((r.get::<_, i64>(6)?, text))))
                     } else {
-                        None
-                    };
-                    h.pdf_page = page.map(|(number, _)| number);
-                    h.snippet = Some(short_snippet(page.map_or(&text, |(_, page)| page), &q));
-                    Ok(h)
+                        h.snippet = Some(short_snippet(&text, &q));
+                        Ok((h, None))
+                    }
                 })?;
-                for hit in rows {
-                    text_hits.push(hit?);
+                for row in rows {
+                    let (h, pdf_pending) = row?;
+                    if let Some((doc_id, text)) = pdf_pending {
+                        pending_pdfs.push((text_hits.len(), doc_id, text));
+                    }
+                    text_hits.push(h);
+                }
+                if !pending_pdfs.is_empty() {
+                    let doc_ids: Vec<i64> =
+                        pending_pdfs.iter().map(|(_, doc_id, _)| *doc_id).collect();
+                    let spans_by_doc = content::pages_for_documents(snapshot, &doc_ids)?;
+                    let mut norm_buf = String::new();
+                    for (hit_idx, doc_id, text) in pending_pdfs {
+                        // Attach the page only for a stamped PDF and a same-page match.
+                        let spans = spans_by_doc.get(&doc_id).map_or(&[][..], Vec::as_slice);
+                        if let Some((number, page, match_pos)) =
+                            content::matching_page_in_spans_with_buf(
+                                spans,
+                                &text,
+                                &[&q],
+                                &mut norm_buf,
+                            )
+                        {
+                            text_hits[hit_idx].pdf_page = Some(number);
+                            text_hits[hit_idx].snippet =
+                                Some(short_snippet_at(page, Some(match_pos)));
+                        } else {
+                            text_hits[hit_idx].snippet = Some(short_snippet(&text, &q));
+                        }
+                    }
                 }
             }
         }
@@ -3623,5 +3717,43 @@ mod scope_tests {
         assert_eq!(actual_cache, expected_cache);
 
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod test_alloc {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingAlloc;
+
+    static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+    #[global_allocator]
+    static GLOBAL: CountingAlloc = CountingAlloc;
+
+    unsafe impl GlobalAlloc for CountingAlloc {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    pub(crate) fn alloc_count() -> usize {
+        ALLOC_COUNT.load(Ordering::Relaxed)
     }
 }

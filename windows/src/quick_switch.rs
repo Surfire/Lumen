@@ -585,8 +585,8 @@ mod win32 {
         SHGetPathFromIDListW, SID_STopLevelBrowser, ShellWindows,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        AllowSetForegroundWindow, BM_CLICK, BS_DEFPUSHBUTTON, EnumChildWindows, GA_ROOT,
-        GW_HWNDNEXT, GWL_ID, GWL_STYLE, GetAncestor, GetClassNameW, GetDlgItem,
+        AllowSetForegroundWindow, BM_CLICK, BS_DEFPUSHBUTTON, BringWindowToTop, EnumChildWindows,
+        GA_ROOT, GW_HWNDNEXT, GWL_ID, GWL_STYLE, GetAncestor, GetClassNameW, GetDlgItem,
         GetForegroundWindow, GetTopWindow, GetWindow, GetWindowLongW, GetWindowTextLengthW,
         GetWindowTextW, GetWindowThreadProcessId, IDOK, IsIconic, IsWindow, IsWindowVisible,
         PostMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, SendMessageW, SetForegroundWindow,
@@ -866,8 +866,22 @@ mod win32 {
                 let _ = AllowSetForegroundWindow(dialog.process_id);
             }
         }
-        unsafe {
-            let _ = SetForegroundWindow(hwnd);
+        let raise_and_focus = || {
+            let _attach = ThreadAttachGuard::attach(hwnd);
+            unsafe {
+                let _ = BringWindowToTop(hwnd);
+                let _ = SetForegroundWindow(hwnd);
+            }
+        };
+        // Transfer foreground before hiding Lumen while Lumen still holds foreground rights;
+        // otherwise hiding Lumen hands focus back to whatever unrelated window sits directly behind it.
+        raise_and_focus();
+        for _ in 0..8 {
+            if is_dialog_foreground(dialog.hwnd, dialog.process_id) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            raise_and_focus();
         }
         hide_launcher();
         for _ in 0..12 {
@@ -875,9 +889,7 @@ mod win32 {
                 return true;
             }
             std::thread::sleep(Duration::from_millis(10));
-            unsafe {
-                let _ = SetForegroundWindow(hwnd);
-            }
+            raise_and_focus();
         }
         is_dialog_foreground(dialog.hwnd, dialog.process_id)
     }

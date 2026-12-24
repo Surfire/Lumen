@@ -576,6 +576,42 @@ pub(crate) fn save_building_state(conn: &Connection, state: &InitialBuildState) 
     Ok(())
 }
 
+pub(crate) fn mark_startup_loss(conn: &Connection, scope: &Scope) -> Result<()> {
+    if load_building_state(conn)?.is_some() {
+        return Ok(());
+    }
+    // Retain only the exact cursors published for this snapshot. Recovery
+    // validates their volume identity and journal bounds before replay.
+    // The live subscription can still hold its uncommitted startup fence.
+    let checkpoints = load_saved_checkpoints(conn, scope)?;
+    let (drives, untracked) = partition_roots_by_drive(&scope.roots);
+    let volumes = drives
+        .keys()
+        .map(|&drive| {
+            let cp = checkpoints.get(&drive);
+            (
+                drive,
+                VolumeBuildRecord {
+                    drive,
+                    identity: cp.map(|c| c.identity.clone()),
+                    baseline_usn: None,
+                    engine: "startup_recovery".into(),
+                    completed: cp.is_some(),
+                    committed_usn: cp.map(|c| c.next_usn),
+                },
+            )
+        })
+        .collect();
+    save_building_state(
+        conn,
+        &InitialBuildState {
+            scope: scope.clone(),
+            volumes,
+            untracked_completed: untracked.is_empty(),
+        },
+    )
+}
+
 pub(crate) fn clear_building_state(conn: &Connection) -> Result<()> {
     conn.execute("DELETE FROM info WHERE key=?1", [BUILDING_KEY])?;
     Ok(())
@@ -3512,6 +3548,23 @@ mod tests {
         let loaded_cps = load_saved_checkpoints(&conn, &coverage.scope).unwrap();
         assert_eq!(loaded_cps.get(&b'C').map(|c| c.next_usn), Some(200));
 
+        // A notification gap after publication can be followed immediately
+        // by process exit. The next startup must validate the saved cursor
+        // instead of advertising a cached snapshot.
+        let recovery_scope = Scope {
+            roots: vec![PathBuf::from(r"C:\files"), PathBuf::from(r"D:\files")],
+            ..Scope::default()
+        };
+        save_volume_checkpoints(&conn, &recovery_scope, &loaded_cps).unwrap();
+        mark_startup_loss(&conn, &recovery_scope).unwrap();
+        assert!(!crate::index_is_complete(&db));
+        let interrupted = load_building_state(&conn).unwrap().unwrap();
+        assert!(interrupted.volumes[&b'C'].owns_checkpoint(&loaded_cps[&b'C']));
+        assert!(!interrupted.volumes[&b'D'].completed);
+        invalidate_checkpoints(&conn).unwrap();
+        mark_startup_loss(&conn, &recovery_scope).unwrap();
+        assert_eq!(load_building_state(&conn).unwrap(), Some(interrupted));
+
         drop(_lease);
         drop(conn);
         let _ = std::fs::remove_dir_all(&tmp);
@@ -3656,6 +3709,45 @@ mod tests {
                 }))
             }
         }
+
+        // A provider can cancel independently of WatchStop. Ending the watch
+        // must not advertise the incomplete build or silently start another.
+        struct CancelledProvider;
+        impl MftVolumeProvider for CancelledProvider {
+            fn probe_volume(&self, _: &MftVolumeRequest) -> std::result::Result<(), String> {
+                Ok(())
+            }
+
+            fn enumerate_volume_batches(
+                &self,
+                _: &MftVolumeRequest,
+                _: &AtomicBool,
+                _: &mut dyn FnMut(Vec<MftCandidateEntry>) -> crate::Result<()>,
+            ) -> crate::Result<MftEnumOutcome> {
+                Ok(MftEnumOutcome::Cancelled)
+            }
+        }
+        let cancelled_db = base.join("cancelled.sqlite");
+        let result = crate::watch_with_policy(
+            &cancelled_db,
+            &scope,
+            None,
+            false,
+            None,
+            WindowsInitialIndexPolicy {
+                mft_enabled: true,
+                provider: Some(Arc::new(CancelledProvider)),
+                ..Default::default()
+            },
+            |event| panic!("unexpected watch event after provider cancellation: {event:?}"),
+        );
+        assert!(result.unwrap_err().to_string().contains("cancelled"));
+        assert!(!crate::index_is_complete(&cancelled_db));
+        assert!(
+            load_building_state(&crate::open_read(&cancelled_db).unwrap())
+                .unwrap()
+                .is_some()
+        );
 
         let telemetry_slot: Arc<Mutex<Vec<VolumeInitialScanTelemetry>>> =
             Arc::new(Mutex::new(Vec::new()));

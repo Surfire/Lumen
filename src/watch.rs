@@ -1082,6 +1082,9 @@ mod engine {
                     stop_ctrl,
                 )? {
                     MftVolumeIngestOutcome::Cancelled => {
+                        // An independent provider cancellation has no WatchStop
+                        // for the outer watch loop to observe.
+                        anyhow::ensure!(is_stopped(), "Windows MFT enumeration cancelled");
                         telemetry.phase = "cancelled".to_string();
                         telemetry.elapsed_ms =
                             u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -1637,6 +1640,18 @@ mod engine {
             ));
         }
 
+        if sink_lost.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            // The startup loop will re-arm and recover completed drives.
+            // Preserve the build marker; don't publish scan or report Done.
+            return Ok((
+                total_stats,
+                unreadable_paths,
+                unreadable_overflow,
+                final_checkpoints,
+                false,
+            ));
+        }
+
         total_stats.elapsed_ms = started.elapsed().as_millis();
         let total_entries = total_stats.entries_visited;
         // Final atomic SQLite transaction:
@@ -2090,6 +2105,10 @@ mod engine {
                 )?;
             }
             if stopped() {
+                #[cfg(windows)]
+                if sub.sink.is_lost() {
+                    backend::mark_startup_loss(conn, &coverage.scope)?;
+                }
                 return Ok(());
             }
             if !resumed {
@@ -2126,30 +2145,36 @@ mod engine {
             } else {
                 crate::name_fast::install_han_ending(conn);
             }
+            #[cfg(windows)]
+            if !stopped() || sub.sink.is_lost() {
+                match sub.drain_before_ready(conn)? {
+                    Some((backlog_gaps, overflow)) => {
+                        gaps.extend(backlog_gaps);
+                        startup_unreadable_overflow |= overflow;
+                    }
+                    None => {
+                        // Loss can also arrive after the scan committed. Mark that
+                        // snapshot incomplete before a failed re-arm or stop could
+                        // expose it as Cached on restart.
+                        backend::mark_startup_loss(conn, &coverage.scope)?;
+                        if stopped() {
+                            return Ok(());
+                        }
+                        coverage = Arc::new(coverage.refreshed()?);
+                        restrict_scope(conn, &coverage)
+                            .context("refresh Windows watch after startup loss")?;
+                        (sub, attempt_resume) =
+                            Subscription::start(conn, &coverage, persistent, true, &start)?;
+                        if let Some(signal) = stop {
+                            signal.attach(&sub.sink.sender);
+                        }
+                        resumed = false;
+                        continue;
+                    }
+                }
+            }
             if stopped() {
                 return Ok(());
-            }
-            #[cfg(windows)]
-            match sub.drain_before_ready(conn)? {
-                Some((backlog_gaps, overflow)) => {
-                    gaps.extend(backlog_gaps);
-                    startup_unreadable_overflow |= overflow;
-                }
-                None => {
-                    if stopped() {
-                        return Ok(());
-                    }
-                    coverage = Arc::new(coverage.refreshed()?);
-                    restrict_scope(conn, &coverage)
-                        .context("refresh Windows watch after startup loss")?;
-                    (sub, attempt_resume) =
-                        Subscription::start(conn, &coverage, persistent, true, &start)?;
-                    if let Some(signal) = stop {
-                        signal.attach(&sub.sink.sender);
-                    }
-                    resumed = false;
-                    continue;
-                }
             }
             if !startup_unreadable_overflow && !gaps.is_empty() {
                 let (_, overflow) = merge_unreadable_paths(&mut unreadable_targets, gaps);
@@ -2983,6 +3008,7 @@ mod engine {
                 periodic_clock: None,
             };
             let mut ready = 0;
+            let arms = std::cell::Cell::new(0);
             maintain_with_stop(
                 &mut conn,
                 coverage,
@@ -2991,12 +3017,24 @@ mod engine {
                 None,
                 Some(StopSignal::Control(&stop)),
                 |sink, _| {
+                    assert!(
+                        !crate::index_is_complete(&db),
+                        "lost startup must not be cached"
+                    );
+                    arms.set(arms.get() + 1);
+                    if arms.get() == 1 {
+                        // A known gap before publication keeps the initial build
+                        // marker. A later gap after commit is injected above.
+                        sink.lost();
+                    }
                     *sink_slot.lock().unwrap() = Some(sink.clone());
                     Ok(())
                 },
                 |event| {
                     assert_eq!(event, WatchEvent::Ready);
                     ready += 1;
+                    assert_eq!(arms.get(), 3);
+                    assert!(crate::index_is_complete(&db));
                     let reader = crate::open_read(&db)?;
                     assert_eq!(
                         reader.query_row(

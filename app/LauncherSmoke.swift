@@ -6408,7 +6408,7 @@ final class LauncherSmoke {
         try FileManager.default.removeItem(at: missing)
         try type("missing stamp original", into: app)
         try await until("deleted file was dropped before display") { !model.searching }
-        try check(model.hits.isEmpty && model.selection == nil, "a deleted file appeared as an actionable preview")
+        try check(model.hits.isEmpty && model.selectedHit == nil, "a deleted file appeared as an actionable preview")
     }
 
     private func verifyBackgroundEmbeddingInterleavesContent() async throws {

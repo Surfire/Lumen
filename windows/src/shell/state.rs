@@ -1752,6 +1752,7 @@ impl HostCore {
             clipboard_migration_pending: self.settings.clipboard_migration_pending,
             skip_clip_delete_confirmation: self.settings.skip_clip_delete_confirmation,
             clipboard_limit: self.settings.clipboard_limit,
+            clipboard_ignored_apps: self.settings.clipboard_ignored_apps.clone(),
             clipboard_items: self.clipboard.items.iter().map(|i| i.to_view()).collect(),
             selection_enabled: self.settings.selection_enabled,
             bookmarks_enabled: self.settings.bookmarks_enabled,

@@ -3426,33 +3426,26 @@ fn rank_model(
         let stage1 = matrix.shortlist(query, stage1_k);
         let shortlist_cap = (limit.saturating_mul(16)).clamp(64, 256).min(stage1.len());
 
-        let mut doc_has_substantive: HashMap<i64, bool> = HashMap::new();
-        let mut sub_stmt = snapshot
-            .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM semantic_chunk WHERE document_id=?1 AND end_byte-start_byte>=?2)",
-            )
-            .ok();
+        let mut short_docs_seen = std::collections::HashSet::new();
+        let mut short_doc_ids: Vec<i64> = Vec::new();
+        for &(idx, approx) in &stage1 {
+            if !approx.is_finite() || f64::from(approx) < floor - 0.04 {
+                continue;
+            }
+            let row = &matrix.rows[idx];
+            if row.bytes < GEMMA_MIN_CHUNK_BYTES && short_docs_seen.insert(row.document) {
+                short_doc_ids.push(row.document);
+            }
+        }
+        let docs_with_substantive = fetch_docs_with_substantive_chunks(snapshot, &short_doc_ids);
         let mut candidates: Vec<(usize, f32)> = Vec::with_capacity(shortlist_cap);
         for (idx, approx) in stage1 {
             if !approx.is_finite() || f64::from(approx) < floor - 0.04 {
                 continue;
             }
             let row = &matrix.rows[idx];
-            if row.bytes < GEMMA_MIN_CHUNK_BYTES {
-                let has_sub = *doc_has_substantive.entry(row.document).or_insert_with(|| {
-                    sub_stmt
-                        .as_mut()
-                        .and_then(|s| {
-                            s.query_row(params![row.document, GEMMA_MIN_CHUNK_BYTES as i64], |r| {
-                                r.get::<_, bool>(0)
-                            })
-                            .ok()
-                        })
-                        .unwrap_or(false)
-                });
-                if has_sub {
-                    continue;
-                }
+            if row.bytes < GEMMA_MIN_CHUNK_BYTES && docs_with_substantive.contains(&row.document) {
+                continue;
             }
             candidates.push((idx, approx));
             if candidates.len() >= shortlist_cap {
@@ -3461,16 +3454,13 @@ fn rank_model(
         }
 
         if !candidates.is_empty() && has_gemma_store(snapshot)? {
-            let mut exact_stmt = snapshot.prepare_cached(
-                "SELECT vector FROM semantic_vector WHERE model=?1 AND chunk_id=?2",
-            )?;
+            let chunk_ids: Vec<i64> = candidates
+                .iter()
+                .map(|(idx, _)| matrix.rows[*idx].chunk)
+                .collect();
+            let exact_scores = fetch_exact_semantic_scores(snapshot, model_id, &chunk_ids, query)?;
             for (idx, score) in &mut candidates {
-                let chunk_id = matrix.rows[*idx].chunk;
-                if let Ok(Some(blob)) = exact_stmt
-                    .query_row(params![model_id, chunk_id], |r| r.get::<_, Vec<u8>>(0))
-                    .optional()
-                    && let Some(exact) = dot_blob_f32(&blob, query)
-                {
+                if let Some(&exact) = exact_scores.get(&matrix.rows[*idx].chunk) {
                     *score = exact;
                 }
             }
@@ -3531,15 +3521,13 @@ fn rank_model(
         shortlist.truncate(shortlist_cap);
     }
     if !shortlist.is_empty() && has_gemma_store(snapshot)? {
-        let mut exact_stmt = snapshot
-            .prepare_cached("SELECT vector FROM semantic_vector WHERE model=?1 AND chunk_id=?2")?;
+        let chunk_ids: Vec<i64> = shortlist
+            .iter()
+            .map(|(idx, _)| matrix.rows[*idx].chunk)
+            .collect();
+        let exact_scores = fetch_exact_semantic_scores(snapshot, model_id, &chunk_ids, query)?;
         for (idx, _) in shortlist {
-            let chunk_id = matrix.rows[idx].chunk;
-            if let Ok(Some(blob)) = exact_stmt
-                .query_row(params![model_id, chunk_id], |r| r.get::<_, Vec<u8>>(0))
-                .optional()
-                && let Some(exact) = dot_blob_f32(&blob, query)
-            {
+            if let Some(&exact) = exact_scores.get(&matrix.rows[idx].chunk) {
                 scores[idx] = exact;
             }
         }
@@ -3646,7 +3634,10 @@ fn rank_pairs<'a>(
     }
     let mut ranked: Vec<_> = best.into_values().collect();
     ranked.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.path.cmp(&b.1.path)));
-    let mut hits = Vec::new();
+    if limit == 0 || ranked.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut hits = Vec::with_capacity(limit.min(ranked.len()));
     {
         let (stamp, state_join) = document_stamp_sql(snapshot)?;
         let page = if crate::content::has_table(snapshot, "pdf_page")? {
@@ -3657,33 +3648,102 @@ fn rank_pairs<'a>(
         let sql = format!(
             "SELECT i.path,i.display,i.kind,i.availability,
                CAST(substr(CAST(d.body AS BLOB), c.start_byte+1, c.end_byte-c.start_byte) AS TEXT),
-               {stamp} AS document_stamp,{page}
+               {stamp} AS document_stamp,{page},c.id,i.id
              FROM semantic_chunk c JOIN document d ON d.id=c.document_id JOIN item i ON i.id=d.id
-             {state_join} WHERE c.id=?1 AND i.id=?2 AND i.path=?3 AND i.availability IN ('local','provider_metadata_only')"
+             {state_join} WHERE c.id IN (SELECT value FROM json_each(?1))
+               AND i.availability IN ('local','provider_metadata_only')"
         );
         let mut hit = snapshot.prepare_cached(&sql)?;
-        for (score, meta) in ranked {
-            if hits.len() == limit {
-                break;
+        let mut offset = 0;
+        while hits.len() < limit && offset < ranked.len() {
+            let remaining = limit - hits.len();
+            let batch_len = remaining.min(100).min(ranked.len() - offset);
+            let batch = &ranked[offset..offset + batch_len];
+            offset += batch_len;
+
+            let chunk_ids: Vec<i64> = batch.iter().map(|(_, meta)| meta.chunk).collect();
+            let ids_json = serde_json::to_string(&chunk_ids)?;
+            let mut by_chunk: HashMap<i64, (i64, Hit)> = HashMap::with_capacity(batch.len());
+            let mut rows = hit.query(params![ids_json])?;
+            while let Some(r) = rows.next()? {
+                let mut record = row_hit(r, reason)?;
+                record.snippet = r.get(4)?;
+                record.document_stamp = read_document_stamp(r)?;
+                if record.document_stamp.is_some() {
+                    record.pdf_page = r.get(6)?;
+                }
+                let chunk_id: i64 = r.get(7)?;
+                let doc_id: i64 = r.get(8)?;
+                by_chunk.insert(chunk_id, (doc_id, record));
             }
-            if let Some(record) = hit
-                .query_row(params![meta.chunk, meta.document, &*meta.path], |r| {
-                    let mut record = row_hit(r, reason)?;
-                    record.snippet = r.get(4)?;
-                    record.document_stamp = read_document_stamp(r)?;
-                    if record.document_stamp.is_some() {
-                        record.pdf_page = r.get(6)?;
-                    }
+
+            for &(score, meta) in batch {
+                if hits.len() == limit {
+                    break;
+                }
+                if let Some((doc_id, mut record)) = by_chunk.remove(&meta.chunk)
+                    && doc_id == meta.document
+                    && record.path.as_str() == &*meta.path
+                {
                     record.score = Some(score.into());
-                    Ok(record)
-                })
-                .optional()?
-            {
-                hits.push(record);
+                    hits.push(record);
+                }
             }
         }
     }
     Ok(hits)
+}
+
+fn fetch_docs_with_substantive_chunks(
+    snapshot: &Connection,
+    doc_ids: &[i64],
+) -> std::collections::HashSet<i64> {
+    let mut substantive = std::collections::HashSet::new();
+    if doc_ids.is_empty() {
+        return substantive;
+    }
+    let Ok(ids_json) = serde_json::to_string(doc_ids) else {
+        return substantive;
+    };
+    let Ok(mut stmt) = snapshot.prepare_cached(
+        "SELECT DISTINCT document_id FROM semantic_chunk WHERE document_id IN (SELECT value FROM json_each(?1)) AND end_byte-start_byte>=?2",
+    ) else {
+        return substantive;
+    };
+    if let Ok(mut rows) = stmt.query(params![ids_json, GEMMA_MIN_CHUNK_BYTES as i64]) {
+        while let Ok(Some(row)) = rows.next() {
+            if let Ok(doc_id) = row.get::<_, i64>(0) {
+                substantive.insert(doc_id);
+            }
+        }
+    }
+    substantive
+}
+
+fn fetch_exact_semantic_scores(
+    snapshot: &Connection,
+    model_id: &str,
+    chunk_ids: &[i64],
+    query: &[f32],
+) -> Result<HashMap<i64, f32>> {
+    if chunk_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids_json = serde_json::to_string(chunk_ids)?;
+    let mut exact_stmt = snapshot.prepare_cached(
+        "SELECT chunk_id, vector FROM semantic_vector WHERE model=?1 AND chunk_id IN (SELECT value FROM json_each(?2))",
+    )?;
+    let mut exact_scores = HashMap::with_capacity(chunk_ids.len());
+    let mut rows = exact_stmt.query(params![model_id, ids_json])?;
+    while let Some(row) = rows.next()? {
+        let chunk_id: i64 = row.get(0)?;
+        if let Ok(rusqlite::types::ValueRef::Blob(blob)) = row.get_ref(1)
+            && let Some(exact) = dot_blob_f32(blob, query)
+        {
+            exact_scores.insert(chunk_id, exact);
+        }
+    }
+    Ok(exact_scores)
 }
 
 fn is_heading_line(line: &str) -> bool {
@@ -6286,5 +6346,599 @@ mod tests {
 
         drop((conn, _lease));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn batched_rank_model_and_rank_pairs_match_baseline_with_stale_pdf_and_missing_vectors() {
+        const DIMS: usize = 32;
+        let root = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-sem-parity-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let docs = root.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let db = root.join("index.sqlite");
+        let (mut writer, _lease) = open_write(&db, false).unwrap();
+        let scope = Scope {
+            roots: vec![docs.clone()],
+            documents: true,
+            content_roots: Some(vec![docs.clone()]),
+            pdf_helper_policy: Some(PdfHelperPolicy::Bundled),
+            ..Scope::default()
+        };
+        writer
+            .execute(
+                "INSERT OR REPLACE INTO info(key,value) VALUES('scope', ?1)",
+                [serde_json::to_string(&scope).unwrap()],
+            )
+            .unwrap();
+        writer
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS pdf_page(
+                    document_id INTEGER NOT NULL,
+                    page INTEGER NOT NULL,
+                    start_byte INTEGER NOT NULL,
+                    end_byte INTEGER NOT NULL
+                );",
+            )
+            .unwrap();
+
+        let model_id = "parity-model@32";
+        let mut query = vec![0.0_f32; DIMS];
+        query[0] = 1.0;
+
+        let make_vec = |alpha: f32, dim_idx: usize| -> Vec<f32> {
+            let mut v = vec![0.0_f32; DIMS];
+            v[0] = alpha;
+            v[1 + (dim_idx % (DIMS - 1))] = (1.0 - alpha * alpha).max(0.0).sqrt();
+            v
+        };
+
+        let tx = writer.transaction().unwrap();
+        // Doc 1: PDF with two pages and multi-byte UTF-8 snippet on page 2.
+        let pdf_path = docs.join("report.pdf");
+        let pdf_body =
+            "Page one intro text.\nPage two résumé quarterly metrics and forecast details.";
+        let p2_start = pdf_body.find("Page two").unwrap();
+        tx.execute(
+            "INSERT INTO item(id,path,display,kind,availability,name,full,initials,searchable_path,mtime)
+             VALUES(1,?1,'report.pdf','file','local','report.pdf','','',?2,10)",
+            params![pdf_path.to_str().unwrap(), pdf_path.to_str().unwrap().to_lowercase()],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO document(id,body,normalized) VALUES(1,?1,?2)",
+            params![pdf_body, pdf_body.to_lowercase()],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO document_state(id,stamp) VALUES(1,'1:2:100:10:0:pdf-v1')",
+            [],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO pdf_page(document_id,page,start_byte,end_byte) VALUES(1,1,0,?1)",
+            [p2_start as i64],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO pdf_page(document_id,page,start_byte,end_byte) VALUES(1,2,?1,?2)",
+            params![p2_start as i64, pdf_body.len() as i64],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO semantic_chunk(id,document_id,start_byte,end_byte) VALUES(101,1,?1,?2)",
+            params![p2_start as i64, pdf_body.len() as i64],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO semantic_vector(model,chunk_id,vector) VALUES(?1,101,?2)",
+            params![model_id, pack(&make_vec(0.95, 1))],
+        )
+        .unwrap();
+
+        // Doc 2: Has BOTH a short chunk (higher score) and a substantive chunk -> short chunk must be skipped.
+        let doc2_path = docs.join("mixed.txt");
+        let doc2_body =
+            "Title\n\nSubstantive paragraph body with plenty of detail for semantic ranking.";
+        tx.execute(
+            "INSERT INTO item(id,path,display,kind,availability,name,full,initials,searchable_path,mtime)
+             VALUES(2,?1,'mixed.txt','file','local','mixed.txt','','',?2,11)",
+            params![doc2_path.to_str().unwrap(), doc2_path.to_str().unwrap().to_lowercase()],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO document(id,body,normalized) VALUES(2,?1,?2)",
+            params![doc2_body, doc2_body.to_lowercase()],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO document_state(id,stamp) VALUES(2,'1:3:100:11:0:text-v1')",
+            [],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO semantic_chunk(id,document_id,start_byte,end_byte) VALUES(102,2,0,5)",
+            [],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO semantic_vector(model,chunk_id,vector) VALUES(?1,102,?2)",
+            params![model_id, pack(&make_vec(0.99, 2))],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO semantic_chunk(id,document_id,start_byte,end_byte) VALUES(103,2,7,?1)",
+            [doc2_body.len() as i64],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO semantic_vector(model,chunk_id,vector) VALUES(?1,103,?2)",
+            params![model_id, pack(&make_vec(0.91, 3))],
+        )
+        .unwrap();
+
+        // Doc 3: Only has a short chunk -> must be kept.
+        let doc3_path = docs.join("short_only.txt");
+        let doc3_body = "Brief note";
+        tx.execute(
+            "INSERT INTO item(id,path,display,kind,availability,name,full,initials,searchable_path,mtime)
+             VALUES(3,?1,'short_only.txt','file','local','short_only.txt','','',?2,12)",
+            params![doc3_path.to_str().unwrap(), doc3_path.to_str().unwrap().to_lowercase()],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO document(id,body,normalized) VALUES(3,?1,?2)",
+            params![doc3_body, doc3_body.to_lowercase()],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO document_state(id,stamp) VALUES(3,'1:4:10:12:0:text-v1')",
+            [],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO semantic_chunk(id,document_id,start_byte,end_byte) VALUES(104,3,0,?1)",
+            [doc3_body.len() as i64],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO semantic_vector(model,chunk_id,vector) VALUES(?1,104,?2)",
+            params![model_id, pack(&make_vec(0.90, 4))],
+        )
+        .unwrap();
+
+        // Docs 4 & 5: Exact tie on score -> must tie-break by path ascending (a_tie.txt before b_tie.txt).
+        for &(id, chunk_id, fname) in
+            &[(4_i64, 105_i64, "b_tie.txt"), (5_i64, 106_i64, "a_tie.txt")]
+        {
+            let p = docs.join(fname);
+            let body = format!("Substantive tie-breaker document content for {fname}.");
+            tx.execute(
+                "INSERT INTO item(id,path,display,kind,availability,name,full,initials,searchable_path,mtime)
+                 VALUES(?1,?2,?3,'file','local',?3,'','',?4,13)",
+                params![id, p.to_str().unwrap(), fname, p.to_str().unwrap().to_lowercase()],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO document(id,body,normalized) VALUES(?1,?2,?3)",
+                params![id, body, body.to_lowercase()],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO document_state(id,stamp) VALUES(?1,'1:5:50:13:0:text-v1')",
+                [id],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO semantic_chunk(id,document_id,start_byte,end_byte) VALUES(?1,?2,0,?3)",
+                params![chunk_id, id, body.len() as i64],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO semantic_vector(model,chunk_id,vector) VALUES(?1,?2,?3)",
+                params![model_id, chunk_id, pack(&make_vec(0.88, 5))],
+            )
+            .unwrap();
+        }
+
+        // Docs 6..=15: Additional substantive docs (including stale/unavailable rows for rank_pairs follow-up).
+        for idx in 6_i64..=15 {
+            let fname = format!("extra_{idx:02}.txt");
+            let p = docs.join(&fname);
+            let body = format!("Substantive extra document body number {idx:02} for hydration.");
+            let avail = if idx == 6 { "unverified" } else { "local" };
+            tx.execute(
+                "INSERT INTO item(id,path,display,kind,availability,name,full,initials,searchable_path,mtime)
+                 VALUES(?1,?2,?3,'file',?4,?3,'','',?5,?1)",
+                params![idx, p.to_str().unwrap(), fname, avail, p.to_str().unwrap().to_lowercase()],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO document(id,body,normalized) VALUES(?1,?2,?3)",
+                params![idx, body, body.to_lowercase()],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO document_state(id,stamp) VALUES(?1,'1:6:60:14:0:text-v1')",
+                [idx],
+            )
+            .unwrap();
+            let chunk_id = 200 + idx;
+            tx.execute(
+                "INSERT INTO semantic_chunk(id,document_id,start_byte,end_byte) VALUES(?1,?2,0,?3)",
+                params![chunk_id, idx, body.len() as i64],
+            )
+            .unwrap();
+            let alpha = 0.85 - (idx as f32) * 0.01;
+            tx.execute(
+                "INSERT INTO semantic_vector(model,chunk_id,vector) VALUES(?1,?2,?3)",
+                params![model_id, chunk_id, pack(&make_vec(alpha, idx as usize))],
+            )
+            .unwrap();
+        }
+        // Background low-cosine docs so adaptive_floor stays at corpus_min_cosine.
+        for idx in 16_i64..=80 {
+            let fname = format!("bg_{idx:02}.txt");
+            let p = docs.join(&fname);
+            let body = format!("Background substantive document body number {idx:02} unrelated.");
+            tx.execute(
+                "INSERT INTO item(id,path,display,kind,availability,name,full,initials,searchable_path,mtime)
+                 VALUES(?1,?2,?3,'file','local',?3,'','',?4,?1)",
+                params![idx, p.to_str().unwrap(), fname, p.to_str().unwrap().to_lowercase()],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO document(id,body,normalized) VALUES(?1,?2,?3)",
+                params![idx, body, body.to_lowercase()],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO document_state(id,stamp) VALUES(?1,'1:7:60:15:0:text-v1')",
+                [idx],
+            )
+            .unwrap();
+            let chunk_id = 200 + idx;
+            tx.execute(
+                "INSERT INTO semantic_chunk(id,document_id,start_byte,end_byte) VALUES(?1,?2,0,?3)",
+                params![chunk_id, idx, body.len() as i64],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO semantic_vector(model,chunk_id,vector) VALUES(?1,?2,?3)",
+                params![model_id, chunk_id, pack(&make_vec(0.05, idx as usize))],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+
+        let reader = crate::open_read(&db).unwrap();
+        let mut cache = QuantizedMatrixCache::<Paragraph>::default();
+        let hits = read_snapshot(&reader, |snapshot| {
+            rank_model(snapshot, model_id, DIMS, &query, 10, &mut cache)
+        })
+        .unwrap();
+
+        // Verify PDF page + UTF-8 snippet, short-chunk skip, short-only keep, and tie-break order.
+        assert_eq!(hits[0].name, "report.pdf");
+        assert_eq!(hits[0].pdf_page, Some(2));
+        assert_eq!(
+            hits[0].snippet.as_deref(),
+            Some("Page two résumé quarterly metrics and forecast details.")
+        );
+        assert_eq!(hits[1].name, "mixed.txt");
+        assert_eq!(
+            hits[1].snippet.as_deref(),
+            Some("Substantive paragraph body with plenty of detail for semantic ranking.")
+        );
+        assert_eq!(hits[2].name, "short_only.txt");
+        assert_eq!(hits[3].name, "a_tie.txt");
+        assert_eq!(hits[4].name, "b_tie.txt");
+        assert_eq!(hits[3].score, hits[4].score);
+
+        // Verify missing / malformed vector falls back to Stage 1 approximate score.
+        let approx_vec = make_vec(0.95, 1);
+        let malformed_chunk = 101_i64;
+        writer
+            .execute(
+                "UPDATE semantic_vector SET vector=?1 WHERE model=?2 AND chunk_id=?3",
+                params![vec![1u8, 2, 3], model_id, malformed_chunk],
+            )
+            .unwrap();
+        let scores_map = read_snapshot(&reader, |snapshot| {
+            fetch_exact_semantic_scores(snapshot, model_id, &[101, 103, 999_999], &query)
+        })
+        .unwrap();
+        assert!(
+            !scores_map.contains_key(&malformed_chunk),
+            "malformed blob must be omitted so Stage 1 score is preserved"
+        );
+        assert!(
+            !scores_map.contains_key(&999_999),
+            "missing chunk must be omitted so Stage 1 score is preserved"
+        );
+        assert!(scores_map.contains_key(&103));
+        // Restore valid vector for chunk 101.
+        writer
+            .execute(
+                "UPDATE semantic_vector SET vector=?1 WHERE model=?2 AND chunk_id=?3",
+                params![pack(&approx_vec), model_id, malformed_chunk],
+            )
+            .unwrap();
+
+        // Verify rank_pairs follow-up hydration batching when top candidates are stale or unavailable:
+        // Build Paragraph list where rank 0 has stale path, rank 1 is unverified (doc 6), and ranks 2..5 are valid.
+        let paragraphs = [
+            Paragraph {
+                document: 1,
+                chunk: 101,
+                path: docs.join("moved_report.pdf").to_string_lossy().into(),
+                bytes: 50,
+            },
+            Paragraph {
+                document: 6,
+                chunk: 206,
+                path: docs.join("extra_06.txt").to_string_lossy().into(),
+                bytes: 50,
+            },
+            Paragraph {
+                document: 2,
+                chunk: 103,
+                path: doc2_path.to_string_lossy().into(),
+                bytes: 50,
+            },
+            Paragraph {
+                document: 3,
+                chunk: 104,
+                path: doc3_path.to_string_lossy().into(),
+                bytes: 10,
+            },
+            Paragraph {
+                document: 5,
+                chunk: 106,
+                path: docs.join("a_tie.txt").to_string_lossy().into(),
+                bytes: 50,
+            },
+        ];
+        // Request limit=2: first batch of 2 yields 0 valid hits (stale path + wrong doc/unverified),
+        // so rank_pairs must fetch a follow-up batch and return [mixed.txt, short_only.txt] in exact rank order.
+        let hydrated = read_snapshot(&reader, |snapshot| {
+            rank_pairs(
+                snapshot,
+                [
+                    (&paragraphs[0], 0.99),
+                    (&paragraphs[1], 0.98),
+                    (&paragraphs[2], 0.95),
+                    (&paragraphs[3], 0.92),
+                    (&paragraphs[4], 0.90),
+                ],
+                2,
+                "semantic_candidate",
+                |_| true,
+            )
+        })
+        .unwrap();
+        let hydrated_names: Vec<&str> = hydrated.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(hydrated_names, vec!["mixed.txt", "short_only.txt"]);
+        assert_eq!(hydrated[0].score, Some(f64::from(0.95_f32)));
+        assert_eq!(hydrated[1].score, Some(f64::from(0.92_f32)));
+
+        drop(reader);
+        drop((writer, _lease));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stage2_rescoring_and_hydration_execute_o1_sqlite_queries_across_limits() {
+        use rusqlite::ffi;
+        use std::ffi::{CStr, c_char, c_int, c_void};
+
+        #[derive(Default)]
+        struct StmtCounts {
+            total: usize,
+            sub_check: usize,
+            vec_fetch: usize,
+            hydrate: usize,
+        }
+
+        unsafe extern "C" fn count_stmts(
+            _mask: u32,
+            ctx: *mut c_void,
+            _stmt: *mut c_void,
+            sql: *mut c_void,
+        ) -> c_int {
+            if !ctx.is_null() && !sql.is_null() {
+                let counts = unsafe { &mut *ctx.cast::<StmtCounts>() };
+                let s = unsafe { CStr::from_ptr(sql.cast::<c_char>()) }.to_string_lossy();
+                counts.total += 1;
+                if s.contains("FROM semantic_chunk WHERE") {
+                    counts.sub_check += 1;
+                } else if s.contains("FROM semantic_vector") {
+                    counts.vec_fetch += 1;
+                } else if s.contains("FROM semantic_chunk c JOIN document d") {
+                    counts.hydrate += 1;
+                }
+            }
+            0
+        }
+        struct TraceGuard(*mut ffi::sqlite3);
+        impl Drop for TraceGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    ffi::sqlite3_trace_v2(self.0, 0, None, std::ptr::null_mut());
+                }
+            }
+        }
+
+        for &(label, rows, expect_ivf) in
+            &[("ivf", 4_200usize, true), ("non_ivf", 1_000usize, false)]
+        {
+            const DIMS: usize = 32;
+            let root = fs::canonicalize(std::env::temp_dir())
+                .unwrap()
+                .join(format!("lumen-sem-o1-{label}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            let docs = root.join("docs");
+            fs::create_dir_all(&docs).unwrap();
+            let db = root.join("index.sqlite");
+            let (mut writer, _lease) = open_write(&db, false).unwrap();
+            let scope = Scope {
+                roots: vec![docs.clone()],
+                documents: true,
+                content_roots: Some(vec![docs.clone()]),
+                ..Scope::default()
+            };
+            writer
+                .execute(
+                    "INSERT OR REPLACE INTO info(key,value) VALUES('scope', ?1)",
+                    [serde_json::to_string(&scope).unwrap()],
+                )
+                .unwrap();
+
+            let model_id = "o1-test-model@32";
+            let mut query = vec![0.0_f32; DIMS];
+            query[0] = 1.0;
+
+            let mut seed = 0x5eed_cafe_2001_u64;
+            let mut next_f32 = || -> f32 {
+                seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = seed;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                let u = ((z ^ (z >> 31)) >> 40) as f32 / ((1_u32 << 24) as f32);
+                u * 2.0 - 1.0
+            };
+
+            let tx = writer.transaction().unwrap();
+            let mut next_chunk_id = 1_i64;
+            for idx in 0..rows {
+                let doc_id = (idx + 1) as i64;
+                let name = format!("doc_{idx:04}.txt");
+                let path = docs.join(&name);
+                let path_s = path.to_str().unwrap();
+                let is_aligned = idx < 130;
+                let body = format!(
+                    "Short header\n\nSubstantive document body text for semantic item {idx:04} with enough bytes."
+                );
+                tx.execute(
+                    "INSERT INTO item(id,path,display,kind,availability,name,full,initials,searchable_path,mtime)
+                     VALUES(?1,?2,?3,'file','local',?3,'','',?4,?1)",
+                    params![doc_id, path_s, name, path_s.to_lowercase()],
+                )
+                .unwrap();
+                tx.execute(
+                    "INSERT INTO document(id,body,normalized) VALUES(?1,?2,?3)",
+                    params![doc_id, body, body.to_lowercase()],
+                )
+                .unwrap();
+                tx.execute(
+                    "INSERT INTO document_state(id,stamp) VALUES(?1,'0:0:80:1:0:text-v1')",
+                    [doc_id],
+                )
+                .unwrap();
+
+                let mut make_vec = |alpha: f32| {
+                    let mut v: Vec<f32> = (0..DIMS).map(|_| next_f32()).collect();
+                    v[0] = 0.0;
+                    let n = v.iter().map(|&x| x * x).sum::<f32>().sqrt().max(1e-6);
+                    let beta = (1.0 - alpha * alpha).sqrt();
+                    for x in &mut v {
+                        *x = (*x / n) * beta;
+                    }
+                    v[0] = alpha;
+                    pack(&v)
+                };
+
+                let sub_id = next_chunk_id;
+                next_chunk_id += 1;
+                tx.execute(
+                    "INSERT INTO semantic_chunk(id,document_id,start_byte,end_byte) VALUES(?1,?2,14,?3)",
+                    params![sub_id, doc_id, body.len() as i64],
+                )
+                .unwrap();
+                let alpha = if is_aligned {
+                    0.96 - (idx as f32) * 0.001
+                } else {
+                    0.05
+                };
+                tx.execute(
+                    "INSERT INTO semantic_vector(model,chunk_id,vector) VALUES(?1,?2,?3)",
+                    params![model_id, sub_id, make_vec(alpha)],
+                )
+                .unwrap();
+
+                if is_aligned && idx % 2 == 0 {
+                    let short_id = next_chunk_id;
+                    next_chunk_id += 1;
+                    tx.execute(
+                        "INSERT INTO semantic_chunk(id,document_id,start_byte,end_byte) VALUES(?1,?2,0,12)",
+                        params![short_id, doc_id],
+                    )
+                    .unwrap();
+                    tx.execute(
+                        "INSERT INTO semantic_vector(model,chunk_id,vector) VALUES(?1,?2,?3)",
+                        params![model_id, short_id, make_vec(0.97)],
+                    )
+                    .unwrap();
+                }
+            }
+            tx.commit().unwrap();
+            drop((writer, _lease));
+
+            let reader = crate::open_read(&db).unwrap();
+            let mut cache = QuantizedMatrixCache::<Paragraph>::default();
+            // Warm cache
+            let warm = read_snapshot(&reader, |snapshot| {
+                rank_model(snapshot, model_id, DIMS, &query, 16, &mut cache)
+            })
+            .unwrap();
+            assert_eq!(warm.len(), 16);
+
+            let measure = |limit: usize,
+                           cache: &mut QuantizedMatrixCache<Paragraph>|
+             -> (usize, StmtCounts) {
+                let mut counts = StmtCounts::default();
+                let handle = unsafe { reader.handle() };
+                let guard = TraceGuard(handle);
+                unsafe {
+                    ffi::sqlite3_trace_v2(
+                        handle,
+                        ffi::SQLITE_TRACE_STMT,
+                        Some(count_stmts),
+                        (&raw mut counts).cast(),
+                    );
+                }
+                let hits = read_snapshot(&reader, |snapshot| {
+                    rank_model(snapshot, model_id, DIMS, &query, limit, cache)
+                })
+                .unwrap();
+                drop(guard);
+                (hits.len(), counts)
+            };
+
+            let (len_16, c16) = measure(16, &mut cache);
+            let (len_100, c100) = measure(100, &mut cache);
+            assert_eq!(len_16, 16, "{label}: expected 16 hits");
+            assert_eq!(len_100, 100, "{label}: expected 100 hits");
+
+            if expect_ivf {
+                assert_eq!(c16.sub_check, 1, "{label} limit=16 sub_check");
+                assert_eq!(c100.sub_check, 1, "{label} limit=100 sub_check");
+            } else {
+                assert_eq!(c16.sub_check, 0, "{label} limit=16 sub_check");
+                assert_eq!(c100.sub_check, 0, "{label} limit=100 sub_check");
+            }
+            assert_eq!(c16.vec_fetch, 1, "{label} limit=16 vec_fetch");
+            assert_eq!(c100.vec_fetch, 1, "{label} limit=100 vec_fetch");
+            assert_eq!(c16.hydrate, 1, "{label} limit=16 hydrate");
+            assert_eq!(c100.hydrate, 1, "{label} limit=100 hydrate");
+            assert_eq!(
+                c16.total, c100.total,
+                "{label}: SQLite statement count must stay O(1) as limit grows 16 -> 100"
+            );
+
+            drop(reader);
+            let _ = fs::remove_dir_all(&root);
+        }
     }
 }

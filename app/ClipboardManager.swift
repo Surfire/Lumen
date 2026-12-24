@@ -29,21 +29,43 @@ final class ClipboardManager: ObservableObject {
     ]
     private static let excludedTypes: Set<NSPasteboard.PasteboardType> = sensitiveClipboardTypes.union([internalType])
 
+    static func normalizeBundleID(_ raw: String) -> String? {
+        let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return normalized.isEmpty ? nil : normalized
+    }
+
+    static func normalizeBundleIDs(_ raw: [String]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        result.reserveCapacity(raw.count)
+        for entry in raw {
+            guard let normalized = normalizeBundleID(entry), seen.insert(normalized).inserted else { continue }
+            result.append(normalized)
+        }
+        return result
+    }
+
     static func shouldSkipBackgroundCapture(
         types: [NSPasteboard.PasteboardType],
-        frontmostBundleID: String?
+        frontmostBundleID: String?,
+        ignoredBundleIDs: [String] = []
     ) -> Bool {
         if !excludedTypes.isDisjoint(with: types) || !remoteClipboardTypes.isDisjoint(with: types) {
             return true
         }
-        if let bundleID = frontmostBundleID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-           remoteDesktopBundleIdentifiers.contains(bundleID) {
-            return true
+        if let raw = frontmostBundleID, let bundleID = normalizeBundleID(raw) {
+            if remoteDesktopBundleIdentifiers.contains(bundleID) {
+                return true
+            }
+            if ignoredBundleIDs.contains(where: { normalizeBundleID($0) == bundleID }) {
+                return true
+            }
         }
         return false
     }
     private static let enabledKey = "clipboard.enabled"
     private static let limitKey = "clipboard.retentionCount"
+    static let ignoredBundleIDsKey = "clipboard.ignoredBundleIDs"
     private static let thumbnailCacheLimit = 32
     private static let imageTypes: [NSPasteboard.PasteboardType] = [
         .png, .tiff,
@@ -70,8 +92,19 @@ final class ClipboardManager: ObservableObject {
         case pruned(Set<Int64>)
     }
 
+    private struct MutationOutcome: Sendable {
+        let result: ClipboardStore.UpsertResult?
+        let reloaded: [ClipboardItem]?
+    }
+
+    private struct RichSelectionPayload: Sendable {
+        let rtfd: Data
+        let html: String
+        let plain: String
+    }
+
     private static let skipDeleteKey = "clipboard.skipDeleteConfirmation"
-    private static let maxRichSelectionImageBytes = 32 * 1024 * 1024
+    static let maxRichSelectionImageBytes = 32 * 1024 * 1024
 
     @Published private(set) var enabled: Bool
     @Published var confirmDeletion: Bool {
@@ -80,6 +113,7 @@ final class ClipboardManager: ObservableObject {
     @Published private(set) var pendingDeletion: Set<Int64> = []
     @Published var skipNextConfirmation = false
     @Published private(set) var limit: Int
+    @Published private(set) var ignoredBundleIDs: [String]
     let cleanupChanged = PassthroughSubject<Void, Never>()
     @Published private(set) var items: [ClipboardItem] = [] {
         didSet { cleanupChanged.send() }
@@ -105,7 +139,7 @@ final class ClipboardManager: ObservableObject {
     private var imageWork: Task<Void, Never>?
     private var loaded = false
     private var loadingHistory = false
-    private var clearGeneration: UInt64 = 0
+    private(set) var clearGeneration: UInt64 = 0
     private var thumbnailCache: [Int64: NSImage] = [:]
     private var thumbnailOrder: [Int64] = []
 
@@ -121,6 +155,7 @@ final class ClipboardManager: ObservableObject {
         enabled = defaults.bool(forKey: Self.enabledKey)
         let limit = defaults.object(forKey: Self.limitKey) as? Int ?? ClipboardStore.defaultLimit
         self.limit = ClipboardStore.boundedLimit(limit)
+        self.ignoredBundleIDs = Self.normalizeBundleIDs(defaults.stringArray(forKey: Self.ignoredBundleIDsKey) ?? [])
         store = ClipboardStore(directory: directory, limit: limit)
     }
 
@@ -155,6 +190,21 @@ final class ClipboardManager: ObservableObject {
         defaults.set(value, forKey: Self.enabledKey)
         enabled = value
         configurePolling()
+    }
+
+    func addIgnoredBundleID(_ raw: String) {
+        guard let normalized = Self.normalizeBundleID(raw) else { return }
+        guard !ignoredBundleIDs.contains(normalized) else { return }
+        ignoredBundleIDs.append(normalized)
+        defaults.set(ignoredBundleIDs, forKey: Self.ignoredBundleIDsKey)
+    }
+
+    func removeIgnoredBundleID(_ raw: String) {
+        guard let normalized = Self.normalizeBundleID(raw) else { return }
+        let before = ignoredBundleIDs.count
+        ignoredBundleIDs.removeAll { $0 == normalized }
+        guard ignoredBundleIDs.count != before else { return }
+        defaults.set(ignoredBundleIDs, forKey: Self.ignoredBundleIDsKey)
     }
 
     func setLimit(_ value: Int) {
@@ -245,16 +295,17 @@ final class ClipboardManager: ObservableObject {
     }
 
     @discardableResult
-    func updateText(id: Int64, text: String) -> Bool {
+    func updateText(id: Int64, text: String) async -> Bool {
         let store = self.store
+        let expectedGeneration = self.clearGeneration
         let needsFullLoad = !self.loaded || self.failed
-        let outcome: Result<(result: ClipboardStore.UpsertResult?, reloaded: [ClipboardItem]?), Error> = storeQueue.sync {
-            Result {
-                let updated = try store.updateTextReturningEvicted(id: id, text: text)
-                let records = (updated != nil && needsFullLoad) ? try store.items() : nil
-                return (updated, records)
-            }
+        let outcome = await runOnStoreQueue { () throws -> MutationOutcome in
+            guard !Task.isCancelled else { return MutationOutcome(result: nil, reloaded: nil) }
+            let updated = try store.updateTextReturningEvicted(id: id, text: text)
+            let records = (updated != nil && needsFullLoad) ? try store.items() : nil
+            return MutationOutcome(result: updated, reloaded: records)
         }
+        guard self.clearGeneration == expectedGeneration, !Task.isCancelled else { return false }
         switch outcome {
         case .success(let value):
             guard let updated = value.result else { return false }
@@ -283,16 +334,17 @@ final class ClipboardManager: ObservableObject {
     }
 
     @discardableResult
-    func mergeItems(ids: [Int64], separator: String, copyMerged: Bool = true) -> ClipboardItem? {
+    func mergeItems(ids: [Int64], separator: String, copyMerged: Bool = true) async -> ClipboardItem? {
         let store = self.store
+        let expectedGeneration = self.clearGeneration
         let needsFullLoad = !self.loaded || self.failed
-        let outcome: Result<(result: ClipboardStore.UpsertResult?, reloaded: [ClipboardItem]?), Error> = storeQueue.sync {
-            Result {
-                let merged = try store.mergeTextsReturningEvicted(ids: ids, separator: separator)
-                let records = (merged != nil && needsFullLoad) ? try store.items() : nil
-                return (merged, records)
-            }
+        let outcome = await runOnStoreQueue { () throws -> MutationOutcome in
+            guard !Task.isCancelled else { return MutationOutcome(result: nil, reloaded: nil) }
+            let merged = try store.mergeTextsReturningEvicted(ids: ids, separator: separator)
+            let records = (merged != nil && needsFullLoad) ? try store.items() : nil
+            return MutationOutcome(result: merged, reloaded: records)
         }
+        guard self.clearGeneration == expectedGeneration, !Task.isCancelled else { return nil }
         switch outcome {
         case .success(let value):
             guard let merged = value.result else { return nil }
@@ -464,6 +516,8 @@ final class ClipboardManager: ObservableObject {
         }
     }
 
+    #if LUMEN_SMOKE
+    // Smoke-harness compatibility only; production UI paths use async loadThumbnail(id:).
     func thumbnail(id: Int64) -> NSImage? {
         if let cached = thumbnailCache[id] {
             touchThumbnailOrder(id: id)
@@ -475,6 +529,7 @@ final class ClipboardManager: ObservableObject {
         if items.contains(where: { $0.id == id }) { cacheThumbnail(image, for: id) }
         return image
     }
+    #endif
 
     func loadThumbnail(id: Int64) async -> NSImage? {
         if let cached = thumbnailCache[id] {
@@ -534,14 +589,14 @@ final class ClipboardManager: ObservableObject {
         return pasteboard.writeObjects([item])
     }
 
-    func copySelection(_ clips: [ClipboardItem]) -> Bool {
+    func copySelection(_ clips: [ClipboardItem]) async -> Bool {
         guard let first = clips.first else { return false }
-        if clips.count == 1 { return copy(id: first.id) }
+        if clips.count == 1 { return await copy(id: first.id) }
         if clips.allSatisfy({ $0.text != nil }) {
             return Self.writeInternalString(clips.compactMap(\.text).joined(separator: "\n"), to: pasteboard)
         }
         if clips.contains(where: \.isImage) {
-            return copyRichSelection(clips)
+            return await copyRichSelection(clips)
         }
         // Preserve native file references and text for apps supporting multiple pasteboard items.
         var payload: [NSPasteboardItem] = []
@@ -562,13 +617,16 @@ final class ClipboardManager: ObservableObject {
     }
 
     // A receiver may choose only one pasteboard item. Offer the entire selection in each format.
-    private func copyRichSelection(_ clips: [ClipboardItem]) -> Bool {
+    private func copyRichSelection(_ clips: [ClipboardItem]) async -> Bool {
         let imageIDs = clips.filter(\.isImage).map(\.id)
         let store = self.store
-        let loadedImages: [Int64: Data]? = storeQueue.sync {
+        let expectedGeneration = self.clearGeneration
+        let loadOutcome = await runOnStoreQueue { () throws -> [Int64: Data]? in
+            guard !Task.isCancelled else { return nil }
             var map: [Int64: Data] = [:]
             var totalBytes = 0
             for id in imageIDs {
+                guard !Task.isCancelled else { return nil }
                 guard let png = try? store.image(id: id) else { return nil }
                 totalBytes += png.count
                 guard totalBytes <= Self.maxRichSelectionImageBytes else { return nil }
@@ -576,59 +634,78 @@ final class ClipboardManager: ObservableObject {
             }
             return map
         }
-        guard let loadedImages else { return false }
+        guard self.clearGeneration == expectedGeneration, !Task.isCancelled,
+              case .success(let loadedImages?) = loadOutcome else { return false }
 
-        let rich = NSMutableAttributedString()
-        var html = "<meta charset='utf-8'><div style='white-space:pre-wrap'>"
-        var plain: [String] = []
-        for (index, clip) in clips.enumerated() {
-            if index > 0 {
-                rich.append(NSAttributedString(string: "\n"))
-                html += "<br>"
+        let encoded: RichSelectionPayload? = await Task.detached(priority: .userInitiated) {
+            let rich = NSMutableAttributedString()
+            var html = "<meta charset='utf-8'><div style='white-space:pre-wrap'>"
+            var plain: [String] = []
+            for (index, clip) in clips.enumerated() {
+                guard !Task.isCancelled else { return nil }
+                if index > 0 {
+                    rich.append(NSAttributedString(string: "\n"))
+                    html += "<br>"
+                }
+                if let text = clip.text ?? clip.filePath {
+                    plain.append(text)
+                    rich.append(NSAttributedString(string: text))
+                    html += text.replacingOccurrences(of: "&", with: "&amp;")
+                        .replacingOccurrences(of: "<", with: "&lt;")
+                        .replacingOccurrences(of: ">", with: "&gt;")
+                } else {
+                    guard let png = loadedImages[clip.id] else { return nil }
+                    let file = FileWrapper(regularFileWithContents: png)
+                    file.preferredFilename = "image-\(index).png"
+                    rich.append(NSAttributedString(attachment: NSTextAttachment(fileWrapper: file)))
+                    html += "<img src='data:image/png;base64,\(png.base64EncodedString())'>"
+                }
             }
-            if let text = clip.text ?? clip.filePath {
-                plain.append(text)
-                rich.append(NSAttributedString(string: text))
-                html += text.replacingOccurrences(of: "&", with: "&amp;")
-                    .replacingOccurrences(of: "<", with: "&lt;")
-                    .replacingOccurrences(of: ">", with: "&gt;")
-            } else {
-                guard let png = loadedImages[clip.id] else { return false }
-                let file = FileWrapper(regularFileWithContents: png)
-                file.preferredFilename = "image-\(index).png"
-                rich.append(NSAttributedString(attachment: NSTextAttachment(fileWrapper: file)))
-                html += "<img src='data:image/png;base64,\(png.base64EncodedString())'>"
+            guard !Task.isCancelled,
+                  let data = rich.rtfd(from: NSRange(location: 0, length: rich.length), documentAttributes: [:]) else {
+                return nil
             }
-        }
+            return RichSelectionPayload(rtfd: data, html: html + "</div>", plain: plain.joined(separator: "\n"))
+        }.value
+
+        guard self.clearGeneration == expectedGeneration, !Task.isCancelled, let payload = encoded else { return false }
         let item = NSPasteboardItem()
-        guard let data = rich.rtfd(from: NSRange(location: 0, length: rich.length), documentAttributes: [:]),
-              item.setData(data, forType: .rtfd),
-              item.setString(html + "</div>", forType: .html),
-              item.setString(plain.joined(separator: "\n"), forType: .string) else { return false }
+        guard item.setData(payload.rtfd, forType: .rtfd),
+              item.setString(payload.html, forType: .html),
+              item.setString(payload.plain, forType: .string) else { return false }
         return Self.writeInternalItem(item, to: pasteboard)
     }
 
-    @discardableResult func copy(id: Int64) -> Bool {
+    @discardableResult func copy(id: Int64) async -> Bool {
         guard let entry = items.first(where: { $0.id == id }) else { return false }
-        do {
+        let expectedGeneration = self.clearGeneration
+        let wrote: Bool
+        if let text = entry.text {
+            wrote = Self.writeInternalString(text, to: pasteboard)
+        } else if let path = entry.filePath {
+            // A real file reference, so Cmd+V pastes the file itself. Nothing is read or downloaded here.
+            wrote = Self.writeInternalFileURL(URL(fileURLWithPath: path), to: pasteboard)
+        } else {
             let store = self.store
-            let wrote: Bool
-            if let text = entry.text {
-                wrote = Self.writeInternalString(text, to: pasteboard)
-            } else if let path = entry.filePath {
-                // A real file reference, so Cmd+V pastes the file itself. Nothing is read or downloaded here.
-                wrote = Self.writeInternalFileURL(URL(fileURLWithPath: path), to: pasteboard)
-            } else if let data = try storeQueue.sync(execute: { try store.image(id: id) }) {
+            let outcome = await runOnStoreQueue { () throws -> Data? in
+                guard !Task.isCancelled else { return nil }
+                return try store.image(id: id)
+            }
+            guard self.clearGeneration == expectedGeneration, !Task.isCancelled else { return false }
+            switch outcome {
+            case .success(let data?):
                 let item = NSPasteboardItem()
                 wrote = item.setData(data, forType: .png) && Self.writeInternalItem(item, to: pasteboard)
-            } else { return false }
-            guard wrote else { failed = true; return false }
-            noteItemUsed(id: id)
-            return true
-        } catch {
-            failed = true
-            return false
+            case .success(nil):
+                return false
+            case .failure:
+                failed = true
+                return false
+            }
         }
+        guard wrote else { failed = true; return false }
+        noteItemUsed(id: id)
+        return true
     }
 
     private func noteItemUsed(id: Int64) {
@@ -716,7 +793,7 @@ final class ClipboardManager: ObservableObject {
         let bundleID = source?.bundleIdentifier
         let appName = source?.localizedName
         guard let types = pasteboard.types,
-              !Self.shouldSkipBackgroundCapture(types: types, frontmostBundleID: bundleID),
+              !Self.shouldSkipBackgroundCapture(types: types, frontmostBundleID: bundleID, ignoredBundleIDs: ignoredBundleIDs),
               pasteboard.changeCount == count else { return nil }
         let capturedAt = Date.now
         // Copied files win over the icon/preview bitmaps that Finder places beside them.
@@ -787,6 +864,21 @@ final class ClipboardManager: ObservableObject {
             }
         }
         return nil
+    }
+
+    private func runOnStoreQueue<T: Sendable>(
+        _ work: @escaping @Sendable () throws -> T
+    ) async -> Result<T, Error> {
+        let queue = self.storeQueue
+        return await withCheckedContinuation { continuation in
+            queue.async {
+                continuation.resume(returning: Result(catching: work))
+            }
+        }
+    }
+
+    func enqueueStoreBarrierForTesting(_ work: @escaping @Sendable () -> Void) {
+        storeQueue.async(execute: work)
     }
 
     private func performStoreWork<T: Sendable>(

@@ -1227,6 +1227,9 @@ final class LauncherSmoke {
         }
         try check(history.thumbnail(id: clip.id) != nil,
                   "ClipboardManager.thumbnail(id:) failed to decode via serialized storeQueue")
+        let asyncThumb = await history.loadThumbnail(id: clip.id)
+        try check(asyncThumb != nil,
+                  "ClipboardManager.loadThumbnail(id:) failed to decode asynchronously")
         try check(full.pixelsWide > thumb.pixelsWide && thumb.pixelsWide <= 240 && png.count <= 2 * 1024 * 1024 &&
                   png.starts(with: [137, 80, 78, 71]) && thumbnail.starts(with: [137, 80, 78, 71]),
                   "image payload or thumbnail had the wrong format or dimensions")
@@ -1234,8 +1237,11 @@ final class LauncherSmoke {
         await history.poll()?.value
         try check(history.items.map(\.id).first == clip.id && history.items.count == 3,
                   "consecutive identical image was not deduplicated")
-        guard let recent = history.items.first(where: { $0.text == "recent text" }),
-              history.copySelection([recent, clip, pinned]) else { throw Failure("mixed copy failed") }
+        guard let recent = history.items.first(where: { $0.text == "recent text" }) else {
+            throw Failure("mixed copy fixture missing recent text")
+        }
+        let mixedCopied = await history.copySelection([recent, clip, pinned])
+        try check(mixedCopied, "mixed copy failed")
         let receiver = NSTextView()
         receiver.isRichText = true
         receiver.importsGraphics = true
@@ -1283,9 +1289,10 @@ final class LauncherSmoke {
         app.commands.chooseClipboard(pinned.id)
         try check(app.panel.firstResponder === editorBefore, "clipboard navigation stole field focus")
         try key(kVK_Return, "\r", in: app)
-        try check(!app.searchPresented && board.string(forType: .string) == invoice &&
-                  board.types?.contains(ClipboardManager.internalType) == true,
-                  "Return did not copy the selected text with the internal marker and dismiss")
+        try await until("Return did not copy the selected text with the internal marker and dismiss") {
+            !app.searchPresented && board.string(forType: .string) == invoice &&
+                board.types?.contains(ClipboardManager.internalType) == true
+        }
         history.poll()
         try check(history.items.first?.id == pinned.id && history.items.count == 3,
                   "reusing a clip did not touch its LRU position, or captured a duplicate")
@@ -1301,8 +1308,10 @@ final class LauncherSmoke {
         try type("cb", into: app)
         try key(kVK_DownArrow, "\u{f701}", in: app)
         try key(kVK_Return, "\r", in: app)
-        try check(!app.searchPresented && board.data(forType: .png) == png && board.types?.contains(ClipboardManager.internalType) == true,
-                  "Return did not copy the bounded PNG with the internal marker")
+        try await until("Return did not copy the bounded PNG with the internal marker") {
+            !app.searchPresented && board.data(forType: .png) == png &&
+                board.types?.contains(ClipboardManager.internalType) == true
+        }
         try write(String(repeating: "界", count: 16_384))
         history.poll()
         try check(history.items.first?.text?.utf8.count == 32_766 && history.items.contains(where: { $0.id == clip.id }) &&
@@ -1354,7 +1363,8 @@ final class LauncherSmoke {
               fileClip.filePath == clipFile.path else {
             throw Failure("ClipboardManager did not capture Finder fileURL cleanly")
         }
-        try check(history.copy(id: fileClip.id), "copying back a file clip failed")
+        let copiedFile = await history.copy(id: fileClip.id)
+        try check(copiedFile, "copying back a file clip failed")
         let pastedURLs = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
         try check(pastedURLs?.first?.standardizedFileURL.path == clipFile.standardizedFileURL.path,
                   "copying back a file clip did not restore .fileURL on pasteboard")
@@ -1458,15 +1468,16 @@ final class LauncherSmoke {
         app.commands.beginClipboardEdit(betaClip)
         app.commands.editingClipboardDraft = "beta edited"
         try key(kVK_Return, "\r", in: app, throughPanel: true, flags: [.command])
-        try check(!app.commands.isEditingClipboard &&
-                  history.items.first(where: { $0.id == betaClip.id })?.text == "beta edited",
-                  "Cmd+Return did not save inline clipboard edit")
+        try await until("Cmd+Return did not save inline clipboard edit") {
+            !app.commands.isEditingClipboard &&
+                history.items.first(where: { $0.id == betaClip.id })?.text == "beta edited"
+        }
         app.commands.toggleClipboardMultiSelect()
         app.commands.toggleClipboardSelected(alphaClip.id)
         app.commands.toggleClipboardSelected(betaClip.id)
         try check(app.commands.selectedClipboardTextIDs == [alphaClip.id, betaClip.id],
                   "multi-select did not preserve selection order")
-        guard let mergedSmoke = history.mergeItems(ids: app.commands.selectedClipboardTextIDs, separator: " / ", copyMerged: true) else {
+        guard let mergedSmoke = await history.mergeItems(ids: app.commands.selectedClipboardTextIDs, separator: " / ", copyMerged: true) else {
             throw Failure("ClipboardManager.mergeItems failed in smoke")
         }
         try check(mergedSmoke.text == "alpha clip / beta edited" &&
@@ -1568,7 +1579,8 @@ final class LauncherSmoke {
         guard let img2 = history.items.first, img2.isImage, img2.id != img1.id else {
             throw Failure("could not capture second image for multi-image regression")
         }
-        try check(history.copySelection([img1, img2]) &&
+        let multiImageCopied = await history.copySelection([img1, img2])
+        try check(multiImageCopied &&
                   board.data(forType: .rtfd) != nil &&
                   board.string(forType: .html)?.contains("data:image/png;base64,") == true &&
                   board.types?.contains(ClipboardManager.internalType) == true &&
@@ -1842,7 +1854,8 @@ final class LauncherSmoke {
         try check(board.setData(png, forType: .png), "could not put original PNG on pasteboard")
         await history.poll()?.value
         guard let clip = history.items.first else { throw Failure("valid PNG was not captured") }
-        try check(try history.store.image(id: clip.id) == png && history.copy(id: clip.id) && board.data(forType: .png) == png,
+        let copiedOriginal = await history.copy(id: clip.id)
+        try check(try history.store.image(id: clip.id) == png && copiedOriginal && board.data(forType: .png) == png,
                   "bounded original PNG was resized or re-encoded")
 
         // A valid, highly compressible PNG just above the pixel budget. Build it from
@@ -1862,7 +1875,8 @@ final class LauncherSmoke {
         for blob in ["X'89504e470d0a1a0a'", "X'\(oversizedHex)'", "zeroblob(\(ClipboardStore.maximumImageBytes + 1))"] {
             try check(sqlite3_exec(handle, "UPDATE clips SET image = \(blob) WHERE id = \(clip.id)", nil, nil, nil) == SQLITE_OK,
                       "could not inject an invalid image row")
-            try check(try history.store.image(id: clip.id) == nil && !history.copy(id: clip.id) && board.changeCount == marker,
+            let copiedInvalid = await history.copy(id: clip.id)
+            try check(try history.store.image(id: clip.id) == nil && !copiedInvalid && board.changeCount == marker,
                       "an invalid stored image could be copied to the pasteboard")
         }
     }
@@ -7384,8 +7398,83 @@ final class LauncherSmoke {
             throw Failure("wiki command failed to resolve under locale catalogs")
         }
 
+        // 8. Fallback web search rows: eligibility guards, URL encoding, optional links, and zero-match activation.
+        try check(Launcher.isEligibleWebFallbackQuery("rust tokio select") &&
+                  Launcher.isEligibleWebFallbackQuery("c++ & rust+async") &&
+                  Launcher.isEligibleWebFallbackQuery(String(repeating: "a", count: LumenCommandCatalog.maximumURLArgumentBytes)) &&
+                  !Launcher.isEligibleWebFallbackQuery("") &&
+                  !Launcher.isEligibleWebFallbackQuery("   \t ") &&
+                  !Launcher.isEligibleWebFallbackQuery("?") &&
+                  !Launcher.isEligibleWebFallbackQuery("？") &&
+                  !Launcher.isEligibleWebFallbackQuery("~") &&
+                  !Launcher.isEligibleWebFallbackQuery("line1\nline2") &&
+                  !Launcher.isEligibleWebFallbackQuery(String(repeating: "a", count: LumenCommandCatalog.maximumURLArgumentBytes + 1)) &&
+                  !Launcher.isEligibleWebFallbackQuery("/usr/local/bin") &&
+                  !Launcher.isEligibleWebFallbackQuery("~/Documents") &&
+                  !Launcher.isEligibleWebFallbackQuery("\\Windows\\System32") &&
+                  !Launcher.isEligibleWebFallbackQuery("C:\\Users\\alice") &&
+                  !Launcher.isEligibleWebFallbackQuery("ext:pdf quarterly") &&
+                  !Launcher.isEligibleWebFallbackQuery("kind:folder notes") &&
+                  !Launcher.isEligibleWebFallbackQuery("s:>10mb archive") &&
+                  !Launcher.isEligibleWebFallbackQuery("m:7d report"),
+                  "Launcher.isEligibleWebFallbackQuery misclassified input")
+        let defaultFallbackLinks = LumenCommandCatalog.fallbackLinks(includeOptionalLinks: false, chinese: false)
+        let optionalFallbackLinksEN = LumenCommandCatalog.fallbackLinks(includeOptionalLinks: true, chinese: false)
+        let optionalFallbackLinksZH = LumenCommandCatalog.fallbackLinks(includeOptionalLinks: true, chinese: true)
+        try check(defaultFallbackLinks.map(\.commandID) == ["google"] &&
+                  optionalFallbackLinksEN.map(\.commandID) == ["google", "github", "wikipedia", "maps"] &&
+                  optionalFallbackLinksEN.first?.url(for: "rust tokio+select&foo=bar")?.absoluteString ==
+                      "https://www.google.com/search?q=rust%20tokio%2Bselect%26foo%3Dbar" &&
+                  optionalFallbackLinksZH.first(where: { $0.commandID == "wikipedia" })?.destinationHost == "zh.wikipedia.org" &&
+                  optionalFallbackLinksEN.first(where: { $0.commandID == "wikipedia" })?.destinationHost == "en.wikipedia.org",
+                  "LumenCommandCatalog.fallbackLinks or URL encoding mismatch")
+        let savedOptionalLinks = app.model.shortcuts.includeOptionalLinks
+        defer { app.model.shortcuts.includeOptionalLinks = savedOptionalLinks }
+        app.model.shortcuts.includeOptionalLinks = false
+        let fallbackProbeQuery = "zzzxq_web_fallback_probe+1&k=v"
+        try type(fallbackProbeQuery, into: app)
+        try await until("zero-match bare query emitted Google webFallback row") {
+            if case .webFallback(let id, _, let q, let url)? = app.model.visibleResults.first,
+               app.model.visibleResults.count == 1,
+               app.model.selectedResult == app.model.visibleResults.first {
+                return id == "google" && q == fallbackProbeQuery &&
+                    url.absoluteString == "https://www.google.com/search?q=zzzxq_web_fallback_probe%2B1%26k%3Dv"
+            }
+            return false
+        }
+        app.model.shortcuts.includeOptionalLinks = true
+        try await until("enabling includeOptionalLinks added optional webFallback rows") {
+            app.model.visibleResults.compactMap { result -> String? in
+                if case .webFallback(let id, _, _, _) = result { return id }
+                return nil
+            } == ["google", "github", "wikipedia", "maps"]
+        }
+        app.model.shortcuts.includeOptionalLinks = false
+        try type("ext:pdf zzzxq_web_fallback_probe", into: app)
+        try await until("structured filter suppressed webFallback rows") {
+            !app.model.searching && !app.model.visibleResults.contains {
+                if case .webFallback = $0 { return true }
+                return false
+            }
+        }
+        try type(fallbackProbeQuery, into: app)
+        try await until("Google webFallback row reappeared before Return activation") {
+            if case .webFallback(let id, _, _, _)? = app.model.selectedResult {
+                return id == "google"
+            }
+            return false
+        }
+        let fallbackDispatchBefore = dispatchedQuicklinks.count
+        try key(kVK_Return, "\r", in: app)
+        try check(dispatchedQuicklinks.count == fallbackDispatchBefore + 1 &&
+                  dispatchedQuicklinks.last?.absoluteString ==
+                      "https://www.google.com/search?q=zzzxq_web_fallback_probe%2B1%26k%3Dv",
+                  "Return on .webFallback did not dispatch encoded HTTPS URL via openExternalURLAndDismiss")
+        dispatchedQuicklinks.removeLast()
+        app.showSearch()
+
         try type("", into: app)
-        print("Phase 2 core regressions passed (HotKey, PanelGeometry, ranking, 2-Han semantic trigger, image-status retry, Tab, calc ^/commas, wiki locale)")
+        print("Phase 2 core regressions passed (HotKey, PanelGeometry, ranking, 2-Han semantic trigger, image-status retry, Tab, calc ^/commas, wiki locale, web fallback)")
     }
 
     private func verifyPhase3Regressions(_ app: AppDelegate) async throws {

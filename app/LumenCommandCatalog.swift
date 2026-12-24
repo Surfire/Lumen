@@ -124,6 +124,11 @@ public struct LumenCommandCatalog: Sendable {
             || (includeOptionalLinks && optionalLinksZH.contains { $0.keyword == alias })
     }
 
+    public static func fallbackLinks(includeOptionalLinks: Bool, chinese: Bool) -> [LumenHTTPSQueryLink] {
+        let optionals = includeOptionalLinks ? (chinese ? optionalLinksZH : optionalLinksEN) : []
+        return defaultLinks + optionals
+    }
+
     /// Built-in verbs and Google stay reserved. Saved links take precedence over
     /// opt-in built-ins so enabling those searches cannot redirect an existing alias.
     public init(includeOptionalLinks: Bool = false, additionalLinks: [LumenHTTPSQueryLink] = [], chinese: Bool = true) {

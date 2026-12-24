@@ -433,6 +433,8 @@ struct SearchWindow: View {
                     keyHint("↵", model.t("完成", "Complete"))
                 case .askAI:
                     keyHint("↵", model.t("问本机 AI", "Ask Local AI"))
+                case .webFallback:
+                    keyHint("↵", model.t("在浏览器中搜索", "Search Web"))
                 case .contact, .action, .none:
                     keyHint("↵", fileActionTitle(.open))
                 }
@@ -470,6 +472,8 @@ struct SearchWindow: View {
                     keyHint("↵", model.t("完成", "Complete"))
                 case .askAI:
                     keyHint("↵", model.t("问本机 AI", "Ask Local AI"))
+                case .webFallback:
+                    keyHint("↵", model.t("在浏览器中搜索", "Search Web"))
                 case .contact, .action, .none:
                     keyHint("↵", fileActionTitle(.open))
                 }
@@ -607,6 +611,12 @@ struct SearchWindow: View {
                                        symbol: "sparkles", highlight: nil, highlightDetail: false, selected: selected,
                                        detailTruncation: .tail,
                                        badge: (model.t("AI 问答", "Ask AI"), "sparkles", true)).id(result.id)
+                        case .webFallback(_, let title, let queryText, let url):
+                            utilityRow(result, title: "\(title): \(queryText)",
+                                       detail: url.host ?? url.absoluteString,
+                                       symbol: "globe", highlight: nil, highlightDetail: false, selected: selected,
+                                       detailTruncation: .tail,
+                                       badge: (model.t("网页", "Web"), "globe", false)).id(result.id)
                         }
                     }
                 }

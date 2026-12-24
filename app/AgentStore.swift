@@ -14,6 +14,22 @@ struct LiveToolActivity: Identifiable, Equatable {
     var durationMs: UInt64
 }
 
+enum AgentErrorPrimaryAction: Equatable {
+    case retry
+    case openSettings
+    case none
+}
+
+struct AgentErrorBannerState: Equatable {
+    let id: UUID
+    let code: String
+    let titleKey: String
+    let hintKey: String
+    let retryAfterSecs: Int?
+    let primaryAction: AgentErrorPrimaryAction
+    let technicalDetail: String?
+}
+
 @MainActor
 final class AgentStore: ObservableObject {
     enum SidebarTab: String, CaseIterable {
@@ -141,7 +157,7 @@ final class AgentStore: ObservableObject {
     @Published private(set) var liveTools: [LiveToolActivity] = []
     @Published private(set) var pendingApproval: AgentApprovalPrompt?
     @Published private(set) var statusBanner: String?
-    @Published private(set) var errorBanner: String?
+    @Published private(set) var errorBanner: AgentErrorBannerState?
     @Published private(set) var terminalHandoffCopied = false
 
     @Published var memoryDraft = ""
@@ -150,10 +166,18 @@ final class AgentStore: ObservableObject {
     @Published private(set) var memorySavedNotice = false
     @Published private(set) var skills: [AgentSkillSummary] = []
 
+    private struct FailedTurnRequest {
+        let prompt: String
+        let context: AgentContextPayload
+        let sessionID: String?
+        let workspaceDir: String
+    }
+
     /// Per-run live state so background sessions never bleed events into the active session.
     private struct LiveRunState {
         let runID: String
         var sessionID: String?
+        var turnRequest: FailedTurnRequest? = nil
         var streamingText: String = ""
         var streamingThinking: String = ""
         var liveTools: [LiveToolActivity] = []
@@ -161,6 +185,7 @@ final class AgentStore: ObservableObject {
     }
 
     private var runsByID: [String: LiveRunState] = [:]
+    private var lastFailedTurn: FailedTurnRequest?
     private var pendingTextDelta = ""
     private var pendingThinkingDelta = ""
     private var deltaFlushTask: Task<Void, Never>?
@@ -195,6 +220,22 @@ final class AgentStore: ObservableObject {
     }
 
     var isRunning: Bool { activeRunID != nil }
+    var canRetryLastError: Bool { lastFailedTurn != nil && activeRunID == nil }
+
+    func dismissErrorBanner() {
+        errorBanner = nil
+    }
+
+    func retryLastFailedTurn() {
+        guard let failed = lastFailedTurn, activeRunID == nil else { return }
+        if !failed.workspaceDir.isEmpty {
+            workspaceDir = failed.workspaceDir
+        }
+        if let sid = failed.sessionID, !sid.isEmpty {
+            activeSessionID = sid
+        }
+        sendMessage(overridePrompt: failed.prompt, context: failed.context, isRetry: true)
+    }
 
     var activeProviderRecord: TranslationProvider? {
         if let id = selectedProviderID, let found = availableProviders.first(where: { $0.id == id }) {
@@ -337,7 +378,10 @@ final class AgentStore: ObservableObject {
     }
 
     func registerLiveRun(runID: String, sessionID: String?, makeActive: Bool = true) {
-        runsByID[runID] = LiveRunState(runID: runID, sessionID: sessionID)
+        runsByID[runID] = LiveRunState(
+            runID: runID,
+            sessionID: sessionID
+        )
         if makeActive {
             activeRunID = runID
             if let sessionID, !sessionID.isEmpty {
@@ -379,6 +423,7 @@ final class AgentStore: ObservableObject {
         }
         syncVisibleLiveState(forSessionID: detail.session.id)
         errorBanner = nil
+        lastFailedTurn = nil
         statusBanner = nil
     }
 
@@ -401,6 +446,7 @@ final class AgentStore: ObservableObject {
         liveTools = []
         pendingApproval = nil
         errorBanner = nil
+        lastFailedTurn = nil
         statusBanner = nil
         if let workspace, !workspace.isEmpty {
             workspaceDir = workspace
@@ -452,7 +498,15 @@ final class AgentStore: ObservableObject {
                 self?.memorySavedNotice = false
             }
         } catch {
-            errorBanner = error.localizedDescription
+            errorBanner = makeErrorBanner(
+                code: classifyClientErrorCode(error.localizedDescription),
+                message: error.localizedDescription,
+                retryable: false,
+                suggestedAction: "dismiss",
+                retryAfterSecs: nil,
+                technicalDetail: error.localizedDescription,
+                hasRetryTurn: false
+            )
         }
     }
 
@@ -478,7 +532,15 @@ final class AgentStore: ObservableObject {
                 statusBanner = L10n.t("agent.backup_restored", ["path": URL(fileURLWithPath: res.target_path).lastPathComponent])
             }
         } catch {
-            errorBanner = error.localizedDescription
+            errorBanner = makeErrorBanner(
+                code: classifyClientErrorCode(error.localizedDescription),
+                message: error.localizedDescription,
+                retryable: false,
+                suggestedAction: "dismiss",
+                retryAfterSecs: nil,
+                technicalDetail: error.localizedDescription,
+                hasRetryTurn: false
+            )
         }
     }
 
@@ -501,11 +563,29 @@ final class AgentStore: ObservableObject {
         }
     }
 
-    func sendMessage(overridePrompt: String? = nil, context: AgentContextPayload = .init()) {
+    func sendMessage(
+        overridePrompt: String? = nil,
+        context: AgentContextPayload = .init(),
+        isRetry: Bool = false
+    ) {
         let prompt = (overridePrompt ?? composerText).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty, activeRunID == nil else { return }
         guard let provider = resolveProvider(selectedProviderID, selectedModelOverride) else {
-            errorBanner = L10n.t("agent.configure_provider_hint")
+            lastFailedTurn = FailedTurnRequest(
+                prompt: prompt,
+                context: context,
+                sessionID: activeSessionID,
+                workspaceDir: workspaceDir
+            )
+            errorBanner = makeErrorBanner(
+                code: "provider_unconfigured",
+                message: L10n.t("agent.configure_provider_hint"),
+                retryable: false,
+                suggestedAction: "open_settings",
+                retryAfterSecs: nil,
+                technicalDetail: nil,
+                hasRetryTurn: false
+            )
             return
         }
         if overridePrompt == nil { composerText = "" }
@@ -529,6 +609,13 @@ final class AgentStore: ObservableObject {
             attachedFiles = []
         }
 
+        let turnRequest = FailedTurnRequest(
+            prompt: prompt,
+            context: enrichedCtx,
+            sessionID: activeSessionID,
+            workspaceDir: workspaceDir
+        )
+
         let req = AgentRunRequestPayload(
             session_id: activeSessionID,
             prompt: prompt,
@@ -542,21 +629,26 @@ final class AgentStore: ObservableObject {
             locale: L10n.current.rawValue
         )
 
-        // Optimistically show user message in timeline before Rust persists it.
-        let optimisticSeq = (messages.last?.seq ?? 0) + 1
-        messages.append(AgentStoredMessage(
-            id: -Int64(Date().timeIntervalSince1970 * 1000),
-            session_id: activeSessionID ?? "pending",
-            seq: optimisticSeq,
-            role: "user",
-            content: prompt,
-            tool_calls_json: nil,
-            tool_call_id: nil,
-            context_json: nil,
-            usage_json: nil,
-            created_at: Int64(Date().timeIntervalSince1970 * 1000)
-        ))
-        rebuildGroupedTurns()
+        // Optimistically show user message in timeline before Rust persists it,
+        // avoiding a duplicate bubble when retrying an already-visible failed turn.
+        let alreadyHasTrailingUserPrompt =
+            isRetry && messages.last?.role == "user" && messages.last?.content == prompt
+        if !alreadyHasTrailingUserPrompt {
+            let optimisticSeq = (messages.last?.seq ?? 0) + 1
+            messages.append(AgentStoredMessage(
+                id: -Int64(Date().timeIntervalSince1970 * 1000),
+                session_id: activeSessionID ?? "pending",
+                seq: optimisticSeq,
+                role: "user",
+                content: prompt,
+                tool_calls_json: nil,
+                tool_call_id: nil,
+                context_json: nil,
+                usage_json: nil,
+                created_at: Int64(Date().timeIntervalSince1970 * 1000)
+            ))
+            rebuildGroupedTurns()
+        }
 
         do {
             let runID = try bridge.startRun(req) { [weak self] event in
@@ -564,9 +656,26 @@ final class AgentStore: ObservableObject {
                     self?.handleWorkspaceEvent(event)
                 }
             }
-            registerLiveRun(runID: runID, sessionID: activeSessionID, makeActive: true)
+            lastFailedTurn = nil
+            registerLiveRun(
+                runID: runID,
+                sessionID: activeSessionID,
+                makeActive: true
+            )
+            runsByID[runID]?.turnRequest = turnRequest
         } catch {
-            errorBanner = error.localizedDescription
+            lastFailedTurn = turnRequest
+            let rawMsg = error.localizedDescription
+            let code = classifyClientErrorCode(rawMsg)
+            errorBanner = makeErrorBanner(
+                code: code,
+                message: rawMsg,
+                retryable: nil,
+                suggestedAction: nil,
+                retryAfterSecs: nil,
+                technicalDetail: rawMsg,
+                hasRetryTurn: true
+            )
         }
     }
 
@@ -714,12 +823,21 @@ final class AgentStore: ObservableObject {
             quickRunID = nil
             clearQuickCallbacks()
             finish?(answer, transient, cancelled)
-        case .error(let runID, _, _, let message):
+        case .error(let runID, _, let code, let message, _, _, _, _):
             guard runID == quickRunID else { return }
             let errCb = quickOnError
             quickRunID = nil
             clearQuickCallbacks()
-            errCb?(message)
+            let banner = makeErrorBanner(
+                code: code,
+                message: message,
+                retryable: nil,
+                suggestedAction: nil,
+                retryAfterSecs: nil,
+                technicalDetail: message,
+                hasRetryTurn: false
+            )
+            errCb?(L10n.t(banner.titleKey))
         default:
             break
         }
@@ -876,18 +994,44 @@ final class AgentStore: ObservableObject {
                 selectSession(targetSID)
             }
             loadSessions()
-        case .error(let runID, let sid, _, let message):
+        case .error(
+            let runID,
+            let sid,
+            let code,
+            let message,
+            let retryable,
+            let suggestedAction,
+            let retryAfterSecs,
+            let technicalDetail
+        ):
             guard let failed = runsByID.removeValue(forKey: runID) else { return }
             syncSessionActivityIndicators()
             let targetSID = sid ?? failed.sessionID
+            let retryTurn = failed.turnRequest.map {
+                FailedTurnRequest(
+                    prompt: $0.prompt,
+                    context: $0.context,
+                    sessionID: targetSID ?? $0.sessionID,
+                    workspaceDir: $0.workspaceDir
+                )
+            }
             if runID == activeRunID {
                 flushPendingDeltas()
                 activeRunID = nil
                 pendingApproval = nil
-                errorBanner = message
                 if let targetSID {
                     selectSession(targetSID)
                 }
+                lastFailedTurn = retryTurn
+                errorBanner = makeErrorBanner(
+                    code: code,
+                    message: message,
+                    retryable: retryable,
+                    suggestedAction: suggestedAction,
+                    retryAfterSecs: retryAfterSecs,
+                    technicalDetail: technicalDetail ?? message,
+                    hasRetryTurn: retryTurn != nil
+                )
             }
             loadSessions()
         default:
@@ -901,6 +1045,116 @@ final class AgentStore: ObservableObject {
         quickOnToolHint = nil
         quickOnFinished = nil
         quickOnError = nil
+    }
+
+    private func classifyClientErrorCode(_ raw: String) -> String {
+        let lower = raw.lowercased()
+        if lower.contains("http 401") || lower.contains("http 403") || lower.contains("unauthorized") || lower.contains("invalid api key") {
+            return "auth"
+        }
+        if lower.contains("http 429") || lower.contains("rate limit") || lower.contains("too many requests") {
+            return "rate_limited"
+        }
+        if lower.contains("http 500") || lower.contains("http 502") || lower.contains("http 503") || lower.contains("http 504") || lower.contains("http 529") || lower.contains("service unavailable") {
+            return "server_error"
+        }
+        if lower.contains("already has an active run") {
+            return "active_run"
+        }
+        if lower.contains("requires native host transport") || lower.contains("unsupported provider url scheme") {
+            return "unsupported_transport"
+        }
+        if lower.contains("provider model must not be empty") || lower.contains("configure an ai provider") || lower.contains("no provider") {
+            return "provider_unconfigured"
+        }
+        if lower.contains("http 400") || lower.contains("http 404") || lower.contains("http 413") || lower.contains("http 422") || lower.contains("prompt must not be empty") || lower.contains("invalid request") {
+            return "invalid_request"
+        }
+        if lower.contains("timed out") || lower.contains("timeout") {
+            return "timeout"
+        }
+        if lower.contains("redirect") {
+            return "redirected"
+        }
+        if lower.contains("connect") || lower.contains("transport") || lower.contains("network") {
+            return "transport"
+        }
+        return "agent_error"
+    }
+
+    private func makeErrorBanner(
+        code: String,
+        message: String,
+        retryable: Bool?,
+        suggestedAction: String?,
+        retryAfterSecs: Int?,
+        technicalDetail: String?,
+        hasRetryTurn: Bool
+    ) -> AgentErrorBannerState {
+        let normalizedCode: String
+        switch code {
+        case "no_provider":
+            normalizedCode = "provider_unconfigured"
+        case "start_failed", "agent_panic":
+            normalizedCode = classifyClientErrorCode(message)
+        default:
+            normalizedCode = code.isEmpty ? "agent_error" : code
+        }
+
+        let (titleKey, hintKey, defaultAction): (String, String, AgentErrorPrimaryAction) = {
+            switch normalizedCode {
+            case "rate_limited":
+                return ("agent.err_rate_limited_title", "agent.err_rate_limited_hint", .retry)
+            case "server_error":
+                return ("agent.err_server_error_title", "agent.err_server_error_hint", .retry)
+            case "timeout":
+                return ("agent.err_timeout_title", "agent.err_timeout_hint", .retry)
+            case "transport":
+                return ("agent.err_transport_title", "agent.err_transport_hint", .retry)
+            case "redirected":
+                return ("agent.err_redirected_title", "agent.err_redirected_hint", .retry)
+            case "auth":
+                return ("agent.err_auth_title", "agent.err_auth_hint", .openSettings)
+            case "provider_unconfigured":
+                return ("agent.err_provider_unconfigured_title", "agent.err_provider_unconfigured_hint", .openSettings)
+            case "unsupported_transport":
+                return ("agent.err_unsupported_transport_title", "agent.err_unsupported_transport_hint", .openSettings)
+            case "active_run":
+                return ("agent.err_active_run_title", "agent.err_active_run_hint", .retry)
+            case "invalid_request":
+                return ("agent.err_invalid_request_title", "agent.err_invalid_request_hint", .none)
+            default:
+                return ("agent.err_agent_error_title", "agent.err_agent_error_hint", .retry)
+            }
+        }()
+
+        let isSettingsCode = normalizedCode == "auth"
+            || normalizedCode == "provider_unconfigured"
+            || normalizedCode == "unsupported_transport"
+
+        let resolvedAction: AgentErrorPrimaryAction = {
+            if isSettingsCode || suggestedAction == "open_settings" {
+                return .openSettings
+            }
+            if suggestedAction == "dismiss" || retryable == false {
+                return .none
+            }
+            if defaultAction == .retry && hasRetryTurn {
+                return .retry
+            }
+            return .none
+        }()
+
+        let cleanedDetail = (technicalDetail ?? message).trimmingCharacters(in: .whitespacesAndNewlines)
+        return AgentErrorBannerState(
+            id: UUID(),
+            code: normalizedCode,
+            titleKey: titleKey,
+            hintKey: hintKey,
+            retryAfterSecs: retryAfterSecs,
+            primaryAction: resolvedAction,
+            technicalDetail: cleanedDetail.isEmpty ? nil : cleanedDetail
+        )
     }
 
     private func shellSingleQuote(_ value: String) -> String {

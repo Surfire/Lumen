@@ -3224,6 +3224,74 @@ private func testRdpClipboardGuardAndPrereleaseMirrorParity() throws {
         ),
         "Normal local app text copy must continue capturing into clipboard history"
     )
+    try propCheck(
+        ClipboardManager.shouldSkipBackgroundCapture(
+            types: [.string],
+            frontmostBundleID: "  Com.Bitwarden.Desktop \n",
+            ignoredBundleIDs: ["com.bitwarden.desktop"]
+        ),
+        "Expected background capture skip for custom ignored bundle ID with case and whitespace variations"
+    )
+    try propCheck(
+        ClipboardManager.shouldSkipBackgroundCapture(
+            types: [.string],
+            frontmostBundleID: "org.keepassxc.keepassxc",
+            ignoredBundleIDs: ["  ORG.KEEPASSXC.KEEPASSXC  "]
+        ),
+        "Expected background capture skip when ignoredBundleIDs contains unnormalized case/whitespace"
+    )
+    try propCheck(
+        !ClipboardManager.shouldSkipBackgroundCapture(
+            types: [.string],
+            frontmostBundleID: nil,
+            ignoredBundleIDs: ["com.bitwarden.desktop"]
+        ),
+        "Missing frontmostBundleID must preserve existing capture behavior"
+    )
+    try propCheck(
+        !ClipboardManager.shouldSkipBackgroundCapture(
+            types: [.string],
+            frontmostBundleID: "com.apple.TextEdit",
+            ignoredBundleIDs: ["com.bitwarden.desktop"]
+        ),
+        "Non-ignored app must continue capturing when other apps are ignored"
+    )
+
+    let ignoredSuite = "lumen-clipboard-ignored-apps-\(UUID().uuidString)"
+    let ignoredDefaults = UserDefaults(suiteName: ignoredSuite)!
+    defer { ignoredDefaults.removePersistentDomain(forName: ignoredSuite) }
+    let ignoredDir = FileManager.default.temporaryDirectory.appendingPathComponent(ignoredSuite, isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: ignoredDir) }
+    let ignoredBoard = NSPasteboard(name: .init(ignoredSuite))
+    let ignoredManager = ClipboardManager(
+        defaults: ignoredDefaults,
+        pasteboard: ignoredBoard,
+        directory: ignoredDir,
+        automaticPolling: false
+    )
+    ignoredManager.addIgnoredBundleID("  Com.AgileBits.OnePassword7 \n")
+    ignoredManager.addIgnoredBundleID("com.agilebits.onepassword7")
+    ignoredManager.addIgnoredBundleID("   ")
+    ignoredManager.addIgnoredBundleID("com.bitwarden.desktop")
+    try propCheck(
+        ignoredManager.ignoredBundleIDs == ["com.agilebits.onepassword7", "com.bitwarden.desktop"],
+        "addIgnoredBundleID must normalize, ignore blank values, and deduplicate: \(ignoredManager.ignoredBundleIDs)"
+    )
+    let reloadedIgnoredManager = ClipboardManager(
+        defaults: ignoredDefaults,
+        pasteboard: ignoredBoard,
+        directory: ignoredDir,
+        automaticPolling: false
+    )
+    try propCheck(
+        reloadedIgnoredManager.ignoredBundleIDs == ["com.agilebits.onepassword7", "com.bitwarden.desktop"],
+        "ignoredBundleIDs must persist via clipboard.ignoredBundleIDs in UserDefaults"
+    )
+    reloadedIgnoredManager.removeIgnoredBundleID("  COM.AGILEBITS.ONEPASSWORD7 ")
+    try propCheck(
+        reloadedIgnoredManager.ignoredBundleIDs == ["com.bitwarden.desktop"],
+        "removeIgnoredBundleID must normalize and persist removal: \(reloadedIgnoredManager.ignoredBundleIDs)"
+    )
 
     // 2. macOS LauncherUpdater prerelease fallback URL & mirror prefix parity with Windows updater.
     try propCheck(
@@ -3436,10 +3504,12 @@ private func testClipboardEditingMergeAndBatchDelete() async throws {
     let idTwo = manager.items[0].id
     let idOne = manager.items[1].id
 
-    try propCheck(manager.updateText(id: idOne, text: "one-updated"), "manager.updateText failed")
+    let updatedOne = await manager.updateText(id: idOne, text: "one-updated")
+    try propCheck(updatedOne, "manager.updateText failed")
     try propCheck(manager.items.first(where: { $0.id == idOne })?.text == "one-updated", "manager.items did not reflect updateText")
 
-    let mergedItem = try propUnwrap(manager.mergeItems(ids: [idOne, idTwo], separator: "\n", copyMerged: true), "manager.mergeItems failed")
+    let mergedItemOpt = await manager.mergeItems(ids: [idOne, idTwo], separator: "\n", copyMerged: true)
+    let mergedItem = try propUnwrap(mergedItemOpt, "manager.mergeItems failed")
     try propCheck(mergedItem.text == "one-updated\ntwo", "manager.mergeItems text mismatch")
     try propCheck(pasteboard.string(forType: .string) == "one-updated\ntwo", "mergeItems did not copy merged text")
     try propCheck(pasteboard.types?.contains(ClipboardManager.internalType) == true, "mergeItems must use writeInternalString")
@@ -4665,6 +4735,9 @@ struct SwiftPropertyRunner {
         try await runAsyncSuite("ClipboardStore Edit, Merge & Batch Delete + Manager Loop Guard") {
             try await testClipboardEditingMergeAndBatchDelete()
         }
+        try await runAsyncSuite("ClipboardManager Off-MainActor Async Store, 32 MiB Rich Encoding & 150ms Barrier Benchmark") {
+            try await testClipboardManagerOffMainActorAndBenchmark()
+        }
         try runSuite("GlobalHotKey Distinct EventHotKeyID Signatures & Mutual Conflict Rejection") {
             try testGlobalHotKeyDistinctSignaturesAndMutualConflict()
         }
@@ -4807,4 +4880,211 @@ private func testGemmaUninstallSafetyAndDependencyCleanup() async throws {
                   "Manager state must reset immediately after uninstall")
     try propCheck(manager.phase == .idle && manager.statusNotice?.component == .text,
                   "Expected idle phase and scoped text statusNotice after uninstall")
+}
+
+@MainActor
+private func testClipboardManagerOffMainActorAndBenchmark() async throws {
+    let dir = try makeTempDirectory("clip-off-main-actor")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let suiteName = "io.github.surfire.lumen.test.clipasync.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+    let pasteboard = NSPasteboard.withUniqueName()
+    let center = NotificationCenter()
+    let manager = ClipboardManager(
+        defaults: defaults,
+        pasteboard: pasteboard,
+        directory: dir,
+        automaticPolling: false,
+        sessionCenter: center,
+        isConsoleSessionActive: { true }
+    )
+    manager.setEnabled(true)
+    manager.start()
+    defer { manager.stop() }
+
+    // Seed two text clips and two distinct PNG image clips (including one ~1.4 MiB PNG for 32 MiB rich-copy stress).
+    pasteboard.clearContents()
+    pasteboard.setString("alpha-async", forType: .string)
+    _ = manager.poll()
+    pasteboard.clearContents()
+    pasteboard.setString("beta-async", forType: .string)
+    _ = manager.poll()
+
+    func makeNoisyPNG(width: Int, height: Int, seed: UInt64) throws -> Data {
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: width,
+            pixelsHigh: height,
+            bitsPerSample: 8,
+            samplesPerPixel: 3,
+            hasAlpha: false,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ), let ptr = rep.bitmapData else {
+            throw TestFailure(message: "could not allocate bitmap for PNG fixture")
+        }
+        var prng = SplitMix64(seed: seed)
+        let totalBytes = rep.bytesPerRow * rep.pixelsHigh
+        var offset = 0
+        while offset < totalBytes {
+            var word = prng.nextUInt64()
+            let count = min(8, totalBytes - offset)
+            withUnsafeBytes(of: &word) { raw in
+                memcpy(ptr.advanced(by: offset), raw.baseAddress!, count)
+            }
+            offset += count
+        }
+        guard let data = rep.representation(using: .png, properties: [:]) else {
+            throw TestFailure(message: "could not encode PNG fixture")
+        }
+        return data
+    }
+
+    let largePNG = try makeNoisyPNG(width: 700, height: 700, seed: 0x1122_3344_5566_7788)
+    let smallPNG = try makeNoisyPNG(width: 64, height: 64, seed: 0x8877_6655_4433_2211)
+    try propCheck(largePNG.count > 1_000_000 && largePNG.count <= ClipboardStore.maximumImageBytes,
+                  "expected ~1.4 MiB largePNG within 2 MiB limit, got \(largePNG.count) bytes")
+
+    pasteboard.clearContents()
+    pasteboard.setData(largePNG, forType: .png)
+    await manager.poll()?.value
+    pasteboard.clearContents()
+    pasteboard.setData(smallPNG, forType: .png)
+    await manager.poll()?.value
+
+    try propCheck(manager.items.count == 4, "expected 4 seeded clips, got \(manager.items.count)")
+    let smallImgClip = try propUnwrap(manager.items.first, "missing smallImgClip")
+    let largeImgClip = manager.items[1]
+    let betaClip = manager.items[2]
+    let alphaClip = manager.items[3]
+
+    // Helper: block storeQueue for 150 ms, then launch an @MainActor async operation and measure
+    // main-thread dispatch probe latency while the barrier is active.
+    func runBehindStoreBarrier<T: Sendable>(
+        barrierSeconds: TimeInterval = 0.15,
+        _ operation: @escaping @MainActor () async -> T
+    ) async -> (value: T, mainThreadStallMs: Double) {
+        await withCheckedContinuation { (started: CheckedContinuation<Void, Never>) in
+            manager.enqueueStoreBarrierForTesting {
+                started.resume()
+                Thread.sleep(forTimeInterval: barrierSeconds)
+            }
+        }
+        let startTime = CFAbsoluteTimeGetCurrent()
+        let opTask = Task { @MainActor in
+            await operation()
+        }
+        let probeLatencyMs: Double = await withCheckedContinuation { continuation in
+            DispatchQueue.main.async {
+                let elapsedMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
+                continuation.resume(returning: elapsedMs)
+            }
+        }
+        let value = await opTask.value
+        return (value, probeLatencyMs)
+    }
+
+    // 1. copySelection (single image + multi-image rich selection) behind 150 ms storeQueue barrier
+    let singleImgBench = await runBehindStoreBarrier {
+        await manager.copy(id: smallImgClip.id)
+    }
+    try propCheck(singleImgBench.value, "async copy(id:) for image failed behind 150ms barrier")
+    try propCheck(pasteboard.data(forType: .png) == smallPNG &&
+                  pasteboard.types?.contains(ClipboardManager.internalType) == true,
+                  "async copy(id:) wrote wrong PNG payload")
+    try propCheck(singleImgBench.mainThreadStallMs < 16.0,
+                  "copy(id:) stalled main thread for \(String(format: "%.2f", singleImgBench.mainThreadStallMs)) ms (expected < 16 ms)")
+
+    let richBench = await runBehindStoreBarrier {
+        await manager.copySelection([alphaClip, smallImgClip, betaClip])
+    }
+    try propCheck(richBench.value, "async copySelection rich selection failed behind 150ms barrier")
+    try propCheck(pasteboard.data(forType: .rtfd) != nil &&
+                  pasteboard.string(forType: .html)?.contains(smallPNG.base64EncodedString()) == true &&
+                  pasteboard.string(forType: .string) == "alpha-async\nbeta-async" &&
+                  pasteboard.types?.contains(ClipboardManager.internalType) == true,
+                  "async copySelection rich payload mismatch")
+    try propCheck(richBench.mainThreadStallMs < 16.0,
+                  "copySelection stalled main thread for \(String(format: "%.2f", richBench.mainThreadStallMs)) ms (expected < 16 ms)")
+
+    // 2. updateText behind 150 ms storeQueue barrier
+    let updateBench = await runBehindStoreBarrier {
+        await manager.updateText(id: alphaClip.id, text: "alpha-async-edited")
+    }
+    try propCheck(updateBench.value, "async updateText failed behind 150ms barrier")
+    try propCheck(manager.items.first(where: { $0.id == alphaClip.id })?.text == "alpha-async-edited",
+                  "async updateText did not update manager.items")
+    try propCheck(try manager.store.items().first(where: { $0.id == alphaClip.id })?.text == "alpha-async-edited",
+                  "async updateText did not persist to ClipboardStore")
+    try propCheck(updateBench.mainThreadStallMs < 16.0,
+                  "updateText stalled main thread for \(String(format: "%.2f", updateBench.mainThreadStallMs)) ms (expected < 16 ms)")
+
+    // 3. mergeItems behind 150 ms storeQueue barrier
+    let mergeBench = await runBehindStoreBarrier {
+        await manager.mergeItems(ids: [alphaClip.id, betaClip.id], separator: " | ", copyMerged: true)
+    }
+    let merged = try propUnwrap(mergeBench.value, "async mergeItems failed behind 150ms barrier")
+    try propCheck(merged.text == "alpha-async-edited | beta-async",
+                  "async mergeItems text mismatch: \(merged.text ?? "nil")")
+    try propCheck(pasteboard.string(forType: .string) == "alpha-async-edited | beta-async" &&
+                  pasteboard.types?.contains(ClipboardManager.internalType) == true,
+                  "async mergeItems pasteboard output mismatch")
+    try propCheck(try manager.store.items().contains(where: { $0.id == merged.id && $0.text == "alpha-async-edited | beta-async" }),
+                  "async mergeItems did not persist merged clip")
+    try propCheck(mergeBench.mainThreadStallMs < 16.0,
+                  "mergeItems stalled main thread for \(String(format: "%.2f", mergeBench.mainThreadStallMs)) ms (expected < 16 ms)")
+
+    print("  [bench] 150ms storeQueue barrier main-thread stall: copy=\(String(format: "%.2f", singleImgBench.mainThreadStallMs))ms copySelection=\(String(format: "%.2f", richBench.mainThreadStallMs))ms updateText=\(String(format: "%.2f", updateBench.mainThreadStallMs))ms mergeItems=\(String(format: "%.2f", mergeBench.mainThreadStallMs))ms")
+
+    // 4. Multi-PNG copyRichSelection near 32 MiB budget stays off MainActor + enforces 32 MiB cap
+    let underBudgetCount = max(2, min(20, (ClipboardManager.maxRichSelectionImageBytes - 1) / largePNG.count))
+    let overBudgetCount = (ClipboardManager.maxRichSelectionImageBytes / largePNG.count) + 1
+    let nearLimitSelection = Array(repeating: largeImgClip, count: underBudgetCount)
+    let nearLimitStart = CFAbsoluteTimeGetCurrent()
+    let nearLimitTask = Task { @MainActor in
+        await manager.copySelection(nearLimitSelection)
+    }
+    let nearLimitProbeMs: Double = await withCheckedContinuation { continuation in
+        DispatchQueue.main.async {
+            continuation.resume(returning: (CFAbsoluteTimeGetCurrent() - nearLimitStart) * 1000.0)
+        }
+    }
+    let nearLimitCopied = await nearLimitTask.value
+    try propCheck(nearLimitCopied, "near-32MiB copyRichSelection (\(underBudgetCount) x \(largePNG.count) bytes) failed")
+    try propCheck(pasteboard.data(forType: .rtfd) != nil &&
+                  pasteboard.string(forType: .html)?.contains("data:image/png;base64,") == true &&
+                  pasteboard.types?.contains(ClipboardManager.internalType) == true,
+                  "near-32MiB copyRichSelection did not produce RTFD + HTML + internal marker")
+    try propCheck(nearLimitProbeMs < 16.0,
+                  "near-32MiB copyRichSelection stalled main thread for \(String(format: "%.2f", nearLimitProbeMs)) ms")
+
+    let changeBeforeOverBudget = pasteboard.changeCount
+    let overBudgetCopied = await manager.copySelection(Array(repeating: largeImgClip, count: overBudgetCount))
+    try propCheck(!overBudgetCopied && pasteboard.changeCount == changeBeforeOverBudget,
+                  "copyRichSelection exceeded 32 MiB maxRichSelectionImageBytes limit")
+
+    // 5. clearGeneration staleness guard: clearAll() while updateText/mergeItems are queued must prevent stale overwrites
+    await withCheckedContinuation { (started: CheckedContinuation<Void, Never>) in
+        manager.enqueueStoreBarrierForTesting {
+            started.resume()
+            Thread.sleep(forTimeInterval: 0.08)
+        }
+    }
+    let staleUpdateTask = Task { @MainActor in
+        await manager.updateText(id: alphaClip.id, text: "stale-edit-after-clear")
+    }
+    let staleMergeTask = Task { @MainActor in
+        await manager.mergeItems(ids: [alphaClip.id, betaClip.id], separator: "\n", copyMerged: true)
+    }
+    await Task.yield()
+    manager.clearAll()
+    let staleUpdateResult = await staleUpdateTask.value
+    let staleMergeResult = await staleMergeTask.value
+    try propCheck(!staleUpdateResult && staleMergeResult == nil,
+                  "stale updateText or mergeItems succeeded across clearAll()")
+    try propCheck(manager.items.isEmpty,
+                  "stale async completion overwrote manager.items after clearAll()")
 }

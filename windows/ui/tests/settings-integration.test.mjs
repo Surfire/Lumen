@@ -1971,3 +1971,42 @@ test("file_indexing_enabled master toggle shows neutral banner, dims lower contr
   assert.equal(settings.dom.settingsSecContentIndex.getAttribute("aria-disabled"), "false");
   assert.equal(settings.dom.scopeDocumentsToggle.disabled, false);
 });
+
+test("settings.js renders clipboard_ignored_apps, adds normalized process names, and removes entries via set_clipboard_ignored_apps", () => {
+  const { settings, postedMessages, sendHost } = bootRealSettingsApp();
+
+  sendHost({
+    type: "settings_snapshot",
+    ...makeBaseSnapshot({
+      locale: "en-US",
+      clipboard_enabled: true,
+      clipboard_ignored_apps: ["1password"],
+    }),
+  });
+
+  assert.equal(settings.dom.clipboardIgnoredAppsList.children.length, 1);
+  assert.ok(settings.dom.clipboardIgnoredAppsList.children[0].textContent.includes("1password"));
+
+  // Adding a path/uppercase/.exe entry normalizes and posts set_clipboard_ignored_apps.
+  postedMessages.length = 0;
+  settings.dom.clipboardIgnoredAppInput.value = "  C:\\Program Files\\KeePassXC\\KeePassXC.EXE  ";
+  settings.dom.clipboardIgnoredAppAddBtn.dispatchEvent({ type: "click" });
+  assert.deepEqual(postedMessages[0], {
+    type: "set_clipboard_ignored_apps",
+    apps: ["1password", "keepassxc"],
+  });
+  assert.equal(settings.dom.clipboardIgnoredAppInput.value, "");
+  assert.equal(settings.dom.clipboardIgnoredAppsList.children.length, 2);
+
+  // Removing an entry updates the list and posts set_clipboard_ignored_apps.
+  postedMessages.length = 0;
+  const firstRow = settings.dom.clipboardIgnoredAppsList.children[0];
+  const removeBtn = firstRow.querySelector("button");
+  assert.ok(removeBtn);
+  removeBtn.dispatchEvent({ type: "click" });
+  assert.deepEqual(postedMessages[0], {
+    type: "set_clipboard_ignored_apps",
+    apps: ["keepassxc"],
+  });
+  assert.equal(settings.dom.clipboardIgnoredAppsList.children.length, 1);
+});

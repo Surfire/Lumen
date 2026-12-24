@@ -18,6 +18,7 @@ struct ClipboardHistoryView: View {
     var onOpenPreview: ((ClipboardItem) -> Void)? = nil
     /// Opens Snippet settings (optionally prefilled with a clip's text).
     var onOpenSnippets: ((String?) -> Void)? = nil
+    @State private var mergeTask: Task<Void, Never>?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -112,6 +113,11 @@ struct ClipboardHistoryView: View {
                     batchToolbar
                 }
             }
+        }
+        .onDisappear {
+            mergeTask?.cancel()
+            mergeTask = nil
+            commands.setMergingClipboard(false)
         }
     }
 
@@ -228,11 +234,23 @@ struct ClipboardHistoryView: View {
             Spacer(minLength: 4)
 
             Button(t("合并并复制", "Merge & Copy")) {
-                if let merged = clipboard.mergeItems(
-                    ids: textIDs,
-                    separator: commands.clipboardMergeSeparator.rawValue,
-                    copyMerged: true
-                ) {
+                guard mergeTask == nil, !commands.isMergingClipboard, textIDs.count >= 2 else { return }
+                let separator = commands.clipboardMergeSeparator.rawValue
+                let expectedGeneration = clipboard.clearGeneration
+                commands.setMergingClipboard(true)
+                mergeTask = Task { @MainActor in
+                    defer {
+                        mergeTask = nil
+                        commands.setMergingClipboard(false)
+                    }
+                    let merged = await clipboard.mergeItems(
+                        ids: textIDs,
+                        separator: separator,
+                        copyMerged: true
+                    )
+                    guard !Task.isCancelled,
+                          clipboard.clearGeneration == expectedGeneration,
+                          let merged else { return }
                     commands.exitClipboardMultiSelect()
                     commands.updateClipboard(clipboard.items)
                     select(merged.id)
@@ -240,7 +258,7 @@ struct ClipboardHistoryView: View {
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
-            .disabled(textIDs.count < 2)
+            .disabled(textIDs.count < 2 || commands.isMergingClipboard || mergeTask != nil)
             .accessibilityIdentifier("clipboard-merge-copy")
 
             Button(t("删除所选", "Delete Selected"), role: .destructive) {
@@ -349,6 +367,7 @@ private struct ClipboardItemPreview: View {
     @State private var loadingThumbnail = true
     @State private var imageCaption: String?
     @State private var filePreview: ClipboardFilePreviewResult?
+    @State private var saveEditTask: Task<Void, Never>?
     @FocusState private var isEditorFocused: Bool
 
     private var isEditableText: Bool { item.text != nil && item.filePath == nil }
@@ -429,9 +448,11 @@ private struct ClipboardItemPreview: View {
                 HStack(spacing: 6) {
                     Button(t("保存", "Save"), action: saveEdit)
                         .buttonStyle(.borderedProminent)
-                        .disabled(commands.editingClipboardDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(commands.isSavingClipboardEdit || saveEditTask != nil || commands.editingClipboardDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         .accessibilityIdentifier("clipboard-edit-save")
                     Button(t("取消", "Cancel")) {
+                        saveEditTask?.cancel()
+                        saveEditTask = nil
                         commands.cancelClipboardEdit()
                     }
                     .accessibilityIdentifier("clipboard-edit-cancel")
@@ -473,6 +494,15 @@ private struct ClipboardItemPreview: View {
         .padding(12)
         .onChange(of: isEditing) { _, editing in
             isEditorFocused = editing
+            if !editing {
+                saveEditTask?.cancel()
+                saveEditTask = nil
+            }
+        }
+        .onDisappear {
+            saveEditTask?.cancel()
+            saveEditTask = nil
+            commands.setSavingClipboardEdit(false)
         }
     }
 
@@ -496,17 +526,31 @@ private struct ClipboardItemPreview: View {
     }
 
     private func saveEdit() {
+        guard saveEditTask == nil, !commands.isSavingClipboardEdit else { return }
         let draft = commands.editingClipboardDraft
         guard !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             commands.setClipboardEditError(t("内容不能为空。", "Text cannot be empty."))
             return
         }
-        if clipboard.updateText(id: item.id, text: draft) {
-            commands.cancelClipboardEdit()
-            commands.updateClipboard(clipboard.items)
-            select(item.id)
-        } else {
-            commands.setClipboardEditError(t("无法保存更改。", "Could not save changes."))
+        let targetID = item.id
+        let expectedGeneration = clipboard.clearGeneration
+        commands.setSavingClipboardEdit(true)
+        saveEditTask = Task { @MainActor in
+            defer {
+                saveEditTask = nil
+                commands.setSavingClipboardEdit(false)
+            }
+            let updated = await clipboard.updateText(id: targetID, text: draft)
+            guard !Task.isCancelled,
+                  clipboard.clearGeneration == expectedGeneration,
+                  commands.editingClipboardID == targetID else { return }
+            if updated {
+                commands.cancelClipboardEdit()
+                commands.updateClipboard(clipboard.items)
+                select(targetID)
+            } else {
+                commands.setClipboardEditError(t("无法保存更改。", "Could not save changes."))
+            }
         }
     }
 
@@ -712,6 +756,72 @@ struct ClipboardSettingsView: View {
                                 .accessibilityIdentifier("settings.clipboard-shortcut.issue")
                         }
                     }
+
+                    LumenSettingsHairline()
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(t("忽略的应用", "Ignored Applications"))
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(LumenTheme.textPrimary)
+                                Text(t("在这些应用处于前台时，Lumen 不会记录剪贴板内容。",
+                                       "Lumen skips capturing clipboard items copied while these apps are frontmost."))
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(LumenTheme.textTertiary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 8)
+                            Button(t("添加应用…", "Add Application…"), action: pickIgnoredApplication)
+                                .buttonStyle(LumenSecondaryButtonStyle())
+                                .fixedSize()
+                                .accessibilityIdentifier("settings.clipboard-ignored-apps.add")
+                        }
+
+                        if clipboard.ignoredBundleIDs.isEmpty {
+                            Text(t("未添加忽略应用。", "No ignored applications."))
+                                .font(.system(size: 12))
+                                .foregroundStyle(LumenTheme.textTertiary)
+                                .accessibilityIdentifier("settings.clipboard-ignored-apps.empty")
+                        } else {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ForEach(clipboard.ignoredBundleIDs, id: \.self) { bundleID in
+                                    let meta = resolvedAppMetadata(for: bundleID)
+                                    HStack(spacing: 8) {
+                                        if let icon = meta.icon {
+                                            Image(nsImage: icon)
+                                                .resizable()
+                                                .frame(width: 18, height: 18)
+                                        } else {
+                                            Image(systemName: "app.dashed")
+                                                .font(.system(size: 14))
+                                                .foregroundStyle(LumenTheme.textTertiary)
+                                                .frame(width: 18, height: 18)
+                                        }
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            if let name = meta.name, !name.isEmpty {
+                                                Text(name)
+                                                    .font(.system(size: 12.5, weight: .medium))
+                                                    .foregroundStyle(LumenTheme.textPrimary)
+                                                    .lineLimit(1)
+                                            }
+                                            Text(bundleID)
+                                                .font(.system(size: 11, design: .monospaced))
+                                                .foregroundStyle(LumenTheme.textSecondary)
+                                                .lineLimit(1)
+                                        }
+                                        Spacer(minLength: 8)
+                                        Button(t("移除", "Remove")) {
+                                            clipboard.removeIgnoredBundleID(bundleID)
+                                        }
+                                        .buttonStyle(LumenSecondaryButtonStyle())
+                                        .fixedSize()
+                                        .accessibilityIdentifier("settings.clipboard-ignored-apps.remove.\(bundleID)")
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -777,6 +887,39 @@ struct ClipboardSettingsView: View {
                     .foregroundStyle(LumenTheme.red)
             }
         }
+    }
+
+    private func pickIgnoredApplication() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.allowedContentTypes = [.application]
+        panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
+        let handleSelection: (NSApplication.ModalResponse) -> Void = { response in
+            guard response == .OK else { return }
+            for url in panel.urls {
+                if let bundleID = Bundle(url: url)?.bundleIdentifier {
+                    clipboard.addIgnoredBundleID(bundleID)
+                }
+            }
+        }
+        if let window = NSApp.keyWindow ?? NSApp.mainWindow {
+            panel.beginSheetModal(for: window, completionHandler: handleSelection)
+        } else {
+            handleSelection(panel.runModal())
+        }
+    }
+
+    private func resolvedAppMetadata(for bundleID: String) -> (name: String?, icon: NSImage?) {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
+            return (nil, nil)
+        }
+        let name = Bundle(url: url)?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
+            ?? Bundle(url: url)?.object(forInfoDictionaryKey: "CFBundleName") as? String
+            ?? url.deletingPathExtension().lastPathComponent
+        let icon = NSWorkspace.shared.icon(forFile: url.path)
+        return (name, icon)
     }
 
     private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en, chinese: chinese) }

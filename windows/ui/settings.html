@@ -321,6 +321,16 @@
                     <button id="clipboard-clear-cancel-btn" class="btn btn-secondary" type="button" hidden data-i18n-zh="取消" data-i18n-en="Cancel">取消</button>
                   </div>
                 </div>
+                <div class="hairline"></div>
+                <div class="field-group">
+                  <div class="row-label" data-i18n-zh="忽略的应用" data-i18n-en="Ignored Applications">忽略的应用</div>
+                  <div class="row-sub" data-i18n-zh="当这些进程持有剪贴板时，Lumen 不会记录剪贴板内容（输入进程名，如 1password.exe 或 keepassxc）。" data-i18n-en="Lumen skips clipboard capture when these processes own the clipboard (enter a process name such as 1password.exe or keepassxc).">当这些进程持有剪贴板时，Lumen 不会记录剪贴板内容（输入进程名，如 1password.exe 或 keepassxc）。</div>
+                  <div class="row-between">
+                    <input id="clipboard-ignored-app-input" class="field-input" type="text" placeholder="1password.exe" data-i18n-placeholder-zh="例如 1password.exe 或 keepassxc" data-i18n-placeholder-en="e.g. 1password.exe or keepassxc" />
+                    <button id="clipboard-ignored-app-add-btn" class="btn btn-secondary" type="button" data-i18n-zh="添加" data-i18n-en="Add">添加</button>
+                  </div>
+                  <div id="clipboard-ignored-apps-list" class="list-stack"></div>
+                </div>
               </div>
               <details id="clipboard-items-details" class="disclosure">
                 <summary id="clipboard-items-summary" data-i18n-zh="查看最近剪贴板记录" data-i18n-en="Inspect Recent Clipboard Entries">查看最近剪贴板记录</summary>

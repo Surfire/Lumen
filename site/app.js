@@ -1,5 +1,6 @@
 (function () {
-  var SUPPORTED_LANGS = ["en", "zh-CN", "zh-TW", "ja", "ko", "de", "fr", "es", "pt-BR"];
+  var SITE_LOCALES = ["en", "zh-CN"];
+  var README_LOCALES = ["zh-TW", "ja", "ko", "de", "fr", "es", "pt-BR"];
 
   var EN_COPY = {
     pageTitle: "Lumen — Millisecond Whole-Disk Search, Quick Switch & Offline AI (macOS · Windows)",
@@ -171,7 +172,12 @@
     footDiscussions: "Discussions",
     footChangelog: "Changelog",
     footerI18nLabel: "README Translations:",
-    themeToggleAria: "Toggle light or dark appearance"
+    themeToggleAria: "Toggle light or dark appearance",
+    mobileMenuOpenAria: "Open navigation menu",
+    mobileMenuCloseAria: "Close navigation menu",
+    mobileDrawerOtherLangs: "Other languages:",
+    mobileDrawerReadmes: "README translations",
+    noticeDismissAria: "Dismiss language notice"
   };
 
   var ZH_CN_COPY = {
@@ -344,178 +350,12 @@
     footDiscussions: "社区讨论",
     footChangelog: "更新日志",
     footerI18nLabel: "多语言 README：",
-    themeToggleAria: "切换浅色或深色外观"
-  };
-
-  var EXTRA_LOCALES = {
-    "zh-TW": {
-      skip: "跳到主要內容",
-      navDemos: "實機演示",
-      navDownload: "下載",
-      navBenchmarks: "實測",
-      navPrivacy: "隱私",
-      navDocs: "文件",
-      heroTitle: "零訂閱全盤毫秒搜尋、檔案彈窗秒切與離線本地 AI。",
-      heroSubtitle: "Spotlight 容易延遲，Raycast 將 AI 鎖入訂閱，Everything 缺乏 macOS 與預覽。Lumen 以原生 Rust 整合一切——167 萬檔案 0.79 ms，永久 $0。",
-      ctaMacPrimary: "下載 macOS 通用版 (.dmg)",
-      ctaWinPrimary: "下載 Windows 安裝版 (6.37 MB · 零 UAC)",
-      skillLabel: "讓你的 AI Agent 自動在本機設定好 Lumen",
-      copyBtn: "複製",
-      copiedBtn: "已複製",
-      heroTabDemos: "實機演示",
-      heroTabSim: "互動式命令列",
-      downloadTitle: "零摩擦安裝與 SHA-256 校驗",
-      benchTitle: "嚴格分層、可重現的效能實測",
-      privacyTitle: "Rust 共享架構與四條硬性隱私邊界",
-      workflowsTitle: "六大核心工作流，收進同一個快速鍵",
-      compareTitle: "誠實對比與生態共存",
-      faqTitle: "常見問題（FAQ）",
-      footerI18nLabel: "多語言 README："
-    },
-    ja: {
-      skip: "メインコンテンツへ移動",
-      navDemos: "デモ",
-      navDownload: "ダウンロード",
-      navBenchmarks: "ベンチマーク",
-      navPrivacy: "プライバシー",
-      navDocs: "ドキュメント",
-      heroTitle: "サブスク不要の高速ディスク検索・Quick Switch・オフラインAI。",
-      heroSubtitle: "Spotlightは遅延し、RaycastのAIは有料、EverythingはmacOS非対応。LumenはRustネイティブで統合——167万ファイルを0.79 ms、永久無料。",
-      ctaMacPrimary: "macOS Universal (.dmg) をダウンロード",
-      ctaWinPrimary: "Windows セットアップ (6.37 MB · UAC不要)",
-      skillLabel: "AIエージェントにセットアップを任せる",
-      copyBtn: "コピー",
-      copiedBtn: "コピー済み",
-      heroTabDemos: "実機デモ",
-      heroTabSim: "インタラクティブバー",
-      downloadTitle: "簡単インストールと SHA-256 検証",
-      benchTitle: "厳密に階層分離された実測ベンチマーク",
-      privacyTitle: "共有Rustコアと4つのプライバシー境界",
-      workflowsTitle: "1つのショートカットで6つのコア機能",
-      compareTitle: "率直な比較と共存ガイド",
-      faqTitle: "よくある質問",
-      footerI18nLabel: "README 翻訳："
-    },
-    ko: {
-      skip: "본문으로 건너뛰기",
-      navDemos: "데모",
-      navDownload: "다운로드",
-      navBenchmarks: "벤치마크",
-      navPrivacy: "개인정보",
-      navDocs: "문서",
-      heroTitle: "구독 없는 초고속 전체 디스크 검색, Quick Switch 및 오프라인 AI.",
-      heroSubtitle: "Spotlight는 느리고, Raycast AI는 유료이며, Everything은 macOS를 지원하지 않습니다. Lumen은 Rust 네이티브로 167만 파일을 0.79 ms에 통합합니다.",
-      ctaMacPrimary: "macOS Universal (.dmg) 다운로드",
-      ctaWinPrimary: "Windows 설치 파일 (6.37 MB · 무권한)",
-      skillLabel: "AI 에이전트에게 자동 설치 맡기기",
-      copyBtn: "복사",
-      copiedBtn: "복사됨",
-      heroTabDemos: "실제 데모",
-      heroTabSim: "명령어 시뮬레이터",
-      downloadTitle: "간편한 설치 및 SHA-256 검증",
-      benchTitle: "계층이 분리된 검증 벤치마크",
-      privacyTitle: "공유 Rust 아키텍처와 4대 프라이버시 경계",
-      workflowsTitle: "하나의 단축키로 통합된 6가지 핵심 워크플로우",
-      compareTitle: "솔직한 비교 및 병행 사용",
-      faqTitle: "자주 묻는 질문",
-      footerI18nLabel: "README 번역:"
-    },
-    de: {
-      skip: "Zum Hauptinhalt springen",
-      navDemos: "Demos",
-      navDownload: "Download",
-      navBenchmarks: "Benchmarks",
-      navPrivacy: "Datenschutz",
-      navDocs: "Doku",
-      heroTitle: "Volltext- & Dateisuche ohne Abo, Quick Switch & Offline-KI.",
-      heroSubtitle: "Spotlight hängt. Raycast verlangt ein Abo für KI. Everything fehlt auf macOS. Lumen vereint alles in nativem Rust—0,79 ms bei 1,67 Mio. Dateien.",
-      ctaMacPrimary: "macOS Universal (.dmg) laden",
-      ctaWinPrimary: "Windows Setup (6,37 MB · Ohne UAC)",
-      skillLabel: "Lass deinen KI-Agenten Lumen einrichten",
-      copyBtn: "Kopieren",
-      copiedBtn: "Kopiert",
-      heroTabDemos: "Live-Demos",
-      heroTabSim: "Interaktive Suchleiste",
-      downloadTitle: "Reibungslose Installation & SHA-256-Prüfung",
-      benchTitle: "Verifizierte Benchmarks mit getrennten Ebenen",
-      privacyTitle: "Geteilter Rust-Kern & vier harte Datenschutzgrenzen",
-      workflowsTitle: "Sechs Kern-Workflows in einem Shortcut",
-      compareTitle: "Ehrlicher Vergleich & Koexistenz",
-      faqTitle: "Häufig gestellte Fragen",
-      footerI18nLabel: "README-Übersetzungen:"
-    },
-    fr: {
-      skip: "Aller au contenu principal",
-      navDemos: "Démos",
-      navDownload: "Télécharger",
-      navBenchmarks: "Benchmarks",
-      navPrivacy: "Confidentialité",
-      navDocs: "Docs",
-      heroTitle: "Recherche disque sans abonnement, Quick Switch et IA hors ligne.",
-      heroSubtitle: "Spotlight rame. Raycast facture l’IA. Everything ignore macOS. Lumen unifie tout en Rust natif — 0,79 ms sur 1,67 M de fichiers, gratuit à vie.",
-      ctaMacPrimary: "Télécharger macOS Universal (.dmg)",
-      ctaWinPrimary: "Télécharger Windows Setup (6,37 Mo · Sans UAC)",
-      skillLabel: "Demandez à votre agent IA d’installer Lumen",
-      copyBtn: "Copier",
-      copiedBtn: "Copié",
-      heroTabDemos: "Démos réelles",
-      heroTabSim: "Barre interactive",
-      downloadTitle: "Installation simple & vérification SHA-256",
-      benchTitle: "Benchmarks vérifiés par couches séparées",
-      privacyTitle: "Architecture Rust partagée & quatre garanties de confidentialité",
-      workflowsTitle: "Six flux essentiels réunis sous un raccourci",
-      compareTitle: "Comparatif honnête & cohabitation",
-      faqTitle: "Questions fréquentes",
-      footerI18nLabel: "Traductions du README :"
-    },
-    es: {
-      skip: "Ir al contenido principal",
-      navDemos: "Demos",
-      navDownload: "Descargar",
-      navBenchmarks: "Benchmarks",
-      navPrivacy: "Privacidad",
-      navDocs: "Docs",
-      heroTitle: "Búsqueda ultrarrápida sin suscripción, Quick Switch e IA offline.",
-      heroSubtitle: "Spotlight se retrasa. Raycast cobra por la IA. Everything omite macOS. Lumen los unifica en Rust nativo: 0,79 ms en 1,67 M de archivos, $0 para siempre.",
-      ctaMacPrimary: "Descargar macOS Universal (.dmg)",
-      ctaWinPrimary: "Descargar Windows Setup (6,37 MB · Sin UAC)",
-      skillLabel: "Pide a tu agente de IA que configure Lumen",
-      copyBtn: "Copiar",
-      copiedBtn: "Copiado",
-      heroTabDemos: "Demos reales",
-      heroTabSim: "Barra interactiva",
-      downloadTitle: "Instalación sin fricción y verificación SHA-256",
-      benchTitle: "Benchmarks verificados con capas separadas",
-      privacyTitle: "Núcleo Rust compartido y cuatro límites de privacidad",
-      workflowsTitle: "Seis flujos clave unificados en un atajo",
-      compareTitle: "Comparativa honesta y coexistencia",
-      faqTitle: "Preguntas frecuentes",
-      footerI18nLabel: "Traducciones del README:"
-    },
-    "pt-BR": {
-      skip: "Ir para o conteúdo principal",
-      navDemos: "Demos",
-      navDownload: "Download",
-      navBenchmarks: "Benchmarks",
-      navPrivacy: "Privacidade",
-      navDocs: "Docs",
-      heroTitle: "Busca em todo o disco sem assinatura, Quick Switch e IA offline.",
-      heroSubtitle: "O Spotlight trava. O Raycast cobra pela IA. O Everything ignora macOS. O Lumen une tudo em Rust nativo: 0,79 ms em 1,67 M de arquivos, $0 para sempre.",
-      ctaMacPrimary: "Baixar macOS Universal (.dmg)",
-      ctaWinPrimary: "Baixar Windows Setup (6,37 MB · Sem UAC)",
-      skillLabel: "Peça ao seu agente de IA para configurar o Lumen",
-      copyBtn: "Copiar",
-      copiedBtn: "Copiado",
-      heroTabDemos: "Demos reais",
-      heroTabSim: "Barra interativa",
-      downloadTitle: "Instalação sem atrito e verificação SHA-256",
-      benchTitle: "Benchmarks verificados com camadas separadas",
-      privacyTitle: "Núcleo Rust compartilhado e quatro limites de privacidade",
-      workflowsTitle: "Seis fluxos principais em um único atalho",
-      compareTitle: "Comparação honesta e coexistência",
-      faqTitle: "Perguntas frequentes",
-      footerI18nLabel: "Traduções do README:"
-    }
+    themeToggleAria: "切换浅色或深色外观",
+    mobileMenuOpenAria: "打开导航菜单",
+    mobileMenuCloseAria: "关闭导航菜单",
+    mobileDrawerOtherLangs: "其他语言：",
+    mobileDrawerReadmes: "多语言 README",
+    noticeDismissAria: "关闭语言提示"
   };
 
   var LOCALE_NOTICE = {
@@ -529,26 +369,32 @@
   };
 
   function getDict(lang) {
-    if (lang === "zh-CN") return ZH_CN_COPY;
-    if (EXTRA_LOCALES[lang]) {
-      return Object.assign({}, EN_COPY, EXTRA_LOCALES[lang]);
-    }
-    return EN_COPY;
+    return lang === "zh-CN" ? ZH_CN_COPY : EN_COPY;
   }
 
-  function normalizeLang(raw) {
+  function normalizeSiteLang(raw) {
     if (!raw) return null;
     if (raw === "zh" || raw === "zh-Hans") return "zh-CN";
+    return SITE_LOCALES.indexOf(raw) !== -1 ? raw : null;
+  }
+
+  function normalizeReadmeLang(raw) {
+    if (!raw) return null;
     if (raw === "zh-Hant") return "zh-TW";
-    return SUPPORTED_LANGS.indexOf(raw) !== -1 ? raw : null;
+    return README_LOCALES.indexOf(raw) !== -1 ? raw : null;
   }
 
   var root = document.documentElement;
+  var siteHeader = document.querySelector(".site-header");
   var langSelect = document.getElementById("lang-select");
   var themeToggle = document.getElementById("theme-toggle");
+  var mobileMenuToggle = document.getElementById("mobile-menu-toggle");
+  var mobileNavDrawer = document.getElementById("mobile-nav-drawer");
+  var mobileNavBackdrop = document.getElementById("mobile-nav-backdrop");
   var localeNotice = document.getElementById("locale-notice");
   var localeNoticeText = document.getElementById("locale-notice-text");
   var localeReadmeLink = document.getElementById("locale-readme-link");
+  var localeNoticeDismiss = document.getElementById("locale-notice-dismiss");
   var heroPrimaryCta = document.getElementById("hero-primary-cta");
   var heroPrimaryLabel = document.getElementById("hero-primary-label");
   var heroSecondaryLabel = document.getElementById("hero-secondary-label");
@@ -560,10 +406,46 @@
   var heroPanelDemos = document.getElementById("hero-panel-demos");
   var heroPanelSim = document.getElementById("hero-panel-simulator");
   var darkQuery = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+  var desktopNavQuery = window.matchMedia ? window.matchMedia("(min-width: 961px)") : null;
   var detectedOS = /Win/i.test(navigator.platform || navigator.userAgent || "") ? "windows" : "macos";
+  var noticeDismissed = false;
 
   function resolveLang() {
-    return normalizeLang(root.dataset.lang) || "en";
+    return normalizeSiteLang(root.dataset.lang) || "en";
+  }
+
+  function resolveNoticeLocale() {
+    return normalizeReadmeLang(root.dataset.noticeLocale);
+  }
+
+  function isMobileMenuOpen() {
+    return Boolean(mobileNavDrawer && !mobileNavDrawer.hidden);
+  }
+
+  function syncMobileMenuLabel() {
+    if (!mobileMenuToggle) return;
+    var dict = getDict(resolveLang());
+    mobileMenuToggle.setAttribute("aria-label", isMobileMenuOpen() ? dict.mobileMenuCloseAria : dict.mobileMenuOpenAria);
+  }
+
+  function syncMobileDrawerPosition() {
+    if (!siteHeader || !mobileNavDrawer) return;
+    var top = Math.max(0, Math.round(siteHeader.getBoundingClientRect().bottom));
+    mobileNavDrawer.style.top = top + "px";
+  }
+
+  function setMobileMenuOpen(open, restoreFocus) {
+    if (!mobileMenuToggle || !mobileNavDrawer || !mobileNavBackdrop) return;
+    if (open) {
+      syncMobileDrawerPosition();
+    }
+    mobileNavDrawer.hidden = !open;
+    mobileNavBackdrop.hidden = !open;
+    mobileMenuToggle.setAttribute("aria-expanded", open ? "true" : "false");
+    syncMobileMenuLabel();
+    if (!open && restoreFocus) {
+      mobileMenuToggle.focus();
+    }
   }
 
   function resolveTheme() {
@@ -602,11 +484,35 @@
     if (winDetectedPill) winDetectedPill.hidden = !isWin;
   }
 
-  function applyLang(rawLang) {
-    var lang = normalizeLang(rawLang) || "en";
+  function syncLocaleNotice(dict, noticeLocale) {
+    if (!localeNotice || !localeNoticeText || !localeReadmeLink) return;
+    if (noticeLocale && LOCALE_NOTICE[noticeLocale] && !noticeDismissed) {
+      localeNotice.hidden = false;
+      localeNoticeText.textContent = LOCALE_NOTICE[noticeLocale];
+      localeNoticeText.setAttribute("lang", noticeLocale);
+      localeReadmeLink.setAttribute("href", "https://github.com/Surfire/Lumen/blob/main/docs/i18n/README." + noticeLocale + ".md");
+      localeReadmeLink.textContent = "docs/i18n/README." + noticeLocale + ".md ↗";
+      if (localeNoticeDismiss) localeNoticeDismiss.setAttribute("aria-label", dict.noticeDismissAria);
+    } else {
+      localeNotice.hidden = true;
+      localeNoticeText.removeAttribute("lang");
+    }
+  }
+
+  function applyLang(rawLang, options) {
+    var opts = options || {};
+    var lang = normalizeSiteLang(rawLang) || "en";
+    var noticeLocale = Object.prototype.hasOwnProperty.call(opts, "noticeLocale")
+      ? normalizeReadmeLang(opts.noticeLocale)
+      : resolveNoticeLocale();
     var dict = getDict(lang);
     root.dataset.lang = lang;
     root.lang = lang;
+    if (noticeLocale) {
+      root.dataset.noticeLocale = noticeLocale;
+    } else {
+      delete root.dataset.noticeLocale;
+    }
     document.title = dict.pageTitle;
 
     var metaDesc = document.querySelector('meta[name="description"]');
@@ -622,17 +528,8 @@
     if (langSelect) langSelect.value = lang;
     if (themeToggle) themeToggle.setAttribute("aria-label", dict.themeToggleAria);
     if (simInput) simInput.placeholder = dict.simPlaceholder;
-
-    if (localeNotice && localeNoticeText && localeReadmeLink) {
-      if (LOCALE_NOTICE[lang]) {
-        localeNotice.hidden = false;
-        localeNoticeText.textContent = LOCALE_NOTICE[lang];
-        localeReadmeLink.setAttribute("href", "https://github.com/Surfire/Lumen/blob/main/docs/i18n/README." + lang + ".md");
-        localeReadmeLink.textContent = "docs/i18n/README." + lang + ".md ↗";
-      } else {
-        localeNotice.hidden = true;
-      }
-    }
+    syncMobileMenuLabel();
+    syncLocaleNotice(dict, noticeLocale);
 
     document.querySelectorAll(".copy-btn.copied .copy-label").forEach(function (lbl) {
       lbl.textContent = dict.copiedBtn;
@@ -641,14 +538,58 @@
     syncOSHighlight(dict);
     renderSimulator();
 
-    try {
-      localStorage.setItem("lumen-lang", lang);
-    } catch (e) {}
+    if (opts.persist !== false && !noticeLocale) {
+      try {
+        localStorage.setItem("lumen-lang", lang);
+      } catch (e) {}
+    }
   }
 
   if (langSelect) {
     langSelect.addEventListener("change", function () {
-      applyLang(langSelect.value);
+      noticeDismissed = false;
+      applyLang(langSelect.value, { persist: true, noticeLocale: null });
+    });
+  }
+
+  if (localeNoticeDismiss && localeNotice) {
+    localeNoticeDismiss.addEventListener("click", function () {
+      noticeDismissed = true;
+      localeNotice.hidden = true;
+      if (localeNoticeText) localeNoticeText.removeAttribute("lang");
+    });
+  }
+
+  if (mobileMenuToggle && mobileNavDrawer && mobileNavBackdrop) {
+    mobileMenuToggle.addEventListener("click", function () {
+      setMobileMenuOpen(!isMobileMenuOpen(), false);
+    });
+
+    mobileNavBackdrop.addEventListener("click", function () {
+      setMobileMenuOpen(false, true);
+    });
+
+    mobileNavDrawer.querySelectorAll("a").forEach(function (link) {
+      link.addEventListener("click", function () {
+        setMobileMenuOpen(false, false);
+      });
+    });
+
+    document.addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape" && isMobileMenuOpen()) {
+        ev.preventDefault();
+        setMobileMenuOpen(false, true);
+      }
+    });
+
+    window.addEventListener("resize", function () {
+      if (isMobileMenuOpen()) {
+        if (desktopNavQuery && desktopNavQuery.matches) {
+          setMobileMenuOpen(false, false);
+        } else {
+          syncMobileDrawerPosition();
+        }
+      }
     });
   }
 
@@ -1152,6 +1093,6 @@
     });
   });
 
-  applyLang(resolveLang());
+  applyLang(resolveLang(), { persist: false, noticeLocale: resolveNoticeLocale() });
   syncThemeMedia();
 })();

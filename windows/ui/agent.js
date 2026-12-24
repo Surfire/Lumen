@@ -226,7 +226,14 @@
     timeline: document.getElementById("timeline"),
     errorBanner: document.getElementById("error-banner"),
     errorText: document.getElementById("error-text"),
+    errorHint: document.getElementById("error-hint"),
+    btnErrorRetry: document.getElementById("btn-error-retry"),
     btnErrorSettings: document.getElementById("btn-error-settings"),
+    btnErrorDetails: document.getElementById("btn-error-details"),
+    btnErrorDismiss: document.getElementById("btn-error-dismiss"),
+    errorDetailsPanel: document.getElementById("error-details-panel"),
+    errorDetailsText: document.getElementById("error-details-text"),
+    btnErrorCopy: document.getElementById("btn-error-copy"),
     statusBanner: document.getElementById("status-banner"),
     statusText: document.getElementById("status-text"),
     approvalCard: document.getElementById("approval-card"),
@@ -278,9 +285,246 @@
     });
   }
 
-  function showError(msg) {
-    dom.errorText.textContent = msg || "";
-    dom.errorBanner.hidden = !msg;
+  function classifyErrorCodeFromMessage(raw) {
+    const lower = String(raw || "").toLowerCase();
+    if (
+      lower.includes("http 401") ||
+      lower.includes("http 403") ||
+      lower.includes("unauthorized") ||
+      lower.includes("invalid api key") ||
+      lower.includes("invalid_api_key") ||
+      lower.includes("authentication failed")
+    ) {
+      return "auth";
+    }
+    if (
+      lower.includes("http 429") ||
+      lower.includes("rate limit") ||
+      lower.includes("rate_limit") ||
+      lower.includes("too many requests") ||
+      lower.includes("quota exceeded") ||
+      lower.includes("throttl")
+    ) {
+      return "rate_limited";
+    }
+    if (
+      lower.includes("http 500") ||
+      lower.includes("http 502") ||
+      lower.includes("http 503") ||
+      lower.includes("http 504") ||
+      lower.includes("http 529") ||
+      lower.includes("internal server error") ||
+      lower.includes("bad gateway") ||
+      lower.includes("service unavailable") ||
+      lower.includes("gateway timeout") ||
+      lower.includes("overloaded")
+    ) {
+      return "server_error";
+    }
+    if (lower.includes("already has an active run")) {
+      return "active_run";
+    }
+    if (
+      lower.includes("requires native host transport") ||
+      lower.includes("unsupported provider url scheme")
+    ) {
+      return "unsupported_transport";
+    }
+    if (
+      lower.includes("provider model must not be empty") ||
+      lower.includes("configure an ai provider") ||
+      lower.includes("no provider") ||
+      lower.includes("api key is required") ||
+      lower.includes("missing api key")
+    ) {
+      return "provider_unconfigured";
+    }
+    if (
+      lower.includes("http 400") ||
+      lower.includes("http 404") ||
+      lower.includes("http 413") ||
+      lower.includes("http 422") ||
+      lower.includes("prompt must not be empty") ||
+      lower.includes("invalid request") ||
+      lower.includes("invalid_request") ||
+      lower.includes("context length") ||
+      lower.includes("too many tokens") ||
+      lower.includes("model not found")
+    ) {
+      return "invalid_request";
+    }
+    if (lower.includes("timed out") || lower.includes("timeout") || lower.includes("deadline")) {
+      return "timeout";
+    }
+    if (lower.includes("redirect")) {
+      return "redirected";
+    }
+    if (
+      lower.includes("connect") ||
+      lower.includes("transport") ||
+      lower.includes("dns") ||
+      lower.includes("tls") ||
+      lower.includes("ssl") ||
+      lower.includes("network")
+    ) {
+      return "transport";
+    }
+    return "agent_error";
+  }
+
+  function buildErrorBannerModel(input, options) {
+    const opts = options || {};
+    const hasRetryTurn = Boolean(opts.hasRetryTurn);
+    const isObj = input && typeof input === "object";
+    const rawCode = isObj && input.code ? String(input.code).trim() : "";
+    const rawMessage = isObj ? String(input.message || "") : String(input || "");
+    const rawDetail = isObj && input.technical_detail ? String(input.technical_detail) : rawMessage;
+
+    let code = rawCode || classifyErrorCodeFromMessage(rawMessage);
+    if (code === "no_provider") {
+      code = "provider_unconfigured";
+    } else if (code === "start_failed" || code === "agent_panic") {
+      code = classifyErrorCodeFromMessage(rawMessage);
+    }
+
+    const COPY_MAP = {
+      rate_limited: {
+        titleKey: "agent.err_rate_limited_title",
+        hintKey: "agent.err_rate_limited_hint",
+        defaultAction: "retry",
+      },
+      server_error: {
+        titleKey: "agent.err_server_error_title",
+        hintKey: "agent.err_server_error_hint",
+        defaultAction: "retry",
+      },
+      timeout: {
+        titleKey: "agent.err_timeout_title",
+        hintKey: "agent.err_timeout_hint",
+        defaultAction: "retry",
+      },
+      transport: {
+        titleKey: "agent.err_transport_title",
+        hintKey: "agent.err_transport_hint",
+        defaultAction: "retry",
+      },
+      redirected: {
+        titleKey: "agent.err_redirected_title",
+        hintKey: "agent.err_redirected_hint",
+        defaultAction: "retry",
+      },
+      auth: {
+        titleKey: "agent.err_auth_title",
+        hintKey: "agent.err_auth_hint",
+        defaultAction: "open_settings",
+      },
+      provider_unconfigured: {
+        titleKey: "agent.err_provider_unconfigured_title",
+        hintKey: "agent.err_provider_unconfigured_hint",
+        defaultAction: "open_settings",
+      },
+      unsupported_transport: {
+        titleKey: "agent.err_unsupported_transport_title",
+        hintKey: "agent.err_unsupported_transport_hint",
+        defaultAction: "open_settings",
+      },
+      active_run: {
+        titleKey: "agent.err_active_run_title",
+        hintKey: "agent.err_active_run_hint",
+        defaultAction: "retry",
+      },
+      invalid_request: {
+        titleKey: "agent.err_invalid_request_title",
+        hintKey: "agent.err_invalid_request_hint",
+        defaultAction: "none",
+      },
+      agent_error: {
+        titleKey: "agent.err_agent_error_title",
+        hintKey: "agent.err_agent_error_hint",
+        defaultAction: "retry",
+      },
+    };
+
+    const meta = COPY_MAP[code] || COPY_MAP.agent_error;
+    const retryAfterSecs =
+      isObj && typeof input.retry_after_secs === "number" && input.retry_after_secs > 0
+        ? Math.round(input.retry_after_secs)
+        : null;
+
+    const title = tKey(meta.titleKey);
+    const hint =
+      code === "rate_limited" && retryAfterSecs !== null
+        ? tKey("agent.err_rate_limited_hint_secs", { seconds: String(retryAfterSecs) })
+        : tKey(meta.hintKey);
+
+    const suggestedAction = isObj && input.suggested_action ? String(input.suggested_action) : "";
+    const retryable = isObj && typeof input.retryable === "boolean" ? input.retryable : null;
+    const isSettingsCode =
+      code === "auth" || code === "provider_unconfigured" || code === "unsupported_transport";
+
+    let primaryAction = "none";
+    if (isSettingsCode || suggestedAction === "open_settings") {
+      primaryAction = "open_settings";
+    } else if (suggestedAction === "dismiss" || retryable === false) {
+      primaryAction = "none";
+    } else if (meta.defaultAction === "retry" && hasRetryTurn) {
+      primaryAction = "retry";
+    }
+
+    const detail = rawDetail.trim();
+    return {
+      code,
+      title,
+      hint,
+      primaryAction,
+      technicalDetail: detail || null,
+    };
+  }
+
+  function showError(input, options) {
+    if (!input) {
+      state.errorBanner = null;
+      dom.errorText.textContent = "";
+      if (dom.errorHint) {
+        dom.errorHint.textContent = "";
+        dom.errorHint.hidden = true;
+      }
+      if (dom.btnErrorRetry) dom.btnErrorRetry.hidden = true;
+      if (dom.btnErrorSettings) dom.btnErrorSettings.hidden = true;
+      if (dom.btnErrorDetails) {
+        dom.btnErrorDetails.hidden = true;
+        dom.btnErrorDetails.setAttribute("aria-expanded", "false");
+      }
+      if (dom.errorDetailsPanel) dom.errorDetailsPanel.hidden = true;
+      if (dom.errorDetailsText) dom.errorDetailsText.textContent = "";
+      dom.errorBanner.hidden = true;
+      return;
+    }
+
+    const model = buildErrorBannerModel(input, options);
+    state.errorBanner = model;
+    dom.errorText.textContent = model.title;
+    if (dom.errorHint) {
+      dom.errorHint.textContent = model.hint || "";
+      dom.errorHint.hidden = !model.hint;
+    }
+    if (dom.btnErrorRetry) {
+      dom.btnErrorRetry.hidden = model.primaryAction !== "retry";
+    }
+    if (dom.btnErrorSettings) {
+      dom.btnErrorSettings.hidden = model.primaryAction !== "open_settings";
+    }
+    if (dom.btnErrorDetails) {
+      dom.btnErrorDetails.hidden = !model.technicalDetail;
+      dom.btnErrorDetails.setAttribute("aria-expanded", "false");
+    }
+    if (dom.errorDetailsPanel) {
+      dom.errorDetailsPanel.hidden = true;
+    }
+    if (dom.errorDetailsText) {
+      dom.errorDetailsText.textContent = model.technicalDetail || "";
+    }
+    dom.errorBanner.hidden = false;
   }
 
   function showStatus(msg) {
@@ -304,11 +548,12 @@
     }
   }
 
-  function createLiveRunState(runId, sessionId, draftToken) {
+  function createLiveRunState(runId, sessionId, draftToken, turnRequest) {
     return {
       runId,
       sessionId: sessionId || null,
       draftToken: draftToken !== undefined ? draftToken : null,
+      turnRequest: turnRequest || null,
       streamingText: "",
       streamingThinking: "",
       liveTools: [],
@@ -1936,25 +2181,51 @@
     dom.btnStop.hidden = !running;
   }
 
-  function sendPrompt(overrideText) {
+  function sendPrompt(overrideText, opts) {
+    const options = opts || {};
     const text = (overrideText !== undefined ? overrideText : dom.composerInput.value).trim();
     if (!text || isCurrentViewBusy()) return;
     if (overrideText === undefined) dom.composerInput.value = "";
     dismissMentionPopover();
-    const attachedFiles = state.attachedFiles.slice();
-    clearAttachedFiles();
+    const targetAttachedFiles =
+      options.attachedFiles !== undefined
+        ? options.attachedFiles.slice()
+        : state.attachedFiles.slice();
+    if (options.attachedFiles === undefined) {
+      clearAttachedFiles();
+    }
     showError("");
     showStatus("");
-    const targetSessionId = state.activeSessionId;
+    const targetSessionId =
+      options.sessionId !== undefined ? options.sessionId : state.activeSessionId;
+    const targetWorkspaceDir =
+      options.workspaceDir !== undefined ? options.workspaceDir : state.workspaceDir || null;
+    const targetActiveSkill =
+      options.activeSkill !== undefined ? options.activeSkill : state.activeSkill;
+    const turnRequest = {
+      prompt: text,
+      sessionId: targetSessionId,
+      workspaceDir: targetWorkspaceDir,
+      activeSkill: targetActiveSkill,
+      attachedFiles: targetAttachedFiles,
+    };
+    state.lastFailedTurn = null;
     state.pendingStarts.push({
       sessionId: targetSessionId,
       draftToken: targetSessionId === null ? state.draftToken : null,
+      turnRequest,
     });
-    state.messages.push({
-      id: -Date.now(),
-      role: "user",
-      content: text,
-    });
+    const lastMsg = state.messages.length > 0 ? state.messages[state.messages.length - 1] : null;
+    const alreadyHasTrailingUserPrompt = Boolean(
+      options.isRetry && lastMsg && lastMsg.role === "user" && lastMsg.content === text
+    );
+    if (!alreadyHasTrailingUserPrompt) {
+      state.messages.push({
+        id: -Date.now(),
+        role: "user",
+        content: text,
+      });
+    }
     renderTimeline();
     updateRunControls();
     renderApproval();
@@ -1962,9 +2233,28 @@
       type: "agent_start_run",
       session_id: targetSessionId,
       prompt: text,
-      workspace_dir: state.workspaceDir || null,
-      active_skill: state.activeSkill,
-      attached_files: attachedFiles,
+      workspace_dir: targetWorkspaceDir,
+      active_skill: targetActiveSkill,
+      attached_files: targetAttachedFiles,
+    });
+  }
+
+  function retryLastFailedTurn() {
+    const failed = state.lastFailedTurn;
+    if (!failed || isCurrentViewBusy()) return;
+    if (failed.workspaceDir) {
+      state.workspaceDir = failed.workspaceDir;
+      updateWorkspaceLabel();
+    }
+    if (failed.sessionId && state.activeSessionId !== failed.sessionId) {
+      state.activeSessionId = failed.sessionId;
+    }
+    sendPrompt(failed.prompt, {
+      isRetry: true,
+      sessionId: failed.sessionId,
+      workspaceDir: failed.workspaceDir,
+      activeSkill: failed.activeSkill,
+      attachedFiles: failed.attachedFiles || [],
     });
   }
 
@@ -2009,9 +2299,19 @@
             ? state.draftToken
             : null;
         const existing = state.runsById.get(ev.run_id);
-        const run = existing || createLiveRunState(ev.run_id, sessionId, draftToken);
+        const run =
+          existing ||
+          createLiveRunState(
+            ev.run_id,
+            sessionId,
+            draftToken,
+            matchedPending ? matchedPending.turnRequest : null
+          );
         if (sessionId) run.sessionId = sessionId;
         if (draftToken !== null && run.draftToken === null) run.draftToken = draftToken;
+        if (matchedPending && matchedPending.turnRequest && !run.turnRequest) {
+          run.turnRequest = matchedPending.turnRequest;
+        }
         state.runsById.set(ev.run_id, run);
 
         if (sessionId) {
@@ -2222,10 +2522,21 @@
       case "error": {
         const runId = ev.run_id ? String(ev.run_id).trim() : "";
         if (!runId) {
-          clearPendingStartForError(ev.session_id || null);
+          const evSessionId = ev.session_id || null;
+          const pendingCopy = state.pendingStarts.find((p) =>
+            evSessionId ? p.sessionId === evSessionId : p.sessionId === state.activeSessionId
+          );
+          const retryTurn = pendingCopy && pendingCopy.turnRequest
+            ? {
+                ...pendingCopy.turnRequest,
+                sessionId: evSessionId || pendingCopy.turnRequest.sessionId,
+              }
+            : null;
+          clearPendingStartForError(evSessionId);
           updateRunControls();
           renderApproval();
-          showError(ev.message || "Agent error");
+          state.lastFailedTurn = retryTurn;
+          showError(ev, { hasRetryTurn: Boolean(retryTurn) });
           renderSessions();
           break;
         }
@@ -2245,19 +2556,33 @@
             renderSessions();
           }
           if (isVisiblePending || isVisibleSession) {
-            showError(ev.message || "Agent error");
+            const retryTurn = matchedPending && matchedPending.turnRequest
+              ? {
+                  ...matchedPending.turnRequest,
+                  sessionId: evSessionId || matchedPending.turnRequest.sessionId,
+                }
+              : null;
+            state.lastFailedTurn = retryTurn;
+            showError(ev, { hasRetryTurn: Boolean(retryTurn) });
           }
           break;
         }
         const wasVisible = isRunVisible(failed);
         const targetSessionId = ev.session_id || failed.sessionId;
+        const retryTurn = failed.turnRequest
+          ? {
+              ...failed.turnRequest,
+              sessionId: targetSessionId || failed.turnRequest.sessionId,
+            }
+          : null;
         state.runsById.delete(runId);
         if (wasVisible || (targetSessionId && targetSessionId === state.activeSessionId)) {
           cancelPendingLiveRender();
           resetLiveNodes();
           updateRunControls();
           renderApproval();
-          showError(ev.message || "Agent error");
+          state.lastFailedTurn = retryTurn;
+          showError(ev, { hasRetryTurn: Boolean(retryTurn) });
           if (targetSessionId) {
             selectSession(targetSessionId);
           }
@@ -2425,6 +2750,7 @@
     state.toolRuns = [];
     cancelPendingLiveRender();
     resetLiveNodes();
+    state.lastFailedTurn = null;
     showError("");
     showStatus("");
     renderSessions();
@@ -2476,6 +2802,32 @@
     });
   }
   dom.btnErrorSettings.addEventListener("click", () => postToHost({ type: "open_settings", tab: "ai" }));
+  if (dom.btnErrorRetry) {
+    dom.btnErrorRetry.addEventListener("click", () => retryLastFailedTurn());
+  }
+  if (dom.btnErrorDetails && dom.errorDetailsPanel) {
+    dom.btnErrorDetails.addEventListener("click", () => {
+      const nextExpanded = Boolean(dom.errorDetailsPanel.hidden);
+      dom.errorDetailsPanel.hidden = !nextExpanded;
+      dom.btnErrorDetails.setAttribute("aria-expanded", nextExpanded ? "true" : "false");
+    });
+  }
+  if (dom.btnErrorDismiss) {
+    dom.btnErrorDismiss.addEventListener("click", () => showError(""));
+  }
+  if (dom.btnErrorCopy && dom.errorDetailsText) {
+    dom.btnErrorCopy.addEventListener("click", () => {
+      const detail = dom.errorDetailsText.textContent || "";
+      if (!detail) return;
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        navigator.clipboard.writeText(detail).catch(() => {});
+      }
+      dom.btnErrorCopy.textContent = tKey("agent.copied");
+      setTimeout(() => {
+        dom.btnErrorCopy.textContent = tKey("agent.error_copy_details");
+      }, 1800);
+    });
+  }
   dom.btnSend.addEventListener("click", () => sendPrompt());
   dom.btnStop.addEventListener("click", () => {
     const visibleRun = getVisibleRun();

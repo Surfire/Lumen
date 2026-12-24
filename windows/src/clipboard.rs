@@ -1719,6 +1719,51 @@ pub enum BackgroundClipboardAction {
     CaptureSingleOpen,
 }
 
+/// Normalizes a Windows process name or path to a lowercase stem without any path prefix or `.exe` suffix.
+pub fn normalize_clipboard_app_name(raw: &str) -> Option<String> {
+    let stem = raw
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(raw)
+        .trim()
+        .to_ascii_lowercase();
+    let bare = stem.strip_suffix(".exe").unwrap_or(&stem).trim();
+    if bare.is_empty() {
+        None
+    } else {
+        Some(bare.to_string())
+    }
+}
+
+/// Normalizes and deduplicates a list of user-configured ignored Windows process names, preserving order.
+pub fn normalize_clipboard_ignored_apps<I, S>(apps: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for app in apps {
+        if let Some(norm) = normalize_clipboard_app_name(app.as_ref())
+            && seen.insert(norm.clone())
+        {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+/// Returns `true` when the clipboard owner process matches any user-configured ignored app name.
+pub fn is_ignored_clipboard_app(owner_process: Option<&str>, ignored_apps: &[String]) -> bool {
+    let Some(owner) = owner_process.and_then(normalize_clipboard_app_name) else {
+        return false;
+    };
+    ignored_apps
+        .iter()
+        .filter_map(|entry| normalize_clipboard_app_name(entry))
+        .any(|ignored| ignored == owner)
+}
+
 /// Returns `true` when the clipboard owner process name or Win32 window class identifies a
 /// remote-desktop / VM clipboard bridge using synchronous delayed rendering.
 pub fn is_remote_clipboard_bridge(
@@ -1731,18 +1776,11 @@ pub fn is_remote_clipboard_bridge(
             return true;
         }
     }
-    let Some(raw) = owner_process else {
+    let Some(bare) = owner_process.and_then(normalize_clipboard_app_name) else {
         return false;
     };
-    let stem = raw
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(raw)
-        .trim()
-        .to_ascii_lowercase();
-    let bare = stem.strip_suffix(".exe").unwrap_or(&stem);
     matches!(
-        bare,
+        bare.as_str(),
         "rdpclip"
             | "mstsc"
             | "msrdc"
@@ -1766,8 +1804,12 @@ pub fn decide_background_clipboard_action(
     owner_process: Option<&str>,
     owner_window_class: Option<&str>,
     _is_remote_session: bool,
+    ignored_apps: &[String],
 ) -> BackgroundClipboardAction {
-    if !clipboard_enabled || lockfree_sensitive {
+    if !clipboard_enabled
+        || lockfree_sensitive
+        || is_ignored_clipboard_app(owner_process, ignored_apps)
+    {
         return BackgroundClipboardAction::SkipOpenClipboard;
     }
     if is_remote_clipboard_bridge(owner_process, owner_window_class) {
@@ -2206,6 +2248,7 @@ mod win32 {
     pub fn capture_clipboard_for_background_update(
         clipboard_enabled: bool,
         selection_enabled: bool,
+        ignored_apps: &[String],
     ) -> BackgroundClipboardCapture {
         let lockfree_sensitive = is_current_clipboard_sensitive_lockfree();
         let (owner_process, owner_class) = if clipboard_enabled && !lockfree_sensitive {
@@ -2222,6 +2265,7 @@ mod win32 {
             owner_process.as_deref(),
             owner_class.as_deref(),
             is_remote_session,
+            ignored_apps,
         ) {
             BackgroundClipboardAction::SkipOpenClipboard => BackgroundClipboardCapture {
                 sensitive: lockfree_sensitive,
@@ -3243,6 +3287,7 @@ mod tests {
 
     #[test]
     fn background_clipboard_policy_skips_open_when_disabled_or_sensitive_or_rdp_bridge() {
+        let no_ignored: Vec<String> = Vec::new();
         // 1. Clipboard history disabled (even with selection_enabled=true) -> NEVER calls OpenClipboard!
         assert_eq!(
             decide_background_clipboard_action(
@@ -3251,7 +3296,8 @@ mod tests {
                 false,
                 Some(r"C:\Windows\System32\notepad.exe"),
                 Some("Notepad"),
-                false
+                false,
+                &no_ignored,
             ),
             BackgroundClipboardAction::SkipOpenClipboard
         );
@@ -3264,7 +3310,8 @@ mod tests {
                 true,
                 Some(r"C:\Program Files\1Password\1Password.exe"),
                 None,
-                false
+                false,
+                &no_ignored,
             ),
             BackgroundClipboardAction::SkipOpenClipboard
         );
@@ -3282,7 +3329,15 @@ mod tests {
                 "expected remote bridge detection for {proc_name}"
             );
             assert_eq!(
-                decide_background_clipboard_action(true, true, false, Some(proc_name), None, true),
+                decide_background_clipboard_action(
+                    true,
+                    true,
+                    false,
+                    Some(proc_name),
+                    None,
+                    true,
+                    &no_ignored,
+                ),
                 BackgroundClipboardAction::SkipRemoteDelayedRender
             );
         }
@@ -3293,7 +3348,8 @@ mod tests {
                 false,
                 None,
                 Some("CLIPBRDWNDCLASS"),
-                true
+                true,
+                &no_ignored,
             ),
             BackgroundClipboardAction::SkipRemoteDelayedRender
         );
@@ -3306,7 +3362,66 @@ mod tests {
                 false,
                 Some(r"C:\Windows\System32\notepad.exe"),
                 Some("Notepad"),
-                true
+                true,
+                &no_ignored,
+            ),
+            BackgroundClipboardAction::CaptureSingleOpen
+        );
+    }
+
+    #[test]
+    fn ignored_clipboard_apps_normalize_exe_and_skip_before_open_clipboard() {
+        let ignored = normalize_clipboard_ignored_apps([
+            r"  C:\Program Files\KeePassXC\KeePassXC.EXE  ",
+            "keepassxc",
+            "1Password.exe",
+            "   ",
+            ".exe",
+        ]);
+        assert_eq!(ignored, vec!["keepassxc", "1password"]);
+
+        // Matching owner with full path / mixed case / .exe suffix skips before OpenClipboard.
+        assert!(is_ignored_clipboard_app(
+            Some(r"C:\Program Files\KeePassXC\KeePassXC.exe"),
+            &ignored
+        ));
+        assert!(is_ignored_clipboard_app(Some("  1PASSWORD.EXE "), &ignored));
+        assert!(is_ignored_clipboard_app(
+            Some("bitwarden.exe"),
+            &[r"  Bitwarden.EXE ".to_string()]
+        ));
+        assert_eq!(
+            decide_background_clipboard_action(
+                true,
+                true,
+                false,
+                Some(r"C:\Program Files\1Password\1Password.exe"),
+                None,
+                false,
+                &ignored,
+            ),
+            BackgroundClipboardAction::SkipOpenClipboard
+        );
+
+        // Non-ignored app or missing owner preserves normal capture behavior.
+        assert!(!is_ignored_clipboard_app(None, &ignored));
+        assert!(!is_ignored_clipboard_app(
+            Some(r"C:\Windows\System32\notepad.exe"),
+            &ignored
+        ));
+        assert_eq!(
+            decide_background_clipboard_action(true, true, false, None, None, false, &ignored),
+            BackgroundClipboardAction::CaptureSingleOpen
+        );
+        assert_eq!(
+            decide_background_clipboard_action(
+                true,
+                true,
+                false,
+                Some(r"C:\Windows\System32\notepad.exe"),
+                Some("Notepad"),
+                false,
+                &ignored,
             ),
             BackgroundClipboardAction::CaptureSingleOpen
         );

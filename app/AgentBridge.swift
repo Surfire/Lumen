@@ -168,7 +168,16 @@ enum AgentEventPayload: Sendable {
     case memoryUpdated(runID: String, bytes: Int)
     case workflowSaved(runID: String, kind: String, name: String, path: String)
     case turnDone(runID: String, sessionID: String?, answer: String, citations: [RagCitationPayload], usage: AgentTokenUsage?, transient: AgentTransientSnapshot?, cancelled: Bool)
-    case error(runID: String, sessionID: String?, code: String, message: String)
+    case error(
+        runID: String,
+        sessionID: String?,
+        code: String,
+        message: String,
+        retryable: Bool? = nil,
+        suggestedAction: String? = nil,
+        retryAfterSecs: Int? = nil,
+        technicalDetail: String? = nil
+    )
 
     static func decode(from data: Data) -> Self? {
         struct Raw: Decodable {
@@ -195,6 +204,10 @@ enum AgentEventPayload: Sendable {
             let cancelled: Bool?
             let code: String?
             let message: String?
+            let retryable: Bool?
+            let suggested_action: String?
+            let retry_after_secs: Int?
+            let technical_detail: String?
         }
         guard let raw = try? JSONDecoder().decode(Raw.self, from: data) else { return nil }
         switch raw.type {
@@ -241,7 +254,16 @@ enum AgentEventPayload: Sendable {
                 cancelled: raw.cancelled ?? false
             )
         case "error":
-            return .error(runID: raw.run_id ?? "", sessionID: raw.session_id, code: raw.code ?? "agent_error", message: raw.message ?? "Unknown agent error")
+            return .error(
+                runID: raw.run_id ?? "",
+                sessionID: raw.session_id,
+                code: raw.code ?? "agent_error",
+                message: raw.message ?? "Unknown agent error",
+                retryable: raw.retryable,
+                suggestedAction: raw.suggested_action,
+                retryAfterSecs: raw.retry_after_secs,
+                technicalDetail: raw.technical_detail
+            )
         default:
             return nil
         }

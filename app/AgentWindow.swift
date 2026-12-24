@@ -185,6 +185,8 @@ struct AgentWorkspaceView: View {
     @State private var mentionSuggestions: [SearchHit] = []
     @State private var mentionSearchTask: Task<Void, Never>?
     @State private var isComposerDropTargeted = false
+    @State private var showErrorDetails = false
+    @State private var errorDetailsCopied = false
 
     private static let readingMaxWidth: CGFloat = 720
     private static let scrollCoordSpace = "agent-timeline-scroll"
@@ -698,21 +700,15 @@ struct AgentWorkspaceView: View {
             }
 
             if let err = store.errorBanner {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(LumenTheme.red)
-                        .accessibilityHidden(true)
-                    Text(verbatim: err)
-                        .font(.system(size: 12))
-                        .foregroundStyle(LumenTheme.textPrimary)
-                        .lineLimit(2)
-                    Spacer()
-                    Button(tr("agent.provider_settings"), action: openSettings)
-                        .buttonStyle(LumenSecondaryButtonStyle())
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(LumenTheme.red.opacity(0.09))
+                recoveryErrorBanner(err)
+                    .frame(maxWidth: Self.readingMaxWidth)
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 10)
+                    .onChange(of: err.id) { _, _ in
+                        showErrorDetails = false
+                        errorDetailsCopied = false
+                    }
             } else if let notice = store.statusBanner {
                 HStack(spacing: 8) {
                     Image(systemName: "checkmark.circle.fill")
@@ -744,6 +740,118 @@ struct AgentWorkspaceView: View {
         .onDrop(of: [.fileURL], isTargeted: $isComposerDropTargeted) { providers in
             handleFileDrop(providers)
         }
+    }
+
+    private func recoveryErrorBanner(_ err: AgentErrorBannerState) -> some View {
+        let hintText: String = {
+            if err.code == "rate_limited", let secs = err.retryAfterSecs, secs > 0 {
+                return tr("agent.err_rate_limited_hint_secs", ["seconds": String(secs)])
+            }
+            return tr(err.hintKey)
+        }()
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 10) {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.system(size: 15))
+                        .foregroundStyle(LumenTheme.red)
+                        .padding(.top, 1)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: tr(err.titleKey))
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(LumenTheme.textPrimary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(verbatim: hintText)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(LumenTheme.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                HStack(spacing: 6) {
+                    if err.primaryAction == .retry && store.canRetryLastError {
+                        Button(tr("agent.error_retry")) {
+                            store.retryLastFailedTurn()
+                        }
+                        .buttonStyle(LumenPrimaryButtonStyle())
+                    } else if err.primaryAction == .openSettings {
+                        Button(tr("agent.provider_settings"), action: openSettings)
+                            .buttonStyle(LumenPrimaryButtonStyle())
+                    }
+
+                    if err.technicalDetail != nil {
+                        Button {
+                            showErrorDetails.toggle()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(tr("agent.error_details"))
+                                Image(systemName: showErrorDetails ? "chevron.up" : "chevron.down")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                            }
+                        }
+                        .buttonStyle(LumenSecondaryButtonStyle())
+                        .accessibilityIdentifier("agent-error-details-toggle")
+                    }
+
+                    Button {
+                        store.dismissErrorBanner()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(LumenTheme.textSecondary)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(tr("agent.error_dismiss"))
+                    .accessibilityLabel(tr("agent.error_dismiss"))
+                    .accessibilityIdentifier("agent-error-dismiss")
+                }
+            }
+
+            if showErrorDetails, let detail = err.technicalDetail {
+                Divider()
+                    .overlay(LumenTheme.red.opacity(0.2))
+                VStack(alignment: .leading, spacing: 6) {
+                    ScrollView {
+                        Text(verbatim: detail)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(LumenTheme.textSecondary)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxHeight: 140)
+                    HStack {
+                        Spacer()
+                        Button(errorDetailsCopied ? tr("agent.copied") : tr("agent.error_copy_details")) {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(detail, forType: .string)
+                            errorDetailsCopied = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                                errorDetailsCopied = false
+                            }
+                        }
+                        .buttonStyle(LumenSecondaryButtonStyle())
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(
+            LumenTheme.red.opacity(0.08),
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(LumenTheme.red.opacity(0.28), lineWidth: 1)
+        )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("agent-error-banner")
     }
 
     // MARK: - Composer with @file Autocomplete, Drop Attachments, Model & Thinking Pickers

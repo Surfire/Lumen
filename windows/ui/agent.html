@@ -76,9 +76,45 @@
 
       <div id="timeline" class="timeline"></div>
 
-      <div id="error-banner" class="banner error-banner" hidden>
-        <span id="error-text"></span>
-        <button id="btn-error-settings" class="btn-secondary-sm" data-i18n="agent.provider_settings">AI Settings</button>
+      <div id="error-banner" class="banner error-banner" role="alert" hidden>
+        <div class="error-banner-inner">
+          <div class="error-banner-row">
+            <div class="error-banner-copy">
+              <span class="error-banner-icon" aria-hidden="true">
+                <svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true">
+                  <circle cx="8" cy="8" r="6.25" fill="none" stroke="currentColor" stroke-width="1.4"/>
+                  <path d="M8 4.75v3.6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+                  <circle cx="8" cy="11.1" r="0.85" fill="currentColor"/>
+                </svg>
+              </span>
+              <div class="error-banner-text">
+                <div id="error-text" class="error-banner-title"></div>
+                <div id="error-hint" class="error-banner-hint" hidden></div>
+              </div>
+            </div>
+            <div class="error-banner-actions">
+              <button id="btn-error-retry" class="btn-primary-sm" type="button" hidden data-i18n="agent.error_retry">Retry</button>
+              <button id="btn-error-settings" class="btn-primary-sm" type="button" hidden data-i18n="agent.provider_settings">AI Settings</button>
+              <button id="btn-error-details" class="btn-secondary-sm error-details-toggle" type="button" aria-expanded="false" hidden>
+                <span data-i18n="agent.error_details">Details</span>
+                <svg class="ui-icon error-details-chevron" viewBox="0 0 16 16" aria-hidden="true">
+                  <path d="M4.25 6.25 8 10l3.75-3.75" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </button>
+              <button id="btn-error-dismiss" class="error-dismiss-btn" type="button" data-i18n-title="agent.error_dismiss" title="Dismiss" aria-label="Dismiss">
+                <svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true">
+                  <path d="M4.25 4.25 11.75 11.75M11.75 4.25 4.25 11.75" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+                </svg>
+              </button>
+            </div>
+          </div>
+          <div id="error-details-panel" class="error-details-panel" hidden>
+            <pre id="error-details-text" class="error-details-text"></pre>
+            <div class="error-details-footer">
+              <button id="btn-error-copy" class="btn-secondary-sm" type="button" data-i18n="agent.error_copy_details">Copy Details</button>
+            </div>
+          </div>
+        </div>
       </div>
       <div id="status-banner" class="banner status-banner" hidden>
         <span id="status-text"></span>

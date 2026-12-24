@@ -77,6 +77,8 @@ node --test windows/ui/tests/*.test.mjs
 
 ### Scripts, Benchmarks & Preflight (`scripts/` + `benchmarks/launcher-bench/`)
 
+Use a Python test environment with `numpy>=1.26,<3` and `PyYAML>=6,<7` as in CI.
+
 ```sh
 python3 -B -m py_compile scripts/*.py
 python3 -B -m unittest discover -s scripts -p 'test_*.py' -v
@@ -94,6 +96,7 @@ python3 -B scripts/check-release-readiness.py
 Before cutting any RC or GA release (NEVER auto-tag or auto-publish without explicit user confirmation):
 
 ```sh
+python3 -B -m unittest scripts/test_release_publish_gate.py -v  # workflow permissions & publish gate checks
 python3 -B scripts/check-release-readiness.py --self-test
 python3 -B scripts/check-release-readiness.py --version <X.Y.Z>
 ```

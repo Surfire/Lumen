@@ -19,11 +19,43 @@ import sys
 import tempfile
 import unittest
 
+import yaml
+
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
-WORKFLOW_PATH = REPO_ROOT / ".github/workflows/release.yml"
+WORKFLOWS_DIR = REPO_ROOT / ".github/workflows"
+WORKFLOW_PATH = WORKFLOWS_DIR / "release.yml"
+PAGES_WORKFLOW_PATH = WORKFLOWS_DIR / "pages.yml"
 READINESS_SCRIPT = REPO_ROOT / "scripts/check-release-readiness.py"
 FEED_SCRIPT = REPO_ROOT / "scripts/publish-update-feed.py"
 PACKAGE_SCRIPT = REPO_ROOT / "scripts/package-release.sh"
+# Only these jobs may request write scopes. An omitted job policy inherits
+# the workflow default, while an explicit job policy replaces it entirely.
+JOB_WRITES = {
+    ("pages.yml", "deploy"): {"pages", "id-token"},
+    ("release.yml", "publish"): {"contents"},
+}
+
+
+def check_workflow_permissions(name: str, text: str) -> list[str]:
+    workflow = yaml.safe_load(text)
+    errors = []
+    default = workflow.get("permissions")
+
+    def check(where: str, permissions: object, required: set[str]) -> None:
+        if not isinstance(permissions, dict):
+            errors.append(f"{name}/{where}: expected explicit permission scopes, got {permissions!r}")
+            return
+        writes = {k for k, v in permissions.items() if v == "write"}
+        if writes != required:
+            errors.append(f"{name}/{where}: expected writes {sorted(required)}, got {sorted(writes)}")
+        for scope, level in permissions.items():
+            if level not in ("none", "read", "write"):
+                errors.append(f"{name}/{where}: invalid permission {scope}: {level}")
+
+    check("workflow", default, set())
+    for job, config in workflow["jobs"].items():
+        check(job, config.get("permissions", default), JOB_WRITES.get((name, job), set()))
+    return errors
 
 
 def _load_module(name: str, path: pathlib.Path):
@@ -527,6 +559,33 @@ class ReleasePublishGateTests(unittest.TestCase):
             text=True,
         )
         self.assertEqual(excl_proc.returncode, 2)
+
+
+class WorkflowPermissionTests(unittest.TestCase):
+    def test_all_workflows_enforce_least_privilege_permissions(self) -> None:
+        for path in WORKFLOWS_DIR.iterdir():
+            if path.suffix in (".yml", ".yaml"):
+                with self.subTest(workflow=path.name):
+                    self.assertEqual(check_workflow_permissions(path.name, path.read_text(encoding="utf-8")), [])
+
+    def test_pages_build_and_deploy_are_separate(self) -> None:
+        jobs = yaml.safe_load(PAGES_WORKFLOW_PATH.read_text(encoding="utf-8"))["jobs"]
+        self.assertIn(jobs["deploy"]["needs"], ("build", ["build"]))
+        self.assertTrue(any(s.get("uses", "").startswith("actions/upload-pages-artifact@") for s in jobs["build"]["steps"]))
+        self.assertEqual(len(jobs["deploy"]["steps"]), 1)
+        self.assertTrue(jobs["deploy"]["steps"][0]["uses"].startswith("actions/deploy-pages@"))
+
+    def test_missing_default_and_unapproved_writes_are_rejected(self) -> None:
+        jobs = "jobs: {build: {steps: []}}"
+        for default in ("", "permissions: write-all", "permissions: {contents: write}",
+                        "permissions: &default\n  contents: read\n  pages: write"):
+            with self.subTest(default=default):
+                self.assertTrue(check_workflow_permissions("ci.yml", default + "\n" + jobs))
+        pages = PAGES_WORKFLOW_PATH.read_text(encoding="utf-8")
+        for policy in ("write-all", "{'contents': 'write'}", "{id-token: write}"):
+            with self.subTest(override=policy):
+                bad = pages.replace("  build:\n", f"  build:\n    permissions: {policy}\n")
+                self.assertTrue(check_workflow_permissions("pages.yml", bad))
 
 
 if __name__ == "__main__":

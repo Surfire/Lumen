@@ -32,3 +32,17 @@ Lumen runs locally with access to local file metadata, optional clipboard histor
 - **Credential & clipboard privacy**: Bypassing password-field hard-abort or unintended leakage/retention of sensitive clipboard contents
 - **Local data & network isolation**: Unintended telemetry, unexpected outbound network requests, or plaintext path/data leaks outside documented local storage
 - **Release & updater integrity**: Tampering or verification bypasses in update manifests, checksums, or installers
+
+## Verifying release provenance
+
+For releases that include provenance verification instructions, the release workflow signs a [GitHub build attestation](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations) covering the installers, archives, manifests and `SHA256SUMS.txt`. Older releases may lack attestations.
+
+Use the [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify) with the downloaded file and the commit SHA of the release tag. For example, from a checkout containing that tag, replace `vX.Y.Z` and the filename below.
+
+```sh
+commit=$(git rev-parse --verify 'vX.Y.Z^{commit}') &&
+gh attestation verify Lumen-macos-universal.zip --repo Surfire/Lumen \
+  --signer-workflow Surfire/Lumen/.github/workflows/release.yml --source-digest "$commit"
+```
+
+For a full download, verify `SHA256SUMS.txt` the same way, then run `shasum -a 256 -c SHA256SUMS.txt` in the asset directory. The updater continues to verify its own signed manifests.

@@ -109,13 +109,12 @@ impl ShellRuntime {
                     let job = match next {
                         NextProbe::QuickLook(ql) => {
                             let paths = crate::quicklook::resolve_quicklook_selected_paths_for_tab(
-                                ql.fg_hwnd,
-                                ql.active_tab_hwnd,
+                                ql.owner.hwnd,
+                                ql.owner.tab,
                             );
                             if !shutdown_flag.load(Ordering::Acquire) {
                                 let _ = tx.send(ShowProbeResult::QuickLookSelection {
                                     generation: ql.generation,
-                                    fg_hwnd: ql.fg_hwnd,
                                     paths,
                                 });
                                 post_wakeup(hwnd_raw, WM_APP_SHOW_PROBE_EVENT);

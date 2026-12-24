@@ -1183,6 +1183,9 @@ mod win32 {
         let explicit_tab = (active_tab_hwnd != 0)
             .then_some(HWND(active_tab_hwnd as *mut core::ffi::c_void))
             .filter(|h| unsafe { IsWindow(Some(*h)).as_bool() });
+        if active_tab_hwnd != 0 && explicit_tab.is_none() {
+            return Vec::new();
+        }
         let mut active_tab: Option<HWND> =
             explicit_tab.or_else(|| focused_shell_tab_in_window(target_window));
         if active_tab.is_none() {
@@ -1246,14 +1249,19 @@ mod win32 {
                 .cast::<IOleWindow>()
                 .ok()
                 .and_then(|w| unsafe { w.GetWindow().ok() });
-            let paths = extract_shell_view_selected_paths(&shell_view);
             let is_active_tab = active_tab.is_some_and(|tab| {
                 browser_tab_hwnd == Some(tab)
                     || view_hwnd.is_some_and(|vh| unsafe { IsChild(tab, vh).as_bool() })
             }) || active_defview.is_some_and(|dv| view_hwnd == Some(dv));
             if is_active_tab {
-                return paths;
+                return extract_shell_view_selected_paths(&shell_view);
             }
+            // A request bound to a specific tab must never borrow another tab's
+            // selection, even when the requested view went away during COM enumeration.
+            if active_tab_hwnd != 0 {
+                continue;
+            }
+            let paths = extract_shell_view_selected_paths(&shell_view);
             if fallback.is_none()
                 || (!paths.is_empty() && fallback.as_ref().is_some_and(Vec::is_empty))
             {

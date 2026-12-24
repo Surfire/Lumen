@@ -345,12 +345,12 @@ mod windows_impl {
     use windows::Win32::UI::WindowsAndMessaging::{
         CREATESTRUCTW, CreateWindowExW, DefWindowProcW, GWLP_USERDATA, GetClientRect, GetCursorPos,
         GetWindowLongPtrW, ICON_BIG, ICON_SMALL, IDC_ARROW, IsIconic, IsWindowVisible, LoadCursorW,
-        MINMAXINFO, PostMessageW, RegisterClassExW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
-        SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
-        WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_MOVE,
-        WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SETFOCUS, WM_SETICON, WM_SIZE, WNDCLASSEXW,
-        WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+        MINMAXINFO, PostMessageW, RegisterClassExW, SPI_SETWORKAREA, SW_HIDE, SW_RESTORE, SW_SHOW,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
+        SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+        WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND,
+        WM_GETMINMAXINFO, WM_MOVE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SETFOCUS, WM_SETICON,
+        WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
     };
     use windows::core::{Error, HRESULT, HSTRING, PWSTR, w};
 
@@ -796,7 +796,10 @@ mod windows_impl {
                 }
                 LRESULT(0)
             }
-            WM_DISPLAYCHANGE => {
+            WM_DISPLAYCHANGE | WM_SETTINGCHANGE
+                if msg == WM_DISPLAYCHANGE || wparam.0 == SPI_SETWORKAREA.0 as usize =>
+            {
+                crate::shell::fit_current_window(hwnd);
                 if let Ok(guard) = inner.webview.try_borrow()
                     && let Some(wv) = guard.as_ref()
                 {
@@ -804,28 +807,12 @@ mod windows_impl {
                 }
                 LRESULT(0)
             }
-            WM_DPICHANGED => {
-                let suggested = unsafe { &*(lparam.0 as *const RECT) };
-                unsafe {
-                    let _ = SetWindowPos(
-                        hwnd,
-                        None,
-                        suggested.left,
-                        suggested.top,
-                        (suggested.right - suggested.left).max(1),
-                        (suggested.bottom - suggested.top).max(1),
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                }
-                let mut client = RECT::default();
-                unsafe {
-                    let _ = GetClientRect(hwnd, &mut client);
-                }
+            WM_DPICHANGED if lparam.0 != 0 => {
+                crate::shell::apply_suggested_rect(hwnd, unsafe { &*(lparam.0 as *const RECT) });
                 if let Ok(guard) = inner.webview.try_borrow()
                     && let Some(wv) = guard.as_ref()
                 {
-                    let _ = wv.resize(client.right.max(1), client.bottom.max(1));
-                    let _ = wv.notify_parent_window_position_changed();
+                    let _ = wv.sync_parent_geometry(hwnd);
                 }
                 LRESULT(0)
             }

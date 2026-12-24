@@ -1855,7 +1855,7 @@ test("MFT acceleration toggle dispatches policy update and separates USN readabi
             drive: "C:",
             requested_engine: "mft",
             effective_engine: "standard",
-            fallback_reason: "mft_access_denied",
+            fallback_reason: "mft_incomplete_paths",
             phase: "done",
             elapsed_ms: 420,
             enumerated: 1200,
@@ -1903,6 +1903,9 @@ test("MFT acceleration toggle dispatches policy update and separates USN readabi
     `D: with mft_accessible=true should show MFT ready: ${rowsText}`
   );
   assert.ok(rowsText.includes("mft · done"), `telemetry badge missing: ${rowsText}`);
+  assert.ok(rowsText.includes("mft_incomplete_paths"), "show the actual build fallback even if the later probe disagrees");
+  assert.ok(rowsText.includes("39.1 MiB"), "show measured process peak when available");
+  assert.ok(!rowsText.includes("0.0 MiB"), "missing peak is not a measurement");
   assert.ok(rowsText.includes("回放 12"), `replayed_changes telemetry missing: ${rowsText}`);
 
   postedMessages.length = 0;

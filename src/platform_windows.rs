@@ -33,10 +33,8 @@ const FIND_FIRST_EX_LARGE_FETCH: u32 = 0x0000_0002;
 const VOLUME_NAME_DOS: u32 = 0x0000_0000;
 const ERROR_FILE_NOT_FOUND: i32 = 2;
 const ERROR_NO_MORE_FILES: i32 = 18;
-const ERROR_HANDLE_EOF: i32 = 38;
 const ERROR_NOT_SUPPORTED: i32 = 50;
 const ERROR_INVALID_PARAMETER: i32 = 87;
-const ERROR_MORE_DATA: i32 = 234;
 const MAX_PATH: usize = 260;
 
 const INVALID_HANDLE_VALUE: RawHandle = without_provenance_mut(!0usize);
@@ -162,17 +160,6 @@ unsafe extern "system" {
     ) -> RawHandle;
     fn FindNextFileW(find_file: RawHandle, find_file_data: *mut Win32FindDataW) -> i32;
     fn FindClose(find_file: RawHandle) -> i32;
-    fn FindFirstFileNameW(
-        file_name: *const u16,
-        flags: u32,
-        string_length: *mut u32,
-        link_name: *mut u16,
-    ) -> RawHandle;
-    fn FindNextFileNameW(
-        find_stream: RawHandle,
-        string_length: *mut u32,
-        link_name: *mut u16,
-    ) -> i32;
     fn GetSystemPowerStatus(system_power_status: *mut SystemPowerStatus) -> i32;
     fn GetCurrentThread() -> RawHandle;
     fn SetThreadPriority(thread: RawHandle, priority: i32) -> i32;
@@ -465,107 +452,6 @@ pub(super) fn check_directory_list_access(path: &Path) -> io::Result<()> {
     }
     let _guard = WinHandle(handle);
     Ok(())
-}
-
-/// Real non-hydrating metadata stat for a regular non-reparse MFT file candidate.
-/// Returns `Ok(None)` when the path is a directory or reparse point (caller falls back to
-/// `visit_entry`'s full symlink/reparse inspection), and `Ok(Some((fast, link_count)))`
-/// for regular files with real size, real mtime, and `nNumberOfLinks`.
-pub(super) fn stat_mft_regular_file(path: &Path) -> io::Result<Option<(super::FastInfo, u32)>> {
-    let handle = open_metadata_handle(path)?;
-    let info = query_by_handle_info(handle.0)?;
-    let attrs = info.dw_file_attributes;
-    if attrs & FILE_ATTRIBUTE_DIRECTORY != 0 || super::is_windows_reparse_point(attrs) {
-        return Ok(None);
-    }
-    let dataless = super::dataless_win_attributes(attrs);
-    let ticks = (u64::from(info.ft_last_write_time.dw_high_date_time) << 32)
-        | u64::from(info.ft_last_write_time.dw_low_date_time);
-    let size_bytes = if dataless {
-        -1
-    } else {
-        let raw = (u64::from(info.n_file_size_high) << 32) | u64::from(info.n_file_size_low);
-        i64::try_from(raw).unwrap_or(i64::MAX)
-    };
-    Ok(Some((
-        super::FastInfo {
-            directory: false,
-            dataless,
-            mtime: crate::index::win_filetime_to_unix(ticks).0,
-            size_bytes,
-        },
-        info.n_number_of_links,
-    )))
-}
-
-/// Enumerates all hard-link paths on the same drive for a file with `nNumberOfLinks > 1`.
-/// Never opens file data or triggers cloud recall.
-pub(super) fn enumerate_hard_link_paths(path: &Path) -> Vec<PathBuf> {
-    let Some(wide) = encode_extended_wide(path, false) else {
-        return Vec::new();
-    };
-    let raw_str = path.to_string_lossy();
-    let trimmed = raw_str.strip_prefix(r"\\?\").unwrap_or(&raw_str);
-    let bytes = trimmed.as_bytes();
-    if bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
-        return Vec::new();
-    }
-    let drive_prefix = format!("{}:", (bytes[0] as char).to_ascii_uppercase());
-
-    let mut buf = vec![0u16; 512];
-    let mut len = buf.len() as u32;
-    let mut handle = unsafe { FindFirstFileNameW(wide.as_ptr(), 0, &mut len, buf.as_mut_ptr()) };
-    if (handle.is_null() || handle == INVALID_HANDLE_VALUE)
-        && io::Error::last_os_error().raw_os_error() == Some(ERROR_MORE_DATA)
-        && len > 0
-    {
-        buf.resize(len as usize + 1, 0);
-        len = buf.len() as u32;
-        handle = unsafe { FindFirstFileNameW(wide.as_ptr(), 0, &mut len, buf.as_mut_ptr()) };
-    }
-    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-        return Vec::new();
-    }
-    let _guard = FindGuard(handle);
-
-    let mut links = Vec::new();
-    let mut push_link = |units: &[u16]| {
-        let end = units.iter().position(|&c| c == 0).unwrap_or(units.len());
-        if end == 0 {
-            return;
-        }
-        let rel = String::from_utf16_lossy(&units[..end]);
-        if rel.starts_with('\\') {
-            links.push(PathBuf::from(format!("{drive_prefix}{rel}")));
-        } else {
-            links.push(PathBuf::from(format!("{drive_prefix}\\{rel}")));
-        }
-    };
-    push_link(&buf);
-
-    loop {
-        let mut next_len = buf.len() as u32;
-        let ok = unsafe { FindNextFileNameW(handle, &mut next_len, buf.as_mut_ptr()) };
-        if ok != 0 {
-            push_link(&buf);
-            continue;
-        }
-        let err = io::Error::last_os_error().raw_os_error();
-        if err == Some(ERROR_MORE_DATA) && next_len > 0 {
-            buf.resize(next_len as usize + 1, 0);
-            let mut retry_len = buf.len() as u32;
-            if unsafe { FindNextFileNameW(handle, &mut retry_len, buf.as_mut_ptr()) } != 0 {
-                push_link(&buf);
-                continue;
-            }
-            break;
-        }
-        if matches!(err, Some(ERROR_HANDLE_EOF | ERROR_NO_MORE_FILES)) || err.is_none() {
-            break;
-        }
-        break;
-    }
-    links
 }
 
 pub(super) fn open_no_recall(path: &Path) -> io::Result<File> {

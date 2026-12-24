@@ -34,6 +34,7 @@ pub struct HostCore {
     pub(super) selected_index: usize,
     pub(super) overlay: OverlayState,
     pub(super) context_items: Vec<ContextActionItem>,
+    pub(super) context_menu_dialog: Option<DialogContext>,
     pub(super) preview_state: PreviewUiState,
     pub(super) preview_sheet_index: usize,
     pub(super) preview_pdf_page: usize,
@@ -251,6 +252,7 @@ impl HostCore {
             selected_index: 0,
             overlay: OverlayState::None,
             context_items: Vec::new(),
+            context_menu_dialog: None,
             preview_state: PreviewUiState::Hidden,
             preview_sheet_index: 0,
             preview_pdf_page: 0,
@@ -435,7 +437,7 @@ impl HostCore {
     }
 
     pub(super) fn app_build_number() -> &'static str {
-        option_env!("LUMEN_BUILD_NUMBER").unwrap_or("89")
+        option_env!("LUMEN_BUILD_NUMBER").unwrap_or("90")
     }
 
     pub fn record_diagnostic(&mut self, level: &str, component: &str, message: impl AsRef<str>) {
@@ -467,16 +469,39 @@ impl HostCore {
             .map(|p| (p.x, p.y))
     }
 
-    pub fn saved_panel_position_for_work_area(
-        &self,
+    /// Preserve the drag center across panel states and display topology changes.
+    /// Legacy entries migrate in memory, piggybacking on the next normal settings
+    /// save. Restoring a position never writes to disk in the hotkey path.
+    pub fn restored_panel_rect(
+        &mut self,
         monitor_key: &str,
-        work_area: (i32, i32, i32, i32),
+        legacy_key: &str,
+        work: (i32, i32, i32, i32),
         dpi: u32,
-    ) -> Option<(i32, i32)> {
-        self.settings
-            .saved_panel_positions
-            .get(monitor_key)
-            .map(|p| p.resolve_phys_origin(work_area, dpi))
+    ) -> (i32, i32, i32, i32) {
+        let logical = self.current_logical_size();
+        let (x, y, width, height) = compute_panel_window_rect(work, logical, dpi);
+        let positions = &self.settings.saved_panel_positions;
+        let key = if positions.contains_key(monitor_key) {
+            monitor_key
+        } else {
+            legacy_key
+        };
+        let Some(saved) = positions.get(key) else {
+            return (x, y, width, height);
+        };
+        let (left, top) = saved.panel_origin(work, dpi, width);
+        let left = left.clamp(work.0, (work.2 - width).max(work.0));
+        let top = top.clamp(work.1, (work.3 - height).max(work.1));
+        if key != monitor_key || saved.center_x_ppm.is_none() {
+            let positions = &mut self.settings_mut().saved_panel_positions;
+            positions.remove(key);
+            positions.insert(
+                monitor_key.to_owned(),
+                SavedPanelPosition::from_panel((left, top, width), work, dpi, monitor_key),
+            );
+        }
+        (left, top, width, height)
     }
 
     pub fn save_panel_position(&mut self, monitor_key: &str, x: i32, y: i32) -> Vec<HostEffect> {
@@ -492,8 +517,7 @@ impl HostCore {
     pub fn save_panel_position_anchor(
         &mut self,
         monitor_key: &str,
-        phys_x: i32,
-        phys_y: i32,
+        panel: (i32, i32, i32),
         work_area: (i32, i32, i32, i32),
         dpi: u32,
     ) -> Vec<HostEffect> {
@@ -502,13 +526,7 @@ impl HostCore {
         }
         self.settings_mut().saved_panel_positions.insert(
             monitor_key.to_string(),
-            SavedPanelPosition::from_work_area(
-                phys_x,
-                phys_y,
-                work_area,
-                dpi,
-                Some(monitor_key.to_string()),
-            ),
+            SavedPanelPosition::from_panel(panel, work_area, dpi, monitor_key),
         );
         self.persist_settings()
     }
@@ -1100,6 +1118,7 @@ impl HostCore {
         self.ai_card_open = false;
         self.script_card_open = false;
         self.active_dialog = None;
+        self.context_menu_dialog = None;
         self.quick_switch_folders.clear();
         self.refresh_results_with_options(false, true);
         self.pending_force_query_sync.store(true, Ordering::Release);
@@ -1123,6 +1142,7 @@ impl HostCore {
         self.script_arg_prompt_open = false;
         self.overlay = OverlayState::None;
         self.context_items.clear();
+        self.context_menu_dialog = None;
         self.preview_state = PreviewUiState::Hidden;
         self.active_dialog = None;
         self.quick_switch_folders.clear();
@@ -1258,6 +1278,7 @@ impl HostCore {
         self.ai_card_open = false;
         self.script_card_open = false;
 
+        self.context_menu_dialog = None;
         self.active_dialog = self.dialog_adapter.active_dialog_for_hwnd(foreground_hwnd);
         self.quick_switch_clipboard_dir = self
             .captured_context

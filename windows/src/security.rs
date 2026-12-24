@@ -354,6 +354,32 @@ impl Drop for HandleGuard {
 }
 
 #[cfg(windows)]
+pub(crate) fn process_image_path(pid: u32) -> Option<String> {
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+    use windows_core::PWSTR;
+    if pid == 0 {
+        return None;
+    }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let _guard = HandleGuard(handle);
+    let mut buf = [0u16; 512];
+    let mut size = buf.len() as u32;
+    unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_FORMAT(0),
+            PWSTR(buf.as_mut_ptr()),
+            &mut size,
+        )
+    }
+    .ok()?;
+    String::from_utf16(&buf[..size as usize]).ok()
+}
+
+#[cfg(windows)]
 fn to_wide_null(raw: &OsStr) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     raw.encode_wide().chain(std::iter::once(0)).collect()

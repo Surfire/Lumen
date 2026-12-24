@@ -101,6 +101,13 @@ pub(crate) fn is_path_cloud_placeholder_or_disallowed(path: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
+    metadata_is_cloud_placeholder_or_disallowed(path, &meta)
+}
+
+pub(crate) fn metadata_is_cloud_placeholder_or_disallowed(
+    _path: &Path,
+    meta: &fs::Metadata,
+) -> bool {
     if meta.file_type().is_symlink() {
         return true;
     }
@@ -119,7 +126,7 @@ pub(crate) fn is_path_cloud_placeholder_or_disallowed(path: &Path) -> bool {
             return true;
         }
         if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            let Some((tag_attrs, tag)) = query_windows_attribute_tag(path) else {
+            let Some((tag_attrs, tag)) = query_windows_attribute_tag(_path) else {
                 return true;
             };
             if is_windows_placeholder_attrs(tag_attrs) || is_disallowed_reparse(tag_attrs, tag) {

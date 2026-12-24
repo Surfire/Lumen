@@ -14,16 +14,27 @@
     messages: [],
     toolRuns: [],
     workspaceDir: "",
+    workspacePicked: false,
     activeSkill: null,
     skills: [],
     memoryContent: "",
     memoryMaxBytes: 12288,
     runsById: new Map(),
     pendingStarts: [],
+    nextStartId: 1,
     thinkingLevel: "auto",
     providers: [],
     selectedProviderId: null,
     selectedModelOverride: null,
+    attachedFiles: [],
+    mentionSuggestions: [],
+    mentionQuery: "",
+    mentionSelectedIndex: 0,
+    mentionRequestId: 0,
+    mentionDebounceTimer: null,
+    renamingSessionId: null,
+    renameDraft: "",
+    dragDepth: 0,
     nextRpcId: 1,
     pendingRpcs: new Map(),
     get pendingApproval() {
@@ -53,11 +64,28 @@
 
   let lastAppliedLocale = "";
   let selectSessionSeq = 0;
-  let isComposerComposing = false;
+  const sessionDrafts = new Map();
+  let composerId = 1;
+  let composingInput = null;
+
+  function watchComposition(input) {
+    input.addEventListener("compositionstart", () => {
+      composingInput = input;
+      if (input === dom.composerInput) dismissMentionPopover();
+    });
+    input.addEventListener("compositionend", () => {
+      if (composingInput !== input) return;
+      composingInput = null;
+      if (input === dom.composerInput) scheduleMentionLookup();
+    });
+    input.addEventListener("blur", () => {
+      if (composingInput === input) composingInput = null;
+    });
+  }
 
   function isImeComposingEvent(e) {
     return (
-      isComposerComposing ||
+      composingInput === e.currentTarget ||
       Boolean(e && (e.isComposing || e.key === "Process" || e.keyCode === 229 || e.which === 229))
     );
   }
@@ -155,6 +183,46 @@
         r: "0.9",
         fill: "currentColor",
       });
+    } else if (kind === "pencil") {
+      add("path", {
+        d: "M11.3 2.3a1.4 1.4 0 0 1 2 2L5.6 12l-2.9.8.8-2.9 7.8-7.6Z",
+        fill: "none",
+        stroke: "currentColor",
+        "stroke-width": "1.25",
+        "stroke-linejoin": "round",
+      });
+    } else if (kind === "paperclip") {
+      add("path", {
+        d: "M11.4 5.2 6.6 10a1.5 1.5 0 0 0 2.1 2.1l5.1-5.1a3 3 0 0 0-4.2-4.2L4.2 8.2a4.3 4.3 0 0 0 6.1 6.1l4.4-4.4",
+        fill: "none",
+        stroke: "currentColor",
+        "stroke-width": "1.25",
+        "stroke-linecap": "round",
+        "stroke-linejoin": "round",
+      });
+    } else if (kind === "file") {
+      add("path", {
+        d: "M4 2.25h5.2l2.8 2.8v8.7H4V2.25Z",
+        fill: "none",
+        stroke: "currentColor",
+        "stroke-width": "1.25",
+        "stroke-linejoin": "round",
+      });
+      add("path", {
+        d: "M9 2.4v2.9h2.9",
+        fill: "none",
+        stroke: "currentColor",
+        "stroke-width": "1.25",
+        "stroke-linejoin": "round",
+      });
+    } else if (kind === "folder") {
+      add("path", {
+        d: "M1.75 3.5A1.25 1.25 0 0 1 3 2.25h3.1l1.15 1.15H13A1.25 1.25 0 0 1 14.25 4.65v7.6A1.25 1.25 0 0 1 13 13.5H3a1.25 1.25 0 0 1-1.25-1.25v-8.75Z",
+        fill: "none",
+        stroke: "currentColor",
+        "stroke-width": "1.25",
+        "stroke-linejoin": "round",
+      });
     }
     return svg;
   }
@@ -199,6 +267,12 @@
     btnDeny: document.getElementById("btn-deny"),
     btnAllowSession: document.getElementById("btn-allow-session"),
     btnAllow: document.getElementById("btn-allow"),
+    btnJumpBottom: document.getElementById("btn-jump-bottom"),
+    mentionPopover: document.getElementById("mention-popover"),
+    mentionList: document.getElementById("mention-list"),
+    btnDismissMention: document.getElementById("btn-dismiss-mention"),
+    composer: document.getElementById("composer"),
+    attachmentStrip: document.getElementById("attachment-strip"),
     composerInput: document.getElementById("composer-input"),
     providerSelect: document.getElementById("provider-select"),
     thinkingLevelSelect: document.getElementById("thinking-level-select"),
@@ -557,51 +631,11 @@
     return Boolean(getVisibleRun()) || isCurrentViewStarting();
   }
 
-  function consumePendingStart(sessionId) {
-    if (sessionId) {
-      const exactIdx = state.pendingStarts.findIndex((p) => p.sessionId === sessionId);
-      if (exactIdx >= 0) {
-        return state.pendingStarts.splice(exactIdx, 1)[0];
-      }
-    }
-    const draftIdx = state.pendingStarts.findIndex((p) => p.sessionId === null);
-    if (draftIdx >= 0) {
-      return state.pendingStarts.splice(draftIdx, 1)[0];
-    }
-    return null;
-  }
-
-  function consumePendingStartForPreRunError(sessionId) {
-    if (sessionId) {
-      const exactIdx = state.pendingStarts.findIndex((p) => p.sessionId === sessionId);
-      if (exactIdx >= 0) {
-        return state.pendingStarts.splice(exactIdx, 1)[0];
-      }
-      return null;
-    }
-    const draftIdx = state.pendingStarts.findIndex((p) => p.sessionId === null);
-    if (draftIdx >= 0) {
-      return state.pendingStarts.splice(draftIdx, 1)[0];
-    }
-    return null;
-  }
-
-  function clearPendingStartForError(sessionId) {
-    if (sessionId) {
-      const exactIdx = state.pendingStarts.findIndex((p) => p.sessionId === sessionId);
-      if (exactIdx >= 0) {
-        state.pendingStarts.splice(exactIdx, 1);
-        return;
-      }
-    }
-    const curIdx = findPendingStartIndexForCurrentView();
-    if (curIdx >= 0) {
-      state.pendingStarts.splice(curIdx, 1);
-      return;
-    }
-    if (state.pendingStarts.length > 0) {
-      state.pendingStarts.shift();
-    }
+  // Session IDs are only assigned once the worker starts. Concurrent starts
+  // may arrive in any order, including unrelated launcher-initiated runs.
+  function consumePendingStart(requestId) {
+    const idx = state.pendingStarts.findIndex((p) => p.requestId === requestId);
+    return idx < 0 ? null : state.pendingStarts.splice(idx, 1)[0];
   }
 
   async function refreshSessions() {
@@ -615,6 +649,40 @@
     } catch (_) {}
   }
 
+  // A background approval can switch conversations while a file drop is in flight.
+  // Keep unsent drafts only in memory, scoped to their own conversation.
+  function switchComposer(id, remember = true) {
+    const previous = state.activeSessionId;
+    const hasDraft =
+      dom.composerInput.value || state.attachedFiles.length || state.activeSkill || state.workspacePicked;
+    if (remember && previous && hasDraft) {
+      sessionDrafts.set(previous, {
+        prompt: dom.composerInput.value,
+        attachedFiles: state.attachedFiles,
+        workspaceDir: state.workspacePicked ? state.workspaceDir : null,
+        activeSkill: state.activeSkill,
+      });
+    }
+    const draft = sessionDrafts.get(id);
+    sessionDrafts.delete(id);
+    composerId++;
+    composingInput = null;
+    dismissMentionPopover();
+    state.activeSessionId = id;
+    dom.composerInput.value = draft?.prompt || "";
+    state.attachedFiles = draft?.attachedFiles || [];
+    state.workspaceDir = draft?.workspaceDir || "";
+    state.workspacePicked = Boolean(state.workspaceDir);
+    state.activeSkill = draft?.activeSkill || null;
+    updateWorkspaceLabel();
+    updateSkillPill();
+    renderSkills();
+    renderAttachmentStrip();
+    state.lastFailedTurn = null;
+    showError("");
+    showStatus(draft?.status);
+  }
+
   async function selectSession(id) {
     const reqSeq = ++selectSessionSeq;
     let res = null;
@@ -625,11 +693,11 @@
     }
     if (reqSeq !== selectSessionSeq) return;
     if (!res || !res.detail) return;
-    state.activeSessionId = res.detail.session.id;
+    if (state.activeSessionId !== res.detail.session.id) switchComposer(res.detail.session.id);
     state.messages = res.detail.messages || [];
     state.toolRuns = res.detail.tool_runs || [];
-    if (res.detail.session.workspace_dir) {
-      state.workspaceDir = res.detail.session.workspace_dir;
+    if (!state.workspacePicked) {
+      state.workspaceDir = res.detail.session.workspace_dir || "";
       updateWorkspaceLabel();
     }
     renderSessions();
@@ -658,7 +726,50 @@
     renderSkills();
   }
 
+  function startSessionRename(session) {
+    if (!session || !session.id) return;
+    state.renamingSessionId = session.id;
+    state.renameDraft = session.title || "";
+    renderSessions();
+    const input = dom.sessionList.querySelector(".session-rename-input");
+    if (input) {
+      input.focus();
+      if (typeof input.select === "function") input.select();
+    }
+  }
+
+  function cancelSessionRename() {
+    if (!state.renamingSessionId) return;
+    state.renamingSessionId = null;
+    state.renameDraft = "";
+    renderSessions();
+  }
+
+  async function commitSessionRename(sessionId) {
+    if (!sessionId || state.renamingSessionId !== sessionId) return;
+    const nextTitle = String(state.renameDraft || "").trim();
+    if (!nextTitle) {
+      cancelSessionRename();
+      return;
+    }
+    state.renamingSessionId = null;
+    state.renameDraft = "";
+    const target = state.sessions.find((x) => x.id === sessionId);
+    const prevTitle = target ? target.title : null;
+    if (target) target.title = nextTitle;
+    renderSessions();
+    try {
+      await callRpc({ op: "rename_session", session_id: sessionId, title: nextTitle });
+      await refreshSessions();
+    } catch (err) {
+      if (target && prevTitle !== null) target.title = prevTitle;
+      renderSessions();
+      showError(String(err));
+    }
+  }
+
   function renderSessions() {
+    if (state.renamingSessionId && composingInput?.classList.contains("session-rename-input")) return;
     dom.sessionList.textContent = "";
     if (!state.sessions.length) {
       const empty = document.createElement("p");
@@ -668,6 +779,49 @@
       return;
     }
     for (const s of state.sessions) {
+      if (state.renamingSessionId === s.id) {
+        const renameRow = document.createElement("div");
+        renameRow.className = "session-rename-row";
+        renameRow.dataset.sessionId = s.id;
+        renameRow.addEventListener("click", (e) => e.stopPropagation());
+
+        const input = document.createElement("input");
+        input.type = "text";
+        input.className = "session-rename-input";
+        input.value = state.renameDraft;
+        input.setAttribute("aria-label", tKey("agent.rename"));
+        input.addEventListener("input", () => {
+          state.renameDraft = input.value;
+        });
+        watchComposition(input);
+        input.addEventListener("keydown", (e) => {
+          if (isImeComposingEvent(e)) return;
+          if (e.key === "Enter") {
+            e.preventDefault();
+            e.stopPropagation();
+            if (!e.repeat) commitSessionRename(s.id);
+          } else if (e.key === "Escape") {
+            e.preventDefault();
+            e.stopPropagation();
+            cancelSessionRename();
+          }
+        });
+
+        const okBtn = document.createElement("button");
+        okBtn.type = "button";
+        okBtn.className = "session-rename-ok";
+        okBtn.textContent = tKey("agent.rename_confirm");
+        okBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          commitSessionRename(s.id);
+        });
+
+        renameRow.appendChild(input);
+        renameRow.appendChild(okBtn);
+        dom.sessionList.appendChild(renameRow);
+        continue;
+      }
+
       const sessionRun = getRunForSession(s.id);
       const hasApproval = Boolean(sessionRun && sessionRun.pendingApproval);
       const item = document.createElement("div");
@@ -688,6 +842,10 @@
       const titleText = document.createElement("span");
       titleText.textContent = s.title;
       name.appendChild(titleText);
+      name.addEventListener("dblclick", (e) => {
+        e.stopPropagation();
+        startSessionRename(s);
+      });
       top.appendChild(name);
 
       if (sessionRun) {
@@ -713,6 +871,17 @@
 
       const actions = document.createElement("div");
       actions.className = "session-item-actions";
+
+      const renameBtn = document.createElement("button");
+      renameBtn.className = "mini-btn session-rename-btn";
+      renameBtn.type = "button";
+      renameBtn.appendChild(createIconSvg("pencil", "ui-icon--sm"));
+      renameBtn.title = tKey("agent.rename");
+      renameBtn.setAttribute("aria-label", renameBtn.title);
+      renameBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        startSessionRename(s);
+      });
 
       const pinBtn = document.createElement("button");
       pinBtn.className = "mini-btn";
@@ -742,23 +911,16 @@
         }
         state.pendingStarts = state.pendingStarts.filter((p) => p.sessionId !== s.id);
         await callRpc({ op: "delete_session", session_id: s.id });
+        sessionDrafts.delete(s.id);
         if (state.activeSessionId === s.id) {
-          selectSessionSeq++;
-          state.activeSessionId = null;
-          state.draftToken++;
-          state.messages = [];
-          state.toolRuns = [];
-          cancelPendingLiveRender();
-          resetLiveNodes();
-          renderTimeline();
-          updateRunControls();
-          renderApproval();
+          startNewSession(false);
         } else {
           renderSessions();
         }
         refreshSessions();
       });
 
+      actions.appendChild(renameBtn);
       actions.appendChild(pinBtn);
       actions.appendChild(delBtn);
       top.appendChild(actions);
@@ -1467,6 +1629,266 @@
     return dom.timeline.scrollHeight - dom.timeline.scrollTop - dom.timeline.clientHeight < 96;
   }
 
+  function updateJumpToBottomButton() {
+    if (!dom.btnJumpBottom) return;
+    const hasContent = state.messages.length > 0 || Boolean(getVisibleRun());
+    const show = hasContent && !isNearTimelineBottom();
+    dom.btnJumpBottom.hidden = !show;
+  }
+
+  function jumpToTimelineBottom() {
+    if (typeof dom.timeline.scrollTo === "function") {
+      dom.timeline.scrollTo({ top: dom.timeline.scrollHeight, behavior: "smooth" });
+    } else {
+      dom.timeline.scrollTop = dom.timeline.scrollHeight;
+    }
+    if (dom.btnJumpBottom) {
+      dom.btnJumpBottom.hidden = true;
+    }
+  }
+
+  function basenameOfPath(rawPath) {
+    const cleaned = String(rawPath || "").replace(/[\\/]+$/, "");
+    const parts = cleaned.split(/[\\/]/);
+    return parts[parts.length - 1] || cleaned;
+  }
+
+  function attachFiles(paths) {
+    const keys = new Set(state.attachedFiles.map((p) => p.toLowerCase()));
+    const additions = [];
+    for (const raw of paths) {
+      const trimmed = raw.trim();
+      const key = trimmed.toLowerCase();
+      if (!trimmed || keys.has(key)) continue;
+      if (keys.size >= 32) {
+        showStatus(tKey("agent.attachment_limit"));
+        return false;
+      }
+      keys.add(key);
+      additions.push(trimmed);
+    }
+    if (additions.length) {
+      state.attachedFiles.push(...additions);
+      renderAttachmentStrip();
+    }
+    return true;
+  }
+
+  function removeAttachedFile(path) {
+    const before = state.attachedFiles.length;
+    state.attachedFiles = state.attachedFiles.filter((p) => p !== path);
+    if (state.attachedFiles.length !== before) {
+      renderAttachmentStrip();
+    }
+  }
+
+  function clearAttachedFiles() {
+    if (!state.attachedFiles.length) return;
+    state.attachedFiles = [];
+    renderAttachmentStrip();
+  }
+
+  function renderAttachmentStrip() {
+    if (!dom.attachmentStrip) return;
+    dom.attachmentStrip.textContent = "";
+    if (!state.attachedFiles.length) {
+      dom.attachmentStrip.hidden = true;
+      return;
+    }
+    for (const filePath of state.attachedFiles) {
+      const name = basenameOfPath(filePath);
+      const chip = document.createElement("div");
+      chip.className = "attachment-chip";
+      chip.dataset.path = filePath;
+      chip.title = filePath;
+
+      chip.appendChild(createIconSvg("paperclip", "ui-icon--sm attachment-chip-icon"));
+
+      const label = document.createElement("span");
+      label.className = "attachment-chip-name";
+      label.textContent = name;
+      chip.appendChild(label);
+
+      const removeBtn = document.createElement("button");
+      removeBtn.type = "button";
+      removeBtn.className = "attachment-chip-remove";
+      const removeLabel = tKey("agent.remove_attachment", { name });
+      removeBtn.title = removeLabel;
+      removeBtn.setAttribute("aria-label", removeLabel);
+      removeBtn.appendChild(createIconSvg("close", "ui-icon--sm"));
+      removeBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        removeAttachedFile(filePath);
+      });
+      chip.appendChild(removeBtn);
+
+      dom.attachmentStrip.appendChild(chip);
+    }
+    dom.attachmentStrip.hidden = false;
+  }
+
+  function extractActiveMention(text, cursorPos) {
+    const str = String(text || "");
+    const pos =
+      typeof cursorPos === "number" && cursorPos >= 0 && cursorPos <= str.length
+        ? cursorPos
+        : str.length;
+    const prefix = str.slice(0, pos);
+    if (!prefix || /\s$/.test(prefix)) return null;
+    let tokenStart = 0;
+    for (let i = prefix.length - 1; i >= 0; i--) {
+      if (/\s/.test(prefix[i])) {
+        tokenStart = i + 1;
+        break;
+      }
+    }
+    if (prefix[tokenStart] !== "@") return null;
+    const query = prefix.slice(tokenStart + 1);
+    if (!query || query.length > 64) return null;
+    return { start: tokenStart, end: pos, query };
+  }
+
+  function dismissMentionPopover() {
+    state.mentionRequestId++;
+    state.mentionQuery = "";
+    if (state.mentionDebounceTimer !== null) {
+      clearTimeout(state.mentionDebounceTimer);
+      state.mentionDebounceTimer = null;
+    }
+    state.mentionSuggestions = [];
+    state.mentionSelectedIndex = 0;
+    if (dom.mentionList) dom.mentionList.textContent = "";
+    if (dom.mentionPopover) dom.mentionPopover.hidden = true;
+  }
+
+  function renderMentionPopover() {
+    if (!dom.mentionPopover || !dom.mentionList) return;
+    dom.mentionList.textContent = "";
+    if (!state.mentionSuggestions.length) {
+      dom.mentionPopover.hidden = true;
+      return;
+    }
+    if (state.mentionSelectedIndex >= state.mentionSuggestions.length) {
+      state.mentionSelectedIndex = 0;
+    }
+    state.mentionSuggestions.forEach((hit, idx) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      const isDir = hit.kind === "directory";
+      btn.className =
+        "mention-item" +
+        (idx === state.mentionSelectedIndex ? " active" : "") +
+        (isDir ? " is-dir" : "");
+      btn.setAttribute("role", "option");
+      btn.setAttribute("aria-selected", idx === state.mentionSelectedIndex ? "true" : "false");
+      btn.dataset.path = hit.path;
+
+      btn.appendChild(createIconSvg(isDir ? "folder" : "file", "mention-icon"));
+
+      const meta = document.createElement("span");
+      meta.className = "mention-meta";
+
+      const nameEl = document.createElement("span");
+      nameEl.className = "mention-name";
+      nameEl.textContent = hit.name || basenameOfPath(hit.path);
+      meta.appendChild(nameEl);
+
+      if (hit.parent) {
+        const parentEl = document.createElement("span");
+        parentEl.className = "mention-parent";
+        parentEl.textContent = hit.parent;
+        parentEl.title = hit.path;
+        meta.appendChild(parentEl);
+      }
+
+      btn.appendChild(meta);
+      btn.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+      });
+      btn.addEventListener("click", () => {
+        applyMentionSelection(hit);
+      });
+      dom.mentionList.appendChild(btn);
+    });
+    dom.mentionPopover.hidden = false;
+    dom.mentionList.children[state.mentionSelectedIndex]?.scrollIntoView?.({ block: "nearest" });
+  }
+
+  function scheduleMentionLookup() {
+    dismissMentionPopover();
+    const token = extractActiveMention(dom.composerInput.value, dom.composerInput.selectionStart);
+    if (!token) return;
+    const query = token.query;
+    state.mentionDebounceTimer = setTimeout(() => {
+      state.mentionDebounceTimer = null;
+      const reqId = state.mentionRequestId;
+      postToHost({
+        type: "agent_search_files",
+        request_id: reqId,
+        query,
+        limit: 6,
+      });
+    }, 80);
+  }
+
+  function applyMentionSelection(hit) {
+    if (!hit || !hit.path) return;
+    const val = dom.composerInput.value;
+    const token = extractActiveMention(val, dom.composerInput.selectionStart);
+    if (!token || token.query !== state.mentionQuery || !state.mentionSuggestions.includes(hit)) {
+      dismissMentionPopover();
+      return;
+    }
+    if (!attachFiles([hit.path])) {
+      dismissMentionPopover();
+      return;
+    }
+    const displayName = hit.name || basenameOfPath(hit.path);
+    const replacement = "@" + displayName + " ";
+    dom.composerInput.value = val.slice(0, token.start) + replacement + val.slice(token.end);
+    const nextCursor = token.start + replacement.length;
+    if (typeof dom.composerInput.setSelectionRange === "function") {
+      dom.composerInput.setSelectionRange(nextCursor, nextCursor);
+    }
+    dismissMentionPopover();
+    dom.composerInput.focus();
+  }
+
+  function hasFileTransfer(e) {
+    const dt = e && e.dataTransfer;
+    if (!dt) return false;
+    if (dt.files && dt.files.length > 0) return true;
+    const types = dt.types;
+    if (!types) return false;
+    if (typeof types.includes === "function") return types.includes("Files");
+    if (typeof types.contains === "function") return types.contains("Files");
+    return Array.from(types).includes("Files");
+  }
+
+  function setDropTargetActive(active) {
+    if (dom.composer) {
+      dom.composer.classList.toggle("drop-targeted", Boolean(active));
+    }
+  }
+
+  function handleDroppedFilesEvent(e) {
+    const files = e.dataTransfer.files;
+    if (!files || !files.length) return;
+    if (files.length > 32) {
+      showStatus(tKey("agent.attachment_limit"));
+      return;
+    }
+    try {
+      // Paths come only from native ICoreWebView2File objects. No JS path fallback.
+      window.chrome.webview.postMessageWithAdditionalObjects(
+        { type: "agent_drop_files", draft_id: composerId },
+        Array.from(files)
+      );
+    } catch {
+      showStatus(tKey("agent.drop_invalid_rejected", { count: String(files.length) }));
+    }
+  }
+
   function cancelPendingLiveRender() {
     if (liveRenderRafId !== null) {
       cancelAnimationFrame(liveRenderRafId);
@@ -1583,6 +2005,7 @@
     if (shouldStick) {
       dom.timeline.scrollTop = dom.timeline.scrollHeight;
     }
+    updateJumpToBottomButton();
   }
 
   function renderFrozenTimeline() {
@@ -1646,6 +2069,7 @@
     renderFrozenTimeline();
     patchLiveLayer();
     dom.timeline.scrollTop = dom.timeline.scrollHeight;
+    updateJumpToBottomButton();
   }
 
   function buildAssistantBubble(text, streaming) {
@@ -1769,7 +2193,18 @@
     const options = opts || {};
     const text = (overrideText !== undefined ? overrideText : dom.composerInput.value).trim();
     if (!text || isCurrentViewBusy()) return;
-    if (overrideText === undefined) dom.composerInput.value = "";
+    if (overrideText === undefined) {
+      dom.composerInput.value = "";
+      composerId++;
+    }
+    dismissMentionPopover();
+    const targetAttachedFiles =
+      options.attachedFiles !== undefined
+        ? options.attachedFiles.slice()
+        : state.attachedFiles.slice();
+    if (options.attachedFiles === undefined) {
+      clearAttachedFiles();
+    }
     showError("");
     showStatus("");
     const targetSessionId =
@@ -1783,9 +2218,12 @@
       sessionId: targetSessionId,
       workspaceDir: targetWorkspaceDir,
       activeSkill: targetActiveSkill,
+      attachedFiles: targetAttachedFiles,
     };
     state.lastFailedTurn = null;
+    const requestId = state.nextStartId++;
     state.pendingStarts.push({
+      requestId,
       sessionId: targetSessionId,
       draftToken: targetSessionId === null ? state.draftToken : null,
       turnRequest,
@@ -1806,28 +2244,27 @@
     renderApproval();
     postToHost({
       type: "agent_start_run",
+      request_id: requestId,
       session_id: targetSessionId,
       prompt: text,
       workspace_dir: targetWorkspaceDir,
       active_skill: targetActiveSkill,
+      attached_files: targetAttachedFiles,
     });
   }
 
   function retryLastFailedTurn() {
     const failed = state.lastFailedTurn;
     if (!failed || isCurrentViewBusy()) return;
-    if (failed.workspaceDir) {
-      state.workspaceDir = failed.workspaceDir;
-      updateWorkspaceLabel();
-    }
     if (failed.sessionId && state.activeSessionId !== failed.sessionId) {
-      state.activeSessionId = failed.sessionId;
+      switchComposer(failed.sessionId);
     }
     sendPrompt(failed.prompt, {
       isRetry: true,
       sessionId: failed.sessionId,
       workspaceDir: failed.workspaceDir,
       activeSkill: failed.activeSkill,
+      attachedFiles: failed.attachedFiles || [],
     });
   }
 
@@ -1859,12 +2296,12 @@
     });
   }
 
-  function handleAgentEvent(ev) {
+  function handleAgentEvent(ev, requestId) {
     if (!ev || !ev.type) return;
     switch (ev.type) {
       case "run_started": {
         if (!ev.run_id) return;
-        const matchedPending = consumePendingStart(ev.session_id || null);
+        const matchedPending = consumePendingStart(requestId);
         const sessionId = ev.session_id || (matchedPending ? matchedPending.sessionId : null);
         const draftToken = matchedPending
           ? matchedPending.draftToken
@@ -1899,6 +2336,7 @@
           } else if (
             state.activeSessionId === null &&
             state.messages.length === 0 &&
+            !dom.composerInput.value && !state.attachedFiles.length &&
             !isCurrentViewStarting()
           ) {
             state.activeSessionId = sessionId;
@@ -1920,7 +2358,7 @@
         const run = existing || createLiveRunState(ev.run_id, ev.session_id || null, null);
         if (ev.session_id) run.sessionId = ev.session_id;
         state.runsById.set(ev.run_id, run);
-        state.activeSessionId = ev.session_id || state.activeSessionId;
+        if (ev.session_id && ev.session_id !== state.activeSessionId) switchComposer(ev.session_id);
         cancelPendingLiveRender();
         resetLiveNodes();
         updateRunControls();
@@ -2094,50 +2532,47 @@
       }
       case "error": {
         const runId = ev.run_id ? String(ev.run_id).trim() : "";
-        if (!runId) {
-          const evSessionId = ev.session_id || null;
-          const pendingCopy = state.pendingStarts.find((p) =>
-            evSessionId ? p.sessionId === evSessionId : p.sessionId === state.activeSessionId
-          );
-          const retryTurn = pendingCopy && pendingCopy.turnRequest
-            ? {
-                ...pendingCopy.turnRequest,
-                sessionId: evSessionId || pendingCopy.turnRequest.sessionId,
-              }
-            : null;
-          clearPendingStartForError(evSessionId);
-          updateRunControls();
-          renderApproval();
-          state.lastFailedTurn = retryTurn;
-          showError(ev, { hasRetryTurn: Boolean(retryTurn) });
-          renderSessions();
-          break;
-        }
         const failed = state.runsById.get(runId);
         if (!failed) {
-          const evSessionId = ev.session_id || null;
-          const matchedPending = consumePendingStartForPreRunError(evSessionId);
-          const isVisiblePending = Boolean(
-            matchedPending &&
-              (matchedPending.sessionId !== null
-                ? matchedPending.sessionId === state.activeSessionId
-                : state.activeSessionId === null && matchedPending.draftToken === state.draftToken)
-          );
-          const isVisibleSession = Boolean(evSessionId && evSessionId === state.activeSessionId);
-          if (matchedPending || isVisibleSession) {
+          const pending = consumePendingStart(requestId);
+          if (pending) {
             updateRunControls();
             renderSessions();
-          }
-          if (isVisiblePending || isVisibleSession) {
-            const retryTurn = matchedPending && matchedPending.turnRequest
-              ? {
-                  ...matchedPending.turnRequest,
-                  sessionId: evSessionId || matchedPending.turnRequest.sessionId,
+            if (!isRunVisible(pending)) {
+              if (pending.sessionId && ev.code === "attachment_unavailable") {
+                const draft = sessionDrafts.get(pending.sessionId);
+                if (!draft?.prompt && !draft?.attachedFiles.length) {
+                  sessionDrafts.set(pending.sessionId, {
+                    ...draft,
+                    prompt: pending.turnRequest.prompt,
+                    attachedFiles: pending.turnRequest.attachedFiles,
+                    status: ev.message,
+                  });
                 }
-              : null;
-            state.lastFailedTurn = retryTurn;
-            showError(ev, { hasRetryTurn: Boolean(retryTurn) });
+              }
+              break;
+            }
+          } else if (requestId != null || (runId && ev.session_id !== state.activeSessionId)) {
+            break;
           }
+          const turn = pending?.turnRequest;
+          if (turn && ev.code === "attachment_unavailable") {
+            const last = state.messages[state.messages.length - 1];
+            if (last && last.id < 0 && last.role === "user" && last.content === turn.prompt) {
+              state.messages.pop();
+              renderTimeline();
+            }
+            if (!dom.composerInput.value && !state.attachedFiles.length) {
+              dom.composerInput.value = turn.prompt;
+              attachFiles(turn.attachedFiles);
+            }
+            showStatus(ev.message);
+            break;
+          }
+          state.lastFailedTurn = turn
+            ? { ...turn, sessionId: ev.session_id || turn.sessionId }
+            : null;
+          showError(ev, { hasRetryTurn: Boolean(turn) });
           break;
         }
         const wasVisible = isRunVisible(failed);
@@ -2172,15 +2607,20 @@
   function handleHostMessage(msg) {
     if (!msg || !msg.type) return;
     switch (msg.type) {
-      case "agent_init_state":
+      case "agent_init_state": {
         state.darkMode = Boolean(msg.dark_mode);
         state.backdropActive = Boolean(msg.backdrop_active);
         document.documentElement.classList.toggle("dark", state.darkMode);
         document.documentElement.classList.toggle("theme-light", !state.darkMode);
         document.documentElement.classList.toggle("backdrop-active", state.backdropActive);
         document.body.classList.toggle("dark", state.darkMode);
-        if (msg.workspace_dir && !state.workspaceDir) {
-          state.workspaceDir = msg.workspace_dir;
+        // Ask AI always opens a separate draft. A warm WebView may already
+        // contain an unrelated conversation, workspace and pending drop.
+        const files = Array.isArray(msg.attached_files) ? msg.attached_files : [];
+        const handoff = Boolean(msg.draft_prompt || files.length);
+        if (handoff) startNewSession();
+        if (handoff || (!state.activeSessionId && msg.workspace_dir && !state.workspaceDir)) {
+          state.workspaceDir = msg.workspace_dir || "";
           updateWorkspaceLabel();
         }
         if (msg.approval_policy && dom.approvalPolicySelect) {
@@ -2219,10 +2659,9 @@
         refreshSessions();
         refreshMemory();
         refreshSkills();
-        if (msg.select_session_id) {
-          selectSession(msg.select_session_id);
-        }
-        if (msg.draft_prompt && dom.composerInput && !dom.composerInput.value.trim()) {
+        if (files.length) attachFiles(files);
+        if (!handoff && msg.select_session_id) selectSession(msg.select_session_id);
+        if (msg.draft_prompt) {
           dom.composerInput.value = msg.draft_prompt;
           dom.composerInput.focus();
           if (typeof dom.composerInput.setSelectionRange === "function") {
@@ -2231,6 +2670,55 @@
           }
         }
         break;
+      }
+      case "agent_search_files_result": {
+        if (msg.request_id !== state.mentionRequestId) break;
+        const active = extractActiveMention(
+          dom.composerInput.value,
+          dom.composerInput.selectionStart
+        );
+        if (!active || active.query !== msg.query) {
+          dismissMentionPopover();
+          break;
+        }
+        state.mentionQuery = msg.query;
+        state.mentionSuggestions = Array.isArray(msg.hits) ? msg.hits.slice(0, 6) : [];
+        state.mentionSelectedIndex = 0;
+        renderMentionPopover();
+        break;
+      }
+      case "agent_dropped_files": {
+        if (msg.draft_id !== composerId) break;
+        const accepted = Array.isArray(msg.accepted) ? msg.accepted : [];
+        const rejected = Array.isArray(msg.rejected) ? msg.rejected : [];
+        const before = state.attachedFiles.length;
+        if (!attachFiles(accepted)) break;
+        const added = state.attachedFiles.length - before;
+        if (!accepted.length && !rejected.length) {
+          showStatus(tKey("agent.drop_unavailable"));
+        } else if (rejected.length) {
+          const hasCloud = rejected.some((r) => r && r.reason === "cloud_placeholder");
+          let notice = "";
+          if (added > 0) {
+            notice = tKey("agent.drop_mixed_rejected", {
+              accepted: String(added),
+              rejected: String(rejected.length),
+            });
+          } else if (hasCloud) {
+            notice = tKey("agent.drop_cloud_rejected", {
+              count: String(rejected.length),
+            });
+          } else {
+            notice = tKey("agent.drop_invalid_rejected", {
+              count: String(rejected.length),
+            });
+          }
+          showStatus(notice);
+        } else {
+          showStatus("");
+        }
+        break;
+      }
       case "agent_rpc_reply": {
         const entry = state.pendingRpcs.get(msg.request_id);
         if (entry) {
@@ -2242,12 +2730,13 @@
       }
       case "agent_event":
         try {
-          handleAgentEvent(JSON.parse(msg.event_json));
+          handleAgentEvent(JSON.parse(msg.event_json), msg.request_id);
         } catch (_) {}
         break;
       case "picked_folder":
         if (msg.target === "agent_workspace" && msg.path) {
           state.workspaceDir = msg.path;
+          state.workspacePicked = true;
           updateWorkspaceLabel();
         }
         break;
@@ -2270,22 +2759,20 @@
   dom.btnToggleSidebar.addEventListener("click", () => {
     dom.sidebar.hidden = !dom.sidebar.hidden;
   });
-  dom.btnNewSession.addEventListener("click", () => {
+  function startNewSession(remember = true) {
     selectSessionSeq++;
-    state.activeSessionId = null;
+    switchComposer(null, remember);
     state.draftToken++;
     state.messages = [];
     state.toolRuns = [];
     cancelPendingLiveRender();
     resetLiveNodes();
-    state.lastFailedTurn = null;
-    showError("");
-    showStatus("");
     renderSessions();
     renderTimeline();
     updateRunControls();
     renderApproval();
-  });
+  }
+  dom.btnNewSession.addEventListener("click", () => startNewSession());
   dom.sessionSearch.addEventListener("input", () => refreshSessions());
   dom.memoryEditor.addEventListener("input", updateMemoryBytes);
   dom.btnSaveMemory.addEventListener("click", async () => {
@@ -2363,23 +2850,93 @@
       postToHost({ type: "agent_cancel", run_id: visibleRun.runId });
     }
   });
-  dom.composerInput.addEventListener("compositionstart", () => {
-    isComposerComposing = true;
-  });
-  dom.composerInput.addEventListener("compositionend", () => {
-    isComposerComposing = false;
-  });
-  dom.composerInput.addEventListener("blur", () => {
-    isComposerComposing = false;
+  watchComposition(dom.composerInput);
+  dom.composerInput.addEventListener("input", (e) => {
+    if (!isImeComposingEvent(e)) scheduleMentionLookup();
   });
   dom.composerInput.addEventListener("keydown", (e) => {
-    if (isImeComposingEvent(e)) {
+    if (isImeComposingEvent(e)) return;
+    if (e.key === "Enter" && e.repeat && !e.shiftKey) {
+      e.preventDefault();
       return;
+    }
+    if (dom.mentionPopover && !dom.mentionPopover.hidden && state.mentionSuggestions.length > 0) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        state.mentionSelectedIndex =
+          (state.mentionSelectedIndex + 1) % state.mentionSuggestions.length;
+        renderMentionPopover();
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        state.mentionSelectedIndex =
+          (state.mentionSelectedIndex - 1 + state.mentionSuggestions.length) %
+          state.mentionSuggestions.length;
+        renderMentionPopover();
+        return;
+      }
+      if ((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") {
+        e.preventDefault();
+        const picked =
+          state.mentionSuggestions[state.mentionSelectedIndex] || state.mentionSuggestions[0];
+        applyMentionSelection(picked);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        dismissMentionPopover();
+        return;
+      }
     }
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       sendPrompt();
     }
+  });
+
+  if (dom.btnDismissMention) {
+    dom.btnDismissMention.addEventListener("click", () => {
+      dismissMentionPopover();
+      dom.composerInput.focus();
+    });
+  }
+  if (dom.timeline) {
+    dom.timeline.addEventListener("scroll", () => {
+      updateJumpToBottomButton();
+    });
+  }
+  if (dom.btnJumpBottom) {
+    dom.btnJumpBottom.addEventListener("click", () => {
+      jumpToTimelineBottom();
+    });
+  }
+
+  document.body.addEventListener("dragenter", (e) => {
+    if (!hasFileTransfer(e)) return;
+    e.preventDefault();
+    state.dragDepth++;
+    setDropTargetActive(true);
+  });
+  document.body.addEventListener("dragover", (e) => {
+    if (!hasFileTransfer(e)) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+    setDropTargetActive(true);
+  });
+  document.body.addEventListener("dragleave", (e) => {
+    if (!hasFileTransfer(e)) return;
+    state.dragDepth = Math.max(0, state.dragDepth - 1);
+    if (state.dragDepth === 0) {
+      setDropTargetActive(false);
+    }
+  });
+  document.body.addEventListener("drop", (e) => {
+    state.dragDepth = 0;
+    setDropTargetActive(false);
+    if (!hasFileTransfer(e)) return;
+    e.preventDefault();
+    handleDroppedFilesEvent(e);
   });
 
   dom.btnAllow.addEventListener("click", () => submitApprovalDecision("allow_once"));
@@ -2421,6 +2978,17 @@
       sendPrompt,
       getVisibleRun,
       getRunForSession,
+      extractActiveMention,
+      attachFiles,
+      removeAttachedFile,
+      clearAttachedFiles,
+      updateJumpToBottomButton,
+      jumpToTimelineBottom,
+      startSessionRename,
+      commitSessionRename,
+      cancelSessionRename,
+      applyMentionSelection,
+      dismissMentionPopover,
       runsById: state.runsById,
       state,
       dom,

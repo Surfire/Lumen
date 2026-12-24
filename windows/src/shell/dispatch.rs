@@ -1313,11 +1313,13 @@ impl HostCore {
                 let mut seen = HashSet::new();
                 for raw in paths {
                     let trimmed = raw.trim();
-                    if trimmed.is_empty() || deduped.len() >= 32 {
-                        continue;
-                    }
-                    let key = trimmed.to_ascii_lowercase();
-                    if seen.insert(key) {
+                    if !trimmed.is_empty() && seen.insert(trimmed.to_ascii_lowercase()) {
+                        if deduped.len() >= crate::drag_drop::MAX_AGENT_FILES {
+                            return vec![toast_error(crate::i18n::t(
+                                self.locale(),
+                                "agent.attachment_limit",
+                            ))];
+                        }
                         deduped.push(trimmed.to_string());
                     }
                 }
@@ -1331,6 +1333,16 @@ impl HostCore {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
+                if clean_prompt.is_some() {
+                    let Some(verified) = crate::drag_drop::validate_agent_turn_files(deduped)
+                    else {
+                        return vec![toast_error(crate::i18n::t(
+                            self.locale(),
+                            "agent.attachment_unavailable",
+                        ))];
+                    };
+                    deduped = verified;
+                }
                 let draft = if clean_prompt.is_none() {
                     let refs = deduped
                         .iter()
@@ -1339,7 +1351,7 @@ impl HostCore {
                                 .rsplit(['\\', '/'])
                                 .find(|seg| !seg.is_empty())
                                 .unwrap_or(p.as_str());
-                            format!("@{name} ({p})")
+                            format!("@{name}")
                         })
                         .collect::<Vec<_>>()
                         .join("\n");
@@ -1348,6 +1360,11 @@ impl HostCore {
                     None
                 };
                 self.pending_agent_draft_prompt = draft.clone();
+                self.pending_agent_attached_files = if clean_prompt.is_none() {
+                    deduped.clone()
+                } else {
+                    Vec::new()
+                };
                 self.dismiss_transient_state();
                 vec![
                     HostEffect::HidePanel,
@@ -1450,11 +1467,7 @@ impl HostCore {
                 ]
             }
             UiToHost::AgentWindowReady => {
-                let select_session_id = self.pending_agent_session_id.take();
-                let draft_prompt = self.pending_agent_draft_prompt.take();
-                vec![HostEffect::SendToAgent(
-                    self.build_agent_init_state(select_session_id, draft_prompt),
-                )]
+                vec![HostEffect::SendToAgent(self.take_agent_init_state())]
             }
             UiToHost::AgentRpc {
                 request_id,
@@ -1479,16 +1492,65 @@ impl HostCore {
                 })],
             },
             UiToHost::AgentStartRun {
+                request_id,
                 session_id,
                 prompt,
                 workspace_dir,
                 active_skill,
-            } => vec![HostEffect::StartAgentWorkspaceRun {
-                session_id,
-                prompt,
-                workspace_dir,
-                active_skill,
-            }],
+                attached_files,
+            } => {
+                let Some(attached_files) =
+                    crate::drag_drop::validate_agent_turn_files(attached_files)
+                else {
+                    let event_json = serde_json::json!({
+                        "type": "error",
+                        "run_id": "",
+                        "session_id": session_id,
+                        "code": "attachment_unavailable",
+                        "message": crate::i18n::t(self.locale(), "agent.attachment_unavailable"),
+                    })
+                    .to_string();
+                    return vec![HostEffect::SendToAgent(HostToUi::AgentEvent {
+                        request_id: Some(request_id),
+                        event_json,
+                    })];
+                };
+                vec![HostEffect::StartAgentWorkspaceRun {
+                    request_id,
+                    session_id,
+                    prompt,
+                    workspace_dir,
+                    active_skill,
+                    attached_files,
+                }]
+            }
+            UiToHost::AgentSearchFiles {
+                request_id,
+                query,
+                limit,
+            } => {
+                let query = query.trim();
+                if query.is_empty() || query.chars().take(65).count() > 64 {
+                    return vec![HostEffect::SendToAgent(HostToUi::AgentSearchFilesResult {
+                        request_id,
+                        query: String::new(),
+                        hits: Vec::new(),
+                    })];
+                }
+                vec![HostEffect::SearchAgentFiles(AgentFileSearch {
+                    request_id,
+                    query: query.to_owned(),
+                    limit: limit.unwrap_or(6).clamp(1, 6),
+                })]
+            }
+            UiToHost::AgentDropFiles { draft_id, paths } => {
+                let (accepted, rejected) = crate::drag_drop::validate_agent_dropped_files(&paths);
+                vec![HostEffect::SendToAgent(HostToUi::AgentDroppedFiles {
+                    draft_id,
+                    accepted,
+                    rejected,
+                })]
+            }
             UiToHost::AgentApprove {
                 run_id,
                 approval_id,
@@ -1551,11 +1613,10 @@ impl HostCore {
         }
     }
 
-    pub(crate) fn build_agent_init_state(
-        &self,
-        select_session_id: Option<String>,
-        draft_prompt: Option<String>,
-    ) -> HostToUi {
+    pub(super) fn take_agent_init_state(&mut self) -> HostToUi {
+        let select_session_id = self.pending_agent_session_id.take();
+        let draft_prompt = self.pending_agent_draft_prompt.take();
+        let attached_files = std::mem::take(&mut self.pending_agent_attached_files);
         let ws = self
             .scope_stack
             .last()
@@ -1601,6 +1662,7 @@ impl HostCore {
             select_session_id,
             backdrop_active: self.agent_backdrop_active,
             draft_prompt,
+            attached_files,
         }
     }
 
@@ -3031,4 +3093,71 @@ impl HostCore {
             }
         }
     }
+}
+
+impl AgentFileSearch {
+    pub fn run(self, engine: &EngineHandle) -> HostToUi {
+        let home = lumen::agent::policy::user_home_dir();
+        let hits = engine
+            .search(&self.query, lumen::Mode::Name, self.limit)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|hit| {
+                hit.availability != "placeholder"
+                    && !lumen::agent::policy::is_blocked_agent_path(Path::new(&hit.path))
+            })
+            .take(self.limit)
+            .map(|hit| {
+                let path = Path::new(&hit.path);
+                let name = if hit.name.is_empty() {
+                    path.file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned()
+                } else {
+                    hit.name
+                };
+                let parent = abbreviate_home_prefix(
+                    path.parent().and_then(Path::to_str).unwrap_or_default(),
+                    home.as_deref().and_then(Path::to_str),
+                );
+                crate::protocol::AgentIndexedFileHit {
+                    path: hit.path,
+                    name,
+                    parent,
+                    kind: hit.kind,
+                }
+            })
+            .collect();
+        HostToUi::AgentSearchFilesResult {
+            request_id: self.request_id,
+            query: self.query,
+            hits,
+        }
+    }
+}
+
+fn abbreviate_home_prefix(parent: &str, home_prefix: Option<&str>) -> String {
+    if let Some(home) = home_prefix {
+        let home = home.trim_end_matches(['\\', '/']).replace('\\', "/");
+        let normalized = parent.replace('\\', "/");
+        if !home.is_empty()
+            && let Some((prefix, rest)) = normalized.split_at_checked(home.len())
+            && prefix.eq_ignore_ascii_case(&home)
+            && (rest.is_empty() || rest.starts_with('/'))
+        {
+            return format!("~{rest}");
+        }
+    }
+    parent.to_string()
+}
+
+#[test]
+fn agent_display_paths_preserve_multibyte_names_across_home_boundaries() {
+    let other = r"C:\Users\中文\Docs";
+    assert_eq!(abbreviate_home_prefix(other, Some(r"C:\Users\a")), other);
+    assert_eq!(
+        abbreviate_home_prefix(other, Some(r"c:\users\中文")),
+        "~/Docs"
+    );
 }

@@ -260,7 +260,7 @@ function createFakeNode(tagName, id = "") {
   return node;
 }
 
-function createAgentHarness() {
+function createAgentHarness(skills = []) {
   const byId = new Map();
   const postedMessages = [];
   const webviewListeners = [];
@@ -285,7 +285,15 @@ function createAgentHarness() {
       if (!byId.has(id)) {
         const tag = id.includes("input") || id.includes("search") ? "INPUT" : "DIV";
         const el = createFakeNode(tag, id);
-        if (id === "btn-stop" || id === "approval-card" || id === "error-banner" || id === "status-banner") {
+        if (
+          id === "btn-stop" ||
+          id === "approval-card" ||
+          id === "error-banner" ||
+          id === "status-banner" ||
+          id === "btn-jump-bottom" ||
+          id === "mention-popover" ||
+          id === "attachment-strip"
+        ) {
           el.hidden = true;
         }
         body.appendChild(el);
@@ -356,10 +364,18 @@ function createAgentHarness() {
     } else if (req.op === "delete_session") {
       sessionStore.delete(req.session_id);
       result = { deleted: true };
+    } else if (req.op === "rename_session") {
+      const entry = sessionStore.get(req.session_id);
+      if (entry) {
+        entry.session.title = req.title;
+        result = { updated: true };
+      } else {
+        result = { updated: false };
+      }
     } else if (req.op === "get_memory") {
       result = { content: "", max_bytes: 12288 };
     } else if (req.op === "list_skills") {
-      result = { skills: [] };
+      result = { skills };
     }
     queueMicrotask(() => {
       dispatchHost({
@@ -422,6 +438,9 @@ function createAgentHarness() {
             handleRpcMessage(msg);
           }
         },
+        postMessageWithAdditionalObjects(msg, additionalObjects) {
+          postedMessages.push(Object.assign({}, msg, { _additionalObjects: additionalObjects }));
+        },
         addEventListener(type, fn) {
           if (type === "message") webviewListeners.push(fn);
         },
@@ -444,10 +463,11 @@ function createAgentHarness() {
 
   const agent = sandbox.window.__LUMEN_TEST__.agent;
 
-  function emitAgentEvent(ev) {
+  function emitAgentEvent(ev, requestId = null) {
     dispatchHost({
       type: "agent_event",
       event_json: JSON.stringify(ev),
+      request_id: requestId,
     });
   }
 
@@ -511,7 +531,7 @@ test("parallel runs: start run 1 -> New Session -> start run 2 concurrently with
 
   // Host starts run-1 on sess-1.
   upsertSession("sess-1", "Project A", [{ id: 1, role: "user", content: "Inspect project A" }]);
-  emitAgentEvent({ type: "run_started", run_id: "run-1", session_id: "sess-1", mode: "workspace_agent" });
+  emitAgentEvent({ type: "run_started", run_id: "run-1", session_id: "sess-1", mode: "workspace_agent" }, 1);
   await flushMicrotasks();
 
   assert.equal(state.activeSessionId, "sess-1");
@@ -542,7 +562,7 @@ test("parallel runs: start run 1 -> New Session -> start run 2 concurrently with
   assert.equal(startsAfterSecond[1].session_id, null);
 
   upsertSession("sess-2", "Docs B", [{ id: 2, role: "user", content: "Summarize docs B" }]);
-  emitAgentEvent({ type: "run_started", run_id: "run-2", session_id: "sess-2", mode: "workspace_agent" });
+  emitAgentEvent({ type: "run_started", run_id: "run-2", session_id: "sess-2", mode: "workspace_agent" }, 2);
   await flushMicrotasks();
 
   assert.equal(state.activeSessionId, "sess-2");
@@ -571,13 +591,13 @@ test("switching to New Session before run_started arrives does not hijack the ne
   upsertSession("sess-2", "Early task 2", [{ id: 2, role: "user", content: "Early task 2" }]);
 
   // run_started for draft 1 arrives while user is on draft 2 -> must NOT hijack activeSessionId.
-  emitAgentEvent({ type: "run_started", run_id: "run-1", session_id: "sess-1", mode: "workspace_agent" });
+  emitAgentEvent({ type: "run_started", run_id: "run-1", session_id: "sess-1", mode: "workspace_agent" }, 1);
   await flushMicrotasks();
   assert.equal(state.activeSessionId, null);
   assert.equal(runsById.get("run-1").sessionId, "sess-1");
 
   // run_started for draft 2 arrives -> binds activeSessionId to sess-2.
-  emitAgentEvent({ type: "run_started", run_id: "run-2", session_id: "sess-2", mode: "workspace_agent" });
+  emitAgentEvent({ type: "run_started", run_id: "run-2", session_id: "sess-2", mode: "workspace_agent" }, 2);
   await flushMicrotasks();
   assert.equal(state.activeSessionId, "sess-2");
   assert.equal(runsById.size, 2);
@@ -594,13 +614,13 @@ test("interleaved text/thinking/tool deltas have zero cross-session bleed and su
   // Start run-1 on sess-1, then switch to New Session and start run-2 on sess-2.
   dom.composerInput.value = "Alpha task";
   dom.btnSend.click();
-  emitAgentEvent({ type: "run_started", run_id: "run-1", session_id: "sess-1", mode: "workspace_agent" });
+  emitAgentEvent({ type: "run_started", run_id: "run-1", session_id: "sess-1", mode: "workspace_agent" }, 1);
   await flushMicrotasks();
 
   dom.btnNewSession.click();
   dom.composerInput.value = "Beta task";
   dom.btnSend.click();
-  emitAgentEvent({ type: "run_started", run_id: "run-2", session_id: "sess-2", mode: "workspace_agent" });
+  emitAgentEvent({ type: "run_started", run_id: "run-2", session_id: "sess-2", mode: "workspace_agent" }, 2);
   await flushMicrotasks();
 
   // Interleave events across run-1 (background) and run-2 (visible).
@@ -703,13 +723,13 @@ test("cancelling run 2 does not affect run 1", async () => {
 
   dom.composerInput.value = "One";
   dom.btnSend.click();
-  emitAgentEvent({ type: "run_started", run_id: "run-1", session_id: "sess-1", mode: "workspace_agent" });
+  emitAgentEvent({ type: "run_started", run_id: "run-1", session_id: "sess-1", mode: "workspace_agent" }, 1);
   await flushMicrotasks();
 
   dom.btnNewSession.click();
   dom.composerInput.value = "Two";
   dom.btnSend.click();
-  emitAgentEvent({ type: "run_started", run_id: "run-2", session_id: "sess-2", mode: "workspace_agent" });
+  emitAgentEvent({ type: "run_started", run_id: "run-2", session_id: "sess-2", mode: "workspace_agent" }, 2);
   await flushMicrotasks();
 
   postedMessages.length = 0;
@@ -757,13 +777,13 @@ test("background approval_required surfaces prompt and amber badge without losin
 
   dom.composerInput.value = "Run shell";
   dom.btnSend.click();
-  emitAgentEvent({ type: "run_started", run_id: "run-1", session_id: "sess-1", mode: "workspace_agent" });
+  emitAgentEvent({ type: "run_started", run_id: "run-1", session_id: "sess-1", mode: "workspace_agent" }, 1);
   await flushMicrotasks();
 
   dom.btnNewSession.click();
   dom.composerInput.value = "Write summary";
   dom.btnSend.click();
-  emitAgentEvent({ type: "run_started", run_id: "run-2", session_id: "sess-2", mode: "workspace_agent" });
+  emitAgentEvent({ type: "run_started", run_id: "run-2", session_id: "sess-2", mode: "workspace_agent" }, 2);
   await flushMicrotasks();
   emitAgentEvent({ type: "text_delta", run_id: "run-2", session_id: "sess-2", delta: "Sibling still streaming" });
 
@@ -828,7 +848,7 @@ test("empty-run_id error clears pending-start guard and shows error without clob
   upsertSession("sess-1", "Healthy Run", [{ id: 1, role: "user", content: "Keep going" }]);
   dom.composerInput.value = "Keep going";
   dom.btnSend.click();
-  emitAgentEvent({ type: "run_started", run_id: "run-1", session_id: "sess-1", mode: "workspace_agent" });
+  emitAgentEvent({ type: "run_started", run_id: "run-1", session_id: "sess-1", mode: "workspace_agent" }, 1);
   emitAgentEvent({ type: "text_delta", run_id: "run-1", session_id: "sess-1", delta: "Healthy output" });
   await flushMicrotasks();
 
@@ -843,7 +863,7 @@ test("empty-run_id error clears pending-start guard and shows error without clob
     run_id: "",
     code: "start_failed",
     message: "Provider unavailable",
-  });
+  }, 2);
   await flushMicrotasks();
 
   // Error banner is shown with plain-language headline and raw detail in collapsed Details,
@@ -869,13 +889,13 @@ test("deleting a session with an active run cancels that run and removes it with
 
   dom.composerInput.value = "Task 1";
   dom.btnSend.click();
-  emitAgentEvent({ type: "run_started", run_id: "run-1", session_id: "sess-1", mode: "workspace_agent" });
+  emitAgentEvent({ type: "run_started", run_id: "run-1", session_id: "sess-1", mode: "workspace_agent" }, 1);
   await flushMicrotasks();
 
   dom.btnNewSession.click();
   dom.composerInput.value = "Task 2";
   dom.btnSend.click();
-  emitAgentEvent({ type: "run_started", run_id: "run-2", session_id: "sess-2", mode: "workspace_agent" });
+  emitAgentEvent({ type: "run_started", run_id: "run-2", session_id: "sess-2", mode: "workspace_agent" }, 2);
   await flushMicrotasks();
 
   postedMessages.length = 0;
@@ -907,7 +927,7 @@ test("pre-run_started error with non-empty run_id clears pendingStarts for draft
   // Start healthy run-1 on sess-1.
   dom.composerInput.value = "Task 1";
   dom.btnSend.click();
-  emitAgentEvent({ type: "run_started", run_id: "run-1", session_id: "sess-1", mode: "workspace_agent" });
+  emitAgentEvent({ type: "run_started", run_id: "run-1", session_id: "sess-1", mode: "workspace_agent" }, 1);
   await flushMicrotasks();
 
   // Case 1: New draft fails before run_started with non-empty run_id and session_id: null.
@@ -922,7 +942,7 @@ test("pre-run_started error with non-empty run_id clears pendingStarts for draft
     run_id: "run-draft-fail",
     code: "create_session_failed",
     message: "Failed to create session",
-  });
+  }, 2);
   await flushMicrotasks();
 
   assert.equal(state.pendingStarts.length, 0);
@@ -949,7 +969,7 @@ test("pre-run_started error with non-empty run_id clears pendingStarts for draft
     session_id: "sess-2",
     code: "claim_session_failed",
     message: "Session already locked",
-  });
+  }, 3);
   await flushMicrotasks();
 
   // Background pendingStart cleared without hijacking sess-1's banner or Stop button.
@@ -1051,6 +1071,214 @@ test("IME composition guards Enter key in Agent composer so pinyin confirm never
   assert.equal(countRuns(), 1);
 });
 
+test("@ mention autocomplete debounces lookup, navigates with keyboard, attaches file, and inserts @filename", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const h = createAgentHarness();
+  const { agent, postedMessages } = h;
+  const { dom, state } = agent;
+  postedMessages.length = 0;
+
+  dom.composerInput.value = "Compare @rel";
+  dom.composerInput.selectionStart = dom.composerInput.value.length;
+  dom.composerInput.dispatchEvent({ type: "input" });
+
+  // Debounced at 80ms: should not fire synchronously
+  assert.equal(
+    postedMessages.filter((m) => m && m.type === "agent_search_files").length,
+    0
+  );
+
+  t.mock.timers.tick(80);
+  const searchMsgs = postedMessages.filter((m) => m && m.type === "agent_search_files");
+  assert.equal(searchMsgs.length, 1);
+  assert.equal(searchMsgs[0].query, "rel");
+  assert.equal(searchMsgs[0].limit, 6);
+
+  // Return 7 hits from host -> UI must cap rendered list at 6
+  const hits = Array.from({ length: 7 }, (_, i) => ({
+    path: `C:\\Users\\dev\\Documents\\release-${i}.md`,
+    name: `release-${i}.md`,
+    parent: "~/Documents",
+    kind: "file",
+  }));
+  agent.handleHostMessage({
+    type: "agent_search_files_result",
+    request_id: searchMsgs[0].request_id,
+    query: "rel",
+    hits,
+  });
+
+  assert.equal(dom.mentionPopover.hidden, false);
+  const renderedItems = dom.mentionList.querySelectorAll(".mention-item");
+  assert.equal(renderedItems.length, 6);
+  assert.equal(renderedItems[0].classList.contains("active"), true);
+
+  // ArrowDown moves selection to second item; Enter attaches it without sending prompt
+  dom.composerInput.dispatchEvent({ type: "keydown", key: "ArrowDown", shiftKey: false });
+  assert.equal(state.mentionSelectedIndex, 1);
+  dom.composerInput.dispatchEvent({ type: "keydown", key: "Enter", shiftKey: false });
+
+  assert.equal(dom.mentionPopover.hidden, true);
+  assert.equal(dom.composerInput.value, "Compare @release-1.md ");
+  assert.deepEqual(Array.from(state.attachedFiles), ["C:\\Users\\dev\\Documents\\release-1.md"]);
+  assert.equal(dom.attachmentStrip.hidden, false);
+  assert.equal(dom.attachmentStrip.querySelectorAll(".attachment-chip").length, 1);
+  assert.equal(
+    postedMessages.filter((m) => m && m.type === "agent_start_run").length,
+    0,
+    "Enter while picking a mention must not submit the prompt"
+  );
+});
+
+test("drag-and-drop highlights composer, deduplicates chips, reports cloud rejection, and sends attached_files", () => {
+  const h = createAgentHarness();
+  const { agent, postedMessages } = h;
+  const { dom, state } = agent;
+  postedMessages.length = 0;
+
+  // AskAgentWithFiles handoff via agent_init_state renders initial chips
+  agent.handleHostMessage({
+    type: "agent_init_state",
+    dark_mode: false,
+    locale: "en",
+    workspace_dir: "C:\\Work",
+    attached_files: ["C:\\Work\\architecture.md"],
+  });
+  assert.deepEqual(Array.from(state.attachedFiles), ["C:\\Work\\architecture.md"]);
+  assert.equal(dom.attachmentStrip.hidden, false);
+
+  // Drag enter highlights drop target
+  const fakeFile = { name: "metrics.csv", path: "C:\\Work\\metrics.csv" };
+  dom.composer.ownerDocument = null;
+  h.agent.dom.composer.classList.remove("drop-targeted");
+  // Dispatch on document.body (where drop listeners are attached)
+  const body = dom.composer.parentNode;
+  body.dispatchEvent({
+    type: "dragenter",
+    dataTransfer: { types: ["Files"], files: [fakeFile] },
+  });
+  assert.equal(dom.composer.classList.contains("drop-targeted"), true);
+
+  // Drop posts additional objects to WebView2 host and clears highlight
+  body.dispatchEvent({
+    type: "drop",
+    dataTransfer: { types: ["Files"], files: [fakeFile] },
+  });
+  assert.equal(dom.composer.classList.contains("drop-targeted"), false);
+  const dropMsgs = postedMessages.filter((m) => m && m.type === "agent_drop_files");
+  assert.equal(dropMsgs.length, 1);
+  assert.equal(dropMsgs[0]._additionalObjects.length, 1);
+
+  // Host replies with deduplicated resident file + rejected cloud placeholder
+  agent.handleHostMessage({
+    type: "agent_dropped_files",
+    draft_id: dropMsgs[0].draft_id,
+    accepted: ["C:\\Work\\metrics.csv", "c:\\work\\architecture.md"],
+    rejected: [
+      {
+        path: "C:\\OneDrive\\cloud-only.docx",
+        name: "cloud-only.docx",
+        reason: "cloud_placeholder",
+      },
+    ],
+  });
+  assert.deepEqual(Array.from(state.attachedFiles), ["C:\\Work\\architecture.md", "C:\\Work\\metrics.csv"]);
+  assert.equal(dom.attachmentStrip.querySelectorAll(".attachment-chip").length, 2);
+  assert.equal(dom.statusBanner.hidden, false);
+  assert.ok(dom.statusText.textContent.includes("1"));
+
+  // Removing a chip removes it from state
+  const removeButtons = dom.attachmentStrip.querySelectorAll(".attachment-chip-remove");
+  removeButtons[0].click();
+  assert.deepEqual(Array.from(state.attachedFiles), ["C:\\Work\\metrics.csv"]);
+
+  // Sending prompt passes attached_files to agent_start_run and clears strip
+  dom.composerInput.value = "Summarize metrics";
+  agent.sendPrompt();
+  const runMsgs = postedMessages.filter((m) => m && m.type === "agent_start_run");
+  assert.equal(runMsgs.length, 1);
+  assert.deepEqual(Array.from(runMsgs[0].attached_files), ["C:\\Work\\metrics.csv"]);
+  assert.deepEqual(Array.from(state.attachedFiles), []);
+  assert.equal(dom.attachmentStrip.hidden, true);
+});
+
+test("Jump to bottom capsule appears when scrolled > 96px above bottom and scrolls to bottom on click", () => {
+  const h = createAgentHarness();
+  const { agent } = h;
+  const { dom, state } = agent;
+
+  // Empty timeline keeps capsule hidden even if scroll geometry is non-zero
+  dom.timeline.scrollHeight = 1200;
+  dom.timeline.clientHeight = 300;
+  dom.timeline.scrollTop = 100;
+  dom.timeline.dispatchEvent({ type: "scroll" });
+  assert.equal(dom.btnJumpBottom.hidden, true);
+
+  // Add a message -> scrolled > 96px up reveals capsule
+  state.messages.push({ id: 1, role: "user", content: "Hello" });
+  dom.timeline.dispatchEvent({ type: "scroll" });
+  assert.equal(dom.btnJumpBottom.hidden, false);
+
+  // Clicking Jump to bottom scrolls to bottom and hides capsule
+  dom.btnJumpBottom.click();
+  assert.equal(dom.timeline.scrollTop, 1200);
+  assert.equal(dom.btnJumpBottom.hidden, true);
+});
+
+test("inline session rename saves via rename_session RPC on Enter and cancels on Escape", async () => {
+  const h = createAgentHarness();
+  const { agent, sessionStore, postedMessages, flushMicrotasks } = h;
+  const { dom } = agent;
+
+  sessionStore.set("sess-rename-1", {
+    session: { id: "sess-rename-1", title: "Original Title", pinned: false, preview: "hi" },
+    messages: [],
+    tool_runs: [],
+  });
+  agent.handleHostMessage({
+    type: "agent_init_state",
+    dark_mode: false,
+    locale: "en",
+    workspace_dir: "C:\\Work",
+  });
+  await flushMicrotasks();
+
+  // Trigger rename via button -> Escape cancels without calling rename_session
+  const renameBtn = dom.sessionList.querySelector(".session-rename-btn");
+  assert.ok(renameBtn, "rename button must be rendered on session row");
+  renameBtn.click();
+  let renameInput = dom.sessionList.querySelector(".session-rename-input");
+  assert.ok(renameInput, "inline rename input must appear");
+  assert.equal(renameInput.value, "Original Title");
+
+  renameInput.value = "Discarded Draft";
+  renameInput.dispatchEvent({ type: "input" });
+  renameInput.dispatchEvent({ type: "keydown", key: "Escape" });
+  assert.equal(dom.sessionList.querySelector(".session-rename-input"), null);
+  assert.equal(sessionStore.get("sess-rename-1").session.title, "Original Title");
+
+  // Trigger rename again -> edit and press Enter -> persists via rename_session RPC
+  postedMessages.length = 0;
+  dom.sessionList.querySelector(".session-rename-btn").click();
+  renameInput = dom.sessionList.querySelector(".session-rename-input");
+  renameInput.value = "Q4 release checklist";
+  renameInput.dispatchEvent({ type: "input" });
+  renameInput.dispatchEvent({ type: "keydown", key: "Enter" });
+  await flushMicrotasks();
+
+  const rpcMsgs = postedMessages
+    .filter((m) => m && m.type === "agent_rpc")
+    .map((m) => JSON.parse(m.payload_json));
+  assert.ok(
+    rpcMsgs.some(
+      (r) => r.op === "rename_session" && r.session_id === "sess-rename-1" && r.title === "Q4 release checklist"
+    ),
+    "must invoke rename_session RPC with updated title"
+  );
+  assert.equal(sessionStore.get("sess-rename-1").session.title, "Q4 release checklist");
+  assert.ok(dom.sessionList.textContent.includes("Q4 release checklist"));
+});
+
 test("structured rate_limited and server_error show Retry, Details, Dismiss and retry once without duplicating user bubble", async () => {
   const h = createAgentHarness();
   const { agent, postedMessages, emitAgentEvent, flushMicrotasks, upsertSession } = h;
@@ -1063,7 +1291,7 @@ test("structured rate_limited and server_error show Retry, Details, Dismiss and 
   upsertSession("sess-rl", "Inspect build logs", [
     { id: 1, role: "user", content: "Summarize the failing unit tests in src/agent" },
   ]);
-  emitAgentEvent({ type: "run_started", run_id: "run-rl-1", session_id: "sess-rl", mode: "workspace_agent" });
+  emitAgentEvent({ type: "run_started", run_id: "run-rl-1", session_id: "sess-rl", mode: "workspace_agent" }, 1);
   emitAgentEvent({
     type: "error",
     run_id: "run-rl-1",
@@ -1115,7 +1343,7 @@ test("auth, provider_unconfigured, and unsupported_transport show AI Settings in
   // 1. Auth 401 -> AI Settings primary, Retry hidden
   dom.composerInput.value = "Check repo";
   dom.btnSend.click();
-  emitAgentEvent({ type: "run_started", run_id: "run-auth", session_id: null, mode: "workspace_agent" });
+  emitAgentEvent({ type: "run_started", run_id: "run-auth", session_id: null, mode: "workspace_agent" }, 1);
   emitAgentEvent({
     type: "error",
     run_id: "run-auth",
@@ -1152,7 +1380,7 @@ test("auth, provider_unconfigured, and unsupported_transport show AI Settings in
     retryable: true,
     suggested_action: "wait_and_retry",
     technical_detail: "session 'sess_secret_99' already has an active run (run_internal_77)",
-  });
+  }, 2);
   await flushMicrotasks();
 
   assert.equal(dom.errorBanner.hidden, false);
@@ -1176,7 +1404,7 @@ test("auth, provider_unconfigured, and unsupported_transport show AI Settings in
     retryable: false,
     suggested_action: "open_settings",
     technical_detail: "HTTPS provider requires native host transport (URLSession / WinHTTP)",
-  });
+  }, 3);
   await flushMicrotasks();
 
   assert.equal(dom.errorText.textContent, "Provider connection type is not supported");
@@ -1186,3 +1414,284 @@ test("auth, provider_unconfigured, and unsupported_transport show AI Settings in
   assert.equal(dom.btnErrorRetry.hidden, true);
 });
 
+test("IME ownership covers rename and @ lookups, including held Enter after confirm", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { agent, postedMessages, upsertSession } = createAgentHarness();
+  const { dom, state } = agent;
+  const input = dom.composerInput;
+  input.value = "比较 @bao";
+  input.dispatchEvent({ type: "compositionstart" });
+  input.dispatchEvent({ type: "input", isComposing: true });
+  t.mock.timers.tick(80);
+  assert.equal(postedMessages.some((m) => m.type === "agent_search_files"), false);
+  input.value = "比较 @报告";
+  input.dispatchEvent({ type: "compositionend" });
+  input.dispatchEvent({ type: "keydown", key: "Enter", repeat: true });
+  assert.equal(postedMessages.some((m) => m.type === "agent_start_run"), false);
+  t.mock.timers.tick(80);
+  const lookup = postedMessages.find((m) => m.type === "agent_search_files");
+  assert.equal(lookup.query, "报告");
+  const result = {
+    type: "agent_search_files_result",
+    request_id: lookup.request_id,
+    query: lookup.query,
+    hits: [{ name: "报告.pdf", path: "C:\\报告.pdf", kind: "file" }],
+  };
+  agent.handleHostMessage(result);
+  assert.equal(dom.mentionPopover.hidden, false);
+  input.dispatchEvent({ type: "compositionstart" });
+  input.dispatchEvent({ type: "keydown", key: "Enter" });
+  assert.equal(dom.mentionPopover.hidden, true);
+  assert.equal(state.attachedFiles.length, 0);
+  input.dispatchEvent({ type: "compositionend" });
+  agent.handleHostMessage(result);
+  assert.equal(dom.mentionPopover.hidden, true, "late suggestion cannot re-open after IME commit");
+  input.dispatchEvent({ type: "blur" });
+
+  upsertSession("s1", "标题");
+  agent.handleHostMessage({ type: "agent_init_state", locale: "en" });
+  await agent.selectSession("s1");
+  agent.startSessionRename({ id: "s1", title: "标题" });
+  const rename = dom.sessionList.querySelector(".session-rename-input");
+  rename.dispatchEvent({ type: "compositionstart" });
+  rename.dispatchEvent({ type: "keydown", key: "Enter" });
+  rename.dispatchEvent({ type: "keydown", key: "Escape" });
+  assert.equal(state.renamingSessionId, "s1");
+  rename.dispatchEvent({ type: "compositionend" });
+  rename.dispatchEvent({ type: "keydown", key: "Enter" });
+  assert.equal(state.renamingSessionId, null);
+});
+
+test("new session and session switches isolate drafts and delayed WebView2 drops", async () => {
+  const { agent, postedMessages, upsertSession } = createAgentHarness();
+  const { dom, state } = agent;
+  upsertSession("work", "Work");
+  upsertSession("family", "Family");
+  await agent.selectSession("work");
+  dom.composerInput.value = "Work draft";
+  agent.attachFiles(["C:\\Work\\budget.xlsx"]);
+  dom.composer.parentNode.dispatchEvent({
+    type: "drop",
+    dataTransfer: { types: ["Files"], files: [{ name: "notes.txt" }] },
+  });
+  const drop = postedMessages.find((msg) => msg.type === "agent_drop_files");
+  await agent.selectSession("family");
+  agent.handleHostMessage({
+    type: "agent_dropped_files",
+    draft_id: drop.draft_id,
+    accepted: ["C:\\Work\\notes.txt"],
+  });
+  assert.equal(state.attachedFiles.length, 0);
+  assert.equal(dom.composerInput.value, "");
+  await agent.selectSession("work");
+  assert.deepEqual(Array.from(state.attachedFiles), ["C:\\Work\\budget.xlsx"]);
+  assert.equal(dom.composerInput.value, "Work draft");
+  dom.btnNewSession.click();
+  assert.equal(dom.attachmentStrip.hidden, true);
+  assert.equal(dom.composerInput.value, "");
+  dom.composerInput.value = "Family prompt";
+  dom.btnSend.click();
+  assert.equal(postedMessages.find((msg) => msg.type === "agent_start_run").attached_files.length, 0);
+});
+
+test("editing a mention or moving its caret cannot silently attach a stale result", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { agent, postedMessages } = createAgentHarness();
+  const { dom, state } = agent;
+  const input = dom.composerInput;
+  input.value = "Read @sales";
+  input.dispatchEvent({ type: "input" });
+  t.mock.timers.tick(80);
+  const lookup = postedMessages.find((msg) => msg.type === "agent_search_files");
+  agent.handleHostMessage({
+    type: "agent_search_files_result",
+    request_id: lookup.request_id,
+    query: "sales",
+    hits: [{ name: "sales.pdf", path: "C:\\sales.pdf", kind: "file" }],
+  });
+  const choice = dom.mentionList.firstChild;
+  assert.ok(choice);
+  input.selectionStart = 2;
+  choice.click();
+  assert.equal(state.attachedFiles.length, 0);
+  assert.equal(dom.mentionPopover.hidden, true);
+});
+
+test("when an attachment becomes unavailable the prompt remains editable for correction", () => {
+  const { agent, emitAgentEvent } = createAgentHarness();
+  const { dom, state } = agent;
+  dom.composerInput.value = "Summarize this";
+  agent.attachFiles(["C:\\Work\\budget.xlsx"]);
+  dom.btnSend.click();
+  emitAgentEvent({ type: "error", run_id: "", code: "attachment_unavailable", message: "Unavailable" }, 1);
+  assert.equal(state.pendingStarts.length, 0);
+  assert.equal(dom.composerInput.value, "Summarize this");
+  assert.equal(dom.attachmentStrip.hidden, false);
+  assert.equal(dom.statusText.textContent, "Unavailable");
+  assert.equal(state.messages.length, 0);
+});
+
+test("oversize drops are visible and do not send a partial file list", () => {
+  const { agent, postedMessages } = createAgentHarness();
+  const { dom } = agent;
+  dom.composer.parentNode.dispatchEvent({
+    type: "drop",
+    dataTransfer: { types: ["Files"], files: Array.from({ length: 33 }, (_, i) => ({ name: String(i) })) },
+  });
+  assert.equal(postedMessages.some((m) => m.type === "agent_drop_files"), false);
+  assert.match(dom.statusText.textContent, /32/);
+});
+
+test("warm Ask AI uses a new draft, including while a previous session lookup is pending", async () => {
+  const { agent, postedMessages, upsertSession } = createAgentHarness();
+  const { dom, state } = agent;
+  upsertSession("personal", "Personal");
+  upsertSession("another", "Another");
+  await agent.selectSession("personal");
+  dom.composerInput.value = "Private question";
+  agent.attachFiles(["C:\\Private\\one.txt"]);
+  const previousSelection = agent.selectSession("another");
+  agent.handleHostMessage({
+    type: "agent_init_state",
+    workspace_dir: "C:\\Work",
+    draft_prompt: "@two.txt\n\n",
+    attached_files: ["C:\\Work\\two.txt"],
+  });
+  await previousSelection;
+  assert.equal(state.activeSessionId, null);
+  assert.equal(dom.composerInput.value, "@two.txt\n\n");
+  assert.equal(postedMessages.some((m) => m.type === "agent_start_run"), false);
+  dom.btnSend.click();
+  const start = postedMessages.find((m) => m.type === "agent_start_run");
+  assert.equal(start.session_id, null);
+  assert.equal(start.workspace_dir, "C:\\Work");
+  assert.equal(start.prompt, "@two.txt");
+  assert.deepEqual(Array.from(start.attached_files), ["C:\\Work\\two.txt"]);
+  await agent.selectSession("personal");
+  assert.equal(dom.composerInput.value, "Private question");
+  assert.deepEqual(Array.from(state.attachedFiles), ["C:\\Private\\one.txt"]);
+});
+
+test("reordered native starts and retries use only the originating draft's files", async () => {
+  const { agent, postedMessages, emitAgentEvent, upsertSession, flushMicrotasks } = createAgentHarness();
+  const { dom, state } = agent;
+  for (const id of ["A", "B"]) {
+    upsertSession(id, id, [{ id: 1, role: "user", content: "Read " + id }]);
+    if (id === "B") dom.btnNewSession.click();
+    agent.handleHostMessage({ type: "picked_folder", target: "agent_workspace", path: "C:\\" + id });
+    dom.composerInput.value = "Read " + id;
+    agent.attachFiles(["C:\\" + id + ".txt"]);
+    dom.btnSend.click();
+  }
+  const [a, b] = postedMessages.filter((m) => m.type === "agent_start_run");
+  assert.notEqual(a.request_id, b.request_id);
+  emitAgentEvent({ type: "run_started", run_id: "launcher", session_id: "external" });
+  assert.equal(state.pendingStarts.length, 2);
+  emitAgentEvent({ type: "run_started", run_id: "rb", session_id: "B" }, b.request_id);
+  emitAgentEvent({ type: "run_started", run_id: "ra", session_id: "A" }, a.request_id);
+  assert.equal(state.activeSessionId, "B");
+  emitAgentEvent({
+    type: "error", run_id: "rb", session_id: "B", code: "server_error",
+    retryable: true, message: "server error",
+  }, b.request_id);
+  await flushMicrotasks();
+  agent.handleHostMessage({ type: "picked_folder", target: "agent_workspace", path: "C:\\Next" });
+  dom.btnErrorRetry.click();
+  const retry = postedMessages.filter((m) => m.type === "agent_start_run").at(-1);
+  assert.notEqual(retry.request_id, b.request_id);
+  assert.equal(retry.session_id, "B");
+  assert.equal(retry.prompt, "Read B");
+  assert.equal(retry.workspace_dir, "C:\\B");
+  assert.equal(dom.btnWorkspace.title, "C:\\Next");
+  assert.deepEqual(Array.from(retry.attached_files), ["C:\\B.txt"]);
+});
+
+test("a pre-start error restores only the current request and ignores stale rejections", () => {
+  const { agent, postedMessages, emitAgentEvent } = createAgentHarness();
+  const { dom, state } = agent;
+  for (const id of ["A", "B"]) {
+    if (id === "B") dom.btnNewSession.click();
+    dom.composerInput.value = id;
+    agent.attachFiles(["C:\\" + id + ".txt"]);
+    dom.btnSend.click();
+  }
+  const [a, b] = postedMessages.filter((m) => m.type === "agent_start_run");
+  const failed = { type: "error", run_id: "", code: "attachment_unavailable", message: "Unavailable" };
+  emitAgentEvent(failed, b.request_id);
+  assert.equal(dom.composerInput.value, "B");
+  assert.deepEqual(Array.from(state.attachedFiles), ["C:\\B.txt"]);
+  emitAgentEvent(failed, a.request_id);
+  assert.equal(state.pendingStarts.length, 0);
+  assert.equal(dom.composerInput.value, "B");
+});
+
+test("switching conversations isolates workspace and skill and restores draft choices", async () => {
+  const { agent, postedMessages, upsertSession, sessionStore, flushMicrotasks } =
+    createAgentHarness([{ slug: "review", title: "Review" }]);
+  const { dom } = agent;
+  agent.handleHostMessage({ type: "agent_init_state", locale: "en" });
+  await flushMicrotasks();
+  upsertSession("work", "Work");
+  upsertSession("home", "Home");
+  sessionStore.get("home").session.workspace_dir = null;
+  await agent.selectSession("work");
+  agent.handleHostMessage({ type: "picked_folder", target: "agent_workspace", path: "C:\\Reports" });
+  dom.skillsList.querySelector(".skill-item").click();
+  dom.composerInput.value = "Review work";
+  await agent.selectSession("home");
+  dom.composerInput.value = "Home question";
+  dom.btnSend.click();
+  const home = postedMessages.find((m) => m.type === "agent_start_run");
+  assert.equal(home.workspace_dir, null);
+  assert.equal(home.active_skill, null);
+  await agent.selectSession("work");
+  assert.equal(dom.activeSkillPill.hidden, false);
+  assert.equal(dom.btnWorkspace.title, "C:\\Reports");
+  await agent.selectSession("work");
+  dom.btnSend.click();
+  const work = postedMessages.filter((m) => m.type === "agent_start_run").at(-1);
+  assert.equal(work.prompt, "Review work");
+  assert.equal(work.workspace_dir, "C:\\Reports");
+  assert.equal(work.active_skill, "review");
+  dom.btnNewSession.click();
+  dom.composerInput.value = "Fresh";
+  dom.btnSend.click();
+  const fresh = postedMessages.filter((m) => m.type === "agent_start_run").at(-1);
+  assert.equal(fresh.workspace_dir, null);
+  assert.equal(fresh.active_skill, null);
+});
+
+test("a background attachment rejection restores its own draft without replacing newer edits", async () => {
+  for (const newer of [false, true]) {
+    const { agent, postedMessages, upsertSession, emitAgentEvent } = createAgentHarness();
+    const { dom, state } = agent;
+    upsertSession("work", "Work");
+    await agent.selectSession("work");
+    dom.composerInput.value = "Original";
+    agent.attachFiles(["C:\\old.txt"]);
+    dom.btnSend.click();
+    const request = postedMessages.find((m) => m.type === "agent_start_run");
+    if (newer) {
+      dom.composerInput.value = "Replacement";
+      agent.attachFiles(["C:\\new.txt"]);
+    }
+    dom.btnNewSession.click();
+    dom.composerInput.value = "Unrelated";
+    emitAgentEvent({
+      type: "error", run_id: "", session_id: "work", code: "attachment_unavailable", message: "Unavailable",
+    }, request.request_id);
+    assert.equal(dom.composerInput.value, "Unrelated");
+    assert.equal(dom.statusBanner.hidden, true);
+    await agent.selectSession("work");
+    assert.equal(dom.composerInput.value, newer ? "Replacement" : "Original");
+    assert.deepEqual(Array.from(state.attachedFiles), [newer ? "C:\\new.txt" : "C:\\old.txt"]);
+    if (!newer) {
+      assert.equal(dom.statusText.textContent, "Unavailable");
+      agent.removeAttachedFile("C:\\old.txt");
+    }
+    dom.btnSend.click();
+    const resent = postedMessages.filter((m) => m.type === "agent_start_run").at(-1);
+    assert.equal(resent.session_id, "work");
+    assert.deepEqual(Array.from(resent.attached_files), newer ? ["C:\\new.txt"] : []);
+  }
+});

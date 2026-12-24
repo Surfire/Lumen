@@ -16,7 +16,8 @@ mod render;
 mod tests;
 
 pub(crate) use cloud::{
-    ResidentRead, is_path_cloud_placeholder_or_disallowed, read_resident_bounded,
+    ResidentRead, is_path_cloud_placeholder_or_disallowed,
+    metadata_is_cloud_placeholder_or_disallowed, read_resident_bounded,
 };
 pub use cloud::{
     classify_preview_eligibility, hydrate_cloud_placeholder, hydrate_with_driver,

@@ -318,6 +318,12 @@ pub(super) enum PreviewWorkerMsg {
     Render(PreviewRenderResultMsg),
 }
 
+#[derive(Default)]
+pub(super) struct PendingSearch {
+    pub(super) launcher: Option<AsyncSearchJob>,
+    pub(super) mention: Option<AgentFileSearch>,
+}
+
 pub(super) struct AsyncSearchJob {
     pub(super) generation: u64,
     pub(super) state: QueryState,
@@ -348,7 +354,11 @@ pub(super) struct AiStreamMsg {
 }
 
 pub(super) enum AgentUiMsg {
-    ForwardEvent(String),
+    ForwardEvent {
+        request_id: Option<u64>,
+        event_json: String,
+    },
+    FileResults(Box<HostToUi>),
     Escalate {
         session_id: String,
         event_json: String,
@@ -1079,7 +1089,7 @@ pub(super) struct ShellRuntime {
     pub(super) preview_tx: Sender<PreviewWorkerMsg>,
     pub(super) search_rx: Receiver<SearchWorkerEvent>,
     pub(super) search_tx: Sender<SearchWorkerEvent>,
-    pub(super) pending_search: Arc<(Mutex<Option<AsyncSearchJob>>, Condvar)>,
+    pub(super) pending_search: Arc<(Mutex<PendingSearch>, Condvar)>,
     pub(super) pending_preview_render: Arc<(Mutex<Option<PreviewRenderJob>>, Condvar)>,
     pub(super) show_probe_rx: Receiver<ShowProbeResult>,
     pub(super) show_probe_tx: Sender<ShowProbeResult>,
@@ -1765,13 +1775,7 @@ impl ShellRuntime {
     ) {
         self.hide_panel();
         let (dark_mode, is_zh, locale, registry, ws) = {
-            let mut core = self.core.borrow_mut();
-            if let Some(sid) = select_session_id {
-                core.pending_agent_session_id = Some(sid.to_string());
-            }
-            if draft_prompt.is_some() {
-                core.pending_agent_draft_prompt = draft_prompt.clone();
-            }
+            let core = self.core.borrow();
             let derived_ws = core
                 .scope_stack
                 .last()
@@ -1808,18 +1812,26 @@ impl ShellRuntime {
             dark_mode,
         ) {
             Ok(()) => {
-                self.core
-                    .borrow_mut()
-                    .set_agent_backdrop_active(self.agent_window.backdrop_active());
-                let init_state = self
-                    .core
-                    .borrow()
-                    .build_agent_init_state(select_session_id.map(str::to_string), draft_prompt);
-                self.agent_window.send_to_ui(&init_state);
+                {
+                    let mut core = self.core.borrow_mut();
+                    core.set_agent_backdrop_active(self.agent_window.backdrop_active());
+                    core.pending_agent_session_id = select_session_id.map(str::to_owned);
+                    core.pending_agent_draft_prompt = draft_prompt;
+                    core.pending_agent_attached_files = if initial_prompt.is_none() {
+                        attached_files.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    // Cold windows consume the same handoff on AgentWindowReady.
+                    if self.agent_window.is_ready() {
+                        self.agent_window.send_to_ui(&core.take_agent_init_state());
+                    }
+                }
                 if let Some(prompt) = initial_prompt
                     && !prompt.trim().is_empty()
                 {
                     self.start_agent_workspace_run_with_files(
+                        None,
                         None,
                         prompt,
                         Some(ws),
@@ -1839,24 +1851,9 @@ impl ShellRuntime {
         }
     }
 
-    fn start_agent_workspace_run(
-        &self,
-        session_id: Option<String>,
-        prompt: String,
-        workspace_dir: Option<String>,
-        active_skill: Option<String>,
-    ) {
-        self.start_agent_workspace_run_with_files(
-            session_id,
-            prompt,
-            workspace_dir,
-            active_skill,
-            Vec::new(),
-        );
-    }
-
     fn start_agent_workspace_run_with_files(
         &self,
+        request_id: Option<u64>,
         session_id: Option<String>,
         prompt: String,
         workspace_dir: Option<String>,
@@ -1884,11 +1881,9 @@ impl ShellRuntime {
             })
             .to_string();
             self.agent_window.send_to_ui(&HostToUi::AgentEvent {
+                request_id,
                 event_json: err_json,
             });
-            return;
-        };
-        let Ok(rt) = rt_res else {
             return;
         };
         let req = lumen::agent::types::RunRequest {
@@ -1909,11 +1904,16 @@ impl ShellRuntime {
         };
         let tx = self.agent_tx.clone();
         let hwnd_raw = self.hwnd.get();
-        match rt.start_run(req, move |ev| {
-            if let Ok(json) = serde_json::to_string(&ev) {
-                let _ = tx.send(AgentUiMsg::ForwardEvent(json));
-                post_wakeup(hwnd_raw, WM_APP_AGENT_EVENT);
-            }
+        match rt_res.and_then(|rt| {
+            rt.start_run(req, move |ev| {
+                if let Ok(event_json) = serde_json::to_string(&ev) {
+                    let _ = tx.send(AgentUiMsg::ForwardEvent {
+                        request_id,
+                        event_json,
+                    });
+                    post_wakeup(hwnd_raw, WM_APP_AGENT_EVENT);
+                }
+            })
         }) {
             Ok(run_id) => {
                 self.agent_window.mark_run_started(&run_id);
@@ -1936,6 +1936,7 @@ impl ShellRuntime {
                 }
                 let err_json = payload.to_string();
                 self.agent_window.send_to_ui(&HostToUi::AgentEvent {
+                    request_id,
                     event_json: err_json,
                 });
             }
@@ -3270,7 +3271,15 @@ impl ShellRuntime {
     fn drain_agent_events(&self) {
         while let Ok(msg) = self.agent_rx.try_recv() {
             match msg {
-                AgentUiMsg::ForwardEvent(event_json) => {
+                AgentUiMsg::FileResults(msg) => {
+                    if self.agent_window.is_ready() {
+                        self.agent_window.send_to_ui(&msg);
+                    }
+                }
+                AgentUiMsg::ForwardEvent {
+                    request_id,
+                    event_json,
+                } => {
                     let action = self.agent_window.note_agent_event(&event_json);
                     if action.requires_foreground_approval
                         && (!self.agent_window.is_visible() || self.agent_window.is_minimized())
@@ -3300,8 +3309,10 @@ impl ShellRuntime {
                             );
                         }
                     }
-                    self.agent_window
-                        .send_to_ui(&HostToUi::AgentEvent { event_json });
+                    self.agent_window.send_to_ui(&HostToUi::AgentEvent {
+                        request_id,
+                        event_json,
+                    });
                     if !self.agent_window.is_visible()
                         && !self.agent_window.has_active_run()
                         && self.agent_window.has_webview()
@@ -3315,8 +3326,10 @@ impl ShellRuntime {
                 } => {
                     let _ = self.agent_window.note_agent_event(&event_json);
                     self.open_agent_window(Some(&session_id), None, None, Vec::new());
-                    self.agent_window
-                        .send_to_ui(&HostToUi::AgentEvent { event_json });
+                    self.agent_window.send_to_ui(&HostToUi::AgentEvent {
+                        request_id: None,
+                        event_json,
+                    });
                 }
             }
         }
@@ -3662,13 +3675,27 @@ impl ShellRuntime {
                 HostEffect::SendToAgent(msg) => {
                     self.agent_window.send_to_ui(&msg);
                 }
+                HostEffect::SearchAgentFiles(job) => {
+                    let (lock, cvar) = &*self.pending_search;
+                    lock.lock().unwrap_or_else(|e| e.into_inner()).mention = Some(job);
+                    cvar.notify_one();
+                }
                 HostEffect::StartAgentWorkspaceRun {
+                    request_id,
                     session_id,
                     prompt,
                     workspace_dir,
                     active_skill,
+                    attached_files,
                 } => {
-                    self.start_agent_workspace_run(session_id, prompt, workspace_dir, active_skill);
+                    self.start_agent_workspace_run_with_files(
+                        Some(request_id),
+                        session_id,
+                        prompt,
+                        workspace_dir,
+                        active_skill,
+                        attached_files,
+                    );
                 }
                 HostEffect::PickAgentWorkspaceFolder => {
                     let is_zh = self.core.borrow().is_zh();
@@ -4551,7 +4578,7 @@ pub fn run_desktop_shell(start_hidden: bool) -> Result<()> {
         preview_tx,
         search_rx,
         search_tx,
-        pending_search: Arc::new((Mutex::new(None), Condvar::new())),
+        pending_search: Arc::default(),
         pending_preview_render: Arc::new((Mutex::new(None), Condvar::new())),
         show_probe_rx,
         show_probe_tx,

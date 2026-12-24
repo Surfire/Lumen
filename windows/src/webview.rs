@@ -574,6 +574,21 @@ pub fn decode_ui_message(raw_json: &str) -> Result<UiToHost> {
     }
 }
 
+#[cfg(any(windows, test))]
+fn allows_agent_message(initial_url: &str, source: &str, msg: &UiToHost) -> bool {
+    let source = source.split(['?', '#']).next().unwrap_or_default();
+    if matches!(
+        msg,
+        UiToHost::AskAgentWithFiles { .. }
+            | UiToHost::PromoteQaToAgent
+            | UiToHost::OpenAgentWindow { .. }
+    ) {
+        initial_url == UI_ORIGIN && source.trim_end_matches('/') == UI_ORIGIN
+    } else {
+        initial_url == crate::agent_window::agent_url() && source == initial_url
+    }
+}
+
 /// Returns the default WebView2 user-data directory (portable or per-user).
 pub fn default_user_data_dir() -> PathBuf {
     crate::paths::webview_user_data_dir()
@@ -2252,8 +2267,9 @@ impl WebViewHost {
             COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
             COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
             COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL, ICoreWebView2_22,
-            ICoreWebView2Settings3, ICoreWebView2Settings4, ICoreWebView2Settings5,
-            ICoreWebView2Settings6, ICoreWebView2Settings8,
+            ICoreWebView2File, ICoreWebView2Settings3, ICoreWebView2Settings4,
+            ICoreWebView2Settings5, ICoreWebView2Settings6, ICoreWebView2Settings8,
+            ICoreWebView2WebMessageReceivedEventArgs2,
         };
         use webview2_com::{
             AcceleratorKeyPressedEventHandler, NavigationStartingEventHandler,
@@ -2632,6 +2648,7 @@ impl WebViewHost {
             let tx = config.inbound_tx;
             let notify_raw = parent_hwnd.0 as isize;
             let notify_msg = config.notify_msg;
+            let initial_url = config.initial_url.clone();
             let msg_handler =
                 WebMessageReceivedEventHandler::create(Box::new(move |_sender, args| {
                     let Some(args) = args else {
@@ -2640,7 +2657,56 @@ impl WebViewHost {
                     let mut json_pwstr = PWSTR::null();
                     unsafe { args.WebMessageAsJson(&mut json_pwstr)? };
                     let json = take_pwstr(json_pwstr);
-                    if let Ok(decoded) = decode_ui_message(&json) {
+                    if let Ok(mut decoded) = decode_ui_message(&json) {
+                        // The same bridge also hosts local previews. Restrict file and
+                        // run messages to the corresponding bundled top-level page.
+                        if matches!(
+                            decoded,
+                            UiToHost::AgentWindowReady
+                                | UiToHost::AgentRpc { .. }
+                                | UiToHost::AgentDropFiles { .. }
+                                | UiToHost::AgentStartRun { .. }
+                                | UiToHost::AgentApprove { .. }
+                                | UiToHost::AgentCancel { .. }
+                                | UiToHost::AgentPickWorkspace
+                                | UiToHost::AgentSetApprovalPolicy { .. }
+                                | UiToHost::AgentSetThinkingLevel { .. }
+                                | UiToHost::AgentSelectModel { .. }
+                                | UiToHost::AgentOpenTerminal { .. }
+                                | UiToHost::OpenAgentWindow { .. }
+                                | UiToHost::PromoteQaToAgent
+                                | UiToHost::AgentSearchFiles { .. }
+                                | UiToHost::AskAgentWithFiles { .. }
+                        ) {
+                            let mut source = PWSTR::null();
+                            unsafe { args.Source(&mut source)? };
+                            let source = take_pwstr(source);
+                            if !allows_agent_message(&initial_url, &source, &decoded) {
+                                return Ok(());
+                            }
+                        }
+                        if let UiToHost::AgentDropFiles { ref mut paths, .. } = decoded
+                            && let Ok(args2) =
+                                args.cast::<ICoreWebView2WebMessageReceivedEventArgs2>()
+                            && let Ok(objects) = unsafe { args2.AdditionalObjects() }
+                        {
+                            let mut count = 0u32;
+                            if unsafe { objects.Count(&mut count) }.is_ok() {
+                                for idx in 0..count.min(crate::drag_drop::MAX_AGENT_FILES as u32) {
+                                    if let Ok(item) = unsafe { objects.GetValueAtIndex(idx) }
+                                        && let Ok(file) = item.cast::<ICoreWebView2File>()
+                                    {
+                                        let mut path_pwstr = PWSTR::null();
+                                        if unsafe { file.Path(&mut path_pwstr) }.is_ok() {
+                                            let path = take_pwstr(path_pwstr);
+                                            if !path.trim().is_empty() {
+                                                paths.push(path);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         let _ = tx.send(decoded);
                         let hwnd =
                             windows::Win32::Foundation::HWND(notify_raw as *mut core::ffi::c_void);
@@ -3046,6 +3112,35 @@ mod tests {
             assert_eq!(resp.status, 403, "expected 403 for {blocked}");
             assert!(resp.body.is_empty(), "expected empty body for {blocked}");
         }
+    }
+
+    #[test]
+    fn agent_drop_paths_can_only_come_from_native_file_objects() {
+        let msg = decode_ui_message(
+            r#"{"type":"agent_drop_files","draft_id":1,"paths":["C:\\fake.txt"]}"#,
+        )
+        .unwrap();
+        assert!(matches!(&msg, UiToHost::AgentDropFiles { paths, .. } if paths.is_empty()));
+        let agent = crate::agent_window::agent_url();
+        assert!(allows_agent_message(&agent, &agent, &msg));
+        assert!(!allows_agent_message(&agent, PREVIEW_ORIGIN, &msg));
+        assert!(!allows_agent_message(UI_ORIGIN, &agent, &msg));
+        let ask = UiToHost::AskAgentWithFiles {
+            paths: vec![],
+            prompt: None,
+        };
+        assert!(allows_agent_message(
+            UI_ORIGIN,
+            &format!("{UI_ORIGIN}/"),
+            &ask
+        ));
+        assert!(!allows_agent_message(&agent, &agent, &ask));
+        let rpc = UiToHost::AgentRpc {
+            request_id: "rpc_1".into(),
+            payload_json: "{}".into(),
+        };
+        assert!(!allows_agent_message(UI_ORIGIN, UI_ORIGIN, &rpc));
+        assert!(allows_agent_message(&agent, &agent, &rpc));
     }
 
     #[test]

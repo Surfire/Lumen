@@ -2396,6 +2396,8 @@ impl GemmaSearchSession {
         let Some(images) = &mut self.images else {
             return Ok(Vec::new());
         };
+        let prompt = crate::image_search::image_query(query);
+        let query = prompt.as_ref();
         let vector = match &mut self.worker {
             GemmaQuery::LocalOpenAi { image_backend, .. } => {
                 // Image search always uses built-in Gemma 2 + mmproj, never external OpenAI vectors.

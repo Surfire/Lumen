@@ -1256,12 +1256,6 @@ fn is_bmp_han(c: char) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-#[inline]
-fn is_han(c: char) -> bool {
-    matches!(c, '\u{3400}'..='\u{9fff}' | '\u{20000}'..='\u{2ffff}')
-}
-
-#[cfg(target_os = "macos")]
 mod cf_pinyin {
     use std::cell::RefCell;
     use std::collections::HashMap;
@@ -1422,7 +1416,7 @@ mod cf_pinyin {
     }
 
     pub(super) fn pinyin(name: &str) -> (String, String) {
-        if name.is_ascii() || !name.chars().any(super::is_han) {
+        if name.is_ascii() || !name.chars().any(crate::pinyin::is_han) {
             return Default::default();
         }
         let contextual = crate::pinyin::contextual_input(name);
@@ -1452,7 +1446,7 @@ mod cf_pinyin {
             let mut state = cell.borrow_mut();
             let mut fallback: Vec<(usize, String)> = Vec::new();
             for (idx, &name) in names.iter().enumerate() {
-                if name.is_ascii() || !name.chars().any(super::is_han) {
+                if name.is_ascii() || !name.chars().any(crate::pinyin::is_han) {
                     continue;
                 }
                 let contextual = crate::pinyin::contextual_input(name);

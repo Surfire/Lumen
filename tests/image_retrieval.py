@@ -92,6 +92,11 @@ with tempfile.TemporaryDirectory(dir='/private/tmp',prefix='lumen-vision-fixture
         for i,case in enumerate(cases):
             check(i*2,case['en'],case['file'])
             check(i*2+1,case['zh'],case['file'])
+        # The real model and the serve path must agree on the visual query
+        # for a single Han character, even with opaque fixture filenames.
+        short,_=query(server,30,'船')
+        photo,_=query(server,31,'船的照片')
+        assert short and [h['path'] for h in short]==[h['path'] for h in photo],(short,photo)
         for i,negative in enumerate(('snow covered mountains beside a waterfall','瀑布旁边有一座被雪覆盖的大山',
                     'a close up photograph of a smiling golden retriever','一只微笑的金毛犬的特写')):
             check(10+i,negative,None)

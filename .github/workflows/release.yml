@@ -50,12 +50,13 @@ jobs:
         id: ci_verified
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          FORCE_FULL_CHECKS: ${{ inputs.force_full_checks || false }}
         run: |
           python3 -B scripts/check-verified-ci.py verify-release-ci \
             --sha "$(git rev-parse HEAD)" \
             --job "verify" \
             --required-step "Verify Rust formatting, lints, and tests" \
-            --force-full "${{ inputs.force_full_checks || false }}"
+            --force-full "$FORCE_FULL_CHECKS"
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -108,6 +109,10 @@ jobs:
           HAS_HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
         run: |
           TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          if [[ ! "$TAG" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            printf 'error: invalid release tag %q (allowed characters: A-Za-z0-9._/-)\n' "$TAG" >&2
+            exit 1
+          fi
           VERSION="${TAG#v}"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
@@ -175,11 +180,12 @@ jobs:
           LUMEN_SIGN_IDENTITY: ${{ secrets.LUMEN_SIGN_IDENTITY }}
           EVENT_NAME: ${{ github.event_name }}
           ALLOW_UNSIGNED_UPDATE_FEED: ${{ inputs.allow_unsigned_update_feed || false }}
+          SIGNED: ${{ steps.meta.outputs.signed }}
         run: |
           if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$ALLOW_UNSIGNED_UPDATE_FEED" = "true" ]; then
             unset LUMEN_SIGN_IDENTITY LUMEN_SIGN_KEYCHAIN LUMEN_NOTARY_PROFILE
             LUMEN_ALLOW_UNSIGNED=1 LUMEN_PREBUILT_APP=target/Lumen.app scripts/package-release.sh dist /tmp/lumen-notes.txt
-          elif [ "${{ steps.meta.outputs.signed }}" = "true" ]; then
+          elif [ "$SIGNED" = "true" ]; then
             LUMEN_PREBUILT_APP=target/Lumen.app scripts/package-release.sh dist /tmp/lumen-notes.txt
           else
             LUMEN_ALLOW_UNSIGNED=1 LUMEN_PREBUILT_APP=target/Lumen.app scripts/package-release.sh dist /tmp/lumen-notes.txt
@@ -217,6 +223,7 @@ jobs:
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          FORCE_FULL_CHECKS: ${{ inputs.force_full_checks || false }}
         run: |
           $headSha = (git rev-parse HEAD).Trim()
           python -B scripts/check-verified-ci.py verify-release-ci `
@@ -226,7 +233,7 @@ jobs:
             --required-step "Run Windows launcher Clippy lints" `
             --required-step "Run Rust tests" `
             --required-step "Run Windows launcher tests" `
-            --force-full "${{ inputs.force_full_checks || false }}"
+            --force-full "$env:FORCE_FULL_CHECKS"
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -623,9 +630,12 @@ jobs:
 
       - name: Skip Homebrew tap sync on prerelease or unset token
         if: needs.build-macos.outputs.is_prerelease == 'true' || needs.build-macos.outputs.has_homebrew_tap_token != 'true'
+        env:
+          IS_PRERELEASE: ${{ needs.build-macos.outputs.is_prerelease }}
+          RELEASE_TAG: ${{ needs.build-macos.outputs.tag }}
         run: |
-          if [ "${{ needs.build-macos.outputs.is_prerelease }}" = "true" ]; then
-            echo "::notice::Release ${{ needs.build-macos.outputs.tag }} is a prerelease; skipping Surfire/homebrew-tap Casks/lumen.rb sync."
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            echo "::notice::Release ${RELEASE_TAG} is a prerelease; skipping Surfire/homebrew-tap Casks/lumen.rb sync."
           else
             echo "::notice::HOMEBREW_TAP_TOKEN is not set; skipping Surfire/homebrew-tap Casks/lumen.rb sync."
           fi
@@ -641,6 +651,8 @@ jobs:
 
       - name: Sync Casks/lumen.rb to Surfire/homebrew-tap
         if: needs.build-macos.outputs.is_prerelease != 'true' && needs.build-macos.outputs.has_homebrew_tap_token == 'true'
+        env:
+          RELEASE_VERSION: ${{ needs.build-macos.outputs.version }}
         run: |
           python3 -c '
           import json, pathlib, re
@@ -671,7 +683,7 @@ jobs:
             ruby -c homebrew-tap/Casks/lumen.rb
           fi
           if git -C homebrew-tap diff --quiet -- Casks/lumen.rb; then
-            echo "::notice::Surfire/homebrew-tap Casks/lumen.rb already matches v${{ needs.build-macos.outputs.version }}; skipping push."
+            echo "::notice::Surfire/homebrew-tap Casks/lumen.rb already matches v${RELEASE_VERSION}; skipping push."
             exit 0
           fi
           VERSION="$(python3 -c 'import json, pathlib; print(json.loads(pathlib.Path("release-assets/lumen-update.json").read_text(encoding="utf-8"))["version"])')"

@@ -19,6 +19,18 @@
   --lumen-input: #ffffff;
   --lumen-nav-active: #eae4dc;
   --lumen-nav-indicator: #c47b29;
+  --lumen-nav-active-title: #1c1917;
+  --lumen-nav-active-sub: #57534e;
+
+  /* Interactive & Chrome Surfaces */
+  --lumen-row-hover: rgba(28, 25, 23, 0.055);
+  --lumen-row-active: rgba(196, 123, 41, 0.14);
+  --lumen-row-active-border: rgba(196, 123, 41, 0.28);
+  --lumen-banner-bg: rgba(196, 123, 41, 0.09);
+  --lumen-footer-bg: rgba(28, 25, 23, 0.032);
+  --lumen-badge-bg: rgba(28, 25, 23, 0.06);
+  --lumen-kbd-bg: rgba(28, 25, 23, 0.065);
+  --lumen-scrollbar-thumb: rgba(28, 25, 23, 0.18);
 
   /* Borders & Hairlines */
   --lumen-border-card: rgba(28, 25, 23, 0.085);
@@ -36,7 +48,13 @@
   --lumen-cta-hover: #ad6511;
   --lumen-cta-ink: #ffffff;
   --lumen-green: #2d8a4e;
+  --lumen-green-bg: rgba(45, 138, 78, 0.12);
+  --lumen-warning: #b45309;
+  --lumen-warning-bg: rgba(180, 83, 9, 0.12);
   --lumen-red: #c93b32;
+  --lumen-red-bg: rgba(201, 59, 50, 0.11);
+  --lumen-cloud: #3f6d9c;
+  --lumen-cloud-bg: rgba(63, 109, 156, 0.11);
 
   /* Match Highlights (high-contrast ink + subtle wash) */
   --lumen-highlight-ink: #8f4a07;
@@ -76,6 +94,17 @@
     --lumen-input: #2c2c32;
     --lumen-nav-active: #2b2a30;
     --lumen-nav-indicator: #e09843;
+    --lumen-nav-active-title: #f4f4f6;
+    --lumen-nav-active-sub: rgba(244, 244, 246, 0.72);
+
+    --lumen-row-hover: rgba(255, 255, 255, 0.06);
+    --lumen-row-active: rgba(224, 152, 67, 0.17);
+    --lumen-row-active-border: rgba(224, 152, 67, 0.32);
+    --lumen-banner-bg: rgba(224, 152, 67, 0.11);
+    --lumen-footer-bg: rgba(255, 255, 255, 0.035);
+    --lumen-badge-bg: rgba(255, 255, 255, 0.07);
+    --lumen-kbd-bg: rgba(255, 255, 255, 0.08);
+    --lumen-scrollbar-thumb: rgba(255, 255, 255, 0.22);
 
     --lumen-border-card: rgba(255, 255, 255, 0.09);
     --lumen-border-well: rgba(255, 255, 255, 0.07);
@@ -91,7 +120,13 @@
     --lumen-cta-hover: #c97316;
     --lumen-cta-ink: #ffffff;
     --lumen-green: #52c47b;
+    --lumen-green-bg: rgba(82, 196, 123, 0.15);
+    --lumen-warning: #f5b963;
+    --lumen-warning-bg: rgba(245, 185, 99, 0.15);
     --lumen-red: #ea6a60;
+    --lumen-red-bg: rgba(234, 106, 96, 0.15);
+    --lumen-cloud: #82b8eb;
+    --lumen-cloud-bg: rgba(130, 184, 235, 0.14);
 
     --lumen-highlight-ink: #ffd17a;
     --lumen-highlight-wash: rgba(235, 158, 56, 0.22);
@@ -114,6 +149,17 @@
   --lumen-input: #2c2c32;
   --lumen-nav-active: #2b2a30;
   --lumen-nav-indicator: #e09843;
+  --lumen-nav-active-title: #f4f4f6;
+  --lumen-nav-active-sub: rgba(244, 244, 246, 0.72);
+
+  --lumen-row-hover: rgba(255, 255, 255, 0.06);
+  --lumen-row-active: rgba(224, 152, 67, 0.17);
+  --lumen-row-active-border: rgba(224, 152, 67, 0.32);
+  --lumen-banner-bg: rgba(224, 152, 67, 0.11);
+  --lumen-footer-bg: rgba(255, 255, 255, 0.035);
+  --lumen-badge-bg: rgba(255, 255, 255, 0.07);
+  --lumen-kbd-bg: rgba(255, 255, 255, 0.08);
+  --lumen-scrollbar-thumb: rgba(255, 255, 255, 0.22);
 
   --lumen-border-card: rgba(255, 255, 255, 0.09);
   --lumen-border-well: rgba(255, 255, 255, 0.07);
@@ -129,7 +175,13 @@
   --lumen-cta-hover: #c97316;
   --lumen-cta-ink: #ffffff;
   --lumen-green: #52c47b;
+  --lumen-green-bg: rgba(82, 196, 123, 0.15);
+  --lumen-warning: #f5b963;
+  --lumen-warning-bg: rgba(245, 185, 99, 0.15);
   --lumen-red: #ea6a60;
+  --lumen-red-bg: rgba(234, 106, 96, 0.15);
+  --lumen-cloud: #82b8eb;
+  --lumen-cloud-bg: rgba(130, 184, 235, 0.14);
 
   --lumen-highlight-ink: #ffd17a;
   --lumen-highlight-wash: rgba(235, 158, 56, 0.22);
@@ -152,6 +204,16 @@
   }
   :root.dark,
   :root[data-theme="dark"] {
+    --lumen-border-card: rgba(255, 255, 255, 0.26);
+    --lumen-border-well: rgba(255, 255, 255, 0.22);
+    --lumen-border-input: rgba(255, 255, 255, 0.30);
+    --lumen-hairline: rgba(255, 255, 255, 0.24);
+    --lumen-focus-ring: rgba(224, 152, 67, 0.95);
+  }
+}
+
+@media (prefers-contrast: more) and (prefers-color-scheme: dark) {
+  :root:not(.theme-light):not([data-theme="light"]) {
     --lumen-border-card: rgba(255, 255, 255, 0.26);
     --lumen-border-well: rgba(255, 255, 255, 0.22);
     --lumen-border-input: rgba(255, 255, 255, 0.30);

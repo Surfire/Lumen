@@ -1983,6 +1983,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                       board.changeCount == change else { return }
                 #if LUMEN_SMOKE
                 if let smoke {
+                    smoke.historyVisibleAtPaste = self.searchPresented
                     guard smoke.pasteReceiver.readSelection(from: board, type: .string) else { return }
                     smoke.pasteIntoPreviousAppCount += 1
                     self.clipboard.notePasted(historyIDs)

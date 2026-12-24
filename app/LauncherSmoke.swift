@@ -42,6 +42,7 @@ final class LauncherSmoke {
     var wasActivated = false
     var dispatchedQuicklinks: [URL] = []
     var pasteIntoPreviousAppCount = 0
+    var historyVisibleAtPaste = false
     let pasteReceiver = NSTextView()
     var openedInTerminal: [(directory: URL, terminal: URL)] = []
     var preferredTerminalOverride: URL?
@@ -826,6 +827,11 @@ final class LauncherSmoke {
             return
         }
 
+        if exists("local-executables-scenario") {
+            try await verifyLocalExecutables(app)
+            return
+        }
+
         if exists("action-scenario") {
             try verifyClipboardOptIn(app.clipboard)
             try writeClipboardText("External copy fixture")
@@ -1179,6 +1185,9 @@ final class LauncherSmoke {
             app.searchPresented && app.windowManagement.issue == .permissionRequired &&
                 board.string(forType: .string) == "recent text" && pasteIntoPreviousAppCount == beforeDeniedPaste
         }
+        try check(app.commands.clipboardRows == history.items &&
+                  app.commands.clipboardSelection == history.items.first?.id,
+                  "older clipboard notifications replaced the selection after denied paste")
         try key(kVK_DownArrow, "\u{f701}", in: app, throughPanel: true, flags: [.shift])
         try check(app.commands.selectedClips.map(\.text) == ["recent text", "to be pruned"],
                   "Shift range failed: \(app.commands.selectedClips.map(\.id)), rows \(history.items.map(\.id))")
@@ -1202,6 +1211,7 @@ final class LauncherSmoke {
                     pasteReceiver.string == expectedText &&
                     app.commands.selectedClips.map(\.text) == ["recent text", invoice]
             }
+            try check(!historyVisibleAtPaste, "history reclaimed focus before the paste receiver ran")
         }
         try key(kVK_Return, "\r", in: app)
         try await until("noncontiguous clipboard selection was not pasted in display order") {
@@ -1987,7 +1997,6 @@ final class LauncherSmoke {
         try await verifyInlineTranslation(app)
         try await verifyLauncherCommands(app)
         try verifyProviderDeletion(app.translation)
-        try await verifyLocalExecutables(app)
 
         for (term, expected) in [
             ("无线局域网", "com.apple.wifi-settings-extension"),
@@ -6411,6 +6420,11 @@ final class LauncherSmoke {
         try type("missing stamp original", into: app)
         try await until("deleted file was dropped before display") { !model.searching }
         try check(model.hits.isEmpty && model.selectedHit == nil, "a deleted file appeared as an actionable preview")
+        if model.selection != nil {
+            guard case .webFallback(_, _, "missing stamp original", _)? = model.selectedResult else {
+                throw Failure("only a web search may be selected after filtering the deleted file")
+            }
+        }
     }
 
     private func verifyBackgroundEmbeddingInterleavesContent() async throws {

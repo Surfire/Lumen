@@ -675,6 +675,11 @@ def main():
                 args.snapshots.mkdir(parents=True, exist_ok=True)
                 for image in root.glob("lumen-*.png"):
                     shutil.copyfile(image, args.snapshots / image.name)
+        with tempfile.TemporaryDirectory(prefix="lumen-gui-local-executables-") as tmp:
+            root = Path(tmp).resolve()
+            make_corpus(root)
+            (root / "local-executables-scenario").touch()
+            run(root, "zh")
     if only in (None, "resident", "real"):
         with tempfile.TemporaryDirectory(prefix="lumen-gui-") as tmp:
             root = Path(tmp)

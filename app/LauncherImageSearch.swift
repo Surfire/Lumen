@@ -42,6 +42,9 @@ final class LauncherImageSearch: ObservableObject {
     private var readAttempted = false
     private var process: Process?
     private var generation = 0
+    // A pass can span multiple turns interleaved with text embedding.
+    private var resumeAfter: String?
+    private var addedInPass = false
     private(set) var noProgressExhausted = false
     private(set) var lastBuildWasBounded = false
     var onBuildFinished: (() -> Void)?
@@ -63,14 +66,17 @@ final class LauncherImageSearch: ObservableObject {
     func clearFailure() {
         failed = false
         noProgressExhausted = false
+        resumeAfter = nil
     }
 
     /// Synchronizes image scope from unified `lumen status` coverage without overwriting legacy `image-scope` picks.
     func applyCoverage(_ coverage: ImageCoverage?, contentRoots: [String]) {
         guard !building, let coverage else { return }
-        guard coverage.enabled || scope?.root == nil else { return }
         let roots = coverage.enabled ? contentRoots : []
-        if roots != (scope?.roots ?? []) || coverage.vectors != (scope?.vectors ?? 0) || !coverage.pending {
+        let reset = !coverage.enabled || !coverage.pending || coverage.limited || roots != (scope?.roots ?? [])
+        if reset { resumeAfter = nil }
+        guard coverage.enabled || scope?.root == nil else { return }
+        if reset || coverage.vectors != (scope?.vectors ?? 0) {
             noProgressExhausted = false
         }
         scope = ImageSearchScope(root: roots.first, roots: roots, vectors: coverage.vectors)
@@ -85,8 +91,7 @@ final class LauncherImageSearch: ObservableObject {
         guard installed != projector else { return }
         if projector != nil { engine.closeImages() }
         projector = installed
-        failed = false
-        noProgressExhausted = false
+        clearFailure()
     }
 
     func ensureStatus() {
@@ -111,8 +116,7 @@ final class LauncherImageSearch: ObservableObject {
         engine.closeImages()
         projector = url
         customProjector = true
-        failed = false
-        noProgressExhausted = false
+        clearFailure()
         defaults?.set(url.path, forKey: "launcher.imageProjector.v1")
     }
 
@@ -120,8 +124,7 @@ final class LauncherImageSearch: ObservableObject {
         guard !loading, !building, engine.hasDatabase else { return }
         engine.closeImages()
         loading = true
-        failed = false
-        noProgressExhausted = false
+        clearFailure()
         let command = url.map { ["image-scope", "--", IndexScope.folderPath($0)] } ?? ["image-scope", "--clear"]
         _ = engine.run(command) { [weak self] response in
             guard let self else { return }
@@ -200,13 +203,14 @@ final class LauncherImageSearch: ObservableObject {
         buildStartVectors = max(existingVectors ?? 0, scope?.vectors ?? 0)
         checked = 0
         indexedInCurrentBuild = 0
-        noProgressExhausted = false
+        let cursor = resumeAfter
+        if cursor == nil { addedInPass = false }
+        clearFailure()
         limited = false
-        failed = false
         if engine.supportsStreamingBatches {
-            streamBuild(projector: projector, generation: generation, maxBatches: maxBatches)
+            streamBuild(after: cursor, projector: projector, generation: generation, maxBatches: maxBatches)
         } else {
-            batch(after: nil, projector: projector, generation: generation, remainingBatches: maxBatches)
+            batch(after: cursor, projector: projector, generation: generation, remainingBatches: maxBatches)
         }
     }
 
@@ -242,19 +246,16 @@ final class LauncherImageSearch: ObservableObject {
                 customProjector = false
                 defaults?.removeObject(forKey: "launcher.imageProjector.v1")
                 self.projector = nil
-                failed = false
-                noProgressExhausted = false
+                clearFailure()
             }
         }
     }
 
-    private func finishBuild(succeeded: Bool, bounded: Bool = false) {
-        lastBuildWasBounded = bounded
-        if succeeded, indexedInCurrentBuild == 0, !limited {
-            noProgressExhausted = true
-        } else if bounded {
-            noProgressExhausted = false
-        }
+    private func finishBuild(succeeded: Bool, resumeAfter cursor: String? = nil) {
+        resumeAfter = cursor
+        lastBuildWasBounded = cursor != nil
+        addedInPass = addedInPass || indexedInCurrentBuild > 0
+        noProgressExhausted = succeeded && cursor == nil && !addedInPass && !limited
         if let onBuildFinished {
             onBuildFinished()
         } else {
@@ -262,8 +263,8 @@ final class LauncherImageSearch: ObservableObject {
         }
     }
 
-    private func streamBuild(projector: URL, generation: Int, maxBatches: Int?) {
-        let args = ["image-index", "--projector", projector.path, "--stream", "--max", "16"] + engine.gemmaOptions
+    private func streamBuild(after cursor: String?, projector: URL, generation: Int, maxBatches: Int?) {
+        let args = engine.imageIndexArguments(projector: projector, after: cursor, stream: true)
         var sawBatch = false
         var batchesSeen = 0
         process = engine.run(args, onLine: { [weak self] line in
@@ -274,12 +275,13 @@ final class LauncherImageSearch: ObservableObject {
             self.indexedInCurrentBuild += batch.indexed
             self.checked += batch.indexed + batch.reused
             self.limited = batch.limited
-            if let maxBatches, batchesSeen >= maxBatches {
+            if let maxBatches, batchesSeen >= maxBatches, !batch.limited,
+               let next = batch.next_after, next != cursor {
                 self.generation += 1
                 self.process?.terminate()
                 self.process = nil
                 self.building = false
-                self.finishBuild(succeeded: true, bounded: true)
+                self.finishBuild(succeeded: true, resumeAfter: next)
             }
         }, priority: .background) { [weak self] response in
             guard let self, self.generation == generation else { return }
@@ -295,8 +297,7 @@ final class LauncherImageSearch: ObservableObject {
     }
 
     private func batch(after cursor: String?, projector: URL, generation: Int, remainingBatches: Int? = nil) {
-        let args = ["image-index", "--projector", projector.path, "--max", "16"] + engine.gemmaOptions
-            + (cursor.map { ["--after", $0] } ?? [])
+        let args = engine.imageIndexArguments(projector: projector, after: cursor, stream: false)
         process = engine.run(args, priority: .background) { [weak self] response in
             guard let self, self.generation == generation else { return }
             self.process = nil
@@ -310,12 +311,13 @@ final class LauncherImageSearch: ObservableObject {
             self.checked += batch.indexed + batch.reused
             self.limited = batch.limited
             let exhaustedLimit = remainingBatches.map { $0 <= 1 } ?? false
-            if !exhaustedLimit, !batch.limited, let next = batch.next_after, next != cursor {
+            let continuation = batch.limited || batch.next_after == cursor ? nil : batch.next_after
+            if !exhaustedLimit, let next = continuation {
                 self.batch(after: next, projector: projector, generation: generation,
                            remainingBatches: remainingBatches.map { $0 - 1 })
             } else {
                 self.building = false
-                self.finishBuild(succeeded: true, bounded: exhaustedLimit && batch.next_after != nil && !batch.limited)
+                self.finishBuild(succeeded: true, resumeAfter: continuation)
             }
         }
         if let process { _ = setpriority(PRIO_PROCESS, UInt32(process.processIdentifier), 10) }

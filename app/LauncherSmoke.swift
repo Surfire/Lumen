@@ -7744,6 +7744,14 @@ final class LauncherSmoke {
         elif command == 'image-status':
             vectors = 4 if (root / 'img-done').exists() else 0
             print(json.dumps(dict(root=str(root), vectors=vectors)))
+        elif command == 'image-index' and (root / 'cursor-test').exists():
+            cursor = args[args.index('--after') + 1] if '--after' in args else None
+            batches = {None: (0, 16, 'mtime:100:60'), 'mtime:100:60': (0, 16, 'mtime:100:44'),
+                       'mtime:100:44': (1, 0, None)}
+            indexed, reused, next_after = batches[cursor]
+            with (root / 'cursors').open('a') as f:
+                f.write((cursor or 'start') + '\n')
+            print(json.dumps(dict(indexed=indexed, reused=reused, limited=False, next_after=next_after)), flush=True)
         elif command == 'image-index':
             assert '--stream' in args and '--max' in args
             with (root / 'img-launches').open('a') as f:
@@ -7863,6 +7871,37 @@ final class LauncherSmoke {
                   streamImages.lastBuildWasBounded && observedBoundedInCallback &&
                   streamImages.checked == 3 && boundedLaunches == 2,
                   "bounded image bootstrap failed: failed=\(streamImages.failed) exhausted=\(streamImages.noProgressExhausted) bounded=\(streamImages.lastBuildWasBounded) callback=\(observedBoundedInCallback) checked=\(streamImages.checked) launches=\(boundedLaunches)")
+
+        // A bounded turn can contain only previously indexed images. Keep traversing
+        // across turns, including when the saved scope has not changed between reports.
+        try Data().write(to: streamDir.appendingPathComponent("cursor-test"))
+        let cursors = streamDir.appendingPathComponent("cursors")
+        for streaming in [true, false] {
+            try Data().write(to: cursors)
+            let engine = LauncherEngine(executable: streamEngineFile, database: streamDB, supportsStreamingBatches: streaming)
+            let images = LauncherImageSearch(engine: engine, defaults: nil)
+            images.setProjector(streamDir.appendingPathComponent("projector"))
+            images.onBuildFinished = {}
+            let pending = ImageCoverage(enabled: true, vectors: 32, pending: true, limited: false, vector_limit: 1000)
+            for turn in 1...3 {
+                images.applyCoverage(pending, contentRoots: [streamDir.path])
+                images.build(maxBatches: 1)
+                try await until("image turn did not finish") { !images.building }
+                try check(!images.failed && !images.noProgressExhausted &&
+                          images.lastBuildWasBounded == (turn < 3) && images.indexedInCurrentBuild == (turn == 3 ? 1 : 0),
+                          "image turn \(turn) stopped before reaching new images (streaming=\(streaming))")
+            }
+            // Completion and a changed scope both restart at the newest row.
+            for path in [streamDir.path, streamDir.appendingPathComponent("changed").path] {
+                images.applyCoverage(pending, contentRoots: [path])
+                images.build(maxBatches: 1)
+                try await until("image restart did not finish") { !images.building }
+            }
+            let history = try String(contentsOf: cursors, encoding: .utf8).split(separator: "\n")
+            try check(history == ["start", "mtime:100:60", "mtime:100:44", "start", "start"],
+                      "wrong per-turn image cursors (streaming=\(streaming)): \(history)")
+            engine.close()
+        }
 
         // 5. Option A: single-Han visual recall (`mode: "image"`) & slot 6-7 placement.
         try check(Launcher.qualifiesForImageRecall("鹿") &&

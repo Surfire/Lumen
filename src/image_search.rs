@@ -242,6 +242,44 @@ pub(crate) fn migrate_legacy_scope(conn: &mut Connection) -> Result<()> {
     Ok(())
 }
 
+/// File metadata already obtained by the name scanner. Bulk directory reads
+/// report seconds and (for local files) length, while direct events have a full stamp.
+pub(super) enum Observation {
+    Exact(String),
+    Bulk { mtime: i64, size_bytes: i64 },
+}
+
+impl Observation {
+    fn matches(&self, stored: &str) -> bool {
+        match self {
+            Self::Exact(stamp) => crate::index::stamp_matches(stored, stamp),
+            Self::Bulk { mtime, size_bytes } => {
+                let mut parts = stored.split(':').skip(2);
+                let size = parts.next().and_then(|v| v.parse::<i64>().ok());
+                let seconds = parts.next().and_then(|v| v.parse::<i64>().ok());
+                seconds == Some(*mtime) && (*size_bytes < 0 || size == Some(*size_bytes))
+            }
+        }
+    }
+}
+
+/// Remove outdated vectors in the same transaction as the observed file.
+/// Otherwise they count as complete forever even though search rejects the stamp.
+pub(super) fn observe(conn: &Connection, id: i64, observation: &Observation) -> Result<bool> {
+    let stale = conn
+        .prepare_cached("SELECT stamp FROM image_embedding WHERE id=?1")?
+        .query_row([id], |row| {
+            Ok(!observation.matches(row.get_ref(0)?.as_str()?))
+        })
+        .optional()?
+        .unwrap_or(false);
+    if stale {
+        conn.prepare_cached("DELETE FROM image_embedding WHERE id=?1")?
+            .execute([id])?;
+    }
+    Ok(stale)
+}
+
 /// Drop image vectors the given scope no longer covers (inside the caller's
 /// scope transaction).
 pub(crate) fn prune(conn: &Connection, scope: &Scope) -> Result<()> {
@@ -1172,6 +1210,18 @@ pub(crate) fn stored_match(conn: &Connection, id: i64, path: &Path, stamp: &str)
         .is_some_and(|stored| crate::index::stamp_matches(stored, stamp)))
 }
 
+// A lone Han character can retrieve lettering and logos ahead of the
+// depicted object. Give only explicit image retrieval a visual context.
+// Keep the original query for display, lexical search and mixed text results.
+pub(crate) fn image_query(text: &str) -> std::borrow::Cow<'_, str> {
+    let mut chars = text.chars();
+    if chars.next().is_some_and(crate::pinyin::is_han) && chars.next().is_none() {
+        format!("{text}的照片").into()
+    } else {
+        text.into()
+    }
+}
+
 pub struct ImageSearchSession<'a> {
     conn: Connection,
     model: &'a GemmaModel,
@@ -1250,7 +1300,7 @@ impl<'a> ImageSearchSession<'a> {
                 ))
             }
         };
-        let query = worker.encode(text)?;
+        let query = worker.encode(&image_query(text))?;
         read_snapshot(&self.conn, |snapshot| {
             rank_with_query_in_snapshot(snapshot, &mut self.matrix, &query, limit)
         })
@@ -1582,6 +1632,22 @@ mod tests {
         let mut query = vec![0.0; DIMENSIONS];
         query[0] = 1.0;
         query
+    }
+
+    #[test]
+    fn isolated_han_image_queries_get_visual_context_only() {
+        for (term, expected) in [
+            ("鹿", "鹿的照片"),
+            ("山", "山的照片"),
+            ("鹿的照片", "鹿的照片"),
+            ("手绘小鹿", "手绘小鹿"),
+            ("deer", "deer"),
+            ("A", "A"),
+            ("あ", "あ"),
+            ("🐈", "🐈"),
+        ] {
+            assert_eq!(image_query(term), expected);
+        }
     }
 
     #[test]
@@ -2349,6 +2415,54 @@ mod tests {
         assert_eq!(report["images"]["pending"], false);
         assert_eq!(report["images"]["limited"], false);
         assert_eq!(report["images"]["vector_limit"], image_limit());
+
+        // A watcher may see a replacement at the original path with the same size and
+        // second-resolution mtime. Its full file stamp must still requeue only this image.
+        let replacement = root_a.join("replacement");
+        fs::write(&replacement, png).unwrap();
+        set_mtime(&replacement, 1_700_000_000);
+        fs::rename(&replacement, &old_img).unwrap();
+        let scope = saved_index_scope(&reader).unwrap().unwrap();
+        let watch_scope = crate::index::Coverage::new(database.clone(), &scope).unwrap();
+        let changed = crate::index::apply_changes_tracked(
+            writer.as_mut().unwrap(),
+            &watch_scope,
+            [(old_img.clone(), false)].into(),
+        )
+        .unwrap();
+        assert!(changed.changed);
+        let stale = coverage(&reader).unwrap();
+        assert!(stale.pending && stale.vectors == 1);
+
+        // Full scans also see coarse bulk metadata. A changed mtime invalidates the
+        // other stored image even without another unindexed file to trigger a pass.
+        set_mtime(&new_img, 1_700_015_000);
+        crate::scan(&database, &scope).unwrap();
+        let stale = coverage(&reader).unwrap();
+        assert!(stale.pending && stale.vectors == 0);
+        let (step, _) = image_batch_step(
+            &database,
+            &reader,
+            &mut writer,
+            &mut connect,
+            &mut worker,
+            None,
+            4,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(step.unwrap().0.indexed, 2);
+        crate::scan(&database, &scope).unwrap();
+        let fresh = coverage(&reader).unwrap();
+        assert!(!fresh.pending && fresh.vectors == 2);
+        assert_eq!(
+            rank_with_query(&reader, &mut ImageCache::default(), &query_vector(), 5)
+                .unwrap()
+                .len(),
+            2
+        );
 
         // An un-decodable / corrupt image is recorded in image_skip so coverage().pending settles to false
         // until the item's mtime changes.

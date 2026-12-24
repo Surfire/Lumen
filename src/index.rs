@@ -1986,6 +1986,7 @@ enum Pending {
         size_bytes: i64,
         legacy: Option<Box<LegacyDocument>>,
         content: Option<crate::content::Observation>,
+        image: Option<crate::image_search::Observation>,
     },
     Gap {
         path: PathBuf,
@@ -2523,9 +2524,8 @@ fn visit_entry(
         let mut content = None;
         let explicit = coverage.scope.content_roots.is_some();
         let resident = resident_content_availability(availability, explicit);
-        if !directory
-            && !is_symlink
-            && coverage.permits_content(&path)
+        let content_file = !directory && !is_symlink && coverage.permits_content(&path);
+        if content_file
             && let Some(kind) = crate::content::eligible_kind(coverage, &path)
             && (resident || !explicit)
         {
@@ -2591,18 +2591,29 @@ fn visit_entry(
                 (None, None) => cached.as_ref().expect("bulk file metadata").size_bytes,
             }
         };
+        let mtime = match (&metadata, &symlink_entry) {
+            (Some(meta), _) => mtime_seconds(meta),
+            (None, Some((_, resolved))) => mtime_seconds(&resolved.metadata),
+            (None, None) => cached.as_ref().expect("bulk file metadata").mtime,
+        };
+        let image = (content_file
+            && explicit
+            && resident
+            && coverage.scope.content_filter.enable_images
+            && crate::image_decode::supported_path(&path))
+        .then(|| match &metadata {
+            Some(meta) => crate::image_search::Observation::Exact(stamp(meta)),
+            None => crate::image_search::Observation::Bulk { mtime, size_bytes },
+        });
         pending.push(Pending::Item {
             path: path.clone(),
             directory,
             availability,
-            mtime: match (&metadata, &symlink_entry) {
-                (Some(meta), _) => mtime_seconds(meta),
-                (None, Some((_, resolved))) => mtime_seconds(&resolved.metadata),
-                (None, None) => cached.as_ref().expect("bulk file metadata").mtime,
-            },
+            mtime,
             size_bytes,
             legacy,
             content,
+            image,
         });
     }
     if path == target {
@@ -3322,6 +3333,7 @@ impl<'a> Walk<'a> {
                             size_bytes,
                             legacy,
                             content,
+                            image,
                         } => {
                             let path_text = path.to_str().expect("checked UTF-8 path");
                             let display = path
@@ -3465,6 +3477,10 @@ impl<'a> Walk<'a> {
                                 let _ = delete_size_stmt.execute([id])?;
                             }
                             if first {
+                                if let Some(observation) = image {
+                                    self.changed |=
+                                        crate::image_search::observe(&tx, id, observation)?;
+                                }
                                 if let Some(document) = legacy {
                                     apply_document_in_tx(
                                         &tx,

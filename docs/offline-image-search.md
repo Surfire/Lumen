@@ -4,7 +4,10 @@ Image search has an explicit local folder separate from the name and document
 indexes. The engine supports single-frame PNG and JPEG on Apple Silicon.
 ImageIO downsamples already-read bytes to at most 512 pixels per side. The
 worker encodes those pixels into the same 768-dimensional space as text queries
-using the pinned EmbeddingGemma 2 Q8 model and vision projector. Input filenames,
+using the pinned EmbeddingGemma 2 Q8 model and vision projector. For an explicit image search with a single Han character, the text encoder
+receives a photo description (for example, `img 鹿` uses `鹿的照片`). Longer
+descriptions, text search and mixed recall keep the original query. This
+uses one model request and does not change stored image vectors. Input filenames,
 OCR and extracted document text are never sent to the image encoder.
 
 Use the existing local Gemma 2 installation and stage the optional

@@ -121,8 +121,7 @@ pub(crate) fn readings_for_test() -> Vec<(
         .collect()
 }
 
-#[cfg_attr(target_os = "macos", allow(dead_code))]
-fn is_han(c: char) -> bool {
+pub(crate) fn is_han(c: char) -> bool {
     matches!(c, '\u{3400}'..='\u{9fff}' | '\u{20000}'..='\u{2ffff}')
 }
 

@@ -78,6 +78,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     private var browsingHistory = false
     private var pasteActivation: AnyCancellable?
     private var pasteActivationTimeout: DispatchWorkItem?
+    private var clipboardCopyTask: Task<Void, Never>?
+    private var clipboardCopyToken: UInt64 = 0
+    private var clipboardEditSaveTask: Task<Void, Never>?
+    private var clipboardEditSaveToken: UInt64 = 0
     private var statusItem: NSStatusItem?
     private var statusSymbol: String?
     private(set) var statusMenu: NSMenu?
@@ -1325,6 +1329,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     private func dismissPanel(forPaste: Bool) {
         guard searchPresented else { return }
         if !clipboard.pendingDeletion.isEmpty { clipboard.finishDeletion(confirm: false) }
+        clipboardCopyTask?.cancel()
+        clipboardCopyTask = nil
+        clipboardEditSaveTask?.cancel()
+        clipboardEditSaveTask = nil
         geometryController.flushPendingSaveIfNeeded(for: panel, isPresented: searchPresented)
         searchPresentationGeneration &+= 1
         let dismissGeneration = searchPresentationGeneration
@@ -1916,15 +1924,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     private func copyClipboardItem(_ id: Int64, reopen: Bool = false) {
         guard searchPresented, commands.isClipboardCommand, commands.clipboardSelection == id else { return }
         let clips = commands.selectedClips
-        guard case .clipboard(let filter) = commands.resolution,
-              clipboard.copySelection(clips) else { return }
+        guard case .clipboard(let filter) = commands.resolution, !clips.isEmpty else { return }
+        let presentation = searchPresentationGeneration
+        let expectedGeneration = clipboard.clearGeneration
         let ids = Set(clips.map(\.id))
-        guard reopen else { dismissAndPaste(historyIDs: ids); return }
-        dismissAndPaste(historyIDs: ids) { [weak self] in
-            guard let self, !self.searchPresented else { return }
-            self.showClipboardSearch()
-            if !filter.isEmpty { self.setSearchFieldAndRoute(filter) }
-            self.commands.restoreClipboardSelection(ids, focus: id)
+        clipboardCopyTask?.cancel()
+        clipboardCopyToken &+= 1
+        let token = clipboardCopyToken
+        clipboardCopyTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.clipboardCopyToken == token {
+                    self.clipboardCopyTask = nil
+                }
+            }
+            let copied = await self.clipboard.copySelection(clips)
+            guard !Task.isCancelled,
+                  copied,
+                  self.searchPresented,
+                  self.searchPresentationGeneration == presentation,
+                  self.clipboard.clearGeneration == expectedGeneration,
+                  self.commands.isClipboardCommand else { return }
+            guard reopen else { self.dismissAndPaste(historyIDs: ids); return }
+            self.dismissAndPaste(historyIDs: ids) { [weak self] in
+                guard let self, !self.searchPresented else { return }
+                self.showClipboardSearch()
+                if !filter.isEmpty { self.setSearchFieldAndRoute(filter) }
+                self.commands.restoreClipboardSelection(ids, focus: id)
+            }
         }
     }
 
@@ -3820,18 +3847,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
 
     private func saveActiveClipboardEditIfNeeded() -> Bool {
         guard searchPresented, commands.isClipboardCommand, let id = commands.editingClipboardID else { return false }
+        guard clipboardEditSaveTask == nil, !commands.isSavingClipboardEdit else { return true }
         let draft = commands.editingClipboardDraft
         guard !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             commands.setClipboardEditError(model.t("内容不能为空。", "Text cannot be empty."))
             return true
         }
-        if clipboard.updateText(id: id, text: draft) {
-            commands.cancelClipboardEdit()
-            commands.updateClipboard(clipboard.items)
-            commands.chooseClipboard(id)
-            focusSearch()
-        } else {
-            commands.setClipboardEditError(model.t("无法保存更改。", "Could not save changes."))
+        let presentation = searchPresentationGeneration
+        let expectedGeneration = clipboard.clearGeneration
+        commands.setSavingClipboardEdit(true)
+        clipboardEditSaveToken &+= 1
+        let token = clipboardEditSaveToken
+        clipboardEditSaveTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.clipboardEditSaveToken == token {
+                    self.clipboardEditSaveTask = nil
+                    self.commands.setSavingClipboardEdit(false)
+                }
+            }
+            let updated = await self.clipboard.updateText(id: id, text: draft)
+            guard !Task.isCancelled,
+                  self.searchPresented,
+                  self.searchPresentationGeneration == presentation,
+                  self.clipboard.clearGeneration == expectedGeneration,
+                  self.commands.isClipboardCommand,
+                  self.commands.editingClipboardID == id else { return }
+            if updated {
+                self.commands.cancelClipboardEdit()
+                self.commands.updateClipboard(self.clipboard.items)
+                self.commands.chooseClipboard(id)
+                self.focusSearch()
+            } else {
+                self.commands.setClipboardEditError(self.model.t("无法保存更改。", "Could not save changes."))
+            }
         }
         return true
     }

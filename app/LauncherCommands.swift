@@ -227,6 +227,8 @@ final class LauncherCommands: ObservableObject {
     @Published private(set) var editingClipboardID: Int64?
     @Published var editingClipboardDraft = ""
     @Published private(set) var editingClipboardError: String?
+    @Published private(set) var isSavingClipboardEdit = false
+    @Published private(set) var isMergingClipboard = false
     @Published private(set) var windowRows: [LaunchAction] = []
     @Published private(set) var windowSelection = 0
     @Published private(set) var answer: LumenQuickAnswer.State = .idle
@@ -536,10 +538,19 @@ final class LauncherCommands: ObservableObject {
         if editingClipboardID != nil { editingClipboardID = nil }
         if !editingClipboardDraft.isEmpty { editingClipboardDraft = "" }
         if editingClipboardError != nil { editingClipboardError = nil }
+        if isSavingClipboardEdit { isSavingClipboardEdit = false }
     }
 
     func setClipboardEditError(_ message: String?) {
         editingClipboardError = message
+    }
+
+    func setSavingClipboardEdit(_ saving: Bool) {
+        if isSavingClipboardEdit != saving { isSavingClipboardEdit = saving }
+    }
+
+    func setMergingClipboard(_ merging: Bool) {
+        if isMergingClipboard != merging { isMergingClipboard = merging }
     }
 
     func toggleClipboardMultiSelect() {
@@ -557,6 +568,7 @@ final class LauncherCommands: ObservableObject {
     func exitClipboardMultiSelect() {
         if clipboardMultiSelect { clipboardMultiSelect = false }
         if !clipboardSelectedIDs.isEmpty { clipboardSelectedIDs = [] }
+        if isMergingClipboard { isMergingClipboard = false }
     }
 
     func toggleClipboardSelected(_ id: Int64) {

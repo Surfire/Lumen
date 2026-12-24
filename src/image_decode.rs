@@ -3,6 +3,7 @@ use std::path::Path;
 
 pub(super) const MAX_FILE_BYTES: u64 = 12 * 1024 * 1024;
 
+#[cfg(any(target_os = "macos", windows, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ImageKind {
     Png,
@@ -33,6 +34,7 @@ pub(super) fn supported_path(path: &Path) -> bool {
     })
 }
 
+#[cfg(any(target_os = "macos", windows, test))]
 fn sniff(bytes: &[u8]) -> Option<ImageKind> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Some(ImageKind::Png);

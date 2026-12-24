@@ -941,6 +941,58 @@ impl Seek for CheckedLocalFile {
     }
 }
 
+/// Both indexing and on-demand reads must reject symlinks in ancestors.
+#[cfg(unix)]
+pub(crate) fn open_document_no_follow(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::{ffi::OsStrExt, io::FromRawFd};
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+        // SAFETY: zero is valid for every open_how field. The syscall
+        // borrows the NUL-terminated name and this fixed-size input only.
+        let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+        how.flags = (libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC) as u64;
+        how.resolve = libc::RESOLVE_NO_SYMLINKS;
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                libc::AT_FDCWD,
+                name.as_ptr(),
+                &how,
+                size_of::<libc::open_how>(),
+            )
+        };
+        if fd >= 0 {
+            // SAFETY: openat2 returned a fresh owned descriptor.
+            return Ok(unsafe { File::from_raw_fd(fd as libc::c_int) });
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ENOSYS) {
+            return Err(error);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    let flags = libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK;
+    #[cfg(not(target_os = "macos"))]
+    let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)?;
+    #[cfg(target_os = "linux")]
+    {
+        // Older kernels and some emulators lack openat2. Check the actual
+        // descriptor's resolved path before handing out any bytes.
+        use std::os::fd::AsRawFd;
+        let resolved = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+        if resolved != std::path::absolute(path)? {
+            return Err(io::Error::from_raw_os_error(libc::ELOOP));
+        }
+    }
+    Ok(file)
+}
+
 /// Open a resident regular file (local or hydrated cloud file) without following
 /// symlinks/reparse points and without materializing cloud placeholders.
 #[cfg(unix)]
@@ -955,15 +1007,8 @@ pub(crate) fn open_local_checked(
     if !preflight.is_file() || preflight.len() > limit || !is_resident(path, &preflight) {
         bail!("not a small resident regular file");
     }
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    #[cfg(target_os = "macos")]
-    let flags = libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK;
-    #[cfg(not(target_os = "macos"))]
-    let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(flags)
-        .open(path)?;
+    use std::os::unix::fs::MetadataExt;
+    let file = open_document_no_follow(path)?;
     let opened = file.metadata()?;
     if !opened.is_file()
         || opened.dev() != preflight.dev()
@@ -1238,6 +1283,33 @@ pub(crate) fn decode_codepage(codepage: u32, bytes: &[u8]) -> Option<String> {
                 .map(|&b| crate::legacy_office::cp1252_byte(b))
                 .collect(),
         ),
+        #[cfg(target_os = "linux")]
+        932 | 936 | 949 | 950 => {
+            // These Windows code pages are stateless. Even single-byte
+            // half-width katakana require at most three UTF-8 bytes.
+            let from = std::ffi::CString::new(format!("CP{codepage}")).ok()?;
+            let mut output = vec![0u8; bytes.len().checked_mul(3)?];
+            let mut src = bytes.as_ptr().cast_mut().cast();
+            let mut dst = output.as_mut_ptr().cast();
+            let mut left = bytes.len();
+            let mut room = output.len();
+            // SAFETY: iconv advances the pointers within the supplied bounds
+            // without mutating the source. Each call owns its converter.
+            let converted = unsafe {
+                let cd = libc::iconv_open(c"UTF-8".as_ptr(), from.as_ptr());
+                if cd == (-1isize) as libc::iconv_t {
+                    return None;
+                }
+                let n = libc::iconv(cd, &mut src, &mut left, &mut dst, &mut room);
+                libc::iconv_close(cd);
+                n
+            };
+            if converted != 0 || left != 0 {
+                return None;
+            }
+            output.truncate(output.len() - room);
+            String::from_utf8(output).ok()
+        }
         _ => None,
     }
 }
@@ -2605,7 +2677,12 @@ mod tests {
             fs::write(&nested, b"hello").unwrap();
             let link_dir = root.join("link_dir");
             symlink(&subdir, &link_dir).unwrap();
-            assert!(open_local_checked(&link_dir.join("inside.bin"), 64, None).is_err());
+            let through_link = link_dir.join("inside.bin");
+            assert!(open_local_checked(&through_link, 64, None).is_err());
+            assert!(!crate::index::can_open_document(
+                &through_link,
+                &fs::metadata(&nested).unwrap()
+            ));
         }
 
         // Size cap rejection.
@@ -2640,7 +2717,7 @@ mod tests {
             decode_codepage(1252, &[0x80, b' ', 0x93, b'c', b'a', b'f', 0xE9, 0x94]).as_deref(),
             Some("€ “café”")
         );
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         {
             // GBK (936): "中文测试"
             assert_eq!(
@@ -2657,6 +2734,14 @@ mod tests {
                 decode_codepage(932, &[0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA]).as_deref(),
                 Some("日本語")
             );
+        }
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                decode_codepage(949, &[0xC7, 0xD1, 0xB1, 0xDB]).as_deref(),
+                Some("한글")
+            );
+            assert_eq!(decode_codepage(936, &[0xD6]), None);
         }
         // Unknown Windows codepage returns None.
         assert_eq!(decode_codepage(999_999, b"abc"), None);
@@ -2987,7 +3072,7 @@ mod tests {
             Some("中文\0abc")
         );
 
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         {
             for codepage in [936, 950, 932] {
                 assert_eq!(

@@ -32,6 +32,7 @@ jobs:
     if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.warm_only) }}
     runs-on: ubuntu-latest
     outputs:
+      run_linux_core: ${{ steps.scope.outputs.run_linux_core }}
       run_macos_rust: ${{ steps.scope.outputs.run_macos_rust }}
       run_macos_app: ${{ steps.scope.outputs.run_macos_app }}
       run_macos_intel: ${{ steps.scope.outputs.run_macos_intel }}
@@ -96,6 +97,29 @@ jobs:
       - name: Check Windows launcher formatting
         if: steps.scope.outputs.run_win_app == 'true'
         run: cargo fmt --manifest-path windows/Cargo.toml --check
+
+  verify-linux:
+    needs: preflight
+    if: needs.preflight.outputs.run_linux_core == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache shared core dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: lumen-linux-core
+
+      - name: Verify Linux x86_64 core
+        run: |
+          cargo clippy --workspace --locked --all-targets -- -D warnings
+          cargo test --workspace --locked
 
   verify:
     needs: preflight
@@ -274,7 +298,7 @@ jobs:
         run: cargo build --manifest-path windows/Cargo.toml --locked --release
 
   ci-gate:
-    needs: [preflight, verify, verify-macos-intel, verify-windows]
+    needs: [preflight, verify, verify-macos-intel, verify-windows, verify-linux]
     if: ${{ always() && !cancelled() && !(github.event_name == 'workflow_dispatch' && inputs.warm_only) }}
     runs-on: ubuntu-latest
     steps:
@@ -283,11 +307,13 @@ jobs:
           PREFLIGHT_RESULT: ${{ needs.preflight.result }}
           VERIFY_RESULT: ${{ needs.verify.result }}
           VERIFY_INTEL_RESULT: ${{ needs.verify-macos-intel.result }}
+          VERIFY_LINUX_RESULT: ${{ needs.verify-linux.result }}
           VERIFY_WINDOWS_RESULT: ${{ needs.verify-windows.result }}
         run: |
           echo "preflight=$PREFLIGHT_RESULT"
           echo "verify=$VERIFY_RESULT"
           echo "verify-macos-intel=$VERIFY_INTEL_RESULT"
+          echo "verify-linux=$VERIFY_LINUX_RESULT"
           echo "verify-windows=$VERIFY_WINDOWS_RESULT"
           if [ "$PREFLIGHT_RESULT" != "success" ]; then
             echo "::error::preflight job did not succeed (result=$PREFLIGHT_RESULT)"
@@ -296,6 +322,7 @@ jobs:
           for pair in \
             "verify:$VERIFY_RESULT" \
             "verify-macos-intel:$VERIFY_INTEL_RESULT" \
+            "verify-linux:$VERIFY_LINUX_RESULT" \
             "verify-windows:$VERIFY_WINDOWS_RESULT"; do
             name="${pair%%:*}"
             res="${pair#*:}"

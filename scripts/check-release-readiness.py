@@ -440,14 +440,15 @@ def check_preflight(version: str, expected_build: str | None) -> list[str]:
         exists = (ROOT / "site" / rel).exists() or (ROOT / rel).exists()
         expect(exists, f"Broken website asset reference in site/index.html: {ref}")
 
-    for js_file in (
-        "site/app.js",
-        "windows/ui/app.js",
-        "windows/ui/agent.js",
-        "windows/ui/settings.js",
-        "windows/ui/preview.js",
-        "windows/ui/i18n.js",
-    ):
+    win_ui_js_files = sorted(
+        str(p.relative_to(ROOT)).replace("\\", "/")
+        for p in (ROOT / "windows/ui").glob("*.js")
+        if p.is_file()
+    )
+    expect(bool(win_ui_js_files), "No JavaScript files discovered under windows/ui/*.js")
+    js_files = ["site/app.js", *win_ui_js_files]
+    expect(bool(js_files), "No JavaScript files discovered for syntax checking")
+    for js_file in js_files:
         rc, out = run_cmd(["node", "--check", js_file])
         expect(rc == 0, f"JS syntax check failed for {js_file}: {out}")
 

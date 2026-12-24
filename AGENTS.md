@@ -75,6 +75,16 @@ cargo test --manifest-path windows/Cargo.toml --locked
 node --test windows/ui/tests/*.test.mjs
 ```
 
+### Scripts, Benchmarks & Preflight (`scripts/` + `benchmarks/launcher-bench/`)
+
+```sh
+python3 -B -m py_compile scripts/*.py
+python3 -B -m unittest discover -s scripts -p 'test_*.py' -v
+python3 -B -m unittest discover -s benchmarks/launcher-bench/tests -t benchmarks/launcher-bench -p 'test_*.py' -v
+python3 -B scripts/check-release-readiness.py --self-test
+python3 -B scripts/check-release-readiness.py
+```
+
 - On Windows, verify packaging with `scripts/build-win-installer.ps1` and perform live desktop/RDP GUI interaction checks before releasing.
 - Keep all existing comments/docstrings unrelated to your changes intact.
 - Never `git push` or touch unrelated branches (`lumen/*`).

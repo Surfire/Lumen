@@ -23,6 +23,9 @@ pub struct SavedPanelPosition {
     pub y: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor_x_dip: Option<i32>,
+    /// Horizontal center as a fraction of the work area, independent of panel width.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub center_x_ppm: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor_y_dip: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -38,6 +41,7 @@ impl SavedPanelPosition {
             x,
             y,
             anchor_x_dip: None,
+            center_x_ppm: None,
             anchor_y_dip: None,
             anchor_dpi: None,
             display_id: None,
@@ -67,10 +71,41 @@ impl SavedPanelPosition {
             x: phys_x,
             y: phys_y,
             anchor_x_dip: Some(round_dip(dx_phys)),
+            center_x_ppm: None,
             anchor_y_dip: Some(round_dip(dy_phys)),
             anchor_dpi: Some(dpi.max(96)),
             display_id: display_id.filter(|s| !s.trim().is_empty()),
         }
+    }
+
+    pub(crate) fn from_panel(
+        (x, y, width): (i32, i32, i32),
+        work: (i32, i32, i32, i32),
+        dpi: u32,
+        display_id: &str,
+    ) -> Self {
+        let mut position = Self::from_work_area(x, y, work, dpi, Some(display_id.to_owned()));
+        let span = i64::from((work.2 - work.0).max(1));
+        // Use the same integer midpoint in both directions, including odd widths.
+        let center = i64::from(x) - i64::from(work.0) + i64::from(width / 2);
+        let ppm = (center * 1_000_000 + span / 2) / span;
+        position.center_x_ppm = Some(ppm.clamp(0, 1_000_000) as u32);
+        position
+    }
+
+    pub(crate) fn panel_origin(
+        &self,
+        work: (i32, i32, i32, i32),
+        dpi: u32,
+        width: i32,
+    ) -> (i32, i32) {
+        let (x, y) = self.resolve_phys_origin(work, dpi);
+        let Some(ppm) = self.center_x_ppm else {
+            return (x, y);
+        };
+        let offset =
+            (i64::from(work.2 - work.0) * i64::from(ppm.min(1_000_000)) + 500_000) / 1_000_000;
+        (work.0 + offset as i32 - width / 2, y)
     }
 
     /// Resolves this saved position into physical screen coordinates inside `work_area` at `dpi`.

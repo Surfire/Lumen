@@ -3146,6 +3146,68 @@ fn pr42_open_in_ai_lazy_submenu_back_and_copy_path_dispatch() {
 }
 
 #[test]
+fn panel_anchor_preserves_center_after_resolution_and_scale_change() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+    let monitor = "monitor:external";
+    // Drag centered on the left-hand monitor at 150%, 80 DIP from the work-area top.
+    let first = (-1920, -100, 0, 980);
+    let x = -960 - scale_logical_px(core.current_logical_size().0, 144) / 2;
+    assert!(
+        core.save_panel_position_anchor(monitor, (x, 20, 1020), first, 144)
+            .is_empty()
+    );
+    let second = (100, 40, 2660, 1480);
+    let (restored_x, restored_y, width, _) =
+        core.restored_panel_rect(monitor, "display:4", second, 120);
+    assert_eq!((restored_x + width / 2, restored_y), (1380, 140));
+    let saved = WinSettings::load(&temp.0.join("settings.json")).unwrap();
+    let anchor = &saved.saved_panel_positions[monitor];
+    assert_eq!(anchor.center_x_ppm, Some(500_000));
+    // Reopen with a different panel width and a 175% monitor.
+    let (wide_x, top) = anchor.panel_origin(second, 168, 1505);
+    assert_eq!((wide_x + 1505 / 2, top), (1380, 180));
+    let odd_width = SavedPanelPosition::from_panel((wide_x, top, 1505), second, 168, monitor);
+    assert_eq!(odd_width.panel_origin(second, 168, 1505), (wide_x, top));
+    assert_eq!(
+        core.restored_panel_rect(monitor, "display:8", first, 144).0,
+        x
+    );
+    // A small work area cannot be overflowed by a fixed minimum size.
+    assert_eq!(
+        compute_panel_window_rect((-200, -70, 0, 80), (680, 400), 192),
+        (-200, -70, 200, 150)
+    );
+
+    // Restore an old monitor without synchronously persisting a migration on wake.
+    let fallback = "display:4";
+    let stable = "monitor:legacy";
+    assert!(core.save_panel_position(fallback, 620, 40).is_empty());
+    let initial = (0, 0, 1920, 1080);
+    assert_eq!(
+        core.restored_panel_rect(stable, fallback, initial, 96).0,
+        620
+    );
+    assert!(core.saved_panel_position(fallback).is_none());
+    let persisted = WinSettings::load(&temp.0.join("settings.json")).unwrap();
+    assert!(persisted.saved_panel_positions.contains_key(fallback));
+    assert!(!persisted.saved_panel_positions.contains_key(stable));
+    // Same monitor with a different adapter name moves to the left at 150%.
+    let (left, top, width, _) =
+        core.restored_panel_rect(stable, "display:6", (-2560, -100, 0, 1340), 144);
+    assert_eq!((left + width / 2, top), (-1280, -40));
+    assert!(core.save_panel_position("display:1", 123, 456).is_empty());
+    let saved = WinSettings::load(&temp.0.join("settings.json")).unwrap();
+    assert_eq!(
+        saved.saved_panel_positions[stable].center_x_ppm,
+        Some(500_000)
+    );
+    assert!(!saved.saved_panel_positions.contains_key(fallback));
+    core.clear_panel_position(stable);
+    assert!(core.saved_panel_position(stable).is_none());
+}
+
+#[test]
 fn per_monitor_panel_positions_restore_resize_and_reset_isolated() {
     let root = std::env::temp_dir().join(format!("lumen-win-pos-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);

@@ -36,9 +36,10 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BLACK_BRUSH, BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetMonitorInfoW,
-    GetStockObject, HBRUSH, HDC, HGDIOBJ, HMONITOR, InvalidateRect, MONITOR_DEFAULTTONEAREST,
-    MONITORINFO, MONITORINFOEXW, MonitorFromPoint, MonitorFromWindow, PAINTSTRUCT,
+    BLACK_BRUSH, BeginPaint, CreateSolidBrush, DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICEW,
+    DeleteObject, EndPaint, EnumDisplayDevicesW, FillRect, GetMonitorInfoW, GetStockObject, HBRUSH,
+    HDC, HGDIOBJ, HMONITOR, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW,
+    MonitorFromPoint, MonitorFromRect, MonitorFromWindow, PAINTSTRUCT,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -78,21 +79,22 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CREATESTRUCTW, CreateWindowExW, DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE,
-    DBT_DEVNODES_CHANGED, DefWindowProcW, DestroyWindow, DispatchMessageW, EVENT_SYSTEM_FOREGROUND,
-    FindWindowW, GA_ROOT, GW_HWNDNEXT, GWL_EXSTYLE, GWLP_USERDATA, GetAncestor, GetClassNameW,
-    GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW, GetTopWindow, GetWindow,
-    GetWindowLongPtrW, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, HTCAPTION, HWND_TOPMOST, IDC_ARROW, IDOK, IsChild, IsIconic,
-    IsWindow, IsWindowVisible, KillTimer, LoadCursorW, MB_ICONERROR, MB_ICONINFORMATION,
-    MB_OKCANCEL, MSG, MessageBoxW, OBJID_WINDOW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-    TranslateMessage, WA_ACTIVE, WA_CLICKACTIVE, WA_INACTIVE, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND,
-    WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND,
-    WM_HOTKEY, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONUP, WM_MOVE,
-    WM_NCCREATE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP,
-    WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN,
+    DBT_DEVNODES_CHANGED, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    EDD_GET_DEVICE_INTERFACE_NAME, EVENT_SYSTEM_FOREGROUND, FindWindowW, GA_ROOT, GW_HWNDNEXT,
+    GWL_EXSTYLE, GWLP_USERDATA, GetAncestor, GetClassNameW, GetClientRect, GetCursorPos,
+    GetForegroundWindow, GetMessageW, GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowLongW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HTCAPTION,
+    HWND_TOPMOST, IDC_ARROW, IDOK, IsChild, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    KillTimer, LoadCursorW, MB_ICONERROR, MB_ICONINFORMATION, MB_OKCANCEL, MSG, MessageBoxW,
+    OBJID_WINDOW, PostMessageW, PostQuitMessage, RegisterClassExW, SPI_SETWORKAREA, SW_HIDE,
+    SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
+    WA_ACTIVE, WA_CLICKACTIVE, WA_INACTIVE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    WM_ACTIVATE, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DEVICECHANGE,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY,
+    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONUP, WM_MOVE, WM_NCCREATE,
+    WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETFOCUS,
+    WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
@@ -670,7 +672,7 @@ fn cursor_monitor_info_and_dpi(fallback_hwnd: Option<HWND>) -> (String, (i32, i3
     point_monitor_info_and_dpi(pt, fallback_hwnd)
 }
 
-fn window_monitor_info_and_dpi(hwnd: HWND) -> (String, (i32, i32, i32, i32), u32) {
+pub(crate) fn window_monitor_info_and_dpi(hwnd: HWND) -> (String, (i32, i32, i32, i32), u32) {
     let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     monitor_info_and_dpi(monitor, Some(hwnd))
 }
@@ -681,6 +683,65 @@ pub fn cursor_monitor_work_area() -> (i32, i32, i32, i32) {
 
 fn window_monitor_work_area(hwnd: HWND) -> (i32, i32, i32, i32) {
     window_monitor_info_and_dpi(hwnd).1
+}
+
+fn monitor_device_key(fallback: &str) -> Option<String> {
+    let device = HSTRING::from(fallback.strip_prefix("display:")?);
+    let mut info = DISPLAY_DEVICEW {
+        cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+        ..Default::default()
+    };
+    for index in 0.. {
+        if !unsafe {
+            EnumDisplayDevicesW(&device, index, &mut info, EDD_GET_DEVICE_INTERFACE_NAME).as_bool()
+        } {
+            break;
+        }
+        if !info.StateFlags.contains(DISPLAY_DEVICE_ACTIVE) {
+            continue;
+        }
+        let end = info.DeviceID.iter().position(|&c| c == 0)?;
+        let id = String::from_utf16(&info.DeviceID[..end]).ok()?;
+        if !id.is_empty() {
+            return Some(format!("monitor:{id}"));
+        }
+    }
+    None
+}
+
+/// WM_DPICHANGED supplies physical coordinates on the destination display.
+/// The current HWND can still belong to the old display during a drag.
+pub(crate) fn apply_suggested_rect(hwnd: HWND, rect: &RECT) {
+    let monitor = unsafe { MonitorFromRect(rect, MONITOR_DEFAULTTONEAREST) };
+    let (_, (left, top, right, bottom), _) = monitor_info_and_dpi(monitor, Some(hwnd));
+    let bounds = RectPx::new(left, top, right, bottom);
+    let mut dest = RectPx::new(rect.left, rect.top, rect.right, rect.bottom);
+    if !unsafe { IsZoomed(hwnd).as_bool() } {
+        dest = dest.clamp_to(&bounds);
+    }
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            dest.left,
+            dest.top,
+            dest.width(),
+            dest.height(),
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+pub(crate) fn fit_current_window(hwnd: HWND) {
+    let mut rect = RECT::default();
+    if unsafe {
+        IsWindowVisible(hwnd).as_bool()
+            && !IsIconic(hwnd).as_bool()
+            && !IsZoomed(hwnd).as_bool()
+            && GetWindowRect(hwnd, &mut rect).is_ok()
+    } {
+        apply_suggested_rect(hwnd, &rect);
+    }
 }
 
 fn show_fatal_error_dialog(owner: Option<HWND>, is_zh: bool, err: &anyhow::Error) {
@@ -1048,6 +1109,7 @@ pub(super) struct ShellRuntime {
     pub(super) dragging_panel: Cell<bool>,
     pub(super) dragging_file: Cell<bool>,
     pub(super) repositioning_panel: Cell<bool>,
+    display_keys: RefCell<std::collections::HashMap<String, String>>,
     pub(super) main_backdrop_active: Cell<bool>,
     pub(super) shutting_down: Cell<bool>,
     pub(super) quitting: Cell<bool>,
@@ -1927,24 +1989,50 @@ impl ShellRuntime {
         }
     }
 
+    fn panel_device_key(&self, fallback: &str) -> String {
+        if let Some(key) = self.display_keys.borrow().get(fallback) {
+            return key.clone();
+        }
+        let key = monitor_device_key(fallback).unwrap_or_else(|| fallback.to_owned());
+        self.display_keys
+            .borrow_mut()
+            .insert(fallback.to_owned(), key.clone());
+        key
+    }
+
     fn reposition_and_resize_main(&self) {
         let Some(hwnd) = self.main_hwnd() else {
             return;
         };
-        let logical = self.core.borrow().current_logical_size();
-        let (monitor_key, work, dpi) = cursor_monitor_info_and_dpi(Some(hwnd));
-        let saved_pos =
-            self.core
-                .borrow()
-                .saved_panel_position_for_work_area(&monitor_key, work, dpi);
-        let (x, y, w, h) = compute_restored_panel_rect(work, saved_pos, logical, dpi);
-        let _reposition_guard = CellFlagGuard::enter(&self.repositioning_panel);
+        let (key, work, dpi) = cursor_monitor_info_and_dpi(Some(hwnd));
+        self.restore_main_on_display(hwnd, &key, work, dpi);
+    }
+
+    fn restore_main_on_display(
+        &self,
+        hwnd: HWND,
+        legacy_key: &str,
+        work: (i32, i32, i32, i32),
+        dpi: u32,
+    ) {
+        if self.repositioning_panel.get() {
+            return;
+        }
+        let _guard = CellFlagGuard::enter(&self.repositioning_panel);
+        let Ok(mut core) = self.core.try_borrow_mut() else {
+            return;
+        };
+        let (x, y, w, h) = if core.settings().saved_panel_positions.is_empty() {
+            compute_panel_window_rect(work, core.current_logical_size(), dpi)
+        } else {
+            core.restored_panel_rect(&self.panel_device_key(legacy_key), legacy_key, work, dpi)
+        };
+        drop(core);
         unsafe {
             let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
         }
-        drop(_reposition_guard);
         if let Some(wv) = self.main_webview.borrow().as_ref() {
-            let _ = wv.resize(w, h);
+            let _ = wv.sync_parent_geometry(hwnd);
         }
     }
 
@@ -1999,9 +2087,8 @@ impl ShellRuntime {
             };
             let (monitor_key, work, dpi) = point_monitor_info_and_dpi(center, Some(hwnd));
             let effects = self.core.borrow_mut().save_panel_position_anchor(
-                &monitor_key,
-                rect.left,
-                rect.top,
+                &self.panel_device_key(&monitor_key),
+                (rect.left, rect.top, rect.right - rect.left),
                 work,
                 dpi,
             );
@@ -2014,7 +2101,10 @@ impl ShellRuntime {
             return;
         };
         let (monitor_key, work, dpi) = window_monitor_info_and_dpi(hwnd);
-        let effects = self.core.borrow_mut().clear_panel_position(&monitor_key);
+        let effects = self
+            .core
+            .borrow_mut()
+            .clear_panel_position(&self.panel_device_key(&monitor_key));
         let logical = self.core.borrow().current_logical_size();
         let (x, y, w, h) = compute_panel_window_rect(work, logical, dpi);
         {
@@ -2739,7 +2829,7 @@ impl ShellRuntime {
         let anchor = owner_hwnd
             .or_else(|| self.main_hwnd())
             .unwrap_or(floating_hwnd);
-        let dpi = unsafe { GetDpiForWindow(anchor) }.max(96);
+        let (_, work, dpi) = window_monitor_info_and_dpi(anchor);
         let (logical_w, logical_h) = match &state {
             PreviewUiState::Ready(payload) if payload.format.eq_ignore_ascii_case("pdf") => {
                 (880, (payload.viewport_height + 44).clamp(520, 780))
@@ -2747,7 +2837,6 @@ impl ShellRuntime {
             PreviewUiState::Ready(payload) => (820, (payload.viewport_height + 44).clamp(360, 760)),
             _ => (820, 480),
         };
-        let work = window_monitor_work_area(anchor);
         let (x, y, w, h) = compute_panel_window_rect(work, (logical_w, logical_h), dpi);
         let was_visible = unsafe { IsWindowVisible(floating_hwnd).as_bool() };
         unsafe {
@@ -4483,6 +4572,7 @@ pub fn run_desktop_shell(start_hidden: bool) -> Result<()> {
         dragging_panel: Cell::new(false),
         dragging_file: Cell::new(false),
         repositioning_panel: Cell::new(false),
+        display_keys: RefCell::new(Default::default()),
         main_backdrop_active: Cell::new(false),
         shutting_down: Cell::new(false),
         quitting: Cell::new(false),
@@ -5174,73 +5264,34 @@ fn handle_main_message(
             }
             LRESULT(0)
         }
-        WM_DISPLAYCHANGE => {
-            if unsafe { IsWindowVisible(hwnd).as_bool() } {
-                runtime.reposition_and_resize_main();
-                if let Some(wv) = runtime.main_webview.borrow().as_ref() {
-                    let _ = wv.notify_parent_window_position_changed();
-                }
+        WM_DISPLAYCHANGE | WM_SETTINGCHANGE
+            if msg == WM_DISPLAYCHANGE || wparam.0 == SPI_SETWORKAREA.0 as usize =>
+        {
+            if msg == WM_DISPLAYCHANGE {
+                runtime.display_keys.borrow_mut().clear();
             }
-            if let Some(fh) = runtime.floating_hwnd()
-                && unsafe { IsWindowVisible(fh).as_bool() }
-            {
-                let (_key, work, _dpi) = window_monitor_info_and_dpi(fh);
-                let mut cur = RECT::default();
-                if unsafe { GetWindowRect(fh, &mut cur).is_ok() } {
-                    let avail_w = (work.2 - work.0).max(320);
-                    let avail_h = (work.3 - work.1).max(240);
-                    let w = (cur.right - cur.left).clamp(320, avail_w);
-                    let h = (cur.bottom - cur.top).clamp(240, avail_h);
-                    let x = cur.left.clamp(work.0, (work.2 - w).max(work.0));
-                    let y = cur.top.clamp(work.1, (work.3 - h).max(work.1));
-                    unsafe {
-                        let _ = SetWindowPos(fh, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-                    }
-                }
-                if let Some(wv) = runtime.floating_webview.borrow().as_ref() {
-                    let _ = wv.notify_parent_window_position_changed();
-                }
+            if unsafe { IsWindowVisible(hwnd).as_bool() } {
+                let (key, work, dpi) = window_monitor_info_and_dpi(hwnd);
+                runtime.restore_main_on_display(hwnd, &key, work, dpi);
             }
             LRESULT(0)
         }
         WM_DPICHANGED => {
             if !runtime.repositioning_panel.get() {
-                let _reposition_guard = CellFlagGuard::enter(&runtime.repositioning_panel);
                 if lparam.0 != 0 {
-                    let suggested = unsafe { &*(lparam.0 as *const RECT) };
-                    let (_key, work, _dpi) = window_monitor_info_and_dpi(hwnd);
-                    let avail_w = (work.2 - work.0).max(320);
-                    let avail_h = (work.3 - work.1).max(240);
-                    let w = (suggested.right - suggested.left).clamp(320, avail_w);
-                    let h = (suggested.bottom - suggested.top).clamp(100, avail_h);
-                    let x = suggested.left.clamp(work.0, (work.2 - w).max(work.0));
-                    let y = suggested.top.clamp(work.1, (work.3 - h).max(work.1));
-                    unsafe {
-                        let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-                    }
+                    let _guard = CellFlagGuard::enter(&runtime.repositioning_panel);
+                    apply_suggested_rect(hwnd, unsafe { &*(lparam.0 as *const RECT) });
                     if let Some(wv) = runtime.main_webview.borrow().as_ref() {
-                        let _ = wv.resize(w, h);
-                        let _ = wv.notify_parent_window_position_changed();
+                        let _ = wv.sync_parent_geometry(hwnd);
                     }
                 } else {
-                    let new_dpi = ((wparam.0 >> 16) as u32).max(96);
-                    let (key, work, _mon_dpi) = window_monitor_info_and_dpi(hwnd);
-                    let (logical, saved_pos) = {
-                        let core = runtime.core.borrow();
-                        (
-                            core.current_logical_size(),
-                            core.saved_panel_position_for_work_area(&key, work, new_dpi),
-                        )
-                    };
-                    let (x, y, w, h) =
-                        compute_restored_panel_rect(work, saved_pos, logical, new_dpi);
-                    unsafe {
-                        let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-                    }
-                    if let Some(wv) = runtime.main_webview.borrow().as_ref() {
-                        let _ = wv.resize(w, h);
-                        let _ = wv.notify_parent_window_position_changed();
-                    }
+                    let (key, work, _) = window_monitor_info_and_dpi(hwnd);
+                    runtime.restore_main_on_display(
+                        hwnd,
+                        &key,
+                        work,
+                        ((wparam.0 >> 16) as u32).max(96),
+                    );
                 }
             }
             LRESULT(0)
@@ -5542,46 +5593,19 @@ unsafe extern "system" fn floating_wnd_proc(
             }
             LRESULT(0)
         }
-        WM_DISPLAYCHANGE => {
-            let (_key, work, _dpi) = window_monitor_info_and_dpi(hwnd);
-            let mut cur = RECT::default();
-            if unsafe { GetWindowRect(hwnd, &mut cur).is_ok() } {
-                let avail_w = (work.2 - work.0).max(320);
-                let avail_h = (work.3 - work.1).max(240);
-                let w = (cur.right - cur.left).clamp(320, avail_w);
-                let h = (cur.bottom - cur.top).clamp(240, avail_h);
-                let x = cur.left.clamp(work.0, (work.2 - w).max(work.0));
-                let y = cur.top.clamp(work.1, (work.3 - h).max(work.1));
-                unsafe {
-                    let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-                }
-            }
+        WM_DISPLAYCHANGE | WM_SETTINGCHANGE
+            if msg == WM_DISPLAYCHANGE || wparam.0 == SPI_SETWORKAREA.0 as usize =>
+        {
+            fit_current_window(hwnd);
             if let Some(wv) = runtime.floating_webview.borrow().as_ref() {
                 let _ = wv.notify_parent_window_position_changed();
             }
             LRESULT(0)
         }
-        WM_DPICHANGED => {
-            if lparam.0 != 0 {
-                let suggested = unsafe { &*(lparam.0 as *const RECT) };
-                let (_key, work, _dpi) = window_monitor_info_and_dpi(hwnd);
-                let avail_w = (work.2 - work.0).max(320);
-                let avail_h = (work.3 - work.1).max(240);
-                let w = (suggested.right - suggested.left).clamp(320, avail_w);
-                let h = (suggested.bottom - suggested.top).clamp(240, avail_h);
-                let x = suggested.left.clamp(work.0, (work.2 - w).max(work.0));
-                let y = suggested.top.clamp(work.1, (work.3 - h).max(work.1));
-                unsafe {
-                    let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-                }
-                let mut client = RECT::default();
-                unsafe {
-                    let _ = GetClientRect(hwnd, &mut client);
-                }
-                if let Some(wv) = runtime.floating_webview.borrow().as_ref() {
-                    let _ = wv.resize(client.right.max(1), client.bottom.max(1));
-                    let _ = wv.notify_parent_window_position_changed();
-                }
+        WM_DPICHANGED if lparam.0 != 0 => {
+            apply_suggested_rect(hwnd, unsafe { &*(lparam.0 as *const RECT) });
+            if let Some(wv) = runtime.floating_webview.borrow().as_ref() {
+                let _ = wv.sync_parent_geometry(hwnd);
             }
             LRESULT(0)
         }

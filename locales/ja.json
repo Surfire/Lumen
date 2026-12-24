@@ -1257,5 +1257,19 @@
   "agent.err_invalid_request_title": "リクエストを処理できませんでした",
   "agent.err_invalid_request_hint": "プロンプトを短くするか、選択中のモデルを確認してください。",
   "agent.err_agent_error_title": "リクエストの実行中にエラーが発生しました",
-  "agent.err_agent_error_hint": "入力内容は保持されています。再試行するか技術詳細を確認できます。"
+  "agent.err_agent_error_hint": "入力内容は保持されています。再試行するか技術詳細を確認できます。",
+  "quick_switch.fill_dialog_app": "{app} のダイアログに入力",
+  "quick_switch.fill_dialog": "ファイルダイアログに入力",
+  "quick_switch.select_in_dialog_app": "{app} のダイアログで選択",
+  "quick_switch.open_folder_in_dialog_app": "{app} のダイアログでこのフォルダを開く",
+  "quick_switch.open_folder_in_dialog": "ファイルダイアログでこのフォルダを開く",
+  "quick_switch.switch_save_folder_app": "{app} の保存先をこのフォルダに切り替え",
+  "quick_switch.switch_save_folder": "保存ダイアログをこのフォルダに切り替え",
+  "quick_switch.switch_save_parent_app": "{app} を親フォルダに切り替え（ファイル名を維持）",
+  "quick_switch.switch_save_parent": "親フォルダに切り替え（ファイル名を維持）",
+  "quick_switch.open_hint": "Enter または右クリックでファイルを入力",
+  "quick_switch.open_hint_macos": "↵ または右クリックでダイアログ内選択",
+  "quick_switch.error_dialog_lost": "対象のファイルダイアログがフォーカスを失ったか閉じられました",
+  "quick_switch.error_uipi_or_rejected": "対象のファイルダイアログに入力できませんでした（管理者権限または拒否）",
+  "quick_switch.error_navigate_failed": "対象のファイルダイアログに移動できませんでした"
 }

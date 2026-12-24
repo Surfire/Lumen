@@ -1257,5 +1257,19 @@
   "agent.err_invalid_request_title": "La requête n’a pas pu être traitée",
   "agent.err_invalid_request_hint": "Essayez de raccourcir votre message ou de vérifier le modèle sélectionné.",
   "agent.err_agent_error_title": "Une erreur est survenue lors de l’exécution",
-  "agent.err_agent_error_hint": "Votre message est conservé. Vous pouvez réessayer ou afficher les détails techniques."
+  "agent.err_agent_error_hint": "Votre message est conservé. Vous pouvez réessayer ou afficher les détails techniques.",
+  "quick_switch.fill_dialog_app": "Remplir dans la boîte de dialogue de {app}",
+  "quick_switch.fill_dialog": "Remplir dans la boîte de dialogue de fichier",
+  "quick_switch.select_in_dialog_app": "Sélectionner dans la boîte de dialogue de {app}",
+  "quick_switch.open_folder_in_dialog_app": "Ouvrir le dossier dans la boîte de dialogue de {app}",
+  "quick_switch.open_folder_in_dialog": "Ouvrir le dossier dans la boîte de dialogue de fichier",
+  "quick_switch.switch_save_folder_app": "Définir ce dossier comme destination d’enregistrement de {app}",
+  "quick_switch.switch_save_folder": "Basculer la boîte d’enregistrement vers ce dossier",
+  "quick_switch.switch_save_parent_app": "Basculer {app} vers le dossier parent (conserver le nom)",
+  "quick_switch.switch_save_parent": "Basculer vers le dossier parent (conserver le nom)",
+  "quick_switch.open_hint": "Entrée ou clic droit pour remplir le fichier",
+  "quick_switch.open_hint_macos": "↵ ou clic droit pour sélectionner dans la boîte de dialogue",
+  "quick_switch.error_dialog_lost": "La boîte de dialogue de fichier cible a perdu le focus ou a été fermée",
+  "quick_switch.error_uipi_or_rejected": "Impossible de remplir la boîte de dialogue de fichier cible (privilèges élevés ou refusé)",
+  "quick_switch.error_navigate_failed": "Impossible de naviguer dans la boîte de dialogue de fichier cible"
 }

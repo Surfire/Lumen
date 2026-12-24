@@ -936,7 +936,7 @@ fn asset(path: &Path, expected: &Asset, verify: bool, cache: &mut Verifications)
         })?;
     let meta = file.metadata()?;
     ensure!(
-        meta.is_file() && meta.len() == expected.size && meta.permissions().mode() & 0o022 == 0,
+        meta.is_file() && meta.len() == expected.size && meta.permissions().mode() & 0o002 == 0,
         "invalid Gemma asset type, size or permissions: {}",
         path.file_name().unwrap_or_default().to_string_lossy()
     );
@@ -2185,6 +2185,14 @@ mod tests {
                 .contains("world-writable")
         );
         fs::set_permissions(&ssd, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Group-writable files under standard Linux/WSL umask 0002 are accepted, while
+        // world-writable files remain rejected.
+        fs::set_permissions(ssd.join(MODEL_FILE), fs::Permissions::from_mode(0o664)).unwrap();
+        assert_eq!(model.check_assets(&manifest, false, None).unwrap(), 0);
+        fs::set_permissions(ssd.join(MODEL_FILE), fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(model.check_assets(&manifest, false, None).is_err());
+        fs::set_permissions(ssd.join(MODEL_FILE), fs::Permissions::from_mode(0o644)).unwrap();
 
         // Individual model files must still be non-symlink regular files (O_NOFOLLOW).
         let target_model = root.join("elsewhere.gguf");

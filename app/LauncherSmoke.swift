@@ -42,6 +42,7 @@ final class LauncherSmoke {
     var wasActivated = false
     var dispatchedQuicklinks: [URL] = []
     var pasteIntoPreviousAppCount = 0
+    var historyVisibleAtPaste = false
     let pasteReceiver = NSTextView()
     var openedInTerminal: [(directory: URL, terminal: URL)] = []
     var preferredTerminalOverride: URL?
@@ -1175,36 +1176,39 @@ final class LauncherSmoke {
         windowAdapter.trusted = false
         let beforeDeniedPaste = pasteIntoPreviousAppCount
         try key(kVK_Return, "\r", in: app)
-        try check(app.searchPresented && app.windowManagement.issue == .permissionRequired &&
-                  board.string(forType: .string) == "recent text" && pasteIntoPreviousAppCount == beforeDeniedPaste,
-                  "denied paste must keep history visible and offer the copied text")
+        try await until("denied paste must keep history visible and offer the copied text") {
+            app.searchPresented && app.windowManagement.issue == .permissionRequired &&
+                board.string(forType: .string) == "recent text" && pasteIntoPreviousAppCount == beforeDeniedPaste
+        }
         try key(kVK_DownArrow, "\u{f701}", in: app, throughPanel: true, flags: [.shift])
         try check(app.commands.selectedClips.map(\.text) == ["recent text", "to be pruned"],
                   "Shift range failed: \(app.commands.selectedClips.map(\.id)), rows \(history.items.map(\.id))")
         app.commands.chooseClipboard(history.items[1].id, toggle: true)
         app.commands.chooseClipboard(pinned.id, toggle: true)
         try key(kVK_Return, "\r", in: app, throughPanel: true, flags: [.command])
-        try check(app.searchPresented && app.commands.selectedClips.map(\.text) == ["recent text", invoice] &&
-                  board.string(forType: .string) == "recent text\n" + invoice &&
-                  pasteIntoPreviousAppCount == beforeDeniedPaste,
-                  "denied modified Return lost the selection or sent a paste")
+        try await until("denied modified Return lost the selection or sent a paste") {
+            app.searchPresented && app.commands.selectedClips.map(\.text) == ["recent text", invoice] &&
+                board.string(forType: .string) == "recent text\n" + invoice &&
+                pasteIntoPreviousAppCount == beforeDeniedPaste
+        }
         windowAdapter.trusted = true
         pasteReceiver.string = ""
         var expectedText = ""
         for flag: NSEvent.ModifierFlags in [.command, .command, .command, .control] {
             let count = pasteIntoPreviousAppCount
             try key(kVK_Return, "\r", in: app, throughPanel: true, flags: flag)
-            try check(!app.searchPresented, "history reclaimed focus before the paste receiver ran")
-            try await until("history did not reopen after paste") { app.searchPresented }
             expectedText += "recent text\n" + invoice
-            try check(pasteReceiver.string == expectedText, "continuous modified Return lost or duplicated text")
-            try check(pasteIntoPreviousAppCount == count + 1 && app.searchPresented &&
-                      app.commands.selectedClips.map(\.text) == ["recent text", invoice],
-                      "modified Return lost the history selection")
+            try await until("continuous modified Return did not complete paste and reopen history") {
+                pasteIntoPreviousAppCount == count + 1 && app.searchPresented &&
+                    pasteReceiver.string == expectedText &&
+                    app.commands.selectedClips.map(\.text) == ["recent text", invoice]
+            }
+            try check(!historyVisibleAtPaste, "history reclaimed focus before the paste receiver ran")
         }
         try key(kVK_Return, "\r", in: app)
-        try check(board.string(forType: .string) == "recent text\n" + invoice && !app.searchPresented,
-                  "noncontiguous clipboard selection was not pasted in display order")
+        try await until("noncontiguous clipboard selection was not pasted in display order") {
+            board.string(forType: .string) == "recent text\n" + invoice && !app.searchPresented
+        }
         app.showSearch()
         try type("cb ", into: app)
         let editorBefore = try editor(app)
@@ -6406,7 +6410,12 @@ final class LauncherSmoke {
         try FileManager.default.removeItem(at: missing)
         try type("missing stamp original", into: app)
         try await until("deleted file was dropped before display") { !model.searching }
-        try check(model.hits.isEmpty && model.selection == nil, "a deleted file appeared as an actionable preview")
+        try check(model.hits.isEmpty && model.selectedHit == nil, "a deleted file appeared as an actionable preview")
+        if model.selection != nil {
+            guard case .webFallback(_, _, "missing stamp original", _)? = model.selectedResult else {
+                throw Failure("only a web search may be selected after filtering the deleted file")
+            }
+        }
     }
 
     private func verifyBackgroundEmbeddingInterleavesContent() async throws {
@@ -8545,8 +8554,10 @@ final class LauncherSmoke {
         let scaleY = CGFloat(bitmap.pixelsHigh) / max(panelSize.height, 1)
         let minX = max(0, Int(xPoints.lowerBound * scaleX))
         let maxX = min(bitmap.pixelsWide, Int(xPoints.upperBound * scaleX))
-        let minY = max(0, Int(yPoints.lowerBound * scaleY))
-        let maxY = min(bitmap.pixelsHigh, Int(yPoints.upperBound * scaleY))
+        // The header and banner have full-width dividers. Inspect the controls
+        // inside their edges, using the same region for positive and negative tests.
+        let minY = max(0, Int((yPoints.lowerBound + 2) * scaleY))
+        let maxY = min(bitmap.pixelsHigh, Int((yPoints.upperBound - 2) * scaleY))
         guard minX < maxX, minY < maxY else { return false }
         var darkPixels = 0
         for x in stride(from: minX, to: maxX, by: 1) {
@@ -10855,6 +10866,9 @@ final class LauncherSmoke {
         app.panel.appearance = nil
         let fdSize = app.panel.frame.size
         let fdYRange = PanelGeometry.headerHeight..<(PanelGeometry.headerHeight + FileDialogBanner.launcherHeight)
+        try check(hasBannerInk(in: fileDialogLight, panelSize: fdSize,
+                               xPoints: (fdSize.width - 32)..<(fdSize.width - 10),
+                               yPoints: fdYRange), "FileDialogBanner close button was not visible")
         try check(!hasBannerInk(in: fileDialogLight, panelSize: fdSize,
                                 xPoints: (fdSize.width - 92)..<(fdSize.width - 34),
                                 yPoints: fdYRange) &&

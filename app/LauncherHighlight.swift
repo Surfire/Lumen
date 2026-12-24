@@ -69,6 +69,16 @@ struct LauncherHighlight {
                 tokens.append((word, word.precomposedStringWithCompatibilityMapping.lowercased(), quoted))
             }
         }
+        // Printable ASCII has just one whitespace byte. Without quoting or escapes
+        // we can pass whole words to the same normalizer instead of growing each word.
+        if isPrintableASCII(query),
+           !query.utf8.contains(UInt8(ascii: "\"")), !query.utf8.contains(UInt8(ascii: "\\")) {
+            for part in query.utf8.split(separator: UInt8(ascii: " ")) {
+                word = String(decoding: part, as: UTF8.self)
+                push()
+            }
+            return tokens
+        }
         var index = query.startIndex
         while index < query.endIndex {
             let character = query[index]

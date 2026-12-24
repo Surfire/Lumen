@@ -34,6 +34,7 @@ pub struct HostCore {
     pub(super) selected_index: usize,
     pub(super) overlay: OverlayState,
     pub(super) context_items: Vec<ContextActionItem>,
+    pub(super) context_menu_dialog: Option<DialogContext>,
     pub(super) preview_state: PreviewUiState,
     pub(super) preview_sheet_index: usize,
     pub(super) preview_pdf_page: usize,
@@ -251,6 +252,7 @@ impl HostCore {
             selected_index: 0,
             overlay: OverlayState::None,
             context_items: Vec::new(),
+            context_menu_dialog: None,
             preview_state: PreviewUiState::Hidden,
             preview_sheet_index: 0,
             preview_pdf_page: 0,
@@ -435,7 +437,7 @@ impl HostCore {
     }
 
     pub(super) fn app_build_number() -> &'static str {
-        option_env!("LUMEN_BUILD_NUMBER").unwrap_or("89")
+        option_env!("LUMEN_BUILD_NUMBER").unwrap_or("90")
     }
 
     pub fn record_diagnostic(&mut self, level: &str, component: &str, message: impl AsRef<str>) {
@@ -1100,6 +1102,7 @@ impl HostCore {
         self.ai_card_open = false;
         self.script_card_open = false;
         self.active_dialog = None;
+        self.context_menu_dialog = None;
         self.quick_switch_folders.clear();
         self.refresh_results_with_options(false, true);
         self.pending_force_query_sync.store(true, Ordering::Release);
@@ -1123,6 +1126,7 @@ impl HostCore {
         self.script_arg_prompt_open = false;
         self.overlay = OverlayState::None;
         self.context_items.clear();
+        self.context_menu_dialog = None;
         self.preview_state = PreviewUiState::Hidden;
         self.active_dialog = None;
         self.quick_switch_folders.clear();
@@ -1258,6 +1262,7 @@ impl HostCore {
         self.ai_card_open = false;
         self.script_card_open = false;
 
+        self.context_menu_dialog = None;
         self.active_dialog = self.dialog_adapter.active_dialog_for_hwnd(foreground_hwnd);
         self.quick_switch_clipboard_dir = self
             .captured_context

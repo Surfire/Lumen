@@ -85,6 +85,7 @@ protocol FileDialogAXAdapter: Sendable {
     func pid(of element: FileDialogAXElement) -> pid_t?
     func bundleIdentifier(for pid: pid_t) -> String?
     func runningApplicationPIDs(bundleIdentifier: String) -> [pid_t]
+    func visibleRegularAppSnapshots(excludingPID: pid_t, limit: Int) -> [FrontmostAppSnapshot]
     func isApplicationActive(pid: pid_t) -> Bool
     func activateApplication(pid: pid_t) -> Bool
     func elementAttribute(_ attribute: String, of element: FileDialogAXElement) -> FileDialogAXElement?
@@ -95,6 +96,12 @@ protocol FileDialogAXAdapter: Sendable {
     func setStringAttribute(_ attribute: String, value: String, on element: FileDialogAXElement) -> Bool
     func performAction(_ action: String, on element: FileDialogAXElement) -> Bool
     func postKeyboardShortcut(keyCode: CGKeyCode, flags: CGEventFlags) -> Bool
+}
+
+extension FileDialogAXAdapter {
+    func visibleRegularAppSnapshots(excludingPID: pid_t, limit: Int) -> [FrontmostAppSnapshot] {
+        []
+    }
 }
 
 /// Production Accessibility adapter using bounded 0.25s timeouts and CGEvent shortcuts.
@@ -141,6 +148,36 @@ struct NativeFileDialogAXAdapter: FileDialogAXAdapter {
         NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier)
             .map(\.processIdentifier)
             .filter { $0 > 0 }
+    }
+
+    func visibleRegularAppSnapshots(excludingPID: pid_t, limit: Int) -> [FrontmostAppSnapshot] {
+        guard limit > 0,
+              let windowInfoList = CGWindowListCopyWindowInfo(
+                  [.optionOnScreenOnly, .excludeDesktopElements],
+                  kCGNullWindowID
+              ) as? [[String: Any]] else {
+            return []
+        }
+        var snapshots: [FrontmostAppSnapshot] = []
+        var seenPIDs = Set<pid_t>()
+        for info in windowInfoList {
+            guard let pidNumber = info[kCGWindowOwnerPID as String] as? NSNumber else { continue }
+            let pid = pid_t(pidNumber.int32Value)
+            guard pid > 0, pid != excludingPID, seenPIDs.insert(pid).inserted else { continue }
+            guard let app = NSRunningApplication(processIdentifier: pid),
+                  app.activationPolicy == .regular else {
+                continue
+            }
+            snapshots.append(FrontmostAppSnapshot(
+                pid: pid,
+                bundleIdentifier: app.bundleIdentifier,
+                localizedName: app.localizedName
+            ))
+            if snapshots.count >= limit {
+                break
+            }
+        }
+        return snapshots
     }
 
     func isApplicationActive(pid: pid_t) -> Bool {
@@ -300,12 +337,36 @@ final class FileDialogBridge {
         detectActiveDialog(frontmost: FrontmostAppSnapshot(frontmostApp))
     }
 
-    nonisolated func detectActiveDialog(frontmost: FrontmostAppSnapshot?) -> FileDialogContext? {
-        guard axAdapter.isProcessTrusted(),
-              let frontmost,
-              frontmost.pid > 0 else {
+    nonisolated func detectActiveDialog(
+        frontmost: FrontmostAppSnapshot?,
+        allowVisibleFallback: Bool = true
+    ) -> FileDialogContext? {
+        guard axAdapter.isProcessTrusted() else {
             return nil
         }
+
+        if let frontmost, frontmost.pid > 0,
+           let frontmostDialog = detectDialogInFrontmost(frontmost) {
+            return frontmostDialog
+        }
+
+        guard allowVisibleFallback else {
+            return nil
+        }
+
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let checkedFrontmostPID = frontmost?.pid
+        for candidate in axAdapter.visibleRegularAppSnapshots(excludingPID: ownPID, limit: 6) {
+            guard candidate.pid > 0, candidate.pid != checkedFrontmostPID else { continue }
+            if let fallbackDialog = detectVisibleDialogInApp(candidate) {
+                return fallbackDialog
+            }
+        }
+
+        return detectVisibleDialogInOpenAndSaveService()
+    }
+
+    nonisolated private func detectDialogInFrontmost(_ frontmost: FrontmostAppSnapshot) -> FileDialogContext? {
         let pid = frontmost.pid
         let appName = frontmost.localizedName ?? frontmost.bundleIdentifier ?? "App"
         let bundleID = frontmost.bundleIdentifier
@@ -347,26 +408,98 @@ final class FileDialogBridge {
         }
         appendWindowCandidate(axAdapter.elementAttribute(kAXMainWindowAttribute as String, of: appElement))
 
+        return inspectWindowCandidates(
+            windowCandidates,
+            appPID: pid,
+            appName: appName,
+            appBundleID: bundleID,
+            defaultServicePID: nil
+        )
+    }
+
+    nonisolated private func detectVisibleDialogInApp(_ snapshot: FrontmostAppSnapshot) -> FileDialogContext? {
+        guard let appElement = axAdapter.applicationElement(for: snapshot.pid) else { return nil }
+        let appName = snapshot.localizedName ?? snapshot.bundleIdentifier ?? "App"
+        var windowCandidates: [FileDialogAXElement] = []
+        var seenWindows = Set<FileDialogAXElement>()
+
+        func appendWindowCandidate(_ element: FileDialogAXElement?) {
+            guard let element, seenWindows.insert(element).inserted else { return }
+            windowCandidates.append(element)
+        }
+
+        appendWindowCandidate(axAdapter.elementAttribute(kAXFocusedWindowAttribute as String, of: appElement))
+        appendWindowCandidate(axAdapter.elementAttribute(kAXMainWindowAttribute as String, of: appElement))
+        for window in axAdapter.elementsAttribute(kAXWindowsAttribute as String, of: appElement).prefix(4) {
+            appendWindowCandidate(window)
+        }
+
+        return inspectWindowCandidates(
+            windowCandidates,
+            appPID: snapshot.pid,
+            appName: appName,
+            appBundleID: snapshot.bundleIdentifier,
+            defaultServicePID: nil
+        )
+    }
+
+    nonisolated private func detectVisibleDialogInOpenAndSaveService() -> FileDialogContext? {
+        let servicePIDs = axAdapter.runningApplicationPIDs(bundleIdentifier: Self.openAndSaveServiceBundleID)
+        for servicePID in servicePIDs.prefix(4) {
+            guard let serviceApp = axAdapter.applicationElement(for: servicePID) else { continue }
+            var windowCandidates: [FileDialogAXElement] = []
+            var seenWindows = Set<FileDialogAXElement>()
+
+            func appendWindowCandidate(_ element: FileDialogAXElement?) {
+                guard let element, seenWindows.insert(element).inserted else { return }
+                windowCandidates.append(element)
+            }
+
+            appendWindowCandidate(axAdapter.elementAttribute(kAXFocusedWindowAttribute as String, of: serviceApp))
+            for window in axAdapter.elementsAttribute(kAXWindowsAttribute as String, of: serviceApp).prefix(2) {
+                appendWindowCandidate(window)
+            }
+
+            if let context = inspectWindowCandidates(
+                windowCandidates,
+                appPID: servicePID,
+                appName: "App",
+                appBundleID: Self.openAndSaveServiceBundleID,
+                defaultServicePID: servicePID
+            ) {
+                return context
+            }
+        }
+        return nil
+    }
+
+    nonisolated private func inspectWindowCandidates(
+        _ windowCandidates: [FileDialogAXElement],
+        appPID: pid_t,
+        appName: String,
+        appBundleID: String?,
+        defaultServicePID: pid_t?
+    ) -> FileDialogContext? {
         for window in windowCandidates {
             for sheet in activeSheets(on: window).reversed() {
                 if let inspected = inspectDialogRoot(sheet) {
                     return FileDialogContext(
-                        appPID: pid,
+                        appPID: appPID,
                         appName: appName,
-                        appBundleID: bundleID,
+                        appBundleID: appBundleID,
                         kind: inspected.kind,
-                        servicePID: inspected.servicePID,
+                        servicePID: inspected.servicePID ?? defaultServicePID,
                         dialogElement: sheet
                     )
                 }
             }
             if let inspected = inspectDialogRoot(window) {
                 return FileDialogContext(
-                    appPID: pid,
+                    appPID: appPID,
                     appName: appName,
-                    appBundleID: bundleID,
+                    appBundleID: appBundleID,
                     kind: inspected.kind,
-                    servicePID: inspected.servicePID,
+                    servicePID: inspected.servicePID ?? defaultServicePID,
                     dialogElement: window
                 )
             }

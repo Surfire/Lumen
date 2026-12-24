@@ -1,0 +1,72 @@
+#!/bin/sh
+set -eu
+
+cd "$(git rev-parse --show-toplevel)"
+
+# Let Git match paths, including deletions and both sides of a rename.
+staged() {
+  if git diff --cached --quiet --no-renames -- "$@"; then
+    return 1
+  else
+    status=$?
+    [ "$status" -eq 1 ] || exit "$status"
+  fi
+}
+
+run_check() {
+  printf '[pre-commit] %s\n' "$*"
+  "$@"
+}
+
+checks=""
+if staged Cargo.toml Cargo.lock build.rs src crates tests; then checks="$checks core"; fi
+if staged windows/Cargo.toml windows/Cargo.lock 'windows/*.rs'; then checks="$checks windows"; fi
+if staged windows/ui; then checks="$checks ui"; fi
+if staged .githooks/pre-commit 'scripts/*.sh'; then checks="$checks shell"; fi
+if staged 'scripts/*.py' .github/workflows; then checks="$checks scripts"; fi
+if staged scripts/check-i18n.py locales windows/ui windows/installer; then checks="$checks i18n"; fi
+[ -n "$checks" ] || exit 0
+
+# In a partial commit the worktree can hide a broken staged file or contain
+# unrelated edits. Check a snapshot without stashing or touching the index.
+if ! git diff --quiet -- || [ -n "$(git ls-files --others --exclude-standard)" ]; then
+  snapshot="$(mktemp -d "${TMPDIR:-/tmp}/lumen-hook.XXXXXXXX")"
+  trap 'rm -rf "$snapshot"' EXIT
+  git checkout-index --all --prefix="$snapshot/"
+  cd "$snapshot"
+fi
+
+python=python3
+if ! command -v python3 >/dev/null 2>&1; then python=python; fi
+
+for check in $checks; do
+  case "$check" in
+    shell)
+      for script in .githooks/pre-commit scripts/*.sh; do
+        if [ -f "$script" ]; then run_check sh -n "$script"; fi
+      done
+      ;;
+    scripts)
+      run_check "$python" -B -m py_compile scripts/*.py
+      run_check "$python" -B -m unittest discover -s scripts -p 'test_*.py'
+      ;;
+    i18n)
+      run_check "$python" -B scripts/check-i18n.py
+      ;;
+    ui)
+      run_check node --test windows/ui/tests/*.test.mjs
+      ;;
+    core)
+      run_check cargo fmt --all --check
+      run_check cargo clippy --workspace --locked --all-targets -- -D warnings
+      ;;
+    windows)
+      run_check cargo fmt --manifest-path windows/Cargo.toml --check
+      case "$(uname -s)" in
+        MINGW*|MSYS*|CYGWIN*|Windows_NT)
+          run_check cargo clippy --manifest-path windows/Cargo.toml --locked --all-targets -- -D warnings
+          ;;
+      esac
+      ;;
+  esac
+done

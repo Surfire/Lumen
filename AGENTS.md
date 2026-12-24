@@ -48,7 +48,11 @@ Before implementing any new feature, new setting/command, data-model change, or 
 
 ## Verification Gates
 
-Run all relevant checks before reporting `worker_done` or opening a PR:
+Run all relevant checks before reporting `worker_done` or opening a PR.
+
+### Local Git Hooks (Optional)
+
+After setting up the tools below, run `scripts/install-hooks.sh` to enable the tracked pre-commit checks. This sets the clone's `core.hooksPath` to `.githooks` across linked worktrees. The installer preserves existing hook configurations. The hook checks staged changes and runs Windows Clippy only on Windows.
 
 ### Shared Core & macOS (`crates/` + `src/` + `app/`)
 
@@ -78,6 +82,7 @@ node --test windows/ui/tests/*.test.mjs
 ### Scripts, Benchmarks & Preflight (`scripts/` + `benchmarks/launcher-bench/`)
 
 ```sh
+for f in .githooks/pre-commit scripts/*.sh; do sh -n "$f"; done
 python3 -B -m py_compile scripts/*.py
 python3 -B -m unittest discover -s scripts -p 'test_*.py' -v
 python3 -B -m unittest discover -s benchmarks/launcher-bench/tests -t benchmarks/launcher-bench -p 'test_*.py' -v

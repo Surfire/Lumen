@@ -287,7 +287,7 @@ pub fn build_context_actions_for_locale_with_context(
             };
             let reveal_item = ContextActionItem {
                 id: "reveal".to_string(),
-                label: t("在资源管理器中显示", "Reveal in Explorer"),
+                label: t("在文件夹中显示", "Show in Folder"),
                 shortcut: reveal_shortcut,
                 destructive: false,
             };
@@ -486,7 +486,7 @@ pub fn build_context_actions_for_locale_with_context(
                 },
                 ContextActionItem {
                     id: "reveal".to_string(),
-                    label: t("在资源管理器中显示", "Reveal in Explorer"),
+                    label: t("在文件夹中显示", "Show in Folder"),
                     shortcut: Some("Ctrl+Enter".to_string()),
                     destructive: false,
                 },
@@ -990,7 +990,15 @@ pub fn perform_deferred_shell_action(action_id: &str, path: &str) -> Result<()> 
         }
         "reveal" | "open_location" => {
             validate_local_target(trimmed)?;
-            windows_impl::reveal_in_explorer(trimmed)
+            let explorer = || windows_impl::reveal_in_explorer(trimmed);
+            #[cfg(windows)]
+            {
+                crate::file_manager::reveal(trimmed, explorer)
+            }
+            #[cfg(not(windows))]
+            {
+                explorer()
+            }
         }
         "open_terminal" | "open_terminal_here" => {
             validate_local_target(trimmed)?;
@@ -2038,7 +2046,7 @@ mod tests {
             file_zh.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(),
             vec![
                 "打开",
-                "在资源管理器中显示",
+                "在文件夹中显示",
                 "内嵌预览",
                 "打开方式…",
                 "在此处打开终端",

@@ -469,16 +469,39 @@ impl HostCore {
             .map(|p| (p.x, p.y))
     }
 
-    pub fn saved_panel_position_for_work_area(
-        &self,
+    /// Preserve the drag center across panel states and display topology changes.
+    /// Legacy entries migrate in memory, piggybacking on the next normal settings
+    /// save. Restoring a position never writes to disk in the hotkey path.
+    pub fn restored_panel_rect(
+        &mut self,
         monitor_key: &str,
-        work_area: (i32, i32, i32, i32),
+        legacy_key: &str,
+        work: (i32, i32, i32, i32),
         dpi: u32,
-    ) -> Option<(i32, i32)> {
-        self.settings
-            .saved_panel_positions
-            .get(monitor_key)
-            .map(|p| p.resolve_phys_origin(work_area, dpi))
+    ) -> (i32, i32, i32, i32) {
+        let logical = self.current_logical_size();
+        let (x, y, width, height) = compute_panel_window_rect(work, logical, dpi);
+        let positions = &self.settings.saved_panel_positions;
+        let key = if positions.contains_key(monitor_key) {
+            monitor_key
+        } else {
+            legacy_key
+        };
+        let Some(saved) = positions.get(key) else {
+            return (x, y, width, height);
+        };
+        let (left, top) = saved.panel_origin(work, dpi, width);
+        let left = left.clamp(work.0, (work.2 - width).max(work.0));
+        let top = top.clamp(work.1, (work.3 - height).max(work.1));
+        if key != monitor_key || saved.center_x_ppm.is_none() {
+            let positions = &mut self.settings_mut().saved_panel_positions;
+            positions.remove(key);
+            positions.insert(
+                monitor_key.to_owned(),
+                SavedPanelPosition::from_panel((left, top, width), work, dpi, monitor_key),
+            );
+        }
+        (left, top, width, height)
     }
 
     pub fn save_panel_position(&mut self, monitor_key: &str, x: i32, y: i32) -> Vec<HostEffect> {
@@ -494,8 +517,7 @@ impl HostCore {
     pub fn save_panel_position_anchor(
         &mut self,
         monitor_key: &str,
-        phys_x: i32,
-        phys_y: i32,
+        panel: (i32, i32, i32),
         work_area: (i32, i32, i32, i32),
         dpi: u32,
     ) -> Vec<HostEffect> {
@@ -504,13 +526,7 @@ impl HostCore {
         }
         self.settings_mut().saved_panel_positions.insert(
             monitor_key.to_string(),
-            SavedPanelPosition::from_work_area(
-                phys_x,
-                phys_y,
-                work_area,
-                dpi,
-                Some(monitor_key.to_string()),
-            ),
+            SavedPanelPosition::from_panel(panel, work_area, dpi, monitor_key),
         );
         self.persist_settings()
     }

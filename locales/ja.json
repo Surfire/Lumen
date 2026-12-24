@@ -786,7 +786,7 @@
   "settings.appearance_theme_6f63ca": "外観テーマ",
   "settings.interface_language_9407e9": "表示言語",
   "settings.default_file_action_4ca996": "既定のファイル操作",
-  "settings.reveal_in_explorer_abe97f": "Explorer で表示",
+  "settings.reveal_in_explorer_abe97f": "フォルダー内で表示",
   "settings.enter_runs_the_default_action_10d2fa": "Enter で既定の操作を実行し、Ctrl+Enter でもう一方の操作を行います。フォルダーとアプリは常に直接開きます。",
   "settings.explorer_desktop_spacebar_quicklook_dfb55f": "Explorer とデスクトップのスペースキー QuickLook",
   "settings.only_triggers_on_explorer_or_587da7": "Explorer またはデスクトップのファイル一覧でのみ動作し、文字入力・名前変更・検索中には干渉しません。",

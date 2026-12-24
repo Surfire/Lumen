@@ -51,10 +51,32 @@ pub(super) fn create_smoke_temp_dir() -> Result<SmokeTempDir> {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("lumen-win-smoke-{}-{nanos}", std::process::id()));
-    fs::create_dir_all(&dir)?;
+    create_smoke_temp_dir_at(nanos)
+}
+
+fn create_smoke_temp_dir_at(nanos: u128) -> Result<SmokeTempDir> {
+    static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+    let seq = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "lumen-win-smoke-{}-{nanos}-{seq}",
+        std::process::id()
+    ));
+    fs::create_dir(&dir)?;
     let dir = fs::canonicalize(&dir).unwrap_or(dir);
     Ok(SmokeTempDir(dir))
+}
+
+#[test]
+fn smoke_directories_are_independent_within_one_clock_tick() {
+    let tick = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let first = create_smoke_temp_dir_at(tick).unwrap();
+    let second = create_smoke_temp_dir_at(tick).unwrap();
+    fs::write(second.0.join("settings.json"), "{}").unwrap();
+    drop(first);
+    assert!(second.0.join("settings.json").is_file());
 }
 
 #[derive(Default)]

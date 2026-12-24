@@ -2759,6 +2759,19 @@ impl WebViewHost {
         Ok(())
     }
 
+    /// A DPI transition can change non-client margins even if the outer size was unchanged.
+    pub(crate) fn sync_parent_geometry(
+        &self,
+        hwnd: windows::Win32::Foundation::HWND,
+    ) -> Result<()> {
+        let mut client = windows::Win32::Foundation::RECT::default();
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut client)?;
+        }
+        self.resize(client.right, client.bottom)?;
+        self.notify_parent_window_position_changed()
+    }
+
     /// Notifies WebView2 that its host window moved or crossed a monitor/DPI boundary so
     /// IME candidate popups and composition coordinates stay anchored accurately.
     pub fn notify_parent_window_position_changed(&self) -> Result<()> {

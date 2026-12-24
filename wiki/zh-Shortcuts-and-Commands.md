@@ -70,9 +70,9 @@
 
 ---
 
-## 三、macOS 与 Windows 双端能力对照（v0.14.1）
+## 三、macOS 与 Windows 双端能力对照（v0.14.2）
 
-| 能力模块 | macOS (`v0.14.1`) | Windows (`v0.14.1`) |
+| 能力模块 | macOS (`v0.14.2`) | Windows (`v0.14.2`) |
 | :--- | :--- | :--- |
 | Rust `mmap` 冷启、O(1) 最近文件、中文 2 字 Bigram 与零阻塞唤起 | ✅ `<db>-names.soa` + 二进制 FFI + 统一词法融合 + 可中断正文检索 | ✅ `<db>-names.soa` + 统一词法融合 + `query_gen`/`expected_id` 防错位 + 单键 `Win`/`RWin` |
 | Personal Agent 2.0（`ai` 独立窗口 / 并行多会话 / 快答首次写审批 / MCP） | ✅ 原生 SwiftUI 窗口 + MRU 流式 Markdown + 快答首次改文件必先审批 | ✅ 共享 WebView2 窗口 + **并行多会话隔离** + O(1) 流式 Markdown + 持久 MCP 池 |

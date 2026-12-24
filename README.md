@@ -51,7 +51,7 @@
 
 > Spotlight stalls on fresh files and ignores pinyin initials or local document bodies. Raycast locks AI behind monthly subscriptions. Everything is Windows-only with no document preview or offline RAG.
 >
-> **Lumen puts them into one native Rust launcher** (`v0.14.1` · `6.37 MB` installer on Windows, MIT `$0`, zero telemetry). Already on Raycast or Alfred? Keep them on `⌘Space` for SaaS extensions and bind Lumen to `⌥Space`—or single-tap `Win` / double-tap modifier keys.
+> **Lumen puts them into one native Rust launcher** (`v0.14.2` · `6.37 MB` installer on Windows, MIT `$0`, zero telemetry). Already on Raycast or Alfred? Keep them on `⌘Space` for SaaS extensions and bind Lumen to `⌥Space`—or single-tap `Win` / double-tap modifier keys.
 
 ---
 

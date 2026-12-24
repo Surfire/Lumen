@@ -2031,9 +2031,44 @@ mod tests {
         assert_eq!(check(&manifest, true, None).unwrap(), 0);
         fs::set_permissions(&path, fs::Permissions::from_mode(0o500)).unwrap();
         assert_eq!(check(&manifest, true, None).unwrap(), 1);
+        // This case exercises a ctime change with the same inode, size and
+        // restored mtime. Linux may timestamp both writes in one coarse tick.
+        // Establish the precondition on the actual filesystem clock first.
+        #[cfg(target_os = "linux")]
+        let previous = {
+            let previous = file.metadata().unwrap();
+            let start = std::time::Instant::now();
+            loop {
+                let mut now = libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                };
+                // SAFETY: clock_gettime writes to the live timespec above.
+                assert_eq!(
+                    unsafe { libc::clock_gettime(libc::CLOCK_REALTIME_COARSE, &mut now) },
+                    0
+                );
+                if (now.tv_sec, now.tv_nsec) > (previous.ctime(), previous.ctime_nsec()) {
+                    break previous;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(1),
+                    "Linux coarse clock stalled"
+                );
+                thread::yield_now();
+            }
+        };
         (&file).write_all(b"bad").unwrap();
         file.set_times(FileTimes::new().set_modified(mtime))
             .unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            let current = file.metadata().unwrap();
+            assert_ne!(
+                (previous.ctime(), previous.ctime_nsec()),
+                (current.ctime(), current.ctime_nsec())
+            );
+        }
         assert!(
             check(&manifest, true, None)
                 .unwrap_err()

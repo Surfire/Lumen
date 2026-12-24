@@ -578,7 +578,10 @@ mod win32 {
         PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
     use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_I4};
-    use windows::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, SetFocus, VK_RETURN};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, IsWindowEnabled, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+        KEYEVENTF_KEYUP, SendInput, SetFocus, VIRTUAL_KEY, VK_MENU, VK_RETURN,
+    };
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows::Win32::UI::Shell::{
         IFolderView, IPersistFolder2, IShellBrowser, IShellWindows, IWebBrowserApp,
@@ -590,7 +593,7 @@ mod win32 {
         GetForegroundWindow, GetTopWindow, GetWindow, GetWindowLongW, GetWindowTextLengthW,
         GetWindowTextW, GetWindowThreadProcessId, IDOK, IsIconic, IsWindow, IsWindowVisible,
         PostMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, SendMessageW, SetForegroundWindow,
-        WM_GETTEXT, WM_GETTEXTLENGTH, WM_KEYDOWN, WM_KEYUP, WM_SETTEXT,
+        WM_GETTEXT, WM_GETTEXTLENGTH, WM_SETTEXT,
     };
     use windows_core::{BOOL, Interface, PWSTR};
 
@@ -1003,15 +1006,49 @@ mod win32 {
             normalize_dialog_file_path(Path::new(&normalize_folder_display_path(folder)));
         let wide_folder = encode_wide_null(&folder_str);
 
-        {
-            let _attach = ThreadAttachGuard::attach(hwnd);
-            unsafe {
-                let _ = SetFocus(Some(edit));
+        // Navigate strictly via the Common File Dialog Address Bar (Alt+D -> Address Edit -> Enter).
+        // Never touch IDOK ("Save") or overwrite the filename box, so Save dialogs cannot accidentally save.
+        send_key_combo(&[
+            (VK_MENU, false),
+            (VIRTUAL_KEY(0x44), false),
+            (VIRTUAL_KEY(0x44), true),
+            (VK_MENU, true),
+        ]);
+
+        let mut addr_edit: Option<HWND> = None;
+        let wait_start = std::time::Instant::now();
+        while wait_start.elapsed() < Duration::from_millis(350) {
+            if !is_dialog_foreground(dialog.hwnd, dialog.process_id) {
+                return Ok(SwitchOutcome::AbortedFocusLost);
             }
+            let focused = {
+                let _attach = ThreadAttachGuard::attach(hwnd);
+                unsafe { GetFocus() }
+            };
+            if !focused.is_invalid()
+                && focused != edit
+                && unsafe { IsWindowVisible(focused).as_bool() }
+                && window_class_name(focused) == "Edit"
+            {
+                addr_edit = Some(focused);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
         }
+
+        let Some(addr_edit) = addr_edit else {
+            return Ok(SwitchOutcome::Unsupported(
+                "File dialog address bar did not activate for folder navigation".to_string(),
+            ));
+        };
+
+        if !is_dialog_foreground(dialog.hwnd, dialog.process_id) {
+            return Ok(SwitchOutcome::AbortedFocusLost);
+        }
+
         let sent = unsafe {
             SendMessageTimeoutW(
-                edit,
+                addr_edit,
                 WM_SETTEXT,
                 WPARAM(0),
                 LPARAM(wide_folder.as_ptr() as isize),
@@ -1020,47 +1057,12 @@ mod win32 {
                 None,
             )
         };
-        if sent.0 == 0 || edit_text(edit).trim() != folder_str {
-            if let Some(ref name) = saved_name {
-                let wide_name = encode_wide_null(name);
-                let _ = unsafe {
-                    SendMessageTimeoutW(
-                        edit,
-                        WM_SETTEXT,
-                        WPARAM(0),
-                        LPARAM(wide_name.as_ptr() as isize),
-                        SMTO_ABORTIFHUNG,
-                        500,
-                        None,
-                    )
-                };
-            }
+        if sent.0 == 0 || edit_text(addr_edit).trim() != folder_str {
             return Ok(SwitchOutcome::Unsupported(
                 UIPI_OR_REJECTED_SENTINEL.to_string(),
             ));
         }
-        if let Some(ok_button) = scan.ok_button {
-            if unsafe { PostMessageW(Some(ok_button), BM_CLICK, WPARAM(0), LPARAM(0)) }.is_err() {
-                return Ok(SwitchOutcome::Unsupported(
-                    UIPI_OR_REJECTED_SENTINEL.to_string(),
-                ));
-            }
-        } else {
-            unsafe {
-                let _ = PostMessageW(
-                    Some(edit),
-                    WM_KEYDOWN,
-                    WPARAM(usize::from(VK_RETURN.0)),
-                    LPARAM(0x001C_0001),
-                );
-                let _ = PostMessageW(
-                    Some(edit),
-                    WM_KEYUP,
-                    WPARAM(usize::from(VK_RETURN.0)),
-                    LPARAM(0xC01C_0001_u32 as isize),
-                );
-            }
-        }
+        send_key_combo(&[(VK_RETURN, false), (VK_RETURN, true)]);
 
         let confirm = wait_for_dialog_folder_confirmation(
             folder,
@@ -1313,6 +1315,33 @@ mod win32 {
         let actual = (copied as usize).min(buf.len());
         let nul = buf[..actual].iter().position(|&c| c == 0).unwrap_or(actual);
         String::from_utf16_lossy(&buf[..nul])
+    }
+
+    fn send_key_combo(events: &[(VIRTUAL_KEY, bool)]) {
+        let inputs: Vec<INPUT> = events
+            .iter()
+            .map(|&(vk, key_up)| INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        wScan: 0,
+                        dwFlags: if key_up {
+                            KEYEVENTF_KEYUP
+                        } else {
+                            KEYBD_EVENT_FLAGS(0)
+                        },
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            })
+            .collect();
+        if !inputs.is_empty() {
+            unsafe {
+                let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+            }
+        }
     }
 
     fn encode_wide_null(text: &str) -> Vec<u16> {

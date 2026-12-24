@@ -3040,6 +3040,8 @@ final class LauncherSmoke {
         let snippet = "A pdf reference in the report"
         try verify("report pdf", snippet, ["report"])
         try verify("report PDF", "Report.pdf", ["Report"], mode: .name)
+        try verify("  report   REPORT  pdf  ", "Report.pdf", ["Report"], mode: .name)
+        try verify("report\t\"pdf\"", "Report.pdf", ["Report", "pdf"], mode: .name)
         try verify("pdf", snippet, ["pdf"])
         try verify(#"report "pdf""#, snippet, ["pdf", "report"])
         try verify("report pdf", snippet, ["pdf", "report"], mode: .action)
@@ -8549,8 +8551,10 @@ final class LauncherSmoke {
         let scaleY = CGFloat(bitmap.pixelsHigh) / max(panelSize.height, 1)
         let minX = max(0, Int(xPoints.lowerBound * scaleX))
         let maxX = min(bitmap.pixelsWide, Int(xPoints.upperBound * scaleX))
-        let minY = max(0, Int(yPoints.lowerBound * scaleY))
-        let maxY = min(bitmap.pixelsHigh, Int(yPoints.upperBound * scaleY))
+        // The header and banner have full-width dividers. Inspect the controls
+        // inside their edges, using the same region for positive and negative tests.
+        let minY = max(0, Int((yPoints.lowerBound + 2) * scaleY))
+        let maxY = min(bitmap.pixelsHigh, Int((yPoints.upperBound - 2) * scaleY))
         guard minX < maxX, minY < maxY else { return false }
         var darkPixels = 0
         for x in stride(from: minX, to: maxX, by: 1) {
@@ -10859,6 +10863,9 @@ final class LauncherSmoke {
         app.panel.appearance = nil
         let fdSize = app.panel.frame.size
         let fdYRange = PanelGeometry.headerHeight..<(PanelGeometry.headerHeight + FileDialogBanner.launcherHeight)
+        try check(hasBannerInk(in: fileDialogLight, panelSize: fdSize,
+                               xPoints: (fdSize.width - 32)..<(fdSize.width - 10),
+                               yPoints: fdYRange), "FileDialogBanner close button was not visible")
         try check(!hasBannerInk(in: fileDialogLight, panelSize: fdSize,
                                 xPoints: (fdSize.width - 92)..<(fdSize.width - 34),
                                 yPoints: fdYRange) &&

@@ -827,6 +827,11 @@ final class LauncherSmoke {
             return
         }
 
+        if exists("local-executables-scenario") {
+            try await verifyLocalExecutables(app)
+            return
+        }
+
         if exists("action-scenario") {
             try verifyClipboardOptIn(app.clipboard)
             try writeClipboardText("External copy fixture")
@@ -1180,6 +1185,9 @@ final class LauncherSmoke {
             app.searchPresented && app.windowManagement.issue == .permissionRequired &&
                 board.string(forType: .string) == "recent text" && pasteIntoPreviousAppCount == beforeDeniedPaste
         }
+        try check(app.commands.clipboardRows == history.items &&
+                  app.commands.clipboardSelection == history.items.first?.id,
+                  "older clipboard notifications replaced the selection after denied paste")
         try key(kVK_DownArrow, "\u{f701}", in: app, throughPanel: true, flags: [.shift])
         try check(app.commands.selectedClips.map(\.text) == ["recent text", "to be pruned"],
                   "Shift range failed: \(app.commands.selectedClips.map(\.id)), rows \(history.items.map(\.id))")
@@ -1989,7 +1997,6 @@ final class LauncherSmoke {
         try await verifyInlineTranslation(app)
         try await verifyLauncherCommands(app)
         try verifyProviderDeletion(app.translation)
-        try await verifyLocalExecutables(app)
 
         for (term, expected) in [
             ("无线局域网", "com.apple.wifi-settings-extension"),

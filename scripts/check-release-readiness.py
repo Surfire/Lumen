@@ -206,6 +206,7 @@ def check_release_assets_dir(
     version: str,
     *,
     pubkey_pem: str | None = None,
+    expected_build: str | None = None,
 ) -> list[str]:
     errors: list[str] = []
     if not assets_dir.is_dir():
@@ -245,6 +246,7 @@ def check_release_assets_dir(
                     sig_text,
                     effective_pubkey,
                     expected_version=version,
+                    expected_build=expected_build,
                 )
             )
 
@@ -292,6 +294,7 @@ def verify_signed_manifest_pair(
     pubkey_pem: str,
     *,
     expected_version: str | None = None,
+    expected_build: str | None = None,
     min_version: str | None = None,
     require_mirrors: bool = False,
 ) -> list[str]:
@@ -312,7 +315,7 @@ def verify_signed_manifest_pair(
     try:
         if require_mirrors:
             feed_mod.validate_mirrors_bytes(manifest_bytes, label)
-        elif expected_version is not None or min_version is not None:
+        elif expected_version is not None or min_version is not None or expected_build is not None:
             actual_ver = feed_mod.read_manifest_version(manifest_bytes, label)
             if expected_version is not None:
                 want_ver = feed_mod.parse_semver(expected_version)
@@ -320,6 +323,10 @@ def verify_signed_manifest_pair(
                     errors.append(
                         f"{label}: manifest version '{actual_ver.normalized}' != expected '{want_ver.normalized}'"
                     )
+            if expected_build is not None:
+                build = json.loads(manifest_bytes).get("build")
+                if build != expected_build:
+                    errors.append(f"{label}: manifest build {build!r} != expected {expected_build!r}")
             if min_version is not None:
                 floor_ver = feed_mod.parse_semver(min_version)
                 if actual_ver < floor_ver:
@@ -791,7 +798,7 @@ def main() -> int:
 
     mode = "prerelease" if "-" in version else "GA"
     if args.assets_dir:
-        errors = check_release_assets_dir(pathlib.Path(args.assets_dir), version)
+        errors = check_release_assets_dir(pathlib.Path(args.assets_dir), version, expected_build=args.build)
         if errors:
             print(f"FAIL: Lumen release assets check ({version}, {mode}) found {len(errors)} issue(s):", file=sys.stderr)
             for idx, err in enumerate(errors, 1):

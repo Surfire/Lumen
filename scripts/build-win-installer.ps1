@@ -82,35 +82,21 @@ function Find-IsccExecutable {
 }
 
 function Resolve-BuildNumber {
-    param(
-        [string]$ExplicitBuild,
-        [string]$RepoPath,
-        [string]$FallbackVersion
-    )
-    if (-not [string]::IsNullOrWhiteSpace($ExplicitBuild)) {
-        return $ExplicitBuild.Trim()
+    if (-not [string]::IsNullOrWhiteSpace($BuildNumber)) {
+        return $BuildNumber.Trim()
     }
-    $gitCmd = Get-Command git -ErrorAction SilentlyContinue
-    if ($null -ne $gitCmd) {
-        $prevErrorAction = $ErrorActionPreference
-        $ErrorActionPreference = "Continue"
-        try {
-            $count = & git -C $RepoPath rev-list --count HEAD 2>$null
-            $gitCode = $LASTEXITCODE
-        }
-        finally {
-            $ErrorActionPreference = $prevErrorAction
-        }
-        if ($gitCode -eq 0) {
-            $countText = (@($count) -join "").Trim()
-            if (-not [string]::IsNullOrWhiteSpace($countText)) {
-                return $countText
-            }
-        }
+    # Match HostCore::app_build_number without maintaining a second fallback.
+    if ($null -ne $env:LUMEN_BUILD_NUMBER) {
+        return $env:LUMEN_BUILD_NUMBER
     }
-    return $FallbackVersion
+    $state = [System.IO.File]::ReadAllText((Join-Path $WindowsDir "src\shell\state.rs"))
+    if ($state -match 'option_env!\("LUMEN_BUILD_NUMBER"\)\s*\.unwrap_or\("(\d+)"\)') {
+        return $Matches[1]
+    }
+    throw "Could not resolve LUMEN_BUILD_NUMBER from windows/src/shell/state.rs."
 }
 
+$ResolvedBuild = Resolve-BuildNumber
 if (-not $SkipBuild) {
     $null = Get-Command cargo -ErrorAction Stop
     Write-Host "Building lumen-win release binary..."
@@ -227,7 +213,6 @@ $PrimaryItem = Get-Item -LiteralPath $PrimaryArtifactPath
 $PrimaryShaLower = (Get-FileHash -LiteralPath $PrimaryArtifactPath -Algorithm SHA256).Hash.ToLowerInvariant()
 $PortableItem = Get-Item -LiteralPath $PortableZipPath
 $PortableShaLower = (Get-FileHash -LiteralPath $PortableZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-$ResolvedBuild = Resolve-BuildNumber -ExplicitBuild $BuildNumber -RepoPath $RepoRoot -FallbackVersion $Version
 
 function Test-AuthenticodeArtifact {
     param(

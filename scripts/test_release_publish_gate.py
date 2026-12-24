@@ -201,6 +201,7 @@ class ReleasePublishGateTests(unittest.TestCase):
         *,
         mac_version: str = "0.14.0-rc.1",
         win_version: str = "0.14.0-rc.1",
+        win_build: str = "87",
         key_file: pathlib.Path | None = None,
         pubkey_pem: str | None = None,
     ) -> pathlib.Path:
@@ -218,7 +219,7 @@ class ReleasePublishGateTests(unittest.TestCase):
         }
         win_manifest = {
             "version": win_version,
-            "build": "87",
+            "build": win_build,
             "url": f"https://github.com/Surfire/Lumen/releases/download/v{win_version}/Lumen-{win_version}-win64-setup.exe",
             "sha256": "b" * 64,
             "size": 123456,
@@ -545,6 +546,17 @@ class ReleasePublishGateTests(unittest.TestCase):
         self.assertTrue(
             any("manifest version" in e for e in READINESS.check_release_assets_dir(win_ver_dir, version, pubkey_pem=self.good_pub))
         )
+
+    def test_assets_check_build_only_when_requested(self) -> None:
+        version = "0.14.0-rc.1"
+        valid = self._make_signed_assets("matching-build")
+        custom = self._make_signed_assets("custom-build", win_build="447")
+        self.assertEqual(
+            READINESS.check_release_assets_dir(valid, version, pubkey_pem=self.good_pub, expected_build="87"), []
+        )
+        self.assertEqual(READINESS.check_release_assets_dir(custom, version, pubkey_pem=self.good_pub), [])
+        errors = READINESS.check_release_assets_dir(custom, version, pubkey_pem=self.good_pub, expected_build="87")
+        self.assertEqual(errors, ["assets/lumen-update-windows.json: manifest build '447' != expected '87'"])
 
     def test_cli_assets_dir_enforces_hardcoded_contract_pubkey(self) -> None:
         version = "0.14.0-rc.1"

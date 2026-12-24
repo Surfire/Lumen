@@ -7448,3 +7448,65 @@ fn right_click_fill_active_dialog_open_save_and_dismissed_fallback() {
     .unwrap();
     assert_eq!(lost_outcome, SwitchOutcome::AbortedFocusLost);
 }
+
+#[cfg(windows)]
+#[test]
+fn portable_manifest_uses_launcher_build_number() -> Result<()> {
+    use std::process::Command;
+
+    // Package the running test binary in isolation. No installer or nested Cargo build.
+    let temp = create_smoke_temp_dir()?;
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    for name in [
+        "scripts/build-win-installer.ps1",
+        "scripts/gemma-assets.json",
+        "windows/src/shell/state.rs",
+        "LICENSE",
+        "THIRD_PARTY.md",
+    ] {
+        let dest = temp.0.join(name);
+        fs::create_dir_all(dest.parent().unwrap())?;
+        fs::copy(repo.join(name), dest)?;
+    }
+    let release = temp.0.join("windows/target/release");
+    fs::create_dir_all(&release)?;
+    fs::copy(std::env::current_exe()?, release.join("lumen-win.exe"))?;
+
+    for (build_env, explicit, expected) in [
+        (
+            option_env!("LUMEN_BUILD_NUMBER"),
+            None,
+            HostCore::app_build_number(),
+        ),
+        (Some("9102"), None, "9102"),
+        (Some("9102"), Some(" 9103 "), "9103"),
+    ] {
+        let mut command = Command::new("powershell.exe");
+        command.current_dir(&temp.0).args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            "scripts/build-win-installer.ps1",
+            "-SkipBuild",
+            "-SkipInstaller",
+        ]);
+        command.env_remove("LUMEN_BUILD_NUMBER");
+        if let Some(value) = build_env {
+            command.env("LUMEN_BUILD_NUMBER", value);
+        }
+        if let Some(value) = explicit {
+            command.arg("-BuildNumber").arg(value);
+        }
+        let output = command.output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let manifest = fs::read(temp.0.join("windows/dist/lumen-update-windows.json"))?;
+        assert_eq!(parse_release_manifest(&manifest, false)?.build, expected);
+    }
+    Ok(())
+}

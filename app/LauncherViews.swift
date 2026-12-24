@@ -35,6 +35,7 @@ struct SearchWindow: View {
     let selectRow: (LauncherResult, Bool) -> Void
     let moveSelection: (Int) -> Void
     let fileAction: (FileAction, SearchHit) -> Void
+    var fillFileDialog: (FileDialogContext, SearchHit) -> Void = { _, _ in }
     let contextItemsForResult: (LauncherResult) -> [ContextActions.Item]
     let dismissFileDialog: () -> Void
     let dismissContext: () -> Void
@@ -1009,9 +1010,18 @@ struct SearchWindow: View {
             Button(model.t("复制路径", "Copy Path")) { fileAction(.copyPath, hit) }
         }
         .contextMenu {
+            let targetDialog = model.activeFileDialog ?? model.fallbackFileDialog
+            let isDialogPrimary = (model.activeFileDialog != nil)
+            if let dialog = targetDialog {
+                let dialogTitle = model.dialogContextActionTitle(for: dialog, isDirectory: hit.kind == "directory")
+                Button(isDialogPrimary ? "\(dialogTitle) · ↵" : dialogTitle) {
+                    fillFileDialog(dialog, hit)
+                }
+                Divider()
+            }
             let primary = model.primaryFileAction(for: hit)
             let secondary = model.secondaryFileAction(for: hit)
-            Button("\(fileActionTitle(primary)) · ↵") { fileAction(primary, hit) }
+            Button(isDialogPrimary ? fileActionTitle(primary) : "\(fileActionTitle(primary)) · ↵") { fileAction(primary, hit) }
             Button("\(fileActionTitle(secondary)) · ⌘↵") { fileAction(secondary, hit) }
             Button(model.t("内嵌预览 · ⌘Y", "Inline Preview · ⌘Y")) { fileAction(.preview, hit) }
                 .disabled(hit.kind != "file" || hit.name.lowercased().hasSuffix(".app"))
@@ -1357,6 +1367,13 @@ struct FileDialogBanner: View {
                 .foregroundStyle(.primary)
                 .lineLimit(1)
                 .truncationMode(.middle)
+            if dialog.kind == .open {
+                Text(verbatim: L10n.t("quick_switch.open_hint_macos", locale: effectiveLocale))
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
             Spacer(minLength: 8)
             Button(action: dismiss) {
                 Image(systemName: "xmark.circle.fill")

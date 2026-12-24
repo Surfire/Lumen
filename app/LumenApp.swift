@@ -449,6 +449,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             selectRow: { [weak self] result, doubleClick in self?.selectRow(result, doubleClick: doubleClick) },
             moveSelection: { [weak self] in self?.moveCurrentSelection($0) },
             fileAction: { [weak self] action, hit in self?.perform(action, on: hit) },
+            fillFileDialog: { [weak self] dialog, hit in self?.navigateActiveDialog(dialog, hit: hit) },
             contextItemsForResult: { [weak self] result in
                 self?.searchContextItems(for: result, requireSelected: false) ?? []
             },
@@ -1355,7 +1356,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         lastFrontmostSnapshot = nil
         deepSelectionRequestedGeneration = 0
         deepSelectionAutoTranslateGeneration = 0
-        model.clearFileDialogContext()
+        model.setFileDialogContext(nil, finderFolders: [])
         model.setActiveContext(nil)
         model.clearFileSelection()
         // Release the field editor first so an earlier composition cannot be restored on reopen.
@@ -2147,15 +2148,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         showContextActions(items)
     }
 
-    private func searchContextItems(for result: LauncherResult, requireSelected: Bool) -> [ContextActions.Item] {
+    func searchContextItems(for result: LauncherResult, requireSelected: Bool) -> [ContextActions.Item] {
         var items: [ContextActions.Item] = []
-        func item(_ id: String, _ zh: String, _ en: String, _ symbol: String, _ callback: @escaping () -> Void) {
-            items.append(.init(id: id, title: model.t(zh, en), symbol: symbol) { [weak self] in
+        func localizedItem(_ id: String, _ title: String, _ symbol: String, _ callback: @escaping () -> Void) {
+            items.append(.init(id: id, title: title, symbol: symbol) { [weak self] in
                 guard let self else { return }
                 if requireSelected, self.model.selectedResult?.id != result.id { return }
                 callback()
             })
         }
+        func item(_ id: String, _ zh: String, _ en: String, _ symbol: String, _ callback: @escaping () -> Void) {
+            localizedItem(id, model.t(zh, en), symbol, callback)
+        }
+        let targetDialog = model.activeFileDialog ?? model.fallbackFileDialog
+        let isDialogPrimary = (model.activeFileDialog != nil)
 
         switch result {
         case .calculation:
@@ -2211,6 +2217,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 self?.openRemindersApp(reminder)
             }
         case .file(let hit):
+            if let dialog = targetDialog {
+                let dialogTitle = model.dialogContextActionTitle(for: dialog, isDirectory: hit.kind == "directory")
+                localizedItem("fill-active-dialog", dialogTitle, isDialogPrimary ? "return" : "folder.badge.gearshape") { [weak self] in
+                    self?.navigateActiveDialog(dialog, hit: hit)
+                }
+            }
             func addFileAction(_ action: FileAction, primary: Bool) {
                 switch action {
                 case .open:
@@ -2225,7 +2237,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                     break
                 }
             }
-            addFileAction(model.primaryFileAction(for: hit), primary: true)
+            addFileAction(model.primaryFileAction(for: hit), primary: !isDialogPrimary)
             addFileAction(model.secondaryFileAction(for: hit), primary: false)
             if hit.kind == "file" {
                 if let mediaURL = Self.linkedMediaURL(forSubtitlePath: hit.path) {
@@ -2286,7 +2298,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 }
             }
         case .shortcut(let shortcut):
-            item("open", "打开", "Open", "return") { [weak self] in self?.open(result) }
+            let isFolderShortcut: Bool
+            if case .folder(let path) = shortcut.target {
+                isFolderShortcut = true
+                if let dialog = targetDialog {
+                    let dialogTitle = model.dialogContextActionTitle(for: dialog, isDirectory: true)
+                    localizedItem("fill-active-dialog", dialogTitle, isDialogPrimary ? "return" : "folder.badge.gearshape") { [weak self] in
+                        self?.navigateActiveDialog(dialog, path: path, isDirectory: true)
+                    }
+                }
+            } else {
+                isFolderShortcut = false
+            }
+            item("open", "打开", "Open", (!isDialogPrimary || !isFolderShortcut) ? "return" : "arrow.up.forward.square") { [weak self] in self?.open(result) }
             if case .folder(let path) = shortcut.target {
                 item("search-inside", "目录内搜索", "Search Inside", "magnifyingglass") { [weak self] in
                     self?.enterDirectoryScope(path)
@@ -2315,8 +2339,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 self?.openSnippetsSettings(prefill: nil)
             }
         case .finderFolder(let folder):
-            if model.activeFileDialog != nil {
-                item("jump-folder", "跳转此目录", "Jump to Folder", "return") { [weak self] in self?.open(result) }
+            if let dialog = targetDialog {
+                let dialogTitle = model.dialogContextActionTitle(for: dialog, isDirectory: true)
+                localizedItem("fill-active-dialog", dialogTitle, isDialogPrimary ? "return" : "folder.badge.gearshape") { [weak self] in
+                    self?.navigateActiveDialog(dialog, path: folder.path, isDirectory: true)
+                }
             }
             item("search-inside", "目录内搜索", "Search Inside", "magnifyingglass") { [weak self] in
                 self?.enterDirectoryScope(folder.path)
@@ -2471,7 +2498,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 }
                 model.shortcuts.noteOpened(shortcut)
                 dismissSearch()
-                fileDialogBridge.navigate(dialog, toPath: path, isDirectory: true) { _ in }
+                fileDialogBridge.navigate(dialog, toPath: path, isDirectory: true) { [weak self] ok in
+                    guard let self, !ok else { return }
+                    self.reportFileDialogNavigationFailure()
+                }
             } else {
                 openShortcut(shortcut)
             }
@@ -3167,7 +3197,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             guard let self, self.searchPresented else { return }
             self.model.noteFileOpened(hit)
             self.dismissSearch()
-            self.fileDialogBridge.navigate(dialog, toPath: url.path, isDirectory: isDirectory) { _ in }
+            self.fileDialogBridge.navigate(dialog, toPath: url.path, isDirectory: isDirectory) { [weak self] ok in
+                guard let self, !ok else { return }
+                self.reportFileDialogNavigationFailure()
+            }
         }
     }
 
@@ -3177,7 +3210,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             return
         }
         dismissSearch()
-        fileDialogBridge.navigate(dialog, toPath: path, isDirectory: isDirectory) { _ in }
+        fileDialogBridge.navigate(dialog, toPath: path, isDirectory: isDirectory) { [weak self] ok in
+            guard let self, !ok else { return }
+            self.reportFileDialogNavigationFailure()
+        }
+    }
+
+    private func reportFileDialogNavigationFailure() {
+        model.dialogNavigationFailed()
+        if !isSmokeRun {
+            NSSound.beep()
+        }
     }
 
     private func revealPathInFinder(_ path: String) {
@@ -3821,7 +3864,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         browsingHistory = true
         showSearch()
         model.clearDirectoryScope()
-        model.clearFileDialogContext()
+        model.setFileDialogContext(nil, finderFolders: [])
         model.setActiveContext(nil)
         clipboard.loadHistory()
         setSearchFieldAndRoute("")

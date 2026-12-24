@@ -1109,7 +1109,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         let dialogBridge = self.fileDialogBridge
         let selectionBridge = self.selectionContextBridge
         contextProbeQueue.async { [weak self] in
-            let dialog = dialogBridge.detectActiveDialog(frontmost: frontmost)
+            // Only the original foreground app can own Return. Other visible panels
+            // are targets for an explicit menu action, even when Lumen has focus now.
+            let candidate = dialogBridge.detectActiveDialog(frontmost: frontmost)
+            let dialog = candidate?.appPID == frontmost?.pid ? candidate : nil
             let finderFolders = dialogBridge.openFinderFolders()
             let axOutcome: AccessibilityCaptureOutcome
             if dialog == nil && shouldCaptureSelection {
@@ -1132,30 +1135,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                         return
                     }
                     self.fastProbeCompletedGeneration = generation
-                    if let dialog {
-                        self.model.setFileDialogContext(dialog, finderFolders: finderFolders)
-                        self.model.setActiveContext(nil)
-                    } else {
-                        self.model.setFileDialogContext(nil, finderFolders: [])
-                        if !finderFolders.isEmpty {
-                            self.model.setOpenFinderFolders(finderFolders)
-                        }
-                        if shouldCaptureSelection {
-                            switch axOutcome {
-                            case .secureField:
-                                self.fastProbeHitSecureFieldGeneration = generation
-                                self.model.setActiveContext(nil)
-                            case .captured(let context):
-                                self.model.setActiveContext(context)
-                            case .none:
-                                let clipboardContext = self.selectionContextBridge.captureClipboardFallback(
-                                    from: self.selectionContextPasteboard
-                                )
-                                self.model.setActiveContext(clipboardContext)
-                            }
-                        } else {
+                    self.model.setFileDialogContext(dialog, fallback: candidate, finderFolders: finderFolders)
+                    if dialog == nil && shouldCaptureSelection {
+                        switch axOutcome {
+                        case .secureField:
+                            self.fastProbeHitSecureFieldGeneration = generation
                             self.model.setActiveContext(nil)
+                        case .captured(let context):
+                            self.model.setActiveContext(context)
+                        case .none:
+                            let clipboardContext = self.selectionContextBridge.captureClipboardFallback(
+                                from: self.selectionContextPasteboard
+                            )
+                            self.model.setActiveContext(clipboardContext)
                         }
+                    } else {
+                        self.model.setActiveContext(nil)
                     }
                     if !self.searchText.isEmpty {
                         self.searchFieldAction()

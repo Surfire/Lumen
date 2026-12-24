@@ -63,7 +63,7 @@
   <tr>
     <td width="50%" align="center">
       <img src="assets/readme/demo-quick-switch.gif" width="100%" alt="Real screen capture: Open/Save Dialog Quick Switch jumping to a folder while keeping the filename intact"><br>
-      <sub><b>Open/Save Dialog Quick Switch</b>: Summon inside Chrome, WeChat, or any Save panel to pin open Finder/Explorer folders or fuzzy-jump across disk—your Save-As filename stays untouched.</sub>
+      <sub><b>Open/Save Dialog Quick Switch</b>: Right-click a result to send it to an Open dialog. In Save As, Lumen switches folders and keeps the filename. A background dialog never takes over Return.</sub>
     </td>
     <td width="50%" align="center">
       <img src="assets/readme/demo-selection-context.gif" width="100%" alt="Real screen capture: Cross-app selection translation and Command+Return in-place replacement"><br>

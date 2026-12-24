@@ -6933,9 +6933,15 @@ fn right_click_fill_active_dialog_open_save_and_dismissed_fallback() {
         app_name: "Chrome".to_string(),
         kind: DialogKind::Open,
     };
+    let fallback_dialog = DialogContext {
+        hwnd: 8103,
+        process_id: 503,
+        app_name: "Firefox".to_string(),
+        kind: DialogKind::Open,
+    };
     let open_ops = Rc::new(RefCell::new(RecordedDialogOps {
         active: Some(open_dialog.clone()),
-        visible: Some(open_dialog.clone()),
+        visible: Some(fallback_dialog.clone()),
         foreground_hwnd: open_dialog.hwnd,
         filename: String::new(),
         ..Default::default()
@@ -7094,16 +7100,11 @@ fn right_click_fill_active_dialog_open_save_and_dismissed_fallback() {
     // 3. Dismissed banner / non-foreground fallback: visible_file_dialog() populates
     //    fill_active_dialog with shortcut: None (preserving Enter on open) and executes cleanly;
     //    when no dialog exists, emits localized error toast and execute_quick_switch aborts.
-    let fallback_dialog = DialogContext {
-        hwnd: 8103,
-        process_id: 503,
-        app_name: "Firefox".to_string(),
-        kind: DialogKind::Open,
-    };
+    let editor_hwnd = 9001;
     let fallback_ops = Rc::new(RefCell::new(RecordedDialogOps {
         active: None,
         visible: Some(fallback_dialog.clone()),
-        foreground_hwnd: fallback_dialog.hwnd,
+        foreground_hwnd: editor_hwnd,
         ..Default::default()
     }));
     let db_path3 = temp.0.join("qs-fallback.db");
@@ -7123,15 +7124,76 @@ fn right_click_fill_active_dialog_open_save_and_dismissed_fallback() {
         false,
         "en-US".to_string(),
     );
-    // Wake probe picks up visible_file_dialog(); user dismisses banner -> active_dialog = None.
-    let _ = fb_core.prepare_for_show_with_context(0, None);
+    // A text editor was foreground at wake. A browser's visible Open dialog
+    // can be chosen explicitly, but must never take over normal activation.
+    let _ = fb_core.prepare_for_show_with_context(editor_hwnd, None);
+    fb_core.results = vec![make_file_row(&sample_file_str)];
+    let activate = fb_core.handle_ui_message(UiToHost::Activate {
+        index: 0,
+        alternate: false,
+        expected_id: None,
+        results_gen: None,
+    });
+    assert!(activate.iter().any(|e| matches!(e,
+        HostEffect::PerformShellAction { action_id, path } if action_id == "open" && path == &sample_file_str
+    )));
+    assert!(
+        !activate
+            .iter()
+            .any(|e| matches!(e, HostEffect::ExecuteQuickSwitch { .. }))
+    );
+
+    let _ = fb_core.prepare_for_show_with_context(editor_hwnd, None);
+    assert!(fb_core.file_dialog_banner().is_none());
+    fb_core.results = vec![make_file_row(&sample_file_str)];
+    let _ = fb_core.handle_ui_message(UiToHost::ToggleContextMenu);
+    let fill = &fb_core.context_items[0];
+    assert_eq!(fill.id, "fill_active_dialog");
+    assert_eq!(fill.label, "Fill into Firefox Dialog");
+    assert_eq!(fill.shortcut, None);
+    assert!(
+        fb_core
+            .context_items
+            .iter()
+            .any(|item| item.id == "open" && item.shortcut.as_deref() == Some("Enter"))
+    );
+    // A change in Z-order must not replace the Firefox target shown to the user.
+    fallback_ops.borrow_mut().visible = Some(save_dialog.clone());
+    let explicit = fb_core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: "fill_active_dialog".to_string(),
+        path: sample_file_str.clone(),
+    });
+    assert!(explicit.iter().any(|e| matches!(e,
+        HostEffect::ExecuteQuickSwitch { dialog, path, .. } if dialog == &fallback_dialog && path == &sample_file
+    )));
+
+    // A delayed duplicate after the menu closed must not select a newly visible target.
+    let late = fb_core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: "fill_active_dialog".to_string(),
+        path: sample_file_str.clone(),
+    });
+    assert!(
+        !late
+            .iter()
+            .any(|e| matches!(e, HostEffect::ExecuteQuickSwitch { .. }))
+    );
+
+    // A dismissed foreground banner still allows explicit right-click fill.
+    fallback_ops.borrow_mut().visible = Some(fallback_dialog.clone());
+    fallback_ops.borrow_mut().foreground_hwnd = fallback_dialog.hwnd;
+    fallback_ops.borrow_mut().active = Some(fallback_dialog.clone());
+    let _ = fb_core.prepare_for_show_with_context(fallback_dialog.hwnd, None);
     assert_eq!(fb_core.active_dialog, Some(fallback_dialog.clone()));
     let _ = fb_core.handle_ui_message(UiToHost::QuickSwitchDismiss);
     assert!(fb_core.active_dialog.is_none());
 
     fb_core.results = vec![make_file_row(&sample_file_str)];
     fb_core.selected_index = 0;
-    let fb_menu_effs = fb_core.open_context_menu_for_index(0);
+    let fb_menu_effs = fb_core.handle_ui_message(UiToHost::OpenContextMenuAt {
+        index: 0,
+        expected_id: None,
+        results_gen: None,
+    });
     let fb_items = fb_menu_effs
         .iter()
         .find_map(|e| match e {
@@ -7161,8 +7223,19 @@ fn right_click_fill_active_dialog_open_save_and_dismissed_fallback() {
     )));
 
     // Missing / focus-lost dialog: emits localized error toast, and execute_quick_switch returns AbortedFocusLost.
+    fallback_ops.borrow_mut().active = None;
     fallback_ops.borrow_mut().visible = None;
     fallback_ops.borrow_mut().foreground_hwnd = 0;
+    let _ = fb_core.prepare_for_show_with_context(editor_hwnd, None);
+    fb_core.results = vec![make_file_row(&sample_file_str)];
+    let _ = fb_core.handle_ui_message(UiToHost::ToggleContextMenu);
+    assert_eq!(fb_core.context_items[0].id, "open");
+    assert!(
+        !fb_core
+            .context_items
+            .iter()
+            .any(|item| item.id == "fill_active_dialog")
+    );
     let missing_effs = fb_core.handle_ui_message(UiToHost::RunContextAction {
         action_id: "fill_active_dialog".to_string(),
         path: sample_file_str,

@@ -2022,11 +2022,15 @@ impl HostCore {
                 .path
                 .as_deref()
                 .is_some_and(|p| self.settings.is_app_pinned(Path::new(p)));
-        let (target_dialog, dialog_is_primary) = if let Some(dialog) = self.active_dialog.clone() {
-            (Some(dialog), true)
-        } else {
-            (self.dialog_adapter.visible_file_dialog(), false)
-        };
+        // A background dialog is an explicit menu target only. It never owns search Enter.
+        let (target_dialog, dialog_is_primary) =
+            if !matches!(row.kind, ResultKind::File | ResultKind::QuickSwitchFolder) {
+                (None, false)
+            } else if let Some(dialog) = self.active_dialog.clone() {
+                (Some(dialog), true)
+            } else {
+                (self.dialog_adapter.visible_file_dialog(), false)
+            };
         let mut items = build_context_actions_for_locale_with_context(
             &row,
             self.settings.default_file_action,
@@ -2079,10 +2083,8 @@ impl HostCore {
         })];
 
         if action_id == "fill_active_dialog" {
-            let target_dialog = menu_dialog
-                .or_else(|| self.active_dialog.clone())
-                .or_else(|| self.dialog_adapter.visible_file_dialog());
-            let Some(dialog) = target_dialog else {
+            // Never retarget a delayed action to a different visible dialog.
+            let Some(dialog) = menu_dialog else {
                 effects.push(self.state_update_effect());
                 effects.push(HostEffect::ResizePanel);
                 effects.push(toast_error(crate::i18n::t(

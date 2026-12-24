@@ -433,14 +433,14 @@ final class Launcher: ObservableObject {
         return query
     }
 
-    func setFileDialogContext(_ dialog: FileDialogContext?, finderFolders: [OpenFinderFolder]) {
+    func setFileDialogContext(_ dialog: FileDialogContext?, fallback: FileDialogContext? = nil, finderFolders: [OpenFinderFolder]) {
         guard !closed else { return }
-        let nextFolders = dialog != nil ? finderFolders : []
-        guard activeFileDialog != dialog || fallbackFileDialog != dialog || openFinderFolders != nextFolders else { return }
-        let activatedWithFolders = activeFileDialog == nil && dialog != nil && !nextFolders.isEmpty
+        let menuTarget = dialog ?? fallback
+        guard activeFileDialog != dialog || fallbackFileDialog != menuTarget || openFinderFolders != finderFolders else { return }
+        let activatedWithFolders = activeFileDialog == nil && dialog != nil && !finderFolders.isEmpty
         set(\.activeFileDialog, to: dialog)
-        set(\.fallbackFileDialog, to: dialog)
-        set(\.openFinderFolders, to: nextFolders)
+        set(\.fallbackFileDialog, to: menuTarget)
+        set(\.openFinderFolders, to: finderFolders)
         rebuildVisibleResults()
         if activatedWithFolders && !hasQuery, let firstID = visibleResults.first?.id {
             set(\.selectedID, to: firstID)
@@ -478,13 +478,6 @@ final class Launcher: ObservableObject {
                 ? L10n.t("quick_switch.switch_save_parent_app", locale: resolvedLocale, ["app": dialog.appName])
                 : L10n.t("quick_switch.switch_save_parent", locale: resolvedLocale)
         }
-    }
-
-    func setOpenFinderFolders(_ folders: [OpenFinderFolder]) {
-        guard !closed, openFinderFolders != folders else { return }
-        set(\.openFinderFolders, to: folders)
-        rebuildVisibleResults()
-        reconcileSelection()
     }
 
     func setActiveContext(_ context: CapturedContext?) {

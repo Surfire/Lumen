@@ -10990,7 +10990,7 @@ final class LauncherSmoke {
         let bgPID: pid_t = 44556
         let bgOpenWin = FileDialogAXElement.mock("bg-open-win")
         let bgOpenList = FileDialogAXElement.mock("bg-open-list")
-        let frontNonDialogPID: pid_t = 44557
+        let frontNonDialogPID = testPID
         let frontPlainWin = FileDialogAXElement.mock("front-plain-win")
         let frontPlainField = FileDialogAXElement.mock("front-plain-field")
         fileDialogAXAdapter.reset()
@@ -11018,6 +11018,29 @@ final class LauncherSmoke {
                   "detectActiveDialog failed to find visible non-frontmost dialog: \(String(describing: detectedFallback))")
         try check(isoBridge.detectActiveDialog(frontmost: frontSnapshot, allowVisibleFallback: false) == nil,
                   "detectActiveDialog unexpectedly ran visible fallback when allowVisibleFallback == false")
+
+        // A background upload dialog must not take over Return from the editor.
+        fileDialogAXAdapter.clearWritesAndShortcuts()
+        app.showSearch()
+        try type("space-doc", into: app)
+        try await until("background dialog missing from the explicit file actions") {
+            model.fallbackFileDialog?.appPID == bgPID && model.hits.contains { $0.path == spaceDocPath }
+        }
+        model.selectedID = spaceDocPath
+        let backgroundItems = app.searchContextItems(for: .file(spaceDocHit), requireSelected: false)
+        try check(model.activeFileDialog == nil &&
+                  backgroundItems.first?.id == "fill-active-dialog" &&
+                  backgroundItems.first?.symbol == "folder.badge.gearshape" &&
+                  backgroundItems.first(where: { $0.id == primaryActionID })?.symbol == "return",
+                  "A background dialog intercepted the default file action")
+        opened = nil
+        revealed = nil
+        try key(kVK_Return, "\r", in: app, throughPanel: true)
+        try await until("Return did not perform the ordinary file action") {
+            !app.searchPresented && (primaryActionID == "open" ? self.opened : self.revealed)?.path == spaceDocPath
+        }
+        try check(fileDialogAXAdapter.recordedShortcuts().isEmpty && model.fallbackFileDialog == nil,
+                  "Return navigated a background file dialog or left it active")
 
         app.dismissSearch()
         fileDialogAXAdapter.reset()

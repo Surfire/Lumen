@@ -4,7 +4,7 @@
 
 - **搜索结果右键一键填入当前「打开 / 另存为」文件对话框（macOS & Windows）**：
   - 双端右键菜单与键盘动作菜单（`Ctrl+K` / `⌘K`）检测到活动文件对话框时自动置顶填入动作，按「打开 / 另存为 × 文件 / 文件夹」精确区分语义并附宿主应用名（如「填入 Chrome 对话框」），同时修正下方「打开」的 `Enter` / `↵` 快捷键归属，并在 8 个语言包完整本地化；Open 对话框横幅/底栏补齐可发现性提示。
-  - 新增非前台可见文件对话框只读兜底探活（Windows 沿 Z-order 扫描可见非最小化 `#32770` 对话框；macOS 在后台线程扫描 `CGWindowList` 常规应用与 `openAndSavePanelService`，SwiftUI `.contextMenu` 零主线程 AX IPC），即使弹窗弹出后误点桌面/托盘或手动关闭横幅，右键仍可一键填入。
+  - 新增非前台可见文件对话框只读兜底探活（Windows 沿 Z-order 扫描可见非最小化 `#32770` 对话框；macOS 在后台线程扫描 `CGWindowList` 常规应用与 `openAndSavePanelService`，SwiftUI `.contextMenu` 零主线程 AX IPC），即使弹窗弹出后误点桌面/托盘或手动关闭横幅，右键仍可一键填入。后台窗口只接受菜单中的显式操作，普通回车仍执行默认文件动作。
   - 加固 Windows `IFileOpenDialog` 填入流程（剥离 `\\?\` 路径前缀、`SendMessageTimeoutW` 防阻塞、回读输入框拦截 UIPI 提权静默失败、非阻塞 `PostMessageW(BM_CLICK)`），macOS 补齐导航失败本地化反馈；全程零剪贴板污染、拦截云占位符，**Save 对话框严格仅切换目录、保留原文件名、绝不自动保存**。
 - **Windows 双击 `Ctrl` 呼出偶发闪退修复（#139，Windows）**：
   - 为 `show_panel_foreground()` 增加 `acquiring_foreground` 重入保护与 180ms 非点击 `WA_INACTIVE` 宽限期，消除双击 `Ctrl` 唤起瞬间系统/输入法焦点切换导致的误隐，同时保持面板外左键点击即时收起。

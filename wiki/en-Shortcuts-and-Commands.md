@@ -29,6 +29,7 @@ Bookmark this page as a compact daily cheat sheet for both **macOS** and **Windo
 | Action | macOS | Windows | Notes |
 | :--- | :--- | :--- | :--- |
 | **Primary Action** | `↩` | `↩` | Open/reveal file, launch app, paste snippet, submit/copy `tr`/`qa`, run Quick Switch |
+| **Fill a file dialog** | Right-click or `⌘K` | Right-click or `Ctrl+K` | Choose the action for the intended app. Save As keeps the filename. Background dialogs require an explicit menu action. |
 | **Secondary Action / Replace Text** | `⌘↩` | `Ctrl+↩` | Swaps Open ↔ Reveal for regular files; replaces editable source text after `tr` |
 | **Context Actions Menu** | `⌘K` | `Ctrl+K` or `Alt+↩` | **Open in AI Tool… (Desktop & CLI)**, Copy File, Open in Terminal, Open With, Search in Folder, Pin App |
 | **Run as Administrator** | — | `Ctrl+Shift+↩` | Elevated on-demand launch for apps & local executables/scripts on Windows (Lumen stays zero-UAC; cloud placeholders blocked) |

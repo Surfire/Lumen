@@ -62,7 +62,7 @@
   <tr>
     <td width="50%" align="center">
       <img src="../../assets/readme/demo-quick-switch.gif" width="100%" alt="实机录屏：打开/保存弹窗 Quick Switch 跳转目录并保留原文件名"><br>
-      <sub><b>文件弹窗秒切（Quick Switch）</b>：在 Chrome、微信或任意系统「打开/保存」弹窗里呼出，置顶当前访达/资源管理器路径或全盘模糊直达，另存为文件名纹丝不动。</sub>
+      <sub><b>文件弹窗秒切（Quick Switch）</b>：右键搜索结果就能填入「打开」窗口。「另存为」只切换目录，保留原文件名。后台弹窗不会接管回车。</sub>
     </td>
     <td width="50%" align="center">
       <img src="../../assets/readme/demo-selection-context.gif" width="100%" alt="实机录屏：跨应用划词翻译与 Command+Return 原位替换"><br>

@@ -1263,9 +1263,7 @@ impl HostCore {
         self.script_card_open = false;
 
         self.context_menu_dialog = None;
-        self.active_dialog = self
-            .dialog_adapter
-            .active_or_visible_dialog_for_hwnd(foreground_hwnd);
+        self.active_dialog = self.dialog_adapter.active_dialog_for_hwnd(foreground_hwnd);
         self.quick_switch_clipboard_dir = self
             .captured_context
             .as_deref()

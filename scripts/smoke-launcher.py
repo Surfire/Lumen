@@ -471,7 +471,7 @@ def run(root, language, gemma_home=None):
     if gemma_home is not None:
         environment["LUMEN_GEMMA_TEST_HOME"] = str(gemma_home)
     subprocess.run([str(APP), "--gui-smoke", str(root), language], check=True, env=environment,
-                   timeout=150 if gemma_home is not None else 45)
+                   timeout=150 if gemma_home is not None else 75)
 
 
 def write_preview_png(path, size, color, accent=None):

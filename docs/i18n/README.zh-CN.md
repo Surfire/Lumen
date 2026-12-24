@@ -51,7 +51,7 @@
 
 > Spotlight 对刚新建的文件经常搜不到，也不懂中文拼音首字母和文档正文；Raycast 把 AI 锁在按月订阅里；Everything 只能在 Windows 上跑，还不带文件预览和本地问答。
 >
-> **Lumen 把这些高频操作收进一个纯原生 Rust 启动器**（`v0.14.1` · Windows 安装包仅 `6.37 MB`，MIT 开源 `$0`，零遥测）。如果平时已经用惯 Raycast 或 Alfred，不用卸载——把它们留在 `⌘Space` 跑 SaaS 插件，把 Lumen 绑成 `⌥Space`，或使用双击修饰键 / Windows 单按 `Win` 唤醒。
+> **Lumen 把这些高频操作收进一个纯原生 Rust 启动器**（`v0.14.2` · Windows 安装包仅 `6.37 MB`，MIT 开源 `$0`，零遥测）。如果平时已经用惯 Raycast 或 Alfred，不用卸载——把它们留在 `⌘Space` 跑 SaaS 插件，把 Lumen 绑成 `⌥Space`，或使用双击修饰键 / Windows 单按 `Win` 唤醒。
 
 ---
 
@@ -62,7 +62,7 @@
   <tr>
     <td width="50%" align="center">
       <img src="../../assets/readme/demo-quick-switch.gif" width="100%" alt="实机录屏：打开/保存弹窗 Quick Switch 跳转目录并保留原文件名"><br>
-      <sub><b>文件弹窗秒切（Quick Switch）</b>：在 Chrome、微信或任意系统「打开/保存」弹窗里呼出，置顶当前访达/资源管理器路径或全盘模糊直达，另存为文件名纹丝不动。</sub>
+      <sub><b>文件弹窗秒切（Quick Switch）</b>：右键搜索结果就能填入「打开」窗口。「另存为」只切换目录，保留原文件名。后台弹窗不会接管回车。</sub>
     </td>
     <td width="50%" align="center">
       <img src="../../assets/readme/demo-selection-context.gif" width="100%" alt="实机录屏：跨应用划词翻译与 Command+Return 原位替换"><br>

@@ -51,7 +51,7 @@
 
 > Spotlight stalls on fresh files and ignores pinyin initials or local document bodies. Raycast locks AI behind monthly subscriptions. Everything is Windows-only with no document preview or offline RAG.
 >
-> **Lumen puts them into one native Rust launcher** (`v0.14.1` · `6.37 MB` installer on Windows, MIT `$0`, zero telemetry). Already on Raycast or Alfred? Keep them on `⌘Space` for SaaS extensions and bind Lumen to `⌥Space`—or single-tap `Win` / double-tap modifier keys.
+> **Lumen puts them into one native Rust launcher** (`v0.14.2` · `6.37 MB` installer on Windows, MIT `$0`, zero telemetry). Already on Raycast or Alfred? Keep them on `⌘Space` for SaaS extensions and bind Lumen to `⌥Space`—or single-tap `Win` / double-tap modifier keys.
 
 ---
 
@@ -63,7 +63,7 @@
   <tr>
     <td width="50%" align="center">
       <img src="assets/readme/demo-quick-switch.gif" width="100%" alt="Real screen capture: Open/Save Dialog Quick Switch jumping to a folder while keeping the filename intact"><br>
-      <sub><b>Open/Save Dialog Quick Switch</b>: Summon inside Chrome, WeChat, or any Save panel to pin open Finder/Explorer folders or fuzzy-jump across disk—your Save-As filename stays untouched.</sub>
+      <sub><b>Open/Save Dialog Quick Switch</b>: Right-click a result to send it to an Open dialog. In Save As, Lumen switches folders and keeps the filename. A background dialog never takes over Return.</sub>
     </td>
     <td width="50%" align="center">
       <img src="assets/readme/demo-selection-context.gif" width="100%" alt="Real screen capture: Cross-app selection translation and Command+Return in-place replacement"><br>

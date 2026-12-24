@@ -13,6 +13,7 @@ use crate::{
         policy::{build_diff_preview, resolve_tool_path, validate_read_path, validate_write_path},
         types::ImageAttachment,
     },
+    content::Extracted,
     rag::{DirectReadOutcome, RagCitation, read_local_file_text_safe},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -57,18 +58,6 @@ pub fn preassemble_indexed_selected_files(
     let db_path = index_db.filter(|p| p.is_file())?;
     let conn = crate::open_read(db_path).ok()?;
 
-    let mut doc_stmt = conn
-        .prepare(
-            "SELECT d.id, d.body FROM document d JOIN item i ON i.id = d.id \
-             WHERE i.path = ?1 AND i.availability <> 'placeholder'",
-        )
-        .ok()?;
-    let mut page_stmt = conn
-        .prepare(
-            "SELECT page, start_byte, end_byte FROM pdf_page WHERE document_id = ?1 ORDER BY page ASC",
-        )
-        .ok();
-
     let mut sections: Vec<String> = Vec::new();
     let mut citations: Vec<RagCitation> = Vec::new();
     let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
@@ -93,48 +82,9 @@ pub fn preassemble_indexed_selected_files(
         {
             continue;
         }
-        let canon = fs::canonicalize(&path).ok();
-        if let Some(ref c) = canon
-            && validate_read_path(c).is_err()
-        {
-            continue;
-        }
-
-        let path_str = path.to_string_lossy();
-        let indexed: Option<(i64, String)> = doc_stmt
-            .query_row([path_str.as_ref()], |r| Ok((r.get(0)?, r.get(1)?)))
-            .ok()
-            .or_else(|| {
-                let c = canon.as_deref()?;
-                if c == path {
-                    return None;
-                }
-                let cs = c.to_string_lossy();
-                doc_stmt
-                    .query_row([cs.as_ref()], |r| Ok((r.get(0)?, r.get(1)?)))
-                    .ok()
-            });
-        let Some((doc_id, body)) = indexed else {
+        let Some(Extracted { body, pages }) = current_indexed_document(&conn, &path, &meta) else {
             continue;
         };
-        if body.trim().is_empty() {
-            continue;
-        }
-
-        let pages: Vec<crate::content::PageSpan> = page_stmt
-            .as_mut()
-            .and_then(|stmt| {
-                stmt.query_map([doc_id], |r| {
-                    Ok(crate::content::PageSpan {
-                        number: r.get::<_, u32>(0)?,
-                        start: r.get::<_, i64>(1)?.max(0) as usize,
-                        end: r.get::<_, i64>(2)?.max(0) as usize,
-                    })
-                })
-                .ok()
-                .map(|rows| rows.flatten().collect())
-            })
-            .unwrap_or_default();
 
         let name = path
             .file_name()
@@ -319,6 +269,7 @@ pub fn execute_read_file_with_index(
             return read_scanned_pdf_fallback(
                 index_db,
                 &path,
+                &meta,
                 requested_page,
                 start_line,
                 end_line,
@@ -579,9 +530,47 @@ fn read_local_image_safe(path: &Path, raw_size: u64) -> Result<ReadFileOutput> {
     })
 }
 
+// A replacement can occupy the same path while the index is catching up.
+// Bind both the first-turn excerpt and later OCR lookups to the live file.
+fn current_indexed_document(
+    conn: &rusqlite::Connection,
+    path: &Path,
+    meta: &fs::Metadata,
+) -> Option<Extracted> {
+    let canonical = fs::canonicalize(path).ok();
+    if let Some(real) = canonical.as_deref() {
+        validate_read_path(real).ok()?;
+    }
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT d.id, d.body, s.stamp FROM document d
+             JOIN item i ON i.id = d.id JOIN document_state s ON s.id = d.id
+             WHERE i.path = ?1 AND i.availability <> 'placeholder'",
+        )
+        .ok()?;
+    let live = crate::index::stamp(meta);
+    let mut lookup = |candidate: &Path| {
+        stmt.query_row([candidate.to_str()?], |row| {
+            let stored: String = row.get(2)?;
+            if !crate::index::stamp_matches(&stored, &live) {
+                return Ok(None);
+            }
+            let body: String = row.get(1)?;
+            Ok((!body.trim().is_empty()).then_some((row.get(0)?, body)))
+        })
+        .ok()
+        .flatten()
+    };
+    let (id, body) =
+        lookup(path).or_else(|| canonical.as_deref().filter(|c| *c != path).and_then(lookup))?;
+    let pages = crate::content::pages(conn, id).unwrap_or_default();
+    Some(Extracted { body, pages })
+}
+
 fn read_scanned_pdf_fallback(
     index_db: Option<&Path>,
     path: &Path,
+    meta: &fs::Metadata,
     requested_page: Option<u32>,
     start_line: Option<usize>,
     end_line: Option<usize>,
@@ -589,59 +578,17 @@ fn read_scanned_pdf_fallback(
     // 1. Check Lumen's local index.sqlite for pre-extracted / OCR'd PDF text first.
     if let Some(db_path) = index_db.filter(|p| p.is_file())
         && let Ok(conn) = crate::open_read(db_path)
+        && let Some(Extracted { body, pages }) = current_indexed_document(&conn, path, meta)
     {
-        let path_str = path.to_string_lossy();
-        let canon = fs::canonicalize(path).ok();
-        let indexed: Option<(i64, String)> = conn
-            .query_row(
-                "SELECT d.id, d.body FROM document d JOIN item i ON i.id = d.id WHERE i.path = ?1 AND i.availability <> 'placeholder'",
-                [path_str.as_ref()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .ok()
-            .or_else(|| {
-                let c = canon.as_deref()?;
-                if c == path || validate_read_path(c).is_err() {
-                    return None;
-                }
-                let cs = c.to_string_lossy();
-                conn.query_row(
-                    "SELECT d.id, d.body FROM document d JOIN item i ON i.id = d.id WHERE i.path = ?1 AND i.availability <> 'placeholder'",
-                    [cs.as_ref()],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .ok()
-            });
-        if let Some((doc_id, body)) = indexed
-            && !body.trim().is_empty()
-        {
-            let pages: Vec<crate::content::PageSpan> = conn
-                .prepare(
-                    "SELECT page, start_byte, end_byte FROM pdf_page WHERE document_id = ?1 ORDER BY page ASC",
-                )
-                .ok()
-                .and_then(|mut stmt| {
-                    stmt.query_map([doc_id], |r| {
-                        Ok(crate::content::PageSpan {
-                            number: r.get::<_, u32>(0)?,
-                            start: r.get::<_, i64>(1)?.max(0) as usize,
-                            end: r.get::<_, i64>(2)?.max(0) as usize,
-                        })
-                    })
-                    .ok()
-                    .map(|rows| rows.flatten().collect())
-                })
-                .unwrap_or_default();
-            return format_text_read_output(
-                path,
-                body,
-                pages,
-                requested_page,
-                start_line,
-                end_line,
-                "read_file_indexed_ocr",
-            );
-        }
+        return format_text_read_output(
+            path,
+            body,
+            pages,
+            requested_page,
+            start_line,
+            end_line,
+            "read_file_indexed_ocr",
+        );
     }
 
     // 2. Read resident PDF safely via open_local_checked and attempt embedded JPEG page extraction / OCR.

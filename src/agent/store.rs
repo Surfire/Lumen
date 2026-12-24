@@ -372,6 +372,26 @@ impl AgentStore {
         })
     }
 
+    /// Persist the current retry's attachments only while this is still the
+    /// unanswered user message. The retry keeps its original sequence number.
+    pub(super) fn replace_unanswered_context(
+        &self,
+        session_id: &str,
+        seq: i64,
+        context_json: Option<&str>,
+    ) -> Result<()> {
+        let changed = self.lock_conn().execute(
+            "UPDATE messages SET context_json = ?3 WHERE session_id = ?1 AND seq = ?2
+             AND role = 'user' AND seq = (SELECT MAX(seq) FROM messages WHERE session_id = ?1)",
+            params![session_id, seq, context_json],
+        )?;
+        ensure!(
+            changed == 1,
+            "session changed while retrying the last message"
+        );
+        Ok(())
+    }
+
     pub fn record_tool_run(&self, run: &StoredToolRun) -> Result<()> {
         let conn = self.lock_conn();
         conn.execute(

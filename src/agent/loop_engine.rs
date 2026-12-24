@@ -200,15 +200,15 @@ fn execute_run_inner(
     let (mut history, reused_trailing_user_seq): (LiveHistory, Option<i64>) =
         if let Some(sid) = session_id.as_deref() {
             if let Some(detail) = deps.store.get_session(sid)? {
-                let trailing_seq = detail
-                    .messages
-                    .last()
-                    .filter(|m| m.role == "user" && m.content == prompt)
-                    .map(|m| m.seq);
-                (
-                    build_live_history(&detail.messages, context_budget),
-                    trailing_seq,
-                )
+                // A repeated unanswered prompt reuses its row, never its old
+                // attachments. Rebuild the current turn from this request.
+                let (prior, retry_seq) = match detail.messages.split_last() {
+                    Some((last, prior)) if last.role == "user" && last.content == prompt => {
+                        (prior, Some(last.seq))
+                    }
+                    _ => (detail.messages.as_slice(), None),
+                };
+                (build_live_history(prior, context_budget), retry_seq)
             } else {
                 (LiveHistory::new(), None)
             }
@@ -237,12 +237,12 @@ fn execute_run_inner(
         preassembled.as_ref().map(|p| p.context_block.as_str()),
     );
 
-    let user_history_idx = if reused_trailing_user_seq.is_some() {
-        // Retry of an unanswered user turn: reuse the persisted user message and its
-        // already-loaded history entry so neither SQLite nor the model sees duplicates.
-        history.len().saturating_sub(1)
-    } else {
-        let seq = if let Some(sid) = session_id.as_deref() {
+    let user_seq = if let Some(sid) = session_id.as_deref() {
+        if let Some(seq) = reused_trailing_user_seq {
+            deps.store
+                .replace_unanswered_context(sid, seq, user_ctx_json.as_deref())?;
+            Some(seq)
+        } else {
             Some(
                 deps.store
                     .append_message(
@@ -256,13 +256,12 @@ fn execute_run_inner(
                     )?
                     .seq,
             )
-        } else {
-            None
-        };
-        let idx = history.len();
-        history.push(ModelMessage::text("user", enriched_user_message), seq);
-        idx
+        }
+    } else {
+        None
     };
+    let user_history_idx = history.len();
+    history.push(ModelMessage::text("user", enriched_user_message), user_seq);
 
     let memory_text = deps
         .home

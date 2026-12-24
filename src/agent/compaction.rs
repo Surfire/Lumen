@@ -601,7 +601,7 @@ fn restore_user_attachments(content: &str, ctx_val: &Value) -> String {
         let list: Vec<String> = ctx
             .selected_files
             .iter()
-            .take(24)
+            .take(32)
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
         sections.push(format!("Selected local files:\n- {}", list.join("\n- ")));

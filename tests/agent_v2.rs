@@ -3062,6 +3062,10 @@ fn p1_7_pdf_page_sql_and_multifile_preassembly_first_turn() {
     .unwrap();
     // Write a minimal scanned-like PDF stub (no embedded text streams so direct PDF text extraction returns None).
     fs::write(&pdf_path, b"%PDF-1.4\n%scanned stub\n%%EOF\n").unwrap();
+    // Get the real file stamp from the text indexer without depending on an
+    // installed PDF helper. Both names refer to the identical file.
+    let stamp_source = ws.join("scanned-stub.txt");
+    fs::hard_link(&pdf_path, &stamp_source).unwrap();
     fs::write(&big_path, "BIG_SECTION_LINE\n".repeat(800)).unwrap();
     fs::write(&env_path, "SECRET_KEY=topsecret").unwrap();
     fs::write(&placeholder_path, "CLOUD_STUB_CONTENT").unwrap();
@@ -3070,10 +3074,11 @@ fn p1_7_pdf_page_sql_and_multifile_preassembly_first_turn() {
     let scope = Scope {
         roots: vec![ws.clone()],
         documents: true,
+        content_roots: Some(vec![ws.clone()]),
         ..Default::default()
     };
     scan(&index_db, &scope).unwrap();
-    let _ = lumen::index_content(&index_db, 32);
+    lumen::index_content(&index_db, 32).unwrap();
 
     // Populate real `document` + `pdf_page(document_id, page, start_byte, end_byte)` rows in `index.sqlite`
     // and mark `cloud_doc.txt` as `availability = 'placeholder'` to test strict cloud skipping!
@@ -3086,6 +3091,15 @@ fn p1_7_pdf_page_sql_and_multifile_preassembly_first_turn() {
                 |r| r.get(0),
             )
             .unwrap();
+        assert_eq!(
+            conn.execute(
+                "INSERT OR REPLACE INTO document_state(id, stamp)
+             SELECT ?1, s.stamp FROM document_state s JOIN item i ON s.id=i.id WHERE i.path=?2",
+                rusqlite::params![pdf_item_id, stamp_source.to_string_lossy()],
+            )
+            .unwrap(),
+            1
+        );
         let p1 = "Page 1 Executive Summary: Q1 growth accelerated.";
         let p2 = "Page 2 Financial Metrics: PAGE_TWO_UNIQUE_METRIC_42.";
         let p3 = "Page 3 Outlook: PAGE_THREE_ROADMAP_99.";
@@ -3230,7 +3244,7 @@ fn p1_7_pdf_page_sql_and_multifile_preassembly_first_turn() {
         MockHttpReply::ok("text/event-stream", s1),
         MockHttpReply::ok("text/event-stream", s2),
     ]);
-    let rt = open_runtime(&tmp, Some(index_db));
+    let rt = open_runtime(&tmp, Some(index_db.clone()));
     let (tx, rx) = mpsc::channel();
     let _ = rt
         .start_run(
@@ -3240,7 +3254,7 @@ fn p1_7_pdf_page_sql_and_multifile_preassembly_first_turn() {
                 mode: AgentRunMode::WorkspaceAgent,
                 approval_policy: ApprovalPolicy::AutoSafe,
                 thinking_level: ThinkingLevel::Auto,
-                workspace_dir: Some(ws),
+                workspace_dir: Some(ws.clone()),
                 provider: AgentProviderConfig {
                     id: "local".to_owned(),
                     name: "Local".to_owned(),
@@ -3251,7 +3265,7 @@ fn p1_7_pdf_page_sql_and_multifile_preassembly_first_turn() {
                     allow_lan_http: false,
                 },
                 context: ContextAttachment {
-                    selected_files: vec![spec_path, pdf_path],
+                    selected_files: vec![spec_path.clone(), pdf_path.clone()],
                     ..Default::default()
                 },
                 max_steps: None,
@@ -3290,6 +3304,26 @@ fn p1_7_pdf_page_sql_and_multifile_preassembly_first_turn() {
     assert!(
         deep_tool_out.contains("PAGE_THREE_ROADMAP_99"),
         "read_file(path, page=3) deep read must work seamlessly: {deep_tool_out}"
+    );
+
+    // Replacements at the same paths must not expose the old text or OCR
+    // between the write and the next background index refresh.
+    fs::write(&spec_path, "Redacted").unwrap();
+    fs::write(&pdf_path, b"%PDF-1.4\n%redacted report\n%%EOF\n").unwrap();
+    assert!(
+        preassemble_indexed_selected_files(Some(&index_db), Some(&ws), &[spec_path, pdf_path])
+            .is_none()
+    );
+    let stale_page = execute_read_file_with_index(
+        Some(&index_db),
+        Some(&ws),
+        &json!({"path": "annual_report.pdf", "page": 2}),
+    );
+    assert!(
+        !stale_page
+            .unwrap()
+            .text
+            .contains("PAGE_TWO_UNIQUE_METRIC_42")
     );
 }
 
@@ -3353,7 +3387,11 @@ fn structured_error_events_and_retry_without_duplicate_user_message() {
 
     // Attempt 1: HTTP 429 -> rate_limited, retryable, wait_and_retry, retry_after_secs=5
     let (tx1, rx1) = mpsc::channel();
-    rt.start_run(make_req(None, "Summarize build failures"), move |ev| {
+    let prior_file = ws.join("private-original.txt");
+    fs::write(&prior_file, "original").unwrap();
+    let mut initial = make_req(None, "Summarize build failures");
+    initial.context.selected_files.push(prior_file);
+    rt.start_run(initial, move |ev| {
         let _ = tx1.send(ev);
     })
     .unwrap();
@@ -3389,13 +3427,18 @@ fn structured_error_events_and_retry_without_duplicate_user_message() {
     let sid = sid1.expect("session_id must be present on 429 error");
 
     // Attempt 2 (Retry 1): HTTP 503 -> server_error, retryable, retry
+    // Same text, different selection. Only the current selection is authorized
+    // for the retried turn and any future session history.
+    let mut corrected = make_req(Some(sid.clone()), "Summarize build failures");
+    for n in 1..=32 {
+        let file = ws.join(format!("corrected-{n}.txt"));
+        fs::write(&file, "corrected").unwrap();
+        corrected.context.selected_files.push(file);
+    }
     let (tx2, rx2) = mpsc::channel();
-    rt.start_run(
-        make_req(Some(sid.clone()), "Summarize build failures"),
-        move |ev| {
-            let _ = tx2.send(ev);
-        },
-    )
+    rt.start_run(corrected.clone(), move |ev| {
+        let _ = tx2.send(ev);
+    })
     .unwrap();
     let mut saw_503 = false;
     while let Ok(ev) = rx2.recv_timeout(Duration::from_secs(5)) {
@@ -3424,12 +3467,9 @@ fn structured_error_events_and_retry_without_duplicate_user_message() {
 
     // Attempt 3 (Retry 2): HTTP 200 -> succeeds and must NOT duplicate the user message in SQLite
     let (tx3, rx3) = mpsc::channel();
-    rt.start_run(
-        make_req(Some(sid.clone()), "Summarize build failures"),
-        move |ev| {
-            let _ = tx3.send(ev);
-        },
-    )
+    rt.start_run(corrected, move |ev| {
+        let _ = tx3.send(ev);
+    })
     .unwrap();
     let mut answer = None;
     while let Ok(ev) = rx3.recv_timeout(Duration::from_secs(5)) {
@@ -3477,4 +3517,18 @@ fn structured_error_events_and_retry_without_duplicate_user_message() {
         }
     }
     assert!(saw_401, "expected structured 401 error event");
+    let sent = srv.seen_requests.lock().unwrap();
+    assert_eq!(sent.len(), 4);
+    assert!(
+        sent[0]["messages"]
+            .to_string()
+            .contains("private-original.txt")
+    );
+    for request in &sent[1..] {
+        let history = request["messages"].to_string();
+        assert!(!history.contains("private-original.txt"), "{history}");
+        for n in 1..=32 {
+            assert!(history.contains(&format!("corrected-{n}.txt")), "{history}");
+        }
+    }
 }

@@ -134,7 +134,7 @@ impl ShellRuntime {
                         } => {
                             let dialog_adapter = crate::quick_switch::Win32DialogAdapter;
                             let active_dialog =
-                                dialog_adapter.active_dialog_for_hwnd(foreground_hwnd);
+                                dialog_adapter.active_or_visible_dialog_for_hwnd(foreground_hwnd);
                             let explorer_folders = if active_dialog.is_some() {
                                 dialog_adapter.open_explorer_folders()
                             } else {

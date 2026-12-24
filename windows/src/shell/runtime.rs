@@ -2947,11 +2947,10 @@ impl ShellRuntime {
         if !crate::quick_switch::Win32DialogAdapter::restore_dialog_focus_and_wait(dialog, || {
             self.hide_panel();
         }) {
-            let msg = if self.core.borrow().is_zh() {
-                "目标文件对话框已失去焦点或已关闭，无法完成快速切换"
-            } else {
-                "Target file dialog lost focus; Quick Switch aborted"
-            };
+            let msg = crate::i18n::t(
+                self.core.borrow().locale(),
+                "quick_switch.error_dialog_lost",
+            );
             self.send_toast(msg, true);
             return;
         }
@@ -2968,14 +2967,24 @@ impl ShellRuntime {
                     .handle_quick_switch_completed(path, is_dir, &outcome);
             }
             Ok(SwitchOutcome::AbortedFocusLost | SwitchOutcome::NoActiveDialog) => {
-                let msg = if self.core.borrow().is_zh() {
-                    "目标文件对话框已失去焦点或已关闭，无法完成快速切换"
+                let msg = crate::i18n::t(
+                    self.core.borrow().locale(),
+                    "quick_switch.error_dialog_lost",
+                );
+                self.send_toast(msg, true);
+            }
+            Ok(SwitchOutcome::Unsupported(reason)) => {
+                let msg = if reason == crate::quick_switch::UIPI_OR_REJECTED_SENTINEL {
+                    crate::i18n::t(
+                        self.core.borrow().locale(),
+                        "quick_switch.error_uipi_or_rejected",
+                    )
+                    .to_string()
                 } else {
-                    "Target file dialog lost focus or closed"
+                    reason
                 };
                 self.send_toast(msg, true);
             }
-            Ok(SwitchOutcome::Unsupported(reason)) => self.send_toast(reason, true),
             Err(err) => self.send_toast(err.to_string(), true),
         }
     }

@@ -51,6 +51,24 @@ impl SwitchOutcome {
 /// Default bounded wait timeout when verifying final dialog directory navigation (`800 ms`).
 pub const DIALOG_NAV_TIMEOUT_MS: u64 = 800;
 
+/// Sentinel reason returned when `WM_SETTEXT` / `BM_CLICK` is blocked by UIPI or rejected by the dialog.
+pub const UIPI_OR_REJECTED_SENTINEL: &str = "__UIPI_OR_REJECTED__";
+
+/// Normalizes a file path for native Win32 dialog edit controls:
+/// strips `\\?\` / `\\?\UNC\` extended prefixes and normalizes separators to `\`.
+pub fn normalize_dialog_file_path(file: &Path) -> String {
+    let raw = file.to_string_lossy();
+    let trimmed = raw.trim();
+    let stripped = if let Some(unc) = trimmed.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        trimmed.to_string()
+    };
+    stripped.replace('/', "\\")
+}
+
 /// Returns `true` when `live` matches both the HWND and owning process ID of `expected`.
 pub fn verify_dialog_identity(expected: &DialogContext, live: &DialogContext) -> bool {
     expected.hwnd != 0 && expected.hwnd == live.hwnd && expected.process_id == live.process_id
@@ -121,6 +139,13 @@ pub trait DialogAdapter {
     fn active_dialog_for_hwnd(&self, target_hwnd: isize) -> Option<DialogContext> {
         let _ = target_hwnd;
         self.active_dialog()
+    }
+    fn visible_file_dialog(&self) -> Option<DialogContext> {
+        None
+    }
+    fn active_or_visible_dialog_for_hwnd(&self, target_hwnd: isize) -> Option<DialogContext> {
+        self.active_dialog_for_hwnd(target_hwnd)
+            .or_else(|| self.visible_file_dialog())
     }
     fn switch_folder(&self, dialog: &DialogContext, folder: &Path) -> Result<SwitchOutcome>;
     fn select_file(&self, dialog: &DialogContext, file: &Path) -> Result<SwitchOutcome>;
@@ -479,6 +504,10 @@ impl DialogAdapter for Win32DialogAdapter {
         win32::detect_dialog_for_hwnd(target_hwnd)
     }
 
+    fn visible_file_dialog(&self) -> Option<DialogContext> {
+        win32::find_visible_file_dialog()
+    }
+
     fn is_foreground(&self, dialog: &DialogContext) -> bool {
         win32::is_dialog_foreground(dialog.hwnd, dialog.process_id)
     }
@@ -560,8 +589,8 @@ mod win32 {
         GW_HWNDNEXT, GWL_ID, GWL_STYLE, GetAncestor, GetClassNameW, GetDlgItem,
         GetForegroundWindow, GetTopWindow, GetWindow, GetWindowLongW, GetWindowTextLengthW,
         GetWindowTextW, GetWindowThreadProcessId, IDOK, IsIconic, IsWindow, IsWindowVisible,
-        PostMessageW, SendMessageW, SetForegroundWindow, WM_GETTEXT, WM_GETTEXTLENGTH, WM_KEYDOWN,
-        WM_KEYUP, WM_SETTEXT,
+        PostMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, SendMessageW, SetForegroundWindow,
+        WM_GETTEXT, WM_GETTEXTLENGTH, WM_KEYDOWN, WM_KEYUP, WM_SETTEXT,
     };
     use windows_core::{BOOL, Interface, PWSTR};
 
@@ -733,26 +762,7 @@ mod win32 {
         scan
     }
 
-    pub(super) fn detect_active_dialog() -> Option<DialogContext> {
-        detect_dialog_for_hwnd(0)
-    }
-
-    pub(super) fn detect_dialog_for_hwnd(target_hwnd: isize) -> Option<DialogContext> {
-        let seed = if target_hwnd != 0 {
-            let candidate = HWND(target_hwnd as *mut _);
-            if unsafe { IsWindow(Some(candidate)).as_bool() } {
-                candidate
-            } else {
-                unsafe { GetForegroundWindow() }
-            }
-        } else {
-            unsafe { GetForegroundWindow() }
-        };
-        if seed.is_invalid() {
-            return None;
-        }
-        let root = unsafe { GetAncestor(seed, GA_ROOT) };
-        let hwnd = if root.is_invalid() { seed } else { root };
+    fn inspect_dialog_hwnd(hwnd: HWND) -> Option<DialogContext> {
         if !unsafe { IsWindowVisible(hwnd).as_bool() } || unsafe { IsIconic(hwnd).as_bool() } {
             return None;
         }
@@ -783,6 +793,60 @@ mod win32 {
             app_name,
             kind,
         })
+    }
+
+    pub(super) fn detect_active_dialog() -> Option<DialogContext> {
+        detect_dialog_for_hwnd(0)
+    }
+
+    pub(super) fn detect_dialog_for_hwnd(target_hwnd: isize) -> Option<DialogContext> {
+        let seed = if target_hwnd != 0 {
+            let candidate = HWND(target_hwnd as *mut _);
+            if unsafe { IsWindow(Some(candidate)).as_bool() } {
+                candidate
+            } else {
+                unsafe { GetForegroundWindow() }
+            }
+        } else {
+            unsafe { GetForegroundWindow() }
+        };
+        if seed.is_invalid() {
+            return None;
+        }
+        let root = unsafe { GetAncestor(seed, GA_ROOT) };
+        let hwnd = if root.is_invalid() { seed } else { root };
+        inspect_dialog_hwnd(hwnd)
+    }
+
+    /// Scans top-level windows in Z-order (bounded to 256) for the frontmost visible,
+    /// non-minimized `#32770` native file dialog belonging to another process.
+    pub(super) fn find_visible_file_dialog() -> Option<DialogContext> {
+        let self_pid = std::process::id();
+        let mut cur = match unsafe { GetTopWindow(None) } {
+            Ok(hwnd) => hwnd,
+            Err(_) => return None,
+        };
+        let mut scanned = 0usize;
+        while !cur.is_invalid() && scanned < 256 {
+            scanned += 1;
+            let mut pid = 0u32;
+            unsafe {
+                GetWindowThreadProcessId(cur, Some(&mut pid));
+            }
+            if pid != self_pid
+                && unsafe { IsWindowVisible(cur).as_bool() }
+                && !unsafe { IsIconic(cur).as_bool() }
+                && window_class_name(cur) == "#32770"
+                && let Some(dialog) = inspect_dialog_hwnd(cur)
+            {
+                return Some(dialog);
+            }
+            cur = match unsafe { GetWindow(cur, GW_HWNDNEXT) } {
+                Ok(next) => next,
+                Err(_) => break,
+            };
+        }
+        None
     }
 
     pub(super) fn restore_dialog_focus_and_wait(
@@ -1036,21 +1100,34 @@ mod win32 {
             return Ok(SwitchOutcome::AbortedFocusLost);
         }
 
-        let wide_file = encode_wide_null(&file.to_string_lossy());
+        let normalized_file = normalize_dialog_file_path(file);
+        let wide_file = encode_wide_null(&normalized_file);
         {
             let _attach = ThreadAttachGuard::attach(hwnd);
             unsafe {
                 let _ = SetFocus(Some(edit));
             }
         }
-        unsafe {
-            SendMessageW(
+        let sent = unsafe {
+            SendMessageTimeoutW(
                 edit,
                 WM_SETTEXT,
+                WPARAM(0),
+                LPARAM(wide_file.as_ptr() as isize),
+                SMTO_ABORTIFHUNG,
+                500,
                 None,
-                Some(LPARAM(wide_file.as_ptr() as isize)),
-            );
-            SendMessageW(ok_button, BM_CLICK, None, None);
+            )
+        };
+        if sent.0 == 0 || edit_text(edit).trim() != normalized_file {
+            return Ok(SwitchOutcome::Unsupported(
+                UIPI_OR_REJECTED_SENTINEL.to_string(),
+            ));
+        }
+        if unsafe { PostMessageW(Some(ok_button), BM_CLICK, WPARAM(0), LPARAM(0)) }.is_err() {
+            return Ok(SwitchOutcome::Unsupported(
+                UIPI_OR_REJECTED_SENTINEL.to_string(),
+            ));
         }
         Ok(SwitchOutcome::SelectedFile)
     }
@@ -1606,5 +1683,77 @@ mod tests {
         let res2 =
             execute_quick_switch(&mutated_name, &dialog, Path::new(r"D:\Wanted"), true).unwrap();
         assert!(matches!(res2, SwitchOutcome::Unsupported(_)));
+    }
+
+    #[test]
+    fn normalize_dialog_file_path_strips_extended_prefixes_and_normalizes_separators() {
+        assert_eq!(
+            normalize_dialog_file_path(Path::new(r"\\?\C:\Users\Alice/Docs/report.pdf")),
+            r"C:\Users\Alice\Docs\report.pdf"
+        );
+        assert_eq!(
+            normalize_dialog_file_path(Path::new(r"\\?\UNC\server\share/a/b.txt")),
+            r"\\server\share\a\b.txt"
+        );
+        assert_eq!(
+            normalize_dialog_file_path(Path::new("D:/Work/slides.pptx")),
+            r"D:\Work\slides.pptx"
+        );
+    }
+
+    #[test]
+    fn active_or_visible_dialog_prefers_foreground_and_falls_back_to_visible() {
+        struct FallbackAdapter {
+            active: Option<DialogContext>,
+            visible: Option<DialogContext>,
+        }
+        impl DialogAdapter for FallbackAdapter {
+            fn active_dialog(&self) -> Option<DialogContext> {
+                self.active.clone()
+            }
+            fn visible_file_dialog(&self) -> Option<DialogContext> {
+                self.visible.clone()
+            }
+            fn switch_folder(&self, _d: &DialogContext, _f: &Path) -> Result<SwitchOutcome> {
+                Ok(SwitchOutcome::SwitchedFolder)
+            }
+            fn select_file(&self, _d: &DialogContext, _f: &Path) -> Result<SwitchOutcome> {
+                Ok(SwitchOutcome::SelectedFile)
+            }
+        }
+
+        let fg = DialogContext {
+            hwnd: 7001,
+            process_id: 10,
+            app_name: "Chrome".to_string(),
+            kind: DialogKind::Open,
+        };
+        let bg = DialogContext {
+            hwnd: 7002,
+            process_id: 20,
+            app_name: "Edge".to_string(),
+            kind: DialogKind::Save,
+        };
+
+        let both = FallbackAdapter {
+            active: Some(fg.clone()),
+            visible: Some(bg.clone()),
+        };
+        assert_eq!(both.active_or_visible_dialog_for_hwnd(7001), Some(fg));
+
+        let fallback_only = FallbackAdapter {
+            active: None,
+            visible: Some(bg.clone()),
+        };
+        assert_eq!(
+            fallback_only.active_or_visible_dialog_for_hwnd(9999),
+            Some(bg)
+        );
+
+        let none = FallbackAdapter {
+            active: None,
+            visible: None,
+        };
+        assert_eq!(none.active_or_visible_dialog_for_hwnd(9999), None);
     }
 }

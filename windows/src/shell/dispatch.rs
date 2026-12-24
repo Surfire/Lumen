@@ -1689,6 +1689,7 @@ impl HostCore {
         if matches!(self.overlay, OverlayState::ContextMenu { .. }) {
             self.overlay = OverlayState::None;
             self.context_items.clear();
+            self.context_menu_dialog = None;
             effects.push(HostEffect::SendToUi(HostToUi::ContextMenuUpdate {
                 open: false,
                 items: Vec::new(),
@@ -1984,6 +1985,7 @@ impl HostCore {
         if matches!(self.overlay, OverlayState::ContextMenu { .. }) {
             self.overlay = OverlayState::None;
             self.context_items.clear();
+            self.context_menu_dialog = None;
             return vec![
                 HostEffect::SendToUi(HostToUi::ContextMenuUpdate {
                     open: false,
@@ -2020,16 +2022,25 @@ impl HostCore {
                 .path
                 .as_deref()
                 .is_some_and(|p| self.settings.is_app_pinned(Path::new(p)));
-        let mut items = build_context_actions_for_locale_with_pin(
+        let (target_dialog, dialog_is_primary) = if let Some(dialog) = self.active_dialog.clone() {
+            (Some(dialog), true)
+        } else {
+            (self.dialog_adapter.visible_file_dialog(), false)
+        };
+        let mut items = build_context_actions_for_locale_with_context(
             &row,
             self.settings.default_file_action,
             self.locale(),
             app_pinned,
+            target_dialog.as_ref(),
+            dialog_is_primary,
         );
         self.apply_dynamic_context_action_shortcuts(&mut items);
         if items.is_empty() {
+            self.context_menu_dialog = None;
             return Vec::new();
         }
+        self.context_menu_dialog = target_dialog;
         self.overlay = OverlayState::ContextMenu { count: items.len() };
         self.context_items = items.clone();
         vec![
@@ -2059,12 +2070,42 @@ impl HostCore {
             return self.open_context_menu_for_index(self.selected_index);
         }
 
+        let menu_dialog = self.context_menu_dialog.take();
         self.overlay = OverlayState::None;
         self.context_items.clear();
         let mut effects = vec![HostEffect::SendToUi(HostToUi::ContextMenuUpdate {
             open: false,
             items: Vec::new(),
         })];
+
+        if action_id == "fill_active_dialog" {
+            let target_dialog = menu_dialog
+                .or_else(|| self.active_dialog.clone())
+                .or_else(|| self.dialog_adapter.visible_file_dialog());
+            let Some(dialog) = target_dialog else {
+                effects.push(self.state_update_effect());
+                effects.push(HostEffect::ResizePanel);
+                effects.push(toast_error(crate::i18n::t(
+                    self.locale(),
+                    "quick_switch.error_dialog_lost",
+                )));
+                return effects;
+            };
+            let is_dir = self
+                .results
+                .get(self.selected_index)
+                .filter(|row| row.path.as_deref() == Some(path.as_str()))
+                .or_else(|| {
+                    self.results
+                        .iter()
+                        .find(|row| row.path.as_deref() == Some(path.as_str()))
+                })
+                .map(|row| row_is_directory(row, &path))
+                .unwrap_or_else(|| Path::new(&path).is_dir());
+            self.record_frecency_key(&path);
+            effects.extend(self.execute_quick_switch_target(dialog, &path, is_dir));
+            return effects;
+        }
 
         if action_id == "preview" {
             effects.extend(self.open_inline_preview_for_path(path, true));
@@ -2468,6 +2509,7 @@ impl HostCore {
         self.selected_index = 0;
         self.overlay = OverlayState::None;
         self.context_items.clear();
+        self.context_menu_dialog = None;
         self.preview_state = PreviewUiState::Hidden;
         let search_gen = self.next_search_gen();
         self.refresh_results_with_options(true, true);
@@ -2949,14 +2991,16 @@ impl HostCore {
         for item in items.iter_mut() {
             match item.id.as_str() {
                 "open"
-                    if self.settings.default_file_action
-                        != crate::protocol::DefaultFileAction::Open =>
+                    if item.shortcut.is_some()
+                        && self.settings.default_file_action
+                            != crate::protocol::DefaultFileAction::Open =>
                 {
                     item.shortcut = alt_label.clone();
                 }
                 "reveal"
-                    if self.settings.default_file_action
-                        != crate::protocol::DefaultFileAction::Reveal =>
+                    if item.shortcut.is_some()
+                        && self.settings.default_file_action
+                            != crate::protocol::DefaultFileAction::Reveal =>
                 {
                     item.shortcut = alt_label.clone();
                 }

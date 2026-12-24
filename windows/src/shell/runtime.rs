@@ -354,7 +354,10 @@ pub(super) struct AiStreamMsg {
 }
 
 pub(super) enum AgentUiMsg {
-    ForwardEvent(String),
+    ForwardEvent {
+        request_id: Option<u64>,
+        event_json: String,
+    },
     FileResults(Box<HostToUi>),
     Escalate {
         session_id: String,
@@ -1770,6 +1773,7 @@ impl ShellRuntime {
                 {
                     self.start_agent_workspace_run_with_files(
                         None,
+                        None,
                         prompt,
                         Some(ws),
                         None,
@@ -1790,6 +1794,7 @@ impl ShellRuntime {
 
     fn start_agent_workspace_run_with_files(
         &self,
+        request_id: Option<u64>,
         session_id: Option<String>,
         prompt: String,
         workspace_dir: Option<String>,
@@ -1817,11 +1822,9 @@ impl ShellRuntime {
             })
             .to_string();
             self.agent_window.send_to_ui(&HostToUi::AgentEvent {
+                request_id,
                 event_json: err_json,
             });
-            return;
-        };
-        let Ok(rt) = rt_res else {
             return;
         };
         let req = lumen::agent::types::RunRequest {
@@ -1842,11 +1845,16 @@ impl ShellRuntime {
         };
         let tx = self.agent_tx.clone();
         let hwnd_raw = self.hwnd.get();
-        match rt.start_run(req, move |ev| {
-            if let Ok(json) = serde_json::to_string(&ev) {
-                let _ = tx.send(AgentUiMsg::ForwardEvent(json));
-                post_wakeup(hwnd_raw, WM_APP_AGENT_EVENT);
-            }
+        match rt_res.and_then(|rt| {
+            rt.start_run(req, move |ev| {
+                if let Ok(event_json) = serde_json::to_string(&ev) {
+                    let _ = tx.send(AgentUiMsg::ForwardEvent {
+                        request_id,
+                        event_json,
+                    });
+                    post_wakeup(hwnd_raw, WM_APP_AGENT_EVENT);
+                }
+            })
         }) {
             Ok(run_id) => {
                 self.agent_window.mark_run_started(&run_id);
@@ -1869,6 +1877,7 @@ impl ShellRuntime {
                 }
                 let err_json = payload.to_string();
                 self.agent_window.send_to_ui(&HostToUi::AgentEvent {
+                    request_id,
                     event_json: err_json,
                 });
             }
@@ -3177,7 +3186,10 @@ impl ShellRuntime {
                         self.agent_window.send_to_ui(&msg);
                     }
                 }
-                AgentUiMsg::ForwardEvent(event_json) => {
+                AgentUiMsg::ForwardEvent {
+                    request_id,
+                    event_json,
+                } => {
                     let action = self.agent_window.note_agent_event(&event_json);
                     if action.requires_foreground_approval
                         && (!self.agent_window.is_visible() || self.agent_window.is_minimized())
@@ -3207,8 +3219,10 @@ impl ShellRuntime {
                             );
                         }
                     }
-                    self.agent_window
-                        .send_to_ui(&HostToUi::AgentEvent { event_json });
+                    self.agent_window.send_to_ui(&HostToUi::AgentEvent {
+                        request_id,
+                        event_json,
+                    });
                     if !self.agent_window.is_visible()
                         && !self.agent_window.has_active_run()
                         && self.agent_window.has_webview()
@@ -3222,8 +3236,10 @@ impl ShellRuntime {
                 } => {
                     let _ = self.agent_window.note_agent_event(&event_json);
                     self.open_agent_window(Some(&session_id), None, None, Vec::new());
-                    self.agent_window
-                        .send_to_ui(&HostToUi::AgentEvent { event_json });
+                    self.agent_window.send_to_ui(&HostToUi::AgentEvent {
+                        request_id: None,
+                        event_json,
+                    });
                 }
             }
         }
@@ -3586,6 +3602,7 @@ impl ShellRuntime {
                     cvar.notify_one();
                 }
                 HostEffect::StartAgentWorkspaceRun {
+                    request_id,
                     session_id,
                     prompt,
                     workspace_dir,
@@ -3593,6 +3610,7 @@ impl ShellRuntime {
                     attached_files,
                 } => {
                     self.start_agent_workspace_run_with_files(
+                        Some(request_id),
                         session_id,
                         prompt,
                         workspace_dir,

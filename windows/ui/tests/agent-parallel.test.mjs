@@ -463,10 +463,11 @@ function createAgentHarness() {
 
   const agent = sandbox.window.__LUMEN_TEST__.agent;
 
-  function emitAgentEvent(ev) {
+  function emitAgentEvent(ev, requestId = null) {
     dispatchHost({
       type: "agent_event",
       event_json: JSON.stringify(ev),
+      request_id: requestId,
     });
   }
 
@@ -530,7 +531,7 @@ test("parallel runs: start run 1 -> New Session -> start run 2 concurrently with
 
   // Host starts run-1 on sess-1.
   upsertSession("sess-1", "Project A", [{ id: 1, role: "user", content: "Inspect project A" }]);
-  emitAgentEvent({ type: "run_started", run_id: "run-1", session_id: "sess-1", mode: "workspace_agent" });
+  emitAgentEvent({ type: "run_started", run_id: "run-1", session_id: "sess-1", mode: "workspace_agent" }, 1);
   await flushMicrotasks();
 
   assert.equal(state.activeSessionId, "sess-1");
@@ -561,7 +562,7 @@ test("parallel runs: start run 1 -> New Session -> start run 2 concurrently with
   assert.equal(startsAfterSecond[1].session_id, null);
 
   upsertSession("sess-2", "Docs B", [{ id: 2, role: "user", content: "Summarize docs B" }]);
-  emitAgentEvent({ type: "run_started", run_id: "run-2", session_id: "sess-2", mode: "workspace_agent" });
+  emitAgentEvent({ type: "run_started", run_id: "run-2", session_id: "sess-2", mode: "workspace_agent" }, 2);
   await flushMicrotasks();
 
   assert.equal(state.activeSessionId, "sess-2");
@@ -590,13 +591,13 @@ test("switching to New Session before run_started arrives does not hijack the ne
   upsertSession("sess-2", "Early task 2", [{ id: 2, role: "user", content: "Early task 2" }]);
 
   // run_started for draft 1 arrives while user is on draft 2 -> must NOT hijack activeSessionId.
-  emitAgentEvent({ type: "run_started", run_id: "run-1", session_id: "sess-1", mode: "workspace_agent" });
+  emitAgentEvent({ type: "run_started", run_id: "run-1", session_id: "sess-1", mode: "workspace_agent" }, 1);
   await flushMicrotasks();
   assert.equal(state.activeSessionId, null);
   assert.equal(runsById.get("run-1").sessionId, "sess-1");
 
   // run_started for draft 2 arrives -> binds activeSessionId to sess-2.
-  emitAgentEvent({ type: "run_started", run_id: "run-2", session_id: "sess-2", mode: "workspace_agent" });
+  emitAgentEvent({ type: "run_started", run_id: "run-2", session_id: "sess-2", mode: "workspace_agent" }, 2);
   await flushMicrotasks();
   assert.equal(state.activeSessionId, "sess-2");
   assert.equal(runsById.size, 2);
@@ -613,13 +614,13 @@ test("interleaved text/thinking/tool deltas have zero cross-session bleed and su
   // Start run-1 on sess-1, then switch to New Session and start run-2 on sess-2.
   dom.composerInput.value = "Alpha task";
   dom.btnSend.click();
-  emitAgentEvent({ type: "run_started", run_id: "run-1", session_id: "sess-1", mode: "workspace_agent" });
+  emitAgentEvent({ type: "run_started", run_id: "run-1", session_id: "sess-1", mode: "workspace_agent" }, 1);
   await flushMicrotasks();
 
   dom.btnNewSession.click();
   dom.composerInput.value = "Beta task";
   dom.btnSend.click();
-  emitAgentEvent({ type: "run_started", run_id: "run-2", session_id: "sess-2", mode: "workspace_agent" });
+  emitAgentEvent({ type: "run_started", run_id: "run-2", session_id: "sess-2", mode: "workspace_agent" }, 2);
   await flushMicrotasks();
 
   // Interleave events across run-1 (background) and run-2 (visible).
@@ -722,13 +723,13 @@ test("cancelling run 2 does not affect run 1", async () => {
 
   dom.composerInput.value = "One";
   dom.btnSend.click();
-  emitAgentEvent({ type: "run_started", run_id: "run-1", session_id: "sess-1", mode: "workspace_agent" });
+  emitAgentEvent({ type: "run_started", run_id: "run-1", session_id: "sess-1", mode: "workspace_agent" }, 1);
   await flushMicrotasks();
 
   dom.btnNewSession.click();
   dom.composerInput.value = "Two";
   dom.btnSend.click();
-  emitAgentEvent({ type: "run_started", run_id: "run-2", session_id: "sess-2", mode: "workspace_agent" });
+  emitAgentEvent({ type: "run_started", run_id: "run-2", session_id: "sess-2", mode: "workspace_agent" }, 2);
   await flushMicrotasks();
 
   postedMessages.length = 0;
@@ -776,13 +777,13 @@ test("background approval_required surfaces prompt and amber badge without losin
 
   dom.composerInput.value = "Run shell";
   dom.btnSend.click();
-  emitAgentEvent({ type: "run_started", run_id: "run-1", session_id: "sess-1", mode: "workspace_agent" });
+  emitAgentEvent({ type: "run_started", run_id: "run-1", session_id: "sess-1", mode: "workspace_agent" }, 1);
   await flushMicrotasks();
 
   dom.btnNewSession.click();
   dom.composerInput.value = "Write summary";
   dom.btnSend.click();
-  emitAgentEvent({ type: "run_started", run_id: "run-2", session_id: "sess-2", mode: "workspace_agent" });
+  emitAgentEvent({ type: "run_started", run_id: "run-2", session_id: "sess-2", mode: "workspace_agent" }, 2);
   await flushMicrotasks();
   emitAgentEvent({ type: "text_delta", run_id: "run-2", session_id: "sess-2", delta: "Sibling still streaming" });
 
@@ -847,7 +848,7 @@ test("empty-run_id error clears pending-start guard and shows error without clob
   upsertSession("sess-1", "Healthy Run", [{ id: 1, role: "user", content: "Keep going" }]);
   dom.composerInput.value = "Keep going";
   dom.btnSend.click();
-  emitAgentEvent({ type: "run_started", run_id: "run-1", session_id: "sess-1", mode: "workspace_agent" });
+  emitAgentEvent({ type: "run_started", run_id: "run-1", session_id: "sess-1", mode: "workspace_agent" }, 1);
   emitAgentEvent({ type: "text_delta", run_id: "run-1", session_id: "sess-1", delta: "Healthy output" });
   await flushMicrotasks();
 
@@ -862,7 +863,7 @@ test("empty-run_id error clears pending-start guard and shows error without clob
     run_id: "",
     code: "start_failed",
     message: "Provider unavailable",
-  });
+  }, 2);
   await flushMicrotasks();
 
   // Error banner is shown with plain-language headline and raw detail in collapsed Details,
@@ -888,13 +889,13 @@ test("deleting a session with an active run cancels that run and removes it with
 
   dom.composerInput.value = "Task 1";
   dom.btnSend.click();
-  emitAgentEvent({ type: "run_started", run_id: "run-1", session_id: "sess-1", mode: "workspace_agent" });
+  emitAgentEvent({ type: "run_started", run_id: "run-1", session_id: "sess-1", mode: "workspace_agent" }, 1);
   await flushMicrotasks();
 
   dom.btnNewSession.click();
   dom.composerInput.value = "Task 2";
   dom.btnSend.click();
-  emitAgentEvent({ type: "run_started", run_id: "run-2", session_id: "sess-2", mode: "workspace_agent" });
+  emitAgentEvent({ type: "run_started", run_id: "run-2", session_id: "sess-2", mode: "workspace_agent" }, 2);
   await flushMicrotasks();
 
   postedMessages.length = 0;
@@ -926,7 +927,7 @@ test("pre-run_started error with non-empty run_id clears pendingStarts for draft
   // Start healthy run-1 on sess-1.
   dom.composerInput.value = "Task 1";
   dom.btnSend.click();
-  emitAgentEvent({ type: "run_started", run_id: "run-1", session_id: "sess-1", mode: "workspace_agent" });
+  emitAgentEvent({ type: "run_started", run_id: "run-1", session_id: "sess-1", mode: "workspace_agent" }, 1);
   await flushMicrotasks();
 
   // Case 1: New draft fails before run_started with non-empty run_id and session_id: null.
@@ -941,7 +942,7 @@ test("pre-run_started error with non-empty run_id clears pendingStarts for draft
     run_id: "run-draft-fail",
     code: "create_session_failed",
     message: "Failed to create session",
-  });
+  }, 2);
   await flushMicrotasks();
 
   assert.equal(state.pendingStarts.length, 0);
@@ -968,7 +969,7 @@ test("pre-run_started error with non-empty run_id clears pendingStarts for draft
     session_id: "sess-2",
     code: "claim_session_failed",
     message: "Session already locked",
-  });
+  }, 3);
   await flushMicrotasks();
 
   // Background pendingStart cleared without hijacking sess-1's banner or Stop button.
@@ -1290,7 +1291,7 @@ test("structured rate_limited and server_error show Retry, Details, Dismiss and 
   upsertSession("sess-rl", "Inspect build logs", [
     { id: 1, role: "user", content: "Summarize the failing unit tests in src/agent" },
   ]);
-  emitAgentEvent({ type: "run_started", run_id: "run-rl-1", session_id: "sess-rl", mode: "workspace_agent" });
+  emitAgentEvent({ type: "run_started", run_id: "run-rl-1", session_id: "sess-rl", mode: "workspace_agent" }, 1);
   emitAgentEvent({
     type: "error",
     run_id: "run-rl-1",
@@ -1342,7 +1343,7 @@ test("auth, provider_unconfigured, and unsupported_transport show AI Settings in
   // 1. Auth 401 -> AI Settings primary, Retry hidden
   dom.composerInput.value = "Check repo";
   dom.btnSend.click();
-  emitAgentEvent({ type: "run_started", run_id: "run-auth", session_id: null, mode: "workspace_agent" });
+  emitAgentEvent({ type: "run_started", run_id: "run-auth", session_id: null, mode: "workspace_agent" }, 1);
   emitAgentEvent({
     type: "error",
     run_id: "run-auth",
@@ -1379,7 +1380,7 @@ test("auth, provider_unconfigured, and unsupported_transport show AI Settings in
     retryable: true,
     suggested_action: "wait_and_retry",
     technical_detail: "session 'sess_secret_99' already has an active run (run_internal_77)",
-  });
+  }, 2);
   await flushMicrotasks();
 
   assert.equal(dom.errorBanner.hidden, false);
@@ -1403,7 +1404,7 @@ test("auth, provider_unconfigured, and unsupported_transport show AI Settings in
     retryable: false,
     suggested_action: "open_settings",
     technical_detail: "HTTPS provider requires native host transport (URLSession / WinHTTP)",
-  });
+  }, 3);
   await flushMicrotasks();
 
   assert.equal(dom.errorText.textContent, "Provider connection type is not supported");
@@ -1522,7 +1523,7 @@ test("when an attachment becomes unavailable the prompt remains editable for cor
   dom.composerInput.value = "Summarize this";
   agent.attachFiles(["C:\\Work\\budget.xlsx"]);
   dom.btnSend.click();
-  emitAgentEvent({ type: "error", run_id: "", code: "attachment_unavailable", message: "Unavailable" });
+  emitAgentEvent({ type: "error", run_id: "", code: "attachment_unavailable", message: "Unavailable" }, 1);
   assert.equal(state.pendingStarts.length, 0);
   assert.equal(dom.composerInput.value, "Summarize this");
   assert.equal(dom.attachmentStrip.hidden, false);
@@ -1539,4 +1540,83 @@ test("oversize drops are visible and do not send a partial file list", () => {
   });
   assert.equal(postedMessages.some((m) => m.type === "agent_drop_files"), false);
   assert.match(dom.statusText.textContent, /32/);
+});
+
+test("warm Ask AI uses a new draft, including while a previous session lookup is pending", async () => {
+  const { agent, postedMessages, upsertSession } = createAgentHarness();
+  const { dom, state } = agent;
+  upsertSession("personal", "Personal");
+  upsertSession("another", "Another");
+  await agent.selectSession("personal");
+  dom.composerInput.value = "Private question";
+  agent.attachFiles(["C:\\Private\\one.txt"]);
+  const previousSelection = agent.selectSession("another");
+  agent.handleHostMessage({
+    type: "agent_init_state",
+    workspace_dir: "C:\\Work",
+    draft_prompt: "@two.txt\n\n",
+    attached_files: ["C:\\Work\\two.txt"],
+  });
+  await previousSelection;
+  assert.equal(state.activeSessionId, null);
+  assert.equal(dom.composerInput.value, "@two.txt\n\n");
+  assert.equal(postedMessages.some((m) => m.type === "agent_start_run"), false);
+  dom.btnSend.click();
+  const start = postedMessages.find((m) => m.type === "agent_start_run");
+  assert.equal(start.session_id, null);
+  assert.equal(start.workspace_dir, "C:\\Work");
+  assert.equal(start.prompt, "@two.txt");
+  assert.deepEqual(Array.from(start.attached_files), ["C:\\Work\\two.txt"]);
+  await agent.selectSession("personal");
+  assert.equal(dom.composerInput.value, "Private question");
+  assert.deepEqual(Array.from(state.attachedFiles), ["C:\\Private\\one.txt"]);
+});
+
+test("reordered native starts and retries use only the originating draft's files", async () => {
+  const { agent, postedMessages, emitAgentEvent, upsertSession, flushMicrotasks } = createAgentHarness();
+  const { dom, state } = agent;
+  for (const id of ["A", "B"]) {
+    upsertSession(id, id, [{ id: 1, role: "user", content: "Read " + id }]);
+    if (id === "B") dom.btnNewSession.click();
+    dom.composerInput.value = "Read " + id;
+    agent.attachFiles(["C:\\" + id + ".txt"]);
+    dom.btnSend.click();
+  }
+  const [a, b] = postedMessages.filter((m) => m.type === "agent_start_run");
+  assert.notEqual(a.request_id, b.request_id);
+  emitAgentEvent({ type: "run_started", run_id: "launcher", session_id: "external" });
+  assert.equal(state.pendingStarts.length, 2);
+  emitAgentEvent({ type: "run_started", run_id: "rb", session_id: "B" }, b.request_id);
+  emitAgentEvent({ type: "run_started", run_id: "ra", session_id: "A" }, a.request_id);
+  assert.equal(state.activeSessionId, "B");
+  emitAgentEvent({
+    type: "error", run_id: "rb", session_id: "B", code: "server_error",
+    retryable: true, message: "server error",
+  }, b.request_id);
+  await flushMicrotasks();
+  dom.btnErrorRetry.click();
+  const retry = postedMessages.filter((m) => m.type === "agent_start_run").at(-1);
+  assert.notEqual(retry.request_id, b.request_id);
+  assert.equal(retry.session_id, "B");
+  assert.equal(retry.prompt, "Read B");
+  assert.deepEqual(Array.from(retry.attached_files), ["C:\\B.txt"]);
+});
+
+test("a pre-start error restores only the current request and ignores stale rejections", () => {
+  const { agent, postedMessages, emitAgentEvent } = createAgentHarness();
+  const { dom, state } = agent;
+  for (const id of ["A", "B"]) {
+    if (id === "B") dom.btnNewSession.click();
+    dom.composerInput.value = id;
+    agent.attachFiles(["C:\\" + id + ".txt"]);
+    dom.btnSend.click();
+  }
+  const [a, b] = postedMessages.filter((m) => m.type === "agent_start_run");
+  const failed = { type: "error", run_id: "", code: "attachment_unavailable", message: "Unavailable" };
+  emitAgentEvent(failed, b.request_id);
+  assert.equal(dom.composerInput.value, "B");
+  assert.deepEqual(Array.from(state.attachedFiles), ["C:\\B.txt"]);
+  emitAgentEvent(failed, a.request_id);
+  assert.equal(state.pendingStarts.length, 0);
+  assert.equal(dom.composerInput.value, "B");
 });

@@ -232,6 +232,7 @@ pub enum HostEffect {
     SendToAgent(HostToUi),
     SearchAgentFiles(AgentFileSearch),
     StartAgentWorkspaceRun {
+        request_id: u64,
         session_id: Option<String>,
         prompt: String,
         workspace_dir: Option<String>,

@@ -6725,6 +6725,7 @@ fn agent_workflow_parity_search_drop_and_attached_files_handoff() {
     let file = root.join("architecture.md");
     fs::write(&file, "Architecture").unwrap();
     let start = UiToHost::AgentStartRun {
+        request_id: 73,
         session_id: Some("sess-1".to_string()),
         prompt: "Compare files".to_string(),
         workspace_dir: Some(root.to_string_lossy().into_owned()),
@@ -6735,13 +6736,14 @@ fn agent_workflow_parity_search_drop_and_attached_files_handoff() {
     assert!(start_effs.iter().any(|e| matches!(
         e,
         HostEffect::StartAgentWorkspaceRun {
+            request_id: 73,
             attached_files,
             ..
         } if attached_files == &vec![file.display().to_string()]
     )));
     fs::remove_file(&file).unwrap();
     assert!(matches!(core.handle_ui_message(start).as_slice(),
-        [HostEffect::SendToAgent(HostToUi::AgentEvent { event_json })]
+        [HostEffect::SendToAgent(HostToUi::AgentEvent { request_id: Some(73), event_json })]
             if event_json.contains("attachment_unavailable")));
     assert!(matches!(
         core.handle_ui_message(UiToHost::AskAgentWithFiles {

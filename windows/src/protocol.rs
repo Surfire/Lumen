@@ -435,6 +435,7 @@ pub enum UiToHost {
         payload_json: String,
     },
     AgentStartRun {
+        request_id: u64,
         #[serde(default)]
         session_id: Option<String>,
         prompt: String,
@@ -661,6 +662,7 @@ pub enum HostToUi {
         error: Option<String>,
     },
     AgentEvent {
+        request_id: Option<u64>,
         event_json: String,
     },
     /// Navigates and focuses a specific target inside an already-open Settings window
@@ -2879,6 +2881,7 @@ mod tests {
                 rejected: vec![],
             },
             HostToUi::AgentEvent {
+                request_id: Some(1),
                 event_json: "{}".to_string(),
             },
         ];

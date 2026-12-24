@@ -347,6 +347,7 @@ export type UiToHost =
   | { type: "agent_rpc"; request_id: string; payload_json: string }
   | {
       type: "agent_start_run";
+      request_id: number;
       session_id?: string | null;
       prompt: string;
       workspace_dir?: string | null;
@@ -451,5 +452,5 @@ export type HostToUi =
   | { type: "agent_search_files_result"; request_id: number; query: string; hits: AgentIndexedFileHit[] }
   | { type: "agent_dropped_files"; draft_id: number; accepted: string[]; rejected?: AgentRejectedFile[] }
   | { type: "agent_rpc_reply"; request_id: string; result_json?: string | null; error?: string | null }
-  | { type: "agent_event"; event_json: string }
+  | { type: "agent_event"; request_id: number | null; event_json: string }
   | { type: "focus_search_input" };

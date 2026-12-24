@@ -20,6 +20,7 @@
     memoryMaxBytes: 12288,
     runsById: new Map(),
     pendingStarts: [],
+    nextStartId: 1,
     thinkingLevel: "auto",
     providers: [],
     selectedProviderId: null,
@@ -629,51 +630,11 @@
     return Boolean(getVisibleRun()) || isCurrentViewStarting();
   }
 
-  function consumePendingStart(sessionId) {
-    if (sessionId) {
-      const exactIdx = state.pendingStarts.findIndex((p) => p.sessionId === sessionId);
-      if (exactIdx >= 0) {
-        return state.pendingStarts.splice(exactIdx, 1)[0];
-      }
-    }
-    const draftIdx = state.pendingStarts.findIndex((p) => p.sessionId === null);
-    if (draftIdx >= 0) {
-      return state.pendingStarts.splice(draftIdx, 1)[0];
-    }
-    return null;
-  }
-
-  function consumePendingStartForPreRunError(sessionId) {
-    if (sessionId) {
-      const exactIdx = state.pendingStarts.findIndex((p) => p.sessionId === sessionId);
-      if (exactIdx >= 0) {
-        return state.pendingStarts.splice(exactIdx, 1)[0];
-      }
-      return null;
-    }
-    const draftIdx = state.pendingStarts.findIndex((p) => p.sessionId === null);
-    if (draftIdx >= 0) {
-      return state.pendingStarts.splice(draftIdx, 1)[0];
-    }
-    return null;
-  }
-
-  function clearPendingStartForError(sessionId) {
-    if (sessionId) {
-      const exactIdx = state.pendingStarts.findIndex((p) => p.sessionId === sessionId);
-      if (exactIdx >= 0) {
-        state.pendingStarts.splice(exactIdx, 1);
-        return;
-      }
-    }
-    const curIdx = findPendingStartIndexForCurrentView();
-    if (curIdx >= 0) {
-      state.pendingStarts.splice(curIdx, 1);
-      return;
-    }
-    if (state.pendingStarts.length > 0) {
-      state.pendingStarts.shift();
-    }
+  // Session IDs are only assigned once the worker starts. Concurrent starts
+  // may arrive in any order, including unrelated launcher-initiated runs.
+  function consumePendingStart(requestId) {
+    const idx = state.pendingStarts.findIndex((p) => p.requestId === requestId);
+    return idx < 0 ? null : state.pendingStarts.splice(idx, 1)[0];
   }
 
   async function refreshSessions() {
@@ -938,16 +899,7 @@
         await callRpc({ op: "delete_session", session_id: s.id });
         sessionDrafts.delete(s.id);
         if (state.activeSessionId === s.id) {
-          selectSessionSeq++;
-          switchComposer(null, false);
-          state.draftToken++;
-          state.messages = [];
-          state.toolRuns = [];
-          cancelPendingLiveRender();
-          resetLiveNodes();
-          renderTimeline();
-          updateRunControls();
-          renderApproval();
+          startNewSession(false);
         } else {
           renderSessions();
         }
@@ -2255,7 +2207,9 @@
       attachedFiles: targetAttachedFiles,
     };
     state.lastFailedTurn = null;
+    const requestId = state.nextStartId++;
     state.pendingStarts.push({
+      requestId,
       sessionId: targetSessionId,
       draftToken: targetSessionId === null ? state.draftToken : null,
       turnRequest,
@@ -2276,6 +2230,7 @@
     renderApproval();
     postToHost({
       type: "agent_start_run",
+      request_id: requestId,
       session_id: targetSessionId,
       prompt: text,
       workspace_dir: targetWorkspaceDir,
@@ -2331,12 +2286,12 @@
     });
   }
 
-  function handleAgentEvent(ev) {
+  function handleAgentEvent(ev, requestId) {
     if (!ev || !ev.type) return;
     switch (ev.type) {
       case "run_started": {
         if (!ev.run_id) return;
-        const matchedPending = consumePendingStart(ev.session_id || null);
+        const matchedPending = consumePendingStart(requestId);
         const sessionId = ev.session_id || (matchedPending ? matchedPending.sessionId : null);
         const draftToken = matchedPending
           ? matchedPending.draftToken
@@ -2567,67 +2522,34 @@
       }
       case "error": {
         const runId = ev.run_id ? String(ev.run_id).trim() : "";
-        if (!runId && ev.code === "attachment_unavailable") {
-          const pending = consumePendingStartForPreRunError(ev.session_id || null);
-          if (!pending || !isRunVisible(pending)) break;
-          const turn = pending.turnRequest;
-          const last = state.messages[state.messages.length - 1];
-          if (last && last.id < 0 && last.role === "user" && last.content === turn.prompt) {
-            state.messages.pop();
-            renderTimeline();
-          }
-          if (!dom.composerInput.value && !state.attachedFiles.length) {
-            dom.composerInput.value = turn.prompt;
-            attachFiles(turn.attachedFiles);
-          }
-          showStatus(ev.message);
-          updateRunControls();
-          break;
-        }
-        if (!runId) {
-          const evSessionId = ev.session_id || null;
-          const pendingCopy = state.pendingStarts.find((p) =>
-            evSessionId ? p.sessionId === evSessionId : p.sessionId === state.activeSessionId
-          );
-          const retryTurn = pendingCopy && pendingCopy.turnRequest
-            ? {
-                ...pendingCopy.turnRequest,
-                sessionId: evSessionId || pendingCopy.turnRequest.sessionId,
-              }
-            : null;
-          clearPendingStartForError(evSessionId);
-          updateRunControls();
-          renderApproval();
-          state.lastFailedTurn = retryTurn;
-          showError(ev, { hasRetryTurn: Boolean(retryTurn) });
-          renderSessions();
-          break;
-        }
         const failed = state.runsById.get(runId);
         if (!failed) {
-          const evSessionId = ev.session_id || null;
-          const matchedPending = consumePendingStartForPreRunError(evSessionId);
-          const isVisiblePending = Boolean(
-            matchedPending &&
-              (matchedPending.sessionId !== null
-                ? matchedPending.sessionId === state.activeSessionId
-                : state.activeSessionId === null && matchedPending.draftToken === state.draftToken)
-          );
-          const isVisibleSession = Boolean(evSessionId && evSessionId === state.activeSessionId);
-          if (matchedPending || isVisibleSession) {
+          const pending = consumePendingStart(requestId);
+          if (pending) {
             updateRunControls();
             renderSessions();
+            if (!isRunVisible(pending)) break;
+          } else if (requestId != null || (runId && ev.session_id !== state.activeSessionId)) {
+            break;
           }
-          if (isVisiblePending || isVisibleSession) {
-            const retryTurn = matchedPending && matchedPending.turnRequest
-              ? {
-                  ...matchedPending.turnRequest,
-                  sessionId: evSessionId || matchedPending.turnRequest.sessionId,
-                }
-              : null;
-            state.lastFailedTurn = retryTurn;
-            showError(ev, { hasRetryTurn: Boolean(retryTurn) });
+          const turn = pending?.turnRequest;
+          if (turn && ev.code === "attachment_unavailable") {
+            const last = state.messages[state.messages.length - 1];
+            if (last && last.id < 0 && last.role === "user" && last.content === turn.prompt) {
+              state.messages.pop();
+              renderTimeline();
+            }
+            if (!dom.composerInput.value && !state.attachedFiles.length) {
+              dom.composerInput.value = turn.prompt;
+              attachFiles(turn.attachedFiles);
+            }
+            showStatus(ev.message);
+            break;
           }
+          state.lastFailedTurn = turn
+            ? { ...turn, sessionId: ev.session_id || turn.sessionId }
+            : null;
+          showError(ev, { hasRetryTurn: Boolean(turn) });
           break;
         }
         const wasVisible = isRunVisible(failed);
@@ -2662,15 +2584,24 @@
   function handleHostMessage(msg) {
     if (!msg || !msg.type) return;
     switch (msg.type) {
-      case "agent_init_state":
+      case "agent_init_state": {
         state.darkMode = Boolean(msg.dark_mode);
         state.backdropActive = Boolean(msg.backdrop_active);
         document.documentElement.classList.toggle("dark", state.darkMode);
         document.documentElement.classList.toggle("theme-light", !state.darkMode);
         document.documentElement.classList.toggle("backdrop-active", state.backdropActive);
         document.body.classList.toggle("dark", state.darkMode);
-        if (msg.workspace_dir && !state.workspaceDir) {
-          state.workspaceDir = msg.workspace_dir;
+        // Ask AI always opens a separate draft. A warm WebView may already
+        // contain an unrelated conversation, workspace and pending drop.
+        const files = Array.isArray(msg.attached_files) ? msg.attached_files : [];
+        const handoff = Boolean(msg.draft_prompt || files.length);
+        if (handoff) {
+          startNewSession();
+          state.activeSkill = null;
+          updateSkillPill();
+        }
+        if (handoff || (msg.workspace_dir && !state.workspaceDir)) {
+          state.workspaceDir = msg.workspace_dir || "";
           updateWorkspaceLabel();
         }
         if (msg.approval_policy && dom.approvalPolicySelect) {
@@ -2709,13 +2640,9 @@
         refreshSessions();
         refreshMemory();
         refreshSkills();
-        if (msg.select_session_id) {
-          selectSession(msg.select_session_id);
-        }
-        if (Array.isArray(msg.attached_files) && msg.attached_files.length) {
-          attachFiles(msg.attached_files);
-        }
-        if (msg.draft_prompt && dom.composerInput && !dom.composerInput.value.trim()) {
+        if (files.length) attachFiles(files);
+        if (!handoff && msg.select_session_id) selectSession(msg.select_session_id);
+        if (msg.draft_prompt) {
           dom.composerInput.value = msg.draft_prompt;
           dom.composerInput.focus();
           if (typeof dom.composerInput.setSelectionRange === "function") {
@@ -2724,6 +2651,7 @@
           }
         }
         break;
+      }
       case "agent_search_files_result": {
         if (msg.request_id !== state.mentionRequestId) break;
         const active = extractActiveMention(
@@ -2783,7 +2711,7 @@
       }
       case "agent_event":
         try {
-          handleAgentEvent(JSON.parse(msg.event_json));
+          handleAgentEvent(JSON.parse(msg.event_json), msg.request_id);
         } catch (_) {}
         break;
       case "picked_folder":
@@ -2811,9 +2739,9 @@
   dom.btnToggleSidebar.addEventListener("click", () => {
     dom.sidebar.hidden = !dom.sidebar.hidden;
   });
-  dom.btnNewSession.addEventListener("click", () => {
+  function startNewSession(remember = true) {
     selectSessionSeq++;
-    switchComposer(null);
+    switchComposer(null, remember);
     state.draftToken++;
     state.messages = [];
     state.toolRuns = [];
@@ -2823,7 +2751,8 @@
     renderTimeline();
     updateRunControls();
     renderApproval();
-  });
+  }
+  dom.btnNewSession.addEventListener("click", () => startNewSession());
   dom.sessionSearch.addEventListener("input", () => refreshSessions());
   dom.memoryEditor.addEventListener("input", updateMemoryBytes);
   dom.btnSaveMemory.addEventListener("click", async () => {

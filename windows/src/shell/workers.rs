@@ -896,7 +896,10 @@ impl ShellRuntime {
                 if let Ok(run_id) = rt.start_run(req, move |ev| {
                     if escalated_cb.load(Ordering::Acquire) {
                         if let Ok(json) = serde_json::to_string(&ev) {
-                            let _ = agent_tx.send(AgentUiMsg::ForwardEvent(json));
+                            let _ = agent_tx.send(AgentUiMsg::ForwardEvent {
+                                request_id: None,
+                                event_json: json,
+                            });
                             post_wakeup(hwnd_raw, WM_APP_AGENT_EVENT);
                         }
                         return;

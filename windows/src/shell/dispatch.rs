@@ -1492,6 +1492,7 @@ impl HostCore {
                 })],
             },
             UiToHost::AgentStartRun {
+                request_id,
                 session_id,
                 prompt,
                 workspace_dir,
@@ -1509,9 +1510,13 @@ impl HostCore {
                         "message": crate::i18n::t(self.locale(), "agent.attachment_unavailable"),
                     })
                     .to_string();
-                    return vec![HostEffect::SendToAgent(HostToUi::AgentEvent { event_json })];
+                    return vec![HostEffect::SendToAgent(HostToUi::AgentEvent {
+                        request_id: Some(request_id),
+                        event_json,
+                    })];
                 };
                 vec![HostEffect::StartAgentWorkspaceRun {
+                    request_id,
                     session_id,
                     prompt,
                     workspace_dir,

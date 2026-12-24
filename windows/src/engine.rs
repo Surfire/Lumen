@@ -2796,16 +2796,26 @@ impl EngineHandle {
 
     /// Returns `true` when the local Gemma model, projector, runtime, and indexed image vectors are ready.
     pub fn image_search_ready(&self) -> bool {
-        if !self.db_path.exists() {
+        if !self.file_indexing_enabled() || !self.db_path.exists() {
             return false;
         }
-        let (_, image_vectors) = self.gemma_coverage_counts();
-        if image_vectors == 0 {
+        let assets_ready = lumen::GemmaModel::installed(Some(&crate::paths::gemma_home()))
+            .is_ok_and(|model| {
+                let st = model.install_status();
+                st.has_model && st.has_projector && st.has_runtime
+            });
+        if !assets_ready {
             return false;
         }
-        lumen::GemmaModel::installed(Some(&crate::paths::gemma_home())).is_ok_and(|model| {
-            let st = model.install_status();
-            st.has_model && st.has_projector && st.has_runtime
+        lumen::has_image_vectors(&self.db_path).unwrap_or(false)
+    }
+
+    /// Returns `true` without blocking when `GemmaSearchSession` and its image matrix cache are warm.
+    pub fn is_image_session_warm(&self) -> bool {
+        self.gemma_session.try_lock().is_ok_and(|guard| {
+            guard
+                .as_ref()
+                .is_some_and(GemmaSearchSession::is_images_warm)
         })
     }
 
@@ -2834,7 +2844,7 @@ impl EngineHandle {
             .is_ok_and(|guard| guard.is_some())
     }
 
-    /// Lazily opens `GemmaSearchSession` in memory if assets and embeddings exist.
+    /// Lazily opens `GemmaSearchSession` in memory (and preloads image vectors when ready).
     pub fn warm_gemma_session(&self) -> Result<bool> {
         if !self.file_indexing_enabled()
             || !self.db_path.exists()
@@ -2846,7 +2856,8 @@ impl EngineHandle {
             .gemma_session
             .lock()
             .map_err(|_| anyhow::anyhow!("gemma session lock poisoned"))?;
-        if guard.is_some() {
+        if let Some(session) = guard.as_mut() {
+            let _ = session.warm_images();
             self.mark_gemma_used();
             return Ok(true);
         }
@@ -2859,11 +2870,15 @@ impl EngineHandle {
             .ok()
             .and_then(|conn| lumen::gemma_coverage(&conn).ok())
             .is_some_and(|cov| cov.searchable());
-        let has_images = st.has_projector && self.gemma_coverage_counts().1 > 0;
+        let has_images =
+            st.has_projector && lumen::has_image_vectors(&self.db_path).unwrap_or(false);
         if !has_text && !has_images {
             return Ok(false);
         }
-        let session = GemmaSearchSession::open(&self.db_path, &model)?;
+        let mut session = GemmaSearchSession::open(&self.db_path, &model)?;
+        if has_images {
+            let _ = session.warm_images();
+        }
         *guard = Some(session);
         self.mark_gemma_used();
         Ok(true)
@@ -2961,7 +2976,11 @@ impl EngineHandle {
     /// Returns `None` without blocking when cold or warming so keystroke handlers never stall the UI thread.
     pub fn try_search_images_cached(&self, query: &str, limit: usize) -> Option<Result<Vec<Hit>>> {
         let trimmed = query.trim();
-        if !self.db_path.exists() || trimmed.is_empty() || !lumen::query_allows_semantic(trimmed) {
+        if !self.file_indexing_enabled()
+            || !self.db_path.exists()
+            || trimmed.is_empty()
+            || !lumen::query_allows_semantic(trimmed)
+        {
             return Some(Ok(Vec::new()));
         }
         let mut guard = self.gemma_session.try_lock().ok()?;
@@ -2997,8 +3016,7 @@ impl EngineHandle {
             if !st.has_model || !st.has_projector || !st.has_runtime {
                 return Ok(Vec::new());
             }
-            let (_, image_vectors) = self.gemma_coverage_counts();
-            if image_vectors == 0 {
+            if !lumen::has_image_vectors(&self.db_path).unwrap_or(false) {
                 return Ok(Vec::new());
             }
             let session = GemmaSearchSession::open(&self.db_path, &model)?;
@@ -6882,5 +6900,29 @@ mod tests {
             "expected file hit after re-enabling"
         );
         assert!(engine.status().file_indexing_enabled);
+    }
+
+    #[test]
+    fn image_search_ready_honors_indexing_flag_and_o1_has_image_vectors() {
+        let temp = make_temp_dir("engine-img-ready-o1");
+        let photos = temp.0.join("photos");
+        fs::create_dir_all(&photos).unwrap();
+        fs::write(photos.join("deer.jpg"), "fixture").unwrap();
+        let db = temp.0.join("index.sqlite");
+        let engine = EngineHandle::open(&db).unwrap();
+        engine.index_directory(&photos, false).unwrap();
+
+        assert!(!lumen::has_image_vectors(&db).unwrap());
+        assert!(!engine.is_image_session_warm());
+        engine.set_file_indexing_enabled(false);
+        assert!(!engine.image_search_ready());
+        assert_eq!(
+            engine
+                .try_search_images_cached("deer", 5)
+                .unwrap()
+                .unwrap()
+                .len(),
+            0
+        );
     }
 }

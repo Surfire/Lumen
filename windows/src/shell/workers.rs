@@ -14,9 +14,9 @@ use crate::gemma_runtime::{
 use crate::preview::hydrate_cloud_placeholder;
 use crate::scripts::execute_script_with_selected_paths;
 use crate::search::{
-    apply_frecency_bonus, fuse_lane2_lexical_rows, hit_to_row_with_options,
-    merge_semantic_hits_into_rows, normalize_cmp_path as normalize_search_cmp_path,
-    plan_lane2_query, score_for_hit,
+    apply_frecency_bonus, decorate_image_hit_row, fuse_lane2_lexical_rows, hit_to_row_with_options,
+    image_settings_prompt_row, merge_semantic_hits_into_rows,
+    normalize_cmp_path as normalize_search_cmp_path, plan_lane2_query, score_for_hit,
 };
 use crate::security::ensure_private_dir;
 use crate::translation::{list_models_with_policy, test_provider_with_policy};
@@ -390,6 +390,9 @@ impl ShellRuntime {
                     let is_zh = job.locale.to_ascii_lowercase().starts_with("zh");
 
                     if let Some(ref img_query) = plan.is_image_query {
+                        if !engine.image_search_ready() {
+                            continue;
+                        }
                         match engine.search_images(img_query, 24) {
                             Ok(hits) => {
                                 if is_stale(job.generation) {
@@ -400,13 +403,14 @@ impl ShellRuntime {
                                     .enumerate()
                                     .map(|(idx, hit)| {
                                         let base = score_for_hit(&hit);
-                                        let row = hit_to_row_with_options(
+                                        let mut row = hit_to_row_with_options(
                                             hit,
                                             &plan.highlight_terms,
                                             &file_icons,
                                             is_zh,
                                             false,
                                         );
+                                        decorate_image_hit_row(&mut row, is_zh);
                                         let score = apply_frecency_bonus(
                                             base,
                                             &row,
@@ -431,17 +435,15 @@ impl ShellRuntime {
                             }
                             Err(err) => {
                                 if !is_stale(job.generation) {
-                                    let diagnostic = diagnose_search_state(
-                                        &job.state.query,
-                                        Some(&err.to_string()),
-                                        &engine.cached_status(),
-                                        false,
+                                    let rows = vec![image_settings_prompt_row(
                                         is_zh,
-                                    );
+                                        true,
+                                        Some(&err.to_string()),
+                                    )];
                                     let _ = tx.send(SearchWorkerEvent::ResultsReady {
                                         generation: job.generation,
-                                        rows: Vec::new(),
-                                        diagnostic,
+                                        rows,
+                                        diagnostic: None,
                                     });
                                     post_wakeup(hwnd_raw, WM_APP_SEARCH_EVENT);
                                 }

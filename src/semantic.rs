@@ -2129,6 +2129,35 @@ pub(super) enum LocalOpenAiImageBackend {
     Fixture(Box<dyn FnMut() -> Vec<f32> + Send>),
 }
 
+impl LocalOpenAiImageBackend {
+    fn ensure_started(&mut self) -> Result<bool> {
+        if let Self::LazyHome(home) = self {
+            let model = crate::GemmaModel::installed(home.as_deref())?;
+            if !model.has_image_projector() {
+                *self = Self::None;
+                return Ok(false);
+            }
+            let started = model.start()?;
+            *self = Self::Ready(started);
+        }
+        Ok(match self {
+            Self::None | Self::LazyHome(_) => false,
+            Self::Ready(_) => true,
+            #[cfg(test)]
+            Self::Fixture(_) => true,
+        })
+    }
+
+    fn is_started(&self) -> bool {
+        match self {
+            Self::None | Self::LazyHome(_) => false,
+            Self::Ready(_) => true,
+            #[cfg(test)]
+            Self::Fixture(_) => true,
+        }
+    }
+}
+
 pub(super) enum GemmaQuery {
     Worker(gemma::GemmaWorker),
     LocalOpenAi {
@@ -2215,8 +2244,7 @@ impl GemmaSearchSession {
             can_search(&conn)?,
             "no current Gemma embeddings: run lumen embed --gemma or image-index first"
         );
-        let mut worker = model.start()?;
-        worker.probe()?;
+        let worker = model.start()?;
         ensure!(
             can_search(&conn)?,
             "Gemma document or image coverage changed while starting the runtime"
@@ -2246,11 +2274,7 @@ impl GemmaSearchSession {
         );
         let image_backend = if has_images {
             let model = image_gemma.expect("image_gemma present when has_images");
-            let started = model.start().and_then(|mut w| {
-                w.probe()?;
-                Ok(w)
-            });
-            match started {
+            match model.start() {
                 Ok(w) => LocalOpenAiImageBackend::Ready(w),
                 Err(_) if has_text => LocalOpenAiImageBackend::None,
                 Err(err) => return Err(err),
@@ -2334,6 +2358,39 @@ impl GemmaSearchSession {
                 .map_or(0, QuantizedMatrixCache::approx_bytes)
     }
 
+    pub fn is_images_warm(&self) -> bool {
+        let worker_ready = match &self.worker {
+            GemmaQuery::Worker(_) => true,
+            GemmaQuery::LocalOpenAi { image_backend, .. } => image_backend.is_started(),
+            #[cfg(test)]
+            GemmaQuery::Fixture(_) => true,
+        };
+        worker_ready
+            && self
+                .images
+                .as_ref()
+                .is_some_and(QuantizedMatrixCache::is_loaded)
+    }
+
+    /// Prewarm image retrieval (lazy built-in Gemma text worker if needed + image
+    /// `QuantizedMatrixCache` from sidecar/SQLite) without loading text paragraph vectors.
+    pub fn warm_images(&mut self) -> Result<()> {
+        let Some(images) = &mut self.images else {
+            return Ok(());
+        };
+        if !crate::image_search::has_vectors(&self.conn)? {
+            return Ok(());
+        }
+        if let GemmaQuery::LocalOpenAi { image_backend, .. } = &mut self.worker
+            && !image_backend.ensure_started()?
+        {
+            return Ok(());
+        }
+        read_snapshot(&self.conn, |snapshot| {
+            crate::image_search::warm_cache_in_snapshot(snapshot, images)
+        })
+    }
+
     pub fn search(&mut self, query: &str, limit: usize) -> Result<Vec<Hit>> {
         let query = query.trim();
         if query.is_empty() || query.len() > 512 || !crate::query_allows_semantic(query) {
@@ -2400,16 +2457,9 @@ impl GemmaSearchSession {
         let query = prompt.as_ref();
         let vector = match &mut self.worker {
             GemmaQuery::LocalOpenAi { image_backend, .. } => {
-                // Image search always uses built-in Gemma 2 + mmproj, never external OpenAI vectors.
-                if let LocalOpenAiImageBackend::LazyHome(home) = image_backend {
-                    let model = crate::GemmaModel::installed(home.as_deref())?;
-                    if !model.has_image_projector() {
-                        *image_backend = LocalOpenAiImageBackend::None;
-                        return Ok(Vec::new());
-                    }
-                    let mut started = model.start()?;
-                    started.probe()?;
-                    *image_backend = LocalOpenAiImageBackend::Ready(started);
+                // Image search always uses built-in Gemma 2 text tower, never external OpenAI vectors.
+                if !image_backend.ensure_started()? {
+                    return Ok(Vec::new());
                 }
                 match image_backend {
                     LocalOpenAiImageBackend::None | LocalOpenAiImageBackend::LazyHome(_) => {
@@ -6942,5 +6992,81 @@ mod tests {
             drop(reader);
             let _ = fs::remove_dir_all(&root);
         }
+    }
+
+    #[test]
+    fn warm_images_preloads_image_matrix_without_loading_text_paragraphs_or_query() {
+        let root = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-sem-warm-images-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let corpus = root.join("corpus");
+        fs::create_dir_all(&corpus).unwrap();
+        let doc = corpus.join("notes.txt");
+        let img = corpus.join("deer.png");
+        fs::write(&doc, "deer grazing in autumn forest").unwrap();
+        fs::write(&img, "precomputed image fixture").unwrap();
+
+        let db = root.join("index.db");
+        crate::scan(
+            &db,
+            &crate::Scope {
+                roots: vec![corpus.clone()],
+                documents: true,
+                content_roots: Some(vec![corpus.clone()]),
+                ..crate::Scope::default()
+            },
+        )
+        .unwrap();
+        crate::index_content(&db, 16).unwrap();
+        crate::image_scope(&db, Some(&corpus)).unwrap();
+
+        let writer = Connection::open(&db).unwrap();
+        let mut qvec = vec![0.0_f32; gemma::DIMENSIONS];
+        qvec[0] = 1.0;
+        let packed = crate::vector::pack(&qvec);
+        let img_stamp = crate::diagnose::local_stamp(&img, false).unwrap();
+        writer
+            .execute(
+                "INSERT INTO image_embedding SELECT id,?1,?2,?3 FROM item WHERE path=?4",
+                params![
+                    crate::IMAGE_MODEL_ID,
+                    img_stamp,
+                    packed,
+                    img.to_str().unwrap()
+                ],
+            )
+            .unwrap();
+        drop(writer);
+
+        let mut session = GemmaSearchSession {
+            conn: crate::open_read(&db).unwrap(),
+            worker: GemmaQuery::Fixture(Box::new(|| {
+                panic!("warm_images must not run query embedding inference")
+            })),
+            matrix: QuantizedMatrixCache::default(),
+            images: Some(Default::default()),
+        };
+        assert!(!session.is_images_warm());
+        assert_eq!(session.cached_matrix_bytes(), 0);
+
+        session.warm_images().unwrap();
+        assert!(session.is_images_warm());
+        assert!(
+            !session.matrix.is_loaded(),
+            "warm_images must not eagerly load text paragraph matrix"
+        );
+        assert!(session.cached_matrix_bytes() > 0);
+        assert_eq!(session.images.as_ref().unwrap().full_load_count(), 1);
+
+        // Subsequent search_images reuses the warm image cache with zero full reloads.
+        session.worker = GemmaQuery::Fixture(Box::new(move || qvec.clone()));
+        let hits = session.search_images("鹿", 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "deer.png");
+        assert_eq!(session.images.as_ref().unwrap().full_load_count(), 1);
+
+        drop(session);
+        let _ = fs::remove_dir_all(&root);
     }
 }

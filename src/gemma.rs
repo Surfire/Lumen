@@ -437,16 +437,30 @@ impl GemmaModel {
     }
 
     pub(crate) fn start(&self) -> Result<GemmaWorker> {
-        self.start_profile(None)
+        self.start_profile(None, false)
+    }
+
+    /// Verify the image projector alongside the text model, then start only the
+    /// 310 MB text tower (text queries produce bit-identical embeddings without `--mmproj`).
+    pub(crate) fn start_text_with_verified_projector(
+        &self,
+        projector: &Path,
+    ) -> Result<GemmaWorker> {
+        self.start_profile(Some(crate::absolute(projector)?), false)
     }
 
     pub(crate) fn start_images(&self, projector: &Path) -> Result<GemmaWorker> {
-        self.start_profile(Some(crate::absolute(projector)?))
+        self.start_profile(Some(crate::absolute(projector)?), true)
     }
 
     #[cfg(unix)]
-    fn start_profile(&self, projector: Option<PathBuf>) -> Result<GemmaWorker> {
-        self.assets(true, projector.as_deref())?;
+    fn start_profile(
+        &self,
+        verify_projector: Option<PathBuf>,
+        load_projector: bool,
+    ) -> Result<GemmaWorker> {
+        self.assets(true, verify_projector.as_deref())?;
+        let projector = load_projector.then_some(verify_projector).flatten();
         let mut random = [0_u8; 32];
         File::open("/dev/urandom")?.read_exact(&mut random)?;
         let address: String = random[..16]
@@ -532,9 +546,14 @@ IFS= read -r owner || :
     }
 
     #[cfg(windows)]
-    fn start_profile(&self, projector: Option<PathBuf>) -> Result<GemmaWorker> {
+    fn start_profile(
+        &self,
+        verify_projector: Option<PathBuf>,
+        load_projector: bool,
+    ) -> Result<GemmaWorker> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        self.assets(true, projector.as_deref())?;
+        self.assets(true, verify_projector.as_deref())?;
+        let projector = load_projector.then_some(verify_projector).flatten();
         let mut key_bytes = [0_u8; 32];
         win_random_bytes(&mut key_bytes)?;
         let key: String = key_bytes.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -637,7 +656,11 @@ IFS= read -r owner || :
     }
 
     #[cfg(not(any(unix, windows)))]
-    fn start_profile(&self, _projector: Option<PathBuf>) -> Result<GemmaWorker> {
+    fn start_profile(
+        &self,
+        _verify_projector: Option<PathBuf>,
+        _load_projector: bool,
+    ) -> Result<GemmaWorker> {
         bail!("Gemma requires macOS or Windows")
     }
 }

@@ -11,6 +11,8 @@ pub mod currency;
 pub mod dictionary;
 pub mod drag_drop;
 pub mod engine;
+#[cfg(any(windows, test))]
+mod file_manager;
 pub mod frecency;
 pub mod gemma_runtime;
 pub mod hotkey;

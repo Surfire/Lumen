@@ -525,7 +525,12 @@ impl DialogAdapter for Win32DialogAdapter {
     }
 
     fn open_explorer_folders(&self) -> Vec<QuickSwitchFolder> {
-        let candidates = win32::enumerate_explorer_window_folders();
+        let mut candidates = win32::enumerate_explorer_window_folders();
+        if let Some(folder) = crate::file_manager::preferred_folder() {
+            // Stable z-rank sort puts the configured active pane first. Share the
+            // Explorer resident-directory, reparse and deduplication checks.
+            candidates.insert(0, (0, folder));
+        }
         finalize_explorer_folders(candidates, is_verified_local_directory)
     }
 }
@@ -537,17 +542,12 @@ mod win32 {
     use std::mem::ManuallyDrop;
     use std::os::windows::ffi::OsStrExt;
     use std::time::Duration;
-    use windows::Win32::Foundation::{
-        CloseHandle, HANDLE, HWND, LPARAM, RPC_E_CHANGED_MODE, S_FALSE, S_OK, WPARAM,
-    };
+    use windows::Win32::Foundation::{HWND, LPARAM, RPC_E_CHANGED_MODE, S_FALSE, S_OK, WPARAM};
     use windows::Win32::System::Com::{
         CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
         CoUninitialize, IServiceProvider,
     };
-    use windows::Win32::System::Threading::{
-        AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_FORMAT,
-        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-    };
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_I4};
     use windows::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, SetFocus, VK_RETURN};
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
@@ -563,7 +563,7 @@ mod win32 {
         PostMessageW, SendMessageW, SetForegroundWindow, WM_GETTEXT, WM_GETTEXTLENGTH, WM_KEYDOWN,
         WM_KEYUP, WM_SETTEXT,
     };
-    use windows_core::{BOOL, Interface, PWSTR};
+    use windows_core::{BOOL, Interface};
 
     const CMB13_ID: i32 = 0x047C;
     const EDT1_ID: i32 = 0x0480;
@@ -602,17 +602,6 @@ mod win32 {
         fn drop(&mut self) {
             if !self.0.is_null() {
                 unsafe { CoTaskMemFree(Some(self.0.cast())) };
-            }
-        }
-    }
-
-    struct HandleGuard(HANDLE);
-    impl Drop for HandleGuard {
-        fn drop(&mut self) {
-            if !self.0.is_invalid() {
-                unsafe {
-                    let _ = CloseHandle(self.0);
-                }
             }
         }
     }
@@ -1200,23 +1189,7 @@ mod win32 {
     }
 
     fn process_display_name(pid: u32) -> Option<String> {
-        if pid == 0 {
-            return None;
-        }
-        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-        let _guard = HandleGuard(handle);
-        let mut buf = [0u16; 512];
-        let mut size = buf.len() as u32;
-        unsafe {
-            QueryFullProcessImageNameW(
-                handle,
-                PROCESS_NAME_FORMAT(0),
-                PWSTR(buf.as_mut_ptr()),
-                &mut size,
-            )
-        }
-        .ok()?;
-        let exe_path = String::from_utf16_lossy(&buf[..size as usize]);
+        let exe_path = crate::security::process_image_path(pid)?;
         let stem = Path::new(&exe_path)
             .file_stem()
             .and_then(|s| s.to_str())

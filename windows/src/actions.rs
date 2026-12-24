@@ -899,7 +899,15 @@ pub fn perform_deferred_shell_action(action_id: &str, path: &str) -> Result<()> 
         }
         "reveal" | "open_location" => {
             validate_local_target(trimmed)?;
-            windows_impl::reveal_in_explorer(trimmed)
+            let explorer = || windows_impl::reveal_in_explorer(trimmed);
+            #[cfg(windows)]
+            {
+                crate::file_manager::reveal(trimmed, explorer)
+            }
+            #[cfg(not(windows))]
+            {
+                explorer()
+            }
         }
         "open_terminal" | "open_terminal_here" => {
             validate_local_target(trimmed)?;

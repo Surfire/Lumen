@@ -1597,48 +1597,15 @@ pub(crate) fn reconcile_mft_roots_tracked(
         [],
         |row| row.get(0),
     )?;
-    let mut existing = HashMap::new();
-    {
-        let mut stmt = tx.prepare(
-            "SELECT id,path,kind,availability,mtime FROM item
-             WHERE path=?1 OR (path>=?2 AND path<?3)",
-        )?;
-        for root in target_roots {
-            let Some(root_str) = root.to_str() else {
-                continue;
-            };
-            for (lo, hi) in crate::child_prefix_bounds(root_str) {
-                let mut rows = stmt.query(params![root_str, &lo, &hi])?;
-                while let Some(row) = rows.next()? {
-                    let id: i64 = row.get(0)?;
-                    let path: String = row.get(1)?;
-                    let kind_raw = row.get_ref(2)?.as_str()?;
-                    let avail_raw = row.get_ref(3)?.as_str()?;
-                    let mtime: i64 = row.get(4)?;
-                    existing.insert(
-                        path,
-                        ExistingEntry {
-                            id,
-                            kind: ItemKind::from_str(kind_raw),
-                            availability: Avail::from_str(avail_raw),
-                            mtime,
-                            seen: false,
-                        },
-                    );
-                }
-            }
-        }
-    }
+    // Reuse the incremental walk's SQLite observed IDs. Keeping all existing
+    // path strings in RAM here would overlap the entire provider FRN graph.
     let table_empty: bool =
         tx.query_row("SELECT NOT EXISTS(SELECT 1 FROM item)", [], |r| r.get(0))?;
     tx.commit()?;
 
-    let cold =
-        existing.is_empty() && !coverage.scope.documents && target_roots.len() == 1 && table_empty;
     let mut walk = Walk::new(conn, coverage);
-    walk.cold = cold;
+    walk.cold = !coverage.scope.documents && table_empty;
     walk.need_retire = coverage.scope.documents || has_docs_or_jobs;
-    walk.existing = (!cold).then_some(existing);
     walk.progress = progress;
 
     // Visit every root first (without recursing) so `readable_roots` and root visibility match standard walk.
@@ -1688,11 +1655,14 @@ pub(crate) fn reconcile_mft_roots_tracked(
     let local_cancel = AtomicBool::new(false);
     let cancel_flag = stop.map_or(&local_cancel, crate::WatchStop::atomic_flag);
     let mut ancestor_cache: HashMap<PathBuf, MftAncestorVerdict> = HashMap::new();
-    let mut seen_hard_links: HashSet<PathBuf> = HashSet::new();
+    #[cfg(windows)]
+    let mut incomplete_links = false;
 
     let enum_res = provider.enumerate_volume_batches(&req, cancel_flag, &mut |batch| {
         let mut extra_paths: Vec<PathBuf> = Vec::new();
         for chunk in batch.chunks(WORKER_BATCH) {
+            #[cfg(windows)]
+            let mut seen_hard_links = HashSet::new();
             if cancel_flag.load(Ordering::Acquire) {
                 return Ok(());
             }
@@ -1734,7 +1704,11 @@ pub(crate) fn reconcile_mft_roots_tracked(
                     match platform::stat_mft_regular_file(&effective) {
                         Ok(Some((fast, link_count))) => {
                             if link_count > 1 && seen_hard_links.insert(effective.clone()) {
-                                for sibling in platform::enumerate_hard_link_paths(&effective) {
+                                let links = platform::enumerate_hard_link_paths(&effective);
+                                if links.len() < link_count as usize {
+                                    incomplete_links = true;
+                                }
+                                for sibling in links {
                                     if let Some(rebased_sibling) =
                                         rebase_to_matching_root(&sibling, target_roots)
                                         && rebased_sibling != effective
@@ -1752,10 +1726,7 @@ pub(crate) fn reconcile_mft_roots_tracked(
                     None
                 };
                 #[cfg(not(windows))]
-                let cached_fast: Option<platform::FastInfo> = {
-                    let _ = &mut seen_hard_links;
-                    None
-                };
+                let cached_fast: Option<platform::FastInfo> = None;
 
                 let mut doc_env = DocumentReadEnv::Conn(walk.conn);
                 #[cfg(any(unix, windows))]
@@ -1841,20 +1812,22 @@ pub(crate) fn reconcile_mft_roots_tracked(
         MftEnumOutcome::Cancelled => return Ok(MftVolumeIngestOutcome::Cancelled),
     };
 
+    #[cfg(windows)]
+    if incomplete_links {
+        return Ok(MftVolumeIngestOutcome::Fallback {
+            reason: "mft_incomplete_hard_links".into(),
+        });
+    }
     walk.flush()?;
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    let mut stale_added = 0usize;
-    if let Some(existing) = &walk.existing {
-        let mut add_stale = tx.prepare_cached(
-            "INSERT OR IGNORE INTO stale SELECT ?1 WHERE NOT EXISTS(SELECT 1 FROM unverified WHERE id=?1)",
-        )?;
-        for entry in existing.values() {
-            if !entry.seen {
-                stale_added += add_stale.execute([entry.id])?;
-            }
+    let removed = if walk.cold {
+        0
+    } else {
+        for root in target_roots {
+            mark_stale(&tx, root, true)?;
         }
-    }
-    let removed = if stale_added > 0 { purge(&tx)? } else { 0 };
+        purge(&tx)?
+    };
     let hidden = hide_unverified(&tx)?;
     walk.stats.entries_visited = walk.entries;
     let changed = walk.changed || removed != 0 || hidden != 0;
@@ -2028,7 +2001,7 @@ fn write_info(tx: &Transaction<'_>, key: &str, value: &impl serde::Serialize) ->
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, test))]
 fn mark_stale(tx: &Transaction<'_>, path: &Path, subtree: bool) -> Result<()> {
     if let Some(path) = path.to_str() {
         if subtree {
@@ -2198,7 +2171,6 @@ struct Walk<'a> {
     changed: bool,
     #[cfg(any(unix, windows))]
     seen_directories: HashSet<DirKey>,
-    seen_observed: HashSet<i64>,
     existing: Option<HashMap<String, ExistingEntry>>,
     pinyin: HashMap<String, (String, String)>,
     parent_norm: HashMap<String, String>,
@@ -3251,7 +3223,6 @@ impl<'a> Walk<'a> {
             changed: false,
             #[cfg(any(unix, windows))]
             seen_directories: HashSet::new(),
-            seen_observed: HashSet::new(),
             existing: None,
             pinyin: HashMap::new(),
             parent_norm: HashMap::new(),
@@ -3592,15 +3563,11 @@ impl<'a> Walk<'a> {
                                         "new index row unexpectedly conflicts with an existing path",
                                     )?
                                 };
-                                let first = if self.seen_observed.insert(id) {
-                                    observed_stmt
-                                        .as_mut()
-                                        .expect("observed stmt prepared")
-                                        .execute([id])?
-                                        != 0
-                                } else {
-                                    false
-                                };
+                                let first = observed_stmt
+                                    .as_mut()
+                                    .expect("observed stmt prepared")
+                                    .execute([id])?
+                                    != 0;
                                 self.stats.items += u64::from(first);
                                 (id, first)
                             };
@@ -5792,6 +5759,53 @@ mod tests {
                 "ACL-denied ancestor must be accounted as unreadable"
             );
         }
+
+        // A warm MFT rebuild retires only stale rows from this volume. A path
+        // repeated across batches must retain its ID and count as one item.
+        let previous_id: i64 = conn
+            .query_row(
+                "SELECT id FROM item WHERE path=?",
+                [real_file.to_str().unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        fs::remove_file(&link_file).unwrap();
+        let entry = MftCandidateEntry {
+            path: real_file.clone(),
+            file_attributes: 0,
+            is_directory: false,
+            is_cloud_placeholder: false,
+            is_reparse_point: false,
+        };
+        let provider = MockProvider {
+            candidates: vec![entry; WORKER_BATCH + 1],
+            deny_probe: false,
+        };
+        let warm = reconcile_mft_roots_tracked(
+            &mut conn,
+            &coverage,
+            std::slice::from_ref(&root),
+            b'C',
+            &provider,
+            Some(1),
+            Some(10),
+            None,
+            None,
+        )
+        .unwrap();
+        let MftVolumeIngestOutcome::Completed { outcome, .. } = warm else {
+            panic!("warm rebuild failed")
+        };
+        assert_eq!(outcome.stats.items, 2); // root and one unique file
+        assert!(!paths(&conn).contains(&link_file.to_string_lossy().into_owned()));
+        let current_id: i64 = conn
+            .query_row(
+                "SELECT id FROM item WHERE path=?",
+                [real_file.to_str().unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(previous_id, current_id);
 
         // Standard reconcile_roots_tracked also succeeds on the same roots.
         let std_outcome =

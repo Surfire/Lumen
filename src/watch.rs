@@ -242,12 +242,16 @@ mod engine {
         Control(&'a WatchStop),
     }
 
-    impl StopSignal<'_> {
-        fn is_stopped(&self) -> bool {
+    impl<'a> StopSignal<'a> {
+        fn flag(self) -> &'a AtomicBool {
             match self {
-                Self::Flag(flag) => flag.load(Ordering::Acquire),
-                Self::Control(ctrl) => ctrl.is_stopped(),
+                Self::Flag(flag) => flag,
+                Self::Control(ctrl) => ctrl.atomic_flag(),
             }
+        }
+
+        fn is_stopped(&self) -> bool {
+            self.flag().load(Ordering::Acquire)
         }
 
         fn needs_poll(&self) -> bool {
@@ -948,6 +952,35 @@ mod engine {
             ))
         }
 
+        // Returns None if the baseline cannot be trusted. Bound the drain to the
+        // maximum backlog already present, so live writers cannot starve startup.
+        fn drain_before_ready(
+            &self,
+            conn: &mut Connection,
+        ) -> Result<Option<(Vec<PathBuf>, bool)>> {
+            let mut targets = BTreeMap::new();
+            for event in self.receiver.try_iter().take(QUEUE_CAPACITY) {
+                match event {
+                    Event::Change(change) if !change.rearm && !change.uncertain => {
+                        add_target(&mut targets, change);
+                    }
+                    Event::Change(_) | Event::Lost => return Ok(None),
+                    Event::Stop => break,
+                }
+            }
+            if self.sink.is_lost() {
+                return Ok(None);
+            }
+            if targets.is_empty() {
+                return Ok(Some((Vec::new(), false)));
+            }
+            let outcome = apply_changes_tracked(conn, &self.sink.coverage, targets)
+                .context("apply queued Windows watch backlog before Ready")?;
+            report_unreadable(&outcome.stats);
+            Ok((!self.sink.is_lost())
+                .then_some((outcome.unreadable_paths, outcome.unreadable_overflow)))
+        }
+
         fn save_checkpoints(
             &mut self,
             conn: &Connection,
@@ -1085,8 +1118,9 @@ mod engine {
                         });
 
                         if journal_matches && bounds_valid && vol_journal.unchanged(coverage) {
-                            let replay_stop = AtomicBool::new(is_stopped());
-                            match vol_journal.replay_into_targets(u0, coverage, &replay_stop) {
+                            let running = AtomicBool::new(false);
+                            let replay_stop = stop.map_or(&running, StopSignal::flag);
+                            match vol_journal.replay_into_targets(u0, coverage, replay_stop) {
                                 backend::VolumeReplayOutcome::Stopped => {
                                     telemetry.phase = "cancelled".to_string();
                                     telemetry.elapsed_ms =
@@ -1367,7 +1401,16 @@ mod engine {
         let mut total_readable_roots = 0usize;
         let mut unreadable_paths = Vec::new();
         let mut unreadable_overflow = false;
-        let mut final_checkpoints: BTreeMap<u8, backend::VolumeCheckpoint> = BTreeMap::new();
+        // Keep valid progress for later drives even if we crash again while
+        // rebuilding an earlier one. Older builds can leave unrelated cursors.
+        let mut final_checkpoints = saved_checkpoints.clone();
+        final_checkpoints.retain(|drive, cp| {
+            by_drive.contains_key(drive)
+                && building
+                    .volumes
+                    .get(drive)
+                    .is_some_and(|record| record.owns_checkpoint(cp))
+        });
         let mut telemetries: Vec<VolumeInitialScanTelemetry> = Vec::with_capacity(by_drive.len());
 
         for (drive, vol_roots) in &by_drive {
@@ -1381,7 +1424,15 @@ mod engine {
                     true,
                 ));
             }
-            let vol = journal.and_then(|j| j.volumes.get(drive));
+            // A journal may cover only some configured roots on this drive.
+            // A cursor for that subset cannot certify the rest after a crash.
+            let vol = journal
+                .filter(|j| {
+                    !j.untracked_roots.iter().any(|root| {
+                        backend::drive_letter_from_str(&root.to_string_lossy()) == Some(*drive)
+                    })
+                })
+                .and_then(|j| j.volumes.get(drive));
             let previously_completed = building.volumes.get(drive).is_some_and(|rec| rec.completed);
 
             // Crash-recovery fast path: if this drive already finished before crash and its
@@ -1401,13 +1452,14 @@ mod engine {
                 && let Some(vol_journal) = vol
                 && let Some(saved_usn) = backend::validate_volume_cursor(
                     &vol_journal.identity,
-                    saved_checkpoints.get(drive),
+                    final_checkpoints.get(drive),
                     vol_journal.query_live_bounds(),
                 )
             {
                 let vol_start = Instant::now();
-                let replay_stop = AtomicBool::new(is_stopped());
-                match vol_journal.replay_into_targets(saved_usn, coverage, &replay_stop) {
+                let running = AtomicBool::new(false);
+                let replay_stop = stop.map_or(&running, StopSignal::flag);
+                match vol_journal.replay_into_targets(saved_usn, coverage, replay_stop) {
                     backend::VolumeReplayOutcome::Stopped => {
                         policy.emit_telemetry(telemetries);
                         return Ok((
@@ -1444,6 +1496,9 @@ mod engine {
                                 next_usn: end_usn,
                             };
                             final_checkpoints.insert(*drive, cp);
+                            if let Some(rec) = building.volumes.get_mut(drive) {
+                                rec.committed_usn = Some(end_usn);
+                            }
                             total_readable_roots += vol_roots.len();
                             telemetries.push(VolumeInitialScanTelemetry {
                                 drive: format!("{}:", *drive as char),
@@ -1506,10 +1561,13 @@ mod engine {
             total_readable_roots += res.readable_roots;
             unreadable_overflow |= res.unreadable_overflow;
             unreadable_paths.extend(res.unreadable_paths);
+            final_checkpoints.remove(drive);
             if let Some(cp) = res.checkpoint {
                 final_checkpoints.insert(*drive, cp);
             }
             if let Some(rec) = building.volumes.get_mut(drive) {
+                rec.baseline_usn = res.telemetry.baseline_usn;
+                rec.identity = vol.map(|v| v.identity.clone());
                 rec.engine = res.telemetry.effective_engine.clone();
                 rec.completed = true;
                 rec.committed_usn = res.telemetry.committed_usn;
@@ -1520,15 +1578,14 @@ mod engine {
                 let tx =
                     conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                 backend::save_building_state(&tx, &building)?;
-                if !final_checkpoints.is_empty() {
-                    backend::save_volume_checkpoints(&tx, &coverage.scope, &final_checkpoints)?;
-                }
+                backend::save_volume_checkpoints(&tx, &coverage.scope, &final_checkpoints)?;
                 tx.commit()?;
             }
             telemetries.push(res.telemetry);
         }
 
-        if !untracked_roots.is_empty() && !building.untracked_completed {
+        // Without a journal there is no way to replay changes made while offline.
+        if !untracked_roots.is_empty() {
             if is_stopped() {
                 policy.emit_telemetry(telemetries);
                 return Ok((
@@ -1567,8 +1624,6 @@ mod engine {
                 }
                 Err(err) => return Err(err),
             }
-        } else if !untracked_roots.is_empty() {
-            total_readable_roots += untracked_roots.len();
         }
 
         if is_stopped() {
@@ -1678,7 +1733,8 @@ mod engine {
             return Ok((false, Vec::new(), false));
         }
 
-        let replay_stop = Arc::new(AtomicBool::new(false));
+        let running = AtomicBool::new(false);
+        let replay_stop = stop.map_or(&running, StopSignal::flag);
         let mut replay_results: BTreeMap<u8, backend::VolumeReplayOutcome> = BTreeMap::new();
         std::thread::scope(|scope| {
             let mut handles = Vec::new();
@@ -1686,18 +1742,14 @@ mod engine {
                 if let backend::VolumeRecoveryPlan::Replay { drive, saved_usn } = *action
                     && let Some(vol) = journal.volumes.get(&drive)
                 {
-                    let stop_flag = replay_stop.clone();
                     let cov = coverage.clone();
                     handles.push((
                         drive,
-                        scope.spawn(move || vol.replay_into_targets(saved_usn, &cov, &stop_flag)),
+                        scope.spawn(move || vol.replay_into_targets(saved_usn, &cov, replay_stop)),
                     ));
                 }
             }
             for (drive, handle) in handles {
-                if stopped() {
-                    replay_stop.store(true, Ordering::Release);
-                }
                 let outcome = handle
                     .join()
                     .unwrap_or(backend::VolumeReplayOutcome::Failed(
@@ -2014,146 +2066,108 @@ mod engine {
                 resumed = true;
             }
         }
-        #[cfg(not(windows))]
-        let _ = initial_policy;
+        // Start from a verified journal when possible. If any Windows stream
+        // loses notifications before Ready, re-arm first and repeat this same
+        // recovery path. A stale catalog must not be advertised during cooldown.
         #[cfg(windows)]
-        if attempt_resume {
-            let (win_resumed, win_unreadable, win_overflow) = recover_windows_startup(
-                conn,
-                &coverage,
-                &mut sub,
-                guarded_cache,
-                initial_policy,
-                progress,
-                stop,
-            )?;
+        let mut attempt_resume = attempt_resume;
+        #[cfg_attr(target_os = "macos", allow(clippy::never_loop))]
+        loop {
             if stopped() {
                 return Ok(());
             }
-            if win_resumed {
-                resumed = true;
-                startup_unreadable_overflow = win_overflow;
-                if !win_overflow && !win_unreadable.is_empty() {
-                    let (_, merge_overflow) =
-                        merge_unreadable_paths(&mut unreadable_targets, win_unreadable);
-                    if merge_overflow {
-                        unreadable_targets.clear();
-                        startup_unreadable_overflow = true;
+            let mut gaps = Vec::new();
+            #[cfg(windows)]
+            if attempt_resume {
+                (resumed, gaps, startup_unreadable_overflow) = recover_windows_startup(
+                    conn,
+                    &coverage,
+                    &mut sub,
+                    guarded_cache,
+                    initial_policy,
+                    progress,
+                    stop,
+                )?;
+            }
+            if stopped() {
+                return Ok(());
+            }
+            if !resumed {
+                if guarded_cache {
+                    let reason = if attempt_resume {
+                        "history incomplete or uncertain"
                     } else {
-                        let cap = unreadable_backoff_cap(periodic);
-                        next_unreadable_retry = Some(
-                            Instant::now()
-                                + backoff_duration(recovery_cooldown, unreadable_backoff_step, cap),
-                        );
+                        "no matching journal checkpoint"
+                    };
+                    eprintln!("lumen watch: {reason}; reconciling the configured scope");
+                }
+                if persistent {
+                    backend::invalidate(conn)?;
+                    // Only FSEvents history mode needs a new live subscription.
+                    // Windows armed a live stream before checking the journal.
+                    #[cfg(target_os = "macos")]
+                    if attempt_resume {
+                        coverage = Arc::new(coverage.refreshed()?);
+                        restrict_scope(conn, &coverage).context("apply refreshed watch scope")?;
+                        (sub, _) = Subscription::start(conn, &coverage, persistent, false, &start)?;
+                        if let Some(signal) = stop {
+                            signal.attach(&sub.sink.sender);
+                        }
+                    }
+                    if coverage.scope.documents {
+                        backend::verify_access(conn, None)?;
                     }
                 }
+                if stopped() {
+                    return Ok(());
+                }
+                (gaps, startup_unreadable_overflow) =
+                    reconcile_startup(conn, &coverage, &mut sub, initial_policy, progress, stop)?;
+            } else {
+                crate::name_fast::install_han_ending(conn);
             }
-        }
-        if !resumed {
             if stopped() {
                 return Ok(());
             }
-            if guarded_cache {
-                let reason = if attempt_resume {
-                    "history incomplete or uncertain"
-                } else {
-                    "no matching journal checkpoint"
-                };
-                eprintln!("lumen watch: {reason}; reconciling the configured scope");
-            }
-            if persistent {
-                backend::invalidate(conn)?;
-                if attempt_resume {
+            #[cfg(windows)]
+            match sub.drain_before_ready(conn)? {
+                Some((backlog_gaps, overflow)) => {
+                    gaps.extend(backlog_gaps);
+                    startup_unreadable_overflow |= overflow;
+                }
+                None => {
+                    if stopped() {
+                        return Ok(());
+                    }
                     coverage = Arc::new(coverage.refreshed()?);
-                    restrict_scope(conn, &coverage).context("apply refreshed watch scope")?;
-                    (sub, _) = Subscription::start(conn, &coverage, persistent, false, &start)?;
+                    restrict_scope(conn, &coverage)
+                        .context("refresh Windows watch after startup loss")?;
+                    (sub, attempt_resume) =
+                        Subscription::start(conn, &coverage, persistent, true, &start)?;
                     if let Some(signal) = stop {
                         signal.attach(&sub.sink.sender);
                     }
+                    resumed = false;
+                    continue;
                 }
             }
-            if persistent && coverage.scope.documents {
-                backend::verify_access(conn, None)?;
-            }
-            if stopped() {
-                return Ok(());
-            }
-            let (startup_unreadable, overflow) =
-                reconcile_startup(conn, &coverage, &mut sub, initial_policy, progress, stop)?;
-            startup_unreadable_overflow = overflow;
-            if !overflow && !startup_unreadable.is_empty() {
-                let (_, merge_overflow) =
-                    merge_unreadable_paths(&mut unreadable_targets, startup_unreadable);
-                if merge_overflow {
+            if !startup_unreadable_overflow && !gaps.is_empty() {
+                let (_, overflow) = merge_unreadable_paths(&mut unreadable_targets, gaps);
+                if overflow {
                     unreadable_targets.clear();
                     startup_unreadable_overflow = true;
                 } else {
-                    let cap = unreadable_backoff_cap(periodic);
                     next_unreadable_retry = Some(
                         Instant::now()
-                            + backoff_duration(recovery_cooldown, unreadable_backoff_step, cap),
+                            + backoff_duration(
+                                recovery_cooldown,
+                                unreadable_backoff_step,
+                                unreadable_backoff_cap(periodic),
+                            ),
                     );
                 }
             }
-            if stopped() {
-                return Ok(());
-            }
-        } else {
-            // Existing catalogs can migrate without forcing a full walk.
-            crate::name_fast::install_han_ending(conn);
-        }
-        if stopped() {
-            return Ok(());
-        }
-        // Merge and apply any live ReadDirectoryChangesW events queued during initial
-        // build or recovery BEFORE publishing the single WatchEvent::Ready signal.
-        #[cfg(windows)]
-        let mut startup_backlog_lost = false;
-        #[cfg(windows)]
-        {
-            let mut backlog_targets = BTreeMap::new();
-            for event in sub.receiver.try_iter() {
-                match event {
-                    Event::Change(change) => {
-                        if change.rearm {
-                            startup_backlog_lost = true;
-                        }
-                        add_target(&mut backlog_targets, change);
-                    }
-                    Event::Lost => {
-                        startup_backlog_lost = true;
-                    }
-                    Event::Stop => {
-                        if stopped() {
-                            return Ok(());
-                        }
-                    }
-                }
-            }
-            if !backlog_targets.is_empty() {
-                let outcome = apply_changes_tracked(conn, &coverage, backlog_targets)
-                    .context("apply queued Windows watch backlog before Ready")?;
-                report_unreadable(&outcome.stats);
-                if outcome.unreadable_overflow {
-                    startup_unreadable_overflow = true;
-                } else if !outcome.unreadable_paths.is_empty() {
-                    let (_, merge_overflow) =
-                        merge_unreadable_paths(&mut unreadable_targets, outcome.unreadable_paths);
-                    if merge_overflow {
-                        unreadable_targets.clear();
-                        startup_unreadable_overflow = true;
-                    } else if next_unreadable_retry.is_none() {
-                        let cap = unreadable_backoff_cap(periodic);
-                        next_unreadable_retry = Some(
-                            Instant::now()
-                                + backoff_duration(recovery_cooldown, unreadable_backoff_step, cap),
-                        );
-                    }
-                }
-            }
-            if sub.sink.lost.swap(false, Ordering::AcqRel) {
-                startup_backlog_lost = true;
-            }
+            break;
         }
         if stopped() {
             return Ok(());
@@ -2165,13 +2179,6 @@ mod engine {
         let mut last_emitted = Instant::now();
         // Restarts cannot defer the repair of a silently missed event forever.
         // The age bound is separate from the normal in-session periodic check.
-        #[cfg(windows)]
-        let mut pending_recovery = startup_backlog_lost
-            || startup_unreadable_overflow
-            || (persistent
-                && resumed
-                && crate::index::reconciliation_overdue(conn, MAX_PERSISTED_RECONCILIATION_AGE)?);
-        #[cfg(not(windows))]
         let mut pending_recovery = startup_unreadable_overflow
             || (persistent
                 && resumed
@@ -2931,6 +2938,83 @@ mod engine {
                     PathBuf::from("/")
                 );
             }
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn windows_loss_during_initial_build_repairs_catalog_before_ready() {
+            use std::sync::Mutex;
+            let base =
+                std::env::temp_dir().join(format!("lumen-startup-loss-{}", std::process::id()));
+            let root = base.join("files");
+            fs::create_dir_all(&root).unwrap();
+            let db = base.join("watch.sqlite");
+            let scope = Scope {
+                roots: vec![root.clone()],
+                ..Scope::default()
+            };
+            let coverage = Arc::new(Coverage::new(db.clone(), &scope).unwrap());
+            let (mut conn, lease) = open_write(&db, true).unwrap();
+            restrict_scope(&mut conn, &coverage).unwrap();
+            let stop = WatchStop::new();
+            let sink_slot = Arc::new(Mutex::new(None::<Arc<Sink>>));
+            let slot = sink_slot.clone();
+            let missing = root.join("lost-during-handoff.txt");
+            let on_commit = missing.clone();
+            let initial = WindowsInitialIndexPolicy {
+                on_telemetry: Some(Arc::new(move |_| {
+                    if !on_commit.exists() {
+                        // The volume baseline just committed. Drop one notification
+                        // exactly here without requiring a filesystem timing race.
+                        fs::write(&on_commit, "changed").unwrap();
+                        slot.lock().unwrap().as_ref().unwrap().lost();
+                    }
+                })),
+                ..Default::default()
+            };
+            let policy = MaintenancePolicy {
+                periodic: Duration::from_secs(3600),
+                recovery_cooldown: Duration::from_secs(30),
+                persistent: true,
+                guarded_cache: false,
+                min_update_interval: MIN_UPDATE_INTERVAL,
+                burst_quiet: BURST_QUIET,
+                burst_max_hold: BURST_MAX_HOLD,
+                periodic_clock: None,
+            };
+            let mut ready = 0;
+            maintain_with_stop(
+                &mut conn,
+                coverage,
+                policy,
+                &initial,
+                None,
+                Some(StopSignal::Control(&stop)),
+                |sink, _| {
+                    *sink_slot.lock().unwrap() = Some(sink.clone());
+                    Ok(())
+                },
+                |event| {
+                    assert_eq!(event, WatchEvent::Ready);
+                    ready += 1;
+                    let reader = crate::open_read(&db)?;
+                    assert_eq!(
+                        reader.query_row(
+                            "SELECT count(*) FROM item WHERE path=?",
+                            [missing.to_str().unwrap()],
+                            |r| r.get::<_, i64>(0)
+                        )?,
+                        1
+                    );
+                    stop.stop();
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(ready, 1);
+            drop(conn);
+            drop(lease);
+            fs::remove_dir_all(base).unwrap();
         }
 
         #[cfg(windows)]

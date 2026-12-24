@@ -5008,9 +5008,8 @@ fn handle_main_message(
             }
 
             let was_indexing = runtime.last_engine_indexing.replace(idx_status.indexing);
-            let finished_now = (was_indexing && !idx_status.indexing)
-                || ((event_flags & (ENGINE_EVENT_READY | ENGINE_EVENT_FAILED)) != 0
-                    && !idx_status.indexing);
+            let finished_now = !idx_status.indexing
+                && (was_indexing || event_flags & (ENGINE_EVENT_READY | ENGINE_EVENT_FAILED) != 0);
             if finished_now {
                 if runtime.settings_window.is_visible() {
                     runtime.push_settings_snapshot();

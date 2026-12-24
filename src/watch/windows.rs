@@ -173,12 +173,12 @@ pub(super) fn parse_usn_buffer(
                     name_utf16,
                 });
             }
-            2 | 3 => return None,
-            _ => {}
+            // Unknown records (e.g. V4 ranges) cannot safely advance this name index.
+            _ => return None,
         }
         offset = end;
     }
-    Some(next_usn)
+    (offset == buf.len()).then_some(next_usn)
 }
 
 fn decode_usn_name(
@@ -231,7 +231,7 @@ pub(super) fn to_extended_windows_str(raw: &str) -> String {
 
 pub(super) const KEY: &str = "watch_win_usn_v2";
 pub(super) const LEGACY_KEY: &str = "watch_win_usn_v1";
-pub(crate) const BUILDING_KEY: &str = "watch_win_initial_build_v1";
+use crate::index::INITIAL_BUILD_KEY as BUILDING_KEY;
 
 pub(super) const WIN_ERR_FILE_NOT_FOUND: u32 = 2;
 pub(super) const WIN_ERR_PATH_NOT_FOUND: u32 = 3;
@@ -316,6 +316,14 @@ pub(crate) struct VolumeBuildRecord {
     pub(crate) engine: String,
     pub(crate) completed: bool,
     pub(crate) committed_usn: Option<u64>,
+}
+
+impl VolumeBuildRecord {
+    pub(crate) fn owns_checkpoint(&self, checkpoint: &VolumeCheckpoint) -> bool {
+        self.completed
+            && self.committed_usn == Some(checkpoint.next_usn)
+            && self.identity.as_ref() == Some(&checkpoint.identity)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -506,14 +514,22 @@ where
             if next <= start_usn || next < target_end_usn {
                 return UsnReplayLoopOutcome::Failed("usn_no_progress");
             }
-            start_usn = target_end_usn;
             break;
         }
         let mut records = Vec::new();
         let Some(next_usn) = parse_usn_buffer(&chunk, |rec| records.push(rec)) else {
             return UsnReplayLoopOutcome::Failed("corrupt_usn_buffer");
         };
+        if next_usn <= start_usn {
+            return UsnReplayLoopOutcome::Failed("usn_cursor_stalled");
+        }
         for rec in records {
+            if !(start_usn..next_usn).contains(&rec.usn) {
+                return UsnReplayLoopOutcome::Failed("corrupt_usn_buffer");
+            }
+            if rec.usn >= target_end_usn {
+                continue;
+            }
             if stop.load(Ordering::Acquire) {
                 return UsnReplayLoopOutcome::Stopped;
             }
@@ -525,20 +541,18 @@ where
                 return UsnReplayLoopOutcome::Failed("replay_queue_overflow");
             }
         }
-        if next_usn <= start_usn {
-            return UsnReplayLoopOutcome::Failed("usn_cursor_stalled");
-        }
-        start_usn = next_usn;
+        // A read can include journal entries newer than the captured NextUsn.
+        start_usn = next_usn.min(target_end_usn);
     }
 
     if stop.load(Ordering::Acquire) {
         return UsnReplayLoopOutcome::Stopped;
     }
-    if start_usn < target_end_usn {
-        return UsnReplayLoopOutcome::Failed("incomplete_usn_replay");
+    if std::time::Instant::now() >= deadline {
+        return UsnReplayLoopOutcome::Failed("replay_timeout");
     }
     UsnReplayLoopOutcome::Replayed {
-        end_usn: start_usn.max(0) as u64,
+        end_usn: target_end_usn as u64,
         replayed_records,
     }
 }
@@ -3272,6 +3286,59 @@ mod tests {
             UsnReplayLoopOutcome::Stopped
         );
 
+        // A busy volume may return records appended after the captured upper fence.
+        // Leave them for the next replay, even when delivered in the same read.
+        let mut mixed = make_single_v2_chunk(420, 200, "before.txt");
+        mixed.extend_from_slice(&make_single_v2_chunk(420, 300, "later.txt")[8..]);
+        let mut seen = Vec::new();
+        let result = replay_usn_range_with(
+            100,
+            live,
+            777,
+            100,
+            future,
+            &stop,
+            |_| Some(mixed.clone()),
+            |record| {
+                seen.push(record.usn);
+                Ok(seen.len())
+            },
+        );
+        assert_eq!(seen, [200]);
+        assert_eq!(
+            result,
+            UsnReplayLoopOutcome::Replayed {
+                end_usn: 300,
+                replayed_records: 1
+            }
+        );
+
+        // Do not publish a cursor for a partially decoded or unsupported record stream.
+        let mut truncated = make_single_v2_chunk(300, 140, "ok.txt");
+        truncated.extend_from_slice(&[1, 2, 3]);
+        let mut unsupported = make_single_v2_chunk(300, 140, "unknown.txt");
+        unsupported[12..14].copy_from_slice(&4u16.to_le_bytes());
+        for invalid in [
+            truncated,
+            unsupported,
+            make_single_v2_chunk(300, 40, "too-old.txt"),
+            make_single_v2_chunk(300, 320, "past-cursor.txt"),
+        ] {
+            assert_eq!(
+                replay_usn_range_with(
+                    100,
+                    live,
+                    777,
+                    100,
+                    future,
+                    &stop,
+                    |_| Some(invalid.clone()),
+                    |_| Ok(1)
+                ),
+                UsnReplayLoopOutcome::Failed("corrupt_usn_buffer")
+            );
+        }
+
         // 9. Clean multi-chunk replay across [100, 300) succeeds with exact record count.
         let mut step = 0usize;
         let mut processed = 0usize;
@@ -3363,6 +3430,23 @@ mod tests {
             volumes: build_vols,
             untracked_completed: true,
         };
+        let mut saved = VolumeCheckpoint {
+            identity: id_c.clone(),
+            next_usn: 150,
+        };
+        let record = &building.volumes[&b'C'];
+        assert!(record.owns_checkpoint(&saved));
+        saved.next_usn = 140;
+        assert!(
+            !record.owns_checkpoint(&saved),
+            "cursor from a previous build"
+        );
+        saved.next_usn = 150;
+        saved.identity.journal_id += 1;
+        assert!(
+            !record.owns_checkpoint(&saved),
+            "cursor from another journal"
+        );
         save_building_state(&conn, &building).unwrap();
 
         // Even if a prior `scan` row existed, active `building` MUST keep index_is_complete == false.
@@ -3386,6 +3470,35 @@ mod tests {
             items: 1,
             ..crate::ScanStats::default()
         };
+        // Fail at the last operation in the real publication transaction. Neither
+        // the scan row nor the earlier checkpoint may be changed by this abort.
+        let mut previous = cps.clone();
+        previous.get_mut(&b'C').unwrap().next_usn = 150;
+        save_volume_checkpoints(&conn, &coverage.scope, &previous).unwrap();
+        conn.execute_batch("CREATE TEMP TRIGGER abort_publication BEFORE DELETE ON info
+            WHEN OLD.key='watch_win_initial_build_v1' BEGIN SELECT RAISE(ABORT,'interrupted'); END;").unwrap();
+        let error = crate::index::commit_scan_with_windows_checkpoints(
+            &mut conn, &coverage, &stats, 1, 1, false, &cps, None,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("interrupted"));
+        let reader = crate::open_read(&db).unwrap();
+        assert_eq!(
+            load_saved_checkpoints(&reader, &coverage.scope).unwrap(),
+            previous
+        );
+        assert!(load_building_state(&reader).unwrap().is_some());
+        assert_eq!(
+            reader
+                .query_row("SELECT value FROM info WHERE key='scan'", [], |r| r
+                    .get::<_, String>(0))
+                .unwrap(),
+            "{}"
+        );
+        drop(reader);
+        conn.execute_batch("DROP TRIGGER abort_publication")
+            .unwrap();
+
         crate::index::commit_scan_with_windows_checkpoints(
             &mut conn, &coverage, &stats, 1, 1, false, &cps, None,
         )

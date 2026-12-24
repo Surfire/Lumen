@@ -14,6 +14,7 @@
     messages: [],
     toolRuns: [],
     workspaceDir: "",
+    workspacePicked: false,
     activeSkill: null,
     skills: [],
     memoryContent: "",
@@ -652,8 +653,15 @@
   // Keep unsent drafts only in memory, scoped to their own conversation.
   function switchComposer(id, remember = true) {
     const previous = state.activeSessionId;
-    if (remember && previous && (dom.composerInput.value || state.attachedFiles.length)) {
-      sessionDrafts.set(previous, { text: dom.composerInput.value, files: state.attachedFiles });
+    const hasDraft =
+      dom.composerInput.value || state.attachedFiles.length || state.activeSkill || state.workspacePicked;
+    if (remember && previous && hasDraft) {
+      sessionDrafts.set(previous, {
+        prompt: dom.composerInput.value,
+        attachedFiles: state.attachedFiles,
+        workspaceDir: state.workspacePicked ? state.workspaceDir : null,
+        activeSkill: state.activeSkill,
+      });
     }
     const draft = sessionDrafts.get(id);
     sessionDrafts.delete(id);
@@ -661,12 +669,18 @@
     composingInput = null;
     dismissMentionPopover();
     state.activeSessionId = id;
-    dom.composerInput.value = draft ? draft.text : "";
-    state.attachedFiles = draft ? draft.files : [];
+    dom.composerInput.value = draft?.prompt || "";
+    state.attachedFiles = draft?.attachedFiles || [];
+    state.workspaceDir = draft?.workspaceDir || "";
+    state.workspacePicked = Boolean(state.workspaceDir);
+    state.activeSkill = draft?.activeSkill || null;
+    updateWorkspaceLabel();
+    updateSkillPill();
+    renderSkills();
     renderAttachmentStrip();
     state.lastFailedTurn = null;
     showError("");
-    showStatus("");
+    showStatus(draft?.status);
   }
 
   async function selectSession(id) {
@@ -682,8 +696,8 @@
     if (state.activeSessionId !== res.detail.session.id) switchComposer(res.detail.session.id);
     state.messages = res.detail.messages || [];
     state.toolRuns = res.detail.tool_runs || [];
-    if (res.detail.session.workspace_dir) {
-      state.workspaceDir = res.detail.session.workspace_dir;
+    if (!state.workspacePicked) {
+      state.workspaceDir = res.detail.session.workspace_dir || "";
       updateWorkspaceLabel();
     }
     renderSessions();
@@ -2242,10 +2256,6 @@
   function retryLastFailedTurn() {
     const failed = state.lastFailedTurn;
     if (!failed || isCurrentViewBusy()) return;
-    if (failed.workspaceDir) {
-      state.workspaceDir = failed.workspaceDir;
-      updateWorkspaceLabel();
-    }
     if (failed.sessionId && state.activeSessionId !== failed.sessionId) {
       switchComposer(failed.sessionId);
     }
@@ -2528,7 +2538,20 @@
           if (pending) {
             updateRunControls();
             renderSessions();
-            if (!isRunVisible(pending)) break;
+            if (!isRunVisible(pending)) {
+              if (pending.sessionId && ev.code === "attachment_unavailable") {
+                const draft = sessionDrafts.get(pending.sessionId);
+                if (!draft?.prompt && !draft?.attachedFiles.length) {
+                  sessionDrafts.set(pending.sessionId, {
+                    ...draft,
+                    prompt: pending.turnRequest.prompt,
+                    attachedFiles: pending.turnRequest.attachedFiles,
+                    status: ev.message,
+                  });
+                }
+              }
+              break;
+            }
           } else if (requestId != null || (runId && ev.session_id !== state.activeSessionId)) {
             break;
           }
@@ -2595,12 +2618,8 @@
         // contain an unrelated conversation, workspace and pending drop.
         const files = Array.isArray(msg.attached_files) ? msg.attached_files : [];
         const handoff = Boolean(msg.draft_prompt || files.length);
-        if (handoff) {
-          startNewSession();
-          state.activeSkill = null;
-          updateSkillPill();
-        }
-        if (handoff || (msg.workspace_dir && !state.workspaceDir)) {
+        if (handoff) startNewSession();
+        if (handoff || (!state.activeSessionId && msg.workspace_dir && !state.workspaceDir)) {
           state.workspaceDir = msg.workspace_dir || "";
           updateWorkspaceLabel();
         }
@@ -2717,6 +2736,7 @@
       case "picked_folder":
         if (msg.target === "agent_workspace" && msg.path) {
           state.workspaceDir = msg.path;
+          state.workspacePicked = true;
           updateWorkspaceLabel();
         }
         break;

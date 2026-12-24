@@ -260,7 +260,7 @@ function createFakeNode(tagName, id = "") {
   return node;
 }
 
-function createAgentHarness() {
+function createAgentHarness(skills = []) {
   const byId = new Map();
   const postedMessages = [];
   const webviewListeners = [];
@@ -375,7 +375,7 @@ function createAgentHarness() {
     } else if (req.op === "get_memory") {
       result = { content: "", max_bytes: 12288 };
     } else if (req.op === "list_skills") {
-      result = { skills: [] };
+      result = { skills };
     }
     queueMicrotask(() => {
       dispatchHost({
@@ -1578,6 +1578,7 @@ test("reordered native starts and retries use only the originating draft's files
   for (const id of ["A", "B"]) {
     upsertSession(id, id, [{ id: 1, role: "user", content: "Read " + id }]);
     if (id === "B") dom.btnNewSession.click();
+    agent.handleHostMessage({ type: "picked_folder", target: "agent_workspace", path: "C:\\" + id });
     dom.composerInput.value = "Read " + id;
     agent.attachFiles(["C:\\" + id + ".txt"]);
     dom.btnSend.click();
@@ -1594,11 +1595,14 @@ test("reordered native starts and retries use only the originating draft's files
     retryable: true, message: "server error",
   }, b.request_id);
   await flushMicrotasks();
+  agent.handleHostMessage({ type: "picked_folder", target: "agent_workspace", path: "C:\\Next" });
   dom.btnErrorRetry.click();
   const retry = postedMessages.filter((m) => m.type === "agent_start_run").at(-1);
   assert.notEqual(retry.request_id, b.request_id);
   assert.equal(retry.session_id, "B");
   assert.equal(retry.prompt, "Read B");
+  assert.equal(retry.workspace_dir, "C:\\B");
+  assert.equal(dom.btnWorkspace.title, "C:\\Next");
   assert.deepEqual(Array.from(retry.attached_files), ["C:\\B.txt"]);
 });
 
@@ -1619,4 +1623,75 @@ test("a pre-start error restores only the current request and ignores stale reje
   emitAgentEvent(failed, a.request_id);
   assert.equal(state.pendingStarts.length, 0);
   assert.equal(dom.composerInput.value, "B");
+});
+
+test("switching conversations isolates workspace and skill and restores draft choices", async () => {
+  const { agent, postedMessages, upsertSession, sessionStore, flushMicrotasks } =
+    createAgentHarness([{ slug: "review", title: "Review" }]);
+  const { dom } = agent;
+  agent.handleHostMessage({ type: "agent_init_state", locale: "en" });
+  await flushMicrotasks();
+  upsertSession("work", "Work");
+  upsertSession("home", "Home");
+  sessionStore.get("home").session.workspace_dir = null;
+  await agent.selectSession("work");
+  agent.handleHostMessage({ type: "picked_folder", target: "agent_workspace", path: "C:\\Reports" });
+  dom.skillsList.querySelector(".skill-item").click();
+  dom.composerInput.value = "Review work";
+  await agent.selectSession("home");
+  dom.composerInput.value = "Home question";
+  dom.btnSend.click();
+  const home = postedMessages.find((m) => m.type === "agent_start_run");
+  assert.equal(home.workspace_dir, null);
+  assert.equal(home.active_skill, null);
+  await agent.selectSession("work");
+  assert.equal(dom.activeSkillPill.hidden, false);
+  assert.equal(dom.btnWorkspace.title, "C:\\Reports");
+  await agent.selectSession("work");
+  dom.btnSend.click();
+  const work = postedMessages.filter((m) => m.type === "agent_start_run").at(-1);
+  assert.equal(work.prompt, "Review work");
+  assert.equal(work.workspace_dir, "C:\\Reports");
+  assert.equal(work.active_skill, "review");
+  dom.btnNewSession.click();
+  dom.composerInput.value = "Fresh";
+  dom.btnSend.click();
+  const fresh = postedMessages.filter((m) => m.type === "agent_start_run").at(-1);
+  assert.equal(fresh.workspace_dir, null);
+  assert.equal(fresh.active_skill, null);
+});
+
+test("a background attachment rejection restores its own draft without replacing newer edits", async () => {
+  for (const newer of [false, true]) {
+    const { agent, postedMessages, upsertSession, emitAgentEvent } = createAgentHarness();
+    const { dom, state } = agent;
+    upsertSession("work", "Work");
+    await agent.selectSession("work");
+    dom.composerInput.value = "Original";
+    agent.attachFiles(["C:\\old.txt"]);
+    dom.btnSend.click();
+    const request = postedMessages.find((m) => m.type === "agent_start_run");
+    if (newer) {
+      dom.composerInput.value = "Replacement";
+      agent.attachFiles(["C:\\new.txt"]);
+    }
+    dom.btnNewSession.click();
+    dom.composerInput.value = "Unrelated";
+    emitAgentEvent({
+      type: "error", run_id: "", session_id: "work", code: "attachment_unavailable", message: "Unavailable",
+    }, request.request_id);
+    assert.equal(dom.composerInput.value, "Unrelated");
+    assert.equal(dom.statusBanner.hidden, true);
+    await agent.selectSession("work");
+    assert.equal(dom.composerInput.value, newer ? "Replacement" : "Original");
+    assert.deepEqual(Array.from(state.attachedFiles), [newer ? "C:\\new.txt" : "C:\\old.txt"]);
+    if (!newer) {
+      assert.equal(dom.statusText.textContent, "Unavailable");
+      agent.removeAttachedFile("C:\\old.txt");
+    }
+    dom.btnSend.click();
+    const resent = postedMessages.filter((m) => m.type === "agent_start_run").at(-1);
+    assert.equal(resent.session_id, "work");
+    assert.deepEqual(Array.from(resent.attached_files), newer ? ["C:\\new.txt"] : []);
+  }
 });

@@ -1695,3 +1695,47 @@ test("a background attachment rejection restores its own draft without replacing
     assert.deepEqual(Array.from(resent.attached_files), newer ? ["C:\\new.txt"] : []);
   }
 });
+
+test("clicking New Session restores defaultWorkspaceDir from agent_init_state instead of wiping workspaceDir", async () => {
+  const { agent, postedMessages, upsertSession, sessionStore, flushMicrotasks } = createAgentHarness();
+  const { dom, state } = agent;
+
+  agent.handleHostMessage({
+    type: "agent_init_state",
+    locale: "en",
+    workspace_dir: "C:\\ScopedLauncher",
+  });
+  await flushMicrotasks();
+  assert.equal(state.defaultWorkspaceDir, "C:\\ScopedLauncher");
+  assert.equal(state.workspaceDir, "C:\\ScopedLauncher");
+  assert.equal(dom.btnWorkspace.title, "C:\\ScopedLauncher");
+
+  upsertSession("other", "Other");
+  sessionStore.get("other").session.workspace_dir = null;
+  await agent.selectSession("other");
+  assert.equal(state.workspaceDir, "");
+  agent.handleHostMessage({
+    type: "picked_folder",
+    target: "agent_workspace",
+    path: "C:\\CustomSessionFolder",
+  });
+  assert.equal(state.workspaceDir, "C:\\CustomSessionFolder");
+
+  // Clicking + New Session restores the Launcher's defaultWorkspaceDir rather than "".
+  dom.btnNewSession.click();
+  assert.equal(state.activeSessionId, null);
+  assert.equal(state.workspaceDir, "C:\\ScopedLauncher");
+  assert.equal(state.workspacePicked, false);
+  assert.equal(dom.btnWorkspace.title, "C:\\ScopedLauncher");
+
+  dom.composerInput.value = "Inspect default scoped workspace";
+  dom.btnSend.click();
+  const start = postedMessages.filter((m) => m.type === "agent_start_run").at(-1);
+  assert.equal(start.session_id, null);
+  assert.equal(start.workspace_dir, "C:\\ScopedLauncher");
+
+  // Returning to "other" still restores its custom draft workspace choice.
+  await agent.selectSession("other");
+  assert.equal(state.workspaceDir, "C:\\CustomSessionFolder");
+  assert.equal(dom.btnWorkspace.title, "C:\\CustomSessionFolder");
+});

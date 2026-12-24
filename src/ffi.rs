@@ -201,6 +201,7 @@ struct SemanticSearchRequest {
 enum SemanticMode {
     Semantic,
     Image,
+    Warm,
 }
 
 #[derive(Deserialize)]
@@ -905,11 +906,17 @@ pub unsafe extern "C" fn lumen_semantic_search_json(
         let q: SemanticSearchRequest = serde_json::from_str(unsafe { input(request_json)? })?;
         *id = Some(q.id);
         let handle = unsafe { handle.as_ref() }.context("null semantic handle")?;
-        let query = q.query.context("semantic search requires query")?;
         let mode = match q.mode.as_deref() {
             None | Some("semantic") => SemanticMode::Semantic,
             Some("image") => SemanticMode::Image,
+            Some("warm") => SemanticMode::Warm,
             Some(other) => bail!("unsupported semantic search mode: {other}"),
+        };
+        let query = match mode {
+            SemanticMode::Warm => q.query.unwrap_or_default(),
+            SemanticMode::Semantic | SemanticMode::Image => {
+                q.query.context("semantic search requires query")?
+            }
         };
         let limit = q.limit.unwrap_or(20);
         let check_access = q.check_access.unwrap_or(false);
@@ -923,22 +930,30 @@ pub unsafe extern "C" fn lumen_semantic_search_json(
         let session = session_guard
             .as_mut()
             .expect("semantic session initialized");
-        let search_result = match session {
-            OpenedSemantic::Image(img) => search_checked(limit, check_access, 20, |fetch| {
-                if check_access {
-                    img.session.search_candidates(&query, fetch)
-                } else {
-                    img.session.search(&query, fetch)
-                }
-            }),
-            OpenedSemantic::Gemma(gemma) => {
-                let maximum = match mode {
-                    SemanticMode::Image => 20,
-                    SemanticMode::Semantic => 100,
-                };
-                search_checked(limit, check_access, maximum, |fetch| match mode {
-                    SemanticMode::Image => gemma.search_images(&query, fetch),
-                    SemanticMode::Semantic => gemma.search(&query, fetch),
+        let search_result = match (session, mode) {
+            (OpenedSemantic::Image(img), SemanticMode::Warm) => {
+                img.session.warm().map(|()| Vec::new())
+            }
+            (OpenedSemantic::Gemma(gemma), SemanticMode::Warm) => {
+                gemma.warm_images().map(|()| Vec::new())
+            }
+            (OpenedSemantic::Image(img), SemanticMode::Semantic | SemanticMode::Image) => {
+                search_checked(limit, check_access, 20, |fetch| {
+                    if check_access {
+                        img.session.search_candidates(&query, fetch)
+                    } else {
+                        img.session.search(&query, fetch)
+                    }
+                })
+            }
+            (OpenedSemantic::Gemma(gemma), SemanticMode::Image) => {
+                search_checked(limit, check_access, 20, |fetch| {
+                    gemma.search_images(&query, fetch)
+                })
+            }
+            (OpenedSemantic::Gemma(gemma), SemanticMode::Semantic) => {
+                search_checked(limit, check_access, 100, |fetch| {
+                    gemma.search(&query, fetch)
                 })
             }
         };
@@ -2913,9 +2928,50 @@ mod tests {
                 .as_ptr(),
             ));
             assert_eq!(no_img, json!({"id": 22, "hits": []}));
+
+            // Non-warm modes still require `query`.
+            let missing_query_err = reply(lumen_semantic_search_json(
+                handle,
+                cjson(&json!({"id": 220, "mode": "image"})).as_ptr(),
+            ));
+            assert_eq!(missing_query_err["id"], json!(220));
+            assert!(missing_query_err["error"].is_string());
             lumen_semantic_close(handle);
 
-            // ImageSearchSession handle opens lazily and returns [] when DB has 0 image vectors.
+            // `mode: "warm"` on a cold Gemma/LocalOpenAi handle opens the session lazily with
+            // omitted or empty `query` and returns empty `hits: []`.
+            let warm_gemma_handle = lumen_semantic_open_json(
+                c_db.as_ptr(),
+                cjson(&json!({
+                    "gemma_home": fixture.0.join("absent-gemma"),
+                    "openai_url": cfg.url,
+                    "openai_model": "bge-m3"
+                }))
+                .as_ptr(),
+            );
+            assert!(!warm_gemma_handle.is_null());
+            assert!(
+                (*warm_gemma_handle).session.lock().unwrap().is_none(),
+                "handle must start unopened before warm"
+            );
+            let warm_omitted = reply(lumen_semantic_search_json(
+                warm_gemma_handle,
+                cjson(&json!({"id": 221, "mode": "warm"})).as_ptr(),
+            ));
+            assert_eq!(warm_omitted, json!({"id": 221, "hits": []}));
+            assert!(
+                (*warm_gemma_handle).session.lock().unwrap().is_some(),
+                "mode: warm must open the semantic session"
+            );
+            let warm_empty = reply(lumen_semantic_search_json(
+                warm_gemma_handle,
+                cjson(&json!({"id": 222, "query": "", "mode": "warm"})).as_ptr(),
+            ));
+            assert_eq!(warm_empty, json!({"id": 222, "hits": []}));
+            lumen_semantic_close(warm_gemma_handle);
+
+            // ImageSearchSession handle opens lazily and supports `mode: "warm"` (with omitted
+            // or empty query) as well as `mode: "image"`, returning [] when DB has 0 image vectors.
             let img_handle = lumen_semantic_open_json(
                 c_db.as_ptr(),
                 cjson(&json!({
@@ -2925,6 +2981,20 @@ mod tests {
                 .as_ptr(),
             );
             assert!(!img_handle.is_null());
+            let img_warm_omitted = reply(lumen_semantic_search_json(
+                img_handle,
+                cjson(&json!({"id": 223, "mode": "warm"})).as_ptr(),
+            ));
+            assert_eq!(img_warm_omitted, json!({"id": 223, "hits": []}));
+            assert!(
+                (*img_handle).session.lock().unwrap().is_some(),
+                "mode: warm must open the image session"
+            );
+            let img_warm_empty = reply(lumen_semantic_search_json(
+                img_handle,
+                cjson(&json!({"id": 224, "query": "", "mode": "warm"})).as_ptr(),
+            ));
+            assert_eq!(img_warm_empty, json!({"id": 224, "hits": []}));
             let img_empty = reply(lumen_semantic_search_json(
                 img_handle,
                 cjson(&json!({

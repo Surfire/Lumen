@@ -1479,47 +1479,73 @@ fn rebase_to_matching_root(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
 }
 
 #[cfg(any(windows, test))]
-fn check_mft_ancestors(
+fn apply_mft_ancestor_verdict(
+    verdict: &MftAncestorVerdict,
+    path: &Path,
+    stats: &mut ScanStats,
+    pending: &mut Vec<Pending>,
+) -> Option<bool> {
+    match verdict {
+        MftAncestorVerdict::Allowed => None,
+        MftAncestorVerdict::Excluded => {
+            stats.skipped += 1;
+            Some(false)
+        }
+        MftAncestorVerdict::Unreadable(retry) => {
+            stats.entries_unreadable += 1;
+            push_gap(pending, path.to_path_buf(), retry.clone());
+            Some(true)
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn lookup_mft_ancestor_cache(
+    dir: &Path,
+    local_cache: &mut HashMap<PathBuf, MftAncestorVerdict>,
+    shared_cache: &std::sync::RwLock<HashMap<PathBuf, MftAncestorVerdict>>,
+) -> Option<MftAncestorVerdict> {
+    if let Some(verdict) = local_cache.get(dir) {
+        return Some(verdict.clone());
+    }
+    let found = shared_cache.read().unwrap().get(dir).cloned()?;
+    if local_cache.len() >= WALK_CACHE_CAP * 4 {
+        local_cache.clear();
+    }
+    local_cache.insert(dir.to_path_buf(), found.clone());
+    Some(found)
+}
+
+#[cfg(any(windows, test))]
+fn record_mft_ancestor_verdict(
+    dir: PathBuf,
+    verdict: MftAncestorVerdict,
+    local_cache: &mut HashMap<PathBuf, MftAncestorVerdict>,
+    shared_cache: &std::sync::RwLock<HashMap<PathBuf, MftAncestorVerdict>>,
+) {
+    if local_cache.len() >= WALK_CACHE_CAP * 4 {
+        local_cache.clear();
+    }
+    local_cache.insert(dir.clone(), verdict.clone());
+    let mut shared = shared_cache.write().unwrap();
+    if shared.len() >= WALK_CACHE_CAP * 16 {
+        shared.clear();
+    }
+    shared.insert(dir, verdict);
+}
+
+#[cfg(any(windows, test))]
+fn check_mft_ancestors_cached(
     coverage: &Coverage,
     path: &Path,
-    cache: &mut HashMap<PathBuf, MftAncestorVerdict>,
+    local_cache: &mut HashMap<PathBuf, MftAncestorVerdict>,
+    shared_cache: &std::sync::RwLock<HashMap<PathBuf, MftAncestorVerdict>>,
     stats: &mut ScanStats,
     pending: &mut Vec<Pending>,
 ) -> Option<bool> {
     let parent = path.parent()?;
-    if let Some(cached) = cache.get(parent) {
-        return match cached {
-            MftAncestorVerdict::Allowed => None,
-            MftAncestorVerdict::Excluded => {
-                stats.skipped += 1;
-                Some(false)
-            }
-            MftAncestorVerdict::Unreadable(retry) => {
-                stats.entries_unreadable += 1;
-                push_gap(pending, path.to_path_buf(), retry.clone());
-                Some(true)
-            }
-        };
-    }
-
-    if cache.len() >= WALK_CACHE_CAP * 8 {
-        cache.clear();
-    }
-
-    if let Some(has_gap) = check_ancestors(coverage, path, false, stats, pending) {
-        let verdict = if has_gap {
-            let retry = if coverage.allows(parent) {
-                parent.to_path_buf()
-            } else {
-                path.to_path_buf()
-            };
-            MftAncestorVerdict::Unreadable(retry)
-        } else {
-            stats.skipped += 1;
-            MftAncestorVerdict::Excluded
-        };
-        cache.insert(parent.to_path_buf(), verdict);
-        return Some(has_gap);
+    if let Some(verdict) = lookup_mft_ancestor_cache(parent, local_cache, shared_cache) {
+        return apply_mft_ancestor_verdict(&verdict, path, stats, pending);
     }
 
     let deepest_root = coverage
@@ -1530,13 +1556,96 @@ fn check_mft_ancestors(
         .max_by_key(|root| root.as_os_str().len())
         .map(PathBuf::as_path);
 
-    let mut ancestors: Vec<&Path> = path.ancestors().skip(1).collect();
-    while let Some(anc) = ancestors.pop() {
+    let mut uncached: Vec<&Path> = Vec::new();
+    let mut hit_cached_allowed = false;
+    for anc in parent.ancestors() {
+        if let Some(verdict) = lookup_mft_ancestor_cache(anc, local_cache, shared_cache) {
+            match verdict {
+                MftAncestorVerdict::Allowed => {
+                    hit_cached_allowed = true;
+                    break;
+                }
+                other => {
+                    record_mft_ancestor_verdict(
+                        parent.to_path_buf(),
+                        other.clone(),
+                        local_cache,
+                        shared_cache,
+                    );
+                    return apply_mft_ancestor_verdict(&other, path, stats, pending);
+                }
+            }
+        }
+        uncached.push(anc);
+    }
+
+    if !hit_cached_allowed
+        && let Some(has_gap) = check_ancestors(coverage, path, false, stats, pending)
+    {
+        let verdict = if has_gap {
+            let retry = if coverage.allows(parent) {
+                parent.to_path_buf()
+            } else {
+                path.to_path_buf()
+            };
+            MftAncestorVerdict::Unreadable(retry)
+        } else {
+            MftAncestorVerdict::Excluded
+        };
+        record_mft_ancestor_verdict(parent.to_path_buf(), verdict, local_cache, shared_cache);
+        return Some(has_gap);
+    }
+
+    while let Some(anc) = uncached.pop() {
+        match fs::symlink_metadata(anc) {
+            Ok(meta)
+                if meta.is_dir()
+                    && !platform::is_disallowed_reparse_entry(anc, &meta)
+                    && platform::availability(anc, &meta) != "placeholder" => {}
+            Ok(_) => {
+                record_mft_ancestor_verdict(
+                    anc.to_path_buf(),
+                    MftAncestorVerdict::Excluded,
+                    local_cache,
+                    shared_cache,
+                );
+                stats.skipped += 1;
+                return Some(false);
+            }
+            Err(err) => {
+                if !confirmed_absent(&err) {
+                    let retry = if coverage.allows(anc) {
+                        anc.to_path_buf()
+                    } else {
+                        path.to_path_buf()
+                    };
+                    record_mft_ancestor_verdict(
+                        anc.to_path_buf(),
+                        MftAncestorVerdict::Unreadable(retry.clone()),
+                        local_cache,
+                        shared_cache,
+                    );
+                    stats.entries_unreadable += 1;
+                    push_gap(pending, path.to_path_buf(), retry);
+                    return Some(true);
+                }
+                record_mft_ancestor_verdict(
+                    anc.to_path_buf(),
+                    MftAncestorVerdict::Excluded,
+                    local_cache,
+                    shared_cache,
+                );
+                stats.skipped += 1;
+                return Some(false);
+            }
+        }
+
         if let Some(root) = deepest_root
             && anc.starts_with(root)
         {
             if anc != root
-                && (opaque_package(anc)
+                && (crate::filter_policy::is_cachedir_tag_dir(anc)
+                    || opaque_package(anc)
                     || crate::is_python_venv_dir(anc)
                     || coverage
                         .scope
@@ -1544,12 +1653,17 @@ fn check_mft_ancestors(
                         .excludes(anc, true, &coverage.scope.roots)
                     || !coverage.allows(anc))
             {
-                cache.insert(parent.to_path_buf(), MftAncestorVerdict::Excluded);
+                record_mft_ancestor_verdict(
+                    anc.to_path_buf(),
+                    MftAncestorVerdict::Excluded,
+                    local_cache,
+                    shared_cache,
+                );
                 stats.skipped += 1;
                 return Some(false);
             }
-            // Enforce directory list-access ACLs on every ancestor directory inside the
-            // root so MFT enumeration never leaks entries hidden behind a deny-list ACL.
+            // Enforce directory list-access ACLs on every uncached ancestor directory inside
+            // the root so MFT enumeration never leaks entries hidden behind a deny-list ACL.
             if let Err(err) = platform::check_directory_list_access(anc) {
                 if !confirmed_absent(&err) {
                     let retry = if coverage.allows(anc) {
@@ -1557,24 +1671,142 @@ fn check_mft_ancestors(
                     } else {
                         path.to_path_buf()
                     };
+                    record_mft_ancestor_verdict(
+                        anc.to_path_buf(),
+                        MftAncestorVerdict::Unreadable(retry.clone()),
+                        local_cache,
+                        shared_cache,
+                    );
                     stats.entries_unreadable += 1;
-                    push_gap(pending, path.to_path_buf(), retry.clone());
-                    cache.insert(parent.to_path_buf(), MftAncestorVerdict::Unreadable(retry));
+                    push_gap(pending, path.to_path_buf(), retry);
                     return Some(true);
                 }
-                cache.insert(parent.to_path_buf(), MftAncestorVerdict::Excluded);
+                record_mft_ancestor_verdict(
+                    anc.to_path_buf(),
+                    MftAncestorVerdict::Excluded,
+                    local_cache,
+                    shared_cache,
+                );
                 stats.skipped += 1;
                 return Some(false);
             }
         }
+
+        record_mft_ancestor_verdict(
+            anc.to_path_buf(),
+            MftAncestorVerdict::Allowed,
+            local_cache,
+            shared_cache,
+        );
     }
 
-    cache.insert(parent.to_path_buf(), MftAncestorVerdict::Allowed);
     None
 }
 
-/// Streams MFT candidates for one volume through the shared core `Walk` pipeline
-/// (`Coverage`, `check_ancestors`, `visit_entry`, `WORKER_BATCH`/`WRITE_BATCH`/`Walk::flush`).
+#[cfg(any(windows, test))]
+const MFT_WORKER_CHUNK_SIZE: usize = 32;
+
+#[cfg(any(windows, test))]
+enum MftWorkTask {
+    RootChild {
+        root_target: Arc<Path>,
+        task: StackTask,
+    },
+    Candidate {
+        path: PathBuf,
+        is_directory: bool,
+    },
+}
+
+#[cfg(any(windows, test))]
+struct MftQueueState {
+    chunks: VecDeque<Vec<MftWorkTask>>,
+    producer_done: bool,
+    aborted: bool,
+}
+
+#[cfg(any(windows, test))]
+struct MftTaskQueue {
+    state: Mutex<MftQueueState>,
+    not_empty: Condvar,
+    not_full: Condvar,
+    max_chunks: usize,
+}
+
+#[cfg(any(windows, test))]
+impl MftTaskQueue {
+    fn new(initial_chunks: VecDeque<Vec<MftWorkTask>>, max_chunks: usize) -> Self {
+        Self {
+            state: Mutex::new(MftQueueState {
+                chunks: initial_chunks,
+                producer_done: false,
+                aborted: false,
+            }),
+            not_empty: Condvar::new(),
+            not_full: Condvar::new(),
+            max_chunks: max_chunks.max(4),
+        }
+    }
+
+    fn push_chunk(&self, chunk: Vec<MftWorkTask>, cancel: &AtomicBool) -> bool {
+        if chunk.is_empty() {
+            return true;
+        }
+        let mut q = self.state.lock().unwrap();
+        while q.chunks.len() >= self.max_chunks && !q.aborted && !cancel.load(Ordering::Acquire) {
+            let (next_q, _) = self
+                .not_full
+                .wait_timeout(q, Duration::from_millis(50))
+                .unwrap();
+            q = next_q;
+        }
+        if q.aborted || cancel.load(Ordering::Acquire) {
+            return false;
+        }
+        q.chunks.push_back(chunk);
+        self.not_empty.notify_one();
+        true
+    }
+
+    fn pop_chunk(&self, cancel: &AtomicBool) -> Option<Vec<MftWorkTask>> {
+        let mut q = self.state.lock().unwrap();
+        loop {
+            if q.aborted || cancel.load(Ordering::Acquire) {
+                return None;
+            }
+            if let Some(chunk) = q.chunks.pop_front() {
+                self.not_full.notify_one();
+                return Some(chunk);
+            }
+            if q.producer_done {
+                return None;
+            }
+            let (next_q, _) = self
+                .not_empty
+                .wait_timeout(q, Duration::from_millis(50))
+                .unwrap();
+            q = next_q;
+        }
+    }
+
+    fn finish_producer(&self) {
+        let mut q = self.state.lock().unwrap();
+        q.producer_done = true;
+        self.not_empty.notify_all();
+    }
+
+    fn abort(&self) {
+        let mut q = self.state.lock().unwrap();
+        q.aborted = true;
+        q.chunks.clear();
+        self.not_empty.notify_all();
+        self.not_full.notify_all();
+    }
+}
+
+/// Streams MFT candidates for one volume through a multi-threaded worker pool and the shared
+/// core `Walk` SQLite writer (`Coverage`, memoized ancestor verification, `visit_entry`,
+/// `WORKER_BATCH`/`WRITE_BATCH`/`Walk::flush`).
 /// Does NOT write `info.scan` or clear `building`; caller commits atomically after USN handoff.
 #[cfg(any(windows, test))]
 #[allow(clippy::too_many_arguments)]
@@ -1608,6 +1840,27 @@ pub(crate) fn reconcile_mft_roots_tracked(
         [],
         |row| row.get(0),
     )?;
+    let legacy_doc_stamps = if coverage.scope.documents && coverage.scope.content_roots.is_none() {
+        let mut stmt = tx.prepare(
+            "SELECT i.path, ds.stamp FROM item i JOIN document_state ds ON i.id=ds.id
+             WHERE i.path=?1 OR (i.path>=?2 AND path<?3)",
+        )?;
+        let mut map = HashMap::new();
+        for root in target_roots {
+            let Some(root_str) = root.to_str() else {
+                continue;
+            };
+            for (lo, hi) in crate::child_prefix_bounds(root_str) {
+                let mut rows = stmt.query(params![root_str, &lo, &hi])?;
+                while let Some(row) = rows.next()? {
+                    map.insert(row.get::<_, String>(0)?, row.get::<_, String>(1)?);
+                }
+            }
+        }
+        Some(map)
+    } else {
+        None
+    };
     // Reuse the incremental walk's SQLite observed IDs. Keeping all existing
     // path strings in RAM here would overlap the entire provider FRN graph.
     let table_empty: bool =
@@ -1616,68 +1869,452 @@ pub(crate) fn reconcile_mft_roots_tracked(
 
     let mut walk = Walk::new(conn, coverage);
     walk.cold = !coverage.scope.documents && table_empty;
+    if walk.cold {
+        walk.has_image_embeddings = false;
+    }
     walk.need_retire = coverage.scope.documents || has_docs_or_jobs;
     walk.progress = progress;
 
-    // The MFT graph drives traversal. Root FRNs (including a volume root)
-    // need not be emitted, so visit each configured root explicitly.
+    // The MFT graph drives subdirectory traversal. Root FRNs (including a volume
+    // root) need not be emitted, so verify each configured root once upfront to
+    // seed `shared_ancestor_cache` and enqueue its immediate leaf entries for
+    // parallel worker inspection.
     let local_cancel = AtomicBool::new(false);
     let cancel_flag = stop.map_or(&local_cancel, crate::WatchStop::atomic_flag);
-    let mut visited_roots = HashSet::with_capacity(target_roots.len());
+    let mut visited_roots: HashSet<PathBuf> = HashSet::with_capacity(target_roots.len());
+    let mut initial_ancestors: HashMap<PathBuf, MftAncestorVerdict> =
+        HashMap::with_capacity(target_roots.len() * 4);
+    let mut initial_chunks: VecDeque<Vec<MftWorkTask>> = VecDeque::new();
+    let mut root_chunk: Vec<MftWorkTask> = Vec::with_capacity(MFT_WORKER_CHUNK_SIZE);
+
     for root in target_roots {
         if cancel_flag.load(Ordering::Acquire) {
             return Ok(MftVolumeIngestOutcome::Cancelled);
         }
-        if !visited_roots.insert(root) || !coverage.allows(root) {
+        if !visited_roots.insert(root.clone()) || !coverage.allows(root) {
             continue;
         }
         if let Some(has_gap) =
             check_ancestors(coverage, root, true, &mut walk.stats, &mut walk.pending)
         {
+            let verdict = if has_gap {
+                MftAncestorVerdict::Unreadable(root.clone())
+            } else {
+                MftAncestorVerdict::Excluded
+            };
+            initial_ancestors.insert(root.clone(), verdict);
             if has_gap && walk.pending.len() >= WRITE_BATCH {
                 walk.flush()?;
             }
             continue;
         }
-        walk.visit_mft_candidate(root.clone(), true, true, cancel_flag)?;
+        let prev_bulk = walk.stats.bulk_directories;
+        let prev_fallback = walk.stats.fallback_directories;
+        let outcome = walk.visit_one(root, (root.clone(), true, true, None), true)?;
+        let verdict = if !outcome.pushed_gap
+            && (walk.stats.bulk_directories > prev_bulk
+                || walk.stats.fallback_directories > prev_fallback)
+        {
+            MftAncestorVerdict::Allowed
+        } else if outcome.pushed_gap {
+            MftAncestorVerdict::Unreadable(root.clone())
+        } else {
+            MftAncestorVerdict::Excluded
+        };
+        initial_ancestors.insert(root.clone(), verdict);
+
+        let root_arc: Arc<Path> = Arc::from(root.as_path());
+        for task in outcome.files.into_iter().chain(outcome.dirs) {
+            if task.3.as_ref().is_some_and(|info| info.directory) {
+                continue;
+            }
+            root_chunk.push(MftWorkTask::RootChild {
+                root_target: Arc::clone(&root_arc),
+                task,
+            });
+            if root_chunk.len() >= MFT_WORKER_CHUNK_SIZE {
+                initial_chunks.push_back(std::mem::replace(
+                    &mut root_chunk,
+                    Vec::with_capacity(MFT_WORKER_CHUNK_SIZE),
+                ));
+            }
+        }
+    }
+    if !root_chunk.is_empty() {
+        initial_chunks.push_back(root_chunk);
     }
 
-    let mut ancestor_cache: HashMap<PathBuf, MftAncestorVerdict> = HashMap::new();
-    let enum_res = provider.enumerate_volume_batches(&req, cancel_flag, &mut |batch| {
-        for candidate in batch {
-            if cancel_flag.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            let Some(effective) = rebase_to_matching_root(&candidate.path, target_roots) else {
-                continue;
-            };
-            if visited_roots.contains(&effective) {
-                continue;
-            }
-            if !coverage.allows(&effective) {
-                walk.stats.skipped += 1;
-                continue;
-            }
-            if let Some(has_gap) = check_mft_ancestors(
-                coverage,
-                &effective,
-                &mut ancestor_cache,
-                &mut walk.stats,
-                &mut walk.pending,
-            ) {
-                if has_gap && walk.pending.len() >= WRITE_BATCH {
-                    walk.flush()?;
-                }
-                continue;
-            }
-            walk.visit_mft_candidate(effective, false, candidate.is_directory, cancel_flag)?;
-        }
-        Ok(())
-    })?;
+    let workers = walk_workers(true);
+    let task_queue = MftTaskQueue::new(initial_chunks, workers * 8);
+    let shared_ancestor_cache = std::sync::RwLock::new(initial_ancestors);
+    #[cfg(any(unix, windows))]
+    let seen_directories = Mutex::new(std::mem::take(&mut walk.seen_directories));
+    let shared_entries = AtomicU64::new(walk.entries);
+    let (msg_tx, msg_rx) = mpsc::sync_channel::<WorkerMsg>(workers * 4);
+    let enum_outcome: Mutex<Option<Result<MftEnumOutcome>>> = Mutex::new(None);
+    let mut writer_error: Option<anyhow::Error> = None;
+    let doc_stamps_ref = legacy_doc_stamps.as_ref();
 
+    std::thread::scope(|scope| {
+        // Producer thread: streams MFT batches into bounded multi-worker chunks.
+        {
+            let task_queue = &task_queue;
+            let visited_roots = &visited_roots;
+            let enum_outcome = &enum_outcome;
+            let req_ref = &req;
+            scope.spawn(move || {
+                platform::set_background_thread_priority();
+                let mut staging = Vec::with_capacity(MFT_WORKER_CHUNK_SIZE);
+                let res = provider.enumerate_volume_batches(req_ref, cancel_flag, &mut |batch| {
+                    for candidate in batch {
+                        if cancel_flag.load(Ordering::Acquire) {
+                            return Ok(());
+                        }
+                        let Some(effective) =
+                            rebase_to_matching_root(&candidate.path, target_roots)
+                        else {
+                            continue;
+                        };
+                        if visited_roots.contains(&effective) {
+                            continue;
+                        }
+                        staging.push(MftWorkTask::Candidate {
+                            path: effective,
+                            is_directory: candidate.is_directory,
+                        });
+                        if staging.len() >= MFT_WORKER_CHUNK_SIZE {
+                            let to_push = std::mem::replace(
+                                &mut staging,
+                                Vec::with_capacity(MFT_WORKER_CHUNK_SIZE),
+                            );
+                            if !task_queue.push_chunk(to_push, cancel_flag) {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    Ok(())
+                });
+                match &res {
+                    Ok(MftEnumOutcome::Completed(_)) => {
+                        if !staging.is_empty() {
+                            let _ = task_queue.push_chunk(staging, cancel_flag);
+                        }
+                        task_queue.finish_producer();
+                    }
+                    _ => {
+                        task_queue.abort();
+                    }
+                }
+                *enum_outcome.lock().unwrap() = Some(res);
+            });
+        }
+
+        // Parallel directory-listing & leaf-inspection worker pool.
+        for _ in 0..workers {
+            let task_queue = &task_queue;
+            let shared_ancestor_cache = &shared_ancestor_cache;
+            #[cfg(any(unix, windows))]
+            let seen_directories = &seen_directories;
+            let shared_entries = &shared_entries;
+            let coverage = walk.coverage;
+            let progress = walk.progress;
+            let msg_tx = msg_tx.clone();
+            scope.spawn(move || {
+                platform::set_background_thread_priority();
+                #[cfg(target_os = "macos")]
+                let _io = match platform::NoMaterialization::enter() {
+                    Ok(guard) => guard,
+                    Err(err) => {
+                        task_queue.abort();
+                        let _ = msg_tx.send(WorkerMsg::Failed(err));
+                        return;
+                    }
+                };
+                let mut stats = ScanStats::default();
+                let mut readable_roots = 0usize;
+                let mut scratch = Vec::new();
+                let mut local_batch = Vec::with_capacity(WORKER_BATCH);
+                let mut local_ancestor_cache: HashMap<PathBuf, MftAncestorVerdict> = HashMap::new();
+                let mut lazy_conn = None;
+                let mut doc_env = DocumentReadEnv::Parallel {
+                    database: &coverage.database,
+                    doc_stamps: doc_stamps_ref,
+                    lazy_conn: &mut lazy_conn,
+                };
+                #[cfg(any(unix, windows))]
+                let mut deduper = DirDeduper::Shared(seen_directories);
+                #[cfg(not(any(unix, windows)))]
+                let mut deduper = DirDeduper(std::marker::PhantomData);
+
+                let bump_progress = |shared_entries: &AtomicU64| {
+                    let count = shared_entries.fetch_add(1, Ordering::Relaxed);
+                    if let Some(progress) = progress
+                        && (count <= 16 || count.is_multiple_of(64))
+                    {
+                        progress.entries(count);
+                    }
+                };
+
+                while let Some(chunk) = task_queue.pop_chunk(cancel_flag) {
+                    for work in chunk {
+                        if cancel_flag.load(Ordering::Acquire) {
+                            task_queue.abort();
+                            return;
+                        }
+                        match work {
+                            MftWorkTask::RootChild { root_target, task } => {
+                                bump_progress(shared_entries);
+                                let outcome = match visit_entry(
+                                    coverage,
+                                    &root_target,
+                                    task.0,
+                                    task.1,
+                                    task.2,
+                                    false,
+                                    task.3,
+                                    &mut doc_env,
+                                    &mut deduper,
+                                    &mut scratch,
+                                    &mut stats,
+                                    &mut readable_roots,
+                                    &mut local_batch,
+                                ) {
+                                    Ok(out) => out,
+                                    Err(err) => {
+                                        task_queue.abort();
+                                        let _ = msg_tx.send(WorkerMsg::Failed(err));
+                                        return;
+                                    }
+                                };
+                                if (outcome.flush_document || local_batch.len() >= WORKER_BATCH)
+                                    && msg_tx
+                                        .send(WorkerMsg::Batch(std::mem::replace(
+                                            &mut local_batch,
+                                            Vec::with_capacity(WORKER_BATCH),
+                                        )))
+                                        .is_err()
+                                {
+                                    task_queue.abort();
+                                    return;
+                                }
+                            }
+                            MftWorkTask::Candidate {
+                                path: effective,
+                                is_directory,
+                            } => {
+                                if !coverage.allows(&effective) {
+                                    stats.skipped += 1;
+                                    continue;
+                                }
+                                if let Some(has_gap) = check_mft_ancestors_cached(
+                                    coverage,
+                                    &effective,
+                                    &mut local_ancestor_cache,
+                                    shared_ancestor_cache,
+                                    &mut stats,
+                                    &mut local_batch,
+                                ) {
+                                    if has_gap
+                                        && local_batch.len() >= WORKER_BATCH
+                                        && msg_tx
+                                            .send(WorkerMsg::Batch(std::mem::replace(
+                                                &mut local_batch,
+                                                Vec::with_capacity(WORKER_BATCH),
+                                            )))
+                                            .is_err()
+                                    {
+                                        task_queue.abort();
+                                        return;
+                                    }
+                                    continue;
+                                }
+                                bump_progress(shared_entries);
+                                let prev_bulk = stats.bulk_directories;
+                                let prev_fallback = stats.fallback_directories;
+                                let outcome = match visit_entry(
+                                    coverage,
+                                    Path::new(""),
+                                    effective.clone(),
+                                    false,
+                                    is_directory,
+                                    is_directory,
+                                    None,
+                                    &mut doc_env,
+                                    &mut deduper,
+                                    &mut scratch,
+                                    &mut stats,
+                                    &mut readable_roots,
+                                    &mut local_batch,
+                                ) {
+                                    Ok(out) => out,
+                                    Err(err) => {
+                                        task_queue.abort();
+                                        let _ = msg_tx.send(WorkerMsg::Failed(err));
+                                        return;
+                                    }
+                                };
+                                if is_directory {
+                                    if !outcome.pushed_gap
+                                        && (stats.bulk_directories > prev_bulk
+                                            || stats.fallback_directories > prev_fallback)
+                                    {
+                                        record_mft_ancestor_verdict(
+                                            effective,
+                                            MftAncestorVerdict::Allowed,
+                                            &mut local_ancestor_cache,
+                                            shared_ancestor_cache,
+                                        );
+                                    } else if outcome.pushed_gap {
+                                        record_mft_ancestor_verdict(
+                                            effective.clone(),
+                                            MftAncestorVerdict::Unreadable(effective),
+                                            &mut local_ancestor_cache,
+                                            shared_ancestor_cache,
+                                        );
+                                    }
+                                }
+                                if (outcome.flush_document || local_batch.len() >= WORKER_BATCH)
+                                    && msg_tx
+                                        .send(WorkerMsg::Batch(std::mem::replace(
+                                            &mut local_batch,
+                                            Vec::with_capacity(WORKER_BATCH),
+                                        )))
+                                        .is_err()
+                                {
+                                    task_queue.abort();
+                                    return;
+                                }
+                                for leaf_task in outcome.files.into_iter().chain(outcome.dirs) {
+                                    if cancel_flag.load(Ordering::Acquire) {
+                                        task_queue.abort();
+                                        return;
+                                    }
+                                    // The MFT graph supplies subdirectories directly; inspect
+                                    // only immediate leaf entries (plus uncached fallback entries).
+                                    if leaf_task.3.as_ref().is_some_and(|info| info.directory) {
+                                        continue;
+                                    }
+                                    bump_progress(shared_entries);
+                                    let leaf_outcome = match visit_entry(
+                                        coverage,
+                                        Path::new(""),
+                                        leaf_task.0,
+                                        leaf_task.1,
+                                        leaf_task.2,
+                                        false,
+                                        leaf_task.3,
+                                        &mut doc_env,
+                                        &mut deduper,
+                                        &mut scratch,
+                                        &mut stats,
+                                        &mut readable_roots,
+                                        &mut local_batch,
+                                    ) {
+                                        Ok(out) => out,
+                                        Err(err) => {
+                                            task_queue.abort();
+                                            let _ = msg_tx.send(WorkerMsg::Failed(err));
+                                            return;
+                                        }
+                                    };
+                                    if (leaf_outcome.flush_document
+                                        || local_batch.len() >= WORKER_BATCH)
+                                        && msg_tx
+                                            .send(WorkerMsg::Batch(std::mem::replace(
+                                                &mut local_batch,
+                                                Vec::with_capacity(WORKER_BATCH),
+                                            )))
+                                            .is_err()
+                                    {
+                                        task_queue.abort();
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !local_batch.is_empty() && msg_tx.send(WorkerMsg::Batch(local_batch)).is_err() {
+                    task_queue.abort();
+                    return;
+                }
+                let _ = msg_tx.send(WorkerMsg::Done {
+                    stats,
+                    readable_roots,
+                });
+            });
+        }
+        drop(msg_tx);
+
+        for msg in msg_rx {
+            if cancel_flag.load(Ordering::Acquire) {
+                task_queue.abort();
+                break;
+            }
+            match msg {
+                WorkerMsg::Batch(items) => {
+                    for item in items {
+                        let flush_doc = matches!(
+                            item,
+                            Pending::Item {
+                                legacy: Some(_),
+                                ..
+                            }
+                        );
+                        walk.pending.push(item);
+                        if (flush_doc || walk.pending.len() >= WRITE_BATCH)
+                            && let Err(err) = walk.flush()
+                        {
+                            task_queue.abort();
+                            writer_error = Some(err);
+                            break;
+                        }
+                    }
+                    if writer_error.is_some() {
+                        break;
+                    }
+                }
+                WorkerMsg::Done {
+                    stats,
+                    readable_roots,
+                } => {
+                    walk.stats.skipped += stats.skipped;
+                    walk.stats.entries_unreadable += stats.entries_unreadable;
+                    walk.stats.bulk_directories += stats.bulk_directories;
+                    walk.stats.fallback_directories += stats.fallback_directories;
+                    walk.stats.provider_metadata_only += stats.provider_metadata_only;
+                    walk.stats.placeholders += stats.placeholders;
+                    walk.stats.documents_not_read += stats.documents_not_read;
+                    walk.readable_roots += readable_roots;
+                }
+                WorkerMsg::Failed(err) => {
+                    task_queue.abort();
+                    if writer_error.is_none() {
+                        writer_error = Some(err);
+                    }
+                    break;
+                }
+            }
+        }
+    });
+
+    walk.entries = shared_entries.load(Ordering::Relaxed);
+    #[cfg(any(unix, windows))]
+    {
+        walk.seen_directories = seen_directories.into_inner().unwrap();
+    }
+
+    if let Some(err) = writer_error {
+        return Err(err);
+    }
     if cancel_flag.load(Ordering::Acquire) {
         return Ok(MftVolumeIngestOutcome::Cancelled);
     }
+
+    let enum_res = enum_outcome
+        .into_inner()
+        .unwrap()
+        .expect("MFT producer thread always records outcome")?;
 
     let summary = match enum_res {
         MftEnumOutcome::Completed(summary) => summary,
@@ -2035,6 +2672,7 @@ struct Walk<'a> {
     stats: ScanStats,
     cold: bool,
     need_retire: bool,
+    has_image_embeddings: bool,
     entries: u64,
     progress: Option<&'a ScanProgressReporter>,
     readable_roots: usize,
@@ -3062,6 +3700,22 @@ fn walk_reconcile_parallel(
     Ok(())
 }
 
+fn table_has_image_embeddings(conn: &Connection) -> Result<bool> {
+    let has_table: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='image_embedding')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_table {
+        return Ok(false);
+    }
+    Ok(
+        conn.query_row("SELECT EXISTS(SELECT 1 FROM image_embedding)", [], |row| {
+            row.get(0)
+        })?,
+    )
+}
+
 impl<'a> Walk<'a> {
     fn new(conn: &'a Connection, coverage: &'a Coverage) -> Self {
         Self {
@@ -3072,6 +3726,7 @@ impl<'a> Walk<'a> {
             stats: ScanStats::default(),
             cold: false,
             need_retire: true,
+            has_image_embeddings: table_has_image_embeddings(conn).unwrap_or(false),
             entries: 0,
             progress: None,
             readable_roots: 0,
@@ -3114,38 +3769,6 @@ impl<'a> Walk<'a> {
             stack.extend(outcome.files);
         }
         Ok(subtree)
-    }
-
-    #[cfg(any(windows, test))]
-    fn visit_mft_candidate(
-        &mut self,
-        path: PathBuf,
-        is_root: bool,
-        list_files: bool,
-        cancel: &AtomicBool,
-    ) -> Result<()> {
-        // One FRN can have no *reported* name within coverage. The verified
-        // parent listing is authoritative for all leaf names, sizes and times.
-        // Never open an out-of-scope representative to find its other links.
-        let target = if is_root {
-            path.clone()
-        } else {
-            PathBuf::new()
-        };
-        let outcome = self.visit_one(&target, (path, is_root, list_files, None), list_files)?;
-        for task in outcome.files.into_iter().chain(outcome.dirs) {
-            if cancel.load(Ordering::Acquire) {
-                break;
-            }
-            // The MFT graph supplies subdirectories, even when their children
-            // appeared first. A fallback listing or reparse entry can lack
-            // cached attributes; retain leaves for the usual full inspection.
-            if task.3.as_ref().is_some_and(|info| info.directory) {
-                continue;
-            }
-            self.visit_one(&target, task, false)?;
-        }
-        Ok(())
     }
 
     fn visit_one(
@@ -3477,7 +4100,9 @@ impl<'a> Walk<'a> {
                                 let _ = delete_size_stmt.execute([id])?;
                             }
                             if first {
-                                if let Some(observation) = image {
+                                if self.has_image_embeddings
+                                    && let Some(observation) = image
+                                {
                                     self.changed |=
                                         crate::image_search::observe(&tx, id, observation)?;
                                 }
@@ -5829,5 +6454,163 @@ mod tests {
         if locked_secret {
             assert!(std_outcome.unreadable_paths.contains(&secret_dir));
         }
+    }
+
+    #[test]
+    fn parallel_mft_directory_batches_reconcile_multi_chunk_tree_and_preserve_hardlinks() {
+        let dir = Fixture::new("mft-parallel-dirs");
+        let root = dir.0.join("corpus");
+        fs::create_dir_all(&root).unwrap();
+        let outside = dir.0.join("outside-origin.txt");
+        fs::write(&outside, "hardlink-from-outside").unwrap();
+
+        let mut dir_candidates = Vec::new();
+        // Create > MFT_WORKER_CHUNK_SIZE * 3 directories (out-of-order children before parents
+        // included) so multiple worker threads concurrently list directory batches.
+        for i in 0..110usize {
+            let group = root.join(format!("group-{:03}", i / 10));
+            let leaf_dir = group.join(format!("sub-{i:03}"));
+            fs::create_dir_all(&leaf_dir).unwrap();
+            fs::write(leaf_dir.join(format!("doc-{i}.txt")), format!("body-{i}")).unwrap();
+            if i == 73 {
+                fs::hard_link(&outside, leaf_dir.join("linked-alias.txt")).unwrap();
+            }
+            // Push child directory BEFORE parent group on odd indices to exercise
+            // concurrent out-of-order ancestor memoization.
+            if i % 2 == 1 {
+                dir_candidates.push(MftCandidateEntry {
+                    path: leaf_dir,
+                    file_attributes: 0x10,
+                    is_directory: true,
+                    is_cloud_placeholder: false,
+                    is_reparse_point: false,
+                });
+                if i % 10 == 1 {
+                    dir_candidates.push(MftCandidateEntry {
+                        path: group,
+                        file_attributes: 0x10,
+                        is_directory: true,
+                        is_cloud_placeholder: false,
+                        is_reparse_point: false,
+                    });
+                }
+            } else {
+                if i % 10 == 0 {
+                    dir_candidates.push(MftCandidateEntry {
+                        path: group,
+                        file_attributes: 0x10,
+                        is_directory: true,
+                        is_cloud_placeholder: false,
+                        is_reparse_point: false,
+                    });
+                }
+                dir_candidates.push(MftCandidateEntry {
+                    path: leaf_dir,
+                    file_attributes: 0x10,
+                    is_directory: true,
+                    is_cloud_placeholder: false,
+                    is_reparse_point: false,
+                });
+            }
+        }
+
+        let db = dir.0.join("mft-parallel.sqlite");
+        let scope = Scope {
+            roots: vec![root.clone()],
+            ..Scope::default()
+        };
+        let coverage = Coverage::new(db.clone(), &scope).unwrap();
+        let (mut conn, _lease) = open_write(&db, true).unwrap();
+        restrict_scope(&mut conn, &coverage).unwrap();
+
+        let outcome = reconcile_mft_roots_tracked(
+            &mut conn,
+            &coverage,
+            std::slice::from_ref(&root),
+            b'C',
+            &MockProvider {
+                candidates: dir_candidates,
+                deny_probe: false,
+            },
+            Some(9),
+            Some(42),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(outcome, MftVolumeIngestOutcome::Completed { .. }));
+
+        let mft_paths = paths(&conn);
+        let alias = root
+            .join("group-007")
+            .join("sub-073")
+            .join("linked-alias.txt");
+        assert!(mft_paths.contains(&alias.to_string_lossy().into_owned()));
+
+        // Compare against standard parallel walk: exact same indexed path set!
+        let std_db = dir.0.join("std-parallel.sqlite");
+        let std_cov = Coverage::new(std_db.clone(), &scope).unwrap();
+        let (mut std_conn, _std_lease) = open_write(&std_db, true).unwrap();
+        restrict_scope(&mut std_conn, &std_cov).unwrap();
+        reconcile_roots_tracked(&mut std_conn, &std_cov, std::slice::from_ref(&root), None)
+            .unwrap();
+        assert_eq!(mft_paths, paths(&std_conn));
+    }
+
+    #[test]
+    fn walk_flush_skips_image_observe_when_image_embedding_is_empty_and_invalidates_when_present() {
+        let dir = Fixture::new("walk-image-observe-gate");
+        let root = dir.0.join("photos");
+        fs::create_dir_all(&root).unwrap();
+        let img = root.join("sample.png");
+        fs::write(&img, b"fake-png-v1").unwrap();
+
+        let db = dir.0.join("img-gate.sqlite");
+        let mut scope = Scope {
+            roots: vec![root.clone()],
+            documents: true,
+            content_roots: Some(vec![root.clone()]),
+            ..Scope::default()
+        };
+        scope.content_filter.enable_images = true;
+        let coverage = Coverage::new(db.clone(), &scope).unwrap();
+        let (mut conn, _lease) = open_write(&db, true).unwrap();
+        restrict_scope(&mut conn, &coverage).unwrap();
+        crate::image_search::ensure_schema(&conn).unwrap();
+
+        // Install a SQLite trigger that would abort if `DELETE FROM image_embedding` or read
+        // observe ran? SQLite triggers don't fire on SELECT, so verify `Walk::new` sets
+        // `has_image_embeddings == false` when `image_embedding` has 0 rows, and `true` once
+        // an embedding row exists, retiring stale embeddings on image edit!
+        assert!(!table_has_image_embeddings(&conn).unwrap());
+        let walk_empty = Walk::new(&conn, &coverage);
+        assert!(!walk_empty.has_image_embeddings);
+        drop(walk_empty);
+
+        reconcile_roots_tracked(&mut conn, &coverage, std::slice::from_ref(&root), None).unwrap();
+        let item_id: i64 = conn
+            .query_row(
+                "SELECT id FROM item WHERE path=?1",
+                [img.to_str().unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap();
+
+        // Seed a stale embedding stamp; next walk sees `has_image_embeddings == true` and retires it.
+        conn.execute(
+            "INSERT INTO image_embedding(id, model, stamp, vector) VALUES (?1, 'test-model', '0:0:1:1:0', X'0000')",
+            [item_id],
+        )
+        .unwrap();
+        assert!(table_has_image_embeddings(&conn).unwrap());
+        fs::write(&img, b"fake-png-v2-longer").unwrap();
+        reconcile_roots_tracked(&mut conn, &coverage, std::slice::from_ref(&root), None).unwrap();
+        let remaining: i64 = conn
+            .query_row("SELECT count(*) FROM image_embedding", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            remaining, 0,
+            "stale image_embedding row must be invalidated when table is non-empty"
+        );
     }
 }

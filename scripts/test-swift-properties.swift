@@ -4391,8 +4391,8 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
     let resizeT0 = CFAbsoluteTimeGetCurrent()
     controller.applyTargetSize(expandedSize, to: panel, instant: false)
     let resizeMs = (CFAbsoluteTimeGetCurrent() - resizeT0) * 1000.0
-    try propCheck(panel.frame.size == expandedSize,
-                  "applyTargetSize must synchronously reach target size without 140ms animation (got \(panel.frame.size))")
+    try propCheck(panel.frame.size == expectedExpanded.size,
+                  "applyTargetSize must synchronously reach expected clamped target size without 140ms animation (got \(panel.frame.size), expected \(expectedExpanded.size))")
     try propCheck(abs(panel.frame.maxY - expectedExpanded.maxY) <= 0.5,
                   "applyTargetSize must match expected clamped top edge (got \(panel.frame.maxY), expected \(expectedExpanded.maxY))")
 
@@ -4757,6 +4757,9 @@ struct SwiftPropertyRunner {
         try await runAsyncSuite("Issue #100 Gemma Uninstall Safety, Dependency Cascade & State Reset") {
             try await testGemmaUninstallSafetyAndDependencyCleanup()
         }
+        try await runAsyncSuite("Image Search Shared semanticLane, Non-Destructive Lifecycle, Prewarm & Warm Debounce") {
+            try await testImageSearchSharedSemanticLanePrewarmAndLifecycle()
+        }
 
         print("ALL SWIFT PROPERTY SUITES PASSED: suites=\(gSuitesPassed) assertions=\(gChecksPassed)")
     }
@@ -4933,7 +4936,7 @@ private func testClipboardManagerOffMainActorAndBenchmark() async throws {
         while offset < totalBytes {
             var word = prng.nextUInt64()
             let count = min(8, totalBytes - offset)
-            withUnsafeBytes(of: &word) { raw in
+            _ = withUnsafeBytes(of: &word) { raw in
                 memcpy(ptr.advanced(by: offset), raw.baseAddress!, count)
             }
             offset += count
@@ -5088,4 +5091,325 @@ private func testClipboardManagerOffMainActorAndBenchmark() async throws {
                   "stale updateText or mergeItems succeeded across clearAll()")
     try propCheck(manager.items.isEmpty,
                   "stale async completion overwrote manager.items after clearAll()")
+}
+
+@MainActor
+private func testImageSearchSharedSemanticLanePrewarmAndLifecycle() async throws {
+    let tmp = try makeTempDirectory("img-semantic-lane")
+    defer { try? FileManager.default.removeItem(at: tmp) }
+
+    let gemmaHome = tmp.appendingPathComponent("Gemma2", isDirectory: true)
+    try FileManager.default.createDirectory(at: gemmaHome, withIntermediateDirectories: true)
+    let defaultName = GemmaAssetManager.bundledManifest?.projectorName ?? "mmproj-embeddinggemma-2-Q8_0.gguf"
+    let defaultProjector = gemmaHome.appendingPathComponent(defaultName)
+    let customProjector = tmp.appendingPathComponent("custom-mmproj.gguf")
+    try Data("default-mmproj".utf8).write(to: defaultProjector)
+    try Data("custom-mmproj".utf8).write(to: customProjector)
+
+    let corpusDir = tmp.appendingPathComponent("corpus", isDirectory: true)
+    try FileManager.default.createDirectory(at: corpusDir, withIntermediateDirectories: true)
+    let deerImage = corpusDir.appendingPathComponent("deer.png")
+    try Data("resident-deer-png".utf8).write(to: deerImage)
+    let dbURL = tmp.appendingPathComponent("index.sqlite")
+
+    final class RecordedRequests: @unchecked Sendable {
+        let lock = NSLock()
+        var entries: [(projector: String?, mode: String?, query: String?, limit: Int?)] = []
+        var holdGate: DispatchSemaphore?
+        var startedGate: DispatchSemaphore?
+
+        func record(config: SemanticHandleConfig, request: SearchRequest) {
+            lock.lock()
+            entries.append((config.projector?.path, request.mode, request.query, request.limit))
+            let started = startedGate
+            let hold = holdGate
+            lock.unlock()
+            started?.signal()
+            hold?.wait()
+        }
+
+        func snapshot() -> [(projector: String?, mode: String?, query: String?, limit: Int?)] {
+            lock.lock()
+            defer { lock.unlock() }
+            return entries
+        }
+
+        func clear() {
+            lock.lock()
+            entries.removeAll()
+            lock.unlock()
+        }
+    }
+
+    let recorder = RecordedRequests()
+    let lumenCandidates = [
+        "target/Lumen.app/Contents/Resources/lumen",
+        "target/ci-fast/lumen",
+        "target/release/lumen",
+        "target/debug/lumen",
+    ]
+    let lumenRel = try propUnwrap(
+        lumenCandidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }),
+        "No built lumen binary found in \(lumenCandidates) for image search lifecycle test"
+    )
+    let lumenBin = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(lumenRel)
+    let idx = Process()
+    idx.executableURL = lumenBin
+    idx.arguments = ["--db", dbURL.path, "index", "--root", corpusDir.path]
+    idx.standardOutput = Pipe()
+    idx.standardError = Pipe()
+    try idx.run()
+    idx.waitUntilExit()
+    try propCheck(idx.terminationStatus == 0, "Failed to index temporary corpus for image search lifecycle test")
+
+    let suite = "io.github.surfire.lumen.imglane.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+
+    let engine = LauncherEngine(
+        executable: lumenBin,
+        database: dbURL,
+        syntheticRoot: corpusDir,
+        gemmaHome: gemmaHome,
+        useCoreLibrary: true
+    )
+    defer { engine.close() }
+
+    let deerHit = SearchHit(
+        path: deerImage.path,
+        name: "deer.png",
+        kind: "file",
+        availability: "local",
+        matched_by: "image_embedding",
+        snippet: nil,
+        document_stamp: nil,
+        pdf_page: nil
+    )
+    engine.semanticRequestHandlerForTesting = { config, request in
+        recorder.record(config: config, request: request)
+        let hits: [SearchHit] = (request.mode == "warm") ? [] : [deerHit]
+        return SearchReply(id: request.id, hits: hits, valid: nil, error: nil)
+    }
+
+    // 1. Standard installed projector routes to shared semanticLane (no duplicate imageLane); custom projector stays isolated.
+    try propCheck(engine.usesSharedSemanticLaneForImages(projector: defaultProjector, customProjector: false),
+                  "default installed projector did not resolve to shared semanticLane")
+    try propCheck(!engine.usesSharedSemanticLaneForImages(projector: defaultProjector, customProjector: true),
+                  "explicit customProjector=true must stay isolated from shared semanticLane")
+    try propCheck(!engine.usesSharedSemanticLaneForImages(projector: customProjector, customProjector: false),
+                  "non-default projector path must stay isolated from shared semanticLane")
+    try propCheck(!engine.isImageSearchWarm,
+                  "fresh engine unexpectedly reported warm image search")
+    try propCheck(Launcher.imageSearchDebounceMilliseconds(isWarm: false) == 110 &&
+                  Launcher.imageSearchDebounceMilliseconds(isWarm: true) == 45,
+                  "unexpected warm/cold image search debounce values")
+
+    // 2. CommandRouter + Launcher.applyImageOrSearchCommand prewarms immediately on "img " (missingArgument) & dedupes.
+    let imageSearch = LauncherImageSearch(engine: engine, defaults: defaults)
+    let model = Launcher(
+        engine: engine,
+        defaults: defaults,
+        locale: "zh-Hans",
+        bookmarkLibrary: BookmarkLibrary(defaults: defaults, sources: [])
+    )
+    defer { model.close() }
+    model.start(automaticallyIndex: false)
+    let canSearchDeadline = ContinuousClock.now + .seconds(3)
+    while !model.canSearch && ContinuousClock.now < canSearchDeadline {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    try propCheck(model.canSearch, "Launcher model did not become searchable for image lifecycle test")
+
+    let catalog = LumenCommandCatalog(includeOptionalLinks: false, additionalLinks: [], chinese: true)
+    let bareImg = CommandRouter.resolve(raw: "img", literalCommand: nil, inDirectoryScope: false, activeContext: nil, catalog: catalog)
+    try propCheck(bareImg.command == .search, "bare 'img' without trailing space should remain file search")
+    model.applyImageOrSearchCommand(
+        bareImg.command,
+        rawText: "img",
+        previousCommand: .search,
+        imageSearch: imageSearch,
+        preserveDirectoryScope: bareImg.preservesDirectoryScope
+    )
+    try propCheck(recorder.snapshot().isEmpty, "bare 'img' without space must not prewarm image lane")
+
+    let prefixImg = CommandRouter.resolve(raw: "img ", literalCommand: nil, inDirectoryScope: false, activeContext: nil, catalog: catalog)
+    try propCheck(prefixImg.command == .missingArgument(commandID: "img"),
+                  "'img ' did not resolve to .missingArgument(commandID: \"img\"): \(prefixImg.command)")
+
+    // Direct engine prewarm on "img " entry: fires mode="warm" with query="" on shared semanticLane, zero imageLane.
+    engine.warmImages(projector: defaultProjector, customProjector: false)
+    let warmDeadline = ContinuousClock.now + .seconds(1)
+    while !engine.isImageSearchWarm && ContinuousClock.now < warmDeadline {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    try propCheck(engine.isImageSearchWarm && engine.hasSemanticLane && !engine.hasImageLane,
+                  "warmImages on default projector did not warm shared semanticLane without imageLane")
+    let afterFirstWarm = recorder.snapshot()
+    try propCheck(afterFirstWarm.count == 1 &&
+                  afterFirstWarm[0].projector == nil &&
+                  afterFirstWarm[0].mode == "warm" &&
+                  afterFirstWarm[0].query == "",
+                  "unexpected warm request payload: \(afterFirstWarm)")
+
+    // Calling warmImages again while warm must dedupe (no extra FFI calls).
+    engine.warmImages(projector: defaultProjector, customProjector: false)
+    try await Task.sleep(for: .milliseconds(25))
+    try propCheck(recorder.snapshot().count == 1,
+                  "warmImages was not deduped when semanticLane was already warm")
+
+    // Verify end-to-end Launcher.applyImageOrSearchCommand triggers prewarm on "img " when readyProjector is available,
+    // and customProjector routes to isolated imageLane while keeping semanticLane untouched.
+    let customSuite = "io.github.surfire.lumen.imgcmd.\(UUID().uuidString)"
+    let customDefaults = UserDefaults(suiteName: customSuite)!
+    defer { customDefaults.removePersistentDomain(forName: customSuite) }
+    customDefaults.set(customProjector.path, forKey: "launcher.imageProjector.v1")
+    let customImageSearch = LauncherImageSearch(engine: engine, defaults: customDefaults)
+    customImageSearch.applyCoverage(
+        ImageCoverage(enabled: true, vectors: 8, pending: false, limited: false, vector_limit: 1000),
+        contentRoots: [tmp.path]
+    )
+    try propCheck(customImageSearch.readyProjector == customProjector && customImageSearch.customProjector,
+                  "customImageSearch did not expose ready customProjector")
+    model.applyImageOrSearchCommand(
+        prefixImg.command,
+        rawText: "img ",
+        previousCommand: .search,
+        imageSearch: customImageSearch,
+        preserveDirectoryScope: prefixImg.preservesDirectoryScope
+    )
+    let customWarmDeadline = ContinuousClock.now + .seconds(1)
+    while !engine.isImageSearchWarm(projector: customProjector, customProjector: true) && ContinuousClock.now < customWarmDeadline {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    try propCheck(engine.hasSemanticLane && engine.hasImageLane,
+                  "applyImageOrSearchCommand('img ') with custom projector did not warm isolated imageLane")
+    let afterCustomWarm = recorder.snapshot()
+    try propCheck(afterCustomWarm.count == 2 &&
+                  afterCustomWarm[1].projector == customProjector.path &&
+                  afterCustomWarm[1].mode == "warm",
+                  "applyImageOrSearchCommand('img ') warm request did not target isolated imageLane: \(afterCustomWarm)")
+
+    // 3. End-to-end warm Launcher.setImageQuery uses 45 ms warm debounce (< 140 ms end-to-end vs legacy 170 ms sleep)
+    // and routes default projector to shared semanticLane (mode="image", projector=nil).
+    recorder.clear()
+    let warmQueryT0 = ContinuousClock.now
+    model.setImageQuery("鹿", projector: defaultProjector, customProjector: false)
+    let searchDeadline = ContinuousClock.now + .seconds(1)
+    while model.hits.map(\.name) != ["deer.png"] && ContinuousClock.now < searchDeadline {
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    let warmQueryElapsed = warmQueryT0.duration(to: .now)
+    let warmElapsedMs = Double(warmQueryElapsed.components.seconds) * 1000.0
+        + Double(warmQueryElapsed.components.attoseconds) / 1e15
+    try propCheck(model.hits.map(\.name) == ["deer.png"], "warm setImageQuery did not publish deer.png")
+    try propCheck(warmElapsedMs < 155.0,
+                  "warm setImageQuery took \(String(format: "%.1f", warmElapsedMs)) ms (expected 45ms warm debounce, < 155ms)")
+    let searchLog = recorder.snapshot()
+    try propCheck(searchLog.count == 1 &&
+                  searchLog[0].projector == nil &&
+                  searchLog[0].mode == "image" &&
+                  searchLog[0].query == "鹿" &&
+                  searchLog[0].limit == 5,
+                  "explicit default-projector setImageQuery did not route to shared semanticLane: \(searchLog)")
+
+    // 4. Non-destructive lifecycle: clear(), setQuery(), and pushDirectoryScope() MUST NOT tear down warm lanes!
+    model.setImageQuery("鹿", projector: defaultProjector, customProjector: false)
+    try propCheck(model.isImageSearch, "setImageQuery did not enter isImageSearch")
+    model.clear()
+    try propCheck(!model.isImageSearch && model.query.isEmpty, "clear() did not reset image UI state")
+    try propCheck(engine.hasSemanticLane && engine.hasImageLane &&
+                  engine.isImageSearchWarm(projector: defaultProjector, customProjector: false) &&
+                  engine.isImageSearchWarm(projector: customProjector, customProjector: true),
+                  "clear() destructively closed warm image/semantic lanes")
+
+    model.setImageQuery("鹿鸣", projector: customProjector, customProjector: true)
+    model.setQuery("ordinary-file")
+    try propCheck(!model.isImageSearch && model.query == "ordinary-file", "setQuery() did not exit isImageSearch")
+    try propCheck(engine.hasSemanticLane && engine.hasImageLane &&
+                  engine.isImageSearchWarm(projector: defaultProjector, customProjector: false) &&
+                  engine.isImageSearchWarm(projector: customProjector, customProjector: true),
+                  "setQuery() destructively closed warm image/semantic lanes")
+
+    let subDir = corpusDir.appendingPathComponent("SubScope", isDirectory: true)
+    try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+    model.setImageQuery("鹿鸣", projector: customProjector, customProjector: true)
+    model.pushDirectoryScope(subDir.path)
+    try propCheck(!model.isImageSearch && model.activeScopedDirectory != nil,
+                  "pushDirectoryScope() did not exit isImageSearch into directory scope")
+    try propCheck(engine.hasSemanticLane && engine.hasImageLane &&
+                  engine.isImageSearchWarm(projector: defaultProjector, customProjector: false) &&
+                  engine.isImageSearchWarm(projector: customProjector, customProjector: true),
+                  "pushDirectoryScope() destructively closed warm image/semantic lanes")
+
+    // 5. discardQueuedImages() drops stale intermediate "image" requests on shared semanticLane without dropping "semantic".
+    recorder.clear()
+    let started = DispatchSemaphore(value: 0)
+    let hold = DispatchSemaphore(value: 0)
+    recorder.startedGate = started
+    recorder.holdGate = hold
+
+    var activeDone = false
+    engine.searchImages("first-active", projector: defaultProjector, customProjector: false) { _ in
+        activeDone = true
+    }
+    try propCheck(started.wait(timeout: .now() + 1.0) == .success, "active request did not start on worker queue")
+    // Now worker queue is busy holding "first-active". Queue a text semantic request AND two intermediate image requests:
+    recorder.startedGate = nil
+    var textSemanticDone = false
+    engine.searchSemantic("keep-text-semantic") { _ in textSemanticDone = true }
+    engine.searchImages("stale-鹿", projector: defaultProjector, customProjector: false) { _ in }
+    engine.searchImages("stale-鹿鸣", projector: defaultProjector, customProjector: false) { _ in }
+    // Discard queued image requests (as happens on keystroke edit / clear):
+    engine.discardQueuedImages()
+    // Enqueue final image query and release the active worker:
+    var finalImageDone = false
+    engine.searchImages("final-鹿鸣山", projector: defaultProjector, customProjector: false) { _ in
+        finalImageDone = true
+    }
+    recorder.holdGate = nil
+    hold.signal()
+
+    let queueDeadline = ContinuousClock.now + .seconds(2)
+    while (!activeDone || !textSemanticDone || !finalImageDone) && ContinuousClock.now < queueDeadline {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    try propCheck(activeDone && textSemanticDone && finalImageDone,
+                  "queued semantic/final image requests did not complete")
+    let executedQueries = recorder.snapshot().compactMap(\.query)
+    try propCheck(executedQueries == ["first-active", "keep-text-semantic", "final-鹿鸣山"],
+                  "stale intermediate image queries were not discarded from semanticLane: \(executedQueries)")
+
+    // 6. CoreSemanticLane Stage-2 idle timeout resets isWarm to false; true lifecycle invalidation closes lanes.
+    let shortLane = CoreSemanticLane(
+        label: "lumen.test.short-idle",
+        config: SemanticHandleConfig(
+            database: dbURL,
+            gemmaHome: gemmaHome,
+            openAIURL: nil,
+            openAIModel: nil,
+            allowLanHttp: false,
+            projector: nil
+        ),
+        idleTimeout: 0.12
+    ) { _, req in
+        SearchReply(id: req.id, hits: [], valid: nil, error: nil)
+    }
+    var shortWarmed = false
+    shortLane.enqueue(SearchRequest(id: 1, query: "", mode: "warm")) { _ in shortWarmed = true }
+    let shortWarmDeadline = ContinuousClock.now + .seconds(1)
+    while !shortWarmed && ContinuousClock.now < shortWarmDeadline {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    try propCheck(shortLane.isWarm && shortLane.isImageWarm, "shortLane did not become warm after mode=warm")
+    let evictDeadline = ContinuousClock.now + .seconds(1)
+    while shortLane.isWarm && ContinuousClock.now < evictDeadline {
+        try await Task.sleep(for: .milliseconds(15))
+    }
+    try propCheck(!shortLane.isWarm && !shortLane.isImageWarm,
+                  "CoreSemanticLane idle eviction did not reset isWarm/isImageWarm")
+
+    // True lifecycle invalidation (projector uninstalled) MUST close both imageLane and semanticLane.
+    imageSearch.handleProjectorUninstalled()
+    try propCheck(!engine.hasImageLane && !engine.hasSemanticLane && !engine.isImageSearchWarm,
+                  "handleProjectorUninstalled() did not close semanticLane and imageLane")
 }

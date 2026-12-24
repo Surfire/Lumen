@@ -1,7 +1,8 @@
 #!/bin/sh
 set -eu
 
-cd "$(git rev-parse --show-toplevel)"
+toplevel="$(git rev-parse --show-toplevel)"
+cd "$toplevel"
 
 # Let Git match paths, including deletions and both sides of a rename.
 staged() {
@@ -28,11 +29,13 @@ if staged scripts/check-i18n.py locales windows/ui windows/installer; then check
 [ -n "$checks" ] || exit 0
 
 # In a partial commit the worktree can hide a broken staged file or contain
-# unrelated edits. Check a snapshot without stashing or touching the index.
-if ! git diff --quiet -- || [ -n "$(git ls-files --others --exclude-standard)" ]; then
+# unrelated edits to tracked files. Check an index snapshot without stashing or
+# touching the index, while reusing the repository's Cargo build cache.
+if ! git diff --quiet --; then
   snapshot="$(mktemp -d "${TMPDIR:-/tmp}/lumen-hook.XXXXXXXX")"
   trap 'rm -rf "$snapshot"' EXIT
   git checkout-index --all --prefix="$snapshot/"
+  export CARGO_TARGET_DIR="$toplevel/target"
   cd "$snapshot"
 fi
 

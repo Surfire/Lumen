@@ -9,7 +9,10 @@ import subprocess
 import sys
 import unittest
 
-import yaml
+try:
+    import yaml
+except ModuleNotFoundError:
+    yaml = None
 
 SCRIPT_PATH = pathlib.Path(__file__).resolve().parent / "check-verified-ci.py"
 SPEC = importlib.util.spec_from_file_location("check_verified_ci", SCRIPT_PATH)
@@ -135,6 +138,7 @@ class CheckVerifiedCITests(unittest.TestCase):
             },
         )
 
+    @unittest.skipIf(yaml is None, "PyYAML not installed")
     def test_linux_result_reaches_ci_gate(self) -> None:
         workflow = SCRIPT_PATH.parents[1] / ".github/workflows/ci.yml"
         jobs = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]

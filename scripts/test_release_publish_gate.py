@@ -19,7 +19,10 @@ import sys
 import tempfile
 import unittest
 
-import yaml
+try:
+    import yaml
+except ModuleNotFoundError:
+    yaml = None
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 WORKFLOWS_DIR = REPO_ROOT / ".github/workflows"
@@ -277,6 +280,7 @@ class ReleasePublishGateTests(unittest.TestCase):
         )
         self.assertTrue(any("continue-on-error" in e for e in READINESS.check_update_signing_contract(workflow_text=bad_order)))
 
+    @unittest.skipIf(yaml is None, "PyYAML not installed")
     def test_provenance_covers_verified_assets_and_same_source_builds_only(self) -> None:
         jobs = yaml.safe_load(self.workflow)["jobs"]
         for name in ("build-macos", "build-windows"):
@@ -589,6 +593,7 @@ class ReleasePublishGateTests(unittest.TestCase):
         self.assertEqual(excl_proc.returncode, 2)
 
 
+@unittest.skipIf(yaml is None, "PyYAML not installed")
 class WorkflowPermissionTests(unittest.TestCase):
     def test_all_workflows_enforce_least_privilege_permissions(self) -> None:
         for path in WORKFLOWS_DIR.iterdir():

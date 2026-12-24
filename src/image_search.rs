@@ -414,6 +414,12 @@ pub(crate) fn has_vectors(conn: &Connection) -> Result<bool> {
     }
 }
 
+/// Fast O(1) check whether at least one in-scope image vector is stored in `database`.
+pub fn has_image_vectors(database: &Path) -> Result<bool> {
+    let conn = open_read(database)?;
+    has_vectors(&conn)
+}
+
 fn bounds_clause(bounds: &[(String, String)], values: &mut Vec<rusqlite::types::Value>) -> String {
     let mut clauses = Vec::with_capacity(bounds.len());
     for (lower, upper) in bounds {
@@ -1273,6 +1279,27 @@ impl<'a> ImageSearchSession<'a> {
         self.matrix.approx_bytes()
     }
 
+    pub fn is_warm(&self) -> bool {
+        self.worker.is_some() && self.matrix.is_loaded()
+    }
+
+    /// Prewarm the pure text tower and preload the image vector matrix cache from
+    /// private sidecar / SQLite so the first user query only encodes text and scores.
+    pub fn warm(&mut self) -> Result<()> {
+        if !has_vectors(&self.conn)? {
+            return Ok(());
+        }
+        if self.worker.is_none() {
+            self.worker = Some(GemmaQuery::Worker(
+                self.model
+                    .start_text_with_verified_projector(&self.projector)?,
+            ));
+        }
+        read_snapshot(&self.conn, |snapshot| {
+            warm_cache_in_snapshot(snapshot, &mut self.matrix)
+        })
+    }
+
     pub fn search(&mut self, text: &str, limit: usize) -> Result<Vec<Hit>> {
         self.search_candidates(text, limit.min(20))
     }
@@ -1287,16 +1314,14 @@ impl<'a> ImageSearchSession<'a> {
         let worker = match &mut self.worker {
             Some(worker) => worker,
             None => {
-                // This cold-start probe only avoids launching an unused model.
+                // O(1) cold-start check avoids launching an unused model.
                 // Ranking rechecks scope and availability after inference.
-                let Some(rules) = Rules::read(&self.conn)? else {
-                    return Ok(Vec::new());
-                };
-                if count_images(&self.conn, &rules)? == 0 {
+                if !has_vectors(&self.conn)? {
                     return Ok(Vec::new());
                 }
                 self.worker.insert(GemmaQuery::Worker(
-                    self.model.start_images(&self.projector)?,
+                    self.model
+                        .start_text_with_verified_projector(&self.projector)?,
                 ))
             }
         };
@@ -1309,6 +1334,23 @@ impl<'a> ImageSearchSession<'a> {
 
 /// Image vectors cached for blending into unified semantic results.
 pub(crate) type ImageCache = QuantizedMatrixCache<ImageRow>;
+
+/// Preload stored image vectors (via binary sidecar or SQLite) into `cache` without scoring.
+pub(crate) fn warm_cache_in_snapshot(snapshot: &Connection, cache: &mut ImageCache) -> Result<()> {
+    let scope_hash = image_scope_fingerprint(snapshot)?;
+    let sidecar = sidecar_path_for(snapshot, MODEL_ID);
+    let _ = cache.get_or_update(
+        snapshot,
+        "img_generation",
+        MODEL_ID,
+        DIMENSIONS,
+        scope_hash,
+        sidecar.as_deref(),
+        try_append_images,
+        load_images_with_watermark,
+    )?;
+    Ok(())
+}
 
 /// Rank stored image vectors against an already encoded text query. The text
 /// tower is shared, so semantic search needs no extra worker for this.
@@ -3543,5 +3585,75 @@ mod tests {
             drop(reader);
             let _ = fs::remove_dir_all(&root);
         }
+    }
+
+    #[test]
+    fn has_image_vectors_and_session_warm_preload_matrix_in_o1() {
+        let root = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-image-warm-o1-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let images = root.join("images");
+        fs::create_dir_all(&images).unwrap();
+        let photo = images.join("deer.jpg");
+        fs::write(&photo, "precomputed deer image fixture").unwrap();
+
+        let db = root.join("index.db");
+        crate::scan(
+            &db,
+            &Scope {
+                roots: vec![images.clone()],
+                ..Scope::default()
+            },
+        )
+        .unwrap();
+        assert!(!has_image_vectors(&db).unwrap());
+
+        let model = GemmaModel::installed(Some(&root)).unwrap();
+        let mut empty_session =
+            ImageSearchSession::open(&db, &model, root.join("missing-mmproj.gguf")).unwrap();
+        // Empty image DB must return Ok(()) on warm() without touching missing model/projector.
+        empty_session.warm().unwrap();
+        assert!(!empty_session.is_warm());
+        assert_eq!(empty_session.cached_matrix_bytes(), 0);
+        drop(empty_session);
+
+        image_scope(&db, Some(&images)).unwrap();
+        assert!(!has_image_vectors(&db).unwrap());
+
+        let writer = Connection::open(&db).unwrap();
+        let stamp = local_stamp(&photo, false).unwrap();
+        let vector = pack(&query_vector());
+        writer
+            .execute(
+                "INSERT INTO image_embedding SELECT id,?1,?2,?3 FROM item WHERE path=?4",
+                params![MODEL_ID, stamp, vector, photo.to_str().unwrap()],
+            )
+            .unwrap();
+        assert!(has_image_vectors(&db).unwrap());
+
+        let mut session = ImageSearchSession::open(&db, &model, "unused-projector".into()).unwrap();
+        session.worker = Some(GemmaQuery::Fixture(Box::new(|| {
+            panic!("warm() must not encode any query text")
+        })));
+        assert!(!session.is_warm());
+        session.warm().unwrap();
+        assert!(session.is_warm());
+        assert!(session.cached_matrix_bytes() > 0);
+        assert_eq!(session.matrix.full_load_count(), 1);
+
+        // Subsequent search hits the prewarmed in-memory matrix with 0 additional reloads.
+        session.worker = Some(GemmaQuery::Fixture(Box::new(query_vector)));
+        let hits = session.search("鹿", 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "deer.jpg");
+        assert_eq!(session.matrix.full_load_count(), 1);
+
+        image_scope(&db, None).unwrap();
+        assert!(!has_image_vectors(&db).unwrap());
+
+        drop(session);
+        drop(writer);
+        let _ = fs::remove_dir_all(&root);
     }
 }

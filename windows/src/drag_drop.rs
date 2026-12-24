@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub(crate) const MAX_AGENT_FILES: usize = 32;
+const MAX_AGENT_SYMLINK_HOPS: usize = 8;
 
 enum FileRejection {
     Network,
@@ -29,12 +30,10 @@ pub fn validate_draggable_local_file(path: &Path) -> Result<PathBuf> {
     })
 }
 
-fn local_drag_path(raw: &str) -> Result<PathBuf, FileRejection> {
-    let trimmed = raw.trim();
-    if is_disallowed_unc_path(trimmed) {
+fn validate_local_drive_prefix(raw: &str, candidate: &Path) -> Result<(), FileRejection> {
+    if is_disallowed_unc_path(raw) {
         return Err(FileRejection::Network);
     }
-    let candidate = Path::new(trimmed);
     if !candidate.is_absolute() {
         return Err(FileRejection::Invalid);
     }
@@ -56,6 +55,13 @@ fn local_drag_path(raw: &str) -> Result<PathBuf, FileRejection> {
             return Err(FileRejection::Network);
         }
     }
+    Ok(())
+}
+
+fn local_drag_path(raw: &str) -> Result<PathBuf, FileRejection> {
+    let trimmed = raw.trim();
+    let candidate = Path::new(trimmed);
+    validate_local_drive_prefix(trimmed, candidate)?;
     let meta = fs::symlink_metadata(candidate).map_err(|_| FileRejection::Invalid)?;
     if meta.file_type().is_symlink() {
         return Err(FileRejection::Symlink);
@@ -67,6 +73,91 @@ fn local_drag_path(raw: &str) -> Result<PathBuf, FileRejection> {
         return Err(FileRejection::Cloud);
     }
     Ok(strip_verbatim_local_drive(trimmed))
+}
+
+fn symlink_meta_has_placeholder_flags(meta: &fs::Metadata) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        const DARWIN_SF_DATALESS: u32 = 0x4000_0000;
+        if (meta.st_flags() & DARWIN_SF_DATALESS) != 0 {
+            return true;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if crate::preview::is_windows_placeholder_attrs(meta.file_attributes()) {
+            return true;
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let _ = meta;
+    false
+}
+
+fn normalize_lexical_absolute(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    let mut depth_after_root = 0usize;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if depth_after_root == 0 || !out.pop() {
+                    return None;
+                }
+                depth_after_root -= 1;
+            }
+            Component::Normal(part) => {
+                out.push(part);
+                depth_after_root += 1;
+            }
+        }
+    }
+    out.is_absolute().then_some(out)
+}
+
+fn local_agent_turn_path(raw: &str) -> Result<PathBuf, FileRejection> {
+    let trimmed = raw.trim();
+    let mut current = strip_verbatim_local_drive(trimmed);
+    for hop in 0..=MAX_AGENT_SYMLINK_HOPS {
+        let current_str = current.to_str().ok_or(FileRejection::Invalid)?;
+        validate_local_drive_prefix(current_str, &current)?;
+        if lumen::agent::policy::is_blocked_agent_path(&current) {
+            return Err(FileRejection::Invalid);
+        }
+        let meta = fs::symlink_metadata(&current).map_err(|_| FileRejection::Invalid)?;
+        if meta.file_type().is_symlink() {
+            if symlink_meta_has_placeholder_flags(&meta) {
+                return Err(FileRejection::Cloud);
+            }
+            if hop == MAX_AGENT_SYMLINK_HOPS {
+                return Err(FileRejection::Symlink);
+            }
+            let target = fs::read_link(&current).map_err(|_| FileRejection::Invalid)?;
+            let joined = if target.is_absolute() {
+                target
+            } else {
+                let parent = current.parent().ok_or(FileRejection::Invalid)?;
+                parent.join(target)
+            };
+            let stripped =
+                strip_verbatim_local_drive(joined.to_str().ok_or(FileRejection::Invalid)?);
+            current = normalize_lexical_absolute(&stripped).ok_or(FileRejection::Invalid)?;
+            continue;
+        }
+        if !meta.is_file() && !meta.is_dir() {
+            return Err(FileRejection::Invalid);
+        }
+        if crate::preview::metadata_is_cloud_placeholder_or_disallowed(&current, &meta) {
+            return Err(FileRejection::Cloud);
+        }
+        return Ok(current);
+    }
+    Err(FileRejection::Symlink)
 }
 
 /// Validates dropped local file paths for the Personal AI Agent composer without hydrating
@@ -125,17 +216,37 @@ pub fn validate_agent_dropped_files(
 }
 
 /// Recheck at Send: a drop can have been evicted, deleted or replaced, and
-/// indexed mentions arrive without a prior filesystem check. Never send a
-/// partial selection when the user asked the model to consider all of it.
+/// indexed mentions arrive without a prior filesystem check. Safe local
+/// symlinked files and folders chosen via `@mention` or `AskAgentWithFiles`
+/// resolve to their verified local target without hydrating cloud placeholders.
+/// Never send a partial selection when the user asked the model to consider all of it.
 pub(crate) fn validate_agent_turn_files(paths: Vec<String>) -> Option<Vec<String>> {
+    use std::collections::HashSet;
+
     if paths.is_empty() {
         return Some(paths);
     }
     if paths.len() > MAX_AGENT_FILES {
         return None;
     }
-    let (accepted, rejected) = validate_agent_dropped_files(&paths);
-    (rejected.is_empty() && !accepted.is_empty()).then_some(accepted)
+    let mut accepted = Vec::new();
+    let mut seen_raw = HashSet::new();
+    let mut seen_clean = HashSet::new();
+    for raw in &paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !seen_raw.insert(trimmed.to_ascii_lowercase()) {
+            continue;
+        }
+        let clean = local_agent_turn_path(trimmed).ok()?;
+        let clean_str = clean.to_string_lossy().into_owned();
+        if seen_clean.insert(clean_str.to_ascii_lowercase()) {
+            accepted.push(clean_str);
+        }
+    }
+    (!accepted.is_empty()).then_some(accepted)
 }
 
 fn is_disallowed_unc_path(raw: &str) -> bool {
@@ -448,6 +559,138 @@ mod tests {
         assert!(rejected.iter().any(|r| r.reason == "symlink"));
         #[cfg(windows)]
         assert!(rejected.iter().any(|r| r.reason == "cloud_placeholder"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validate_agent_turn_files_allows_safe_local_symlinks_while_keeping_drag_and_security_guards()
+    {
+        let root = unique_temp_dir("agent-turn-symlinks");
+        let real_dir = root.join("real-docs");
+        let links_dir = root.join("links");
+        fs::create_dir_all(&real_dir).unwrap();
+        fs::create_dir_all(&links_dir).unwrap();
+
+        let real_file = real_dir.join("spec.md");
+        fs::write(&real_file, b"# Spec").unwrap();
+        let secret_file = real_dir.join("provider-keys.json");
+        fs::write(&secret_file, b"{}").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let file_link = links_dir.join("spec-link.md");
+            let rel_file_link = links_dir.join("spec-rel.md");
+            let dir_link = links_dir.join("docs-link");
+            let dangling_link = links_dir.join("dangling.md");
+            let secret_link = links_dir.join("harmless-name.txt");
+            let cycle_a = links_dir.join("cycle-a");
+            let cycle_b = links_dir.join("cycle-b");
+
+            symlink(&real_file, &file_link).unwrap();
+            symlink(Path::new("../real-docs/spec.md"), &rel_file_link).unwrap();
+            symlink(&real_dir, &dir_link).unwrap();
+            symlink(real_dir.join("missing.md"), &dangling_link).unwrap();
+            symlink(&secret_file, &secret_link).unwrap();
+            symlink(&cycle_b, &cycle_a).unwrap();
+            symlink(&cycle_a, &cycle_b).unwrap();
+
+            // OLE drag-out boundary still strictly rejects symlinks.
+            assert!(validate_draggable_local_file(&file_link).is_err());
+            assert!(validate_draggable_local_file(&dir_link).is_err());
+
+            // @mention / AskAgentWithFiles turn validation resolves safe local file & folder symlinks.
+            let verified = validate_agent_turn_files(vec![
+                file_link.to_string_lossy().into_owned(),
+                rel_file_link.to_string_lossy().into_owned(),
+                dir_link.to_string_lossy().into_owned(),
+            ])
+            .expect("safe local symlinked file and directory must pass turn validation");
+            assert_eq!(
+                verified,
+                vec![
+                    real_file.to_string_lossy().into_owned(),
+                    real_dir.to_string_lossy().into_owned(),
+                ]
+            );
+
+            // Dangling symlinks, cyclic symlinks, and symlinks to blocked private files are rejected.
+            assert!(
+                validate_agent_turn_files(vec![dangling_link.to_string_lossy().into_owned()])
+                    .is_none()
+            );
+            assert!(
+                validate_agent_turn_files(vec![cycle_a.to_string_lossy().into_owned()]).is_none()
+            );
+            assert!(
+                validate_agent_turn_files(vec![secret_link.to_string_lossy().into_owned()])
+                    .is_none()
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use std::os::windows::fs::{symlink_dir, symlink_file};
+            use windows::Win32::Storage::FileSystem::{
+                FILE_ATTRIBUTE_OFFLINE, FILE_FLAGS_AND_ATTRIBUTES, SetFileAttributesW,
+            };
+            use windows_core::PCWSTR;
+
+            let cloud_file = real_dir.join("cloud-only.docx");
+            fs::write(&cloud_file, b"stub").unwrap();
+            let wide: Vec<u16> = cloud_file
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            unsafe {
+                SetFileAttributesW(
+                    PCWSTR::from_raw(wide.as_ptr()),
+                    FILE_FLAGS_AND_ATTRIBUTES(FILE_ATTRIBUTE_OFFLINE.0),
+                )
+                .expect("set FILE_ATTRIBUTE_OFFLINE");
+            }
+            assert!(
+                validate_agent_turn_files(vec![cloud_file.to_string_lossy().into_owned()])
+                    .is_none()
+            );
+
+            let file_link = links_dir.join("spec-link.md");
+            if symlink_file(&real_file, &file_link).is_ok() {
+                let dir_link = links_dir.join("docs-link");
+                symlink_dir(&real_dir, &dir_link).unwrap();
+                let cloud_link = links_dir.join("cloud-link.docx");
+                symlink_file(&cloud_file, &cloud_link).unwrap();
+                let secret_link = links_dir.join("harmless.txt");
+                symlink_file(&secret_file, &secret_link).unwrap();
+
+                assert!(validate_draggable_local_file(&file_link).is_err());
+                let verified = validate_agent_turn_files(vec![
+                    file_link.to_string_lossy().into_owned(),
+                    dir_link.to_string_lossy().into_owned(),
+                ])
+                .expect("safe local Windows symlinks must pass turn validation");
+                assert_eq!(
+                    verified,
+                    vec![
+                        real_file.to_string_lossy().into_owned(),
+                        real_dir.to_string_lossy().into_owned(),
+                    ]
+                );
+                assert!(
+                    validate_agent_turn_files(vec![cloud_link.to_string_lossy().into_owned()])
+                        .is_none(),
+                    "symlink targeting a cloud placeholder must be rejected"
+                );
+                assert!(
+                    validate_agent_turn_files(vec![secret_link.to_string_lossy().into_owned()])
+                        .is_none(),
+                    "symlink targeting a blocked secret file must be rejected"
+                );
+            }
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

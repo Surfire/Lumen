@@ -445,6 +445,9 @@ final class LauncherEngine {
     private var semanticLane: CoreSemanticLane?
     private var imageLane: CoreSemanticLane?
     private var imageLaneProjector: URL?
+    var semanticRequestHandlerForTesting: (@Sendable (SemanticHandleConfig, SearchRequest) throws -> SearchReply)?
+    var hasSemanticLane: Bool { semanticLane != nil }
+    var hasImageLane: Bool { imageLane != nil }
     private let rpcQueue = DispatchQueue(label: "lumen.core.rpc", qos: .userInitiated, attributes: .concurrent)
     private var connection: SearchConnection?
     private var semanticConnection: SearchConnection?
@@ -802,8 +805,45 @@ final class LauncherEngine {
         }
     }
 
+    func usesSharedSemanticLaneForImages(projector: URL, customProjector: Bool = false) -> Bool {
+        guard usesCoreLibrary, !customProjector, let home = installedGemmaHome else { return false }
+        let defaultName = GemmaAssetManager.bundledManifest?.projectorName ?? "mmproj-embeddinggemma-2-Q8_0.gguf"
+        let expected = home.appendingPathComponent(defaultName).standardizedFileURL.path
+        return projector.standardizedFileURL.path == expected
+    }
+
+    var isImageSearchWarm: Bool {
+        (semanticLane?.isWarm == true) || (imageLane?.isWarm == true) || (imageConnection?.isRunning == true)
+    }
+
+    func isImageSearchWarm(projector: URL, customProjector: Bool = false) -> Bool {
+        if usesSharedSemanticLaneForImages(projector: projector, customProjector: customProjector) {
+            return semanticLane?.isWarm == true
+        }
+        if usesCoreLibrary {
+            return imageLaneProjector == projector && imageLane?.isWarm == true
+        }
+        return imageConnection?.isRunning == true
+    }
+
+    func warmImages(projector: URL, customProjector: Bool = false) {
+        guard usesCoreLibrary else { return }
+        let lane = usesSharedSemanticLaneForImages(projector: projector, customProjector: customProjector)
+            ? ensureSemanticLane()
+            : ensureImageLane(projector: projector)
+        guard !lane.isImageWarm, !lane.isBusy, !lane.hasQueuedRequests else { return }
+        nextID &+= 1
+        let request = SearchRequest(id: nextID, query: "", mode: "warm")
+        lane.enqueue(request) { _ in }
+    }
+
     func searchImages(_ query: String, projector: URL, limit: Int = 5,
+                      customProjector: Bool = false,
                       complete: @escaping (Result<[SearchHit], SearchFailure>) -> Void) {
+        if usesSharedSemanticLaneForImages(projector: projector, customProjector: customProjector) {
+            enqueueCoreSemantic(query: query, mode: "image", limit: limit, complete: complete)
+            return
+        }
         if usesCoreLibrary {
             enqueueCoreImages(query: query, projector: projector, limit: limit, complete: complete)
             return
@@ -813,10 +853,14 @@ final class LauncherEngine {
                idleTimeout: .seconds(45), complete: complete)
     }
 
-    func closeImages() {
+    private func closeImageLane() {
         imageLane?.stop()
         imageLane = nil
         imageLaneProjector = nil
+    }
+
+    func closeImages() {
+        closeImageLane()
         imageConnection?.stop()
         imageConnection = nil
     }
@@ -832,6 +876,7 @@ final class LauncherEngine {
     }
 
     func discardQueuedImages() {
+        semanticLane?.discardQueued(mode: "image")
         imageLane?.discardQueued()
         imageConnection?.discardQueued()
     }
@@ -1085,19 +1130,38 @@ final class LauncherEngine {
         guard semanticIdleTimeoutOverride != clamped else { return }
         semanticIdleTimeoutOverride = clamped
         semanticLane?.updateIdleTimeout(clamped)
+        imageLane?.updateIdleTimeout(clamped)
+    }
+
+    private func ensureSemanticLane() -> CoreSemanticLane {
+        if let semanticLane { return semanticLane }
+        let created = CoreSemanticLane(
+            label: "lumen.core.semantic",
+            config: semanticConfig(),
+            idleTimeout: adaptiveSemanticIdleSeconds,
+            requestHandlerForTesting: semanticRequestHandlerForTesting
+        )
+        semanticLane = created
+        return created
+    }
+
+    private func ensureImageLane(projector: URL) -> CoreSemanticLane {
+        if imageLaneProjector != projector { closeImageLane() }
+        if let imageLane { return imageLane }
+        let created = CoreSemanticLane(
+            label: "lumen.core.image",
+            config: semanticConfig(projector: projector),
+            idleTimeout: adaptiveSemanticIdleSeconds,
+            requestHandlerForTesting: semanticRequestHandlerForTesting
+        )
+        imageLane = created
+        imageLaneProjector = projector
+        return created
     }
 
     private func enqueueCoreSemantic(query: String, mode: String, limit: Int,
                                      complete: @escaping SearchCompletion) {
-        let lane = semanticLane ?? {
-            let created = CoreSemanticLane(
-                label: "lumen.core.semantic",
-                config: semanticConfig(),
-                idleTimeout: adaptiveSemanticIdleSeconds
-            )
-            semanticLane = created
-            return created
-        }()
+        let lane = ensureSemanticLane()
         nextID &+= 1
         let request = SearchRequest(id: nextID, query: query, mode: mode, limit: limit,
                                     check_access: checksCachedHitAccess)
@@ -1110,17 +1174,7 @@ final class LauncherEngine {
 
     private func enqueueCoreImages(query: String, projector: URL, limit: Int,
                                    complete: @escaping SearchCompletion) {
-        if imageLaneProjector != projector { closeImages() }
-        let lane = imageLane ?? {
-            let created = CoreSemanticLane(
-                label: "lumen.core.image",
-                config: semanticConfig(projector: projector),
-                idleTimeout: 45
-            )
-            imageLane = created
-            imageLaneProjector = projector
-            return created
-        }()
+        let lane = ensureImageLane(projector: projector)
         nextID &+= 1
         let request = SearchRequest(id: nextID, query: query, mode: "image", limit: limit,
                                     check_access: checksCachedHitAccess)
@@ -1176,8 +1230,12 @@ final class LauncherEngine {
         core?.discardQueued()
         connection?.discardQueued()
     }
-    func discardQueuedSemantic() {
-        semanticLane?.discardQueued()
+    func discardQueuedSemantic(preservingImages: Bool = false) {
+        if preservingImages {
+            semanticLane?.discardQueuedNonImage()
+        } else {
+            semanticLane?.discardQueued()
+        }
         semanticConnection?.discardQueued()
     }
 
@@ -1891,11 +1949,17 @@ struct SemanticHandleConfig: Equatable {
 final class CoreSemanticWorker: @unchecked Sendable {
     let queue: DispatchQueue
     private let config: SemanticHandleConfig
+    private let requestHandlerForTesting: (@Sendable (SemanticHandleConfig, SearchRequest) throws -> SearchReply)?
     private var handle: OpaquePointer?
 
-    init(label: String, config: SemanticHandleConfig) {
+    init(
+        label: String,
+        config: SemanticHandleConfig,
+        requestHandlerForTesting: (@Sendable (SemanticHandleConfig, SearchRequest) throws -> SearchReply)? = nil
+    ) {
         self.queue = DispatchQueue(label: label, qos: .userInitiated)
         self.config = config
+        self.requestHandlerForTesting = requestHandlerForTesting
     }
 
     deinit {
@@ -1939,6 +2003,11 @@ final class CoreSemanticWorker: @unchecked Sendable {
     }
 
     func request(_ request: SearchRequest) throws -> SearchReply {
+        if let requestHandlerForTesting {
+            let reply = try requestHandlerForTesting(config, request)
+            if let error = reply.error { throw SearchFailure(error) }
+            return reply
+        }
         guard let handle = open() else { throw SearchFailure("failed to open semantic search handle") }
         let reply: SearchReply = try CoreFFI.decodeReply(request) { json in
             lumen_semantic_search_json(handle, json)
@@ -1960,15 +2029,29 @@ final class CoreSemanticLane {
     }
 
     let worker: CoreSemanticWorker
+    private let tracksSemanticAsImageWarm: Bool
     private var idleTimeout: TimeInterval
     private var generation: UInt64 = 0
     private var active: Pending?
     private var queued: [Pending] = []
     private var idleWorkItem: DispatchWorkItem?
+    private(set) var isWarm = false
+    private(set) var isImageWarm = false
     var isBusy: Bool { active != nil }
+    var hasQueuedRequests: Bool { !queued.isEmpty }
 
-    init(label: String, config: SemanticHandleConfig, idleTimeout: TimeInterval) {
-        self.worker = CoreSemanticWorker(label: label, config: config)
+    init(
+        label: String,
+        config: SemanticHandleConfig,
+        idleTimeout: TimeInterval,
+        requestHandlerForTesting: (@Sendable (SemanticHandleConfig, SearchRequest) throws -> SearchReply)? = nil
+    ) {
+        self.worker = CoreSemanticWorker(
+            label: label,
+            config: config,
+            requestHandlerForTesting: requestHandlerForTesting
+        )
+        self.tracksSemanticAsImageWarm = (config.openAIURL == nil)
         self.idleTimeout = idleTimeout
     }
 
@@ -1994,8 +2077,16 @@ final class CoreSemanticLane {
         sendNext()
     }
 
-    func discardQueued() {
-        queued.removeAll { !$0.explicit }
+    func discardQueued(mode: String? = nil) {
+        if let mode {
+            queued.removeAll { !$0.explicit && $0.request.mode == mode }
+        } else {
+            queued.removeAll { !$0.explicit }
+        }
+    }
+
+    func discardQueuedNonImage() {
+        queued.removeAll { !$0.explicit && $0.request.mode != "image" && $0.request.mode != "warm" }
     }
 
     func stop() {
@@ -2004,6 +2095,8 @@ final class CoreSemanticLane {
         generation &+= 1
         active = nil
         queued.removeAll()
+        isWarm = false
+        isImageWarm = false
         worker.queue.async { [worker] in worker.close() }
     }
 
@@ -2013,6 +2106,8 @@ final class CoreSemanticLane {
         generation &+= 1
         active = nil
         queued.removeAll()
+        isWarm = false
+        isImageWarm = false
         let worker = self.worker
         await withCheckedContinuation { continuation in
             worker.queue.async {
@@ -2035,6 +2130,18 @@ final class CoreSemanticLane {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.generation == generation else { return }
                 self.active = nil
+                switch result {
+                case .success:
+                    self.isWarm = true
+                    if next.request.mode == "image" || next.request.mode == "warm" || self.tracksSemanticAsImageWarm {
+                        self.isImageWarm = true
+                    }
+                case .failure:
+                    if next.request.mode != "warm" {
+                        self.isWarm = false
+                        self.isImageWarm = false
+                    }
+                }
                 next.complete(result)
                 self.sendNext()
                 if self.active == nil && self.queued.isEmpty {
@@ -2051,13 +2158,15 @@ final class CoreSemanticLane {
         // Stage 1 (short idle): release cached vector matrices via `trimIdle` while keeping the hot Gemma model loaded.
         // Stage 2 (long idle): close the full semantic handle to reclaim model memory.
         if idleTimeout >= 4 {
-            let trimDelay = max(1, min(60, floor(idleTimeout * 0.35)))
+            let rawTrim = floor(idleTimeout * 0.35)
+            let trimDelay = idleTimeout >= 90 ? max(45, min(60, rawTrim)) : max(1, min(60, rawTrim))
             let closeDelay = max(1, idleTimeout - trimDelay)
             let trimTTL = UInt64(max(1, Int(trimDelay) - 1))
             let stage1 = DispatchWorkItem { [weak self] in
                 MainActor.assumeIsolated {
                     guard let self, self.generation == armedGeneration,
                           self.active == nil, self.queued.isEmpty else { return }
+                    self.isImageWarm = false
                     self.worker.queue.async { [worker = self.worker] in
                         _ = worker.trimIdle(maxIdleSeconds: trimTTL)
                     }
@@ -2066,6 +2175,8 @@ final class CoreSemanticLane {
                             guard let self, self.generation == armedGeneration,
                                   self.active == nil, self.queued.isEmpty else { return }
                             self.idleWorkItem = nil
+                            self.isWarm = false
+                            self.isImageWarm = false
                             self.worker.queue.async { [worker = self.worker] in worker.close() }
                         }
                     }
@@ -2082,6 +2193,8 @@ final class CoreSemanticLane {
                 guard let self, self.generation == armedGeneration,
                       self.active == nil, self.queued.isEmpty else { return }
                 self.idleWorkItem = nil
+                self.isWarm = false
+                self.isImageWarm = false
                 self.worker.queue.async { [worker = self.worker] in worker.close() }
             }
         }

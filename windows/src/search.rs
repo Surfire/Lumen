@@ -687,24 +687,28 @@ pub(crate) fn plan_lane2_query(
         return None;
     }
 
-    if active_scope.is_none() && !raw_trimmed.starts_with('@') {
-        if let Some(sub) = split_command_prefix(raw_trimmed, &["img", "图"]) {
-            if !sub.is_empty() && lumen::query_allows_semantic(sub) {
-                return Some(Lane2FilePlan {
-                    engine_query: String::new(),
-                    highlight_terms: sub.split_whitespace().map(str::to_string).collect(),
-                    allow_name: false,
-                    allow_text: false,
-                    allow_semantic: false,
-                    is_image_query: Some(sub.to_string()),
-                    scoped_mode: false,
-                });
-            }
-            return None;
+    if is_raw_image_command(raw_trimmed, active_scope.is_some(), state.mode.as_deref()) {
+        if let Some(sub) = split_command_prefix(raw_trimmed, &["img", "图"])
+            && !sub.is_empty()
+            && lumen::query_allows_semantic(sub)
+        {
+            return Some(Lane2FilePlan {
+                engine_query: String::new(),
+                highlight_terms: sub.split_whitespace().map(str::to_string).collect(),
+                allow_name: false,
+                allow_text: false,
+                allow_semantic: false,
+                is_image_query: Some(sub.to_string()),
+                scoped_mode: false,
+            });
         }
-        if is_explicit_unscoped_command(raw_trimmed, settings, captured_context) {
-            return None;
-        }
+        return None;
+    }
+    if active_scope.is_none()
+        && !raw_trimmed.starts_with('@')
+        && is_explicit_unscoped_command(raw_trimmed, settings, captured_context)
+    {
+        return None;
     }
 
     let (effective_raw, effective_scope) = if let Some(scope) = active_scope {
@@ -2380,6 +2384,22 @@ fn is_descriptive_semantic_query(query: &str) -> bool {
         || (trimmed.chars().count() >= 4 && contains_cjk(trimmed))
 }
 
+/// O(1) zero-allocation check whether `query` enters explicit `img` / `图` command mode
+/// (including empty-subquery `"img "` / `"图 "` prewarm triggers).
+pub(crate) fn is_raw_image_command(query: &str, has_scope: bool, mode: Option<&str>) -> bool {
+    if mode == Some("clipboard") || has_scope {
+        return false;
+    }
+    let raw = query.trim();
+    !raw.starts_with('@') && split_command_prefix(raw, &["img", "图"]).is_some()
+}
+
+pub(crate) fn decorate_image_hit_row(row: &mut ResultRow, is_zh: bool) {
+    row.category_badge = Some(if is_zh { "图片" } else { "IMG" }.to_string());
+    row.has_preview = row.availability.as_deref() != Some("placeholder");
+    row.symbol = Some("image".to_string());
+}
+
 fn match_image_command(
     raw: &str,
     engine: &EngineHandle,
@@ -2395,7 +2415,11 @@ fn match_image_command(
 
     if fast_lane_only {
         return Some(if engine.image_search_ready() {
-            vec![image_warming_prompt_row(is_zh, subquery)]
+            if engine.is_image_session_warm() {
+                vec![image_searching_prompt_row(is_zh, subquery)]
+            } else {
+                vec![image_warming_prompt_row(is_zh, subquery)]
+            }
         } else {
             vec![image_settings_prompt_row(is_zh, true, None)]
         });
@@ -2409,9 +2433,7 @@ fn match_image_command(
                 .map(|hit| {
                     let mut row =
                         hit_to_row_with_options(hit, &terms, file_icons, is_zh, cached_icons_only);
-                    row.category_badge = Some(if is_zh { "图片" } else { "IMG" }.to_string());
-                    row.has_preview = row.availability.as_deref() != Some("placeholder");
-                    row.symbol = Some("image".to_string());
+                    decorate_image_hit_row(&mut row, is_zh);
                     row
                 })
                 .collect();
@@ -2430,6 +2452,35 @@ fn match_image_command(
                 Some(vec![image_settings_prompt_row(is_zh, true, None)])
             }
         }
+    }
+}
+
+fn image_searching_prompt_row(is_zh: bool, query: &str) -> ResultRow {
+    let (title, subtitle) = if is_zh {
+        (
+            format!("正在检索本地图片 · \"{query}\"…"),
+            "本地 EmbeddingGemma 2 已热就绪 · 按 Enter 查看 AI 与模型设置".to_string(),
+        )
+    } else {
+        (
+            format!("Searching local images for \"{query}\"…"),
+            "Local EmbeddingGemma 2 is warm · Press Enter for AI settings".to_string(),
+        )
+    };
+    ResultRow {
+        id: "open-settings:ai".to_string(),
+        title,
+        subtitle,
+        path: Some("open-settings:ai".to_string()),
+        kind: ResultKind::Settings,
+        availability: None,
+        category_badge: Some(if is_zh { "图片" } else { "IMG" }.to_string()),
+        icon_data_uri: None,
+        symbol: Some("image".to_string()),
+        snippet: None,
+        pdf_page: None,
+        has_preview: false,
+        highlight_ranges: Vec::new(),
     }
 }
 
@@ -2462,7 +2513,7 @@ fn image_warming_prompt_row(is_zh: bool, query: &str) -> ResultRow {
     }
 }
 
-fn image_settings_prompt_row(
+pub(crate) fn image_settings_prompt_row(
     is_zh: bool,
     with_query: bool,
     error_detail: Option<&str>,
@@ -6007,5 +6058,51 @@ mod tests {
         assert_eq!(fused_with_hit.rows[0].kind, ResultKind::File);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn raw_image_command_detection_and_row_decoration() {
+        for q in [
+            "img",
+            "img ",
+            "IMG ",
+            "图",
+            "图 ",
+            "img:鹿",
+            "图：鹿鸣",
+            "img 鹿",
+        ] {
+            assert!(
+                is_raw_image_command(q, false, None),
+                "expected `{q}` to trigger image command prewarm"
+            );
+        }
+        for q in ["", "image-notes", "imgur", "@photos img 鹿", "budget"] {
+            assert!(
+                !is_raw_image_command(q, false, None),
+                "did not expect `{q}` to trigger image command prewarm"
+            );
+        }
+        assert!(!is_raw_image_command("img 鹿", true, None));
+        assert!(!is_raw_image_command("img 鹿", false, Some("clipboard")));
+
+        let file_icons = FileIconCache::new();
+        let hit = Hit {
+            path: "C:\\Photos\\deer.jpg".to_string(),
+            name: "deer.jpg".to_string(),
+            kind: "file".to_string(),
+            matched_by: "image_embedding".to_string(),
+            score: Some(0.91),
+            snippet: None,
+            pdf_page: None,
+            availability: "local".to_string(),
+            document_stamp: None,
+        };
+        let mut row = hit_to_row_with_options(hit, &[], &file_icons, true, true);
+        assert!(!row.has_preview);
+        decorate_image_hit_row(&mut row, true);
+        assert!(row.has_preview);
+        assert_eq!(row.category_badge.as_deref(), Some("图片"));
+        assert_eq!(row.symbol.as_deref(), Some("image"));
     }
 }

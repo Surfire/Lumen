@@ -14,6 +14,7 @@
     messages: [],
     toolRuns: [],
     workspaceDir: "",
+    defaultWorkspaceDir: "",
     workspacePicked: false,
     activeSkill: null,
     skills: [],
@@ -671,8 +672,11 @@
     state.activeSessionId = id;
     dom.composerInput.value = draft?.prompt || "";
     state.attachedFiles = draft?.attachedFiles || [];
-    state.workspaceDir = draft?.workspaceDir || "";
-    state.workspacePicked = Boolean(state.workspaceDir);
+    state.workspaceDir =
+      id === null
+        ? draft?.workspaceDir || state.defaultWorkspaceDir || ""
+        : draft?.workspaceDir || "";
+    state.workspacePicked = Boolean(draft?.workspaceDir);
     state.activeSkill = draft?.activeSkill || null;
     updateWorkspaceLabel();
     updateSkillPill();
@@ -2616,11 +2620,17 @@
         document.body.classList.toggle("dark", state.darkMode);
         // Ask AI always opens a separate draft. A warm WebView may already
         // contain an unrelated conversation, workspace and pending drop.
+        if (msg.workspace_dir !== undefined) {
+          state.defaultWorkspaceDir = msg.workspace_dir || "";
+        }
         const files = Array.isArray(msg.attached_files) ? msg.attached_files : [];
         const handoff = Boolean(msg.draft_prompt || files.length);
         if (handoff) startNewSession();
-        if (handoff || (!state.activeSessionId && msg.workspace_dir && !state.workspaceDir)) {
-          state.workspaceDir = msg.workspace_dir || "";
+        if (
+          handoff ||
+          (!state.activeSessionId && !state.workspacePicked && msg.workspace_dir !== undefined)
+        ) {
+          state.workspaceDir = state.defaultWorkspaceDir;
           updateWorkspaceLabel();
         }
         if (msg.approval_policy && dom.approvalPolicySelect) {

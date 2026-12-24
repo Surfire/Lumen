@@ -3229,6 +3229,27 @@ impl ShellRuntime {
                 .set_settings_window_visible(self.settings_window.is_visible());
             let effects = self.core.borrow_mut().handle_ui_message(msg);
             self.execute_effects(effects);
+            self.maybe_prewarm_image_session();
+        }
+    }
+
+    /// Asynchronously prewarms `GemmaSearchSession` and its image vector cache as soon as
+    /// the user enters `img ` / `图 ` mode (even before typing the first search character).
+    fn maybe_prewarm_image_session(&self) {
+        if self.gemma_warming.get() {
+            return;
+        }
+        let should_warm = {
+            let core = self.core.borrow();
+            crate::search::is_raw_image_command(
+                &core.query,
+                !core.scope_stack.is_empty(),
+                core.mode.as_deref(),
+            ) && !core.engine.is_image_session_warm()
+                && core.engine.image_search_ready()
+        };
+        if should_warm {
+            self.spawn_warm_gemma_session();
         }
     }
 

@@ -58,7 +58,7 @@ pub use gemma::{
 };
 pub use image_search::{
     ImageCoverage, ImageSearchSession, MODEL_ID as IMAGE_MODEL_ID, coverage as image_coverage,
-    image_batch, image_scope, image_status,
+    has_image_vectors, image_batch, image_scope, image_status,
 };
 pub use index::{
     MftCandidateEntry, MftEnumOutcome, MftEnumSummary, MftVolumeProvider, MftVolumeRequest,

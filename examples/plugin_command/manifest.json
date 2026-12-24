@@ -1,0 +1,10 @@
+{
+  "protocol": 1,
+  "id": "org.lumen.example.text",
+  "version": "0.1.0",
+  "command": "text_stats",
+  "title": "Count characters and lines",
+  "permissions": ["input.text"],
+  "result": "text_stats",
+  "timeout_secs": 2
+}

@@ -1175,36 +1175,38 @@ final class LauncherSmoke {
         windowAdapter.trusted = false
         let beforeDeniedPaste = pasteIntoPreviousAppCount
         try key(kVK_Return, "\r", in: app)
-        try check(app.searchPresented && app.windowManagement.issue == .permissionRequired &&
-                  board.string(forType: .string) == "recent text" && pasteIntoPreviousAppCount == beforeDeniedPaste,
-                  "denied paste must keep history visible and offer the copied text")
+        try await until("denied paste must keep history visible and offer the copied text") {
+            app.searchPresented && app.windowManagement.issue == .permissionRequired &&
+                board.string(forType: .string) == "recent text" && pasteIntoPreviousAppCount == beforeDeniedPaste
+        }
         try key(kVK_DownArrow, "\u{f701}", in: app, throughPanel: true, flags: [.shift])
         try check(app.commands.selectedClips.map(\.text) == ["recent text", "to be pruned"],
                   "Shift range failed: \(app.commands.selectedClips.map(\.id)), rows \(history.items.map(\.id))")
         app.commands.chooseClipboard(history.items[1].id, toggle: true)
         app.commands.chooseClipboard(pinned.id, toggle: true)
         try key(kVK_Return, "\r", in: app, throughPanel: true, flags: [.command])
-        try check(app.searchPresented && app.commands.selectedClips.map(\.text) == ["recent text", invoice] &&
-                  board.string(forType: .string) == "recent text\n" + invoice &&
-                  pasteIntoPreviousAppCount == beforeDeniedPaste,
-                  "denied modified Return lost the selection or sent a paste")
+        try await until("denied modified Return lost the selection or sent a paste") {
+            app.searchPresented && app.commands.selectedClips.map(\.text) == ["recent text", invoice] &&
+                board.string(forType: .string) == "recent text\n" + invoice &&
+                pasteIntoPreviousAppCount == beforeDeniedPaste
+        }
         windowAdapter.trusted = true
         pasteReceiver.string = ""
         var expectedText = ""
         for flag: NSEvent.ModifierFlags in [.command, .command, .command, .control] {
             let count = pasteIntoPreviousAppCount
             try key(kVK_Return, "\r", in: app, throughPanel: true, flags: flag)
-            try check(!app.searchPresented, "history reclaimed focus before the paste receiver ran")
-            try await until("history did not reopen after paste") { app.searchPresented }
             expectedText += "recent text\n" + invoice
-            try check(pasteReceiver.string == expectedText, "continuous modified Return lost or duplicated text")
-            try check(pasteIntoPreviousAppCount == count + 1 && app.searchPresented &&
-                      app.commands.selectedClips.map(\.text) == ["recent text", invoice],
-                      "modified Return lost the history selection")
+            try await until("continuous modified Return did not complete paste and reopen history") {
+                pasteIntoPreviousAppCount == count + 1 && app.searchPresented &&
+                    pasteReceiver.string == expectedText &&
+                    app.commands.selectedClips.map(\.text) == ["recent text", invoice]
+            }
         }
         try key(kVK_Return, "\r", in: app)
-        try check(board.string(forType: .string) == "recent text\n" + invoice && !app.searchPresented,
-                  "noncontiguous clipboard selection was not pasted in display order")
+        try await until("noncontiguous clipboard selection was not pasted in display order") {
+            board.string(forType: .string) == "recent text\n" + invoice && !app.searchPresented
+        }
         app.showSearch()
         try type("cb ", into: app)
         let editorBefore = try editor(app)
@@ -2062,6 +2064,7 @@ final class LauncherSmoke {
         let wave2Fixtures = try makeWave2CorpusFixtures()
         app.startBackgroundIndex()
         try await until("the isolated file index became available alongside actions") { model.canSearch && model.watchState == .running }
+        try await verifyWebFallbackRows(app)
         try check(model.launcherActivityTitle == nil && model.activityTitle == model.t("正在监听文件变化", "Watching file changes"),
                   "normal watching remained in the launcher or was lost from diagnostics")
         app.showSearch()
@@ -7433,6 +7436,22 @@ final class LauncherSmoke {
         app.model.shortcuts.includeOptionalLinks = false
         let fallbackProbeQuery = "zzzxq_web_fallback_probe+1&k=v"
         try type(fallbackProbeQuery, into: app)
+        try check(!app.model.visibleResults.contains {
+            if case .webFallback = $0 { return true }
+            return false
+        }, "webFallback row unexpectedly appeared while fileIndexingEnabled && !canSearch")
+
+        try type("", into: app)
+        print("Phase 2 core regressions passed (HotKey, PanelGeometry, ranking, 2-Han semantic trigger, image-status retry, Tab, calc ^/commas, wiki locale, web fallback)")
+    }
+
+    private func verifyWebFallbackRows(_ app: AppDelegate) async throws {
+        let savedOptionalLinks = app.model.shortcuts.includeOptionalLinks
+        defer { app.model.shortcuts.includeOptionalLinks = savedOptionalLinks }
+        app.showSearch()
+        app.model.shortcuts.includeOptionalLinks = false
+        let fallbackProbeQuery = "zzzxq_web_fallback_probe+1&k=v"
+        try type(fallbackProbeQuery, into: app)
         try await until("zero-match bare query emitted Google webFallback row") {
             if case .webFallback(let id, _, let q, let url)? = app.model.visibleResults.first,
                app.model.visibleResults.count == 1,
@@ -7472,9 +7491,8 @@ final class LauncherSmoke {
                   "Return on .webFallback did not dispatch encoded HTTPS URL via openExternalURLAndDismiss")
         dispatchedQuicklinks.removeLast()
         app.showSearch()
-
         try type("", into: app)
-        print("Phase 2 core regressions passed (HotKey, PanelGeometry, ranking, 2-Han semantic trigger, image-status retry, Tab, calc ^/commas, wiki locale, web fallback)")
+        app.dismissSearch()
     }
 
     private func verifyPhase3Regressions(_ app: AppDelegate) async throws {

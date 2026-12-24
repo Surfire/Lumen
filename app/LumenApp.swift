@@ -682,10 +682,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 self?.scheduleSearchPresentationUpdate()
             }
         }.store(in: &cancellables)
-        clipboard.$items.dropFirst().sink { [weak self] items in
+        clipboard.$items.dropFirst().sink { [weak self] _ in
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.commands.isClipboardCommand else { return }
-                self.commands.updateClipboard(items)
+                self.commands.updateClipboard(self.clipboard.items)
                 self.updatePresentation()
             }
         }.store(in: &cancellables)

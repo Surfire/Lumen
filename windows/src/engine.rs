@@ -3812,11 +3812,12 @@ pub fn localize_index_error(raw: &str, is_zh: bool) -> String {
 
 pub(crate) fn path_is_covered_by(ancestors: &[PathBuf], candidate: &Path) -> bool {
     ancestors.iter().any(|ancestor| {
-        if candidate == ancestor || candidate.starts_with(ancestor) {
-            return true;
-        }
+        let covered = candidate == ancestor || candidate.starts_with(ancestor);
         #[cfg(windows)]
         {
+            if covered {
+                return true;
+            }
             let a = ancestor
                 .to_string_lossy()
                 .replace('/', "\\")
@@ -3833,9 +3834,7 @@ pub(crate) fn path_is_covered_by(ancestors: &[PathBuf], candidate: &Path) -> boo
                         .is_some_and(|rest| rest.starts_with('\\')))
         }
         #[cfg(not(windows))]
-        {
-            false
-        }
+        covered
     })
 }
 

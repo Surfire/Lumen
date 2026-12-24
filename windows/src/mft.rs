@@ -790,17 +790,15 @@ fn probe_directory(path: &Path) -> bool {
     let Ok(metadata) = std::fs::symlink_metadata(path) else {
         return false;
     };
-    if !metadata.is_dir() {
-        return false;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         let flags = classify_mft_attributes(metadata.file_attributes());
-        !flags.is_reparse_point && !flags.is_cloud_placeholder
+        if flags.is_reparse_point || flags.is_cloud_placeholder {
+            return false;
+        }
     }
-    #[cfg(not(windows))]
-    true
+    metadata.is_dir()
 }
 
 /// Evaluates whether MFT enumeration should be attempted for `roots` on `drive`:

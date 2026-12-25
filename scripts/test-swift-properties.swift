@@ -4763,6 +4763,9 @@ struct SwiftPropertyRunner {
         try await runAsyncSuite("Image Search Dynamic 48->96->160->240 Expansion, Scroll/Selection Stability & Stale Cancellation") {
             try await testImageSearchProgressiveExpansionAndCancellation()
         }
+        try await runAsyncSuite("Shared semanticLane Zero-HoL Concurrency (Blocked Text Semantic vs Immediate warmImages & searchImages)") {
+            try await testSharedSemanticLaneZeroHeadOfLineBlocking()
+        }
 
         print("ALL SWIFT PROPERTY SUITES PASSED: suites=\(gSuitesPassed) assertions=\(gChecksPassed)")
     }
@@ -5118,14 +5121,17 @@ private func testImageSearchSharedSemanticLanePrewarmAndLifecycle() async throws
     final class RecordedRequests: @unchecked Sendable {
         let lock = NSLock()
         var entries: [(projector: String?, mode: String?, query: String?, limit: Int?)] = []
-        var holdGate: DispatchSemaphore?
-        var startedGate: DispatchSemaphore?
+        var imageHoldGate: DispatchSemaphore?
+        var imageStartedGate: DispatchSemaphore?
+        var textHoldGate: DispatchSemaphore?
+        var textStartedGate: DispatchSemaphore?
 
         func record(config: SemanticHandleConfig, request: SearchRequest) {
             lock.lock()
             entries.append((config.projector?.path, request.mode, request.query, request.limit))
-            let started = startedGate
-            let hold = holdGate
+            let isImage = request.mode == "image" || request.mode == "warm"
+            let started = isImage ? imageStartedGate : textStartedGate
+            let hold = isImage ? imageHoldGate : textHoldGate
             lock.unlock()
             started?.signal()
             hold?.wait()
@@ -5344,43 +5350,59 @@ private func testImageSearchSharedSemanticLanePrewarmAndLifecycle() async throws
                   engine.isImageSearchWarm(projector: customProjector, customProjector: true),
                   "pushDirectoryScope() destructively closed warm image/semantic lanes")
 
-    // 5. discardQueuedImages() drops stale intermediate "image" requests on shared semanticLane without dropping "semantic".
+    // 5. discardQueuedImages() drops stale intermediate "image" requests on shared semanticLane without dropping queued "semantic".
     recorder.clear()
-    let started = DispatchSemaphore(value: 0)
-    let hold = DispatchSemaphore(value: 0)
-    recorder.startedGate = started
-    recorder.holdGate = hold
+    let imageStarted = DispatchSemaphore(value: 0)
+    let imageHold = DispatchSemaphore(value: 0)
+    let textStarted = DispatchSemaphore(value: 0)
+    let textHold = DispatchSemaphore(value: 0)
+    recorder.imageStartedGate = imageStarted
+    recorder.imageHoldGate = imageHold
+    recorder.textStartedGate = textStarted
+    recorder.textHoldGate = textHold
 
-    var activeDone = false
+    var activeImageDone = false
     engine.searchImages("first-active", projector: defaultProjector, customProjector: false) { _ in
-        activeDone = true
+        activeImageDone = true
     }
-    try propCheck(started.wait(timeout: .now() + 1.0) == .success, "active request did not start on worker queue")
-    // Now worker queue is busy holding "first-active". Queue a text semantic request AND two intermediate image requests:
-    recorder.startedGate = nil
+    var activeTextDone = false
+    engine.searchSemantic("first-text-active") { _ in
+        activeTextDone = true
+    }
+    try propCheck(imageStarted.wait(timeout: .now() + 1.0) == .success, "active image request did not start on imageQueue")
+    try propCheck(textStarted.wait(timeout: .now() + 1.0) == .success, "active text request did not start on textQueue")
+
+    // Both independent channels are now holding their active requests; queue a text semantic request AND two intermediate image requests:
+    recorder.imageStartedGate = nil
+    recorder.textStartedGate = nil
     var textSemanticDone = false
     engine.searchSemantic("keep-text-semantic") { _ in textSemanticDone = true }
     engine.searchImages("stale-鹿", projector: defaultProjector, customProjector: false) { _ in }
     engine.searchImages("stale-鹿鸣", projector: defaultProjector, customProjector: false) { _ in }
     // Discard queued image requests (as happens on keystroke edit / clear):
     engine.discardQueuedImages()
-    // Enqueue final image query and release the active worker:
+    // Enqueue final image query and release both channels:
     var finalImageDone = false
     engine.searchImages("final-鹿鸣山", projector: defaultProjector, customProjector: false) { _ in
         finalImageDone = true
     }
-    recorder.holdGate = nil
-    hold.signal()
+    recorder.textHoldGate = nil
+    recorder.imageHoldGate = nil
+    textHold.signal()
+    imageHold.signal()
 
     let queueDeadline = ContinuousClock.now + .seconds(2)
-    while (!activeDone || !textSemanticDone || !finalImageDone) && ContinuousClock.now < queueDeadline {
+    while (!activeImageDone || !activeTextDone || !textSemanticDone || !finalImageDone) && ContinuousClock.now < queueDeadline {
         try await Task.sleep(for: .milliseconds(10))
     }
-    try propCheck(activeDone && textSemanticDone && finalImageDone,
+    try propCheck(activeImageDone && activeTextDone && textSemanticDone && finalImageDone,
                   "queued semantic/final image requests did not complete")
-    let executedQueries = recorder.snapshot().compactMap(\.query)
-    try propCheck(executedQueries == ["first-active", "keep-text-semantic", "final-鹿鸣山"],
-                  "stale intermediate image queries were not discarded from semanticLane: \(executedQueries)")
+    let executedImageQueries = recorder.snapshot().filter { $0.mode == "image" }.compactMap(\.query)
+    let executedTextQueries = recorder.snapshot().filter { $0.mode == "semantic" }.compactMap(\.query)
+    try propCheck(executedImageQueries == ["first-active", "final-鹿鸣山"],
+                  "stale intermediate image queries were not discarded from semanticLane: \(executedImageQueries)")
+    try propCheck(executedTextQueries == ["first-text-active", "keep-text-semantic"],
+                  "discardQueuedImages() unexpectedly dropped queued text semantic query: \(executedTextQueries)")
 
     // 6. CoreSemanticLane Stage-2 idle timeout resets isWarm to false; true lifecycle invalidation closes lanes.
     let shortLane = CoreSemanticLane(
@@ -5885,4 +5907,312 @@ private func testImageSearchProgressiveExpansionAndCancellation() async throws {
     let betaRequests = recorder.snapshot().filter { $0.query == "beta" }
     try propCheck(betaRequests.count == 1 && betaRequests[0].limit == 48,
                   "expected beta query to reset limit to 48, got \(betaRequests)")
+}
+
+@MainActor
+private func testSharedSemanticLaneZeroHeadOfLineBlocking() async throws {
+    let tmp = try makeTempDirectory("semantic-lane-zero-hol")
+    defer { try? FileManager.default.removeItem(at: tmp) }
+
+    let gemmaHome = tmp.appendingPathComponent("Gemma2", isDirectory: true)
+    try FileManager.default.createDirectory(at: gemmaHome, withIntermediateDirectories: true)
+    let defaultName = GemmaAssetManager.bundledManifest?.projectorName ?? "mmproj-embeddinggemma-2-Q8_0.gguf"
+    let defaultProjector = gemmaHome.appendingPathComponent(defaultName)
+    try Data("default-mmproj".utf8).write(to: defaultProjector)
+
+    let corpusDir = tmp.appendingPathComponent("corpus", isDirectory: true)
+    try FileManager.default.createDirectory(at: corpusDir, withIntermediateDirectories: true)
+    let deerImage = corpusDir.appendingPathComponent("deer.png")
+    let noteFile = corpusDir.appendingPathComponent("notes.md")
+    try Data("resident-deer-png".utf8).write(to: deerImage)
+    try Data("semantic-notes".utf8).write(to: noteFile)
+    let dbURL = tmp.appendingPathComponent("index.sqlite")
+
+    let deerHit = SearchHit(
+        path: deerImage.path,
+        name: "deer.png",
+        kind: "file",
+        availability: "local",
+        matched_by: "image_embedding",
+        snippet: nil,
+        document_stamp: nil,
+        pdf_page: nil
+    )
+    let noteHit = SearchHit(
+        path: noteFile.path,
+        name: "notes.md",
+        kind: "file",
+        availability: "local",
+        matched_by: "semantic",
+        snippet: "semantic-notes",
+        document_stamp: nil,
+        pdf_page: nil
+    )
+
+    final class ZeroHoLProbe: @unchecked Sendable {
+        private let lock = NSLock()
+        let semanticStarted = DispatchSemaphore(value: 0)
+        let releaseSemantic = DispatchSemaphore(value: 0)
+        private var currentInFlight = 0
+        private(set) var maxConcurrentInFlight = 0
+        private(set) var semanticStillBlocked = false
+        private(set) var events: [(mode: String?, query: String?, projector: String?, overlappedWithBlockedSemantic: Bool)] = []
+
+        func handle(config: SemanticHandleConfig, request: SearchRequest, deerHit: SearchHit, noteHit: SearchHit) -> SearchReply {
+            lock.lock()
+            currentInFlight += 1
+            if currentInFlight > maxConcurrentInFlight {
+                maxConcurrentInFlight = currentInFlight
+            }
+            let isSemantic = request.mode == "semantic"
+            if isSemantic {
+                semanticStillBlocked = true
+            }
+            let overlapped = !isSemantic && semanticStillBlocked
+            events.append((request.mode, request.query, config.projector?.path, overlapped))
+            lock.unlock()
+
+            defer {
+                lock.lock()
+                if isSemantic {
+                    semanticStillBlocked = false
+                }
+                currentInFlight -= 1
+                lock.unlock()
+            }
+
+            if isSemantic {
+                semanticStarted.signal()
+                releaseSemantic.wait()
+                return SearchReply(id: request.id, hits: [noteHit], valid: nil, error: nil)
+            }
+            if request.mode == "warm" {
+                return SearchReply(id: request.id, hits: [], valid: nil, error: nil)
+            }
+            return SearchReply(id: request.id, hits: [deerHit], valid: nil, error: nil)
+        }
+
+        func stateSnapshot() -> (
+            inFlight: Int,
+            maxConcurrent: Int,
+            semanticBlocked: Bool,
+            events: [(mode: String?, query: String?, projector: String?, overlappedWithBlockedSemantic: Bool)]
+        ) {
+            lock.lock()
+            defer { lock.unlock() }
+            return (currentInFlight, maxConcurrentInFlight, semanticStillBlocked, events)
+        }
+    }
+
+    // 1. Direct CoreSemanticLane queue separation, label/QoS, and discardQueuedNonImage() verification.
+    final class DirectLaneGate: @unchecked Sendable {
+        private let lock = NSLock()
+        let textStarted = DispatchSemaphore(value: 0)
+        let imageStarted = DispatchSemaphore(value: 0)
+        let releaseText = DispatchSemaphore(value: 0)
+        let releaseImage = DispatchSemaphore(value: 0)
+        private var holdActive = true
+        private var executedQueries: [String] = []
+
+        func setHoldActive(_ enabled: Bool) {
+            lock.withLock { holdActive = enabled }
+        }
+
+        func snapshotExecuted() -> [String] {
+            lock.withLock { executedQueries }
+        }
+
+        func handle(_ request: SearchRequest) -> SearchReply {
+            let query = request.query ?? ""
+            let isImage = request.mode == "image" || request.mode == "warm"
+            let shouldHold = lock.withLock { () -> Bool in
+                executedQueries.append(query)
+                return holdActive
+            }
+            if shouldHold {
+                if isImage {
+                    imageStarted.signal()
+                    releaseImage.wait()
+                } else {
+                    textStarted.signal()
+                    releaseText.wait()
+                }
+            }
+            return SearchReply(id: request.id, hits: [], valid: nil, error: nil)
+        }
+    }
+
+    let directGate = DirectLaneGate()
+    let directLane = CoreSemanticLane(
+        label: "lumen.core.semantic",
+        config: SemanticHandleConfig(
+            database: dbURL,
+            gemmaHome: gemmaHome,
+            openAIURL: nil,
+            openAIModel: nil,
+            allowLanHttp: false,
+            projector: nil
+        ),
+        idleTimeout: 300
+    ) { _, request in
+        directGate.handle(request)
+    }
+    try propCheck(directLane.worker.textQueue.label == "lumen.core.semantic.text" &&
+                  directLane.worker.imageQueue.label == "lumen.core.semantic.image",
+                  "unexpected CoreSemanticWorker queue labels: text=\(directLane.worker.textQueue.label) image=\(directLane.worker.imageQueue.label)")
+    try propCheck(directLane.worker.textQueue.qos == .userInitiated &&
+                  directLane.worker.imageQueue.qos == .userInitiated,
+                  "CoreSemanticWorker textQueue/imageQueue must both run at .userInitiated QoS")
+
+    directLane.enqueue(SearchRequest(id: 1, query: "active-text", mode: "semantic")) { _ in }
+    directLane.enqueue(SearchRequest(id: 2, query: "active-image", mode: "image")) { _ in }
+    try propCheck(directGate.textStarted.wait(timeout: .now() + 2.0) == .success &&
+                  directGate.imageStarted.wait(timeout: .now() + 2.0) == .success,
+                  "directLane did not dispatch text and image concurrently")
+    directGate.setHoldActive(false)
+
+    directLane.enqueue(SearchRequest(id: 3, query: "drop-queued-text", mode: "semantic")) { _ in }
+    var preservedQueuedImageResult: Result<SearchReply, SearchFailure>?
+    var preservedQueuedImageCont: CheckedContinuation<Result<SearchReply, SearchFailure>, Never>?
+    directLane.enqueue(SearchRequest(id: 4, query: "keep-queued-image", mode: "image")) { result in
+        if let cont = preservedQueuedImageCont {
+            preservedQueuedImageCont = nil
+            cont.resume(returning: result)
+        } else {
+            preservedQueuedImageResult = result
+        }
+    }
+    try propCheck(directLane.isBusy && directLane.isImageBusy &&
+                  directLane.hasQueuedRequests && directLane.hasQueuedImageRequests,
+                  "expected both channels active and queued before discardQueuedNonImage()")
+    directLane.discardQueuedNonImage()
+    try propCheck(directLane.hasQueuedRequests && directLane.hasQueuedImageRequests,
+                  "discardQueuedNonImage() unexpectedly dropped queuedImage")
+
+    directGate.releaseText.signal()
+    directGate.releaseImage.signal()
+    if preservedQueuedImageResult == nil {
+        _ = await withCheckedContinuation { continuation in
+            preservedQueuedImageCont = continuation
+        }
+    }
+    await directLane.stopAndWait()
+    let directExecuted = directGate.snapshotExecuted()
+    try propCheck(!directExecuted.contains("drop-queued-text") && directExecuted.contains("keep-queued-image"),
+                  "discardQueuedNonImage() did not drop queued text while keeping queued image: \(directExecuted)")
+
+    // 2. Zero-sleep end-to-end LauncherEngine test:
+    //    Block a `mode: "semantic"` request on `releaseSemantic` (simulating a 20s 709 MB text vector matrix reload),
+    //    then fire BOTH `warmImages` (`mode: "warm"`) AND `searchImages` (`mode: "image"`) on the EXACT SAME shared `semanticLane`.
+    let probe = ZeroHoLProbe()
+    let engine = LauncherEngine(
+        executable: URL(fileURLWithPath: "/usr/bin/true"),
+        database: dbURL,
+        syntheticRoot: corpusDir,
+        gemmaHome: gemmaHome,
+        useCoreLibrary: true
+    )
+    defer { engine.close() }
+    engine.semanticRequestHandlerForTesting = { config, request in
+        probe.handle(config: config, request: request, deerHit: deerHit, noteHit: noteHit)
+    }
+
+    var semanticResultValue: Result<[SearchHit], SearchFailure>?
+    var semanticContinuation: CheckedContinuation<Result<[SearchHit], SearchFailure>, Never>?
+    engine.searchSemantic("slow-709mb-text-vector-reload") { result in
+        if let continuation = semanticContinuation {
+            semanticContinuation = nil
+            continuation.resume(returning: result)
+        } else {
+            semanticResultValue = result
+        }
+    }
+
+    // Wait for `mode: "semantic"` to enter `worker.textQueue` and block on `releaseSemantic`.
+    try propCheck(probe.semanticStarted.wait(timeout: .now() + 2.0) == .success,
+                  "mode=semantic request did not start on worker.textQueue")
+    try propCheck(semanticResultValue == nil, "blocked mode=semantic unexpectedly completed before semaphore release")
+    try propCheck(engine.hasSemanticLane && !engine.hasImageLane,
+                  "searchSemantic did not initialize shared semanticLane")
+    try propCheck(!engine.isImageSearchWarm,
+                  "shared semanticLane must not report warm before blocked mode=semantic or warmImages completes")
+
+    // While `mode: "semantic"` is STILL blocked in flight, fire BOTH `warmImages` (`mode: "warm"`)
+    // AND `searchImages` (`mode: "image"`) on the exact same shared `semanticLane`!
+    let imageStart = ContinuousClock.now
+    engine.warmImages(projector: defaultProjector, customProjector: false)
+    let imageResult: Result<[SearchHit], SearchFailure> = await withCheckedContinuation { continuation in
+        engine.searchImages("deer", projector: defaultProjector, customProjector: false) { result in
+            continuation.resume(returning: result)
+        }
+    }
+    let imageElapsed = imageStart.duration(to: .now)
+    let imageElapsedMs = Double(imageElapsed.components.seconds) * 1000.0
+        + Double(imageElapsed.components.attoseconds) / 1e15
+
+    // Assert BOTH `warmImages` and `searchImages` completed immediately BEFORE releasing `releaseSemantic`!
+    let midSnapshot = probe.stateSnapshot()
+    try propCheck(semanticResultValue == nil && midSnapshot.semanticBlocked,
+                  "mode=semantic was not still blocked when warmImages + searchImages completed")
+    try propCheck(engine.hasSemanticLane && !engine.hasImageLane,
+                  "warmImages/searchImages spawned a separate imageLane instead of sharing semanticLane")
+    try propCheck(engine.isImageSearchWarm,
+                  "warmImages did not mark shared semanticLane warm while mode=semantic was blocked")
+    try propCheck(midSnapshot.maxConcurrent >= 2,
+                  "expected concurrent textQueue + imageQueue execution (maxConcurrent >= 2), got \(midSnapshot.maxConcurrent)")
+    try propCheck(imageElapsedMs < 250.0,
+                  "image warm + search blocked for \(String(format: "%.2f", imageElapsedMs)) ms while text semantic was held")
+
+    let imageHits = try propUnwrap(try? imageResult.get(), "searchImages failed while mode=semantic was blocked: \(imageResult)")
+    try propCheck(imageHits.map(\.name) == ["deer.png"],
+                  "unexpected image hits while mode=semantic was blocked: \(imageHits.map(\.name))")
+
+    try propCheck(midSnapshot.events.count == 3 &&
+                  midSnapshot.events[0].mode == "semantic" &&
+                  midSnapshot.events[1].mode == "warm" && midSnapshot.events[1].overlappedWithBlockedSemantic &&
+                  midSnapshot.events[1].projector == nil &&
+                  midSnapshot.events[2].mode == "image" && midSnapshot.events[2].query == "deer" &&
+                  midSnapshot.events[2].overlappedWithBlockedSemantic &&
+                  midSnapshot.events[2].projector == nil,
+                  "expected semantic + concurrent warm + concurrent image on shared handle, got \(midSnapshot.events)")
+
+    // Release the blocked `mode: "semantic"` semaphore and verify both semantic completion and `closeSemanticAndWait()` (`stopAndWait()`) finish cleanly.
+    probe.releaseSemantic.signal()
+    let semanticResult: Result<[SearchHit], SearchFailure>
+    if let existing = semanticResultValue {
+        semanticResult = existing
+    } else {
+        semanticResult = await withCheckedContinuation { continuation in
+            semanticContinuation = continuation
+        }
+    }
+    let semanticHits = try propUnwrap(try? semanticResult.get(), "released mode=semantic failed: \(semanticResult)")
+    try propCheck(semanticHits.map(\.name) == ["notes.md"],
+                  "released mode=semantic did not return notes.md: \(semanticHits.map(\.name))")
+
+    await engine.closeSemanticAndWait()
+    let finalSnapshot = probe.stateSnapshot()
+    try propCheck(!engine.hasSemanticLane && !engine.hasImageLane && !engine.isImageSearchWarm && finalSnapshot.inFlight == 0,
+                  "closeSemanticAndWait() did not cleanly drain and tear down shared semanticLane")
+
+    // 3. Verify `stopAndWait()` safely awaits an in-flight worker call before returning without deadlocking MainActor.
+    let stopProbe = ZeroHoLProbe()
+    engine.semanticRequestHandlerForTesting = { config, request in
+        stopProbe.handle(config: config, request: request, deerHit: deerHit, noteHit: noteHit)
+    }
+    engine.searchSemantic("inflight-during-stop") { _ in }
+    try propCheck(stopProbe.semanticStarted.wait(timeout: .now() + 2.0) == .success,
+                  "inflight-during-stop request did not start")
+    var mainActorYieldedWhileWorkerInFlight = false
+    DispatchQueue.main.async {
+        mainActorYieldedWhileWorkerInFlight = stopProbe.stateSnapshot().inFlight == 1
+        DispatchQueue.global(qos: .userInitiated).async {
+            stopProbe.releaseSemantic.signal()
+        }
+    }
+    await engine.closeSemanticAndWait()
+    try propCheck(mainActorYieldedWhileWorkerInFlight,
+                  "closeSemanticAndWait() either blocked MainActor or returned before waiting on in-flight worker call")
+    try propCheck(stopProbe.stateSnapshot().inFlight == 0 && !engine.hasSemanticLane,
+                  "closeSemanticAndWait() returned while worker call was still in flight")
 }

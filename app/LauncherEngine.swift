@@ -831,7 +831,7 @@ final class LauncherEngine {
         let lane = usesSharedSemanticLaneForImages(projector: projector, customProjector: customProjector)
             ? ensureSemanticLane()
             : ensureImageLane(projector: projector)
-        guard !lane.isImageWarm, !lane.isBusy, !lane.hasQueuedRequests else { return }
+        guard !lane.isImageWarm, !lane.isImageBusy, !lane.hasQueuedImageRequests else { return }
         nextID &+= 1
         let request = SearchRequest(id: nextID, query: "", mode: "warm")
         lane.enqueue(request) { _ in }
@@ -1935,7 +1935,7 @@ final class CoreSearchConnection {
     }
 }
 
-struct SemanticHandleConfig: Equatable {
+struct SemanticHandleConfig: Equatable, Sendable {
     let database: URL
     let gemmaHome: URL?
     let openAIURL: String?
@@ -1944,30 +1944,77 @@ struct SemanticHandleConfig: Equatable {
     let projector: URL?
 }
 
-// The handle is confined to this serial queue until the worker's last reference
-// is released. The main actor only schedules requests, idle shutdowns, and replies.
+private final class SemanticHandleBox: @unchecked Sendable {
+    let raw: OpaquePointer
+    private let lock = NSLock()
+    private let inFlightGroup = DispatchGroup()
+    private var closed = false
+
+    init(_ raw: OpaquePointer) {
+        self.raw = raw
+    }
+
+    func acquire() -> OpaquePointer? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed else { return nil }
+        inFlightGroup.enter()
+        return raw
+    }
+
+    func release() {
+        inFlightGroup.leave()
+    }
+
+    func closeAndWait() {
+        lock.lock()
+        let shouldClose = !closed
+        closed = true
+        lock.unlock()
+        inFlightGroup.wait()
+        if shouldClose {
+            lumen_semantic_close(raw)
+        }
+    }
+
+    deinit {
+        if !closed {
+            lumen_semantic_close(raw)
+        }
+    }
+}
+
+// Text (`mode: "semantic"`) and image (`mode: "image"` / `"warm"`) channels share one
+// `LumenSemanticHandle` across independent queues so image prewarm/search never blocks
+// behind a text vector matrix reload, while close waits for all in-flight FFI calls.
 final class CoreSemanticWorker: @unchecked Sendable {
-    let queue: DispatchQueue
+    let textQueue: DispatchQueue
+    let imageQueue: DispatchQueue
+    private let closeQueue: DispatchQueue
     private let config: SemanticHandleConfig
     private let requestHandlerForTesting: (@Sendable (SemanticHandleConfig, SearchRequest) throws -> SearchReply)?
-    private var handle: OpaquePointer?
+    private let lock = NSLock()
+    private let activeCallsGroup = DispatchGroup()
+    private var minValidGeneration: UInt64 = 0
+    private var handleBox: SemanticHandleBox?
 
     init(
         label: String,
         config: SemanticHandleConfig,
         requestHandlerForTesting: (@Sendable (SemanticHandleConfig, SearchRequest) throws -> SearchReply)? = nil
     ) {
-        self.queue = DispatchQueue(label: label, qos: .userInitiated)
+        self.textQueue = DispatchQueue(label: "\(label).text", qos: .userInitiated)
+        self.imageQueue = DispatchQueue(label: "\(label).image", qos: .userInitiated)
+        self.closeQueue = DispatchQueue(label: "\(label).close", qos: .userInitiated)
         self.config = config
         self.requestHandlerForTesting = requestHandlerForTesting
     }
 
     deinit {
-        lumen_semantic_close(handle)
+        handleBox?.closeAndWait()
     }
 
-    func open() -> OpaquePointer? {
-        if let handle { return handle }
+    private func openRawHandleLocked() -> OpaquePointer? {
         struct ConfigPayload: Encodable {
             let gemma_home: String?
             let openai_url: String?
@@ -1984,33 +2031,147 @@ final class CoreSemanticWorker: @unchecked Sendable {
         )
         guard var bytes = try? JSONEncoder().encode(payload) else { return nil }
         bytes.append(0)
-        handle = config.database.path.withCString { db in
+        return config.database.path.withCString { db in
             bytes.withUnsafeBytes { buffer in
                 lumen_semantic_open_json(db, buffer.bindMemory(to: CChar.self).baseAddress)
             }
         }
-        return handle
     }
 
-    func trimIdle(maxIdleSeconds: UInt64 = 0) -> Bool {
-        guard let handle else { return false }
-        return lumen_semantic_trim_idle(handle, maxIdleSeconds) == 1
+    func trimIdle(maxIdleSeconds: UInt64 = 0, generation: UInt64? = nil) -> Bool {
+        lock.lock()
+        if let generation, generation < minValidGeneration {
+            lock.unlock()
+            return false
+        }
+        guard let existing = handleBox, let raw = existing.acquire() else {
+            lock.unlock()
+            return false
+        }
+        activeCallsGroup.enter()
+        lock.unlock()
+        defer {
+            existing.release()
+            activeCallsGroup.leave()
+        }
+        return lumen_semantic_trim_idle(raw, maxIdleSeconds) == 1
+    }
+
+    func scheduleTrimIdle(maxIdleSeconds: UInt64, generation: UInt64) {
+        closeQueue.async { [self] in
+            _ = self.trimIdle(maxIdleSeconds: maxIdleSeconds, generation: generation)
+        }
+    }
+
+    func scheduleIdleClose(generation: UInt64) {
+        let detached: SemanticHandleBox?
+        lock.lock()
+        guard generation >= minValidGeneration else {
+            lock.unlock()
+            return
+        }
+        detached = handleBox
+        handleBox = nil
+        lock.unlock()
+        guard let detached else { return }
+        closeQueue.async {
+            detached.closeAndWait()
+        }
+    }
+
+    private func detachHandleForClose(beforeGeneration generation: UInt64) -> SemanticHandleBox? {
+        lock.withLock {
+            if generation > minValidGeneration {
+                minValidGeneration = generation
+            }
+            let detached = handleBox
+            handleBox = nil
+            return detached
+        }
+    }
+
+    func scheduleClose(beforeGeneration generation: UInt64) {
+        guard let detached = detachHandleForClose(beforeGeneration: generation) else { return }
+        closeQueue.async {
+            detached.closeAndWait()
+        }
+    }
+
+    func closeAndWait(beforeGeneration generation: UInt64) async {
+        let detached = detachHandleForClose(beforeGeneration: generation)
+        let drainGroup = DispatchGroup()
+        drainGroup.enter()
+        textQueue.async { drainGroup.leave() }
+        drainGroup.enter()
+        imageQueue.async { drainGroup.leave() }
+        await withCheckedContinuation { continuation in
+            closeQueue.async { [self] in
+                drainGroup.wait()
+                detached?.closeAndWait()
+                self.activeCallsGroup.wait()
+                continuation.resume()
+            }
+        }
     }
 
     func close() {
-        lumen_semantic_close(handle)
-        handle = nil
+        let detached: SemanticHandleBox?
+        lock.lock()
+        detached = handleBox
+        handleBox = nil
+        lock.unlock()
+        detached?.closeAndWait()
+        activeCallsGroup.wait()
     }
 
-    func request(_ request: SearchRequest) throws -> SearchReply {
+    func request(_ request: SearchRequest, generation: UInt64 = 0) throws -> SearchReply {
         if let requestHandlerForTesting {
+            lock.lock()
+            guard generation >= minValidGeneration else {
+                lock.unlock()
+                throw SearchFailure("Semantic search cancelled")
+            }
+            activeCallsGroup.enter()
+            lock.unlock()
+            defer { activeCallsGroup.leave() }
             let reply = try requestHandlerForTesting(config, request)
             if let error = reply.error { throw SearchFailure(error) }
             return reply
         }
-        guard let handle = open() else { throw SearchFailure("failed to open semantic search handle") }
+        lock.lock()
+        guard generation >= minValidGeneration else {
+            lock.unlock()
+            throw SearchFailure("Semantic search cancelled")
+        }
+        let acquired: (box: SemanticHandleBox, raw: OpaquePointer)?
+        if let existing = handleBox, let raw = existing.acquire() {
+            acquired = (existing, raw)
+        } else {
+            handleBox = nil
+            if let opened = openRawHandleLocked() {
+                let created = SemanticHandleBox(opened)
+                if let raw = created.acquire() {
+                    handleBox = created
+                    acquired = (created, raw)
+                } else {
+                    acquired = nil
+                }
+            } else {
+                acquired = nil
+            }
+        }
+        guard let acquired else {
+            lock.unlock()
+            throw SearchFailure("failed to open semantic search handle")
+        }
+        activeCallsGroup.enter()
+        lock.unlock()
+        defer {
+            acquired.box.release()
+            activeCallsGroup.leave()
+        }
         let reply: SearchReply = try CoreFFI.decodeReply(request) { json in
-            lumen_semantic_search_json(handle, json)
+            lumen_semantic_search_json(acquired.raw, json)
         }
         guard reply.id == request.id || reply.id == nil && reply.error != nil else {
             throw SearchFailure("Invalid response from lumen core")
@@ -2028,17 +2189,28 @@ final class CoreSemanticLane {
         let complete: ServeCompletion
     }
 
+    private static func isImageChannelMode(_ mode: String?) -> Bool {
+        mode == "image" || mode == "warm"
+    }
+
     let worker: CoreSemanticWorker
     private let tracksSemanticAsImageWarm: Bool
     private var idleTimeout: TimeInterval
     private var generation: UInt64 = 0
-    private var active: Pending?
-    private var queued: [Pending] = []
+    private var activeText: Pending?
+    private var queuedText: [Pending] = []
+    private var activeImage: Pending?
+    private var queuedImage: [Pending] = []
     private var idleWorkItem: DispatchWorkItem?
     private(set) var isWarm = false
     private(set) var isImageWarm = false
-    var isBusy: Bool { active != nil }
-    var hasQueuedRequests: Bool { !queued.isEmpty }
+    var isBusy: Bool { activeText != nil || activeImage != nil }
+    var isImageBusy: Bool { activeImage != nil }
+    var hasQueuedRequests: Bool { !queuedText.isEmpty || !queuedImage.isEmpty }
+    var hasQueuedImageRequests: Bool { !queuedImage.isEmpty }
+    private var isCompletelyIdle: Bool {
+        activeText == nil && queuedText.isEmpty && activeImage == nil && queuedImage.isEmpty
+    }
 
     init(
         label: String,
@@ -2057,7 +2229,7 @@ final class CoreSemanticLane {
 
     func updateIdleTimeout(_ timeout: TimeInterval) {
         idleTimeout = timeout
-        if active == nil && queued.isEmpty && idleWorkItem != nil {
+        if isCompletelyIdle && idleWorkItem != nil {
             armIdleTimeout()
         }
     }
@@ -2066,85 +2238,126 @@ final class CoreSemanticLane {
         idleWorkItem?.cancel()
         idleWorkItem = nil
         let pending = Pending(request: request, explicit: explicit, complete: complete)
-        if explicit {
-            queued.insert(pending, at: 0)
-        } else {
-            if let mode = request.mode {
-                queued.removeAll { !$0.explicit && $0.request.mode == mode }
+        if Self.isImageChannelMode(request.mode) {
+            if explicit {
+                queuedImage.insert(pending, at: 0)
+            } else {
+                if let mode = request.mode {
+                    queuedImage.removeAll { !$0.explicit && $0.request.mode == mode }
+                }
+                queuedImage.append(pending)
             }
-            queued.append(pending)
+            sendNextImage()
+        } else {
+            if explicit {
+                queuedText.insert(pending, at: 0)
+            } else {
+                let mode = request.mode
+                queuedText.removeAll { !$0.explicit && $0.request.mode == mode }
+                queuedText.append(pending)
+            }
+            sendNextText()
         }
-        sendNext()
     }
 
     func discardQueued(mode: String? = nil) {
         if let mode {
-            queued.removeAll { !$0.explicit && $0.request.mode == mode }
+            if Self.isImageChannelMode(mode) {
+                queuedImage.removeAll { !$0.explicit && $0.request.mode == mode }
+            } else {
+                queuedText.removeAll { !$0.explicit && $0.request.mode == mode }
+            }
         } else {
-            queued.removeAll { !$0.explicit }
+            queuedText.removeAll { !$0.explicit }
+            queuedImage.removeAll { !$0.explicit }
         }
     }
 
     func discardQueuedNonImage() {
-        queued.removeAll { !$0.explicit && $0.request.mode != "image" && $0.request.mode != "warm" }
+        queuedText.removeAll { !$0.explicit }
     }
 
     func stop() {
         idleWorkItem?.cancel()
         idleWorkItem = nil
         generation &+= 1
-        active = nil
-        queued.removeAll()
+        activeText = nil
+        queuedText.removeAll()
+        activeImage = nil
+        queuedImage.removeAll()
         isWarm = false
         isImageWarm = false
-        worker.queue.async { [worker] in worker.close() }
+        worker.scheduleClose(beforeGeneration: generation)
     }
 
     func stopAndWait() async {
         idleWorkItem?.cancel()
         idleWorkItem = nil
         generation &+= 1
-        active = nil
-        queued.removeAll()
+        activeText = nil
+        queuedText.removeAll()
+        activeImage = nil
+        queuedImage.removeAll()
         isWarm = false
         isImageWarm = false
-        let worker = self.worker
-        await withCheckedContinuation { continuation in
-            worker.queue.async {
-                worker.close()
-                continuation.resume()
+        await worker.closeAndWait(beforeGeneration: generation)
+    }
+
+    private func applyCompletionWarmState(mode: String?, result: Result<SearchReply, SearchFailure>) {
+        switch result {
+        case .success:
+            isWarm = true
+            if Self.isImageChannelMode(mode) || tracksSemanticAsImageWarm {
+                isImageWarm = true
+            }
+        case .failure:
+            if mode != "warm" {
+                isWarm = false
+                isImageWarm = false
             }
         }
     }
 
-    private func sendNext() {
-        guard !isBusy, !queued.isEmpty else { return }
+    private func sendNextText() {
+        guard activeText == nil, !queuedText.isEmpty else { return }
         idleWorkItem?.cancel()
         idleWorkItem = nil
-        let next = queued.removeFirst(), generation = generation
-        active = next
-        worker.queue.async { [weak self, worker] in
-            let result = Result { try worker.request(next.request) }.mapError {
+        let next = queuedText.removeFirst(), request = next.request, generation = generation
+        activeText = next
+        worker.textQueue.async { [weak self, worker] in
+            let result = Result { try worker.request(request, generation: generation) }.mapError {
                 $0 as? SearchFailure ?? SearchFailure($0.localizedDescription)
             }
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.generation == generation else { return }
-                self.active = nil
-                switch result {
-                case .success:
-                    self.isWarm = true
-                    if next.request.mode == "image" || next.request.mode == "warm" || self.tracksSemanticAsImageWarm {
-                        self.isImageWarm = true
-                    }
-                case .failure:
-                    if next.request.mode != "warm" {
-                        self.isWarm = false
-                        self.isImageWarm = false
-                    }
+                guard let self, self.generation == generation, let completed = self.activeText else { return }
+                self.activeText = nil
+                self.applyCompletionWarmState(mode: request.mode, result: result)
+                completed.complete(result)
+                self.sendNextText()
+                if self.isCompletelyIdle {
+                    self.armIdleTimeout()
                 }
-                next.complete(result)
-                self.sendNext()
-                if self.active == nil && self.queued.isEmpty {
+            }
+        }
+    }
+
+    private func sendNextImage() {
+        guard activeImage == nil, !queuedImage.isEmpty else { return }
+        idleWorkItem?.cancel()
+        idleWorkItem = nil
+        let next = queuedImage.removeFirst(), request = next.request, generation = generation
+        activeImage = next
+        worker.imageQueue.async { [weak self, worker] in
+            let result = Result { try worker.request(request, generation: generation) }.mapError {
+                $0 as? SearchFailure ?? SearchFailure($0.localizedDescription)
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation == generation, let completed = self.activeImage else { return }
+                self.activeImage = nil
+                self.applyCompletionWarmState(mode: request.mode, result: result)
+                completed.complete(result)
+                self.sendNextImage()
+                if self.isCompletelyIdle {
                     self.armIdleTimeout()
                 }
             }
@@ -2165,19 +2378,17 @@ final class CoreSemanticLane {
             let stage1 = DispatchWorkItem { [weak self] in
                 MainActor.assumeIsolated {
                     guard let self, self.generation == armedGeneration,
-                          self.active == nil, self.queued.isEmpty else { return }
+                          self.isCompletelyIdle else { return }
                     self.isImageWarm = false
-                    self.worker.queue.async { [worker = self.worker] in
-                        _ = worker.trimIdle(maxIdleSeconds: trimTTL)
-                    }
+                    self.worker.scheduleTrimIdle(maxIdleSeconds: trimTTL, generation: armedGeneration)
                     let stage2 = DispatchWorkItem { [weak self] in
                         MainActor.assumeIsolated {
                             guard let self, self.generation == armedGeneration,
-                                  self.active == nil, self.queued.isEmpty else { return }
+                                  self.isCompletelyIdle else { return }
                             self.idleWorkItem = nil
                             self.isWarm = false
                             self.isImageWarm = false
-                            self.worker.queue.async { [worker = self.worker] in worker.close() }
+                            self.worker.scheduleIdleClose(generation: armedGeneration)
                         }
                     }
                     self.idleWorkItem = stage2
@@ -2191,11 +2402,11 @@ final class CoreSemanticLane {
         let item = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
                 guard let self, self.generation == armedGeneration,
-                      self.active == nil, self.queued.isEmpty else { return }
+                      self.isCompletelyIdle else { return }
                 self.idleWorkItem = nil
                 self.isWarm = false
                 self.isImageWarm = false
-                self.worker.queue.async { [worker = self.worker] in worker.close() }
+                self.worker.scheduleIdleClose(generation: armedGeneration)
             }
         }
         idleWorkItem = item

@@ -8103,8 +8103,8 @@ final class LauncherSmoke {
             .map { try JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] ?? [:] }
         try check(imageRequests.count == 2 &&
                   (imageRequests[0]["limit"] as? Int) == 3 &&
-                  (imageRequests[1]["limit"] as? Int) == 5,
-                  "expected image-serve limits [3, 5], got \(imageRequests)")
+                  (imageRequests[1]["limit"] as? Int) == Launcher.imageSearchPageLimits[0],
+                  "expected image-serve limits [3, \(Launcher.imageSearchPageLimits[0])], got \(imageRequests)")
         decoupleModel.close()
 
         try type("", into: app)

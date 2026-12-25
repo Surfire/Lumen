@@ -7448,3 +7448,216 @@ fn right_click_fill_active_dialog_open_save_and_dismissed_fallback() {
     .unwrap();
     assert_eq!(lost_outcome, SwitchOutcome::AbortedFocusLost);
 }
+
+#[test]
+fn progressive_image_search_pagination_advances_tiers_preserves_scroll_and_resets_on_query_change()
+{
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+
+    let make_image_rows = |count: usize| -> Vec<ResultRow> {
+        (0..count)
+            .map(|idx| ResultRow {
+                id: format!("img:{idx}"),
+                title: format!("photo_{idx:03}.jpg"),
+                subtitle: temp.0.display().to_string(),
+                path: Some(
+                    temp.0
+                        .join(format!("photo_{idx:03}.jpg"))
+                        .display()
+                        .to_string(),
+                ),
+                kind: ResultKind::File,
+                availability: Some("local".to_string()),
+                category_badge: Some("IMG".to_string()),
+                icon_data_uri: None,
+                symbol: Some("image".to_string()),
+                snippet: None,
+                pdf_page: None,
+                has_preview: true,
+                highlight_ranges: Vec::new(),
+            })
+            .collect()
+    };
+
+    assert_eq!(core.image_search_limit(), 48);
+    assert!(!core.is_image_search_loading_more());
+    assert!(!core.has_more_images());
+
+    // Non-image query ignores LoadMoreImages completely.
+    let _ = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "budget".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+        query_gen: 1,
+    });
+    assert!(
+        core.handle_ui_message(UiToHost::LoadMoreImages { query: None })
+            .is_empty()
+    );
+    assert_eq!(core.image_search_limit(), 48);
+
+    // 1. Initial `img sunset` query starts at tier 48 with has_more_images = false, preserve_scroll = false.
+    let q_effs = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "img sunset".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+        query_gen: 2,
+    });
+    assert_eq!(core.image_search_limit(), 48);
+    let gen_48 = q_effs
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::ScheduleAsyncSearch { generation, .. } => Some(*generation),
+            _ => None,
+        })
+        .expect("img query should schedule Lane 2 search");
+    assert!(q_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::ResultsUpdate {
+            has_more_images: false,
+            preserve_scroll: false,
+            ..
+        })
+    )));
+
+    // Lane 2 returns 48 image rows -> has_more_images = true, preserve_scroll = false.
+    let ready_48 = core.handle_search_worker_event(SearchWorkerEvent::ResultsReady {
+        generation: gen_48,
+        rows: make_image_rows(48),
+        diagnostic: None,
+    });
+    assert!(core.has_more_images());
+    assert!(!core.is_image_search_loading_more());
+    assert!(ready_48.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::ResultsUpdate {
+            results,
+            has_more_images: true,
+            preserve_scroll: false,
+            ..
+        }) if results.len() == 48
+    )));
+
+    // Move selection to row 43 near the bottom before loading more.
+    core.selected_index = 43;
+
+    // Stale query on LoadMoreImages is safely ignored.
+    assert!(
+        core.handle_ui_message(UiToHost::LoadMoreImages {
+            query: Some("img mountains".to_string()),
+        })
+        .is_empty()
+    );
+    assert_eq!(core.image_search_limit(), 48);
+
+    // 2. Progressive expansion 48 -> 96 -> 160 -> 240 preserves visible rows while loading,
+    // preserves selected_index, and emits preserve_scroll = true on arrival.
+    for &(expected_next, expected_has_more) in &[(96usize, true), (160, true), (240, false)] {
+        let prev_visible_len = core.results.len();
+        let load_effs = core.handle_ui_message(UiToHost::LoadMoreImages {
+            query: Some("img sunset".to_string()),
+        });
+        assert_eq!(core.image_search_limit(), expected_next);
+        assert!(core.is_image_search_loading_more());
+        assert_eq!(
+            core.results.len(),
+            prev_visible_len,
+            "visible rows must not clear while fetching expanded tier"
+        );
+        assert_eq!(core.selected_index, 43);
+        assert!(
+            !load_effs
+                .iter()
+                .any(|e| matches!(e, HostEffect::SendToUi(_))),
+            "LoadMoreImages must not flash intermediate UI state before ResultsReady"
+        );
+        let next_gen = load_effs
+            .iter()
+            .find_map(|e| match e {
+                HostEffect::ScheduleAsyncSearch { generation, .. } => Some(*generation),
+                _ => None,
+            })
+            .expect("LoadMoreImages should schedule Lane 2 search");
+
+        // Duplicate LoadMoreImages while already loading must be deduplicated.
+        assert!(
+            core.handle_ui_message(UiToHost::LoadMoreImages {
+                query: Some("img sunset".to_string()),
+            })
+            .is_empty()
+        );
+        assert_eq!(core.image_search_limit(), expected_next);
+
+        let ready_effs = core.handle_search_worker_event(SearchWorkerEvent::ResultsReady {
+            generation: next_gen,
+            rows: make_image_rows(expected_next),
+            diagnostic: None,
+        });
+        assert!(!core.is_image_search_loading_more());
+        assert_eq!(core.has_more_images(), expected_has_more);
+        assert_eq!(core.selected_index, 43);
+        assert!(ready_effs.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::ResultsUpdate {
+                results,
+                selected_index: 43,
+                has_more_images,
+                preserve_scroll: true,
+                ..
+            }) if results.len() == expected_next && *has_more_images == expected_has_more
+        )));
+    }
+
+    // Terminal 240 cap reached: further LoadMoreImages is a no-op.
+    assert!(
+        core.handle_ui_message(UiToHost::LoadMoreImages {
+            query: Some("img sunset".to_string()),
+        })
+        .is_empty()
+    );
+    assert_eq!(core.image_search_limit(), 240);
+
+    // 3. Changing query (including CJK `图` command) resets limit back to 48 and clears flags.
+    let zh_effs = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "图 晚霞".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+        query_gen: 3,
+    });
+    assert_eq!(core.image_search_limit(), 48);
+    assert!(!core.is_image_search_loading_more());
+    assert!(!core.has_more_images());
+    let zh_gen = zh_effs
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::ScheduleAsyncSearch { generation, .. } => Some(*generation),
+            _ => None,
+        })
+        .expect("CJK `图` query should schedule Lane 2 search");
+
+    // Partial result count (< 48) marks has_more_images = false.
+    let partial_effs = core.handle_search_worker_event(SearchWorkerEvent::ResultsReady {
+        generation: zh_gen,
+        rows: make_image_rows(19),
+        diagnostic: None,
+    });
+    assert!(!core.has_more_images());
+    assert!(partial_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::ResultsUpdate {
+            results,
+            has_more_images: false,
+            preserve_scroll: false,
+            ..
+        }) if results.len() == 19
+    )));
+
+    // 4. ClosePanel reset also resets limit back to 48.
+    let _ = core.handle_ui_message(UiToHost::LoadMoreImages { query: None });
+    assert_eq!(core.image_search_limit(), 96);
+    let _ = core.handle_ui_message(UiToHost::ClosePanel);
+    assert_eq!(core.image_search_limit(), 48);
+    assert!(!core.is_image_search_loading_more());
+    assert!(!core.has_more_images());
+}

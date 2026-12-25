@@ -364,7 +364,8 @@ export type UiToHost =
   | { type: "agent_select_model"; provider_id?: string | null; model_override?: string | null }
   | { type: "agent_open_terminal"; command: string; cwd?: string | null }
   | { type: "ask_agent_with_files"; paths: string[]; prompt?: string | null }
-  | { type: "complete_onboarding"; content_folders?: string[]; ai_preset?: string | null };
+  | { type: "complete_onboarding"; content_folders?: string[]; ai_preset?: string | null }
+  | { type: "load_more_images"; query?: string | null };
 
 /** Messages pushed from Native Rust host -> WebView2 UI (`HostToUi`). */
 export type HostToUi =
@@ -395,6 +396,8 @@ export type HostToUi =
       results_gen?: number;
       force_query_sync?: boolean;
       wake_id?: number | null;
+      has_more_images?: boolean;
+      preserve_scroll?: boolean;
     }
   | {
       type: "results_update";
@@ -408,6 +411,8 @@ export type HostToUi =
       query_gen?: number;
       results_gen?: number;
       force_query_sync?: boolean;
+      has_more_images?: boolean;
+      preserve_scroll?: boolean;
     }
   | { type: "clip_count"; request_id: number; count: number }
   | { type: "inline_preview_update"; state: PreviewUiState }

@@ -560,7 +560,13 @@ struct SearchWindow: View {
                         let selected = selection == result.id
                         switch result {
                         case .file(let hit):
-                            resultRow(hit, parentLabel: disambiguatedParents[hit.path], highlight: highlight, selected: selected, installedAITools: installedAITools).id(result.id)
+                            resultRow(hit, parentLabel: disambiguatedParents[hit.path], highlight: highlight, selected: selected, installedAITools: installedAITools)
+                                .id(result.id)
+                                .onAppear {
+                                    if model.isImageSearch {
+                                        model.loadMoreImageResultsIfNeeded(nearHitID: hit.path)
+                                    }
+                                }
                         case .action(let action): actionRow(action, highlight: highlight, selected: selected).id(result.id)
                         case .shortcut(let shortcut):
                             utilityRow(result, title: shortcut.title, detail: shortcut.detail, symbol: shortcut.symbol,
@@ -620,6 +626,18 @@ struct SearchWindow: View {
                                        badge: (model.t("网页", "Web"), "globe", false)).id(result.id)
                         }
                     }
+                    if model.isImageSearch && model.imageSearchLoadingMore {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text(model.t("正在加载更多图像…", "Loading more images…"))
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .frame(height: 32)
+                        .accessibilityElement(children: .combine)
+                    }
                 }
                 .padding(.horizontal, 10)
             }
@@ -632,6 +650,9 @@ struct SearchWindow: View {
                     proxy.scrollTo(value, anchor: .bottom)
                 } else {
                     proxy.scrollTo(value)
+                }
+                if model.isImageSearch {
+                    model.loadMoreImageResultsIfNeeded(nearHitID: value)
                 }
             }
             .onChange(of: model.scrollResetToken) { _, _ in

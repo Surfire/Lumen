@@ -310,8 +310,8 @@ impl ShellRuntime {
                             || search_gen.load(Ordering::Acquire) != gen_id
                     };
 
-                    // Wait 25ms debounce (abort immediately if a newer search_gen supersedes this one).
-                    {
+                    // Wait 25ms debounce on keystrokes (skip on explicit image pagination).
+                    if !job.preserve_scroll {
                         let (lock, cvar) = &*pending;
                         let mut guard = match lock.lock() {
                             Ok(g) => g,
@@ -335,49 +335,53 @@ impl ShellRuntime {
                     }
 
                     // Hydrate missing icons for visible Lane 1 rows off the UI thread.
-                    let mut patched_icons = Vec::new();
-                    for row in job.lane1_rows.iter_mut().take(24) {
+                    if !job.preserve_scroll {
+                        let mut patched_icons = Vec::new();
+                        for row in job.lane1_rows.iter_mut().take(24) {
+                            if is_stale(job.generation) {
+                                break;
+                            }
+                            if row.icon_data_uri.is_some() {
+                                continue;
+                            }
+                            if !matches!(
+                                row.kind,
+                                ResultKind::File | ResultKind::QuickSwitchFolder | ResultKind::App
+                            ) {
+                                continue;
+                            }
+                            let Some(ref path) = row.path else {
+                                continue;
+                            };
+                            if row.kind == ResultKind::App
+                                && (path.starts_with("shell:") || !Path::new(path).exists())
+                            {
+                                continue;
+                            }
+                            let is_dir = is_row_dir(row);
+                            let is_placeholder = row.availability.as_deref() == Some("placeholder");
+                            if let Some(uri) = file_icons.icon_url_for_path(
+                                path,
+                                is_dir,
+                                is_placeholder,
+                                &preview_registry,
+                            ) {
+                                row.icon_data_uri = Some(uri.clone());
+                                patched_icons.push((row.id.clone(), uri));
+                            }
+                        }
                         if is_stale(job.generation) {
-                            break;
-                        }
-                        if row.icon_data_uri.is_some() {
                             continue;
                         }
-                        if !matches!(
-                            row.kind,
-                            ResultKind::File | ResultKind::QuickSwitchFolder | ResultKind::App
-                        ) {
-                            continue;
+                        if !patched_icons.is_empty() {
+                            let _ = tx.send(SearchWorkerEvent::IconsPatched {
+                                generation: job.generation,
+                                icons: patched_icons,
+                            });
+                            post_wakeup(hwnd_raw, WM_APP_SEARCH_EVENT);
                         }
-                        let Some(ref path) = row.path else {
-                            continue;
-                        };
-                        if row.kind == ResultKind::App
-                            && (path.starts_with("shell:") || !Path::new(path).exists())
-                        {
-                            continue;
-                        }
-                        let is_dir = is_row_dir(row);
-                        let is_placeholder = row.availability.as_deref() == Some("placeholder");
-                        if let Some(uri) = file_icons.icon_url_for_path(
-                            path,
-                            is_dir,
-                            is_placeholder,
-                            &preview_registry,
-                        ) {
-                            row.icon_data_uri = Some(uri.clone());
-                            patched_icons.push((row.id.clone(), uri));
-                        }
-                    }
-                    if is_stale(job.generation) {
+                    } else if is_stale(job.generation) {
                         continue;
-                    }
-                    if !patched_icons.is_empty() {
-                        let _ = tx.send(SearchWorkerEvent::IconsPatched {
-                            generation: job.generation,
-                            icons: patched_icons,
-                        });
-                        post_wakeup(hwnd_raw, WM_APP_SEARCH_EVENT);
                     }
 
                     let Some(plan) = plan_lane2_query(
@@ -393,7 +397,10 @@ impl ShellRuntime {
                         if !engine.image_search_ready() {
                             continue;
                         }
-                        match engine.search_images(img_query, 24) {
+                        let image_limit = job
+                            .image_limit
+                            .max(crate::search::INITIAL_IMAGE_SEARCH_LIMIT);
+                        match engine.search_images(img_query, image_limit) {
                             Ok(hits) => {
                                 if is_stale(job.generation) {
                                     continue;
@@ -422,7 +429,7 @@ impl ShellRuntime {
                                     .collect();
                                 ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
                                 let mut rows: Vec<ResultRow> =
-                                    ranked.into_iter().take(24).map(|x| x.2).collect();
+                                    ranked.into_iter().take(image_limit).map(|x| x.2).collect();
                                 disambiguate_file_subtitles(&mut rows);
                                 if !is_stale(job.generation) {
                                     let _ = tx.send(SearchWorkerEvent::ResultsReady {

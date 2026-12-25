@@ -36,6 +36,7 @@ impl HostCore {
                 mode,
                 query_gen,
             } => self.handle_query_changed(query, scope_stack, mode, query_gen),
+            UiToHost::LoadMoreImages { query } => self.handle_load_more_images(query),
             UiToHost::MoveSelection { delta } => self.handle_move_selection(delta),
             UiToHost::Activate {
                 index,
@@ -1745,6 +1746,7 @@ impl HostCore {
         self.query = query;
         self.scope_stack = scope_stack;
         self.mode = mode;
+        self.reset_image_search_pagination();
         self.ai_card_open = false;
         self.script_card_open = false;
         let mut effects = Vec::new();
@@ -1772,6 +1774,27 @@ impl HostCore {
         effects.push(self.results_update_effect());
         effects.push(HostEffect::ResizePanel);
         effects
+    }
+
+    pub(super) fn handle_load_more_images(&mut self, query: Option<String>) -> Vec<HostEffect> {
+        if let Some(ref req_query) = query
+            && req_query != &self.query
+        {
+            return Vec::new();
+        }
+        if !self.is_active_image_search_query() || self.image_search_loading_more {
+            return Vec::new();
+        }
+        let Some(next_limit) = crate::search::next_image_search_limit(self.image_search_limit)
+        else {
+            return Vec::new();
+        };
+        self.image_search_limit = next_limit;
+        self.image_search_loading_more = true;
+        let search_gen = self.next_search_gen();
+        self.build_schedule_async_search_effect(search_gen)
+            .into_iter()
+            .collect()
     }
 
     pub(super) fn build_schedule_async_search_effect(&self, generation: u64) -> Option<HostEffect> {
@@ -1844,6 +1867,22 @@ impl HostCore {
             } => {
                 if generation != current_gen {
                     return Vec::new();
+                }
+                let was_loading_more_images = self.image_search_loading_more;
+                self.image_search_loading_more = false;
+                if self.is_active_image_search_query() {
+                    let image_file_hits =
+                        rows.iter().filter(|r| r.kind == ResultKind::File).count();
+                    self.has_more_images = crate::search::has_more_image_results(
+                        image_file_hits,
+                        self.image_search_limit,
+                    );
+                    if was_loading_more_images {
+                        self.pending_preserve_scroll.set(true);
+                    }
+                } else {
+                    self.has_more_images = false;
+                    self.pending_preserve_scroll.set(false);
                 }
                 for row in &mut rows {
                     if row.icon_data_uri.is_none()
@@ -2571,6 +2610,7 @@ impl HostCore {
         }
         self.query.clear();
         self.selected_index = 0;
+        self.reset_image_search_pagination();
         self.overlay = OverlayState::None;
         self.context_items.clear();
         self.context_menu_dialog = None;
@@ -2595,6 +2635,7 @@ impl HostCore {
         }
         self.cancel_preview_render();
         self.selected_index = 0;
+        self.reset_image_search_pagination();
         let search_gen = self.next_search_gen();
         self.refresh_results_with_options(true, true);
         let mut effects = Vec::new();

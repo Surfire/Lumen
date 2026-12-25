@@ -324,26 +324,29 @@ private enum KeyInjection {
     }
 
     static func postKey(code: CGKeyCode, flags: CGEventFlags = []) {
-        let src = CGEventSource(stateID: .hidSystemState)
+        let src = CGEventSource(stateID: .privateState)
         if let down = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: true) {
             down.flags = flags
             down.post(tap: .cghidEventTap)
         }
+        Thread.sleep(forTimeInterval: 0.01)
         if let up = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false) {
-            up.flags = flags
+            up.flags = []
             up.post(tap: .cghidEventTap)
         }
     }
 
     static func typeUnicodeString(_ text: String, charDelayMs: Int) {
-        let src = CGEventSource(stateID: .hidSystemState)
+        let src = CGEventSource(stateID: .privateState)
         for ch in text {
             var utf16 = Array(String(ch).utf16)
             if let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true) {
+                down.flags = []
                 down.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
                 down.post(tap: .cghidEventTap)
             }
             if let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) {
+                up.flags = []
                 up.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
                 up.post(tap: .cghidEventTap)
             }

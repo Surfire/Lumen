@@ -140,6 +140,12 @@ def iter_frames_from_video(video_path: Path) -> Iterator[tuple[int, float, int, 
     stream_info = json.loads(stream_probe.stdout)["streams"][0]
     width = int(stream_info["width"])
     height = int(stream_info["height"])
+    raw_rate = str(stream_info.get("r_frame_rate") or "60/1")
+    try:
+        num_s, den_s = raw_rate.split("/", 1)
+        fallback_fps = max(1.0, float(num_s) / max(1.0, float(den_s)))
+    except Exception:
+        fallback_fps = 60.0
 
     pts_probe = subprocess.run(
         [
@@ -190,7 +196,7 @@ def iter_frames_from_video(video_path: Path) -> Iterator[tuple[int, float, int, 
             chunk = proc.stdout.read(frame_bytes)
             if not chunk or len(chunk) < frame_bytes:
                 break
-            pts_ms = pts_list[idx] if idx < len(pts_list) else idx * (1000.0 / 60.0)
+            pts_ms = pts_list[idx] if idx < len(pts_list) else idx * (1000.0 / fallback_fps)
             yield idx, pts_ms, width, height, chunk
             idx += 1
     finally:
@@ -302,6 +308,7 @@ def analyze_frame_stream(
         )
 
     sync_offset_ms: float | None = None
+    first_sync_offset_ms: float | None = None
     sync_decoded_frames = 0
     total_frames = 0
     trial_cursor = 0
@@ -313,6 +320,8 @@ def analyze_frame_stream(
         if decoded_ms is not None:
             sync_decoded_frames += 1
             sync_offset_ms = float(decoded_ms) - pts_ms
+            if first_sync_offset_ms is None:
+                first_sync_offset_ms = sync_offset_ms
             frame_t_ms = float(decoded_ms)
         elif sync_offset_ms is not None:
             frame_t_ms = pts_ms + sync_offset_ms
@@ -385,7 +394,7 @@ def analyze_frame_stream(
         total_frames=total_frames,
         sync_decoded_frames=sync_decoded_frames,
         roi_norm=active_roi,
-        sync_offset_ms=sync_offset_ms,
+        sync_offset_ms=first_sync_offset_ms if first_sync_offset_ms is not None else sync_offset_ms,
         detected_roi_norm=detected_roi_raw if isinstance(detected_roi_raw, list) and len(detected_roi_raw) == 4 else None,
         roi_clipped=bool(roi_clipped_raw) if roi_clipped_raw is not None else None,
     )

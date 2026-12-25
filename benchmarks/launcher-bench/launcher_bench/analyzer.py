@@ -223,6 +223,30 @@ def _mean_abs_diff(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.mean(np.abs(a.astype(np.int16) - b.astype(np.int16))))
 
 
+def _resolve_active_roi(
+    events_doc: dict[str, Any],
+    tool_id: str,
+    roi_norm: tuple[float, float, float, float] | None,
+    roi_auto: bool = False,
+    fallback_roi: tuple[float, float, float, float] | None = None,
+) -> tuple[float, float, float, float]:
+    detected = events_doc.get("detected_roi_norm")
+    detected_tuple: tuple[float, float, float, float] | None = None
+    if isinstance(detected, (list, tuple)) and len(detected) == 4:
+        vals = tuple(float(v) for v in detected)
+        if vals[2] > 0 and vals[3] > 0:
+            detected_tuple = vals  # type: ignore[assignment]
+    if roi_auto and detected_tuple is not None:
+        return detected_tuple
+    if not roi_auto and roi_norm is not None:
+        return roi_norm
+    if detected_tuple is not None:
+        return detected_tuple
+    if fallback_roi is not None:
+        return fallback_roi
+    return get_tool_profile(tool_id).default_roi_norm
+
+
 def analyze_frame_stream(
     frames: Iterable[tuple[int, float, int, int, bytes]],
     events_doc: dict[str, Any],
@@ -233,14 +257,17 @@ def analyze_frame_stream(
     results_diff_threshold: float = 1.5,
     strip_input_echo: bool = True,
     default_prefix: str | None = None,
+    roi_auto: bool = False,
 ) -> dict[str, Any]:
     """Analyze a sequential stream of RGB frames against trial event timestamps."""
-    if roi_norm is not None and default_prefix is not None:
-        active_roi = roi_norm
+    if roi_norm is not None and default_prefix is not None and not roi_auto:
+        active_roi = _resolve_active_roi(events_doc, tool_id, roi_norm, roi_auto=False)
         fallback_prefix = default_prefix
     else:
         profile = get_tool_profile(tool_id)
-        active_roi = roi_norm or profile.default_roi_norm
+        active_roi = _resolve_active_roi(
+            events_doc, tool_id, roi_norm, roi_auto=roi_auto, fallback_roi=profile.default_roi_norm
+        )
         fallback_prefix = profile.query_prefix if default_prefix is None else default_prefix
     prefix = str(events_doc.get("prefix", fallback_prefix))
     raw_events = sorted(events_doc.get("events", []), key=lambda e: int(e["t0_hotkey_ms"]))
@@ -267,6 +294,7 @@ def analyze_frame_stream(
                 "wake_ms": None,
                 "search_ms": None,
                 "hit": False,
+                "state_desync": bool(ev.get("state_desync", False)),
                 "top5_lines": [],
                 "_baseline_roi": None,
                 "_last_ocr_roi": None,
@@ -349,12 +377,17 @@ def analyze_frame_stream(
         state.pop("_baseline_roi", None)
         state.pop("_last_ocr_roi", None)
 
+    detected_roi_raw = events_doc.get("detected_roi_norm")
+    roi_clipped_raw = events_doc.get("roi_clipped")
     return aggregate_trial_results(
         tool_id=tool_id,
         trial_states=trial_states,
         total_frames=total_frames,
         sync_decoded_frames=sync_decoded_frames,
         roi_norm=active_roi,
+        sync_offset_ms=sync_offset_ms,
+        detected_roi_norm=detected_roi_raw if isinstance(detected_roi_raw, list) and len(detected_roi_raw) == 4 else None,
+        roi_clipped=bool(roi_clipped_raw) if roi_clipped_raw is not None else None,
     )
 
 
@@ -367,6 +400,7 @@ def analyze_recording(
     ocr_fn: OCRCallback | None = None,
     strip_input_echo: bool = True,
     default_prefix: str | None = None,
+    roi_auto: bool = False,
 ) -> dict[str, Any]:
     """Analyze either a recorded .mp4 video or a directory of frames alongside events.json."""
     if (video_path is None) == (frames_dir is None):
@@ -390,6 +424,7 @@ def analyze_recording(
             roi_norm=roi_norm,
             strip_input_echo=strip_input_echo,
             default_prefix=default_prefix,
+            roi_auto=roi_auto,
         )
 
     with VisionOCRSession() as session:
@@ -401,4 +436,5 @@ def analyze_recording(
             roi_norm=roi_norm,
             strip_input_echo=strip_input_echo,
             default_prefix=default_prefix,
+            roi_auto=roi_auto,
         )

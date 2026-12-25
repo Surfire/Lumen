@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import AVFoundation
+import Carbon
 import CoreGraphics
 import CoreMedia
 import CoreVideo
@@ -8,6 +9,144 @@ import Foundation
 import ImageIO
 import ScreenCaptureKit
 import Vision
+
+// MARK: - Keyboard Input Source Guard
+
+@MainActor
+private final class KeyboardInputSourceGuard {
+    private var savedSource: TISInputSource?
+
+    func lockASCIICapable() {
+        if savedSource == nil, let current = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() {
+            savedSource = current
+        }
+        if let ascii = TISCopyCurrentASCIICapableKeyboardInputSource()?.takeRetainedValue() {
+            _ = TISSelectInputSource(ascii)
+        }
+    }
+
+    func restore() {
+        if let saved = savedSource {
+            _ = TISSelectInputSource(saved)
+            savedSource = nil
+        }
+    }
+
+    nonisolated static func runSyncOnMain(_ body: @MainActor @Sendable () -> Void) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                body()
+            }
+        } else {
+            DispatchQueue.main.sync {
+                MainActor.assumeIsolated {
+                    body()
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Closed-Loop Window Inspector
+
+private enum WindowInspector {
+    static func parseProcessNames(_ raw: String?) -> [String] {
+        guard let raw, !raw.isEmpty else { return [] }
+        return raw
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    static func findVisibleLauncherWindow(processNames: [String]) -> CGRect? {
+        guard !processNames.isEmpty else { return nil }
+        let targets = Set(processNames.map { $0.lowercased() })
+        guard let infoList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        var bestRect: CGRect?
+        var bestArea: CGFloat = 0
+        for entry in infoList {
+            guard let owner = entry[kCGWindowOwnerName as String] as? String,
+                  targets.contains(owner.lowercased()) else {
+                continue
+            }
+            let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            if layer < 0 { continue }
+            if let alpha = (entry[kCGWindowAlpha as String] as? NSNumber)?.doubleValue, alpha <= 0.05 {
+                continue
+            }
+            guard let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: boundsDict) else {
+                continue
+            }
+            // Exclude tiny menu-bar status icons and invisible helper surfaces.
+            if rect.width < 260 || rect.height < 36 { continue }
+            let area = rect.width * rect.height
+            if area > bestArea {
+                bestArea = area
+                bestRect = rect
+            }
+        }
+        return bestRect
+    }
+
+    static func computeAutoROINorm(windowBounds: CGRect, displayBounds: CGRect) -> (roi: [Double], clipped: Bool) {
+        let clipped = windowBounds.minX < displayBounds.minX - 2.0
+            || windowBounds.maxX > displayBounds.maxX + 2.0
+            || windowBounds.minY < displayBounds.minY - 2.0
+            || windowBounds.maxY > displayBounds.maxY + 2.0
+
+        let expandedHeight = max(
+            windowBounds.height,
+            min(displayBounds.height * 0.56, max(440.0, displayBounds.height * 0.48))
+        )
+        let padX: CGFloat = 16.0
+        let padTop: CGFloat = 12.0
+        let padBottom: CGFloat = 24.0
+
+        let rawX = windowBounds.minX - padX
+        let rawY = windowBounds.minY - padTop
+        let rawW = windowBounds.width + padX * 2.0
+        let rawH = expandedHeight + padTop + padBottom
+
+        let dw = max(1.0, displayBounds.width)
+        let dh = max(1.0, displayBounds.height)
+
+        let nx = max(0.0, min(0.99, (rawX - displayBounds.minX) / dw))
+        let ny = max(0.0, min(0.99, (rawY - displayBounds.minY) / dh))
+        let nw = max(0.01, min(1.0 - nx, rawW / dw))
+        let nh = max(0.01, min(1.0 - ny, rawH / dh))
+
+        func round4(_ value: Double) -> Double {
+            (value * 10000.0).rounded() / 10000.0
+        }
+        return ([round4(Double(nx)), round4(Double(ny)), round4(Double(nw)), round4(Double(nh))], clipped)
+    }
+
+    static func ensureWindowClosedBeforeTrial(
+        processNames: [String],
+        maxAttempts: Int = 3,
+        waitMs: Int = 80
+    ) async -> Bool {
+        guard !processNames.isEmpty else { return true }
+        if findVisibleLauncherWindow(processNames: processNames) == nil {
+            return true
+        }
+        let attempts = max(1, min(3, maxAttempts))
+        let perWaitMs = max(20, min(120, waitMs))
+        for _ in 0..<attempts {
+            KeyInjection.postKey(code: 53)
+            try? await Task.sleep(nanoseconds: UInt64(perWaitMs) * 1_000_000)
+            if findVisibleLauncherWindow(processNames: processNames) == nil {
+                return true
+            }
+        }
+        // Final bounded settle check (total <= 400ms).
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        return findVisibleLauncherWindow(processNames: processNames) == nil
+    }
+}
 
 // MARK: - Optical 34-bit Sync Strip
 
@@ -450,6 +589,7 @@ private struct RecordedTrialEvent: Codable {
     let t0_hotkey_ms: Int
     let t2_last_key_ms: Int
     let t_dismiss_ms: Int
+    let state_desync: Bool
 }
 
 private struct EventsOutput: Codable {
@@ -460,6 +600,9 @@ private struct EventsOutput: Codable {
     let hotkey: String
     let mode_switch: String?
     let prefix: String
+    let roi_mode: String
+    let detected_roi_norm: [Double]?
+    let roi_clipped: Bool?
     let events: [RecordedTrialEvent]
 }
 
@@ -579,10 +722,23 @@ private func runRecordAndDrive(args: [String]) async throws {
     let captureMs = Int(parseArg("--capture-ms", from: args) ?? "900") ?? 900
     let cooldownMs = Int(parseArg("--cooldown-ms", from: args) ?? "400") ?? 400
     let dismissEscapes = Int(parseArg("--dismiss-escapes", from: args) ?? "2") ?? 2
+    let processNames = WindowInspector.parseProcessNames(parseArg("--process-names", from: args))
+    let roiMode = (parseArg("--roi-mode", from: args) ?? "manual").lowercased()
 
     let (hotkeyFlags, hotkeyCode) = try KeyInjection.parseHotkey(hotkeySpec)
     let scheduleData = try Data(contentsOf: URL(fileURLWithPath: eventsInPath))
     let scheduleFile = try JSONDecoder().decode(ScheduleFile.self, from: scheduleData)
+
+    let inputGuard = await MainActor.run { () -> KeyboardInputSourceGuard in
+        let guardObj = KeyboardInputSourceGuard()
+        guardObj.lockASCIICapable()
+        return guardObj
+    }
+    defer {
+        KeyboardInputSourceGuard.runSyncOnMain {
+            inputGuard.restore()
+        }
+    }
 
     let originNs = DispatchTime.now().uptimeNanoseconds
     let overlay = await MainActor.run { () -> SyncOverlayController in
@@ -601,14 +757,45 @@ private func runRecordAndDrive(args: [String]) async throws {
     CGWarpMouseCursorPosition(CGPoint(x: mainBounds.minX + 24, y: mainBounds.minY + 80))
 
     var recordedEvents: [RecordedTrialEvent] = []
+    var detectedROINorm: [Double]?
+    var detectedROIClipped: Bool?
     func elapsedMs() -> Int {
         Int((DispatchTime.now().uptimeNanoseconds &- originNs) / 1_000_000)
     }
 
     for trial in scheduleFile.schedule {
+        let closedBeforeTrial = await WindowInspector.ensureWindowClosedBeforeTrial(processNames: processNames)
+        if !closedBeforeTrial {
+            let tMark = elapsedMs()
+            recordedEvents.append(
+                RecordedTrialEvent(
+                    trial_index: trial.trial_index,
+                    round: trial.round,
+                    query_id: trial.query_id,
+                    category: trial.category,
+                    query: trial.query,
+                    expected_filename: trial.expected_filename,
+                    capability_check: trial.capability_check,
+                    t0_hotkey_ms: tMark,
+                    t2_last_key_ms: tMark,
+                    t_dismiss_ms: tMark,
+                    state_desync: true
+                )
+            )
+            continue
+        }
+
         let t0 = elapsedMs()
         KeyInjection.postKey(code: hotkeyCode, flags: hotkeyFlags)
         try await Task.sleep(nanoseconds: UInt64(max(50, settleMs)) * 1_000_000)
+
+        if detectedROINorm == nil && !processNames.isEmpty {
+            if let winRect = WindowInspector.findVisibleLauncherWindow(processNames: processNames) {
+                let computed = WindowInspector.computeAutoROINorm(windowBounds: winRect, displayBounds: mainBounds)
+                detectedROINorm = computed.roi
+                detectedROIClipped = computed.clipped
+            }
+        }
 
         if let modeSwitch, !modeSwitch.isEmpty {
             KeyInjection.typeUnicodeString(modeSwitch, charDelayMs: charDelayMs)
@@ -646,7 +833,8 @@ private func runRecordAndDrive(args: [String]) async throws {
                 capability_check: trial.capability_check,
                 t0_hotkey_ms: t0,
                 t2_last_key_ms: t2,
-                t_dismiss_ms: tDismiss
+                t_dismiss_ms: tDismiss,
+                state_desync: false
             )
         )
     }
@@ -665,6 +853,9 @@ private func runRecordAndDrive(args: [String]) async throws {
         hotkey: hotkeySpec,
         mode_switch: modeSwitch,
         prefix: prefix,
+        roi_mode: roiMode,
+        detected_roi_norm: detectedROINorm,
+        roi_clipped: detectedROIClipped,
         events: recordedEvents
     )
     let encoder = JSONEncoder()
@@ -686,7 +877,19 @@ private func runPollNewFile(args: [String]) async throws {
     let timeoutS = Double(parseArg("--timeout-s", from: args) ?? "30") ?? 30.0
     let pollMs = Int(parseArg("--poll-ms", from: args) ?? "200") ?? 200
     let roi = parseROINorm(parseArg("--roi", from: args))
+    let processNames = WindowInspector.parseProcessNames(parseArg("--process-names", from: args))
     let (hotkeyFlags, hotkeyCode) = try KeyInjection.parseHotkey(hotkeySpec)
+
+    let inputGuard = await MainActor.run { () -> KeyboardInputSourceGuard in
+        let guardObj = KeyboardInputSourceGuard()
+        guardObj.lockASCIICapable()
+        return guardObj
+    }
+    defer {
+        KeyboardInputSourceGuard.runSyncOnMain {
+            inputGuard.restore()
+        }
+    }
 
     let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
     let mainID = CGMainDisplayID()
@@ -716,6 +919,11 @@ private func runPollNewFile(args: [String]) async throws {
 
     while DispatchTime.now().uptimeNanoseconds < deadlineNs {
         polls += 1
+        let closedBeforePoll = await WindowInspector.ensureWindowClosedBeforeTrial(processNames: processNames)
+        if !closedBeforePoll {
+            try await Task.sleep(nanoseconds: UInt64(max(50, pollMs)) * 1_000_000)
+            continue
+        }
         KeyInjection.postKey(code: hotkeyCode, flags: hotkeyFlags)
         try await Task.sleep(nanoseconds: 180_000_000)
 

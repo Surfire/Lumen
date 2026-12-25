@@ -131,6 +131,27 @@ def _extract_lines_from_meta(meta: dict[str, Any]) -> list[dict[str, Any] | str]
     return combined
 
 
+def _resolve_win_active_roi(
+    events_doc: dict[str, Any],
+    tool_id: str,
+    roi_norm: tuple[float, float, float, float] | None,
+    roi_auto: bool = False,
+) -> tuple[float, float, float, float]:
+    detected = events_doc.get("detected_roi_norm")
+    detected_tuple: tuple[float, float, float, float] | None = None
+    if isinstance(detected, (list, tuple)) and len(detected) == 4:
+        vals = tuple(float(v) for v in detected)
+        if vals[2] > 0 and vals[3] > 0:
+            detected_tuple = vals  # type: ignore[assignment]
+    if roi_auto and detected_tuple is not None:
+        return detected_tuple
+    if not roi_auto and roi_norm is not None:
+        return roi_norm
+    if detected_tuple is not None:
+        return detected_tuple
+    return get_win_tool_profile(tool_id).default_roi_norm
+
+
 def analyze_win_frame_stream(
     frames: Iterable[tuple[int, float, int, int, bytes, dict[str, Any]]],
     events_doc: dict[str, Any],
@@ -140,10 +161,11 @@ def analyze_win_frame_stream(
     wake_diff_threshold: float = 6.0,
     results_diff_threshold: float = 1.5,
     strip_input_echo: bool = True,
+    roi_auto: bool = False,
 ) -> dict[str, Any]:
     """Analyze Windows BitBlt PPM frames + optical sync bar + WinRT OCR/UIA observations."""
     profile = get_win_tool_profile(tool_id)
-    active_roi = roi_norm or profile.default_roi_norm
+    active_roi = _resolve_win_active_roi(events_doc, tool_id, roi_norm, roi_auto=roi_auto)
     prefix = str(events_doc.get("prefix", profile.query_prefix))
     raw_events = sorted(events_doc.get("events", []), key=lambda e: float(e["t0_hotkey_ms"]))
 
@@ -169,6 +191,7 @@ def analyze_win_frame_stream(
                 "wake_ms": None,
                 "search_ms": None,
                 "hit": False,
+                "state_desync": bool(ev.get("state_desync", False)),
                 "top5_lines": [],
                 "match_source": None,
                 "_baseline_roi": None,
@@ -267,12 +290,17 @@ def analyze_win_frame_stream(
         state.pop("_baseline_roi", None)
         state.pop("_last_ocr_roi", None)
 
+    detected_roi_raw = events_doc.get("detected_roi_norm")
+    roi_clipped_raw = events_doc.get("roi_clipped")
     return aggregate_trial_results(
         tool_id=tool_id,
         trial_states=trial_states,
         total_frames=total_frames,
         sync_decoded_frames=sync_decoded_frames,
         roi_norm=active_roi,
+        sync_offset_ms=sync_offset_ms,
+        detected_roi_norm=detected_roi_raw if isinstance(detected_roi_raw, list) and len(detected_roi_raw) == 4 else None,
+        roi_clipped=bool(roi_clipped_raw) if roi_clipped_raw is not None else None,
     )
 
 
@@ -281,10 +309,11 @@ def analyze_win_observations(
     tool_id: str,
     roi_norm: tuple[float, float, float, float] | None = None,
     strip_input_echo: bool = True,
+    roi_auto: bool = False,
 ) -> dict[str, Any]:
     """Analyze pre-recorded Windows trial observations directly from events.json (no PPM frames)."""
     profile = get_win_tool_profile(tool_id)
-    active_roi = roi_norm or profile.default_roi_norm
+    active_roi = _resolve_win_active_roi(events_doc, tool_id, roi_norm, roi_auto=roi_auto)
     prefix = str(events_doc.get("prefix", profile.query_prefix))
     raw_events = sorted(events_doc.get("events", []), key=lambda e: float(e["t0_hotkey_ms"]))
     if not raw_events:
@@ -345,17 +374,22 @@ def analyze_win_observations(
                 "wake_ms": wake_ms,
                 "search_ms": search_ms,
                 "hit": hit,
+                "state_desync": bool(ev.get("state_desync", False)),
                 "top5_lines": top5,
                 "match_source": match_source,
             }
         )
 
+    detected_roi_raw = events_doc.get("detected_roi_norm")
+    roi_clipped_raw = events_doc.get("roi_clipped")
     return aggregate_trial_results(
         tool_id=tool_id,
         trial_states=trial_states,
         total_frames=int(events_doc.get("total_frames_captured", 0)),
         sync_decoded_frames=int(events_doc.get("sync_bar_decoded_frames", 0)),
         roi_norm=active_roi,
+        detected_roi_norm=detected_roi_raw if isinstance(detected_roi_raw, list) and len(detected_roi_raw) == 4 else None,
+        roi_clipped=bool(roi_clipped_raw) if roi_clipped_raw is not None else None,
     )
 
 
@@ -366,6 +400,7 @@ def analyze_win_recording(
     roi_norm: tuple[float, float, float, float] | None = None,
     ocr_fn: OCRBytesCallback | None = None,
     strip_input_echo: bool = True,
+    roi_auto: bool = False,
 ) -> dict[str, Any]:
     """Analyze a Windows recording directory (PPM keyframes + frames_meta.json) or events.json."""
     events_doc = json.loads(Path(events_path).read_text(encoding="utf-8-sig"))
@@ -378,12 +413,14 @@ def analyze_win_recording(
             ocr_fn=ocr_fn,
             roi_norm=roi_norm,
             strip_input_echo=strip_input_echo,
+            roi_auto=roi_auto,
         )
     return analyze_win_observations(
         events_doc=events_doc,
         tool_id=tool_id,
         roi_norm=roi_norm,
         strip_input_echo=strip_input_echo,
+        roi_auto=roi_auto,
     )
 
 

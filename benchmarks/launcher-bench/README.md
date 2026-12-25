@@ -47,27 +47,38 @@ Run from `benchmarks/launcher-bench/`:
 ### 1. Generate the Deterministic 500,000-File APFS Corpus & 40 Blind Queries
 
 ```sh
-./launcher-bench prepare --entries 500000 --corpus ~/LauncherBenchCorpus --seed 42
+# Generate or reuse the indexed 500K corpus without rebuilding Spotlight/Lumen indexes:
+./launcher-bench prepare --entries 500000 --corpus ~/LauncherBenchCorpus --seed 42 --reuse-if-valid
 ```
 
 - Creates `100` shards (`shard-000`–`shard-099`) with `500,000` real APFS files (zero private user paths).
-- Writes `corpus_manifest.json` and `queries.json` (`4` categories × `10` blind queries × `3` shuffled rounds = `120` GUI trials per launcher).
+- Writes `corpus_manifest.json` (including `corpus_paths_sha256` and `queries_sha256`) and `queries.json` (`4` categories × `10` blind queries × `3` shuffled rounds = `120` GUI trials per launcher).
+- Passing `--reuse-if-valid` skips regeneration whenever the manifest, query checksums, and parameters match, preserving existing Spotlight and Lumen indexes.
 - **Important**: After running `prepare`, add `~/LauncherBenchCorpus` to Lumen's search scope and Spotlight/Alfred search scopes, then wait for both Lumen's initial scan and `mds`/`mds_stores` (`mdfind -onlyin ~/LauncherBenchCorpus ...`) to settle completely before Step 2.
 
-### 2. Run Each Launcher One by One (Black-Box, Unmodified Binaries)
+### 2. Run Tiers (`smoke` / `quick` / `full`) & Closed-Loop Capture
+
+`run` supports three deterministic tiers via `--mode` (default `full`), automatic ASCII keyboard-source locking (restored on exit), closed-loop pre-trial window dismissal (retrying `Esc` up to 3× within 400ms and flagging `state_desync` instead of inverting toggle hotkeys), and dynamic window ROI detection via `--roi auto`:
+
+- **`--mode smoke`**: 5 deterministic trials (2 `exact_ascii` + 1 `multiword_camelcase` + 1 `cjk_fullname` + 1 `pinyin_initials`, `tts_count=0`, `idle_seconds=0`). Fails fast with non-zero exit and structured `smoke_diagnostics` (`hotkey_not_triggering`, `sync_bar_unreadable`, `roi_clipped`, `state_desync`, `low_hit_rate`).
+- **`--mode quick`**: 20 deterministic trials (5 per category × 1 round, `tts_count=5`, `idle_seconds=15`). Stamps `"run_tier": "quick"`.
+- **`--mode full`**: Full 40 queries × 3 rounds = 120 trials + full TTS + 60s idle CPU + `SHA256SUMS.txt`. Stamps `"run_tier": "full"`.
 
 First verify permissions, running processes (including Electron helpers for Ueli), and environment without injecting keystrokes:
 
 ```sh
 ./launcher-bench preflight --tool ueli --corpus ~/LauncherBenchCorpus
-./launcher-bench run --tool lumen --corpus ~/LauncherBenchCorpus --out-dir ./shootout-run --dry-run
+./launcher-bench run --tool lumen --corpus ~/LauncherBenchCorpus --out-dir ./shootout-run --mode smoke --roi auto --dry-run
 ```
 
-Then run each launcher cleanly (120fps recommended on ProMotion Macs; adjust `--hotkey` if customized):
+Then run a fast fail-fast smoke check or full benchmark cleanly (120fps recommended on ProMotion Macs; adjust `--hotkey` if customized):
 
 ```sh
-# 1. Lumen v0.13.0 (default Option+Space)
-./launcher-bench run --tool lumen --corpus ~/LauncherBenchCorpus --out-dir ./shootout-run --fps 120 --hotkey option+space --dmg ~/Downloads/Lumen-0.13.0-universal.dmg --icloud-dir ~/Library/Mobile\ Documents/com~apple~CloudDocs/LauncherBenchDataless
+# Fast 15s fail-fast sanity check (Lumen v0.15.0-rc.3 example):
+./launcher-bench run --tool lumen --corpus ~/LauncherBenchCorpus --out-dir ./shootout-smoke --mode smoke --roi auto --fps 120 --hotkey option+space
+
+# 1. Lumen (default Option+Space)
+./launcher-bench run --tool lumen --corpus ~/LauncherBenchCorpus --out-dir ./shootout-run --mode full --roi auto --fps 120 --hotkey option+space --dmg ~/Downloads/Lumen-0.15.0-rc.3-universal.dmg --icloud-dir ~/Library/Mobile\ Documents/com~apple~CloudDocs/LauncherBenchDataless
 
 # 2. macOS Spotlight (Command+Space)
 ./launcher-bench run --tool spotlight --corpus ~/LauncherBenchCorpus --out-dir ./shootout-run --fps 120 --hotkey command+space --icloud-dir ~/Library/Mobile\ Documents/com~apple~CloudDocs/LauncherBenchDataless
@@ -98,7 +109,16 @@ Then run each launcher cleanly (120fps recommended on ProMotion Macs; adjust `--
 
 # Build Markdown comparison + bench-shootout-dark.svg & bench-shootout-light.svg:
 ./launcher-bench compare --results-dir ./shootout-run/results --out-dir ./shootout-run/report
+
+# Merge fresh Lumen result over archived same-machine competitor baselines (strict CPU/corpus/tier validation):
+./launcher-bench compare --results-dir ./shootout-fresh/results --baseline-dir ./shootout-baseline/results --out-dir ./shootout-fresh/report
+# Add --allow-os-minor-drift only for same-CPU minor OS updates (adds explicit footnote).
+
+# Export T0-aligned side-by-side 1080p60 MP4 (and optional GIF) comparing 2-4 launchers:
+./launcher-bench export-side-by-side --run-dir ./shootout-run --tools lumen,spotlight,raycast-root --auto-select --out ./shootout-run/report/side_by_side.mp4 --gif ./shootout-run/report/side_by_side.gif --pre-ms 200 --post-ms 2500
 ```
+
+> Note on `ffmpeg` text overlays: `export-side-by-side` renders `drawtext` headers, live `+XXX ms` counters, and `T3` hit badges when `ffmpeg` is built with `libfreetype`, and falls back cleanly to `drawbox` timing indicators when `drawtext` is absent (for example default Homebrew `ffmpeg`).
 
 ---
 

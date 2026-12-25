@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 import platform
 import shutil
@@ -13,6 +14,11 @@ from typing import Any
 
 from launcher_bench.corpus import load_corpus_metadata
 from launcher_bench.evidence import sanitize_obj, write_sha256sums
+from launcher_bench.tiers import (
+    evaluate_smoke_diagnostics,
+    resolve_tier_runtime_options,
+    select_schedule_for_tier,
+)
 
 from . import PLATFORM, SCHEMA_VERSION, __version__
 from .analyzer import analyze_win_recording
@@ -258,15 +264,23 @@ def run_win_benchmark(
     dismiss_mode: str = "auto",
     exe_path_override: Path | None = None,
     installer_path: Path | None = None,
-    idle_seconds: float = 60.0,
-    cooldown_seconds: float = 10.0,
+    idle_seconds: float | None = None,
+    cooldown_seconds: float | None = None,
     ocr_mode: str = "both",
     roi_norm: tuple[float, float, float, float] | None = None,
+    roi_auto: bool = False,
     settle_ms: int = 450,
     capture_ms: int = 900,
     cooldown_ms: int = 400,
+    run_tier: str = "full",
 ) -> dict[str, Any]:
-    """Run Windows preflight dry-run or full black-box SendInput + BitBlt benchmark."""
+    """Run Windows preflight dry-run or black-box SendInput + BitBlt benchmark."""
+    _eff_tts, eff_idle_seconds, eff_cooldown_s = resolve_tier_runtime_options(
+        run_tier,
+        tts_count=0,
+        idle_seconds=idle_seconds,
+        cooldown_seconds=cooldown_seconds,
+    )
     profile = get_win_tool_profile(launcher_id)
     corpus_resolved = corpus_dir.expanduser().resolve()
     out_resolved = out_dir.expanduser().resolve()
@@ -277,6 +291,7 @@ def run_win_benchmark(
     raw_dir.mkdir(parents=True, exist_ok=True)
 
     manifest, queries_doc = load_corpus_metadata(corpus_resolved)
+    selected_schedule = select_schedule_for_tier(queries_doc.get("schedule", []), run_tier)
     preflight = run_win_preflight(
         launcher_id=launcher_id,
         corpus_dir=corpus_resolved,
@@ -293,12 +308,21 @@ def run_win_benchmark(
     env_doc = preflight["environment"]
     env_path.write_text(json.dumps(env_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
+    queries_sha256 = manifest.get("queries_sha256") or queries_doc.get("queries_sha256")
+    machine_info = {
+        "cpu_brand": (env_doc.get("platform") or {}).get("cpu_brand"),
+        "os_version": (env_doc.get("platform") or {}).get("os_version"),
+        "os_build": (env_doc.get("platform") or {}).get("os_build"),
+        "arch": (env_doc.get("platform") or {}).get("arch"),
+    }
+
     if dry_run:
         dry_doc = sanitize_obj(
             {
                 "schema_version": SCHEMA_VERSION,
                 "platform": PLATFORM,
                 "status": "dry_run",
+                "run_tier": run_tier,
                 "synthetic_fixture": False,
                 "tool": launcher_id,
                 "display_name": profile.display_name,
@@ -308,12 +332,17 @@ def run_win_benchmark(
                 "dismiss_mode": effective_dismiss,
                 "query_prefix": prefix,
                 "fps": fps,
+                "roi_mode": "auto" if roi_auto else "manual",
                 "roi_norm": list(active_roi),
                 "ocr_mode": ocr_mode,
+                "idle_seconds": eff_idle_seconds,
+                "cooldown_seconds": eff_cooldown_s,
                 "corpus_entries": manifest.get("entries"),
                 "corpus_seed": manifest.get("seed"),
                 "corpus_paths_sha256": manifest.get("corpus_paths_sha256"),
-                "scheduled_trials": len(queries_doc.get("schedule", [])),
+                "queries_sha256": queries_sha256,
+                "scheduled_trials": len(selected_schedule),
+                "machine": machine_info,
                 "preflight": preflight,
                 "metrics": None,
                 "note": "Dry run only. Real Windows latency and Private Working Set RAM remain TBD until live run.",
@@ -336,47 +365,75 @@ def run_win_benchmark(
     events_path = raw_dir / f"win_{launcher_id}_events.json"
     roi_str = ",".join(str(v) for v in active_roi)
 
+    queries_in_path = corpus_resolved / "queries.json"
+    if run_tier != "full":
+        queries_in_path = raw_dir / f"win_{launcher_id}_schedule_{run_tier}.json"
+        queries_in_path.write_text(
+            json.dumps({**queries_doc, "schedule": selected_schedule}, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+    ps_args = [
+        "-QueriesPath", str(queries_in_path),
+        "-FramesDir", str(frames_dir),
+        "-EventsOut", str(events_path),
+        "-Hotkey", hotkey,
+        "-Prefix", prefix,
+        "-DismissMode", effective_dismiss,
+        "-Roi", roi_str,
+        "-Fps", str(fps),
+        "-SettleMs", str(settle_ms),
+        "-CaptureMs", str(capture_ms),
+        "-CooldownMs", str(cooldown_ms),
+        "-OcrMode", ocr_mode,
+        "-ProcessNames", ",".join(profile.main_process_names),
+    ]
+    if roi_auto:
+        ps_args.append("-AutoRoi")
+
     _run_ps_json(
         "record-and-drive",
-        extra_args=[
-            "-QueriesPath", str(corpus_resolved / "queries.json"),
-            "-FramesDir", str(frames_dir),
-            "-EventsOut", str(events_path),
-            "-Hotkey", hotkey,
-            "-Prefix", prefix,
-            "-DismissMode", effective_dismiss,
-            "-Roi", roi_str,
-            "-Fps", str(fps),
-            "-SettleMs", str(settle_ms),
-            "-CaptureMs", str(capture_ms),
-            "-CooldownMs", str(cooldown_ms),
-            "-OcrMode", ocr_mode,
-        ],
-        timeout=max(600, len(queries_doc.get("schedule", [])) * 10),
+        extra_args=ps_args,
+        timeout=max(600, len(selected_schedule) * 10),
     )
 
+    events_doc = json.loads(events_path.read_text(encoding="utf-8-sig"))
     latency_analysis = analyze_win_recording(
         events_path=events_path,
         tool_id=launcher_id,
         frames_dir=frames_dir,
-        roi_norm=active_roi,
+        roi_norm=None if roi_auto else active_roi,
+        roi_auto=roi_auto,
     )
+    effective_roi = list(latency_analysis.get("roi_norm", active_roi))
 
-    if cooldown_seconds > 0:
-        time.sleep(cooldown_seconds)
+    if eff_cooldown_s > 0:
+        time.sleep(eff_cooldown_s)
 
     proc_raw = _run_ps_json("sample-processes", timeout=20)
     proc_rows = proc_raw if isinstance(proc_raw, list) else []
     memory_info = classify_and_sum_windows_processes(profile, proc_rows)
     exe_path = resolve_installed_exe(profile, explicit_exe_path=exe_path_override)
     package_info = measure_windows_package_sizes(exe_path, installer_path=installer_path)
-    idle_cpu = _sample_win_idle_cpu(launcher_id, duration_s=idle_seconds)
+    idle_cpu = _sample_win_idle_cpu(launcher_id, duration_s=eff_idle_seconds)
 
+    smoke_diagnostics: dict[str, Any] | None = None
+    if run_tier == "smoke":
+        has_full_frame_sync = events_doc.get("timing_source") != "stopwatch_roi_bitblt"
+        smoke_diagnostics = evaluate_smoke_diagnostics(
+            latency_analysis,
+            events_doc=events_doc,
+            require_sync_bar=has_full_frame_sync,
+        )
+
+    measured_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     result_doc = sanitize_obj(
         {
             "schema_version": SCHEMA_VERSION,
             "platform": PLATFORM,
             "status": "measured",
+            "run_tier": run_tier,
+            "measured_at": measured_at,
             "synthetic_fixture": False,
             "tool": launcher_id,
             "display_name": profile.display_name,
@@ -384,13 +441,17 @@ def run_win_benchmark(
             "license": profile.license,
             "reference_only": profile.reference_only,
             "tool_metadata": read_win_exe_metadata(exe_path),
+            "machine": machine_info,
             "config": {
                 "hotkey": hotkey,
                 "dismiss_mode": effective_dismiss,
                 "query_prefix": prefix,
                 "fps": fps,
-                "roi_norm": list(active_roi),
+                "roi_mode": "auto" if roi_auto else "manual",
+                "roi_norm": effective_roi,
+                "detected_roi_norm": events_doc.get("detected_roi_norm"),
                 "ocr_mode": ocr_mode,
+                "idle_seconds": eff_idle_seconds,
                 "uses_windows_search": profile.uses_windows_search,
                 "uses_external_everything": profile.uses_external_everything,
             },
@@ -398,6 +459,7 @@ def run_win_benchmark(
                 "entries": manifest.get("entries"),
                 "seed": manifest.get("seed"),
                 "corpus_paths_sha256": manifest.get("corpus_paths_sha256"),
+                "queries_sha256": queries_sha256,
             },
             "latency": latency_analysis,
             "memory_and_size": {**memory_info, **package_info},
@@ -409,6 +471,8 @@ def run_win_benchmark(
             "notes": profile.notes,
         }
     )
+    if smoke_diagnostics is not None:
+        result_doc["smoke_diagnostics"] = smoke_diagnostics
 
     result_path = results_dir / f"{launcher_id}.json"
     result_path.write_text(json.dumps(result_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

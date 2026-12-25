@@ -34,7 +34,88 @@ def _fmt_cpu(val: float | None) -> str:
     return f"{val:.2f}%" if val is not None else "TBD"
 
 
-def _extract_row(tool_id: str, doc: dict[str, Any] | None) -> dict[str, Any]:
+def _major_os_version(ver: str | None) -> str | None:
+    if not ver:
+        return None
+    return str(ver).strip().split(".")[0] or None
+
+
+def _doc_machine_field(doc: dict[str, Any], env_doc: dict[str, Any] | None, field: str) -> str | None:
+    machine = doc.get("machine")
+    if isinstance(machine, dict) and machine.get(field):
+        return str(machine[field])
+    if env_doc and isinstance(env_doc.get("platform"), dict) and env_doc["platform"].get(field):
+        return str(env_doc["platform"][field])
+    return None
+
+
+def validate_merged_integrity(
+    docs_with_env: list[tuple[str, dict[str, Any], dict[str, Any] | None]],
+    expected_platform: str,
+    allow_os_minor_drift: bool = False,
+) -> dict[str, Any]:
+    """Validate strict same-machine / same-corpus / same-tier parity across merged JSONs."""
+    measured = [(tid, doc, env) for tid, doc, env in docs_with_env if doc and doc.get("status") != "dry_run"]
+    if len(measured) <= 1:
+        return {"os_minor_drift": False, "os_versions": []}
+
+    ref_tid, ref_doc, ref_env = measured[0]
+    ref_corpus = ref_doc.get("corpus") or {}
+    ref_platform = str(ref_doc.get("platform") or expected_platform).lower()
+    ref_paths_sha = ref_corpus.get("corpus_paths_sha256")
+    ref_queries_sha = ref_corpus.get("queries_sha256")
+    ref_tier = ref_doc.get("run_tier")
+    ref_cpu = _doc_machine_field(ref_doc, ref_env, "cpu_brand")
+    ref_os = _doc_machine_field(ref_doc, ref_env, "os_version")
+
+    os_versions: list[str] = [ref_os] if ref_os else []
+    os_minor_drift = False
+
+    for tid, doc, env in measured[1:]:
+        plat = str(doc.get("platform") or expected_platform).lower()
+        if plat != ref_platform or plat != expected_platform.lower():
+            raise ValueError(f"Baseline merge platform mismatch: {ref_tid}={ref_platform!r} vs {tid}={plat!r}")
+
+        corpus = doc.get("corpus") or {}
+        paths_sha = corpus.get("corpus_paths_sha256")
+        if not ref_paths_sha or not paths_sha or paths_sha != ref_paths_sha:
+            raise ValueError(
+                f"Baseline merge corpus_paths_sha256 mismatch: {ref_tid}={ref_paths_sha!r} vs {tid}={paths_sha!r}"
+            )
+
+        queries_sha = corpus.get("queries_sha256")
+        if ref_queries_sha or queries_sha:
+            if not ref_queries_sha or not queries_sha or queries_sha != ref_queries_sha:
+                raise ValueError(
+                    f"Baseline merge queries_sha256 mismatch: {ref_tid}={ref_queries_sha!r} vs {tid}={queries_sha!r}"
+                )
+
+        tier = doc.get("run_tier")
+        if ref_tier or tier:
+            if tier != ref_tier:
+                raise ValueError(f"Baseline merge run_tier mismatch: {ref_tid}={ref_tier!r} vs {tid}={tier!r}")
+
+        cpu = _doc_machine_field(doc, env, "cpu_brand")
+        if not ref_cpu or not cpu or cpu != ref_cpu:
+            raise ValueError(f"Baseline merge CPU hardware mismatch: {ref_tid}={ref_cpu!r} vs {tid}={cpu!r}")
+
+        os_ver = _doc_machine_field(doc, env, "os_version")
+        if os_ver:
+            if os_ver not in os_versions:
+                os_versions.append(os_ver)
+            if ref_os and os_ver != ref_os:
+                if allow_os_minor_drift and _major_os_version(os_ver) == _major_os_version(ref_os):
+                    os_minor_drift = True
+                else:
+                    raise ValueError(
+                        f"Baseline merge OS version mismatch: {ref_tid}={ref_os!r} vs {tid}={os_ver!r} "
+                        "(pass --allow-os-minor-drift only for same-CPU minor OS updates)"
+                    )
+
+    return {"os_minor_drift": os_minor_drift, "os_versions": sorted(os_versions)}
+
+
+def _extract_row(tool_id: str, doc: dict[str, Any] | None, source_tag: str | None = None) -> dict[str, Any]:
     profile = TOOL_PROFILES.get(tool_id)
     default_name = profile.display_name if profile else tool_id
     default_short = profile.short_label if profile else tool_id
@@ -46,6 +127,9 @@ def _extract_row(tool_id: str, doc: dict[str, Any] | None) -> dict[str, Any]:
             "short_label": default_short,
             "status": "TBD",
             "version": None,
+            "build": None,
+            "measured_at": None,
+            "source_tag": source_tag,
             "dmg_mb": None,
             "app_size_mb": None,
             "wake_p50_ms": None,
@@ -100,6 +184,9 @@ def _extract_row(tool_id: str, doc: dict[str, Any] | None) -> dict[str, Any]:
         "short_label": doc.get("short_label") or default_short,
         "status": doc.get("status", "measured"),
         "version": meta.get("version"),
+        "build": meta.get("build"),
+        "measured_at": doc.get("measured_at"),
+        "source_tag": source_tag,
         "dmg_mb": mem.get("dmg_size_mb"),
         "app_size_mb": mem.get("app_size_mb"),
         "wake_p50_ms": wake_stats.get("p50_ms"),
@@ -128,36 +215,71 @@ def _extract_row(tool_id: str, doc: dict[str, Any] | None) -> dict[str, Any]:
 def load_results_directory(
     results_dir: Path,
     include_missing_tbd: bool = True,
-) -> tuple[dict[str, dict[str, Any]], dict[str, Any] | None, bool]:
-    """Load tool result JSONs and optional environment.json from results_dir."""
+    baseline_dir: Path | None = None,
+    allow_os_minor_drift: bool = False,
+) -> tuple[dict[str, dict[str, Any] | None], dict[str, Any] | None, bool, dict[str, Any]]:
+    """Load tool result JSONs (optionally merging fresh results over a same-machine baseline_dir)."""
     results_dir = results_dir.resolve()
     if not results_dir.is_dir():
         raise FileNotFoundError(f"Results directory does not exist: {results_dir}")
 
     ignored_names = {"environment.json", "queries.json", "corpus_manifest.json"}
     loaded: dict[str, dict[str, Any]] = {}
+    env_by_tool: dict[str, dict[str, Any] | None] = {}
+    source_by_tool: dict[str, str] = {}
     is_synthetic = False
-    env_doc: dict[str, Any] | None = None
 
-    env_path = results_dir / "environment.json"
-    if not env_path.is_file() and (results_dir.parent / "environment.json").is_file():
-        env_path = results_dir.parent / "environment.json"
-    if env_path.is_file():
-        env_doc = json.loads(env_path.read_text(encoding="utf-8"))
+    def _read_env(d: Path) -> dict[str, Any] | None:
+        env_path = d / "environment.json"
+        if not env_path.is_file() and (d.parent / "environment.json").is_file():
+            env_path = d.parent / "environment.json"
+        if env_path.is_file():
+            return json.loads(env_path.read_text(encoding="utf-8"))
+        return None
 
-    for json_file in sorted(results_dir.glob("*.json")):
-        if json_file.name in ignored_names or json_file.name.startswith("dry_run_"):
-            continue
-        doc = json.loads(json_file.read_text(encoding="utf-8"))
-        if str(doc.get("platform") or "").lower() == "windows":
-            raise ValueError(
-                f"Refusing to mix Windows result {json_file.name!r} into macOS comparison; "
-                "use benchmarks/launcher-bench/win/launcher_bench_win.py compare instead."
-            )
-        tool_id = str(doc.get("tool") or json_file.stem)
-        if doc.get("synthetic_fixture"):
-            is_synthetic = True
-        loaded[tool_id] = doc
+    def _load_one_dir(d: Path, tag: str) -> dict[str, Any] | None:
+        nonlocal is_synthetic
+        d_env = _read_env(d)
+        for json_file in sorted(d.glob("*.json")):
+            if json_file.name in ignored_names or json_file.name.startswith("dry_run_"):
+                continue
+            doc = json.loads(json_file.read_text(encoding="utf-8"))
+            if str(doc.get("platform") or "").lower() == "windows":
+                raise ValueError(
+                    f"Refusing to mix Windows result {json_file.name!r} into macOS comparison; "
+                    "use benchmarks/launcher-bench/win/launcher_bench_win.py compare instead."
+                )
+            tool_id = str(doc.get("tool") or json_file.stem)
+            if doc.get("synthetic_fixture"):
+                is_synthetic = True
+            loaded[tool_id] = doc
+            env_by_tool[tool_id] = d_env
+            source_by_tool[tool_id] = tag
+        return d_env
+
+    baseline_env: dict[str, Any] | None = None
+    if baseline_dir is not None:
+        baseline_resolved = baseline_dir.resolve()
+        if not baseline_resolved.is_dir():
+            raise FileNotFoundError(f"Baseline directory does not exist: {baseline_resolved}")
+        baseline_env = _load_one_dir(baseline_resolved, "baseline")
+
+    env_doc = _load_one_dir(results_dir, "fresh") or baseline_env
+
+    merge_meta: dict[str, Any] = {
+        "baseline_merged": baseline_dir is not None,
+        "os_minor_drift": False,
+        "os_versions": [],
+        "source_by_tool": source_by_tool,
+    }
+    if baseline_dir is not None:
+        check = validate_merged_integrity(
+            [(tid, loaded[tid], env_by_tool.get(tid)) for tid in sorted(loaded.keys())],
+            expected_platform="macos",
+            allow_os_minor_drift=allow_os_minor_drift,
+        )
+        merge_meta["os_minor_drift"] = check["os_minor_drift"]
+        merge_meta["os_versions"] = check["os_versions"]
 
     ordered_ids: list[str] = []
     for tid in CANONICAL_TOOL_ORDER:
@@ -168,18 +290,24 @@ def load_results_directory(
             ordered_ids.append(tid)
 
     ordered_docs: dict[str, dict[str, Any] | None] = {tid: loaded.get(tid) for tid in ordered_ids}
-    return ordered_docs, env_doc, is_synthetic
+    return ordered_docs, env_doc, is_synthetic, merge_meta
 
 
 def build_comparison_summary(
     results_dir: Path,
     include_missing_tbd: bool = True,
+    baseline_dir: Path | None = None,
+    allow_os_minor_drift: bool = False,
 ) -> dict[str, Any]:
     """Build normalized comparison rows, speedup notes, and environment summary."""
-    ordered_docs, env_doc, is_synthetic = load_results_directory(
-        results_dir, include_missing_tbd=include_missing_tbd
+    ordered_docs, env_doc, is_synthetic, merge_meta = load_results_directory(
+        results_dir,
+        include_missing_tbd=include_missing_tbd,
+        baseline_dir=baseline_dir,
+        allow_os_minor_drift=allow_os_minor_drift,
     )
-    rows = [_extract_row(tid, doc) for tid, doc in ordered_docs.items()]
+    source_by_tool = merge_meta.get("source_by_tool") or {}
+    rows = [_extract_row(tid, doc, source_tag=source_by_tool.get(tid)) for tid, doc in ordered_docs.items()]
 
     lumen_row = next((r for r in rows if r["tool"] == "lumen"), None)
     lumen_p95 = lumen_row.get("search_p95_ms") if lumen_row else None
@@ -225,6 +353,7 @@ def build_comparison_summary(
         "machine_summary": machine_summary,
         "rows": rows,
         "environment": env_doc,
+        "merge_meta": merge_meta,
     }
 
 
@@ -259,17 +388,35 @@ def render_comparison_markdown(summary: dict[str, Any]) -> str:
     )
 
     for r in rows:
-        ver_suffix = f" `{r['version']}`" if r.get("version") else ""
+        ver_parts = []
+        if r.get("version"):
+            ver_parts.append(str(r["version"]))
+        if r.get("build"):
+            ver_parts.append(f"build {r['build']}")
+        ver_suffix = f" `{' '.join(ver_parts)}`" if ver_parts else ""
+        date_suffix = f" ({str(r['measured_at'])[:10]})" if r.get("measured_at") else ""
         pkg = _fmt_mb(r["dmg_mb"]) if r["dmg_mb"] is not None else _fmt_mb(r["app_size_mb"])
         fp_txt = _fmt_mib(r["app_footprint_mib"])
         proc_cnt = int(r.get("app_process_count") or 0)
         if r["app_footprint_mib"] is not None and proc_cnt > 1:
             fp_txt = f"{fp_txt} ({proc_cnt}p)"
         lines.append(
-            f"| **{r['label']}**{ver_suffix} | {pkg} | {_fmt_ms(r['wake_p95_ms'])} | "
+            f"| **{r['label']}**{ver_suffix}{date_suffix} | {pkg} | {_fmt_ms(r['wake_p95_ms'])} | "
             f"{_fmt_ms(r['search_p95_ms'])} | {_fmt_pct(r['hit_rate'])} | {r['pinyin_status']} | "
             f"{_fmt_s(r['tts_p95_s'])} | {fp_txt} | "
             f"{_fmt_cpu(r['idle_cpu_pct'])} | {r['icloud_verdict']} |"
+        )
+
+    merge_meta = summary.get("merge_meta") or {}
+    if merge_meta.get("baseline_merged"):
+        lines.append("")
+        drift_note = ""
+        if merge_meta.get("os_minor_drift"):
+            vers = ", ".join(merge_meta.get("os_versions") or [])
+            drift_note = f" Minor OS version drift allowed on identical CPU ({vers})."
+        lines.append(
+            f"> **Same-Machine Baseline Merge**: Fresh results override matching tools from `--baseline-dir` "
+            f"after validating platform, corpus SHA-256, queries SHA-256, run tier, and CPU match.{drift_note}"
         )
 
     mds_rows = [r for r in rows if r.get("shared_mds_mib") is not None]
@@ -317,11 +464,18 @@ def compare_results(
     results_dir: Path,
     out_dir: Path,
     include_missing_tbd: bool = True,
+    baseline_dir: Path | None = None,
+    allow_os_minor_drift: bool = False,
 ) -> dict[str, Any]:
     """Generate comparison.md, bench-shootout-dark.svg, and bench-shootout-light.svg."""
     out_dir = out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    summary = build_comparison_summary(results_dir, include_missing_tbd=include_missing_tbd)
+    summary = build_comparison_summary(
+        results_dir,
+        include_missing_tbd=include_missing_tbd,
+        baseline_dir=baseline_dir,
+        allow_os_minor_drift=allow_os_minor_drift,
+    )
 
     md_path = out_dir / "comparison.md"
     dark_svg_path = out_dir / "bench-shootout-dark.svg"

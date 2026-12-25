@@ -18,7 +18,9 @@ param(
     [int]$CooldownMs = 400,
     [int]$CharDelayMs = 25,
     [ValidateSet("ocr", "uia", "both", "none")]
-    [string]$OcrMode = "both"
+    [string]$OcrMode = "both",
+    [string]$ProcessNames = "",
+    [switch]$AutoRoi
 )
 
 $ErrorActionPreference = "Stop"
@@ -535,6 +537,10 @@ if ($Action -eq "record-and-drive") {
         $uiaProvider = Initialize-UiaSnapshotProvider
     }
 
+    $procList = @()
+    if ($ProcessNames) {
+        $procList = @($ProcessNames.Split(",") | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    }
     $runOut = [LumenBenchWin.TrialDriver]::Execute(
         $trialInputs.ToArray(),
         $FramesDir,
@@ -552,7 +558,9 @@ if ($Action -eq "record-and-drive") {
         $CharDelayMs,
         6.0,
         1.5,
-        $uiaProvider
+        $uiaProvider,
+        [string[]]$procList,
+        [bool]$AutoRoi.IsPresent
     )
 
     $useOcr = ($OcrMode -eq "ocr" -or $OcrMode -eq "both")
@@ -630,6 +638,7 @@ if ($Action -eq "record-and-drive") {
             t1_wake_ms = $tr.T1WakeMs
             t2_last_key_ms = $tr.T2LastKeyMs
             t_dismiss_ms = $tr.TDismissMs
+            state_desync = [bool]$tr.StateDesync
             post_t2_observations = $postObs
         }
     }
@@ -648,6 +657,9 @@ if ($Action -eq "record-and-drive") {
         hotkey = $Hotkey
         prefix = $Prefix
         dismiss_mode = $DismissMode
+        roi_mode = if ($AutoRoi.IsPresent) { "auto" } else { "manual" }
+        detected_roi_norm = $runOut.DetectedRoiNorm
+        roi_clipped = $runOut.RoiClipped
         events = $eventsOutList
     }
     [System.IO.File]::WriteAllText($EventsOut, ($eventsDoc | ConvertTo-Json -Depth 10), $utf8NoBom)
@@ -706,6 +718,7 @@ if ($Action -eq "reocr") {
             t1_wake_ms = $ev.t1_wake_ms
             t2_last_key_ms = $ev.t2_last_key_ms
             t_dismiss_ms = $ev.t_dismiss_ms
+            state_desync = [bool]$ev.state_desync
             post_t2_observations = $postObs
         }
     }

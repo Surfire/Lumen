@@ -211,6 +211,9 @@ def aggregate_trial_results(
     total_frames: int,
     sync_decoded_frames: int,
     roi_norm: tuple[float, float, float, float],
+    sync_offset_ms: float | None = None,
+    detected_roi_norm: tuple[float, float, float, float] | list[float] | None = None,
+    roi_clipped: bool | None = None,
 ) -> dict[str, Any]:
     """Aggregate per-trial wake/search latencies and enforce Pinyin capability_gap rules."""
     by_category: dict[str, list[dict[str, Any]]] = {}
@@ -254,11 +257,13 @@ def aggregate_trial_results(
     std_hit_count = sum(1 for t in standard_trials if t["hit"])
     std_samples = len(standard_trials)
 
-    return {
+    state_desync_count = sum(1 for t in trial_states if bool(t.get("state_desync", False)))
+    out: dict[str, Any] = {
         "tool": tool_id,
         "total_frames_analyzed": total_frames,
         "sync_bar_decoded_frames": sync_decoded_frames,
         "roi_norm": list(roi_norm),
+        "state_desync_count": state_desync_count,
         "overall_excluding_capability_checks": {
             "samples": std_samples,
             "hits": std_hit_count,
@@ -270,3 +275,10 @@ def aggregate_trial_results(
         "categories": categories_out,
         "trials": trial_states,
     }
+    if sync_offset_ms is not None:
+        out["sync_offset_ms"] = round(float(sync_offset_ms), 3)
+    if detected_roi_norm is not None:
+        out["detected_roi_norm"] = [float(v) for v in detected_roi_norm]
+    if roi_clipped is not None:
+        out["roi_clipped"] = bool(roi_clipped)
+    return out

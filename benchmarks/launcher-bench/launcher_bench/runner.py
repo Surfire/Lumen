@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 import platform
 import shutil
@@ -24,6 +25,11 @@ from .metrics import (
     measure_process_group_footprint,
 )
 from .profiles import get_tool_profile, read_app_metadata, resolve_installed_app
+from .tiers import (
+    evaluate_smoke_diagnostics,
+    resolve_tier_runtime_options,
+    select_schedule_for_tier,
+)
 
 
 def _check_spotlight_readiness(corpus_dir: Path, probe_filename: str | None = None) -> dict[str, Any]:
@@ -206,6 +212,7 @@ def measure_time_to_searchable(
     poll_ms: int = 200,
     timeout_s: float = 30.0,
     keep_probes: bool = False,
+    process_names: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Create `count` unique files spaced by `spacing_s` and measure GUI discovery latency."""
     probe_dir = corpus_dir / "tts-probe"
@@ -243,6 +250,8 @@ def measure_time_to_searchable(
                 cmd.extend(["--mode-switch", mode_switch])
             if prefix:
                 cmd.extend(["--prefix", prefix])
+            if process_names:
+                cmd.extend(["--process-names", ",".join(process_names)])
 
             res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s + 15, check=True)
             parsed = json.loads(res.stdout)
@@ -288,16 +297,25 @@ def run_benchmark(
     hotkey_override: str | None = None,
     prefix_override: str | None = None,
     roi_norm: tuple[float, float, float, float] | None = None,
+    roi_auto: bool = False,
     app_path_override: Path | None = None,
     dmg_path: Path | None = None,
     icloud_dir: Path | None = None,
-    tts_count: int = 20,
+    tts_count: int | None = None,
     tts_spacing_s: float = 2.0,
-    idle_seconds: float = 60.0,
-    cooldown_before_footprint_s: float = 10.0,
+    idle_seconds: float | None = None,
+    cooldown_before_footprint_s: float | None = None,
     keep_probes: bool = False,
+    run_tier: str = "full",
 ) -> dict[str, Any]:
-    """Execute either a dry-run preflight plan or the full black-box macOS benchmark."""
+    """Execute either a dry-run preflight plan or the black-box macOS benchmark."""
+    eff_tts_count, eff_idle_seconds, eff_cooldown_s = resolve_tier_runtime_options(
+        run_tier,
+        tts_count=tts_count,
+        idle_seconds=idle_seconds,
+        cooldown_seconds=cooldown_before_footprint_s,
+    )
+
     profile = get_tool_profile(tool_id)
     corpus_dir = corpus_dir.resolve()
     out_dir = out_dir.resolve()
@@ -308,6 +326,7 @@ def run_benchmark(
     raw_dir.mkdir(parents=True, exist_ok=True)
 
     manifest, queries_doc = load_corpus_metadata(corpus_dir)
+    selected_schedule = select_schedule_for_tier(queries_doc.get("schedule", []), run_tier)
     preflight = run_preflight(
         tool_id=tool_id,
         corpus_dir=corpus_dir,
@@ -330,23 +349,38 @@ def run_benchmark(
     env_path = out_dir / "environment.json"
     env_path.write_text(json.dumps(env_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
+    queries_sha256 = manifest.get("queries_sha256") or queries_doc.get("queries_sha256")
+    machine_info = {
+        "cpu_brand": (env_doc.get("platform") or {}).get("cpu_brand"),
+        "os_version": (env_doc.get("platform") or {}).get("os_version"),
+        "os_build": (env_doc.get("platform") or {}).get("os_build"),
+        "arch": (env_doc.get("platform") or {}).get("arch"),
+    }
+
     if dry_run:
         dry_doc = sanitize_obj(
             {
                 "schema_version": SCHEMA_VERSION,
                 "platform": "macos",
                 "status": "dry_run",
+                "run_tier": run_tier,
                 "synthetic_fixture": False,
                 "tool": tool_id,
                 "display_name": display_name,
                 "hotkey": hotkey,
                 "mode_switch_command": profile.mode_switch_command,
                 "query_prefix": prefix,
+                "roi_mode": "auto" if roi_auto else "manual",
                 "roi_norm": list(active_roi),
                 "fps": fps,
+                "tts_count": eff_tts_count,
+                "idle_seconds": eff_idle_seconds,
+                "cooldown_seconds": eff_cooldown_s,
                 "corpus_entries": manifest.get("entries"),
                 "corpus_paths_sha256": manifest.get("corpus_paths_sha256"),
-                "scheduled_trials": len(queries_doc.get("schedule", [])),
+                "queries_sha256": queries_sha256,
+                "scheduled_trials": len(selected_schedule),
+                "machine": machine_info,
                 "preflight": preflight,
                 "metrics": None,
                 "note": "Dry run only. Real latency/footprint numbers remain unpopulated until live macOS run.",
@@ -366,11 +400,19 @@ def run_benchmark(
     video_path = raw_dir / f"macos_{tool_id}.mp4"
     events_path = raw_dir / f"macos_{tool_id}_events.json"
 
+    events_in_path = corpus_dir / "queries.json"
+    if run_tier != "full":
+        events_in_path = raw_dir / f"macos_{tool_id}_schedule_{run_tier}.json"
+        events_in_path.write_text(
+            json.dumps({**queries_doc, "schedule": selected_schedule}, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
     record_cmd = [
         str(helper_bin),
         "record-and-drive",
         "--events-in",
-        str(corpus_dir / "queries.json"),
+        str(events_in_path),
         "--video-out",
         str(video_path),
         "--events-out",
@@ -381,33 +423,57 @@ def run_benchmark(
         hotkey,
         "--prefix",
         prefix,
+        "--process-names",
+        ",".join(profile.process_names),
+        "--roi-mode",
+        "auto" if roi_auto else "manual",
     ]
     if profile.mode_switch_command:
         record_cmd.extend(["--mode-switch", profile.mode_switch_command, "--dismiss-escapes", "3"])
 
     subprocess.run(record_cmd, check=True)
 
+    events_doc = json.loads(events_path.read_text(encoding="utf-8"))
     latency_analysis = analyze_recording(
         events_path=events_path,
         tool_id=tool_id,
         video_path=video_path,
-        roi_norm=active_roi,
+        roi_norm=None if roi_auto else active_roi,
+        roi_auto=roi_auto,
     )
+    effective_roi = tuple(float(v) for v in latency_analysis.get("roi_norm", active_roi))
 
-    tts_result = measure_time_to_searchable(
-        helper_bin=helper_bin,
-        corpus_dir=corpus_dir,
-        hotkey=hotkey,
-        mode_switch=profile.mode_switch_command,
-        prefix=prefix,
-        roi_norm=active_roi,
-        count=tts_count,
-        spacing_s=tts_spacing_s,
-        keep_probes=keep_probes,
-    )
+    if eff_tts_count > 0:
+        tts_result = measure_time_to_searchable(
+            helper_bin=helper_bin,
+            corpus_dir=corpus_dir,
+            hotkey=hotkey,
+            mode_switch=profile.mode_switch_command,
+            prefix=prefix,
+            roi_norm=effective_roi,  # type: ignore[arg-type]
+            count=eff_tts_count,
+            spacing_s=tts_spacing_s,
+            keep_probes=keep_probes,
+            process_names=profile.process_names,
+        )
+    else:
+        tts_result = {
+            "samples": 0,
+            "found_count": 0,
+            "timeouts": 0,
+            "timeout_pct": 0.0,
+            "skipped": True,
+            "p50_ms": None,
+            "p95_ms": None,
+            "p99_ms": None,
+            "p50_s": None,
+            "p95_s": None,
+            "samples_s": [],
+            "trials": [],
+        }
 
-    if cooldown_before_footprint_s > 0:
-        time.sleep(cooldown_before_footprint_s)
+    if eff_cooldown_s > 0:
+        time.sleep(eff_cooldown_s)
 
     resolved_app = resolve_installed_app(profile, explicit_app_path=app_path_override)
     footprint_info = measure_process_group_footprint(
@@ -417,7 +483,7 @@ def run_benchmark(
     package_info = measure_package_sizes(resolved_app, dmg_path=dmg_path)
     idle_cpu = measure_idle_cpu(
         profile.process_names,
-        duration_s=idle_seconds,
+        duration_s=eff_idle_seconds,
         helper_process_prefixes=profile.helper_process_prefixes,
     )
 
@@ -433,6 +499,11 @@ def run_benchmark(
         }
 
     app_meta = read_app_metadata(resolved_app)
+    smoke_diagnostics: dict[str, Any] | None = None
+    if run_tier == "smoke":
+        smoke_diagnostics = evaluate_smoke_diagnostics(latency_analysis, events_doc=events_doc, require_sync_bar=True)
+
+    measured_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     minimal_record = {
         "commit": env_doc.get("repo_commit"),
         "machine_os": f"{env_doc['platform'].get('os_version')} ({env_doc['platform'].get('arch')})",
@@ -454,23 +525,31 @@ def run_benchmark(
             "schema_version": SCHEMA_VERSION,
             "platform": "macos",
             "status": "measured",
+            "run_tier": run_tier,
+            "measured_at": measured_at,
             "synthetic_fixture": False,
             "tool": tool_id,
             "display_name": display_name,
             "short_label": short_label,
             "tool_metadata": app_meta,
+            "machine": machine_info,
             "config": {
                 "hotkey": hotkey,
                 "mode_switch_command": profile.mode_switch_command,
                 "query_prefix": prefix,
-                "roi_norm": list(active_roi),
+                "roi_mode": "auto" if roi_auto else "manual",
+                "roi_norm": list(effective_roi),
+                "detected_roi_norm": events_doc.get("detected_roi_norm"),
                 "fps": fps,
+                "tts_count": eff_tts_count,
+                "idle_seconds": eff_idle_seconds,
                 "uses_spotlight_mds": profile.uses_spotlight_mds,
             },
             "corpus": {
                 "entries": manifest.get("entries"),
                 "seed": manifest.get("seed"),
                 "corpus_paths_sha256": manifest.get("corpus_paths_sha256"),
+                "queries_sha256": queries_sha256,
             },
             "latency": latency_analysis,
             "time_to_searchable": tts_result,
@@ -484,6 +563,8 @@ def run_benchmark(
             "minimal_record": minimal_record,
         }
     )
+    if smoke_diagnostics is not None:
+        result_doc["smoke_diagnostics"] = smoke_diagnostics
 
     result_path = results_dir / f"{tool_id}.json"
     result_path.write_text(json.dumps(result_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

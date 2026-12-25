@@ -21,6 +21,7 @@ SWIFT_FRAMEWORKS = (
     "AppKit",
     "ApplicationServices",
     "AVFoundation",
+    "Carbon",
     "CoreGraphics",
     "CoreMedia",
     "CoreVideo",

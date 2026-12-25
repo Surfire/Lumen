@@ -837,7 +837,7 @@ final class LauncherEngine {
         lane.enqueue(request) { _ in }
     }
 
-    func searchImages(_ query: String, projector: URL, limit: Int = 5,
+    func searchImages(_ query: String, projector: URL, limit: Int = Launcher.imageSearchPageLimits[0],
                       customProjector: Bool = false,
                       complete: @escaping (Result<[SearchHit], SearchFailure>) -> Void) {
         if usesSharedSemanticLaneForImages(projector: projector, customProjector: customProjector) {

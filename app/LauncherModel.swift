@@ -149,6 +149,11 @@ enum FileDefaultAction: String, CaseIterable {
 @MainActor
 final class Launcher: ObservableObject {
     private static let trailingExtensionRegex = try! NSRegularExpression(pattern: #"\.[A-Za-z0-9]{1,8}$"#)
+    nonisolated static let imageSearchPageLimits: [Int] = [48, 96, 160, 240]
+
+    nonisolated static func nextImageSearchLimit(after current: Int) -> Int? {
+        imageSearchPageLimits.first(where: { $0 > current })
+    }
 
     let indexStatus: IndexStatusState
     @Published private(set) var query = ""
@@ -162,6 +167,9 @@ final class Launcher: ObservableObject {
     private var imageProjector: URL?
     private var imageProjectorIsCustom = false
     @Published private(set) var isImageSearch = false
+    private(set) var imageSearchRequestedLimit: Int = Launcher.imageSearchPageLimits[0]
+    @Published private(set) var imageSearchCanLoadMore = false
+    @Published private(set) var imageSearchLoadingMore = false
     @Published private(set) var hits: [SearchHit] = []
     @Published private(set) var visibleResults: [LauncherResult] = []
     private(set) var disambiguatedParents: [String: String] = [:]
@@ -959,6 +967,9 @@ final class Launcher: ObservableObject {
 
     func close() {
         closed = true
+        imageSearchRequestedLimit = Self.imageSearchPageLimits[0]
+        set(\.imageSearchCanLoadMore, to: false)
+        set(\.imageSearchLoadingMore, to: false)
         embeddingStreamGeneration &+= 1
         shortcutChanges?.cancel()
         shortcutChanges = nil
@@ -1404,6 +1415,9 @@ final class Launcher: ObservableObject {
         cancelRelatedExcerpts()
         engine.discardQueuedSearch()
         engine.discardQueuedImages()
+        imageSearchRequestedLimit = Self.imageSearchPageLimits[0]
+        set(\.imageSearchCanLoadMore, to: false)
+        set(\.imageSearchLoadingMore, to: false)
         if !keepAction {
             actionIntent &+= 1
             actionValidating = false
@@ -1569,34 +1583,135 @@ final class Launcher: ObservableObject {
 
     private func searchImages(_ query: String, projector: URL, revision: UInt64) {
         let customProjector = imageProjectorIsCustom
+        let requestedLimit = Self.imageSearchPageLimits[0]
+        imageSearchRequestedLimit = requestedLimit
         let delayMs = Self.imageSearchDebounceMilliseconds(
             isWarm: engine.isImageSearchWarm(projector: projector, customProjector: customProjector)
         )
         textDebounce = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(delayMs))
             guard !Task.isCancelled, let self, !self.closed, self.revision == revision else { return }
-            self.engine.searchImages(query, projector: projector, customProjector: customProjector) { [weak self] response in
+            self.engine.searchImages(
+                query,
+                projector: projector,
+                limit: requestedLimit,
+                customProjector: customProjector
+            ) { [weak self] response in
                 guard let self, self.revision == revision, self.isImageSearch, !self.closed else { return }
                 switch response {
                 case .failure:
                     self.set(\.searching, to: false)
+                    self.set(\.imageSearchCanLoadMore, to: false)
+                    self.set(\.imageSearchLoadingMore, to: false)
                     self.set(\.searchNotice, to: LauncherNotice(.search))
                 case .success(let results):
-                    self.validateImageHits(results, query: query, revision: revision)
+                    let canLoadMore = results.count >= requestedLimit
+                        && Self.nextImageSearchLimit(after: requestedLimit) != nil
+                    self.validateImageHits(results, query: query, revision: revision, canLoadMore: canLoadMore)
                 }
             }
         }
     }
 
-    private func validateImageHits(_ results: [SearchHit], query: String, revision: UInt64) {
-        let candidates = results.prefix(5).filter { $0.isImageMatch && $0.isResident }
+    private func validateImageHits(_ results: [SearchHit], query: String, revision: UInt64, canLoadMore: Bool) {
+        let candidates = results.filter { $0.isImageMatch && $0.isResident }
         validatePreviews(candidates, revision: revision) { [weak self] available in
-            guard let self, !self.closed, self.revision == revision, !self.scopePending else { return }
+            guard let self, !self.closed, self.revision == revision, self.isImageSearch, !self.scopePending else { return }
             self.set(\.searching, to: false)
+            self.set(\.imageSearchLoadingMore, to: false)
+            self.set(\.imageSearchCanLoadMore, to: canLoadMore)
             self.presentedQuery = query
             self.resultsRevision = revision
             self.directHits = available
             self.publishHits(available)
+        }
+    }
+
+    func loadMoreImageResultsIfNeeded(nearHitID hitID: String? = nil) {
+        guard isImageSearch,
+              !closed,
+              !searching,
+              !scopePending,
+              !imageSearchLoadingMore,
+              imageSearchCanLoadMore,
+              resultsRevision == revision,
+              presentedQuery == query,
+              let projector = imageProjector else { return }
+        if let hitID {
+            let isNearBottom = directHits.suffix(6).contains(where: { $0.path == hitID })
+                || (activeScopedDirectory != nil && visibleResults.suffix(6).contains(where: { $0.id == hitID }))
+            guard isNearBottom else { return }
+        }
+        guard let nextLimit = Self.nextImageSearchLimit(after: imageSearchRequestedLimit) else {
+            set(\.imageSearchCanLoadMore, to: false)
+            return
+        }
+        let requestRevision = revision
+        let requestQuery = presentedQuery
+        let customProjector = imageProjectorIsCustom
+        imageSearchRequestedLimit = nextLimit
+        set(\.imageSearchLoadingMore, to: true)
+        engine.searchImages(
+            requestQuery,
+            projector: projector,
+            limit: nextLimit,
+            customProjector: customProjector
+        ) { [weak self] response in
+            guard let self,
+                  !self.closed,
+                  self.revision == requestRevision,
+                  self.isImageSearch,
+                  self.presentedQuery == requestQuery,
+                  self.imageSearchRequestedLimit == nextLimit else { return }
+            switch response {
+            case .failure:
+                self.set(\.imageSearchLoadingMore, to: false)
+                self.set(\.imageSearchCanLoadMore, to: false)
+            case .success(let results):
+                let canLoadMore = results.count >= nextLimit
+                    && Self.nextImageSearchLimit(after: nextLimit) != nil
+                self.appendValidatedImageHits(
+                    results,
+                    query: requestQuery,
+                    revision: requestRevision,
+                    requestedLimit: nextLimit,
+                    canLoadMore: canLoadMore
+                )
+            }
+        }
+    }
+
+    private func appendValidatedImageHits(
+        _ results: [SearchHit],
+        query: String,
+        revision: UInt64,
+        requestedLimit: Int,
+        canLoadMore: Bool
+    ) {
+        var knownPaths = Set(directHits.map(\.path))
+        let newCandidates = results.filter { hit in
+            hit.isImageMatch && hit.isResident && knownPaths.insert(hit.path).inserted
+        }
+        guard !newCandidates.isEmpty else {
+            set(\.imageSearchLoadingMore, to: false)
+            set(\.imageSearchCanLoadMore, to: canLoadMore)
+            return
+        }
+        validatePreviews(newCandidates, revision: revision) { [weak self] available in
+            guard let self,
+                  !self.closed,
+                  self.revision == revision,
+                  self.isImageSearch,
+                  !self.scopePending,
+                  self.presentedQuery == query,
+                  self.imageSearchRequestedLimit == requestedLimit else { return }
+            var existingPaths = Set(self.directHits.map(\.path))
+            let uniqueAppended = available.filter { existingPaths.insert($0.path).inserted }
+            let merged = self.directHits + uniqueAppended
+            self.directHits = merged
+            self.set(\.imageSearchLoadingMore, to: false)
+            self.set(\.imageSearchCanLoadMore, to: canLoadMore)
+            self.publishHits(merged, preservingSelection: true)
         }
     }
 
@@ -1639,11 +1754,11 @@ final class Launcher: ObservableObject {
         publishHits(merged)
     }
 
-    private func publishHits(_ hits: [SearchHit]) {
+    private func publishHits(_ hits: [SearchHit], preservingSelection: Bool = false) {
         let visible = rejectedPaths.isEmpty ? hits : hits.filter { !rejectedPaths.contains($0.path) }
         set(\.hits, to: visible)
         rebuildVisibleResults()
-        reconcileSelection()
+        reconcileSelection(preservingCurrent: preservingSelection)
         onSearchResultsUpdated?()
     }
 
@@ -1658,14 +1773,14 @@ final class Launcher: ObservableObject {
         reconcileSelection()
     }
 
-    private func reconcileSelection() {
+    private func reconcileSelection(preservingCurrent: Bool = false) {
         let rows = visibleResults
         guard !rows.isEmpty else {
             selectionPinnedByUser = false
             set(\.selectedID, to: nil)
             return
         }
-        if selectionPinnedByUser,
+        if (selectionPinnedByUser || preservingCurrent),
            let current = selectedID,
            rows.contains(where: { $0.id == current }) {
             return

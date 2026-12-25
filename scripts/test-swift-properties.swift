@@ -4760,6 +4760,9 @@ struct SwiftPropertyRunner {
         try await runAsyncSuite("Image Search Shared semanticLane, Non-Destructive Lifecycle, Prewarm & Warm Debounce") {
             try await testImageSearchSharedSemanticLanePrewarmAndLifecycle()
         }
+        try await runAsyncSuite("Image Search Dynamic 48->96->160->240 Expansion, Scroll/Selection Stability & Stale Cancellation") {
+            try await testImageSearchProgressiveExpansionAndCancellation()
+        }
 
         print("ALL SWIFT PROPERTY SUITES PASSED: suites=\(gSuitesPassed) assertions=\(gChecksPassed)")
     }
@@ -5309,7 +5312,7 @@ private func testImageSearchSharedSemanticLanePrewarmAndLifecycle() async throws
                   searchLog[0].projector == nil &&
                   searchLog[0].mode == "image" &&
                   searchLog[0].query == "鹿" &&
-                  searchLog[0].limit == 5,
+                  searchLog[0].limit == Launcher.imageSearchPageLimits[0],
                   "explicit default-projector setImageQuery did not route to shared semanticLane: \(searchLog)")
 
     // 4. Non-destructive lifecycle: clear(), setQuery(), and pushDirectoryScope() MUST NOT tear down warm lanes!
@@ -5412,4 +5415,474 @@ private func testImageSearchSharedSemanticLanePrewarmAndLifecycle() async throws
     imageSearch.handleProjectorUninstalled()
     try propCheck(!engine.hasImageLane && !engine.hasSemanticLane && !engine.isImageSearchWarm,
                   "handleProjectorUninstalled() did not close semanticLane and imageLane")
+}
+
+@MainActor
+private func waitForLauncherCondition(
+    _ model: Launcher,
+    timeout: Duration = .seconds(3),
+    _ description: String,
+    predicate: @escaping @MainActor () -> Bool
+) async throws {
+    if predicate() { return }
+    let stream = AsyncStream<Void> { continuation in
+        let cancellable = model.objectWillChange.sink { _ in
+            continuation.yield(())
+        }
+        continuation.onTermination = { _ in
+            cancellable.cancel()
+        }
+    }
+    try await withThrowingTaskGroup(of: Void.self) { group in
+        group.addTask { @MainActor in
+            for await _ in stream {
+                await Task.yield()
+                if predicate() { return }
+            }
+        }
+        group.addTask {
+            try await Task.sleep(for: timeout)
+            throw TestFailure(message: "Timed out waiting for: \(description)")
+        }
+        _ = try await group.next()
+        group.cancelAll()
+    }
+}
+
+@MainActor
+private func testImageSearchProgressiveExpansionAndCancellation() async throws {
+    try propCheck(Launcher.imageSearchPageLimits == [48, 96, 160, 240],
+                  "unexpected imageSearchPageLimits: \(Launcher.imageSearchPageLimits)")
+    try propCheck(Launcher.nextImageSearchLimit(after: 48) == 96 &&
+                  Launcher.nextImageSearchLimit(after: 96) == 160 &&
+                  Launcher.nextImageSearchLimit(after: 160) == 240 &&
+                  Launcher.nextImageSearchLimit(after: 240) == nil,
+                  "unexpected nextImageSearchLimit progression")
+
+    let tmp = try makeTempDirectory("img-dynamic-pages")
+    defer { try? FileManager.default.removeItem(at: tmp) }
+
+    let gemmaHome = tmp.appendingPathComponent("Gemma2", isDirectory: true)
+    try FileManager.default.createDirectory(at: gemmaHome, withIntermediateDirectories: true)
+    let defaultName = GemmaAssetManager.bundledManifest?.projectorName ?? "mmproj-embeddinggemma-2-Q8_0.gguf"
+    let defaultProjector = gemmaHome.appendingPathComponent(defaultName)
+    try Data("default-mmproj".utf8).write(to: defaultProjector)
+
+    let corpusDir = tmp.appendingPathComponent("corpus", isDirectory: true)
+    try FileManager.default.createDirectory(at: corpusDir, withIntermediateDirectories: true)
+
+    var galleryHits: [SearchHit] = []
+    galleryHits.reserveCapacity(240)
+    for idx in 0..<240 {
+        let fileName = String(format: "gallery_%03d.png", idx)
+        let fileURL = corpusDir.appendingPathComponent(fileName)
+        try Data("img-\(idx)".utf8).write(to: fileURL)
+        galleryHits.append(
+            SearchHit(
+                path: fileURL.path,
+                name: fileName,
+                kind: "file",
+                availability: "local",
+                matched_by: "image_embedding",
+                snippet: nil,
+                document_stamp: nil,
+                pdf_page: nil
+            )
+        )
+    }
+
+    var dozenHits: [SearchHit] = []
+    for idx in 0..<12 {
+        let fileName = String(format: "dozen_%02d.png", idx)
+        let fileURL = corpusDir.appendingPathComponent(fileName)
+        try Data("dozen-\(idx)".utf8).write(to: fileURL)
+        dozenHits.append(
+            SearchHit(
+                path: fileURL.path,
+                name: fileName,
+                kind: "file",
+                availability: "local",
+                matched_by: "image_embedding",
+                snippet: nil,
+                document_stamp: nil,
+                pdf_page: nil
+            )
+        )
+    }
+
+    var betaHits: [SearchHit] = []
+    for idx in 0..<15 {
+        let fileName = String(format: "beta_%02d.png", idx)
+        let fileURL = corpusDir.appendingPathComponent(fileName)
+        try Data("beta-\(idx)".utf8).write(to: fileURL)
+        betaHits.append(
+            SearchHit(
+                path: fileURL.path,
+                name: fileName,
+                kind: "file",
+                availability: "local",
+                matched_by: "image_embedding",
+                snippet: nil,
+                document_stamp: nil,
+                pdf_page: nil
+            )
+        )
+    }
+
+    let missingNew96Hit = SearchHit(
+        path: corpusDir.appendingPathComponent("missing_new_96.png").path,
+        name: "missing_new_96.png",
+        kind: "file",
+        availability: "local",
+        matched_by: "image_embedding",
+        snippet: nil,
+        document_stamp: nil,
+        pdf_page: nil
+    )
+    let placeholderNew96Hit = SearchHit(
+        path: galleryHits[50].path + ".placeholder",
+        name: "placeholder_96.png",
+        kind: "file",
+        availability: "placeholder",
+        matched_by: "image_embedding",
+        snippet: nil,
+        document_stamp: nil,
+        pdf_page: nil
+    )
+
+    let dbURL = tmp.appendingPathComponent("index.sqlite")
+    let lumenCandidates = [
+        "target/Lumen.app/Contents/Resources/lumen",
+        "target/ci-fast/lumen",
+        "target/release/lumen",
+        "target/debug/lumen",
+    ]
+    let lumenRel = try propUnwrap(
+        lumenCandidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }),
+        "No built lumen binary found in \(lumenCandidates) for progressive image search test"
+    )
+    let lumenBin = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(lumenRel)
+    let idx = Process()
+    idx.executableURL = lumenBin
+    idx.arguments = ["--db", dbURL.path, "index", "--root", corpusDir.path]
+    idx.standardOutput = Pipe()
+    idx.standardError = Pipe()
+    try idx.run()
+    idx.waitUntilExit()
+    try propCheck(idx.terminationStatus == 0, "Failed to index temporary corpus for progressive image search test")
+
+    final class ProgressiveRecorder: @unchecked Sendable {
+        private let lock = NSLock()
+        let gallery: [SearchHit]
+        let dozen: [SearchHit]
+        let beta: [SearchHit]
+        let missingNew96Hit: SearchHit
+        let placeholderNew96Hit: SearchHit
+        private var requests: [(query: String?, mode: String?, limit: Int?)] = []
+        private var injectMissingIn96 = false
+        private var failNextLoadMore = false
+        private var startedGate: DispatchSemaphore?
+        private var holdGate: DispatchSemaphore?
+        private var gateQuery: String?
+        private var gateLimit: Int?
+
+        init(
+            gallery: [SearchHit],
+            dozen: [SearchHit],
+            beta: [SearchHit],
+            missingNew96Hit: SearchHit,
+            placeholderNew96Hit: SearchHit
+        ) {
+            self.gallery = gallery
+            self.dozen = dozen
+            self.beta = beta
+            self.missingNew96Hit = missingNew96Hit
+            self.placeholderNew96Hit = placeholderNew96Hit
+        }
+
+        func setInjectMissingIn96(_ enabled: Bool) {
+            lock.lock()
+            injectMissingIn96 = enabled
+            lock.unlock()
+        }
+
+        func setFailNextLoadMore(_ enabled: Bool) {
+            lock.lock()
+            failNextLoadMore = enabled
+            lock.unlock()
+        }
+
+        func configureGate(
+            query: String? = nil,
+            limit: Int? = nil,
+            started: DispatchSemaphore? = nil,
+            hold: DispatchSemaphore? = nil
+        ) {
+            lock.lock()
+            gateQuery = query
+            gateLimit = limit
+            startedGate = started
+            holdGate = hold
+            lock.unlock()
+        }
+
+        func handle(request: SearchRequest) throws -> SearchReply {
+            lock.lock()
+            requests.append((request.query, request.mode, request.limit))
+            let inject96 = injectMissingIn96
+            let shouldFail = failNextLoadMore
+            if failNextLoadMore { failNextLoadMore = false }
+            let matchesGate = (gateQuery == nil || gateQuery == request.query) &&
+                (gateLimit == nil || gateLimit == request.limit)
+            let started = matchesGate ? startedGate : nil
+            let hold = matchesGate ? holdGate : nil
+            lock.unlock()
+
+            started?.signal()
+            hold?.wait()
+
+            if request.mode == "warm" {
+                return SearchReply(id: request.id, hits: [], valid: nil, error: nil)
+            }
+            if shouldFail {
+                throw SearchFailure("simulated load-more failure")
+            }
+            let limit = max(0, request.limit ?? 48)
+            switch request.query {
+            case "gallery", "alpha":
+                var slice = Array(gallery.prefix(min(limit, gallery.count)))
+                if limit == 96 && inject96 {
+                    // Include missing/placeholder among new candidates while still returning >= 96 raw hits.
+                    slice.insert(missingNew96Hit, at: 48)
+                    slice.insert(placeholderNew96Hit, at: 49)
+                }
+                return SearchReply(id: request.id, hits: slice, valid: nil, error: nil)
+            case "dozen":
+                return SearchReply(id: request.id, hits: Array(dozen.prefix(min(limit, dozen.count))), valid: nil, error: nil)
+            case "beta":
+                return SearchReply(id: request.id, hits: Array(beta.prefix(min(limit, beta.count))), valid: nil, error: nil)
+            default:
+                return SearchReply(id: request.id, hits: [], valid: nil, error: nil)
+            }
+        }
+
+        func snapshot() -> [(query: String?, mode: String?, limit: Int?)] {
+            lock.lock()
+            defer { lock.unlock() }
+            return requests
+        }
+
+        func clear() {
+            lock.lock()
+            requests.removeAll()
+            lock.unlock()
+        }
+    }
+
+    let recorder = ProgressiveRecorder(
+        gallery: galleryHits,
+        dozen: dozenHits,
+        beta: betaHits,
+        missingNew96Hit: missingNew96Hit,
+        placeholderNew96Hit: placeholderNew96Hit
+    )
+    let suite = "io.github.surfire.lumen.imgdyn.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+
+    let engine = LauncherEngine(
+        executable: lumenBin,
+        database: dbURL,
+        syntheticRoot: corpusDir,
+        gemmaHome: gemmaHome,
+        useCoreLibrary: true
+    )
+    defer { engine.close() }
+    engine.semanticRequestHandlerForTesting = { _, request in
+        try recorder.handle(request: request)
+    }
+
+    let model = Launcher(
+        engine: engine,
+        defaults: defaults,
+        locale: "en",
+        bookmarkLibrary: BookmarkLibrary(defaults: defaults, sources: [])
+    )
+    defer { model.close() }
+    model.start(automaticallyIndex: false)
+    try await waitForLauncherCondition(model, "model.canSearch") { model.canSearch }
+
+    // Prewarm so warm debounce applies deterministically.
+    let warmDone = DispatchSemaphore(value: 0)
+    recorder.configureGate(query: "", started: warmDone)
+    engine.warmImages(projector: defaultProjector, customProjector: false)
+    try propCheck(warmDone.wait(timeout: .now() + 1.0) == .success, "warmImages did not dispatch")
+    recorder.configureGate()
+    recorder.clear()
+
+    // 1. Initial explicit `img` search returns all 48 hits (no 5-hit truncation) and sets imageSearchCanLoadMore == true.
+    model.setImageQuery("gallery", projector: defaultProjector, customProjector: false)
+    try await waitForLauncherCondition(model, "initial 48 gallery hits") {
+        !model.searching && model.hits.count == 48
+    }
+    try propCheck(model.hits.map(\.name) == Array(galleryHits.prefix(48)).map(\.name),
+                  "initial explicit img search did not return all 48 ordered hits")
+    try propCheck(model.visibleResults.count == 48,
+                  "visibleResults did not expose all 48 image rows: \(model.visibleResults.count)")
+    try propCheck(model.imageSearchRequestedLimit == 48 &&
+                  model.imageSearchCanLoadMore &&
+                  !model.imageSearchLoadingMore,
+                  "unexpected initial pagination state: limit=\(model.imageSearchRequestedLimit) canMore=\(model.imageSearchCanLoadMore) loading=\(model.imageSearchLoadingMore)")
+    let logAfter48 = recorder.snapshot()
+    try propCheck(logAfter48.count == 1 && logAfter48[0].query == "gallery" && logAfter48[0].limit == 48,
+                  "expected single initial limit=48 request, got \(logAfter48)")
+
+    // 2. Progressive expansion 48 -> 96 -> 160 -> 240 near last 6 rows:
+    //    - preserves selectedID and scrollResetToken
+    //    - skips re-validating already-shown rows (unlinking row 0 and row 10 from disk keeps them stable in place!)
+    //    - validates newly surfaced paths off-main-thread (filters out missing_new_96.png and placeholder_96.png)
+    let pinnedID = model.hits[42].path
+    model.selectRowByUser(pinnedID)
+    let baselineScrollToken = model.scrollResetToken
+
+    // Row 41 (7th from bottom of 48) is outside the last-6 window and must NOT trigger load-more.
+    model.loadMoreImageResultsIfNeeded(nearHitID: model.hits[41].path)
+    try propCheck(!model.imageSearchLoadingMore &&
+                  model.imageSearchRequestedLimit == 48 &&
+                  recorder.snapshot().count == 1,
+                  "row outside last-6 window unexpectedly triggered load-more")
+
+    // Remove two already-displayed files on disk before expanding 48 -> 96 to verify already-shown rows are NOT re-stat'd.
+    let unlinked0 = URL(fileURLWithPath: galleryHits[0].path)
+    let unlinked10 = URL(fileURLWithPath: galleryHits[10].path)
+    try FileManager.default.removeItem(at: unlinked0)
+    try FileManager.default.removeItem(at: unlinked10)
+    recorder.setInjectMissingIn96(true)
+
+    // Row 42 (6th from bottom of 48) is inside the last-6 window -> triggers 48 -> 96!
+    model.loadMoreImageResultsIfNeeded(nearHitID: pinnedID)
+    try await waitForLauncherCondition(model, "expanded 48 -> 96 gallery hits") {
+        !model.imageSearchLoadingMore && model.hits.count == 96
+    }
+    recorder.setInjectMissingIn96(false)
+
+    try propCheck(model.hits.map(\.name) == Array(galleryHits.prefix(96)).map(\.name),
+                  "48 -> 96 expansion altered existing row order, re-validated unlinked rows, or leaked missing/placeholder new rows")
+    try propCheck(model.selectedID == pinnedID,
+                  "48 -> 96 expansion changed selectedID from \(pinnedID) to \(String(describing: model.selectedID))")
+    try propCheck(model.scrollResetToken == baselineScrollToken,
+                  "48 -> 96 expansion bumped scrollResetToken (\(baselineScrollToken) -> \(model.scrollResetToken))")
+    try propCheck(model.imageSearchRequestedLimit == 96 && model.imageSearchCanLoadMore && !model.imageSearchLoadingMore,
+                  "unexpected state after 96 expansion")
+
+    // Restore unlinked files for subsequent queries.
+    try Data("img-0".utf8).write(to: unlinked0)
+    try Data("img-10".utf8).write(to: unlinked10)
+
+    // Row 89 (7th from bottom of 96) must not trigger; row 90 (6th from bottom of 96) expands 96 -> 160.
+    model.loadMoreImageResultsIfNeeded(nearHitID: model.hits[89].path)
+    try propCheck(!model.imageSearchLoadingMore && model.imageSearchRequestedLimit == 96 && recorder.snapshot().count == 2,
+                  "row 89 of 96 unexpectedly triggered load-more")
+
+    model.loadMoreImageResultsIfNeeded(nearHitID: model.hits[90].path)
+    try await waitForLauncherCondition(model, "expanded 96 -> 160 gallery hits") {
+        !model.imageSearchLoadingMore && model.hits.count == 160
+    }
+    try propCheck(model.hits.map(\.name) == Array(galleryHits.prefix(160)).map(\.name) &&
+                  model.selectedID == pinnedID &&
+                  model.scrollResetToken == baselineScrollToken &&
+                  model.imageSearchRequestedLimit == 160 &&
+                  model.imageSearchCanLoadMore,
+                  "unexpected state after 96 -> 160 expansion")
+
+    // Expand 160 -> 240 (cap): sets imageSearchCanLoadMore == false and stops making requests.
+    model.loadMoreImageResultsIfNeeded(nearHitID: model.hits[159].path)
+    try await waitForLauncherCondition(model, "expanded 160 -> 240 gallery hits") {
+        !model.imageSearchLoadingMore && model.hits.count == 240
+    }
+    try propCheck(model.hits.map(\.name) == galleryHits.map(\.name) &&
+                  model.selectedID == pinnedID &&
+                  model.scrollResetToken == baselineScrollToken &&
+                  model.imageSearchRequestedLimit == 240 &&
+                  !model.imageSearchCanLoadMore &&
+                  !model.imageSearchLoadingMore,
+                  "unexpected state at 240 cap: count=\(model.hits.count) canMore=\(model.imageSearchCanLoadMore)")
+    let logAt240 = recorder.snapshot()
+    try propCheck(logAt240.map(\.limit) == [48, 96, 160, 240],
+                  "expected progressive limits [48, 96, 160, 240], got \(logAt240)")
+
+    model.loadMoreImageResultsIfNeeded(nearHitID: model.hits[239].path)
+    model.loadMoreImageResultsIfNeeded(nearHitID: nil)
+    try propCheck(recorder.snapshot().count == 4,
+                  "loadMoreImageResultsIfNeeded fired beyond 240 cap: \(recorder.snapshot())")
+
+    // 3. Returning fewer than requested (12 < 48) sets imageSearchCanLoadMore == false and makes zero further requests.
+    recorder.clear()
+    model.setImageQuery("dozen", projector: defaultProjector, customProjector: false)
+    try await waitForLauncherCondition(model, "dozen query 12 hits") {
+        !model.searching && model.hits.count == 12 && model.hits.first?.name == "dozen_00.png"
+    }
+    try propCheck(model.hits.map(\.name) == dozenHits.map(\.name) &&
+                  model.imageSearchRequestedLimit == 48 &&
+                  !model.imageSearchCanLoadMore &&
+                  !model.imageSearchLoadingMore,
+                  "short result set (12 hits) did not disable imageSearchCanLoadMore")
+    model.loadMoreImageResultsIfNeeded(nearHitID: model.hits[11].path)
+    model.loadMoreImageResultsIfNeeded(nearHitID: nil)
+    try propCheck(recorder.snapshot().count == 1 && recorder.snapshot()[0].limit == 48,
+                  "short result set unexpectedly issued load-more requests: \(recorder.snapshot())")
+
+    // 4. Load-more failure preserves already-displayed rows while resetting loadingMore/canLoadMore to false.
+    recorder.clear()
+    model.setImageQuery("gallery", projector: defaultProjector, customProjector: false)
+    try await waitForLauncherCondition(model, "gallery reload 48 hits") {
+        !model.searching && model.hits.count == 48 && model.hits.first?.name == "gallery_000.png"
+    }
+    recorder.setFailNextLoadMore(true)
+    model.loadMoreImageResultsIfNeeded(nearHitID: model.hits[47].path)
+    try await waitForLauncherCondition(model, "failed load-more settled") {
+        !model.imageSearchLoadingMore && !model.imageSearchCanLoadMore
+    }
+    try propCheck(model.hits.count == 48 && model.hits.first?.name == "gallery_000.png",
+                  "failed load-more wiped already-displayed 48 rows")
+
+    // 5. Changing query cancels/ignores stale in-flight load-more response and resets requested limit to 48.
+    recorder.clear()
+    model.setImageQuery("alpha", projector: defaultProjector, customProjector: false)
+    try await waitForLauncherCondition(model, "alpha initial 48 hits") {
+        !model.searching && model.hits.count == 48 && model.hits.first?.name == "gallery_000.png"
+    }
+    let loadMoreStarted = DispatchSemaphore(value: 0)
+    let releaseLoadMore = DispatchSemaphore(value: 0)
+    recorder.configureGate(query: "alpha", limit: 96, started: loadMoreStarted, hold: releaseLoadMore)
+
+    model.loadMoreImageResultsIfNeeded(nearHitID: model.hits[47].path)
+    try propCheck(model.imageSearchLoadingMore && model.imageSearchRequestedLimit == 96,
+                  "in-flight load-more did not enter loadingMore=true with requestedLimit=96")
+    try propCheck(loadMoreStarted.wait(timeout: .now() + 1.0) == .success,
+                  "in-flight alpha limit=96 request did not reach worker")
+
+    // Switch query while alpha limit=96 is mid-flight: must immediately reset pagination state to 48/false/false.
+    model.setImageQuery("beta", projector: defaultProjector, customProjector: false)
+    try propCheck(model.imageSearchRequestedLimit == 48 &&
+                  !model.imageSearchLoadingMore &&
+                  !model.imageSearchCanLoadMore,
+                  "changing query did not immediately reset imageSearchRequestedLimit to 48 and flags to false")
+
+    // Release stale alpha limit=96 worker reply while beta is still debouncing/running.
+    recorder.configureGate()
+    releaseLoadMore.signal()
+
+    try await waitForLauncherCondition(model, "beta 15 hits after stale alpha load-more") {
+        !model.searching && model.hits.count == 15 && model.hits.first?.name == "beta_00.png"
+    }
+    try propCheck(model.hits.map(\.name) == betaHits.map(\.name),
+                  "stale alpha load-more leaked rows into beta results: \(model.hits.prefix(5).map(\.name))")
+    try propCheck(model.imageSearchRequestedLimit == 48 &&
+                  !model.imageSearchCanLoadMore &&
+                  !model.imageSearchLoadingMore,
+                  "unexpected pagination state after beta query settled")
+    let betaRequests = recorder.snapshot().filter { $0.query == "beta" }
+    try propCheck(betaRequests.count == 1 && betaRequests[0].limit == 48,
+                  "expected beta query to reset limit to 48, got \(betaRequests)")
 }

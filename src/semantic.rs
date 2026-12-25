@@ -9,16 +9,21 @@ use crate::{
     vector::{
         DeltaOutcome, DeltaWatermark, Matrix, QuantizedMatrix, QuantizedMatrixCache, SidecarRow,
         adaptive_floor, dot_blob_f32, fnv1a_64, pack, quantized_row_bytes, read_i64_le,
-        read_sidecar_str, read_u64_le, sidecar_path_for, write_sidecar_str,
+        read_i64_le_stream, read_sidecar_str, read_sidecar_str_stream, read_u64_le,
+        read_u64_le_stream, sidecar_path_for, write_sidecar_str,
     },
 };
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{
     collections::HashMap,
+    io::Read,
     ops::Range,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -2183,15 +2188,30 @@ impl GemmaQuery {
 
 pub type SemanticSearchSession = GemmaSearchSession;
 
-pub struct GemmaSearchSession {
+struct TextSearchState {
     conn: Connection,
-    worker: GemmaQuery,
     matrix: QuantizedMatrixCache<Paragraph>,
+}
+
+struct ImageSearchState {
+    conn: Connection,
+    images: crate::image_search::ImageCache,
+    last_image_query: Option<(String, Vec<f32>)>,
+}
+
+#[cfg(test)]
+pub(crate) struct TextStateTestLock<'a>(
+    #[allow(dead_code)] std::sync::MutexGuard<'a, TextSearchState>,
+);
+
+pub struct GemmaSearchSession {
+    worker: Mutex<GemmaQuery>,
+    text_state: Mutex<TextSearchState>,
     /// Present when the Gemma image projector is installed: stored image
     /// vectors are blended into unified semantic results for built-in Gemma,
     /// and queried independently via `search_images` for Local OpenAI sessions.
-    images: Option<crate::image_search::ImageCache>,
-    last_image_query: Option<(String, Vec<f32>)>,
+    image_state: Mutex<Option<ImageSearchState>>,
+    image_worker_ready: AtomicBool,
 }
 
 /// At most this share of a semantic result list comes from image vectors.
@@ -2235,27 +2255,38 @@ fn blend_image_hits(hits: &mut Vec<Hit>, images: Vec<Hit>, limit: usize) {
 
 impl GemmaSearchSession {
     pub fn open(database: &Path, model: &crate::GemmaModel) -> Result<Self> {
-        let conn = crate::open_read(database)?;
+        let text_conn = crate::open_read(database)?;
         let has_projector = model.has_image_projector();
         let can_search = |conn: &Connection| -> Result<bool> {
             Ok(gemma_searchable(conn)?
                 || (has_projector && crate::image_search::has_vectors(conn)?))
         };
         ensure!(
-            can_search(&conn)?,
+            can_search(&text_conn)?,
             "no current Gemma embeddings: run lumen embed --gemma or image-index first"
         );
         let worker = model.start()?;
         ensure!(
-            can_search(&conn)?,
+            can_search(&text_conn)?,
             "Gemma document or image coverage changed while starting the runtime"
         );
+        let image_state = if has_projector {
+            Some(ImageSearchState {
+                conn: crate::open_read(database)?,
+                images: Default::default(),
+                last_image_query: None,
+            })
+        } else {
+            None
+        };
         Ok(Self {
-            conn,
-            worker: GemmaQuery::Worker(worker),
-            matrix: QuantizedMatrixCache::default(),
-            images: has_projector.then(Default::default),
-            last_image_query: None,
+            worker: Mutex::new(GemmaQuery::Worker(worker)),
+            text_state: Mutex::new(TextSearchState {
+                conn: text_conn,
+                matrix: QuantizedMatrixCache::default(),
+            }),
+            image_state: Mutex::new(image_state),
+            image_worker_ready: AtomicBool::new(has_projector),
         })
     }
 
@@ -2264,12 +2295,12 @@ impl GemmaSearchSession {
         config: &LocalOpenAiConfig,
         image_gemma: Option<&crate::GemmaModel>,
     ) -> Result<Self> {
-        let conn = crate::open_read(database)?;
+        let text_conn = crate::open_read(database)?;
         let worker = LocalOpenAiWorker::new(config)?;
         let (model_id, dims) = worker.probe()?;
-        let has_text = model_searchable(&conn, &model_id, dims)?;
+        let has_text = model_searchable(&text_conn, &model_id, dims)?;
         let has_projector = image_gemma.is_some_and(crate::GemmaModel::has_image_projector);
-        let has_images = has_projector && crate::image_search::has_vectors(&conn)?;
+        let has_images = has_projector && crate::image_search::has_vectors(&text_conn)?;
         ensure!(
             has_text || has_images,
             "no current local OpenAI embeddings: run lumen embed --openai-url ... --openai-model ... first"
@@ -2284,19 +2315,29 @@ impl GemmaSearchSession {
         } else {
             LocalOpenAiImageBackend::None
         };
-        let images =
-            (!matches!(image_backend, LocalOpenAiImageBackend::None)).then(Default::default);
+        let image_ready = image_backend.is_started();
+        let image_state = if !matches!(image_backend, LocalOpenAiImageBackend::None) {
+            Some(ImageSearchState {
+                conn: crate::open_read(database)?,
+                images: Default::default(),
+                last_image_query: None,
+            })
+        } else {
+            None
+        };
         Ok(Self {
-            conn,
-            worker: GemmaQuery::LocalOpenAi {
+            worker: Mutex::new(GemmaQuery::LocalOpenAi {
                 worker,
                 model_id,
                 dims,
                 image_backend,
-            },
-            matrix: QuantizedMatrixCache::default(),
-            images,
-            last_image_query: None,
+            }),
+            text_state: Mutex::new(TextSearchState {
+                conn: text_conn,
+                matrix: QuantizedMatrixCache::default(),
+            }),
+            image_state: Mutex::new(image_state),
+            image_worker_ready: AtomicBool::new(image_ready),
         })
     }
 
@@ -2308,13 +2349,13 @@ impl GemmaSearchSession {
         config: &LocalOpenAiConfig,
         gemma_home: Option<&Path>,
     ) -> Result<Self> {
-        let conn = crate::open_read(database)?;
+        let text_conn = crate::open_read(database)?;
         let worker = LocalOpenAiWorker::new(config)?;
         let (model_id, dims) = worker.probe()?;
-        let has_text = model_searchable(&conn, &model_id, dims)?;
+        let has_text = model_searchable(&text_conn, &model_id, dims)?;
         let has_projector =
             crate::GemmaModel::installed(gemma_home).is_ok_and(|m| m.has_image_projector());
-        let has_images = has_projector && crate::image_search::has_vectors(&conn)?;
+        let has_images = has_projector && crate::image_search::has_vectors(&text_conn)?;
         ensure!(
             has_text || has_images,
             "no current local OpenAI embeddings: run lumen embed --openai-url ... --openai-model ... first"
@@ -2324,17 +2365,57 @@ impl GemmaSearchSession {
         } else {
             LocalOpenAiImageBackend::None
         };
+        let image_state = if has_projector {
+            Some(ImageSearchState {
+                conn: crate::open_read(database)?,
+                images: Default::default(),
+                last_image_query: None,
+            })
+        } else {
+            None
+        };
         Ok(Self {
-            conn,
-            worker: GemmaQuery::LocalOpenAi {
+            worker: Mutex::new(GemmaQuery::LocalOpenAi {
                 worker,
                 model_id,
                 dims,
                 image_backend,
-            },
-            matrix: QuantizedMatrixCache::default(),
-            images: has_projector.then(Default::default),
-            last_image_query: None,
+            }),
+            text_state: Mutex::new(TextSearchState {
+                conn: text_conn,
+                matrix: QuantizedMatrixCache::default(),
+            }),
+            image_state: Mutex::new(image_state),
+            image_worker_ready: AtomicBool::new(false),
+        })
+    }
+
+    #[cfg(test)]
+    fn new_for_test(database: &Path, worker: GemmaQuery, with_images: bool) -> Result<Self> {
+        let image_ready = with_images
+            && match &worker {
+                GemmaQuery::Worker(_) => true,
+                GemmaQuery::LocalOpenAi { image_backend, .. } => image_backend.is_started(),
+                GemmaQuery::Fixture(_) => true,
+            };
+        let text_conn = crate::open_read(database)?;
+        let image_state = if with_images {
+            Some(ImageSearchState {
+                conn: crate::open_read(database)?,
+                images: Default::default(),
+                last_image_query: None,
+            })
+        } else {
+            None
+        };
+        Ok(Self {
+            worker: Mutex::new(worker),
+            text_state: Mutex::new(TextSearchState {
+                conn: text_conn,
+                matrix: QuantizedMatrixCache::default(),
+            }),
+            image_state: Mutex::new(image_state),
+            image_worker_ready: AtomicBool::new(image_ready),
         })
     }
 
@@ -2343,207 +2424,584 @@ impl GemmaSearchSession {
         database: &Path,
         encode: impl FnMut() -> Vec<f32> + Send + 'static,
     ) -> Result<Self> {
-        Ok(Self {
-            conn: crate::open_read(database)?,
-            worker: GemmaQuery::Fixture(Box::new(encode)),
-            matrix: QuantizedMatrixCache::default(),
-            images: Some(Default::default()),
-            last_image_query: None,
-        })
+        Self::new_for_test(database, GemmaQuery::Fixture(Box::new(encode)), true)
     }
 
-    pub fn release_cached_matrices(&mut self) -> bool {
-        self.last_image_query = None;
-        let mut released = self.matrix.clear();
-        if let Some(images) = self.images.as_mut() {
-            released |= images.clear();
+    #[cfg(test)]
+    pub(crate) fn lock_text_state_for_test(&self) -> TextStateTestLock<'_> {
+        TextStateTestLock(
+            self.text_state
+                .lock()
+                .unwrap_or_else(|err| err.into_inner()),
+        )
+    }
+
+    pub fn release_cached_matrices(&self) -> bool {
+        let mut released = {
+            let mut text = self
+                .text_state
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            text.matrix.clear()
+        };
+        {
+            let mut img_guard = self
+                .image_state
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            if let Some(img) = img_guard.as_mut() {
+                img.last_image_query = None;
+                released |= img.images.clear();
+            }
         }
         released
     }
 
-    pub fn evict_idle(&mut self, max_idle: Duration) -> bool {
-        let mut evicted = self.matrix.evict_if_idle(max_idle);
-        if let Some(images) = self.images.as_mut() {
-            evicted |= images.evict_if_idle(max_idle);
+    pub fn evict_idle(&self, max_idle: Duration) -> bool {
+        let mut evicted = false;
+        if let Ok(mut text) = self.text_state.try_lock() {
+            evicted |= text.matrix.evict_if_idle(max_idle);
         }
-        if evicted {
-            self.last_image_query = None;
+        if let Ok(mut img_guard) = self.image_state.try_lock()
+            && let Some(img) = img_guard.as_mut()
+            && img.images.evict_if_idle(max_idle)
+        {
+            img.last_image_query = None;
+            evicted = true;
         }
         evicted
     }
 
     pub fn cached_matrix_bytes(&self) -> usize {
-        self.matrix.approx_bytes()
-            + self
-                .images
-                .as_ref()
-                .map_or(0, QuantizedMatrixCache::approx_bytes)
+        let text_bytes = self
+            .text_state
+            .try_lock()
+            .map_or(0, |text| text.matrix.approx_bytes());
+        let image_bytes = self.image_state.try_lock().map_or(0, |img| {
+            img.as_ref().map_or(0, |state| state.images.approx_bytes())
+        });
+        text_bytes + image_bytes
     }
 
     pub fn is_images_warm(&self) -> bool {
-        let worker_ready = match &self.worker {
-            GemmaQuery::Worker(_) => true,
-            GemmaQuery::LocalOpenAi { image_backend, .. } => image_backend.is_started(),
-            #[cfg(test)]
-            GemmaQuery::Fixture(_) => true,
-        };
-        worker_ready
+        self.image_worker_ready.load(Ordering::Acquire)
             && self
-                .images
-                .as_ref()
-                .is_some_and(QuantizedMatrixCache::is_loaded)
+                .image_state
+                .try_lock()
+                .is_ok_and(|guard| guard.as_ref().is_some_and(|img| img.images.is_loaded()))
     }
 
     /// Prewarm image retrieval (lazy built-in Gemma text worker if needed + image
-    /// `QuantizedMatrixCache` from sidecar/SQLite) without loading text paragraph vectors.
-    pub fn warm_images(&mut self) -> Result<()> {
-        let Some(images) = &mut self.images else {
+    /// `QuantizedMatrixCache` from sidecar/SQLite) without loading or locking text paragraph vectors.
+    pub fn warm_images(&self) -> Result<()> {
+        let has_vectors = {
+            let guard = self
+                .image_state
+                .lock()
+                .map_err(|_| anyhow::anyhow!("image state lock poisoned"))?;
+            let Some(img) = guard.as_ref() else {
+                return Ok(());
+            };
+            crate::image_search::has_vectors(&img.conn)?
+        };
+        if !has_vectors {
+            return Ok(());
+        }
+
+        let mut clear_last_query = false;
+        let mut backend_unavailable = false;
+        {
+            let mut worker = self
+                .worker
+                .lock()
+                .map_err(|_| anyhow::anyhow!("semantic worker lock poisoned"))?;
+            if let GemmaQuery::LocalOpenAi { image_backend, .. } = &mut *worker {
+                let was_started = image_backend.is_started();
+                if !image_backend.ensure_started()? {
+                    self.image_worker_ready.store(false, Ordering::Release);
+                    clear_last_query = true;
+                    backend_unavailable = true;
+                } else {
+                    self.image_worker_ready.store(true, Ordering::Release);
+                    if !was_started {
+                        clear_last_query = true;
+                    }
+                }
+            }
+        }
+
+        let mut guard = self
+            .image_state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("image state lock poisoned"))?;
+        let Some(img) = guard.as_mut() else {
             return Ok(());
         };
-        if !crate::image_search::has_vectors(&self.conn)? {
+        if clear_last_query {
+            img.last_image_query = None;
+        }
+        if backend_unavailable {
             return Ok(());
         }
-        if let GemmaQuery::LocalOpenAi { image_backend, .. } = &mut self.worker {
-            let was_started = image_backend.is_started();
-            if !image_backend.ensure_started()? {
-                self.last_image_query = None;
-                return Ok(());
-            }
-            if !was_started {
-                self.last_image_query = None;
-            }
-        }
-        read_snapshot(&self.conn, |snapshot| {
-            crate::image_search::warm_cache_in_snapshot(snapshot, images)
+        read_snapshot(&img.conn, |snapshot| {
+            crate::image_search::warm_cache_in_snapshot(snapshot, &mut img.images)
         })
     }
 
-    pub fn search(&mut self, query: &str, limit: usize) -> Result<Vec<Hit>> {
+    pub fn search(&self, query: &str, limit: usize) -> Result<Vec<Hit>> {
         let query = query.trim();
         if query.is_empty() || query.len() > 512 || !crate::query_allows_semantic(query) {
             return Ok(Vec::new());
         }
         let limit = limit.clamp(1, 100);
-        if let GemmaQuery::LocalOpenAi {
-            worker,
-            model_id,
-            dims,
-            ..
-        } = &mut self.worker
-        {
-            // Local OpenAI text search is strictly decoupled from Gemma image vectors.
-            let vector = match worker.encode_query(query) {
-                Ok(vector) => vector,
-                Err(error) if error.is::<Unencodable>() => return Ok(Vec::new()),
-                Err(error) => return Err(error),
-            };
-            ensure!(
-                vector.len() == *dims,
-                "local OpenAI query vector dimensions ({}) differ from expected ({dims})",
-                vector.len()
-            );
-            let mut hits = read_snapshot(&self.conn, |snapshot| {
-                rank_model(snapshot, model_id, *dims, &vector, limit, &mut self.matrix)
-            })?;
-            hits.retain(|hit| !crate::external::is_external(Path::new(&hit.path)));
-            return Ok(hits);
+
+        enum EncodedTextQuery {
+            LocalOpenAi {
+                model_id: String,
+                dims: usize,
+                vector: Vec<f32>,
+            },
+            Gemma(Vec<f32>),
         }
-        let Some(images) = &mut self.images else {
-            let mut hits =
-                search_gemma(&self.conn, query, limit, &mut self.worker, &mut self.matrix)?;
-            hits.retain(|hit| !crate::external::is_external(Path::new(&hit.path)));
-            return Ok(hits);
+
+        // 1. Encode query under `worker` lock ONLY, then drop immediately before any matrix I/O.
+        let encoded = {
+            let mut worker = self
+                .worker
+                .lock()
+                .map_err(|_| anyhow::anyhow!("semantic worker lock poisoned"))?;
+            match &mut *worker {
+                GemmaQuery::LocalOpenAi {
+                    worker,
+                    model_id,
+                    dims,
+                    ..
+                } => {
+                    let vector = match worker.encode_query(query) {
+                        Ok(vector) => vector,
+                        Err(error) if error.is::<Unencodable>() => return Ok(Vec::new()),
+                        Err(error) => return Err(error),
+                    };
+                    ensure!(
+                        vector.len() == *dims,
+                        "local OpenAI query vector dimensions ({}) differ from expected ({dims})",
+                        vector.len()
+                    );
+                    EncodedTextQuery::LocalOpenAi {
+                        model_id: model_id.clone(),
+                        dims: *dims,
+                        vector,
+                    }
+                }
+                other => {
+                    let vector = match other.encode(query) {
+                        Ok(vector) => vector,
+                        Err(error) if error.is::<Unencodable>() => return Ok(Vec::new()),
+                        Err(error) => return Err(error),
+                    };
+                    EncodedTextQuery::Gemma(vector)
+                }
+            }
         };
-        // One query vector ranks both paragraphs and images.
-        let vector = match self.worker.encode(query) {
-            Ok(vector) => vector,
-            Err(error) if error.is::<Unencodable>() => return Ok(Vec::new()),
-            Err(error) => return Err(error),
-        };
-        let cap = (limit / IMAGE_BLEND_DIVISOR).max(1);
-        let (mut hits, image_hits) = read_snapshot(&self.conn, |snapshot| {
-            let hits = rank_gemma(snapshot, &vector, limit, &mut self.matrix)?;
-            let image_hits =
-                crate::image_search::rank_with_query_in_snapshot(snapshot, images, &vector, cap)?;
-            Ok((hits, image_hits))
-        })?;
-        blend_image_hits(&mut hits, image_hits, limit);
-        hits.retain(|hit| !crate::external::is_external(Path::new(&hit.path)));
-        Ok(hits)
+
+        match encoded {
+            EncodedTextQuery::LocalOpenAi {
+                model_id,
+                dims,
+                vector,
+            } => {
+                // Local OpenAI text search is strictly decoupled from Gemma image vectors.
+                let mut hits = {
+                    let mut text = self
+                        .text_state
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("text state lock poisoned"))?;
+                    let TextSearchState { conn, matrix } = &mut *text;
+                    read_snapshot(conn, |snapshot| {
+                        rank_model(snapshot, &model_id, dims, &vector, limit, matrix)
+                    })?
+                };
+                hits.retain(|hit| !crate::external::is_external(Path::new(&hit.path)));
+                Ok(hits)
+            }
+            EncodedTextQuery::Gemma(vector) => {
+                // 2. Rank text paragraphs under `text_state` lock, then drop before touching `image_state`.
+                let mut hits = {
+                    let mut text = self
+                        .text_state
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("text state lock poisoned"))?;
+                    let TextSearchState { conn, matrix } = &mut *text;
+                    read_snapshot(conn, |snapshot| {
+                        rank_gemma(snapshot, &vector, limit, matrix)
+                    })?
+                };
+
+                // 3. Rank blended images under `image_state` lock without holding `text_state`.
+                let image_hits = {
+                    let mut img_guard = self
+                        .image_state
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("image state lock poisoned"))?;
+                    if let Some(img) = img_guard.as_mut() {
+                        let cap = (limit / IMAGE_BLEND_DIVISOR).max(1);
+                        Some(crate::image_search::rank_with_query(
+                            &img.conn,
+                            &mut img.images,
+                            &vector,
+                            cap,
+                        )?)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(image_hits) = image_hits {
+                    blend_image_hits(&mut hits, image_hits, limit);
+                }
+                hits.retain(|hit| !crate::external::is_external(Path::new(&hit.path)));
+                Ok(hits)
+            }
+        }
     }
 
-    pub fn search_images(&mut self, query: &str, limit: usize) -> Result<Vec<Hit>> {
+    /// Non-blocking keystroke fast-path text search: returns `None` immediately when the text
+    /// matrix is not yet loaded or when `worker` / `text_state` is currently busy on another thread.
+    pub fn try_search_nonblocking(&self, query: &str, limit: usize) -> Option<Result<Vec<Hit>>> {
+        let query = query.trim();
+        if query.is_empty() || query.len() > 512 || !crate::query_allows_semantic(query) {
+            return Some(Ok(Vec::new()));
+        }
+        let limit = limit.clamp(1, 100);
+
+        {
+            let text = self.text_state.try_lock().ok()?;
+            if !text.matrix.is_loaded() {
+                return None;
+            }
+        }
+
+        enum EncodedTextQuery {
+            LocalOpenAi {
+                model_id: String,
+                dims: usize,
+                vector: Vec<f32>,
+            },
+            Gemma(Vec<f32>),
+        }
+
+        let encoded = {
+            let mut worker = self.worker.try_lock().ok()?;
+            match &mut *worker {
+                GemmaQuery::LocalOpenAi {
+                    worker,
+                    model_id,
+                    dims,
+                    ..
+                } => {
+                    let vector = match worker.encode_query(query) {
+                        Ok(vector) => vector,
+                        Err(error) if error.is::<Unencodable>() => return Some(Ok(Vec::new())),
+                        Err(error) => return Some(Err(error)),
+                    };
+                    if vector.len() != *dims {
+                        return Some(Err(anyhow::anyhow!(
+                            "local OpenAI query vector dimensions ({}) differ from expected ({dims})",
+                            vector.len()
+                        )));
+                    }
+                    EncodedTextQuery::LocalOpenAi {
+                        model_id: model_id.clone(),
+                        dims: *dims,
+                        vector,
+                    }
+                }
+                other => match other.encode(query) {
+                    Ok(vector) => EncodedTextQuery::Gemma(vector),
+                    Err(error) if error.is::<Unencodable>() => return Some(Ok(Vec::new())),
+                    Err(error) => return Some(Err(error)),
+                },
+            }
+        };
+
+        match encoded {
+            EncodedTextQuery::LocalOpenAi {
+                model_id,
+                dims,
+                vector,
+            } => {
+                let mut text = self.text_state.try_lock().ok()?;
+                if !text.matrix.is_loaded() {
+                    return None;
+                }
+                let TextSearchState { conn, matrix } = &mut *text;
+                let res = read_snapshot(conn, |snapshot| {
+                    rank_model(snapshot, &model_id, dims, &vector, limit, matrix)
+                })
+                .map(|mut hits| {
+                    hits.retain(|hit| !crate::external::is_external(Path::new(&hit.path)));
+                    hits
+                });
+                Some(res)
+            }
+            EncodedTextQuery::Gemma(vector) => {
+                let mut hits = {
+                    let mut text = self.text_state.try_lock().ok()?;
+                    if !text.matrix.is_loaded() {
+                        return None;
+                    }
+                    let TextSearchState { conn, matrix } = &mut *text;
+                    match read_snapshot(conn, |snapshot| {
+                        rank_gemma(snapshot, &vector, limit, matrix)
+                    }) {
+                        Ok(hits) => hits,
+                        Err(err) => return Some(Err(err)),
+                    }
+                };
+                if let Ok(mut img_guard) = self.image_state.try_lock()
+                    && let Some(img) = img_guard.as_mut()
+                    && img.images.is_loaded()
+                {
+                    let cap = (limit / IMAGE_BLEND_DIVISOR).max(1);
+                    if let Ok(image_hits) = crate::image_search::rank_with_query(
+                        &img.conn,
+                        &mut img.images,
+                        &vector,
+                        cap,
+                    ) {
+                        blend_image_hits(&mut hits, image_hits, limit);
+                    }
+                }
+                hits.retain(|hit| !crate::external::is_external(Path::new(&hit.path)));
+                Some(Ok(hits))
+            }
+        }
+    }
+
+    pub fn search_images(&self, query: &str, limit: usize) -> Result<Vec<Hit>> {
         let query = query.trim();
         if query.is_empty() || query.len() > 512 || !crate::query_allows_semantic(query) {
             return Ok(Vec::new());
         }
-        let Some(images) = &mut self.images else {
-            return Ok(Vec::new());
-        };
+        let clamped_limit = limit.clamp(1, crate::image_search::MAX_IMAGE_RESULTS);
         let prompt = crate::image_search::image_query(query);
-        let worker_ready = match &self.worker {
-            GemmaQuery::LocalOpenAi { image_backend, .. } => image_backend.is_started(),
-            _ => true,
-        };
-        let query_slice: &[f32] = match self.last_image_query.as_ref() {
-            Some((cached_prompt, cached_vec))
-                if worker_ready && cached_prompt == prompt.as_ref() =>
+
+        // 1. Check 1-entry query vector cache under `image_state` lock (never touches `text_state`).
+        {
+            let mut guard = self
+                .image_state
+                .lock()
+                .map_err(|_| anyhow::anyhow!("image state lock poisoned"))?;
+            let Some(img) = guard.as_mut() else {
+                return Ok(Vec::new());
+            };
+            if self.image_worker_ready.load(Ordering::Acquire)
+                && let Some((cached_prompt, cached_vec)) = img.last_image_query.as_ref()
+                && cached_prompt == prompt.as_ref()
             {
-                cached_vec
+                let cached = cached_vec.clone();
+                let mut hits = crate::image_search::rank_with_query(
+                    &img.conn,
+                    &mut img.images,
+                    &cached,
+                    clamped_limit,
+                )?;
+                hits.retain(|hit| !crate::external::is_external(Path::new(&hit.path)));
+                return Ok(hits);
             }
-            _ => {
-                let encoded = match &mut self.worker {
-                    GemmaQuery::LocalOpenAi { image_backend, .. } => {
-                        // Image search always uses built-in Gemma 2 text tower, never external OpenAI vectors.
-                        if !image_backend.ensure_started()? {
-                            self.last_image_query = None;
-                            return Ok(Vec::new());
+        }
+
+        // 2. Cache miss -> drop `image_state` lock and encode under `worker` lock (~4 ms).
+        let encoded = {
+            let mut worker = self
+                .worker
+                .lock()
+                .map_err(|_| anyhow::anyhow!("semantic worker lock poisoned"))?;
+            match &mut *worker {
+                GemmaQuery::LocalOpenAi { image_backend, .. } => {
+                    // Image search always uses built-in Gemma 2 text tower, never external OpenAI vectors.
+                    match image_backend.ensure_started() {
+                        Ok(false) => {
+                            self.image_worker_ready.store(false, Ordering::Release);
+                            None
                         }
-                        match image_backend {
-                            LocalOpenAiImageBackend::None
-                            | LocalOpenAiImageBackend::LazyHome(_) => {
-                                self.last_image_query = None;
-                                return Ok(Vec::new());
-                            }
-                            LocalOpenAiImageBackend::Ready(worker) => {
-                                match worker.encode(Role::Query, prompt.as_ref()) {
-                                    Ok(vector) => vector,
-                                    Err(error) if error.is::<Unencodable>() => {
-                                        return Ok(Vec::new());
-                                    }
-                                    Err(error) => {
-                                        self.last_image_query = None;
-                                        return Err(error);
-                                    }
-                                }
-                            }
-                            #[cfg(test)]
-                            LocalOpenAiImageBackend::Fixture(encode) => encode(),
-                        }
-                    }
-                    worker => match worker.encode(prompt.as_ref()) {
-                        Ok(vector) => vector,
-                        Err(error) if error.is::<Unencodable>() => return Ok(Vec::new()),
                         Err(error) => {
-                            self.last_image_query = None;
+                            drop(worker);
+                            self.clear_last_image_query();
                             return Err(error);
                         }
-                    },
-                };
-                &self
-                    .last_image_query
-                    .insert((prompt.into_owned(), encoded))
-                    .1
+                        Ok(true) => {
+                            self.image_worker_ready.store(true, Ordering::Release);
+                            match image_backend {
+                                LocalOpenAiImageBackend::None
+                                | LocalOpenAiImageBackend::LazyHome(_) => {
+                                    self.image_worker_ready.store(false, Ordering::Release);
+                                    None
+                                }
+                                LocalOpenAiImageBackend::Ready(w) => {
+                                    match w.encode(Role::Query, prompt.as_ref()) {
+                                        Ok(vector) => Some(vector),
+                                        Err(error) if error.is::<Unencodable>() => {
+                                            return Ok(Vec::new());
+                                        }
+                                        Err(error) => {
+                                            drop(worker);
+                                            self.clear_last_image_query();
+                                            return Err(error);
+                                        }
+                                    }
+                                }
+                                #[cfg(test)]
+                                LocalOpenAiImageBackend::Fixture(encode) => Some(encode()),
+                            }
+                        }
+                    }
+                }
+                other => match other.encode(prompt.as_ref()) {
+                    Ok(vector) => Some(vector),
+                    Err(error) if error.is::<Unencodable>() => return Ok(Vec::new()),
+                    Err(error) => {
+                        drop(worker);
+                        self.clear_last_image_query();
+                        return Err(error);
+                    }
+                },
             }
         };
+
+        let Some(encoded) = encoded else {
+            self.clear_last_image_query();
+            return Ok(Vec::new());
+        };
+
+        // 3. Reacquire `image_state` lock to cache query vector and rank stored image vectors.
+        let mut guard = self
+            .image_state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("image state lock poisoned"))?;
+        let Some(img) = guard.as_mut() else {
+            return Ok(Vec::new());
+        };
+        let query_slice = &img
+            .last_image_query
+            .insert((prompt.into_owned(), encoded))
+            .1;
         let mut hits = crate::image_search::rank_with_query(
-            &self.conn,
-            images,
+            &img.conn,
+            &mut img.images,
             query_slice,
-            limit.clamp(1, crate::image_search::MAX_IMAGE_RESULTS),
+            clamped_limit,
         )?;
         hits.retain(|hit| !crate::external::is_external(Path::new(&hit.path)));
         Ok(hits)
+    }
+
+    /// Non-blocking keystroke fast-path image search: returns `None` immediately when the image
+    /// matrix/worker is cold or when `image_state` / `worker` is currently held by another thread,
+    /// and never touches `text_state`.
+    pub fn try_search_images_nonblocking(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Option<Result<Vec<Hit>>> {
+        let query = query.trim();
+        if query.is_empty() || query.len() > 512 || !crate::query_allows_semantic(query) {
+            return Some(Ok(Vec::new()));
+        }
+        let clamped_limit = limit.clamp(1, crate::image_search::MAX_IMAGE_RESULTS);
+        let prompt = crate::image_search::image_query(query);
+
+        {
+            let mut guard = self.image_state.try_lock().ok()?;
+            let Some(img) = guard.as_mut() else {
+                return Some(Ok(Vec::new()));
+            };
+            let worker_ready = self.image_worker_ready.load(Ordering::Acquire);
+            if worker_ready
+                && img.images.is_loaded()
+                && let Some((cached_prompt, cached_vec)) = img.last_image_query.as_ref()
+                && cached_prompt == prompt.as_ref()
+            {
+                let cached = cached_vec.clone();
+                let res = crate::image_search::rank_with_query(
+                    &img.conn,
+                    &mut img.images,
+                    &cached,
+                    clamped_limit,
+                )
+                .map(|mut hits| {
+                    hits.retain(|hit| !crate::external::is_external(Path::new(&hit.path)));
+                    hits
+                });
+                return Some(res);
+            }
+            if !worker_ready || !img.images.is_loaded() {
+                return None;
+            }
+        }
+
+        let encoded = {
+            let mut worker = self.worker.try_lock().ok()?;
+            match &mut *worker {
+                GemmaQuery::LocalOpenAi { image_backend, .. } => match image_backend {
+                    LocalOpenAiImageBackend::None | LocalOpenAiImageBackend::LazyHome(_) => {
+                        return None;
+                    }
+                    LocalOpenAiImageBackend::Ready(w) => {
+                        match w.encode(Role::Query, prompt.as_ref()) {
+                            Ok(vector) => vector,
+                            Err(error) if error.is::<Unencodable>() => return Some(Ok(Vec::new())),
+                            Err(error) => {
+                                drop(worker);
+                                self.clear_last_image_query();
+                                return Some(Err(error));
+                            }
+                        }
+                    }
+                    #[cfg(test)]
+                    LocalOpenAiImageBackend::Fixture(encode) => encode(),
+                },
+                other => match other.encode(prompt.as_ref()) {
+                    Ok(vector) => vector,
+                    Err(error) if error.is::<Unencodable>() => return Some(Ok(Vec::new())),
+                    Err(error) => {
+                        drop(worker);
+                        self.clear_last_image_query();
+                        return Some(Err(error));
+                    }
+                },
+            }
+        };
+
+        let mut guard = self.image_state.try_lock().ok()?;
+        let Some(img) = guard.as_mut() else {
+            return Some(Ok(Vec::new()));
+        };
+        if !img.images.is_loaded() {
+            return None;
+        }
+        let query_slice = &img
+            .last_image_query
+            .insert((prompt.into_owned(), encoded))
+            .1;
+        let res = crate::image_search::rank_with_query(
+            &img.conn,
+            &mut img.images,
+            query_slice,
+            clamped_limit,
+        )
+        .map(|mut hits| {
+            hits.retain(|hit| !crate::external::is_external(Path::new(&hit.path)));
+            hits
+        });
+        Some(res)
+    }
+
+    fn clear_last_image_query(&self) {
+        if let Ok(mut guard) = self.image_state.lock()
+            && let Some(img) = guard.as_mut()
+        {
+            img.last_image_query = None;
+        }
     }
 }
 
@@ -3290,6 +3748,23 @@ impl SidecarRow for Paragraph {
         let chunk = read_i64_le(cur)?;
         let bytes = usize::try_from(read_u64_le(cur)?).ok()?;
         let path = read_sidecar_str(cur)?;
+        Some(Self {
+            document,
+            chunk,
+            path,
+            bytes,
+        })
+    }
+
+    fn read_sidecar_stream<R: Read>(
+        r: &mut R,
+        scratch: &mut Vec<u8>,
+        remaining: &mut usize,
+    ) -> Option<Self> {
+        let document = read_i64_le_stream(r, remaining)?;
+        let chunk = read_i64_le_stream(r, remaining)?;
+        let bytes = usize::try_from(read_u64_le_stream(r, remaining)?).ok()?;
+        let path = read_sidecar_str_stream(r, scratch, remaining)?;
         Some(Self {
             document,
             chunk,
@@ -4086,13 +4561,12 @@ mod tests {
             .unwrap();
         drop(writer);
 
-        let mut without_projector = GemmaSearchSession {
-            conn: crate::open_read(&database).unwrap(),
-            worker: GemmaQuery::Fixture(Box::new(query_vector)),
-            matrix: QuantizedMatrixCache::default(),
-            images: None,
-            last_image_query: None,
-        };
+        let without_projector = GemmaSearchSession::new_for_test(
+            &database,
+            GemmaQuery::Fixture(Box::new(query_vector)),
+            false,
+        )
+        .unwrap();
         assert!(
             without_projector
                 .search_images("sunset beach", 10)
@@ -4100,13 +4574,12 @@ mod tests {
                 .is_empty()
         );
 
-        let mut with_projector = GemmaSearchSession {
-            conn: crate::open_read(&database).unwrap(),
-            worker: GemmaQuery::Fixture(Box::new(query_vector)),
-            matrix: QuantizedMatrixCache::default(),
-            images: Some(Default::default()),
-            last_image_query: None,
-        };
+        let with_projector = GemmaSearchSession::new_for_test(
+            &database,
+            GemmaQuery::Fixture(Box::new(query_vector)),
+            true,
+        )
+        .unwrap();
         let hits = with_projector.search_images("sunset beach", 10).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].path, photo.to_str().unwrap());
@@ -4215,14 +4688,13 @@ mod tests {
         store(&writer, 0);
         store(&writer, 1);
         assert_eq!(gemma_coverage(&writer).unwrap().embedded_chunks, 2);
-        let mut session = GemmaSearchSession {
-            conn: crate::open_read(&database).unwrap(),
-            worker: GemmaQuery::Fixture(Box::new(query_vector)),
-            matrix: QuantizedMatrixCache::default(),
-            images: None,
-            last_image_query: None,
-        };
-        let lookup = |session: &mut GemmaSearchSession| {
+        let session = GemmaSearchSession::new_for_test(
+            &database,
+            GemmaQuery::Fixture(Box::new(query_vector)),
+            false,
+        )
+        .unwrap();
+        let lookup = |session: &GemmaSearchSession| {
             session
                 .search("document fixture", 20)
                 .unwrap()
@@ -4230,7 +4702,7 @@ mod tests {
                 .map(|hit| (hit.name, hit.snippet.unwrap(), hit.score.unwrap()))
                 .collect::<Vec<_>>()
         };
-        let first = lookup(&mut session);
+        let first = lookup(&session);
         assert_eq!(
             first,
             [
@@ -4238,16 +4710,18 @@ mod tests {
                 ("doc-1.txt".into(), "Body number 1".into(), 0.6875)
             ]
         );
-        session.conn.execute_batch("BEGIN").unwrap();
-        read_snapshot(&session.conn, |snapshot| {
-            session
-                .matrix
-                .get_for_bucket(snapshot, "vec_generation", |_| {
+        {
+            let mut text = session.text_state.lock().unwrap();
+            text.conn.execute_batch("BEGIN").unwrap();
+            let TextSearchState { conn, matrix } = &mut *text;
+            read_snapshot(conn, |snapshot| {
+                matrix.get_for_bucket(snapshot, "vec_generation", |_| {
                     panic!("unchanged catalog reloaded the matrix")
                 })?;
-            Ok(())
-        })
-        .unwrap();
+                Ok(())
+            })
+            .unwrap();
+        }
         std::thread::scope(|thread| {
             thread
                 .spawn(|| {
@@ -4262,29 +4736,40 @@ mod tests {
                 .unwrap()
         });
         // The held WAL read transaction remains coherent during a writer commit.
-        assert_eq!(lookup(&mut session), first);
-        session.conn.execute_batch("COMMIT").unwrap();
-        assert_eq!(lookup(&mut session), first[..1]);
+        assert_eq!(lookup(&session), first);
+        session
+            .text_state
+            .lock()
+            .unwrap()
+            .conn
+            .execute_batch("COMMIT")
+            .unwrap();
+        assert_eq!(lookup(&session), first[..1]);
 
-        let vec_before = crate::bucket_generation(&session.conn, "vec_generation").unwrap();
-        start_benign_writes(&session.conn, &database);
+        let vec_before =
+            crate::bucket_generation(&session.text_state.lock().unwrap().conn, "vec_generation")
+                .unwrap();
+        start_benign_writes(&session.text_state.lock().unwrap().conn, &database);
         for _ in 0..8 {
-            assert_eq!(lookup(&mut session), first[..1]);
+            assert_eq!(lookup(&session), first[..1]);
         }
-        assert!(stop_benign_writes(&session.conn) >= 8);
+        assert!(stop_benign_writes(&session.text_state.lock().unwrap().conn) >= 8);
         assert_eq!(
-            crate::bucket_generation(&session.conn, "vec_generation").unwrap(),
+            crate::bucket_generation(&session.text_state.lock().unwrap().conn, "vec_generation")
+                .unwrap(),
             vec_before
         );
-        read_snapshot(&session.conn, |snapshot| {
-            session
-                .matrix
-                .get_for_bucket(snapshot, "vec_generation", |_| {
+        {
+            let mut text = session.text_state.lock().unwrap();
+            let TextSearchState { conn, matrix } = &mut *text;
+            read_snapshot(conn, |snapshot| {
+                matrix.get_for_bucket(snapshot, "vec_generation", |_| {
                     panic!("unrelated item write reloaded semantic matrix")
                 })?;
-            Ok(())
-        })
-        .unwrap();
+                Ok(())
+            })
+            .unwrap();
+        }
 
         for (update, expected, revoked) in [
             (
@@ -4304,7 +4789,7 @@ mod tests {
             ),
         ] {
             let database = database.clone();
-            session.worker = GemmaQuery::Fixture(Box::new(move || {
+            *session.worker.lock().unwrap() = GemmaQuery::Fixture(Box::new(move || {
                 // The writer commits after search starts but before ranking
                 // pins its snapshot. This must invalidate the warm matrix.
                 Connection::open(&database)
@@ -4313,7 +4798,7 @@ mod tests {
                     .unwrap();
                 query_vector()
             }));
-            let hits = lookup(&mut session);
+            let hits = lookup(&session);
             assert_eq!(hits.len(), expected);
             assert!(hits.iter().all(|(name, _, _)| name != revoked));
         }
@@ -4758,13 +5243,12 @@ mod tests {
             )
             .unwrap();
 
-        let mut session = GemmaSearchSession {
-            conn: crate::open_read(&database).unwrap(),
-            worker: GemmaQuery::Fixture(Box::new(query_vector)),
-            matrix: QuantizedMatrixCache::default(),
-            images: None,
-            last_image_query: None,
-        };
+        let session = GemmaSearchSession::new_for_test(
+            &database,
+            GemmaQuery::Fixture(Box::new(query_vector)),
+            false,
+        )
+        .unwrap();
         let hits = session.search("临床受试者筛选", 12).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].name, "doc-0.txt");
@@ -5322,9 +5806,9 @@ mod tests {
         // - search_images() uses independent 768-d Gemma image backend against image_embedding ONLY
         let gemma_img_calls = Arc::new(AtomicUsize::new(0));
         let gemma_img_calls_cb = gemma_img_calls.clone();
-        let mut session = GemmaSearchSession {
-            conn: crate::open_read(&database).unwrap(),
-            worker: GemmaQuery::LocalOpenAi {
+        let session = GemmaSearchSession::new_for_test(
+            &database,
+            GemmaQuery::LocalOpenAi {
                 worker: LocalOpenAiWorker::new(&config).unwrap(),
                 model_id: model_id.into(),
                 dims: 16,
@@ -5335,10 +5819,9 @@ mod tests {
                     v
                 })),
             },
-            matrix: QuantizedMatrixCache::default(),
-            images: Some(Default::default()),
-            last_image_query: None,
-        };
+            true,
+        )
+        .unwrap();
 
         let text_hits = session.search("solar panel guidance", 10).unwrap();
         assert_eq!(text_hits.len(), 1);
@@ -5551,8 +6034,7 @@ mod tests {
                 false
             );
         }
-        let mut session_24 =
-            GemmaSearchSession::open_local_openai(&database, &config, None).unwrap();
+        let session_24 = GemmaSearchSession::open_local_openai(&database, &config, None).unwrap();
         assert_eq!(
             session_24.search("solar panel tilt", 5).unwrap()[0].name,
             "alpha.txt"
@@ -5582,7 +6064,7 @@ mod tests {
         }
         let reuse_batch = embed_local_openai_batch(&database, &localhost_config, 10).unwrap();
         assert_eq!(reuse_batch.new_embeddings, 0);
-        let mut session_16 =
+        let session_16 =
             GemmaSearchSession::open_local_openai(&database, &localhost_config, None).unwrap();
         assert_eq!(
             session_16.search("solar panel tilt", 5).unwrap()[0].name,
@@ -5740,17 +6222,25 @@ mod tests {
             .unwrap();
         assert_eq!(inserted_images, 1);
 
-        let mut session = GemmaSearchSession {
-            conn: crate::open_read(&database).unwrap(),
-            worker: GemmaQuery::Fixture(Box::new(query_vector)),
-            matrix: QuantizedMatrixCache::default(),
-            images: Some(Default::default()),
-            last_image_query: None,
-        };
+        let session = GemmaSearchSession::new_for_test(
+            &database,
+            GemmaQuery::Fixture(Box::new(query_vector)),
+            true,
+        )
+        .unwrap();
 
-        let names = |session: &mut GemmaSearchSession| -> Vec<String> {
+        let text_names = |session: &GemmaSearchSession| -> Vec<String> {
             session
                 .search("cross modal fixture", 10)
+                .unwrap()
+                .into_iter()
+                .filter(|hit| hit.matched_by != "image_embedding")
+                .map(|hit| hit.name)
+                .collect()
+        };
+        let image_names = |session: &GemmaSearchSession| -> Vec<String> {
+            session
+                .search_images("cross modal fixture", 10)
                 .unwrap()
                 .into_iter()
                 .map(|hit| hit.name)
@@ -5758,10 +6248,12 @@ mod tests {
         };
 
         // Warm caches at T0 (content_roots = [docs] -> doc.txt visible, photo.png hidden).
-        assert_eq!(names(&mut session), ["doc.txt"]);
+        assert_eq!(text_names(&session), ["doc.txt"]);
+        assert!(image_names(&session).is_empty());
 
-        // Atomic transition T0 -> T1 ([media]) fired mid-read: both paragraphs and images
-        // must observe T0 without producing a split-brain [doc.txt, photo.png] result.
+        // Verify per-channel WAL snapshot consistency across both `text_state.conn` and
+        // `image_state.conn`: a writer commit mid-read must never corrupt a channel's snapshot,
+        // and the next search on each channel observes the committed scope transition.
         for cold in [false, true] {
             writer
                 .execute(
@@ -5770,10 +6262,10 @@ mod tests {
                 )
                 .unwrap();
             if cold {
-                session.matrix = QuantizedMatrixCache::default();
-                session.images = Some(Default::default());
+                session.release_cached_matrices();
             } else {
-                assert_eq!(names(&mut session), ["doc.txt"]);
+                assert_eq!(text_names(&session), ["doc.txt"]);
+                assert!(image_names(&session).is_empty());
             }
 
             let mut swap = TraceSwap {
@@ -5781,25 +6273,68 @@ mod tests {
                 next_root: media.to_str().unwrap().to_owned(),
                 fired: false,
             };
-            let handle = unsafe { session.conn.handle() };
-            let guard = TraceGuard(handle);
+            let text_handle = unsafe { session.text_state.lock().unwrap().conn.handle() };
+            let guard = TraceGuard(text_handle);
             unsafe {
                 ffi::sqlite3_trace_v2(
-                    handle,
+                    text_handle,
                     ffi::SQLITE_TRACE_PROFILE,
                     Some(swap_scope_during_read),
                     (&raw mut swap).cast(),
                 );
             }
-            let mid_hits = names(&mut session);
+            let mid_text = text_names(&session);
             drop(guard);
-            assert!(swap.fired, "expected writer commit during read transaction");
-            assert_eq!(
-                mid_hits,
-                ["doc.txt"],
-                "paragraphs and images split across WAL snapshots (cold={cold})"
+            assert!(
+                swap.fired,
+                "expected writer commit during text read transaction"
             );
-            assert_eq!(names(&mut session), ["photo.png"]);
+            assert_eq!(
+                mid_text,
+                ["doc.txt"],
+                "text_state.conn must observe coherent T0 WAL snapshot (cold={cold})"
+            );
+            assert!(text_names(&session).is_empty());
+            assert_eq!(image_names(&session), ["photo.png"]);
+
+            // Now trace `image_state.conn` directly during T1 ([media]) -> T0 ([docs]) transition.
+            let mut img_swap = TraceSwap {
+                writer: Connection::open(&database).unwrap(),
+                next_root: docs.to_str().unwrap().to_owned(),
+                fired: false,
+            };
+            let img_handle = unsafe {
+                session
+                    .image_state
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .conn
+                    .handle()
+            };
+            let img_guard = TraceGuard(img_handle);
+            unsafe {
+                ffi::sqlite3_trace_v2(
+                    img_handle,
+                    ffi::SQLITE_TRACE_PROFILE,
+                    Some(swap_scope_during_read),
+                    (&raw mut img_swap).cast(),
+                );
+            }
+            let mid_images = image_names(&session);
+            drop(img_guard);
+            assert!(
+                img_swap.fired,
+                "expected writer commit during image read transaction"
+            );
+            assert_eq!(
+                mid_images,
+                ["photo.png"],
+                "image_state.conn must observe coherent T1 WAL snapshot (cold={cold})"
+            );
+            assert!(image_names(&session).is_empty());
+            assert_eq!(text_names(&session), ["doc.txt"]);
         }
 
         drop(session);
@@ -5922,14 +6457,13 @@ mod tests {
             )
             .unwrap();
 
-        let mut session = GemmaSearchSession {
-            conn: crate::open_read(&database).unwrap(),
-            worker: GemmaQuery::Fixture(Box::new(query_vector)),
-            matrix: QuantizedMatrixCache::default(),
-            images: None,
-            last_image_query: None,
-        };
-        let hits = |session: &mut GemmaSearchSession| -> Vec<String> {
+        let session = GemmaSearchSession::new_for_test(
+            &database,
+            GemmaQuery::Fixture(Box::new(query_vector)),
+            false,
+        )
+        .unwrap();
+        let hits = |session: &GemmaSearchSession| -> Vec<String> {
             let mut names: Vec<String> = session
                 .search("paragraph", 10)
                 .unwrap()
@@ -5939,7 +6473,7 @@ mod tests {
             names.sort();
             names
         };
-        assert_eq!(hits(&mut session), ["draft.md", "hidden.txt", "note.txt"]);
+        assert_eq!(hits(&session), ["draft.md", "hidden.txt", "note.txt"]);
 
         writer
             .execute(
@@ -5947,7 +6481,7 @@ mod tests {
                 [],
             )
             .unwrap();
-        assert_eq!(hits(&mut session), ["note.txt"]);
+        assert_eq!(hits(&session), ["note.txt"]);
 
         drop(session);
         drop(writer);
@@ -7104,34 +7638,59 @@ mod tests {
             .unwrap();
         drop(writer);
 
-        let mut session = GemmaSearchSession {
-            conn: crate::open_read(&db).unwrap(),
-            worker: GemmaQuery::Fixture(Box::new(|| {
+        let session = GemmaSearchSession::new_for_test(
+            &db,
+            GemmaQuery::Fixture(Box::new(|| {
                 panic!("warm_images must not run query embedding inference")
             })),
-            matrix: QuantizedMatrixCache::default(),
-            images: Some(Default::default()),
-            last_image_query: None,
-        };
+            true,
+        )
+        .unwrap();
         assert!(!session.is_images_warm());
         assert_eq!(session.cached_matrix_bytes(), 0);
 
         session.warm_images().unwrap();
         assert!(session.is_images_warm());
         assert!(
-            !session.matrix.is_loaded(),
+            !session.text_state.lock().unwrap().matrix.is_loaded(),
             "warm_images must not eagerly load text paragraph matrix"
         );
         assert!(session.cached_matrix_bytes() > 0);
-        assert_eq!(session.images.as_ref().unwrap().full_load_count(), 1);
+        assert_eq!(
+            session
+                .image_state
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .images
+                .full_load_count(),
+            1
+        );
 
         // Subsequent search_images reuses the warm image cache with zero full reloads.
-        session.worker = GemmaQuery::Fixture(Box::new(move || qvec.clone()));
-        session.last_image_query = None;
+        *session.worker.lock().unwrap() = GemmaQuery::Fixture(Box::new(move || qvec.clone()));
+        session
+            .image_state
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .last_image_query = None;
         let hits = session.search_images("鹿", 5).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].name, "deer.png");
-        assert_eq!(session.images.as_ref().unwrap().full_load_count(), 1);
+        assert_eq!(
+            session
+                .image_state
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .images
+                .full_load_count(),
+            1
+        );
 
         drop(session);
         let _ = fs::remove_dir_all(&root);
@@ -7232,7 +7791,7 @@ mod tests {
 
         let encode_calls = Arc::new(AtomicUsize::new(0));
         let encode_calls_cb = encode_calls.clone();
-        let mut session = GemmaSearchSession::open_image_fixture_for_test(&db, move || {
+        let session = GemmaSearchSession::open_image_fixture_for_test(&db, move || {
             let call = encode_calls_cb.fetch_add(1, Ordering::AcqRel) + 1;
             let mut v = vec![0.0_f32; gemma::DIMENSIONS];
             // Call 1: explicit search_images("deer", 48..500)
@@ -7313,6 +7872,190 @@ mod tests {
             "mixed search must not flood text results with images: got {blended_images}"
         );
 
+        drop(session);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gemma_search_images_and_warm_never_block_behind_in_flight_text_reload() {
+        use rusqlite::ffi;
+        use std::sync::mpsc;
+
+        struct TextReloadBarrier {
+            paused_once: bool,
+            entered_tx: mpsc::SyncSender<()>,
+            release_rx: mpsc::Receiver<()>,
+        }
+
+        unsafe extern "C" fn pause_text_reload_in_txn(
+            _: std::ffi::c_uint,
+            ctx: *mut std::ffi::c_void,
+            stmt: *mut std::ffi::c_void,
+            _: *mut std::ffi::c_void,
+        ) -> std::ffi::c_int {
+            let db = unsafe { ffi::sqlite3_db_handle(stmt.cast()) };
+            if unsafe { ffi::sqlite3_txn_state(db, c"main".as_ptr()) } == ffi::SQLITE_TXN_READ {
+                let state = unsafe { &mut *ctx.cast::<TextReloadBarrier>() };
+                if !state.paused_once {
+                    state.paused_once = true;
+                    let _ = state.entered_tx.send(());
+                    let _ = state.release_rx.recv();
+                }
+            }
+            0
+        }
+
+        struct TraceGuard(*mut ffi::sqlite3);
+        impl Drop for TraceGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    ffi::sqlite3_trace_v2(self.0, 0, None, std::ptr::null_mut());
+                }
+            }
+        }
+
+        let root = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-gemma-no-hol-block-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let corpus = root.join("corpus");
+        fs::create_dir_all(&corpus).unwrap();
+
+        let doc = corpus.join("cycling-notes.txt");
+        fs::write(
+            &doc,
+            "Mountain trail cycling expedition log and route notes.",
+        )
+        .unwrap();
+        for i in 0..8 {
+            let photo = corpus.join(format!("bike-{i:02}.png"));
+            fs::write(&photo, b"resident-image").unwrap();
+        }
+
+        let db = root.join("index.db");
+        crate::scan(
+            &db,
+            &crate::Scope {
+                roots: vec![corpus.clone()],
+                documents: true,
+                content_roots: Some(vec![corpus.clone()]),
+                ..crate::Scope::default()
+            },
+        )
+        .unwrap();
+        crate::index_content(&db, 16).unwrap();
+        crate::image_scope(&db, Some(&corpus)).unwrap();
+
+        let mut writer = Connection::open(&db).unwrap();
+        {
+            let tx = writer.transaction().unwrap();
+            let qv = query_vector();
+            tx.execute_batch(SCHEMA).unwrap();
+            tx.execute_batch(VERSIONED_SCHEMA).unwrap();
+            tx.execute(
+                "INSERT INTO semantic_chunk(document_id,start_byte,end_byte)
+                 SELECT id,0,length(body) FROM document",
+                [],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO semantic_vector SELECT ?1,id,?2 FROM semantic_chunk",
+                params![gemma::ID, pack(&qv)],
+            )
+            .unwrap();
+            for i in 0..8 {
+                let photo = corpus.join(format!("bike-{i:02}.png"));
+                let stamp = crate::diagnose::local_stamp(&photo, false).unwrap();
+                tx.execute(
+                    "INSERT INTO image_embedding SELECT id,?1,?2,?3 FROM item WHERE path=?4",
+                    params![
+                        crate::IMAGE_MODEL_ID,
+                        stamp,
+                        pack(&qv),
+                        photo.to_str().unwrap()
+                    ],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        drop(writer);
+
+        let session = GemmaSearchSession::open_image_fixture_for_test(&db, query_vector).unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+        let mut barrier = TextReloadBarrier {
+            paused_once: false,
+            entered_tx,
+            release_rx,
+        };
+        let text_handle = unsafe { session.text_state.lock().unwrap().conn.handle() };
+        let trace_guard = TraceGuard(text_handle);
+        unsafe {
+            ffi::sqlite3_trace_v2(
+                text_handle,
+                ffi::SQLITE_TRACE_PROFILE,
+                Some(pause_text_reload_in_txn),
+                (&raw mut barrier).cast(),
+            );
+        }
+
+        std::thread::scope(|scope| {
+            // Thread 1 starts a cold `session.search(...)` and blocks mid-SQLite-reload inside `text_state`.
+            let text_thread = scope.spawn(|| session.search("cycling route", 10).unwrap());
+
+            // Wait deterministically until Thread 1 is genuinely holding `text_state` inside its SQLite read txn.
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("text search entered text_state SQLite reload");
+
+            // While `text_state` is held by Thread 1:
+            // 1. Keystroke non-blocking text search returns `None` immediately (0 stall).
+            assert!(
+                session
+                    .try_search_nonblocking("cycling route", 10)
+                    .is_none()
+            );
+
+            // 2. `warm_images`, `search_images`, progressive pagination, non-blocking image search,
+            //    and `evict_idle` ALL complete immediately on the SAME `&GemmaSearchSession`!
+            session.warm_images().unwrap();
+            assert!(session.is_images_warm());
+
+            let img_hits = session.search_images("骑车", 5).unwrap();
+            assert_eq!(img_hits.len(), 5);
+            assert!(
+                img_hits
+                    .iter()
+                    .all(|h| h.matched_by == "image_embedding" && h.name.starts_with("bike-"))
+            );
+
+            let expanded = session.search_images("骑车", 48).unwrap();
+            assert_eq!(expanded.len(), 8);
+
+            let fast_lane = session
+                .try_search_images_nonblocking("骑车", 8)
+                .expect("warm image fast lane must not block behind text_state")
+                .unwrap();
+            assert_eq!(fast_lane.len(), 8);
+
+            assert!(!session.evict_idle(Duration::from_secs(3600)));
+
+            // Now release Thread 1's simulated 709 MB text reload and verify mixed search completes cleanly.
+            release_tx.send(()).unwrap();
+            let mixed_hits = text_thread.join().unwrap();
+            assert!(
+                mixed_hits.iter().any(|h| h.name == "cycling-notes.txt"),
+                "expected paragraph hit after releasing text reload"
+            );
+            assert!(
+                mixed_hits.iter().any(|h| h.matched_by == "image_embedding"),
+                "expected blended image hit after releasing text reload"
+            );
+        });
+
+        drop(trace_guard);
         drop(session);
         let _ = fs::remove_dir_all(&root);
     }

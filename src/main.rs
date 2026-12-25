@@ -1152,7 +1152,7 @@ fn main() -> Result<()> {
             openai,
             check_access,
         } => {
-            let mut session = match openai.config() {
+            let session = match openai.config() {
                 Some(config) => lumen::GemmaSearchSession::open_local_openai_with_gemma_home(
                     &db,
                     &config,

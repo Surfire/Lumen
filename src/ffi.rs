@@ -58,7 +58,7 @@ impl LumenSessionHandle {
 
 pub struct LumenSemanticHandle {
     config: SemanticConfig,
-    session: Mutex<Option<OpenedSemantic>>,
+    session: Mutex<Option<Arc<OpenedSemantic>>>,
 }
 
 #[derive(Clone)]
@@ -84,6 +84,7 @@ const _: fn() = || {
     assert_send::<GemmaModel>();
     assert_send::<ImageSearchSession<'static>>();
     assert_send::<GemmaSearchSession>();
+    assert_sync::<GemmaSearchSession>();
     assert_sync::<LumenSessionHandle>();
     assert_sync::<LumenSemanticHandle>();
     assert_sync::<crate::agent::AgentRuntime>();
@@ -126,7 +127,7 @@ impl Drop for OwnedImageSession {
 
 enum OpenedSemantic {
     Gemma(Box<GemmaSearchSession>),
-    Image(Box<OwnedImageSession>),
+    Image(Box<Mutex<OwnedImageSession>>),
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq)]
@@ -877,11 +878,9 @@ pub unsafe extern "C" fn lumen_semantic_open_json(
 fn open_semantic_session(config: &SemanticConfig) -> Result<OpenedSemantic> {
     if let Some(projector) = &config.projector {
         let model = GemmaModel::installed(config.gemma_home.as_deref())?;
-        return Ok(OpenedSemantic::Image(Box::new(OwnedImageSession::open(
-            &config.db,
-            model,
-            projector.clone(),
-        )?)));
+        return Ok(OpenedSemantic::Image(Box::new(Mutex::new(
+            OwnedImageSession::open(&config.db, model, projector.clone())?,
+        ))));
     }
     let session = match &config.openai {
         Some(openai) => GemmaSearchSession::open_local_openai_with_gemma_home(
@@ -920,24 +919,34 @@ pub unsafe extern "C" fn lumen_semantic_search_json(
         };
         let limit = q.limit.unwrap_or(20);
         let check_access = q.check_access.unwrap_or(false);
-        let mut session_guard = handle
-            .session
-            .lock()
-            .map_err(|_| anyhow::anyhow!("semantic session lock poisoned"))?;
-        if session_guard.is_none() {
-            *session_guard = Some(open_semantic_session(&handle.config)?);
-        }
-        let session = session_guard
-            .as_mut()
-            .expect("semantic session initialized");
-        let search_result = match (session, mode) {
+        let session = {
+            let mut session_guard = handle
+                .session
+                .lock()
+                .map_err(|_| anyhow::anyhow!("semantic session lock poisoned"))?;
+            if session_guard.is_none() {
+                *session_guard = Some(Arc::new(open_semantic_session(&handle.config)?));
+            }
+            Arc::clone(
+                session_guard
+                    .as_ref()
+                    .expect("semantic session initialized"),
+            )
+        };
+        let search_result = match (session.as_ref(), mode) {
             (OpenedSemantic::Image(img), SemanticMode::Warm) => {
+                let mut img = img
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("image session lock poisoned"))?;
                 img.session.warm().map(|()| Vec::new())
             }
             (OpenedSemantic::Gemma(gemma), SemanticMode::Warm) => {
                 gemma.warm_images().map(|()| Vec::new())
             }
             (OpenedSemantic::Image(img), SemanticMode::Semantic | SemanticMode::Image) => {
+                let mut img = img
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("image session lock poisoned"))?;
                 search_checked(limit, check_access, MAX_IMAGE_RESULTS, |fetch| {
                     if check_access {
                         img.session.search_candidates(&query, fetch)
@@ -961,9 +970,13 @@ pub unsafe extern "C" fn lumen_semantic_search_json(
             Ok(hits) => Ok(Reply::Search { id: q.id, hits }),
             Err(error) => {
                 // Only tear down the warm semantic handle when a persistent local child
-                // worker process has fatally terminated. Transient HTTP/network/SQLite/query
-                // errors preserve the warm QuantizedMatrixCache and session state.
-                if should_reset_semantic_session(&handle.config, mode, &error) {
+                // worker process has fatally terminated, and only if no newer session replaced it.
+                if should_reset_semantic_session(&handle.config, mode, &error)
+                    && let Ok(mut session_guard) = handle.session.lock()
+                    && session_guard
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &session))
+                {
                     *session_guard = None;
                 }
                 Err(error)
@@ -984,20 +997,25 @@ pub unsafe extern "C" fn lumen_semantic_trim_idle(
         let Some(handle) = (unsafe { handle.as_ref() }) else {
             return 0;
         };
-        let Ok(mut session_guard) = handle.session.lock() else {
-            return -1;
-        };
-        let Some(session) = session_guard.as_mut() else {
-            return 0;
+        let session = {
+            let Ok(session_guard) = handle.session.try_lock() else {
+                return 0;
+            };
+            let Some(session) = session_guard.as_ref() else {
+                return 0;
+            };
+            Arc::clone(session)
         };
         let ttl = if max_idle_secs == 0 {
             crate::platform::idle_matrix_ttl()
         } else {
             std::time::Duration::from_secs(max_idle_secs)
         };
-        let evicted = match session {
+        let evicted = match session.as_ref() {
             OpenedSemantic::Gemma(gemma) => gemma.evict_idle(ttl),
-            OpenedSemantic::Image(img) => img.session.evict_idle(ttl),
+            OpenedSemantic::Image(img) => img
+                .try_lock()
+                .is_ok_and(|mut guard| guard.session.evict_idle(ttl)),
         };
         i32::from(evicted)
     }));
@@ -3813,7 +3831,7 @@ mod tests {
                     .set_worker_for_test(crate::semantic::GemmaQuery::Fixture(Box::new(
                         make_encoder,
                     )));
-                OpenedSemantic::Image(Box::new(owned))
+                OpenedSemantic::Image(Box::new(Mutex::new(owned)))
             } else {
                 let gemma =
                     GemmaSearchSession::open_image_fixture_for_test(&db, make_encoder).unwrap();
@@ -3827,7 +3845,7 @@ mod tests {
                     openai: None,
                     projector: use_image_handle.then(|| fixture.0.join("unused-mmproj.gguf")),
                 },
-                session: Mutex::new(Some(opened)),
+                session: Mutex::new(Some(Arc::new(opened))),
             }));
 
             unsafe {
@@ -3918,6 +3936,128 @@ mod tests {
 
                 lumen_semantic_close(handle);
             }
+        }
+    }
+
+    #[test]
+    fn ffi_semantic_image_and_warm_do_not_block_while_text_state_is_reloading() {
+        use std::sync::mpsc;
+
+        let fixture = Fixture::new("lumen-ffi-no-hol-block");
+        let images = fixture.0.join("images");
+        fs::create_dir_all(&images).unwrap();
+
+        for i in 0..12 {
+            let p = images.join(format!("cycling-{i:02}.jpg"));
+            fs::write(&p, b"img").unwrap();
+        }
+
+        let db = fixture.0.join("index.db");
+        crate::scan(
+            &db,
+            &crate::Scope {
+                roots: vec![images.clone()],
+                ..crate::Scope::default()
+            },
+        )
+        .unwrap();
+        crate::image_scope(&db, Some(&images)).unwrap();
+
+        let mut writer = rusqlite::Connection::open(&db).unwrap();
+        {
+            let tx = writer.transaction().unwrap();
+            let mut v = vec![0.0_f32; crate::gemma::DIMENSIONS];
+            v[0] = 1.0;
+            let packed = crate::vector::pack(&v);
+            for i in 0..12 {
+                let p = images.join(format!("cycling-{i:02}.jpg"));
+                let stamp = crate::diagnose::local_stamp(&p, false).unwrap();
+                tx.execute(
+                    "INSERT INTO image_embedding SELECT id,?1,?2,?3 FROM item WHERE path=?4",
+                    rusqlite::params![crate::IMAGE_MODEL_ID, stamp, &packed, p.to_str().unwrap()],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        drop(writer);
+
+        let gemma = GemmaSearchSession::open_image_fixture_for_test(&db, || {
+            let mut v = vec![0.0_f32; crate::gemma::DIMENSIONS];
+            v[0] = 1.0;
+            v
+        })
+        .unwrap();
+
+        let shared = Arc::new(OpenedSemantic::Gemma(Box::new(gemma)));
+        let handle = Box::into_raw(Box::new(LumenSemanticHandle {
+            config: SemanticConfig {
+                db,
+                gemma_home: Some(fixture.0.clone()),
+                openai: None,
+                projector: None,
+            },
+            session: Mutex::new(Some(Arc::clone(&shared))),
+        }));
+        let handle_addr = handle as usize;
+
+        let (locked_tx, locked_rx) = mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+
+        std::thread::scope(|scope| {
+            // Thread 1 holds `text_state` locked (simulating a 20s 709 MB text vector reload).
+            let shared_ref = Arc::clone(&shared);
+            let blocker = scope.spawn(move || {
+                let OpenedSemantic::Gemma(ref session) = *shared_ref else {
+                    unreachable!();
+                };
+                let _text_guard = session.lock_text_state_for_test();
+                locked_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+
+            locked_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("text_state lock acquired");
+
+            // Thread 2 runs `mode: "warm"`, `mode: "image"`, and `lumen_semantic_trim_idle`
+            // concurrently on the EXACT SAME `LumenSemanticHandle` while `text_state` is held!
+            let h = handle_addr as *mut LumenSemanticHandle;
+            unsafe {
+                let r_warm = reply(lumen_semantic_search_json(
+                    h,
+                    cjson(&json!({
+                        "id": 10,
+                        "mode": "warm"
+                    }))
+                    .as_ptr(),
+                ));
+                assert_eq!(r_warm["hits"].as_array().unwrap().len(), 0);
+
+                let r_img = reply(lumen_semantic_search_json(
+                    h,
+                    cjson(&json!({
+                        "id": 11,
+                        "query": "骑车",
+                        "mode": "image",
+                        "limit": 48,
+                        "check_access": true
+                    }))
+                    .as_ptr(),
+                ));
+                let hits = r_img["hits"].as_array().unwrap();
+                assert_eq!(hits.len(), 12);
+
+                // Idle trim must also be strictly non-blocking when `text_state` is held.
+                assert_eq!(lumen_semantic_trim_idle(h, 3600), 0);
+            }
+
+            release_tx.send(()).unwrap();
+            blocker.join().unwrap();
+        });
+
+        unsafe {
+            lumen_semantic_close(handle);
         }
     }
 }

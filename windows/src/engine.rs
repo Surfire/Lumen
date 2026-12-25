@@ -168,14 +168,16 @@ struct ContentDrainControl {
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
+type CachedLocalOpenAiSession = (LocalOpenAiConfig, Arc<SemanticSearchSession>);
+
 /// Persistent in-process search session handle backed by `lumen`.
 #[derive(Clone)]
 pub struct EngineHandle {
     db_path: PathBuf,
     session: Arc<Mutex<Option<SearchSession>>>,
     slow_session: Arc<Mutex<Option<SearchSession>>>,
-    gemma_session: Arc<Mutex<Option<GemmaSearchSession>>>,
-    local_openai_session: Arc<Mutex<Option<(LocalOpenAiConfig, SemanticSearchSession)>>>,
+    gemma_session: Arc<Mutex<Option<Arc<GemmaSearchSession>>>>,
+    local_openai_session: Arc<Mutex<Option<CachedLocalOpenAiSession>>>,
     last_gemma_used: Arc<Mutex<Option<Instant>>>,
     gemma_reaper_running: Arc<AtomicBool>,
     gemma_reaper_signal: Arc<(Mutex<bool>, Condvar)>,
@@ -828,6 +830,9 @@ impl EngineHandle {
         let Ok(mut guard) = self.gemma_session.try_lock() else {
             return false;
         };
+        if guard.as_ref().is_some_and(|s| Arc::strong_count(s) > 1) {
+            return false;
+        }
         let mut used = match self.last_gemma_used.lock() {
             Ok(used) => used,
             Err(_) => return false,
@@ -2814,7 +2819,7 @@ impl EngineHandle {
     pub fn is_image_session_warm(&self) -> bool {
         self.gemma_session.try_lock().is_ok_and(|guard| {
             guard
-                .as_ref()
+                .as_deref()
                 .is_some_and(GemmaSearchSession::is_images_warm)
         })
     }
@@ -2852,34 +2857,36 @@ impl EngineHandle {
         {
             return Ok(false);
         }
-        let mut guard = self
-            .gemma_session
-            .lock()
-            .map_err(|_| anyhow::anyhow!("gemma session lock poisoned"))?;
-        if let Some(session) = guard.as_mut() {
-            let _ = session.warm_images();
-            self.mark_gemma_used();
-            return Ok(true);
-        }
-        let model = lumen::GemmaModel::installed(Some(&crate::paths::gemma_home()))?;
-        let st = model.install_status();
-        if !st.has_model || !st.has_runtime {
-            return Ok(false);
-        }
-        let has_text = lumen::open_read(&self.db_path)
-            .ok()
-            .and_then(|conn| lumen::gemma_coverage(&conn).ok())
-            .is_some_and(|cov| cov.searchable());
-        let has_images =
-            st.has_projector && lumen::has_image_vectors(&self.db_path).unwrap_or(false);
-        if !has_text && !has_images {
-            return Ok(false);
-        }
-        let mut session = GemmaSearchSession::open(&self.db_path, &model)?;
+        let (session, has_images) = {
+            let mut guard = self
+                .gemma_session
+                .lock()
+                .map_err(|_| anyhow::anyhow!("gemma session lock poisoned"))?;
+            if let Some(existing) = guard.as_ref() {
+                (Arc::clone(existing), true)
+            } else {
+                let model = lumen::GemmaModel::installed(Some(&crate::paths::gemma_home()))?;
+                let st = model.install_status();
+                if !st.has_model || !st.has_runtime {
+                    return Ok(false);
+                }
+                let has_text = lumen::open_read(&self.db_path)
+                    .ok()
+                    .and_then(|conn| lumen::gemma_coverage(&conn).ok())
+                    .is_some_and(|cov| cov.searchable());
+                let has_images =
+                    st.has_projector && lumen::has_image_vectors(&self.db_path).unwrap_or(false);
+                if !has_text && !has_images {
+                    return Ok(false);
+                }
+                let session = Arc::new(GemmaSearchSession::open(&self.db_path, &model)?);
+                *guard = Some(Arc::clone(&session));
+                (session, has_images)
+            }
+        };
         if has_images {
             let _ = session.warm_images();
         }
-        *guard = Some(session);
         self.mark_gemma_used();
         Ok(true)
     }
@@ -2894,16 +2901,22 @@ impl EngineHandle {
         {
             return None;
         }
-        let mut guard = self.gemma_session.try_lock().ok()?;
-        let session = guard.as_mut()?;
-        match session.search(trimmed, limit) {
+        let session = {
+            let guard = self.gemma_session.try_lock().ok()?;
+            Arc::clone(guard.as_ref()?)
+        };
+        match session.try_search_nonblocking(trimmed, limit)? {
             Ok(hits) => {
                 self.mark_gemma_used();
                 Some(hits)
             }
             Err(_) => {
-                *guard = None;
-                self.clear_gemma_used();
+                if let Ok(mut guard) = self.gemma_session.lock()
+                    && guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &session))
+                {
+                    *guard = None;
+                    self.clear_gemma_used();
+                }
                 None
             }
         }
@@ -2958,15 +2971,24 @@ impl EngineHandle {
         }
         let cfg = LocalOpenAiConfig::new(local_url.trim(), trimmed_model)
             .with_allow_lan_http(policy.allows_private_lan());
-        let mut guard = self.local_openai_session.try_lock().ok()?;
-        let (cached_cfg, session) = guard.as_mut()?;
-        if *cached_cfg != cfg {
-            return None;
-        }
-        match session.search(trimmed, limit) {
+        let session = {
+            let guard = self.local_openai_session.try_lock().ok()?;
+            let (cached_cfg, session) = guard.as_ref()?;
+            if *cached_cfg != cfg {
+                return None;
+            }
+            Arc::clone(session)
+        };
+        match session.try_search_nonblocking(trimmed, limit)? {
             Ok(hits) => Some(hits),
             Err(_) => {
-                *guard = None;
+                if let Ok(mut guard) = self.local_openai_session.lock()
+                    && guard
+                        .as_ref()
+                        .is_some_and(|(_, cur)| Arc::ptr_eq(cur, &session))
+                {
+                    *guard = None;
+                }
                 None
             }
         }
@@ -2983,12 +3005,18 @@ impl EngineHandle {
         {
             return Some(Ok(Vec::new()));
         }
-        let mut guard = self.gemma_session.try_lock().ok()?;
-        let session = guard.as_mut()?;
-        let res = session.search_images(trimmed, limit);
+        let session = {
+            let guard = self.gemma_session.try_lock().ok()?;
+            Arc::clone(guard.as_ref()?)
+        };
+        let res = session.try_search_images_nonblocking(trimmed, limit)?;
         if res.is_err() {
-            *guard = None;
-            self.clear_gemma_used();
+            if let Ok(mut guard) = self.gemma_session.lock()
+                && guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &session))
+            {
+                *guard = None;
+                self.clear_gemma_used();
+            }
         } else {
             self.mark_gemma_used();
         }
@@ -3006,27 +3034,33 @@ impl EngineHandle {
         {
             return Ok(Vec::new());
         }
-        let mut guard = self
-            .gemma_session
-            .lock()
-            .map_err(|_| anyhow::anyhow!("gemma session lock poisoned"))?;
-        if guard.is_none() {
-            let model = lumen::GemmaModel::installed(Some(&crate::paths::gemma_home()))?;
-            let st = model.install_status();
-            if !st.has_model || !st.has_projector || !st.has_runtime {
-                return Ok(Vec::new());
+        let session = {
+            let mut guard = self
+                .gemma_session
+                .lock()
+                .map_err(|_| anyhow::anyhow!("gemma session lock poisoned"))?;
+            if guard.is_none() {
+                let model = lumen::GemmaModel::installed(Some(&crate::paths::gemma_home()))?;
+                let st = model.install_status();
+                if !st.has_model || !st.has_projector || !st.has_runtime {
+                    return Ok(Vec::new());
+                }
+                if !lumen::has_image_vectors(&self.db_path).unwrap_or(false) {
+                    return Ok(Vec::new());
+                }
+                let session = Arc::new(GemmaSearchSession::open(&self.db_path, &model)?);
+                *guard = Some(session);
             }
-            if !lumen::has_image_vectors(&self.db_path).unwrap_or(false) {
-                return Ok(Vec::new());
-            }
-            let session = GemmaSearchSession::open(&self.db_path, &model)?;
-            *guard = Some(session);
-        }
-        let session = guard.as_mut().expect("gemma session initialized");
+            Arc::clone(guard.as_ref().expect("gemma session initialized"))
+        };
         let res = session.search_images(trimmed, limit);
         if res.is_err() {
-            *guard = None;
-            self.clear_gemma_used();
+            if let Ok(mut guard) = self.gemma_session.lock()
+                && guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &session))
+            {
+                *guard = None;
+                self.clear_gemma_used();
+            }
         } else {
             self.mark_gemma_used();
         }
@@ -3044,29 +3078,35 @@ impl EngineHandle {
         {
             return Ok(Vec::new());
         }
-        let mut guard = self
-            .gemma_session
-            .lock()
-            .map_err(|_| anyhow::anyhow!("gemma session lock poisoned"))?;
-        if guard.is_none() {
-            let conn = lumen::open_read(&self.db_path)?;
-            let cov = lumen::gemma_coverage(&conn)?;
-            if !cov.searchable() {
-                return Ok(Vec::new());
+        let session = {
+            let mut guard = self
+                .gemma_session
+                .lock()
+                .map_err(|_| anyhow::anyhow!("gemma session lock poisoned"))?;
+            if guard.is_none() {
+                let conn = lumen::open_read(&self.db_path)?;
+                let cov = lumen::gemma_coverage(&conn)?;
+                if !cov.searchable() {
+                    return Ok(Vec::new());
+                }
+                let model = lumen::GemmaModel::installed(Some(&crate::paths::gemma_home()))?;
+                let st = model.install_status();
+                if !st.has_model || !st.has_runtime {
+                    return Ok(Vec::new());
+                }
+                let session = Arc::new(GemmaSearchSession::open(&self.db_path, &model)?);
+                *guard = Some(session);
             }
-            let model = lumen::GemmaModel::installed(Some(&crate::paths::gemma_home()))?;
-            let st = model.install_status();
-            if !st.has_model || !st.has_runtime {
-                return Ok(Vec::new());
-            }
-            let session = GemmaSearchSession::open(&self.db_path, &model)?;
-            *guard = Some(session);
-        }
-        let session = guard.as_mut().expect("gemma session initialized");
+            Arc::clone(guard.as_ref().expect("gemma session initialized"))
+        };
         let res = session.search(trimmed, limit);
         if res.is_err() {
-            *guard = None;
-            self.clear_gemma_used();
+            if let Ok(mut guard) = self.gemma_session.lock()
+                && guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &session))
+            {
+                *guard = None;
+                self.clear_gemma_used();
+            }
         } else {
             self.mark_gemma_used();
         }
@@ -3125,20 +3165,31 @@ impl EngineHandle {
         }
         let cfg = LocalOpenAiConfig::new(local_url.trim(), trimmed_model)
             .with_allow_lan_http(policy.allows_private_lan());
-        let mut guard = self
-            .local_openai_session
-            .lock()
-            .map_err(|_| anyhow::anyhow!("local OpenAI session lock poisoned"))?;
-        let needs_open = guard
-            .as_ref()
-            .is_none_or(|(cached_cfg, _)| *cached_cfg != cfg);
-        if needs_open {
-            let session = SemanticSearchSession::open_local_openai(&self.db_path, &cfg, None)?;
-            *guard = Some((cfg, session));
-        }
-        let (_, session) = guard.as_mut().expect("local OpenAI session initialized");
+        let session = {
+            let mut guard = self
+                .local_openai_session
+                .lock()
+                .map_err(|_| anyhow::anyhow!("local OpenAI session lock poisoned"))?;
+            let needs_open = guard
+                .as_ref()
+                .is_none_or(|(cached_cfg, _)| *cached_cfg != cfg);
+            if needs_open {
+                let session = Arc::new(SemanticSearchSession::open_local_openai(
+                    &self.db_path,
+                    &cfg,
+                    None,
+                )?);
+                *guard = Some((cfg, session));
+            }
+            Arc::clone(&guard.as_ref().expect("local OpenAI session initialized").1)
+        };
         let res = session.search(trimmed, limit);
-        if res.is_err() {
+        if res.is_err()
+            && let Ok(mut guard) = self.local_openai_session.lock()
+            && guard
+                .as_ref()
+                .is_some_and(|(_, cur)| Arc::ptr_eq(cur, &session))
+        {
             *guard = None;
         }
         res

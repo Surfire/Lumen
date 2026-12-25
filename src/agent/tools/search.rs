@@ -44,7 +44,7 @@ fn try_local_semantic_hits(db_path: &Path, query: &str, limit: usize) -> Option<
         return None;
     }
     let model = GemmaModel::installed(None).ok()?;
-    let mut session = GemmaSearchSession::open(db_path, &model).ok()?;
+    let session = GemmaSearchSession::open(db_path, &model).ok()?;
     let hits = session.search(query, limit).ok()?;
     if hits.is_empty() { None } else { Some(hits) }
 }
@@ -58,7 +58,7 @@ fn try_local_image_hits(db_path: &Path, query: &str, limit: usize) -> Option<Vec
     if !model.has_image_projector() {
         return None;
     }
-    let mut session = GemmaSearchSession::open(db_path, &model).ok()?;
+    let session = GemmaSearchSession::open(db_path, &model).ok()?;
     let hits = session.search_images(query, limit).ok()?;
     if hits.is_empty() { None } else { Some(hits) }
 }

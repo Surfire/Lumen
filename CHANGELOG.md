@@ -1,5 +1,13 @@
 # 更新记录
 
+## 0.15.0-rc.2（build 92）
+
+> Pre-release 候选版本：在 `v0.15.0-rc.1` 基础上移除显式 `img` 搜图的 5 条/20 条硬截断，改为按语义相关性阈值驱动的动态滚底渐进扩容（双端对齐 `48 → 96 → 160 → 240`）与零重编码向量缓存。
+
+- **显式 AI 搜图去硬编码与动态渐进加载（macOS / Windows / 核心层）**：
+  - **相关性驱动召回与零重编码扩容**：Rust 共享核心将显式搜图安全上限由 `20` 放宽至 `240`（`MAX_IMAGE_RESULTS`），IVF 候选池按 `limit` 弹性缩放（`128–512`），并在 `GemmaSearchSession` 与 `ImageSearchSession` 新增 1 条查询向量缓存（同词滚底扩容直接跳过重复 LLM 编码）；普通混合搜索中的相关图片仍维持 2–3 条防刷屏。
+  - **macOS & Windows 双端无感滚底扩容（`48 → 96 → 160 → 240`）**：移除 macOS 硬编码 `limit = 5` 与 `.prefix(5)`，双端首批统一展示最多 `48` 条过相关性阈值结果；滚动接近底部或键盘 `↓` / `PageDown` 接近末尾 6 行时自动无感拉取下一批，保持当前滚动位置与选中行不跳动；macOS 仅对新增尾段做非水合本地验活（`permitsDatalessLeaf: false`），`LazyVStack` 与 Windows 虚拟列表按视口懒加载渲染。
+
 ## 0.15.0-rc.1（build 91）
 
 > Pre-release 候选版本：本地 AI 搜图毫秒级响应重构、单汉字视觉检索与增量断点续建、Windows Agent 交互补齐、Arke / 混合 HiDPI / QuickLook 异步增强、NTFS MFT 并发对账与硬链接/USN 修复、Linux 共享核心 Phase 0 与 SLSA 发布来源证明。Windows 提权真卷 MFT 基准与 Arke 实机验收留待 GA 前补齐。

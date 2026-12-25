@@ -8,8 +8,8 @@ use crate::{
     semantic::GemmaQuery,
     vector::{
         DeltaOutcome, DeltaWatermark, QuantizedMatrix, QuantizedMatrixCache, SidecarRow,
-        adaptive_floor, dot_blob_f32, fnv1a_64, pack, quantized_row_bytes, read_sidecar_str,
-        sidecar_path_for, write_sidecar_str,
+        adaptive_floor, dot_blob_f32, fnv1a_64, pack, quantized_row_bytes, read_i64_le_stream,
+        read_sidecar_str, read_sidecar_str_stream, sidecar_path_for, write_sidecar_str,
     },
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -1469,6 +1469,25 @@ impl SidecarRow for ImageRow {
             stamp,
         })
     }
+
+    fn read_sidecar_stream<R: io::Read>(
+        r: &mut R,
+        scratch: &mut Vec<u8>,
+        remaining: &mut usize,
+    ) -> Option<Self> {
+        let id = read_i64_le_stream(r, remaining)?;
+        let path = read_sidecar_str_stream(r, scratch, remaining)?;
+        let name = read_sidecar_str_stream(r, scratch, remaining)?;
+        let availability = read_sidecar_str_stream(r, scratch, remaining)?;
+        let stamp = read_sidecar_str_stream(r, scratch, remaining)?;
+        Some(Self {
+            id,
+            path,
+            name,
+            availability,
+            stamp,
+        })
+    }
 }
 
 fn load_images_with_watermark(
@@ -1578,97 +1597,170 @@ fn rank_images(
     query: &[f32],
     limit: usize,
 ) -> Vec<Hit> {
-    let mut hits: Vec<(f32, &ImageRow)> = if matrix.has_ivf() {
-        // Stage 1 (CoarseIvf fast path for >= 4096 images): O(1) strided sample for unbiased
-        // adaptive_floor + IVF coarse cluster probing / 1-bit residual screen + Int8 shortlist.
-        let sample_scores = matrix.sample_scores(query, 512, |_| true);
-        let floor = adaptive_floor(&sample_scores, MIN_COSINE, Z_THRESHOLD);
-        let shortlist_cap = (limit.saturating_mul(4)).clamp(128, 512).min(matrix.len());
-        let mut candidates: Vec<(usize, f32)> = matrix
-            .shortlist(query, shortlist_cap)
-            .into_iter()
-            .filter(|(_, s)| s.is_finite() && f64::from(*s) >= floor - 0.04)
-            .collect();
+    if limit == 0 || matrix.is_empty() {
+        return Vec::new();
+    }
 
-        // Stage 2: Exact f16/f32 dot-product rescore for shortlisted image candidates from SQLite PK.
-        if !candidates.is_empty() {
-            let ids: Vec<i64> = candidates
-                .iter()
-                .map(|(idx, _)| matrix.rows[*idx].id)
-                .collect();
-            let exact_scores = fetch_exact_image_scores(snapshot, &ids, query);
-            for (idx, score) in &mut candidates {
-                if let Some(&exact) = exact_scores.get(&matrix.rows[*idx].id) {
-                    *score = exact;
-                }
+    let initial_cap = (limit.saturating_mul(4)).clamp(128, 512).min(matrix.len());
+    let retry_cap = if limit >= 96 { 1024 } else { 512 }.min(matrix.len());
+    let mut exact_scores: std::collections::HashMap<i64, f32> = std::collections::HashMap::new();
+    let mut stamp_cache: std::collections::HashMap<usize, Option<String>> =
+        std::collections::HashMap::new();
+
+    let mut resolve_live_hits = |candidates: Vec<(f32, usize)>| -> Vec<Hit> {
+        let mut sorted = candidates;
+        sorted.sort_unstable_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| matrix.rows[a.1].path.cmp(&matrix.rows[b.1].path))
+        });
+        let mut out = Vec::with_capacity(limit.min(sorted.len()));
+        for (score, idx) in sorted {
+            let row = &matrix.rows[idx];
+            if row.availability.as_ref() == "placeholder" {
+                continue;
             }
-        }
-        candidates
-            .into_iter()
-            .filter(|(_, score)| score.is_finite() && f64::from(*score) >= floor)
-            .map(|(idx, score)| (score, &matrix.rows[idx]))
-            .collect()
-    } else {
-        let mut scores: Vec<_> = matrix.scores(query).collect();
-        let stage1_floor = adaptive_floor(&scores, MIN_COSINE, Z_THRESHOLD);
-
-        // Stage 2: Exact f16/f32 dot-product rescore for top shortlist candidates.
-        let shortlist_cap = (limit.saturating_mul(4)).clamp(128, 512).min(scores.len());
-        let mut shortlist: Vec<(usize, f32)> = scores
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| {
-                s.is_finite() && (scores.len() <= 64 || f64::from(**s) >= stage1_floor - 0.04)
-            })
-            .map(|(idx, &s)| (idx, s))
-            .collect();
-        if shortlist.len() > shortlist_cap {
-            shortlist.select_nth_unstable_by(shortlist_cap - 1, |a, b| {
-                b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+            let live_opt = stamp_cache.entry(idx).or_insert_with(|| {
+                let live = local_stamp(Path::new(row.path.as_ref()), false)?;
+                crate::index::stamp_matches(row.stamp.as_ref(), &live).then_some(live)
             });
-            shortlist.truncate(shortlist_cap);
-        }
-        if !shortlist.is_empty() {
-            let ids: Vec<i64> = shortlist
-                .iter()
-                .map(|(idx, _)| matrix.rows[*idx].id)
-                .collect();
-            let exact_scores = fetch_exact_image_scores(snapshot, &ids, query);
-            for (idx, _) in shortlist {
-                if let Some(&exact) = exact_scores.get(&matrix.rows[idx].id) {
-                    scores[idx] = exact;
-                }
-            }
-        }
-
-        let floor = adaptive_floor(&scores, MIN_COSINE, Z_THRESHOLD);
-        scores
-            .into_iter()
-            .zip(&matrix.rows)
-            .filter(|(score, _)| score.is_finite() && f64::from(*score) >= floor)
-            .collect()
-    };
-    hits.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.path.cmp(&b.1.path)));
-    hits.into_iter()
-        .filter_map(|(score, row)| {
-            let live = local_stamp(Path::new(row.path.as_ref()), false)?;
-            if !crate::index::stamp_matches(row.stamp.as_ref(), &live) {
-                return None;
-            }
-            Some(Hit {
+            let Some(live) = live_opt.as_ref() else {
+                continue;
+            };
+            out.push(Hit {
                 path: row.path.to_string(),
                 name: row.name.to_string(),
                 kind: "file".into(),
                 availability: row.availability.to_string(),
                 matched_by: "image_embedding".into(),
                 snippet: None,
-                document_stamp: Some(live),
+                document_stamp: Some(live.clone()),
                 pdf_page: None,
                 score: Some(score.into()),
-            })
+            });
+            if out.len() >= limit {
+                break;
+            }
+        }
+        out
+    };
+
+    if matrix.has_ivf() {
+        // Stage 1 (CoarseIvf fast path for >= 4096 images): O(1) strided sample for unbiased
+        // adaptive_floor + IVF coarse cluster probing / 1-bit residual screen + Int8 shortlist,
+        // filtering known cloud placeholders out before shortlist slot truncation or SQLite fetch.
+        let mut sample_scores =
+            matrix.sample_scores(query, 512, |row| row.availability.as_ref() != "placeholder");
+        if sample_scores.is_empty() {
+            sample_scores = matrix.sample_scores(query, 512, |_| true);
+        }
+        let floor = adaptive_floor(&sample_scores, MIN_COSINE, Z_THRESHOLD);
+
+        let mut run_ivf_pass = |shortlist_cap: usize| -> (Vec<Hit>, bool) {
+            let raw_shortlist = matrix.shortlist_filtered(query, shortlist_cap, |row| {
+                row.availability.as_ref() != "placeholder"
+            });
+            let raw_len = raw_shortlist.len();
+            let mut candidates: Vec<(usize, f32)> = raw_shortlist
+                .into_iter()
+                .filter(|(_, s)| s.is_finite() && f64::from(*s) >= floor - 0.04)
+                .collect();
+            let saturated = raw_len >= shortlist_cap && candidates.len() >= shortlist_cap;
+
+            // Stage 2: Exact f16/f32 dot-product rescore for newly shortlisted candidates.
+            let missing_ids: Vec<i64> = candidates
+                .iter()
+                .map(|(idx, _)| matrix.rows[*idx].id)
+                .filter(|id| !exact_scores.contains_key(id))
+                .collect();
+            if !missing_ids.is_empty() {
+                exact_scores.extend(fetch_exact_image_scores(snapshot, &missing_ids, query));
+            }
+            for (idx, score) in &mut candidates {
+                if let Some(&exact) = exact_scores.get(&matrix.rows[*idx].id) {
+                    *score = exact;
+                }
+            }
+            let filtered: Vec<(f32, usize)> = candidates
+                .into_iter()
+                .filter(|(_, score)| score.is_finite() && f64::from(*score) >= floor)
+                .map(|(idx, score)| (score, idx))
+                .collect();
+            (resolve_live_hits(filtered), saturated)
+        };
+
+        let (hits, saturated) = run_ivf_pass(initial_cap);
+        if saturated && hits.len() < limit && initial_cap < retry_cap {
+            return run_ivf_pass(retry_cap).0;
+        }
+        return hits;
+    }
+
+    // Non-IVF path (< 4096 images): full Int8 SIMD scan excluding known cloud placeholders.
+    let mut base_scores: Vec<f32> = matrix
+        .scores(query)
+        .zip(&matrix.rows)
+        .map(|(score, row)| {
+            if row.availability.as_ref() == "placeholder" {
+                f32::NAN
+            } else {
+                score
+            }
         })
-        .take(limit)
-        .collect()
+        .collect();
+    let stage1_floor = adaptive_floor(&base_scores, MIN_COSINE, Z_THRESHOLD);
+    let eligible_len = base_scores.len();
+
+    let mut run_dense_pass = |shortlist_cap: usize, scores: &mut [f32]| -> (Vec<Hit>, bool) {
+        let mut shortlist: Vec<(usize, f32)> = scores
+            .iter()
+            .enumerate()
+            .filter(|&(idx, s)| {
+                matrix.rows[idx].availability.as_ref() != "placeholder"
+                    && s.is_finite()
+                    && (eligible_len <= 64 || f64::from(*s) >= stage1_floor - 0.04)
+            })
+            .map(|(idx, &s)| (idx, s))
+            .collect();
+        let saturated = shortlist.len() >= shortlist_cap;
+        if shortlist.len() > shortlist_cap {
+            shortlist.select_nth_unstable_by(shortlist_cap - 1, |a, b| {
+                b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+            });
+            shortlist.truncate(shortlist_cap);
+        }
+        let missing_ids: Vec<i64> = shortlist
+            .iter()
+            .map(|(idx, _)| matrix.rows[*idx].id)
+            .filter(|id| !exact_scores.contains_key(id))
+            .collect();
+        if !missing_ids.is_empty() {
+            exact_scores.extend(fetch_exact_image_scores(snapshot, &missing_ids, query));
+        }
+        for (idx, _) in shortlist {
+            if let Some(&exact) = exact_scores.get(&matrix.rows[idx].id) {
+                scores[idx] = exact;
+            }
+        }
+        let floor = adaptive_floor(scores, MIN_COSINE, Z_THRESHOLD);
+        let filtered: Vec<(f32, usize)> = scores
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(idx, score)| {
+                matrix.rows[idx].availability.as_ref() != "placeholder"
+                    && score.is_finite()
+                    && f64::from(score) >= floor
+            })
+            .map(|(idx, score)| (score, idx))
+            .collect();
+        (resolve_live_hits(filtered), saturated)
+    };
+
+    let (hits, saturated) = run_dense_pass(initial_cap, &mut base_scores);
+    if saturated && hits.len() < limit && initial_cap < retry_cap {
+        return run_dense_pass(retry_cap, &mut base_scores).0;
+    }
+    hits
 }
 
 fn fetch_exact_image_scores(
@@ -3861,6 +3953,209 @@ mod tests {
 
         drop(session);
         drop(writer);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rank_images_prevents_cloud_placeholder_and_evicted_shortlist_starvation() {
+        let root = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!(
+                "lumen-image-placeholder-starve-{}",
+                std::process::id()
+            ));
+        let _ = fs::remove_dir_all(&root);
+        let images = root.join("images");
+        fs::create_dir_all(&images).unwrap();
+
+        let query = query_vector();
+        let db = root.join("index.db");
+        let (mut writer, _lease) = open_write(&db, false).unwrap();
+        ensure_schema(&writer).unwrap();
+
+        // Build an IVF-scale matrix (>= 4096 rows) reproducing the real 30k-image OneDrive failure:
+        // - 80 known cloud `"placeholder"` rows with highest cosine (0.999..0.991)
+        // - 150 higher-scoring `"provider_metadata_only"` rows evicted/missing on disk (0.990..0.945)
+        // - 60 resident `"local"` images on disk (0.940..0.910)
+        // - 3,900 orthogonal background images (0.0) so CoarseIvf (>= 4096) activates!
+        let mut resident_expected: Vec<String> = Vec::with_capacity(60);
+        let mut matrix = QuantizedMatrix::<ImageRow>::new(DIMENSIONS);
+        let tx = writer.transaction().unwrap();
+        let mut next_id = 1_i64;
+
+        // 1. 80 `"placeholder"` rows (must be skipped BEFORE shortlist slot cap & BEFORE Stage-2 SQL).
+        for i in 0..80 {
+            let id = next_id;
+            next_id += 1;
+            let path = images.join(format!("cloud-placeholder-{i:03}.jpg"));
+            // Even if a file existed, availability == "placeholder" must never be fetched or shortlisted.
+            let c = 0.999_f32 - (i as f32) * 0.0001;
+            let mut v = vec![0.0_f32; DIMENSIONS];
+            v[0] = c;
+            v[1] = (1.0 - c * c).sqrt();
+            let packed = pack(&v);
+            let p_str = path.to_str().unwrap();
+            let name = format!("cloud-placeholder-{i:03}.jpg");
+            tx.execute(
+                "INSERT INTO item VALUES(?1,?2,?3,'file','placeholder',?3,'jpg','',?4,0)",
+                params![id, p_str, name, images.to_str().unwrap()],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO image_embedding(id,model,stamp,vector) VALUES(?1,?2,'0:0',?3)",
+                params![id, MODEL_ID, &packed],
+            )
+            .unwrap();
+            assert!(matrix.push_with_id(
+                id,
+                ImageRow {
+                    id,
+                    path: p_str.into(),
+                    name: name.into(),
+                    availability: "placeholder".into(),
+                    stamp: "0:0".into(),
+                },
+                &packed,
+            ));
+        }
+
+        // 2. 150 higher-scoring evicted/missing files (`availability = "provider_metadata_only"`,
+        //    absent on disk so `local_stamp(path, false)` returns `None` after Stage 2).
+        //    Notice 150 + 60 = 210 > initial shortlist_cap (192 for limit=48), which previously
+        //    truncated the 60 resident local images down to 42 (< 48)!
+        for i in 0..150 {
+            let id = next_id;
+            next_id += 1;
+            let path = images.join(format!("onedrive-evicted-{i:03}.jpg"));
+            let c = 0.990_f32 - (i as f32) * 0.0003;
+            let mut v = vec![0.0_f32; DIMENSIONS];
+            v[0] = c;
+            v[1] = (1.0 - c * c).sqrt();
+            let packed = pack(&v);
+            let p_str = path.to_str().unwrap();
+            let name = format!("onedrive-evicted-{i:03}.jpg");
+            tx.execute(
+                "INSERT INTO item VALUES(?1,?2,?3,'file','provider_metadata_only',?3,'jpg','',?4,0)",
+                params![id, p_str, name, images.to_str().unwrap()],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO image_embedding(id,model,stamp,vector) VALUES(?1,?2,'1:1',?3)",
+                params![id, MODEL_ID, &packed],
+            )
+            .unwrap();
+            assert!(matrix.push_with_id(
+                id,
+                ImageRow {
+                    id,
+                    path: p_str.into(),
+                    name: name.into(),
+                    availability: "provider_metadata_only".into(),
+                    stamp: "1:1".into(),
+                },
+                &packed,
+            ));
+        }
+
+        // 3. 60 real resident local images on disk.
+        for i in 0..60 {
+            let id = next_id;
+            next_id += 1;
+            let name = format!("resident-cycling-{i:03}.jpg");
+            let path = images.join(&name);
+            fs::write(&path, b"resident-jpeg-bytes").unwrap();
+            let stamp = local_stamp(&path, false).unwrap();
+            let c = 0.940_f32 - (i as f32) * 0.0005;
+            let mut v = vec![0.0_f32; DIMENSIONS];
+            v[0] = c;
+            v[1] = (1.0 - c * c).sqrt();
+            let packed = pack(&v);
+            let p_str = path.to_str().unwrap();
+            resident_expected.push(name.clone());
+            tx.execute(
+                "INSERT INTO item VALUES(?1,?2,?3,'file','local',?3,'jpg','',?4,0)",
+                params![id, p_str, name, images.to_str().unwrap()],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO image_embedding(id,model,stamp,vector) VALUES(?1,?2,?3,?4)",
+                params![id, MODEL_ID, &stamp, &packed],
+            )
+            .unwrap();
+            assert!(matrix.push_with_id(
+                id,
+                ImageRow {
+                    id,
+                    path: p_str.into(),
+                    name: name.into(),
+                    availability: "local".into(),
+                    stamp: stamp.into(),
+                },
+                &packed,
+            ));
+        }
+
+        // 4. 3,900 orthogonal background images so matrix.len() == 4,190 >= IVF_MIN_ROWS (4,096).
+        for i in 0..3900 {
+            let id = next_id;
+            next_id += 1;
+            let name = format!("bg-{i:04}.jpg");
+            let path = images.join(&name);
+            let mut v = vec![0.0_f32; DIMENSIONS];
+            v[2 + (i % 16)] = 1.0;
+            let packed = pack(&v);
+            let p_str = path.to_str().unwrap();
+            assert!(matrix.push_with_id(
+                id,
+                ImageRow {
+                    id,
+                    path: p_str.into(),
+                    name: name.into(),
+                    availability: "local".into(),
+                    stamp: "0:0".into(),
+                },
+                &packed,
+            ));
+        }
+        tx.commit().unwrap();
+        drop((writer, _lease));
+
+        matrix.ensure_ivf();
+        assert!(
+            matrix.has_ivf(),
+            "expected CoarseIvf to activate at >= 4096 rows"
+        );
+
+        let reader = open_read(&db).unwrap();
+        let hits_48 = read_snapshot(&reader, |snapshot| {
+            Ok(rank_images(snapshot, &matrix, &query, 48))
+        })
+        .unwrap();
+        assert_eq!(
+            hits_48.len(),
+            48,
+            "limit=48 must return all 48 resident local images instead of starving behind 230 placeholders/evicted rows"
+        );
+        assert_eq!(
+            hits_48.iter().map(|h| h.name.clone()).collect::<Vec<_>>(),
+            resident_expected[..48]
+        );
+
+        let hits_96 = read_snapshot(&reader, |snapshot| {
+            Ok(rank_images(snapshot, &matrix, &query, 96))
+        })
+        .unwrap();
+        assert_eq!(
+            hits_96.len(),
+            60,
+            "limit=96 must widen to 1024 and recover all 60 resident local images"
+        );
+        assert_eq!(
+            hits_96.iter().map(|h| h.name.clone()).collect::<Vec<_>>(),
+            resident_expected[..]
+        );
+
+        drop(reader);
         let _ = fs::remove_dir_all(&root);
     }
 }

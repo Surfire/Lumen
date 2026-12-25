@@ -5,7 +5,7 @@ use anyhow::{Result, bail};
 use rusqlite::Connection;
 use std::{
     fs,
-    io::{Read, Write},
+    io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
     sync::{
@@ -960,6 +960,15 @@ impl CoarseIvf {
                 .sum::<usize>()
     }
 
+    fn shrink_to_fit(&mut self) {
+        self.centroid_codes.shrink_to_fit();
+        self.centroid_scales.shrink_to_fit();
+        for list in &mut self.lists {
+            list.shrink_to_fit();
+        }
+        self.lists.shrink_to_fit();
+    }
+
     fn nearest_cluster(&self, row_codes: &[i8]) -> usize {
         let mut best_c = 0usize;
         let mut best_score = f32::NEG_INFINITY;
@@ -1048,6 +1057,21 @@ impl<T> QuantizedMatrix<T> {
 
     pub fn has_ivf(&self) -> bool {
         self.ivf.is_some() && self.rows.len() >= IVF_MIN_ROWS
+    }
+
+    /// Release unused `Vec` doubling slack after bulk SQLite loads.
+    pub fn shrink_to_fit(&mut self) {
+        self.signs.shrink_to_fit();
+        self.codes.shrink_to_fit();
+        self.scales.shrink_to_fit();
+        self.norms.shrink_to_fit();
+        self.row_ids.shrink_to_fit();
+        self.rows.shrink_to_fit();
+        self.scratch.clear();
+        self.scratch.shrink_to_fit();
+        if let Some(ref mut ivf) = self.ivf {
+            ivf.shrink_to_fit();
+        }
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1383,6 +1407,17 @@ impl<T> QuantizedMatrix<T> {
     /// and scalar Int8 SIMD scoring. Returns up to `shortlist_k` `(row_idx, approx_score)`
     /// sorted by score DESC.
     pub fn shortlist(&self, query: &[f32], shortlist_k: usize) -> Vec<(usize, f32)> {
+        self.shortlist_filtered(query, shortlist_k, |_| true)
+    }
+
+    /// Filtered Stage-1 shortlist that skips ineligible rows (e.g. cloud placeholders)
+    /// before consuming shortlist capacity slots.
+    pub fn shortlist_filtered(
+        &self,
+        query: &[f32],
+        shortlist_k: usize,
+        mut include: impl FnMut(&T) -> bool,
+    ) -> Vec<(usize, f32)> {
         assert_eq!(query.len(), self.dims);
         let n_rows = self.rows.len();
         if self.dims == 0 || n_rows == 0 || shortlist_k == 0 {
@@ -1391,7 +1426,14 @@ impl<T> QuantizedMatrix<T> {
         let target_k = shortlist_k.min(n_rows);
         let (q_signs, q_codes, q_scale) = quantize_query_vec(query);
         if q_scale == 0.0 {
-            return (0..target_k).map(|i| (i, 0.0)).collect();
+            return self
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| include(row))
+                .take(target_k)
+                .map(|(i, _)| (i, 0.0))
+                .collect();
         }
 
         if let Some(ivf) = &self.ivf
@@ -1405,6 +1447,9 @@ impl<T> QuantizedMatrix<T> {
             for &(cluster_id, _) in ranked_clusters.iter().take(n_probe) {
                 for &idx_u32 in &ivf.lists[cluster_id] {
                     let row_idx = idx_u32 as usize;
+                    if !include(&self.rows[row_idx]) {
+                        continue;
+                    }
                     let s = self.score_row_i8(row_idx, &q_codes, q_scale);
                     candidates.push((row_idx, s));
                 }
@@ -1419,6 +1464,9 @@ impl<T> QuantizedMatrix<T> {
                 for &(cluster_id, _) in ranked_clusters.iter().skip(n_probe) {
                     for &idx_u32 in &ivf.lists[cluster_id] {
                         let row_idx = idx_u32 as usize;
+                        if !include(&self.rows[row_idx]) {
+                            continue;
+                        }
                         let s_off = row_idx * self.sign_words;
                         let dist = hamming_distance_u64(
                             &self.signs[s_off..s_off + self.sign_words],
@@ -1456,7 +1504,11 @@ impl<T> QuantizedMatrix<T> {
         }
 
         // Matrices below IVF threshold: full Int8 SIMD scan -> top-K selection.
-        let mut all: Vec<(usize, f32)> = self.scores(query).enumerate().collect();
+        let mut all: Vec<(usize, f32)> = self
+            .scores(query)
+            .enumerate()
+            .filter(|&(idx, _)| include(&self.rows[idx]))
+            .collect();
         if all.len() > target_k {
             all.select_nth_unstable_by(target_k - 1, |a, b| {
                 b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
@@ -1495,7 +1547,13 @@ impl<T> QuantizedMatrix<T> {
 /// sidecar cache.
 pub(crate) trait SidecarRow: Sized {
     fn write_sidecar(&self, out: &mut Vec<u8>);
+    #[cfg_attr(not(test), allow(dead_code))]
     fn read_sidecar(cur: &mut &[u8]) -> Option<Self>;
+    fn read_sidecar_stream<R: Read>(
+        r: &mut R,
+        scratch: &mut Vec<u8>,
+        remaining: &mut usize,
+    ) -> Option<Self>;
 }
 
 pub(crate) fn write_sidecar_str(out: &mut Vec<u8>, s: &str) {
@@ -1504,6 +1562,7 @@ pub(crate) fn write_sidecar_str(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(bytes);
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn read_sidecar_str(cur: &mut &[u8]) -> Option<Box<str>> {
     let len = read_u32_le(cur)? as usize;
     if cur.len() < len {
@@ -1512,6 +1571,40 @@ pub(crate) fn read_sidecar_str(cur: &mut &[u8]) -> Option<Box<str>> {
     let (head, tail) = cur.split_at(len);
     *cur = tail;
     std::str::from_utf8(head).ok().map(Into::into)
+}
+
+pub(crate) fn read_sidecar_str_stream<R: Read>(
+    r: &mut R,
+    scratch: &mut Vec<u8>,
+    remaining: &mut usize,
+) -> Option<Box<str>> {
+    let len = read_u32_le_stream(r, remaining)? as usize;
+    *remaining = remaining.checked_sub(len)?;
+    scratch.resize(len, 0);
+    r.read_exact(scratch).ok()?;
+    std::str::from_utf8(scratch).ok().map(Into::into)
+}
+
+pub(crate) fn read_u32_le_stream<R: Read>(r: &mut R, remaining: &mut usize) -> Option<u32> {
+    *remaining = remaining.checked_sub(4)?;
+    let mut buf = [0_u8; 4];
+    r.read_exact(&mut buf).ok()?;
+    Some(u32::from_le_bytes(buf))
+}
+
+pub(crate) fn read_u64_le_stream<R: Read>(r: &mut R, remaining: &mut usize) -> Option<u64> {
+    *remaining = remaining.checked_sub(8)?;
+    let mut buf = [0_u8; 8];
+    r.read_exact(&mut buf).ok()?;
+    Some(u64::from_le_bytes(buf))
+}
+
+pub(crate) fn read_i64_le_stream<R: Read>(r: &mut R, remaining: &mut usize) -> Option<i64> {
+    read_u64_le_stream(r, remaining).map(|v| v as i64)
+}
+
+pub(crate) fn read_f32_le_stream<R: Read>(r: &mut R, remaining: &mut usize) -> Option<f32> {
+    read_u32_le_stream(r, remaining).map(f32::from_bits)
 }
 
 pub(crate) fn read_u32_le(cur: &mut &[u8]) -> Option<u32> {
@@ -1536,6 +1629,7 @@ pub(crate) fn read_i64_le(cur: &mut &[u8]) -> Option<i64> {
     read_u64_le(cur).map(|v| v as i64)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn read_f32_le(cur: &mut &[u8]) -> Option<f32> {
     read_u32_le(cur).map(f32::from_bits)
 }
@@ -1547,6 +1641,13 @@ impl SidecarRow for i64 {
     fn read_sidecar(cur: &mut &[u8]) -> Option<Self> {
         read_i64_le(cur)
     }
+    fn read_sidecar_stream<R: Read>(
+        r: &mut R,
+        _scratch: &mut Vec<u8>,
+        remaining: &mut usize,
+    ) -> Option<Self> {
+        read_i64_le_stream(r, remaining)
+    }
 }
 
 impl SidecarRow for usize {
@@ -1555,6 +1656,13 @@ impl SidecarRow for usize {
     }
     fn read_sidecar(cur: &mut &[u8]) -> Option<Self> {
         read_u64_le(cur).and_then(|v| usize::try_from(v).ok())
+    }
+    fn read_sidecar_stream<R: Read>(
+        r: &mut R,
+        _scratch: &mut Vec<u8>,
+        remaining: &mut usize,
+    ) -> Option<Self> {
+        read_u64_le_stream(r, remaining).and_then(|v| usize::try_from(v).ok())
     }
 }
 
@@ -1577,8 +1685,122 @@ pub(crate) enum DeltaOutcome {
 const SIDECAR_MAGIC: &[u8; 8] = b"LUMNQVB1";
 const SIDECAR_VERSION: u32 = 1;
 const SIDECAR_HEADER_BYTES: usize = 8 + 4 + 4 + 8 + 8 + 8 + 8 + 8 + 8 + 8 + 8; // 80 bytes
+const SIDECAR_IO_BUF_BYTES: usize = 64 * 1024;
 const MAX_SIDECAR_BYTES: u64 = 1536 * 1024 * 1024;
 static SIDECAR_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct Fnv1aHasher {
+    hash: u64,
+    len: u64,
+}
+
+impl Fnv1aHasher {
+    fn new() -> Self {
+        Self {
+            hash: 0xcbf2_9ce4_8422_2325_u64,
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn update(&mut self, bytes: &[u8]) {
+        let mut h = self.hash;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        self.hash = h;
+        self.len += bytes.len() as u64;
+    }
+}
+
+struct HashingWriter<W> {
+    inner: W,
+    hasher: Fnv1aHasher,
+}
+
+impl<W> HashingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: Fnv1aHasher::new(),
+        }
+    }
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+struct HashingReader<R> {
+    inner: R,
+    hasher: Fnv1aHasher,
+}
+
+impl<R> HashingReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hasher: Fnv1aHasher::new(),
+        }
+    }
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_sidecar_header(
+    dims: usize,
+    version: i64,
+    scope_hash: u64,
+    n_rows: usize,
+    max_row_id: i64,
+    watermark: DeltaWatermark,
+    payload_len: u64,
+    checksum: u64,
+) -> [u8; SIDECAR_HEADER_BYTES] {
+    let mut hdr = [0_u8; SIDECAR_HEADER_BYTES];
+    hdr[0..8].copy_from_slice(SIDECAR_MAGIC);
+    hdr[8..12].copy_from_slice(&SIDECAR_VERSION.to_le_bytes());
+    hdr[12..16].copy_from_slice(&(dims as u32).to_le_bytes());
+    hdr[16..24].copy_from_slice(&version.to_le_bytes());
+    hdr[24..32].copy_from_slice(&scope_hash.to_le_bytes());
+    hdr[32..40].copy_from_slice(&(n_rows as u64).to_le_bytes());
+    hdr[40..48].copy_from_slice(&max_row_id.to_le_bytes());
+    hdr[48..56].copy_from_slice(&watermark.sql_count_le.to_le_bytes());
+    hdr[56..64].copy_from_slice(&watermark.sql_sum_le.to_le_bytes());
+    hdr[64..72].copy_from_slice(&payload_len.to_le_bytes());
+    hdr[72..80].copy_from_slice(&checksum.to_le_bytes());
+    hdr
+}
+
+#[inline]
+fn i8_slice_as_bytes(slice: &[i8]) -> &[u8] {
+    // SAFETY: `i8` and `u8` have identical size (1) and alignment (1), and every `i8` bit pattern
+    // is a valid `u8` matching `(c as u8)`.
+    unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), slice.len()) }
+}
+
+#[inline]
+fn i8_slice_as_bytes_mut(slice: &mut [i8]) -> &mut [u8] {
+    // SAFETY: `i8` and `u8` have identical size (1) and alignment (1), and every `u8` bit pattern
+    // is a valid `i8` matching `(b as i8)`.
+    unsafe { std::slice::from_raw_parts_mut(slice.as_mut_ptr().cast::<u8>(), slice.len()) }
+}
 
 /// Build a safe private sidecar cache path `<db>-vec-<model>.bin` next to a disk SQLite database.
 /// Returns `None` for in-memory databases or unresolvable paths.
@@ -1602,6 +1824,7 @@ pub(crate) fn sidecar_path_for(conn: &Connection, model_id: &str) -> Option<Path
     Some(db_path.with_file_name(sidecar_name))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn serialize_sidecar<T: SidecarRow>(
     matrix: &QuantizedMatrix<T>,
     version: i64,
@@ -1678,6 +1901,7 @@ struct LoadedSidecar<T> {
     matrix: QuantizedMatrix<T>,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn deserialize_sidecar<T: SidecarRow>(
     bytes: &[u8],
     expected_dims: usize,
@@ -1817,9 +2041,80 @@ fn deserialize_sidecar<T: SidecarRow>(
     })
 }
 
-/// Write a private (`0o600`, `O_NOFOLLOW_ANY` / no-symlink) binary sidecar via atomic rename.
-/// Fails cleanly (best-effort) on read-only directories or symlinked targets.
-pub(crate) fn write_private_sidecar(path: &Path, data: &[u8]) -> Result<()> {
+fn open_private_sidecar_tmp(path: &Path, tmp_path: &Path) -> Result<fs::File> {
+    #[cfg(not(windows))]
+    let _ = path;
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        #[cfg(target_os = "macos")]
+        let flags = libc::O_NOFOLLOW_ANY | libc::O_CLOEXEC;
+        #[cfg(not(target_os = "macos"))]
+        let flags = libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(flags)
+            .open(tmp_path)?;
+        let meta = f.metadata()?;
+        if !meta.is_file()
+            || meta.nlink() != 1
+            || meta.uid() != unsafe { libc::geteuid() }
+            || meta.permissions().mode() & 0o077 != 0
+        {
+            bail!("sidecar temp file failed 0600 ownership/link invariants");
+        }
+        f
+    };
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::MetadataExt;
+        if let Ok(existing) = fs::symlink_metadata(path)
+            && (!existing.is_file()
+                || crate::platform::is_windows_reparse_point(existing.file_attributes()))
+        {
+            bail!("refusing to overwrite reparse point sidecar");
+        }
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(tmp_path)?
+    };
+    #[cfg(not(any(unix, windows)))]
+    let file = {
+        let _ = path;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(tmp_path)?
+    };
+    Ok(file)
+}
+
+fn atomic_rename_private_sidecar(tmp_path: &Path, path: &Path) -> Result<()> {
+    // Refuse to replace a symlink target on Unix before atomic rename.
+    #[cfg(unix)]
+    if let Ok(existing) = fs::symlink_metadata(path)
+        && !existing.is_file()
+    {
+        bail!("refusing to overwrite non-regular sidecar path");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if let Ok(existing) = fs::symlink_metadata(path)
+            && (!existing.is_file()
+                || crate::platform::is_windows_reparse_point(existing.file_attributes()))
+        {
+            bail!("refusing to overwrite reparse point sidecar");
+        }
+    }
+    fs::rename(tmp_path, path)?;
+    Ok(())
+}
+
+fn sidecar_tmp_path(path: &Path) -> Result<PathBuf> {
     let parent = path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("sidecar path missing parent"))?;
@@ -1828,65 +2123,19 @@ pub(crate) fn write_private_sidecar(path: &Path, data: &[u8]) -> Result<()> {
         .and_then(|n| n.to_str())
         .ok_or_else(|| anyhow::anyhow!("sidecar path missing UTF-8 filename"))?;
     let seq = SIDECAR_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    Ok(parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id())))
+}
 
+/// Write a private (`0o600`, `O_NOFOLLOW_ANY` / no-symlink) binary sidecar via atomic rename.
+/// Fails cleanly (best-effort) on read-only directories or symlinked targets.
+pub(crate) fn write_private_sidecar(path: &Path, data: &[u8]) -> Result<()> {
+    let tmp_path = sidecar_tmp_path(path)?;
     let write_result = (|| -> Result<()> {
-        #[cfg(unix)]
-        let mut file = {
-            use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-            #[cfg(target_os = "macos")]
-            let flags = libc::O_NOFOLLOW_ANY | libc::O_CLOEXEC;
-            #[cfg(not(target_os = "macos"))]
-            let flags = libc::O_NOFOLLOW | libc::O_CLOEXEC;
-            let f = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .custom_flags(flags)
-                .open(&tmp_path)?;
-            let meta = f.metadata()?;
-            if !meta.is_file()
-                || meta.nlink() != 1
-                || meta.uid() != unsafe { libc::geteuid() }
-                || meta.permissions().mode() & 0o077 != 0
-            {
-                bail!("sidecar temp file failed 0600 ownership/link invariants");
-            }
-            f
-        };
-        #[cfg(windows)]
-        let mut file = {
-            use std::os::windows::fs::MetadataExt;
-            if let Ok(existing) = fs::symlink_metadata(path)
-                && (!existing.is_file()
-                    || crate::platform::is_windows_reparse_point(existing.file_attributes()))
-            {
-                bail!("refusing to overwrite reparse point sidecar");
-            }
-            fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)?
-        };
-        #[cfg(not(any(unix, windows)))]
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-
+        let mut file = open_private_sidecar_tmp(path, &tmp_path)?;
         file.write_all(data)?;
         file.flush()?;
         drop(file);
-
-        // Refuse to replace a symlink target on Unix before atomic rename.
-        #[cfg(unix)]
-        if let Ok(existing) = fs::symlink_metadata(path)
-            && !existing.is_file()
-        {
-            bail!("refusing to overwrite non-regular sidecar path");
-        }
-        fs::rename(&tmp_path, path)?;
-        Ok(())
+        atomic_rename_private_sidecar(&tmp_path, path)
     })();
 
     if write_result.is_err() {
@@ -1895,11 +2144,97 @@ pub(crate) fn write_private_sidecar(path: &Path, data: &[u8]) -> Result<()> {
     write_result
 }
 
-/// Read a private (`0o600`, `O_NOFOLLOW_ANY`) sidecar cache file. Returns `None` on missing,
-/// symlinked, wrong-permission, oversized, or unreadable files so callers cleanly fall back.
-pub(crate) fn read_private_sidecar(path: &Path) -> Option<Vec<u8>> {
+/// Stream a `QuantizedMatrix` directly to a private (`0o600`, `O_NOFOLLOW_ANY` / no-symlink)
+/// sidecar file using a 64 KB `BufWriter` + on-the-fly FNV-1a checksum and `seek(0)` header patch,
+/// avoiding any temporary payload/output `Vec<u8>` spike.
+fn write_private_sidecar_matrix<T: SidecarRow>(
+    matrix: &QuantizedMatrix<T>,
+    version: i64,
+    scope_hash: u64,
+    watermark: DeltaWatermark,
+    path: &Path,
+) -> Result<()> {
+    let tmp_path = sidecar_tmp_path(path)?;
+    let write_result = (|| -> Result<()> {
+        let mut file = open_private_sidecar_tmp(path, &tmp_path)?;
+        // Reserve 80-byte header at offset 0 before attaching HashingWriter so only payload is hashed.
+        file.write_all(&[0_u8; SIDECAR_HEADER_BYTES])?;
+
+        let mut writer = BufWriter::with_capacity(SIDECAR_IO_BUF_BYTES, HashingWriter::new(file));
+        for &id in &matrix.row_ids {
+            writer.write_all(&id.to_le_bytes())?;
+        }
+        for &w in &matrix.signs {
+            writer.write_all(&w.to_le_bytes())?;
+        }
+        writer.write_all(i8_slice_as_bytes(&matrix.codes))?;
+        for &s in &matrix.scales {
+            writer.write_all(&s.to_le_bytes())?;
+        }
+        for &n in &matrix.norms {
+            writer.write_all(&n.to_le_bytes())?;
+        }
+        let mut row_scratch = Vec::with_capacity(256);
+        for row in &matrix.rows {
+            row_scratch.clear();
+            row.write_sidecar(&mut row_scratch);
+            writer.write_all(&row_scratch)?;
+        }
+        match &matrix.ivf {
+            Some(ivf) => {
+                writer.write_all(&[1_u8])?;
+                writer.write_all(&(ivf.n_clusters as u32).to_le_bytes())?;
+                writer.write_all(&(ivf.built_rows as u64).to_le_bytes())?;
+                writer.write_all(i8_slice_as_bytes(&ivf.centroid_codes))?;
+                for &s in &ivf.centroid_scales {
+                    writer.write_all(&s.to_le_bytes())?;
+                }
+                for list in &ivf.lists {
+                    writer.write_all(&(list.len() as u32).to_le_bytes())?;
+                    for &idx in list {
+                        writer.write_all(&idx.to_le_bytes())?;
+                    }
+                }
+            }
+            None => writer.write_all(&[0_u8])?,
+        }
+
+        let hashing = writer.into_inner().map_err(|e| e.into_error())?;
+        let payload_len = hashing.hasher.len;
+        let checksum = hashing.hasher.hash;
+        let mut file = hashing.inner;
+
+        if (SIDECAR_HEADER_BYTES as u64).saturating_add(payload_len) > MAX_SIDECAR_BYTES {
+            bail!("sidecar exceeds MAX_SIDECAR_BYTES");
+        }
+
+        let hdr = encode_sidecar_header(
+            matrix.dims,
+            version,
+            scope_hash,
+            matrix.rows.len(),
+            matrix.max_row_id,
+            watermark,
+            payload_len,
+            checksum,
+        );
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&hdr)?;
+        file.flush()?;
+        drop(file);
+
+        atomic_rename_private_sidecar(&tmp_path, path)
+    })();
+
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_result
+}
+
+fn open_private_sidecar_read(path: &Path) -> Option<(fs::File, u64)> {
     #[cfg(unix)]
-    let mut file = {
+    let (file, len) = {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
         #[cfg(target_os = "macos")]
         let flags = libc::O_NOFOLLOW_ANY | libc::O_CLOEXEC;
@@ -1919,10 +2254,10 @@ pub(crate) fn read_private_sidecar(path: &Path) -> Option<Vec<u8>> {
         {
             return None;
         }
-        f
+        (f, meta.len())
     };
     #[cfg(windows)]
-    let mut file = {
+    let (file, len) = {
         use std::os::windows::fs::MetadataExt;
         let lmeta = fs::symlink_metadata(path).ok()?;
         if !lmeta.is_file()
@@ -1939,21 +2274,213 @@ pub(crate) fn read_private_sidecar(path: &Path) -> Option<Vec<u8>> {
         {
             return None;
         }
-        f
+        (f, meta.len())
     };
     #[cfg(not(any(unix, windows)))]
-    let mut file = {
+    let (file, len) = {
         let f = fs::OpenOptions::new().read(true).open(path).ok()?;
         let meta = f.metadata().ok()?;
         if !meta.is_file() || meta.len() > MAX_SIDECAR_BYTES {
             return None;
         }
-        f
+        (f, meta.len())
     };
+    Some((file, len))
+}
 
-    let mut bytes = Vec::new();
+/// Read a private (`0o600`, `O_NOFOLLOW_ANY`) sidecar cache file. Returns `None` on missing,
+/// symlinked, wrong-permission, oversized, or unreadable files so callers cleanly fall back.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn read_private_sidecar(path: &Path) -> Option<Vec<u8>> {
+    let (mut file, len) = open_private_sidecar_read(path)?;
+    let mut bytes = Vec::with_capacity(usize::try_from(len).ok()?);
     file.read_to_end(&mut bytes).ok()?;
     Some(bytes)
+}
+
+/// Stream-deserialize a private (`0o600`, `O_NOFOLLOW_ANY`) sidecar directly into a
+/// `QuantizedMatrix<T>` using a 64 KB `BufReader` and streaming FNV-1a checksum verification,
+/// without allocating a full-file `Vec<u8>` buffer in RAM.
+fn read_private_sidecar_matrix<T: SidecarRow>(
+    path: &Path,
+    expected_dims: usize,
+    expected_scope_hash: u64,
+) -> Option<LoadedSidecar<T>> {
+    let (mut file, file_len) = open_private_sidecar_read(path)?;
+    if file_len < SIDECAR_HEADER_BYTES as u64 {
+        return None;
+    }
+
+    let mut hdr_buf = [0_u8; SIDECAR_HEADER_BYTES];
+    file.read_exact(&mut hdr_buf).ok()?;
+    let mut hdr = &hdr_buf[..];
+    if &hdr[..8] != SIDECAR_MAGIC {
+        return None;
+    }
+    hdr = &hdr[8..];
+    let format_ver = read_u32_le(&mut hdr)?;
+    if format_ver != SIDECAR_VERSION {
+        return None;
+    }
+    let dims = read_u32_le(&mut hdr)? as usize;
+    if dims != expected_dims {
+        return None;
+    }
+    let version = read_i64_le(&mut hdr)?;
+    let scope_hash = read_u64_le(&mut hdr)?;
+    if scope_hash != expected_scope_hash {
+        return None;
+    }
+    let row_count = usize::try_from(read_u64_le(&mut hdr)?).ok()?;
+    let max_row_id = read_i64_le(&mut hdr)?;
+    let sql_count_le = read_i64_le(&mut hdr)?;
+    let sql_sum_le = read_i64_le(&mut hdr)?;
+    let payload_len_u64 = read_u64_le(&mut hdr)?;
+    let expected_checksum = read_u64_le(&mut hdr)?;
+
+    if (SIDECAR_HEADER_BYTES as u64).checked_add(payload_len_u64)? != file_len {
+        return None;
+    }
+    let payload_len = usize::try_from(payload_len_u64).ok()?;
+
+    let sign_words = dims.div_ceil(64);
+    let total_signs = row_count.checked_mul(sign_words)?;
+    let total_codes = row_count.checked_mul(dims)?;
+    // Verify fixed numeric tables fit inside `payload_len` before reserving any capacities.
+    let min_fixed_bytes = row_count
+        .checked_mul(8)?
+        .checked_add(total_signs.checked_mul(8)?)?
+        .checked_add(total_codes)?
+        .checked_add(row_count.checked_mul(4)?)?
+        .checked_add(row_count.checked_mul(4)?)?
+        .checked_add(1)?;
+    if min_fixed_bytes > payload_len {
+        return None;
+    }
+
+    let mut reader = BufReader::with_capacity(SIDECAR_IO_BUF_BYTES, HashingReader::new(file));
+    let mut remaining = payload_len;
+
+    let mut row_ids = Vec::with_capacity(row_count);
+    for _ in 0..row_count {
+        row_ids.push(read_i64_le_stream(&mut reader, &mut remaining)?);
+    }
+    let mut signs = Vec::with_capacity(total_signs);
+    for _ in 0..total_signs {
+        signs.push(read_u64_le_stream(&mut reader, &mut remaining)?);
+    }
+    remaining = remaining.checked_sub(total_codes)?;
+    let mut codes = vec![0_i8; total_codes];
+    reader.read_exact(i8_slice_as_bytes_mut(&mut codes)).ok()?;
+
+    let mut scales = Vec::with_capacity(row_count);
+    for _ in 0..row_count {
+        scales.push(read_f32_le_stream(&mut reader, &mut remaining)?);
+    }
+    let mut norms = Vec::with_capacity(row_count);
+    for _ in 0..row_count {
+        norms.push(read_f32_le_stream(&mut reader, &mut remaining)?);
+    }
+    let mut rows = Vec::with_capacity(row_count);
+    let mut row_scratch = Vec::with_capacity(256);
+    for _ in 0..row_count {
+        rows.push(T::read_sidecar_stream(
+            &mut reader,
+            &mut row_scratch,
+            &mut remaining,
+        )?);
+    }
+
+    remaining = remaining.checked_sub(1)?;
+    let mut ivf_tag = [0_u8; 1];
+    reader.read_exact(&mut ivf_tag).ok()?;
+    let ivf = match ivf_tag[0] {
+        0 => None,
+        1 => {
+            let n_clusters = read_u32_le_stream(&mut reader, &mut remaining)? as usize;
+            let built_rows =
+                usize::try_from(read_u64_le_stream(&mut reader, &mut remaining)?).ok()?;
+            let total_c = n_clusters.checked_mul(dims)?;
+            if n_clusters == 0 || n_clusters > 1024 || remaining < total_c {
+                return None;
+            }
+            remaining -= total_c;
+            let mut centroid_codes = vec![0_i8; total_c];
+            reader
+                .read_exact(i8_slice_as_bytes_mut(&mut centroid_codes))
+                .ok()?;
+
+            let scales_bytes = n_clusters.checked_mul(4)?;
+            if remaining < scales_bytes {
+                return None;
+            }
+            let mut centroid_scales = Vec::with_capacity(n_clusters);
+            for _ in 0..n_clusters {
+                centroid_scales.push(read_f32_le_stream(&mut reader, &mut remaining)?);
+            }
+            let mut lists = Vec::with_capacity(n_clusters);
+            for _ in 0..n_clusters {
+                let list_len = read_u32_le_stream(&mut reader, &mut remaining)? as usize;
+                let list_bytes = list_len.checked_mul(4)?;
+                if remaining < list_bytes {
+                    return None;
+                }
+                let mut list = Vec::with_capacity(list_len.min(row_count));
+                for _ in 0..list_len {
+                    let idx = read_u32_le_stream(&mut reader, &mut remaining)?;
+                    if (idx as usize) >= row_count {
+                        return None;
+                    }
+                    list.push(idx);
+                }
+                lists.push(list);
+            }
+            Some(CoarseIvf {
+                dims,
+                n_clusters,
+                centroid_codes,
+                centroid_scales,
+                lists,
+                built_rows,
+            })
+        }
+        _ => return None,
+    };
+
+    if remaining != 0 {
+        return None;
+    }
+    let mut extra = [0_u8; 1];
+    if reader.read(&mut extra).ok()? != 0 {
+        return None;
+    }
+    let hasher = reader.into_inner().hasher;
+    if hasher.len != payload_len_u64 || hasher.hash != expected_checksum {
+        return None;
+    }
+
+    let mut matrix = QuantizedMatrix {
+        dims,
+        sign_words,
+        signs,
+        codes,
+        scales,
+        norms,
+        row_ids,
+        rows,
+        max_row_id,
+        ivf,
+        scratch: Vec::new(),
+    };
+    matrix.ensure_ivf();
+    Some(LoadedSidecar {
+        version,
+        watermark: DeltaWatermark {
+            sql_count_le,
+            sql_sum_le,
+        },
+        matrix,
+    })
 }
 
 struct CachedQuantized<T> {
@@ -2001,6 +2528,7 @@ impl<T> QuantizedMatrixCache<T> {
             self.cached = None;
             let mut matrix = load(snapshot)?;
             matrix.ensure_ivf();
+            matrix.shrink_to_fit();
             self.full_loads += 1;
             self.cached = Some(CachedQuantized {
                 version,
@@ -2057,11 +2585,10 @@ impl<T> QuantizedMatrixCache<T> {
             return Ok(&saved.matrix);
         }
 
-        // 2. Cold cache -> attempt private sidecar warm start.
+        // 2. Cold cache -> attempt private streaming sidecar warm start.
         if self.cached.is_none()
             && let Some(path) = sidecar_path
-            && let Some(bytes) = read_private_sidecar(path)
-            && let Some(loaded) = deserialize_sidecar::<T>(&bytes, dims, scope_hash)
+            && let Some(loaded) = read_private_sidecar_matrix::<T>(path, dims, scope_hash)
             && loaded.version <= version
         {
             self.sidecar_hits += 1;
@@ -2094,9 +2621,13 @@ impl<T> QuantizedMatrixCache<T> {
                     if added > 0
                         && let Some(path) = sidecar_path
                     {
-                        let bytes =
-                            serialize_sidecar(&saved.matrix, version, scope_hash, saved.watermark);
-                        let _ = write_private_sidecar(path, &bytes);
+                        let _ = write_private_sidecar_matrix(
+                            &saved.matrix,
+                            version,
+                            scope_hash,
+                            saved.watermark,
+                            path,
+                        );
                     }
                     applied_delta = true;
                 }
@@ -2107,14 +2638,14 @@ impl<T> QuantizedMatrixCache<T> {
             return Ok(&self.cached.as_ref().expect("delta matrix").matrix);
         }
 
-        // 4. Full reload (drop old matrix first to avoid peak 2x RAM spike).
+        // 4. Full reload (drop old matrix first, shrink Vec slack, and stream sidecar to disk).
         self.cached = None;
         let (mut matrix, watermark) = full_load(snapshot)?;
         matrix.ensure_ivf();
+        matrix.shrink_to_fit();
         self.full_loads += 1;
         if let Some(path) = sidecar_path {
-            let bytes = serialize_sidecar(&matrix, version, scope_hash, watermark);
-            let _ = write_private_sidecar(path, &bytes);
+            let _ = write_private_sidecar_matrix(&matrix, version, scope_hash, watermark, path);
         }
         self.cached = Some(CachedQuantized {
             version,
@@ -2603,5 +3134,177 @@ mod tests {
         for (&idx, &got) in small_indices.iter().zip(&small_out) {
             assert_eq!(got.to_bits(), full[idx].to_bits(), "row={idx}");
         }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct TestSidecarMeta {
+        id: i64,
+        label: Box<str>,
+    }
+
+    impl SidecarRow for TestSidecarMeta {
+        fn write_sidecar(&self, out: &mut Vec<u8>) {
+            out.extend_from_slice(&self.id.to_le_bytes());
+            write_sidecar_str(out, &self.label);
+        }
+
+        fn read_sidecar(cur: &mut &[u8]) -> Option<Self> {
+            let id = read_i64_le(cur)?;
+            let label = read_sidecar_str(cur)?;
+            Some(Self { id, label })
+        }
+
+        fn read_sidecar_stream<R: Read>(
+            r: &mut R,
+            scratch: &mut Vec<u8>,
+            remaining: &mut usize,
+        ) -> Option<Self> {
+            let id = read_i64_le_stream(r, remaining)?;
+            let label = read_sidecar_str_stream(r, scratch, remaining)?;
+            Some(Self { id, label })
+        }
+    }
+
+    #[test]
+    fn streaming_sidecar_matches_in_memory_wire_format_and_rejects_corruption() {
+        let dir = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-streaming-sidecar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Test both non-IVF (129 rows) and CoarseIvf (4120 rows >= IVF_MIN_ROWS) matrices,
+        // plus verify shrink_to_fit() removes Vec doubling capacity slack.
+        for (label, n_rows) in [("no-ivf", 129_usize), ("with-ivf", IVF_MIN_ROWS + 24)] {
+            const DIMS: usize = 24;
+            let mut matrix = QuantizedMatrix::<TestSidecarMeta>::new(DIMS);
+            let mut raw = vec![0.0_f32; DIMS];
+            for r in 0..n_rows {
+                for (j, slot) in raw.iter_mut().enumerate() {
+                    let sign = if (r + j) % 2 == 0 { 1.0 } else { -1.0 };
+                    *slot = sign * (((r * 19 + j * 11) % 97) as f32 / 97.0 + 0.02);
+                }
+                let row_id = (r as i64) * 3 + 7;
+                assert!(matrix.push_with_id(
+                    row_id,
+                    TestSidecarMeta {
+                        id: row_id,
+                        label: format!("doc-{label}-{r:04}-骑车.md").into(),
+                    },
+                    &pack(&raw),
+                ));
+            }
+            matrix.ensure_ivf();
+            assert_eq!(matrix.has_ivf(), n_rows >= IVF_MIN_ROWS);
+
+            // Non-power-of-two row count leaves Vec doubling slack until shrink_to_fit().
+            assert!(matrix.codes.capacity() > matrix.codes.len());
+            matrix.shrink_to_fit();
+            assert_eq!(matrix.codes.capacity(), matrix.codes.len());
+            assert_eq!(matrix.signs.capacity(), matrix.signs.len());
+            assert_eq!(matrix.scales.capacity(), matrix.scales.len());
+            assert_eq!(matrix.norms.capacity(), matrix.norms.len());
+            assert_eq!(matrix.row_ids.capacity(), matrix.row_ids.len());
+            assert_eq!(matrix.rows.capacity(), matrix.rows.len());
+
+            let version = 42_i64;
+            let scope_hash = 0xdead_beef_cafe_f00d_u64;
+            let watermark = DeltaWatermark {
+                sql_count_le: n_rows as i64,
+                sql_sum_le: 123_456_789,
+            };
+            let path = dir.join(format!("sidecar-{label}.bin"));
+
+            // 1. Streaming writer must produce the EXACT byte-for-byte wire format of serialize_sidecar.
+            write_private_sidecar_matrix(&matrix, version, scope_hash, watermark, &path).unwrap();
+            let streamed_bytes = read_private_sidecar(&path).expect("private sidecar readable");
+            let expected_bytes = serialize_sidecar(&matrix, version, scope_hash, watermark);
+            assert_eq!(
+                streamed_bytes, expected_bytes,
+                "{label}: streaming writer must match serialize_sidecar byte-for-byte"
+            );
+
+            // 2. Legacy deserialize_sidecar and streaming read_private_sidecar_matrix must agree 100%.
+            let legacy =
+                deserialize_sidecar::<TestSidecarMeta>(&streamed_bytes, DIMS, scope_hash).unwrap();
+            let loaded =
+                read_private_sidecar_matrix::<TestSidecarMeta>(&path, DIMS, scope_hash).unwrap();
+            assert_eq!(loaded.version, version);
+            assert_eq!(loaded.watermark, watermark);
+            assert_eq!(loaded.matrix.dims, legacy.matrix.dims);
+            assert_eq!(loaded.matrix.max_row_id, legacy.matrix.max_row_id);
+            assert_eq!(loaded.matrix.row_ids, legacy.matrix.row_ids);
+            assert_eq!(loaded.matrix.signs, legacy.matrix.signs);
+            assert_eq!(loaded.matrix.codes, legacy.matrix.codes);
+            assert_eq!(loaded.matrix.scales, legacy.matrix.scales);
+            assert_eq!(loaded.matrix.norms, legacy.matrix.norms);
+            assert_eq!(loaded.matrix.rows, legacy.matrix.rows);
+            assert_eq!(
+                loaded.matrix.ivf_cluster_count(),
+                legacy.matrix.ivf_cluster_count()
+            );
+
+            // 3. Mismatched dims or scope_hash rejected cleanly.
+            assert!(
+                read_private_sidecar_matrix::<TestSidecarMeta>(&path, DIMS + 1, scope_hash)
+                    .is_none()
+            );
+            assert!(
+                read_private_sidecar_matrix::<TestSidecarMeta>(&path, DIMS, scope_hash ^ 1)
+                    .is_none()
+            );
+
+            // 4. Payload bit flip (FNV-1a mismatch) rejected cleanly.
+            let corrupt_path = dir.join(format!("corrupt-{label}.bin"));
+            let mut flipped = streamed_bytes.clone();
+            let mid = SIDECAR_HEADER_BYTES + (flipped.len() - SIDECAR_HEADER_BYTES) / 2;
+            flipped[mid] ^= 0x40;
+            write_private_sidecar(&corrupt_path, &flipped).unwrap();
+            assert!(
+                read_private_sidecar_matrix::<TestSidecarMeta>(&corrupt_path, DIMS, scope_hash)
+                    .is_none()
+            );
+
+            // 5. Truncated file and trailing-garbage file rejected cleanly.
+            let trunc_path = dir.join(format!("trunc-{label}.bin"));
+            write_private_sidecar(&trunc_path, &streamed_bytes[..streamed_bytes.len() - 3])
+                .unwrap();
+            assert!(
+                read_private_sidecar_matrix::<TestSidecarMeta>(&trunc_path, DIMS, scope_hash)
+                    .is_none()
+            );
+
+            let trailing_path = dir.join(format!("trailing-{label}.bin"));
+            let mut trailing = streamed_bytes.clone();
+            trailing.push(0xaa);
+            write_private_sidecar(&trailing_path, &trailing).unwrap();
+            assert!(
+                read_private_sidecar_matrix::<TestSidecarMeta>(&trailing_path, DIMS, scope_hash)
+                    .is_none()
+            );
+
+            // 6. Corrupted huge row_count in small file must reject before allocating OOM capacity.
+            let bogus_hdr_path = dir.join(format!("bogus-count-{label}.bin"));
+            let mut bogus = streamed_bytes.clone();
+            bogus[32..40].copy_from_slice(&(u32::MAX as u64).to_le_bytes());
+            write_private_sidecar(&bogus_hdr_path, &bogus).unwrap();
+            assert!(
+                read_private_sidecar_matrix::<TestSidecarMeta>(&bogus_hdr_path, DIMS, scope_hash)
+                    .is_none()
+            );
+
+            // 7. Wrong Unix permissions (0o644) rejected cleanly.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+                assert!(
+                    read_private_sidecar_matrix::<TestSidecarMeta>(&path, DIMS, scope_hash)
+                        .is_none()
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -252,6 +252,16 @@ def _clean_existing_corpus(corpus_dir: Path) -> None:
             target.unlink()
 
 
+def _compute_queries_sha256(queries: list[dict[str, Any]], schedule: list[dict[str, Any]]) -> str:
+    payload = json.dumps(
+        {"queries": queries, "schedule": schedule},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
 def prepare_corpus(
     corpus_dir: Path,
     entries: int,
@@ -259,6 +269,7 @@ def prepare_corpus(
     queries_per_category: int = DEFAULT_QUERIES_PER_CATEGORY,
     rounds: int = DEFAULT_ROUNDS,
     force: bool = False,
+    reuse_if_valid: bool = False,
 ) -> dict[str, Any]:
     """Generate a deterministic APFS file tree and blind query manifest."""
     if queries_per_category < 1:
@@ -273,6 +284,8 @@ def prepare_corpus(
     queries, relpaths = _build_blind_specs(entries, seed, queries_per_category)
     sorted_relpaths = sorted(relpaths)
     expected_sha256 = hashlib.sha256("\n".join(sorted_relpaths).encode("utf-8")).hexdigest()
+    schedule = _build_schedule(queries, seed=seed, rounds=rounds)
+    expected_queries_sha256 = _compute_queries_sha256(queries, schedule)
 
     if (manifest_path.exists() or queries_path.exists()) and not force:
         if not (manifest_path.exists() and queries_path.exists()):
@@ -281,6 +294,14 @@ def prepare_corpus(
             )
         existing_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         existing_queries = json.loads(queries_path.read_text(encoding="utf-8"))
+        stored_q_sha = existing_manifest.get("queries_sha256")
+        actual_q_sha = _compute_queries_sha256(
+            existing_queries.get("queries", []),
+            existing_queries.get("schedule", []),
+        )
+        queries_checksum_ok = (stored_q_sha is None or stored_q_sha == expected_queries_sha256) and (
+            actual_q_sha == expected_queries_sha256
+        )
         matches_params = (
             existing_manifest.get("schema_version") == SCHEMA_VERSION
             and existing_manifest.get("seed") == seed
@@ -288,6 +309,7 @@ def prepare_corpus(
             and existing_manifest.get("queries_per_category") == queries_per_category
             and existing_manifest.get("corpus_paths_sha256") == expected_sha256
             and existing_queries.get("rounds") == rounds
+            and queries_checksum_ok
         )
         targets_ok = all((corpus_dir / q["expected_relpath"]).is_file() for q in existing_queries.get("queries", []))
         if matches_params and targets_ok:
@@ -298,13 +320,15 @@ def prepare_corpus(
                 "queries_count": len(existing_queries["queries"]),
                 "schedule_count": len(existing_queries["schedule"]),
                 "corpus_paths_sha256": expected_sha256,
+                "queries_sha256": actual_q_sha,
                 "spotlight_indexable_hint": not _is_spotlight_likely_blocked(corpus_dir),
                 "manifest_path": str(manifest_path),
                 "queries_path": str(queries_path),
             }
         raise ValueError(
             f"Existing corpus at {corpus_dir} differs from requested parameters "
-            f"(seed={seed}, entries={entries}, rounds={rounds}); pass --force to regenerate"
+            f"(seed={seed}, entries={entries}, rounds={rounds}, reuse_if_valid={reuse_if_valid}); "
+            "pass --force to regenerate"
         )
 
     corpus_dir.mkdir(parents=True, exist_ok=True)
@@ -326,7 +350,6 @@ def prepare_corpus(
         _touch_batch(abs_paths)
     generation_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
 
-    schedule = _build_schedule(queries, seed=seed, rounds=rounds)
     spotlight_hint = not _is_spotlight_likely_blocked(corpus_dir)
 
     manifest_doc = {
@@ -336,6 +359,7 @@ def prepare_corpus(
         "shards": SHARD_COUNT,
         "queries_per_category": queries_per_category,
         "corpus_paths_sha256": expected_sha256,
+        "queries_sha256": expected_queries_sha256,
         "generation_ms": generation_ms,
         "spotlight_indexable_hint": spotlight_hint,
         "notes": (
@@ -349,6 +373,7 @@ def prepare_corpus(
         "seed": seed,
         "entries": entries,
         "rounds": rounds,
+        "queries_sha256": expected_queries_sha256,
         "categories": {
             "exact_ascii": {"count": queries_per_category, "capability_check": False},
             "multiword_camelcase": {"count": queries_per_category, "capability_check": False},
@@ -374,6 +399,7 @@ def prepare_corpus(
         "queries_count": len(queries),
         "schedule_count": len(schedule),
         "corpus_paths_sha256": expected_sha256,
+        "queries_sha256": expected_queries_sha256,
         "spotlight_indexable_hint": spotlight_hint,
         "manifest_path": str(manifest_path),
         "queries_path": str(queries_path),

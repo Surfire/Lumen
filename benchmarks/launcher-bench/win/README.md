@@ -55,13 +55,17 @@ Run from `benchmarks\launcher-bench\win\` in PowerShell:
 ### 1. Generate the Deterministic 500,000-File NTFS Corpus & 40 Blind Queries
 
 ```powershell
-.\launcher-bench-win.ps1 prepare --entries 500000 --corpus C:\LauncherBenchCorpus --seed 42
+# Generate or reuse the indexed 500K corpus without rebuilding Everything/Windows Search indexes:
+.\launcher-bench-win.ps1 prepare --entries 500000 --corpus C:\LauncherBenchCorpus --seed 42 --reuse-if-valid
 ```
 
-- Produces the **exact same `corpus_paths_sha256` and 40 blind queries** (4 categories × 10 queries × 3 shuffled rounds = 120 GUI trials) as macOS `./launcher-bench prepare --entries 500000 --seed 42`.
+- Produces the **exact same `corpus_paths_sha256`, `queries_sha256`, and 40 blind queries** (4 categories × 10 queries × 3 shuffled rounds = 120 GUI trials) as macOS `./launcher-bench prepare --entries 500000 --seed 42`.
+- Passing `--reuse-if-valid` skips regeneration cleanly when manifests, checksums, and parameters match.
 - Add `C:\LauncherBenchCorpus` to Lumen Windows' search scope (and verify Windows Search / Flow Launcher / PowerToys Run / Everything have finished indexing before Step 2).
 
-### 2. Run Preflight & Each Launcher One by One (Unmodified Binaries)
+### 2. Run Preflight & Each Launcher (`smoke` / `quick` / `full`, `--roi auto`)
+
+Windows `run` supports `--mode smoke|quick|full` (default `full`), closed-loop pre-trial visible-window dismissal (up to 3× within 400ms, flagging `state_desync` instead of inverting toggle hotkeys), and DPI-aware dynamic window ROI detection via `--roi auto`.
 
 First run preflight (checks OS, CPU, RAM, DPI scaling, Windows Search service, WinRT OCR languages, UIA, installed binaries, and running helper processes):
 
@@ -72,14 +76,17 @@ First run preflight (checks OS, CPU, RAM, DPI scaling, Windows Search service, W
 Optional dry-run smoke check (no GUI injection, writes `environment.json`, `dry_run_lumen-win.json`, and `SHA256SUMS.txt`):
 
 ```powershell
-.\launcher-bench-win.ps1 run --launcher lumen-win --corpus C:\LauncherBenchCorpus --out-dir .\shootout-win --dry-run
+.\launcher-bench-win.ps1 run --launcher lumen-win --corpus C:\LauncherBenchCorpus --out-dir .\shootout-win --mode smoke --roi auto --dry-run
 ```
 
 Then run each unmodified Windows binary one at a time (do not touch mouse/keyboard during capture):
 
 ```powershell
+# Fast fail-fast smoke check (5 deterministic trials):
+.\launcher-bench-win.ps1 run --launcher lumen-win --corpus C:\LauncherBenchCorpus --out-dir .\shootout-win-smoke --mode smoke --roi auto --hotkey alt+space
+
 # 1. Lumen Windows (native Rust + WebView2)
-.\launcher-bench-win.ps1 run --launcher lumen-win --corpus C:\LauncherBenchCorpus --out-dir .\shootout-win --hotkey alt+space --installer C:\Downloads\Lumen-0.13.0-win64-setup.exe
+.\launcher-bench-win.ps1 run --launcher lumen-win --corpus C:\LauncherBenchCorpus --out-dir .\shootout-win --mode full --roi auto --hotkey alt+space --installer C:\Downloads\Lumen-0.15.0-win64-setup.exe
 
 # 2. Flow Launcher (MIT, .NET/WPF)
 .\launcher-bench-win.ps1 run --launcher flow-launcher --corpus C:\LauncherBenchCorpus --out-dir .\shootout-win --hotkey alt+space --installer C:\Downloads\Flow-Launcher-Setup.exe
@@ -107,8 +114,14 @@ Get-Content .\shootout-win\SHA256SUMS.txt | ForEach-Object {
 # Generate comparison-win.md, bench-win-shootout-dark.svg, and bench-win-shootout-light.svg:
 .\launcher-bench-win.ps1 compare --results-dir .\shootout-win\results --out-dir .\shootout-win\report
 
+# Merge fresh Lumen Windows result over archived same-machine competitor baselines:
+.\launcher-bench-win.ps1 compare --results-dir .\shootout-win-fresh\results --baseline-dir .\shootout-win-baseline\results --out-dir .\shootout-win-fresh\report
+
 # Optional: include a separate read-only macOS reference table (NEVER mixed into Windows SVG charts):
 .\launcher-bench-win.ps1 compare --results-dir .\shootout-win\results --macos-results-dir ..\shootout-run\results --out-dir .\shootout-win\report
+
+# Optional: export T0-aligned side-by-side comparison video (requires ffmpeg):
+.\launcher-bench-win.ps1 export-side-by-side --raw-spec lumen-win=.\lumen.mp4:.\lumen_events.json --raw-spec flow-launcher=.\flow.mp4:.\flow_events.json --auto-select --out .\shootout-win\report\side_by_side_win.mp4
 ```
 
 ---

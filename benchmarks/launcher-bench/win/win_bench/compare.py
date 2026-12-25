@@ -6,7 +6,10 @@ import json
 from pathlib import Path
 from typing import Any
 
-from launcher_bench.compare import build_comparison_summary as build_macos_comparison_summary
+from launcher_bench.compare import (
+    build_comparison_summary as build_macos_comparison_summary,
+    validate_merged_integrity,
+)
 
 from .profiles import CANONICAL_WIN_TOOL_ORDER, WIN_TOOL_PROFILES
 from .svg_render import render_win_shootout_svg
@@ -45,6 +48,9 @@ def _extract_win_row(tool_id: str, doc: dict[str, Any] | None) -> dict[str, Any]
             "short_label": default_short,
             "reference_only": default_ref,
             "status": "TBD",
+            "version": None,
+            "build": None,
+            "measured_at": None,
             "installer_mb": None,
             "install_mb": None,
             "wake_p95_ms": None,
@@ -85,12 +91,16 @@ def _extract_win_row(tool_id: str, doc: dict[str, Any] | None) -> dict[str, Any]
 
     mem = doc.get("memory_and_size") or {}
     idle = doc.get("idle_cpu") or {}
+    meta = doc.get("tool_metadata") or {}
     return {
         "tool": tool_id,
         "label": doc.get("display_name") or default_name,
         "short_label": doc.get("short_label") or default_short,
         "reference_only": bool(doc.get("reference_only", default_ref)),
         "status": doc.get("status", "measured"),
+        "version": meta.get("version"),
+        "build": meta.get("build"),
+        "measured_at": doc.get("measured_at"),
         "installer_mb": mem.get("installer_size_mb"),
         "install_mb": mem.get("install_size_mb"),
         "wake_p95_ms": wake_stats.get("p95_ms"),
@@ -115,37 +125,69 @@ def _extract_win_row(tool_id: str, doc: dict[str, Any] | None) -> dict[str, Any]
 def load_win_results_directory(
     results_dir: Path,
     include_missing_tbd: bool = True,
-) -> tuple[dict[str, dict[str, Any] | None], dict[str, Any] | None, bool]:
-    """Load Windows result JSONs and reject macOS results to prevent cross-OS mixing."""
+    baseline_dir: Path | None = None,
+    allow_os_minor_drift: bool = False,
+) -> tuple[dict[str, dict[str, Any] | None], dict[str, Any] | None, bool, dict[str, Any]]:
+    """Load Windows result JSONs (optionally merging fresh over baseline_dir) and reject macOS."""
     results_dir = results_dir.resolve()
     if not results_dir.is_dir():
         raise FileNotFoundError(f"Windows results directory does not exist: {results_dir}")
 
     ignored_names = {"environment.json", "queries.json", "corpus_manifest.json"}
     loaded: dict[str, dict[str, Any]] = {}
+    env_by_tool: dict[str, dict[str, Any] | None] = {}
     is_synthetic = False
-    env_doc: dict[str, Any] | None = None
 
-    env_path = results_dir / "environment.json"
-    if not env_path.is_file() and (results_dir.parent / "environment.json").is_file():
-        env_path = results_dir.parent / "environment.json"
-    if env_path.is_file():
-        env_doc = json.loads(env_path.read_text(encoding="utf-8"))
+    def _read_env(d: Path) -> dict[str, Any] | None:
+        env_path = d / "environment.json"
+        if not env_path.is_file() and (d.parent / "environment.json").is_file():
+            env_path = d.parent / "environment.json"
+        if env_path.is_file():
+            return json.loads(env_path.read_text(encoding="utf-8"))
+        return None
 
-    for json_file in sorted(results_dir.glob("*.json")):
-        if json_file.name in ignored_names or json_file.name.startswith("dry_run_"):
-            continue
-        doc = json.loads(json_file.read_text(encoding="utf-8"))
-        plat = str(doc.get("platform") or "").lower()
-        tool_id = str(doc.get("tool") or json_file.stem)
-        if plat == "macos" or tool_id in {"lumen", "spotlight", "raycast-root", "raycast-files", "alfred", "ueli"}:
-            raise ValueError(
-                f"Refusing to mix macOS result {json_file.name!r} into Windows comparison chart; "
-                "pass --macos-results-dir instead to render a separate read-only reference table."
-            )
-        if doc.get("synthetic_fixture"):
-            is_synthetic = True
-        loaded[tool_id] = doc
+    def _load_one_dir(d: Path) -> dict[str, Any] | None:
+        nonlocal is_synthetic
+        d_env = _read_env(d)
+        for json_file in sorted(d.glob("*.json")):
+            if json_file.name in ignored_names or json_file.name.startswith("dry_run_"):
+                continue
+            doc = json.loads(json_file.read_text(encoding="utf-8"))
+            plat = str(doc.get("platform") or "").lower()
+            tool_id = str(doc.get("tool") or json_file.stem)
+            if plat == "macos" or tool_id in {"lumen", "spotlight", "raycast-root", "raycast-files", "alfred", "ueli"}:
+                raise ValueError(
+                    f"Refusing to mix macOS result {json_file.name!r} into Windows comparison chart; "
+                    "pass --macos-results-dir instead to render a separate read-only reference table."
+                )
+            if doc.get("synthetic_fixture"):
+                is_synthetic = True
+            loaded[tool_id] = doc
+            env_by_tool[tool_id] = d_env
+        return d_env
+
+    baseline_env: dict[str, Any] | None = None
+    if baseline_dir is not None:
+        baseline_resolved = baseline_dir.resolve()
+        if not baseline_resolved.is_dir():
+            raise FileNotFoundError(f"Windows baseline directory does not exist: {baseline_resolved}")
+        baseline_env = _load_one_dir(baseline_resolved)
+
+    env_doc = _load_one_dir(results_dir) or baseline_env
+
+    merge_meta: dict[str, Any] = {
+        "baseline_merged": baseline_dir is not None,
+        "os_minor_drift": False,
+        "os_versions": [],
+    }
+    if baseline_dir is not None:
+        check = validate_merged_integrity(
+            [(tid, loaded[tid], env_by_tool.get(tid)) for tid in sorted(loaded.keys())],
+            expected_platform="windows",
+            allow_os_minor_drift=allow_os_minor_drift,
+        )
+        merge_meta["os_minor_drift"] = check["os_minor_drift"]
+        merge_meta["os_versions"] = check["os_versions"]
 
     ordered_ids: list[str] = []
     for tid in CANONICAL_WIN_TOOL_ORDER:
@@ -156,17 +198,22 @@ def load_win_results_directory(
             ordered_ids.append(tid)
 
     ordered_docs: dict[str, dict[str, Any] | None] = {tid: loaded.get(tid) for tid in ordered_ids}
-    return ordered_docs, env_doc, is_synthetic
+    return ordered_docs, env_doc, is_synthetic, merge_meta
 
 
 def build_win_comparison_summary(
     results_dir: Path,
     include_missing_tbd: bool = True,
     macos_results_dir: Path | None = None,
+    baseline_dir: Path | None = None,
+    allow_os_minor_drift: bool = False,
 ) -> dict[str, Any]:
     """Build normalized Windows comparison rows plus optional separate macOS reference table."""
-    ordered_docs, env_doc, is_synthetic = load_win_results_directory(
-        results_dir, include_missing_tbd=include_missing_tbd
+    ordered_docs, env_doc, is_synthetic, merge_meta = load_win_results_directory(
+        results_dir,
+        include_missing_tbd=include_missing_tbd,
+        baseline_dir=baseline_dir,
+        allow_os_minor_drift=allow_os_minor_drift,
     )
     rows = [_extract_win_row(tid, doc) for tid, doc in ordered_docs.items()]
 
@@ -225,6 +272,7 @@ def build_win_comparison_summary(
         "rows": rows,
         "environment": env_doc,
         "macos_reference": macos_ref,
+        "merge_meta": merge_meta,
     }
 
 
@@ -259,14 +307,33 @@ def render_win_comparison_markdown(summary: dict[str, Any]) -> str:
     )
 
     for r in rows:
+        ver_parts = []
+        if r.get("version"):
+            ver_parts.append(str(r["version"]))
+        if r.get("build"):
+            ver_parts.append(f"build {r['build']}")
+        ver_suffix = f" `{' '.join(ver_parts)}`" if ver_parts else ""
+        date_suffix = f" ({str(r['measured_at'])[:10]})" if r.get("measured_at") else ""
         pkg = _fmt_mb(r["installer_mb"]) if r["installer_mb"] is not None else _fmt_mb(r["install_mb"])
         total_txt = _fmt_mib(r["total_private_ws_mib"])
         if r["total_private_ws_mib"] is not None and r["process_count"] > 1:
             total_txt = f"**{total_txt}** ({r['process_count']}p)"
         lines.append(
-            f"| **{r['label']}** | {pkg} | {_fmt_ms(r['wake_p95_ms'])} | {_fmt_ms(r['search_p95_ms'])} | "
+            f"| **{r['label']}**{ver_suffix}{date_suffix} | {pkg} | {_fmt_ms(r['wake_p95_ms'])} | {_fmt_ms(r['search_p95_ms'])} | "
             f"{_fmt_pct(r['hit_rate'])} | {r['pinyin_status']} | {_fmt_mib(r['main_ws_mib'])} | "
             f"{_fmt_mib(r['helper_ws_mib'])} | {total_txt} | {_fmt_cpu(r['idle_cpu_pct'])} |"
+        )
+
+    merge_meta = summary.get("merge_meta") or {}
+    if merge_meta.get("baseline_merged"):
+        lines.append("")
+        drift_note = ""
+        if merge_meta.get("os_minor_drift"):
+            vers = ", ".join(merge_meta.get("os_versions") or [])
+            drift_note = f" Minor OS version drift allowed on identical CPU ({vers})."
+        lines.append(
+            f"> **Same-Machine Baseline Merge**: Fresh results override matching tools from `--baseline-dir` "
+            f"after validating platform, corpus SHA-256, queries SHA-256, run tier, and CPU match.{drift_note}"
         )
 
     lines.extend(
@@ -348,6 +415,8 @@ def compare_win_results(
     out_dir: Path,
     include_missing_tbd: bool = True,
     macos_results_dir: Path | None = None,
+    baseline_dir: Path | None = None,
+    allow_os_minor_drift: bool = False,
 ) -> dict[str, Any]:
     """Generate comparison-win.md, bench-win-shootout-dark.svg, and bench-win-shootout-light.svg."""
     out_dir = out_dir.resolve()
@@ -356,6 +425,8 @@ def compare_win_results(
         results_dir=results_dir,
         include_missing_tbd=include_missing_tbd,
         macos_results_dir=macos_results_dir,
+        baseline_dir=baseline_dir,
+        allow_os_minor_drift=allow_os_minor_drift,
     )
 
     md_path = out_dir / "comparison-win.md"

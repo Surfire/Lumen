@@ -88,6 +88,189 @@ namespace LumenBenchWin
         }
     }
 
+    public static class WindowInspector
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RECT
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
+        private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("user32.dll")]
+        private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+        public static bool FindVisibleWindowRect(string[] processNames, out RECT bounds)
+        {
+            bounds = new RECT();
+            if (processNames == null || processNames.Length == 0)
+            {
+                return false;
+            }
+            HashSet<string> targets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < processNames.Length; i++)
+            {
+                string raw = processNames[i];
+                if (string.IsNullOrEmpty(raw)) continue;
+                string trimmed = raw.Trim();
+                if (trimmed.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    trimmed = trimmed.Substring(0, trimmed.Length - 4);
+                }
+                if (trimmed.Length > 0)
+                {
+                    targets.Add(trimmed);
+                }
+            }
+            if (targets.Count == 0)
+            {
+                return false;
+            }
+
+            bool found = false;
+            long bestArea = 0;
+            RECT bestRect = new RECT();
+
+            EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
+            {
+                if (!IsWindowVisible(hWnd))
+                {
+                    return true;
+                }
+                RECT r;
+                if (!GetWindowRect(hWnd, out r))
+                {
+                    return true;
+                }
+                int w = r.Right - r.Left;
+                int h = r.Bottom - r.Top;
+                if (w < 240 || h < 36)
+                {
+                    return true;
+                }
+                uint pid = 0;
+                GetWindowThreadProcessId(hWnd, out pid);
+                if (pid == 0)
+                {
+                    return true;
+                }
+                string procName = null;
+                try
+                {
+                    using (Process p = Process.GetProcessById((int)pid))
+                    {
+                        procName = p.ProcessName;
+                    }
+                }
+                catch
+                {
+                    return true;
+                }
+                if (string.IsNullOrEmpty(procName) || !targets.Contains(procName))
+                {
+                    return true;
+                }
+                long area = (long)w * (long)h;
+                if (area > bestArea)
+                {
+                    bestArea = area;
+                    bestRect = r;
+                    found = true;
+                }
+                return true;
+            }, IntPtr.Zero);
+
+            if (found)
+            {
+                bounds = bestRect;
+            }
+            return found;
+        }
+
+        public static double[] ComputeAutoRoiNorm(RECT winRect, int screenWidth, int screenHeight, out bool clipped)
+        {
+            double sw = (double)Math.Max(1, screenWidth);
+            double sh = (double)Math.Max(1, screenHeight);
+            clipped = winRect.Left < -2 || winRect.Top < -2 || winRect.Right > screenWidth + 2 || winRect.Bottom > screenHeight + 2;
+
+            double winW = (double)(winRect.Right - winRect.Left);
+            double winH = (double)(winRect.Bottom - winRect.Top);
+            double minExpanded = Math.Min(sh * 0.56, Math.Max(440.0, sh * 0.48));
+            double expandedH = Math.Max(winH, minExpanded);
+
+            double padX = 16.0;
+            double padTop = 12.0;
+            double padBottom = 24.0;
+
+            double nx = (winRect.Left - padX) / sw;
+            double ny = (winRect.Top - padTop) / sh;
+            double nw = (winW + padX * 2.0) / sw;
+            double nh = (expandedH + padTop + padBottom) / sh;
+
+            if (nx < 0.0) nx = 0.0;
+            if (nx > 0.99) nx = 0.99;
+            if (ny < 0.0) ny = 0.0;
+            if (ny > 0.99) ny = 0.99;
+            if (nw < 0.01) nw = 0.01;
+            if (nw > 1.0 - nx) nw = 1.0 - nx;
+            if (nh < 0.01) nh = 0.01;
+            if (nh > 1.0 - ny) nh = 1.0 - ny;
+
+            return new double[] {
+                Math.Round(nx, 4),
+                Math.Round(ny, 4),
+                Math.Round(nw, 4),
+                Math.Round(nh, 4)
+            };
+        }
+
+        public static bool EnsureWindowClosed(string[] processNames, string dismissMode, string hotkey, int maxAttempts, int waitMs)
+        {
+            if (processNames == null || processNames.Length == 0)
+            {
+                return true;
+            }
+            RECT dummy;
+            if (!FindVisibleWindowRect(processNames, out dummy))
+            {
+                return true;
+            }
+            int attempts = Math.Max(1, Math.Min(3, maxAttempts));
+            int perWait = Math.Max(20, Math.Min(120, waitMs));
+            for (int i = 0; i < attempts; i++)
+            {
+                if (string.Equals(dismissMode, "hotkey", StringComparison.OrdinalIgnoreCase))
+                {
+                    InputInjector.SendHotkey(hotkey);
+                }
+                else
+                {
+                    InputInjector.SendEscape();
+                }
+                Thread.Sleep(perWait);
+                if (!FindVisibleWindowRect(processNames, out dummy))
+                {
+                    return true;
+                }
+            }
+            Thread.Sleep(60);
+            return !FindVisibleWindowRect(processNames, out dummy);
+        }
+    }
+
     public static class SyncBarSpec
     {
         public const int CellWidth = 8;
@@ -1074,6 +1257,7 @@ namespace LumenBenchWin
         public double? T1WakeMs { get; set; }
         public double T2LastKeyMs { get; set; }
         public double TDismissMs { get; set; }
+        public bool StateDesync { get; set; }
         public List<FrameRecord> Frames { get; set; }
     }
 
@@ -1083,6 +1267,8 @@ namespace LumenBenchWin
         public int ScreenHeight { get; set; }
         public int DpiScalePercent { get; set; }
         public int TotalFramesCaptured { get; set; }
+        public double[] DetectedRoiNorm { get; set; }
+        public bool? RoiClipped { get; set; }
         public List<TrialRecord> Trials { get; set; }
     }
 
@@ -1145,6 +1331,49 @@ namespace LumenBenchWin
             double resultsDiffThreshold,
             IUiaSnapshotProvider uiaProvider)
         {
+            return Execute(
+                trials,
+                framesDir,
+                hotkey,
+                prefix,
+                dismissMode,
+                roiX,
+                roiY,
+                roiW,
+                roiH,
+                fps,
+                settleMs,
+                captureMs,
+                cooldownMs,
+                charDelayMs,
+                wakeDiffThreshold,
+                resultsDiffThreshold,
+                uiaProvider,
+                null,
+                false);
+        }
+
+        public static RunOutput Execute(
+            TrialInput[] trials,
+            string framesDir,
+            string hotkey,
+            string prefix,
+            string dismissMode,
+            double roiX,
+            double roiY,
+            double roiW,
+            double roiH,
+            int fps,
+            int settleMs,
+            int captureMs,
+            int cooldownMs,
+            int charDelayMs,
+            double wakeDiffThreshold,
+            double resultsDiffThreshold,
+            IUiaSnapshotProvider uiaProvider,
+            string[] processNames,
+            bool autoRoi)
+        {
             DpiHelper.EnsurePerMonitorDpiAware();
             Directory.CreateDirectory(framesDir);
 
@@ -1175,6 +1404,8 @@ namespace LumenBenchWin
 
             int frameSeq = 0;
             bool uiaWarmedUp = false;
+            double[] detectedRoiNorm = null;
+            bool? detectedRoiClipped = null;
             List<TrialRecord> records = new List<TrialRecord>();
             int rx0 = Math.Max(0, Math.Min(width - 1, (int)(roiX * width)));
             int ry0 = Math.Max(0, Math.Min(height - 1, (int)(roiY * height)));
@@ -1198,7 +1429,19 @@ namespace LumenBenchWin
                         rec.Query = item.Query;
                         rec.ExpectedFilename = item.ExpectedFilename;
                         rec.CapabilityCheck = item.CapabilityCheck;
+                        rec.StateDesync = false;
                         rec.Frames = new List<FrameRecord>();
+
+                        if (!WindowInspector.EnsureWindowClosed(processNames, dismissMode, hotkey, 3, 80))
+                        {
+                            double tMark = Math.Round(clock.Elapsed.TotalMilliseconds, 2);
+                            rec.T0HotkeyMs = tMark;
+                            rec.T2LastKeyMs = tMark;
+                            rec.TDismissMs = tMark;
+                            rec.StateDesync = true;
+                            records.Add(rec);
+                            continue;
+                        }
 
                         List<PendingFrame> pending = new List<PendingFrame>();
 
@@ -1260,7 +1503,19 @@ namespace LumenBenchWin
                             }
                         }
 
-                        // 3. Clear stale query on toggle-hotkey apps (e.g. Everything), type prefix + query; mark T2.
+                        // 3. Detect dynamic ROI once after first wake when processNames is supplied.
+                        if (detectedRoiNorm == null && processNames != null && processNames.Length > 0)
+                        {
+                            WindowInspector.RECT winRect;
+                            if (WindowInspector.FindVisibleWindowRect(processNames, out winRect))
+                            {
+                                bool isClipped;
+                                detectedRoiNorm = WindowInspector.ComputeAutoRoiNorm(winRect, width, height, out isClipped);
+                                detectedRoiClipped = isClipped;
+                            }
+                        }
+
+                        // Clear stale query on toggle-hotkey apps (e.g. Everything), type prefix + query; mark T2.
                         if (string.Equals(dismissMode, "hotkey", StringComparison.OrdinalIgnoreCase))
                         {
                             InputInjector.SendSelectAllAndBackspace();
@@ -1388,6 +1643,8 @@ namespace LumenBenchWin
             output.ScreenHeight = height;
             output.DpiScalePercent = dpiPct;
             output.TotalFramesCaptured = frameSeq;
+            output.DetectedRoiNorm = detectedRoiNorm;
+            output.RoiClipped = detectedRoiClipped;
             output.Trials = records;
             return output;
         }

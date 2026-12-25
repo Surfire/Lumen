@@ -388,14 +388,34 @@ def render_win_shootout_svg(summary: dict[str, Any], theme: str = "dark") -> str
         palette=palette,
     )
 
-    footer_1 = (
-        "Windows results only (never mixed with macOS runs). "
-        "Same seed-42 500K corpus & 40 blind queries."
-    )
-    footer_2 = (
-        "Reproduce: launcher-bench-win.ps1 prepare -> preflight -> run --launcher <name> -> compare "
-        "(SHA256SUMS.txt verified)"
-    )
+    footer_1_parts = [
+        "Windows results only (never mixed with macOS runs). Same seed-42 500K corpus & 40 blind queries."
+    ]
+    merge_meta = summary.get("merge_meta") or {}
+    if merge_meta.get("os_minor_drift"):
+        vers = "/".join(merge_meta.get("os_versions") or [])
+        footer_1_parts.append(f"OS minor drift: {vers}")
+    footer_1 = " · ".join(footer_1_parts)
+
+    stamp_parts = []
+    for r in rows:
+        if r.get("status") == "TBD":
+            continue
+        tok = r["short_label"]
+        if r.get("version"):
+            tok += f" {r['version']}"
+        if r.get("build"):
+            tok += f" (b{r['build']})"
+        if r.get("measured_at"):
+            tok += f" {str(r['measured_at'])[:10]}"
+        stamp_parts.append(tok)
+    if stamp_parts:
+        footer_2 = _truncate("Measured: " + " · ".join(stamp_parts), 132)
+    else:
+        footer_2 = (
+            "Reproduce: launcher-bench-win.ps1 prepare -> preflight -> run --launcher <name> -> compare "
+            "(SHA256SUMS.txt verified)"
+        )
     lines.append(
         f'  <text x="{margin_x}" y="{footer_y1}" fill="{palette["text_muted"]}" '
         f'font-size="10.5" class="sans">{escape(footer_1)}</text>'

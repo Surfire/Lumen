@@ -1,5 +1,17 @@
 # 更新记录
 
+## 0.15.0-rc.3（build 93）
+
+> Pre-release 候选版本：彻底消除大文档向量库（709 MB 文本侧车）加载/重建对 AI 搜图的队头阻塞与峰值内存暴涨，并修复云端占位图挤占搜图粗排候选导致提前截断的问题。
+
+- **AI 搜图与文本语义检索锁/队列彻底解耦（macOS / Windows / 核心层）**：
+  - `GemmaSearchSession` 重构为 `&self` 三把严格非嵌套细锁（`worker` 仅锁 ~4 ms HTTP 编码、`text_state` 与 `image_state` 各自独立只读连接与向量缓存），`LumenSemanticHandle` 与 Windows `EngineHandle` 释放外层锁后再执行检索。
+  - macOS `CoreSemanticLane` / `CoreSemanticWorker` 拆分为独立的 `textQueue` 与 `imageQueue`，仍共享单个 310 MB 纯文本 `llama-server` 句柄（继续省 555 MB 内存）；即使后台或普通搜索正在重载数百 MB 文本向量库，显式 `img <关键词>` 与 `img ` 预热仍零排队毫秒直出。
+- **向量侧车 64 KB 流式读写，砍掉 1.7+ GB 峰值内存暴涨（核心层）**：
+  - 将 `src/vector.rs` 原本双重整块分配的侧车序列化与整文件读入改为 64 KB `BufWriter`/`BufReader` 流式读写与流式 FNV-1a 校验（保持 `0o600`、`O_NOFOLLOW_ANY` 与原子重命名边界），并在全量加载后调用 `shrink_to_fit()` 释放多余容量。
+- **修复云端占位图挤占搜图粗排候选（核心层）**：
+  - `rank_images` 在粗排与二阶段 SQLite 重排前直接跳过已知 `availability == "placeholder"` 云占位项；当本地 `local_stamp` 过滤掉已释放云文件导致结果不足 `limit` 时自动执行一次拓宽候选池重试（上限 512 / 1024），不再提前漏掉后面的本地真图。
+
 ## 0.15.0-rc.2（build 92）
 
 > Pre-release 候选版本：在 `v0.15.0-rc.1` 基础上移除显式 `img` 搜图的 5 条/20 条硬截断，改为按语义相关性阈值驱动的动态滚底渐进扩容（双端对齐 `48 → 96 → 160 → 240`）与零重编码向量缓存。

@@ -27,6 +27,27 @@ use std::collections::{HashMap, HashSet};
 
 const MAX_RESULTS: usize = 24;
 
+/// Progressive relevance-driven page tiers for explicit `img` / `图` image search.
+pub const IMAGE_SEARCH_LIMITS: &[usize] = &[48, 96, 160, 240];
+
+/// Initial limit requested for explicit `img` / `图` image search (`48`).
+pub const INITIAL_IMAGE_SEARCH_LIMIT: usize = IMAGE_SEARCH_LIMITS[0];
+
+/// Returns the next progressive image search tier strictly above `current`, or `None` at `240`.
+pub fn next_image_search_limit(current: usize) -> Option<usize> {
+    IMAGE_SEARCH_LIMITS
+        .iter()
+        .copied()
+        .find(|&tier| tier > current)
+}
+
+/// Returns `true` when `raw_hit_count` filled `requested_limit` and a higher tier remains.
+pub fn has_more_image_results(raw_hit_count: usize, requested_limit: usize) -> bool {
+    requested_limit > 0
+        && raw_hit_count >= requested_limit
+        && next_image_search_limit(requested_limit).is_some()
+}
+
 /// Current query text, folder scope breadcrumbs, and optional explicit search mode.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct QueryState {
@@ -58,6 +79,7 @@ pub struct SearchEvalOptions<'a> {
     pub include_semantic: bool,
     pub frecency: Option<&'a FrecencyStore>,
     pub now_ms: u64,
+    pub image_limit: usize,
 }
 
 struct SearchServicesOpt<'a> {
@@ -688,10 +710,7 @@ pub(crate) fn plan_lane2_query(
     }
 
     if is_raw_image_command(raw_trimmed, active_scope.is_some(), state.mode.as_deref()) {
-        if let Some(sub) = split_command_prefix(raw_trimmed, &["img", "图"])
-            && !sub.is_empty()
-            && lumen::query_allows_semantic(sub)
-        {
+        if let Some(sub) = parse_active_image_subquery(state) {
             return Some(Lane2FilePlan {
                 engine_query: String::new(),
                 highlight_terms: sub.split_whitespace().map(str::to_string).collect(),
@@ -858,6 +877,11 @@ fn evaluate_search_core(
         ) {
             return (rows, None);
         }
+        let effective_image_limit = if options.image_limit == 0 {
+            INITIAL_IMAGE_SEARCH_LIMIT
+        } else {
+            options.image_limit
+        };
         if let Some(rows) = match_image_command(
             raw_trimmed,
             services.engine,
@@ -865,6 +889,7 @@ fn evaluate_search_core(
             is_zh,
             options.fast_lane_only,
             options.cached_icons_only,
+            effective_image_limit,
         ) {
             return (rows, None);
         }
@@ -2394,6 +2419,20 @@ pub(crate) fn is_raw_image_command(query: &str, has_scope: bool, mode: Option<&s
     !raw.starts_with('@') && split_command_prefix(raw, &["img", "图"]).is_some()
 }
 
+/// Extracts the active non-empty semantic subquery for an explicit `img` / `图` command.
+pub(crate) fn parse_active_image_subquery(state: &QueryState) -> Option<&str> {
+    let raw_trimmed = state.query.trim();
+    if !is_raw_image_command(
+        raw_trimmed,
+        !state.scope_stack.is_empty(),
+        state.mode.as_deref(),
+    ) {
+        return None;
+    }
+    let sub = split_command_prefix(raw_trimmed, &["img", "图"])?;
+    (!sub.is_empty() && lumen::query_allows_semantic(sub)).then_some(sub)
+}
+
 pub(crate) fn decorate_image_hit_row(row: &mut ResultRow, is_zh: bool) {
     row.category_badge = Some(if is_zh { "图片" } else { "IMG" }.to_string());
     row.has_preview = row.availability.as_deref() != Some("placeholder");
@@ -2407,6 +2446,7 @@ fn match_image_command(
     is_zh: bool,
     fast_lane_only: bool,
     cached_icons_only: bool,
+    image_limit: usize,
 ) -> Option<Vec<ResultRow>> {
     let subquery = split_command_prefix(raw, &["img", "图"])?;
     if subquery.is_empty() {
@@ -2425,11 +2465,13 @@ fn match_image_command(
         });
     }
 
-    match engine.try_search_images_cached(subquery, MAX_RESULTS) {
+    let limit = image_limit.max(INITIAL_IMAGE_SEARCH_LIMIT);
+    match engine.try_search_images_cached(subquery, limit) {
         Some(Ok(hits)) if !hits.is_empty() => {
             let terms: Vec<String> = subquery.split_whitespace().map(str::to_string).collect();
-            let rows = hits
+            let mut rows: Vec<ResultRow> = hits
                 .into_iter()
+                .take(limit)
                 .map(|hit| {
                     let mut row =
                         hit_to_row_with_options(hit, &terms, file_icons, is_zh, cached_icons_only);
@@ -2437,6 +2479,7 @@ fn match_image_command(
                     row
                 })
                 .collect();
+            disambiguate_file_subtitles(&mut rows);
             Some(rows)
         }
         Some(Ok(_)) => Some(Vec::new()),
@@ -6104,5 +6147,53 @@ mod tests {
         assert!(row.has_preview);
         assert_eq!(row.category_badge.as_deref(), Some("图片"));
         assert_eq!(row.symbol.as_deref(), Some("image"));
+
+        // Cloud placeholder image rows must keep `has_preview == false` so passive navigation never triggers cloud recall.
+        let placeholder_hit = Hit {
+            path: "C:\\OneDrive\\Photos\\cloud-deer.jpg".to_string(),
+            name: "cloud-deer.jpg".to_string(),
+            kind: "file".to_string(),
+            matched_by: "image_embedding".to_string(),
+            score: Some(0.88),
+            snippet: None,
+            pdf_page: None,
+            availability: "placeholder".to_string(),
+            document_stamp: None,
+        };
+        let mut placeholder_row =
+            hit_to_row_with_options(placeholder_hit, &[], &file_icons, false, true);
+        decorate_image_hit_row(&mut placeholder_row, false);
+        assert!(!placeholder_row.has_preview);
+        assert_eq!(placeholder_row.availability.as_deref(), Some("placeholder"));
+        assert_eq!(placeholder_row.category_badge.as_deref(), Some("IMG"));
+        assert_eq!(placeholder_row.symbol.as_deref(), Some("image"));
+    }
+
+    #[test]
+    fn image_search_limit_tiers_and_has_more_computation() {
+        assert_eq!(MAX_RESULTS, 24, "ordinary lexical MAX_RESULTS must stay 24");
+        assert_eq!(IMAGE_SEARCH_LIMITS, &[48, 96, 160, 240]);
+        assert_eq!(INITIAL_IMAGE_SEARCH_LIMIT, 48);
+
+        assert_eq!(next_image_search_limit(0), Some(48));
+        assert_eq!(next_image_search_limit(24), Some(48));
+        assert_eq!(next_image_search_limit(48), Some(96));
+        assert_eq!(next_image_search_limit(96), Some(160));
+        assert_eq!(next_image_search_limit(160), Some(240));
+        assert_eq!(next_image_search_limit(240), None);
+        assert_eq!(next_image_search_limit(500), None);
+
+        assert!(!has_more_image_results(0, 48));
+        assert!(!has_more_image_results(47, 48));
+        assert!(has_more_image_results(48, 48));
+        assert!(has_more_image_results(96, 96));
+        assert!(has_more_image_results(159, 96));
+        assert!(!has_more_image_results(159, 160));
+        assert!(has_more_image_results(160, 160));
+        assert!(!has_more_image_results(239, 240));
+        assert!(
+            !has_more_image_results(240, 240),
+            "terminal 240 tier must report has_more_images = false"
+        );
     }
 }

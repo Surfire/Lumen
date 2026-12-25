@@ -497,6 +497,10 @@ pub enum UiToHost {
         #[serde(default)]
         ai_preset: Option<String>,
     },
+    LoadMoreImages {
+        #[serde(default)]
+        query: Option<String>,
+    },
 }
 
 /// Messages pushed from the native Rust host to the WebView2 UI.
@@ -546,6 +550,10 @@ pub enum HostToUi {
         keybindings: Vec<lumen_domain::keybindings::ResolvedKeybinding>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         wake_id: Option<u64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        has_more_images: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        preserve_scroll: bool,
     },
     /// Lightweight hot-path search results update avoiding cloning `captured_context`,
     /// `pinned_snippets`, and static shell chrome on every keystroke.
@@ -567,6 +575,10 @@ pub enum HostToUi {
         force_query_sync: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         search_diagnostic: Option<SearchDiagnostic>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        has_more_images: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        preserve_scroll: bool,
     },
     InlinePreviewUpdate {
         state: PreviewUiState,
@@ -1592,6 +1604,9 @@ mod tests {
                 expected_id: Some("file:budget".to_string()),
                 results_gen: Some(11),
             },
+            UiToHost::LoadMoreImages {
+                query: Some("img sunset".to_string()),
+            },
             UiToHost::ToggleContextMenu,
             UiToHost::RunContextAction {
                 action_id: "reveal".to_string(),
@@ -1956,6 +1971,8 @@ mod tests {
             search_diagnostic: None,
             keybindings: Vec::new(),
             wake_id: None,
+            has_more_images: false,
+            preserve_scroll: false,
         };
 
         let preview_states = vec![
@@ -2766,6 +2783,7 @@ mod tests {
                 UiToHost::AgentOpenTerminal { .. } => "agent_open_terminal",
                 UiToHost::AskAgentWithFiles { .. } => "ask_agent_with_files",
                 UiToHost::CompleteOnboarding { .. } => "complete_onboarding",
+                UiToHost::LoadMoreImages { .. } => "load_more_images",
             }
         }
 
@@ -2834,6 +2852,9 @@ mod tests {
                 model: "nomic".to_string(),
             },
             UiToHost::AgentWindowReady,
+            UiToHost::LoadMoreImages {
+                query: Some("img architecture".to_string()),
+            },
         ];
         for msg in &sample_ui {
             let v = serde_json::to_value(msg).unwrap();
@@ -2853,6 +2874,8 @@ mod tests {
                 results_gen: 2,
                 force_query_sync: false,
                 search_diagnostic: None,
+                has_more_images: false,
+                preserve_scroll: false,
             },
             HostToUi::SelectionUpdate { selected_index: 0 },
             HostToUi::IconsPatched { icons: vec![] },
@@ -3010,6 +3033,7 @@ mod tests {
             "agent_open_terminal",
             "ask_agent_with_files",
             "complete_onboarding",
+            "load_more_images",
             "state_update",
             "results_update",
             "inline_preview_update",
@@ -3099,5 +3123,66 @@ mod tests {
         let disabled_status: IndexStatusView =
             serde_json::from_str(r#"{"file_indexing_enabled":false}"#).unwrap();
         assert!(!disabled_status.file_indexing_enabled);
+    }
+
+    #[test]
+    fn image_pagination_protocol_omits_false_flags_and_accepts_optional_query() {
+        let bare: UiToHost = serde_json::from_str(r#"{"type":"load_more_images"}"#).unwrap();
+        assert_eq!(bare, UiToHost::LoadMoreImages { query: None });
+
+        let with_query: UiToHost =
+            serde_json::from_str(r#"{"type":"load_more_images","query":"img sunset"}"#).unwrap();
+        assert_eq!(
+            with_query,
+            UiToHost::LoadMoreImages {
+                query: Some("img sunset".to_string())
+            }
+        );
+
+        let default_results = HostToUi::ResultsUpdate {
+            query: "budget".to_string(),
+            scope_stack: vec![],
+            results: vec![],
+            selected_index: 0,
+            panel_mode: "search".to_string(),
+            show_onboarding: false,
+            clipboard_items: vec![],
+            query_gen: 1,
+            results_gen: 1,
+            force_query_sync: false,
+            search_diagnostic: None,
+            has_more_images: false,
+            preserve_scroll: false,
+        };
+        let default_json = serde_json::to_string(&default_results).unwrap();
+        assert!(!default_json.contains("has_more_images"));
+        assert!(!default_json.contains("preserve_scroll"));
+        assert_eq!(
+            serde_json::from_str::<HostToUi>(&default_json).unwrap(),
+            default_results
+        );
+
+        let expanded_results = HostToUi::ResultsUpdate {
+            query: "img sunset".to_string(),
+            scope_stack: vec![],
+            results: vec![],
+            selected_index: 42,
+            panel_mode: "search".to_string(),
+            show_onboarding: false,
+            clipboard_items: vec![],
+            query_gen: 2,
+            results_gen: 3,
+            force_query_sync: false,
+            search_diagnostic: None,
+            has_more_images: true,
+            preserve_scroll: true,
+        };
+        let expanded_val = serde_json::to_value(&expanded_results).unwrap();
+        assert_eq!(expanded_val["has_more_images"], serde_json::json!(true));
+        assert_eq!(expanded_val["preserve_scroll"], serde_json::json!(true));
+        assert_eq!(
+            serde_json::from_value::<HostToUi>(expanded_val).unwrap(),
+            expanded_results
+        );
     }
 }

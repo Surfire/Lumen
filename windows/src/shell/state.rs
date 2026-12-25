@@ -101,6 +101,10 @@ pub struct HostCore {
     pub(super) dialog_dismissed_in_show: bool,
     pub(super) cold_selection_retried_in_show: bool,
     pub(super) recent_files_pending_in_show: bool,
+    pub(super) image_search_limit: usize,
+    pub(super) image_search_loading_more: bool,
+    pub(super) has_more_images: bool,
+    pub(super) pending_preserve_scroll: std::cell::Cell<bool>,
     pub(super) search_diagnostic: Option<crate::protocol::SearchDiagnostic>,
     pub(super) diagnostics: lumen_domain::diagnostics::DiagnosticRingBuffer,
 }
@@ -323,6 +327,10 @@ impl HostCore {
             dialog_dismissed_in_show: false,
             cold_selection_retried_in_show: false,
             recent_files_pending_in_show: false,
+            image_search_limit: crate::search::INITIAL_IMAGE_SEARCH_LIMIT,
+            image_search_loading_more: false,
+            has_more_images: false,
+            pending_preserve_scroll: std::cell::Cell::new(false),
             search_diagnostic: None,
             diagnostics: lumen_domain::diagnostics::DiagnosticRingBuffer::new(),
         };
@@ -397,6 +405,37 @@ impl HostCore {
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    pub fn image_search_limit(&self) -> usize {
+        self.image_search_limit
+    }
+
+    pub fn is_image_search_loading_more(&self) -> bool {
+        self.image_search_loading_more
+    }
+
+    pub fn has_more_images(&self) -> bool {
+        self.has_more_images
+    }
+
+    pub(super) fn reset_image_search_pagination(&mut self) {
+        self.image_search_limit = crate::search::INITIAL_IMAGE_SEARCH_LIMIT;
+        self.image_search_loading_more = false;
+        self.has_more_images = false;
+        self.pending_preserve_scroll.set(false);
+    }
+
+    pub(super) fn is_active_image_search_query(&self) -> bool {
+        if self.is_clipboard_panel_mode() {
+            return false;
+        }
+        let state = QueryState {
+            query: self.query.clone(),
+            scope_stack: self.scope_stack.clone(),
+            mode: self.mode.clone(),
+        };
+        crate::search::parse_active_image_subquery(&state).is_some()
     }
 
     pub fn clipboard_tracker_handle(&self) -> Arc<Mutex<ClipboardTracker>> {
@@ -1152,6 +1191,7 @@ impl HostCore {
         self.scope_stack.clear();
         self.mode = Some("clipboard".to_string());
         self.selected_index = 0;
+        self.reset_image_search_pagination();
         self.refresh_results_with_options(false, true);
         self.pending_force_query_sync.store(true, Ordering::Release);
         (self.show_generation, vec![self.state_update_effect()])
@@ -1555,6 +1595,7 @@ impl HostCore {
     /// Lightweight hot-path message emitted on keystroke searches and Lane 2 results arrival,
     /// avoiding cloning `captured_context` (up to 16 KiB) and `pinned_snippets` twice per keystroke.
     pub fn results_update_message(&self) -> HostToUi {
+        let preserve_scroll = self.pending_preserve_scroll.replace(false);
         let (panel_mode, clipboard_items) = self.resolve_panel_mode_and_clipboard_items();
         let results = self.clone_results_with_virtual_icons();
         HostToUi::ResultsUpdate {
@@ -1569,6 +1610,8 @@ impl HostCore {
             results_gen: self.results_gen,
             force_query_sync: false,
             search_diagnostic: self.search_diagnostic.clone(),
+            has_more_images: self.has_more_images,
+            preserve_scroll,
         }
     }
 
@@ -1578,6 +1621,12 @@ impl HostCore {
 
     pub fn state_update_message(&self) -> HostToUi {
         let force_query_sync = self.pending_force_query_sync.swap(false, Ordering::AcqRel);
+        let preserve_scroll = if force_query_sync {
+            self.pending_preserve_scroll.set(false);
+            false
+        } else {
+            self.pending_preserve_scroll.replace(false)
+        };
         let wake_id = self.pending_wake_id.take();
         let (panel_mode, clipboard_items) = self.resolve_panel_mode_and_clipboard_items();
         let is_zh = self.is_zh();
@@ -1610,6 +1659,8 @@ impl HostCore {
             search_diagnostic: self.search_diagnostic.clone(),
             keybindings: self.settings.resolved_keybindings(),
             wake_id,
+            has_more_images: self.has_more_images,
+            preserve_scroll,
         }
     }
 

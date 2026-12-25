@@ -553,3 +553,151 @@ test("app.js selectFileRange selects contiguous files in both directions, skips 
   selectFileRange(0, 39);
   assert.equal(state.selectedFilePaths.length, 32);
 });
+
+test("app.js image search progressive pagination dispatches load_more_images on scroll & ArrowDown, deduplicates, and preserves scrollTop & selectedIndex", () => {
+  const { sandbox, document, postedMessages, runScript, flushRaf } = createSandbox({
+    preloadLocales: true,
+  });
+  runScript("i18n.js");
+  runScript("app.js");
+
+  const { handleHostMessage, emitQueryChanged, state, dom } = sandbox.window.__LUMEN_TEST__.app;
+
+  function makeImgRows(count) {
+    return Array.from({ length: count }, (_, i) => ({
+      id: `img:${i}`,
+      title: `sunset_${i}.jpg`,
+      subtitle: "C:\\Photos",
+      path: `C:\\Photos\\sunset_${i}.jpg`,
+      kind: "file",
+      availability: "local",
+      category_badge: "IMG",
+      icon_data_uri: null,
+      symbol: "image",
+      snippet: null,
+      has_preview: true,
+      highlight_ranges: [],
+    }));
+  }
+
+  dom.searchInput.value = "img sunset";
+  emitQueryChanged();
+  postedMessages.length = 0;
+
+  // Initial 48 image hits arrive with has_more_images: true.
+  dom.resultsPane.clientHeight = 300;
+  dom.resultsPane.scrollHeight = 48 * 44; // 2112px
+  handleHostMessage({
+    type: "results_update",
+    query: "img sunset",
+    scope_stack: [],
+    results: makeImgRows(48),
+    selected_index: 0,
+    panel_mode: "search",
+    query_gen: 1,
+    results_gen: 1,
+    has_more_images: true,
+  });
+  assert.equal(state.hasMoreImages, true);
+  assert.equal(state.loadingMoreImages, false);
+  assert.equal(dom.resultsPane.scrollTop, 0);
+
+  // 1. Scroll above bottom threshold (scrollHeight - 44 * 4 = 1936; 1500 + 300 = 1800 < 1936) does not trigger.
+  dom.resultsPane.scrollTop = 1500;
+  dom.resultsPane.dispatchEvent({ type: "scroll" });
+  flushRaf();
+  assert.equal(
+    postedMessages.filter((m) => m.type === "load_more_images").length,
+    0,
+    "scrolling above threshold must not request more images"
+  );
+
+  // 2. Scroll within 4 rows of bottom (1660 + 300 = 1960 >= 1936) dispatches load_more_images once and deduplicates.
+  dom.resultsPane.scrollTop = 1660;
+  dom.resultsPane.dispatchEvent({ type: "scroll" });
+  dom.resultsPane.scrollTop = 1720;
+  dom.resultsPane.dispatchEvent({ type: "scroll" });
+  flushRaf();
+
+  const scrollLoadMsgs = postedMessages.filter((m) => m.type === "load_more_images");
+  assert.equal(scrollLoadMsgs.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(scrollLoadMsgs[0])), {
+    type: "load_more_images",
+    query: "img sunset",
+  });
+  assert.equal(state.loadingMoreImages, true);
+
+  // 3. Expanded 96-row page with preserve_scroll: true keeps scrollTop (1720) intact and resets loadingMoreImages.
+  dom.resultsPane.scrollHeight = 96 * 44; // 4224px
+  handleHostMessage({
+    type: "results_update",
+    query: "img sunset",
+    scope_stack: [],
+    results: makeImgRows(96),
+    selected_index: 0,
+    panel_mode: "search",
+    query_gen: 1,
+    results_gen: 2,
+    has_more_images: true,
+    preserve_scroll: true,
+  });
+  assert.equal(dom.resultsPane.scrollTop, 1720, "preserve_scroll must not snap scrollTop back to 0");
+  assert.equal(state.selectedIndex, 0);
+  assert.equal(state.hasMoreImages, true);
+  assert.equal(state.loadingMoreImages, false);
+
+  // 4. Keyboard ArrowDown into the last 6 rows (index >= 96 - 6 = 90) dispatches load_more_images once (deduped).
+  postedMessages.length = 0;
+  state.selectedIndex = 88;
+  state.navigatedSelection = true;
+  state.selectedRowId = "img:88";
+
+  // Move 88 -> 89 (< 90): not yet in last 6 rows.
+  document.documentElement.dispatchEvent({ type: "keydown", key: "ArrowDown" });
+  assert.equal(state.selectedIndex, 89);
+  assert.equal(postedMessages.filter((m) => m.type === "load_more_images").length, 0);
+
+  // Move 89 -> 90 (== 96 - 6): triggers load_more_images; 90 -> 91 is deduplicated while loading.
+  document.documentElement.dispatchEvent({ type: "keydown", key: "ArrowDown" });
+  document.documentElement.dispatchEvent({ type: "keydown", key: "ArrowDown" });
+  assert.equal(state.selectedIndex, 91);
+  const keyLoadMsgs = postedMessages.filter((m) => m.type === "load_more_images");
+  assert.equal(keyLoadMsgs.length, 1);
+  assert.equal(keyLoadMsgs[0].query, "img sunset");
+
+  // Expanded 160-row page with preserve_scroll: true keeps selectedIndex = 91 and scrollTop intact!
+  const scrollBefore160 = dom.resultsPane.scrollTop;
+  dom.resultsPane.scrollHeight = 160 * 44;
+  handleHostMessage({
+    type: "results_update",
+    query: "img sunset",
+    scope_stack: [],
+    results: makeImgRows(160),
+    selected_index: 91,
+    panel_mode: "search",
+    query_gen: 1,
+    results_gen: 3,
+    has_more_images: false,
+    preserve_scroll: true,
+  });
+  assert.equal(state.selectedIndex, 91);
+  assert.equal(dom.resultsPane.scrollTop, scrollBefore160);
+  assert.equal(state.hasMoreImages, false);
+  assert.equal(state.loadingMoreImages, false);
+
+  // 5. has_more_images: false stops any further load_more_images on bottom scroll or ArrowDown.
+  postedMessages.length = 0;
+  dom.resultsPane.scrollTop = 160 * 44 - 300;
+  dom.resultsPane.dispatchEvent({ type: "scroll" });
+  state.selectedIndex = 156;
+  document.documentElement.dispatchEvent({ type: "keydown", key: "ArrowDown" });
+  assert.equal(postedMessages.filter((m) => m.type === "load_more_images").length, 0);
+
+  // 6. Query change clears hasMoreImages and loadingMoreImages immediately.
+  state.hasMoreImages = true;
+  state.loadingMoreImages = true;
+  dom.searchInput.value = "img forest";
+  emitQueryChanged();
+  assert.equal(state.hasMoreImages, false);
+  assert.equal(state.loadingMoreImages, false);
+});

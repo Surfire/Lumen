@@ -416,6 +416,7 @@ impl HostCore {
             Ok(ActionOutcome::FillQuery(prefix)) => {
                 self.query = prefix;
                 self.selected_index = 0;
+                self.reset_image_search_pagination();
                 self.overlay = OverlayState::None;
                 self.context_items.clear();
                 self.context_menu_dialog = None;
@@ -798,6 +799,9 @@ impl HostCore {
         fast_lane_only: bool,
         preloaded_recent: Option<&[lumen::Hit]>,
     ) {
+        if !self.is_active_image_search_query() {
+            self.reset_image_search_pagination();
+        }
         let state = QueryState {
             query: self.query.clone(),
             scope_stack: self.scope_stack.clone(),
@@ -825,9 +829,21 @@ impl HostCore {
                 include_semantic: false,
                 frecency: Some(&self.frecency),
                 now_ms: current_unix_ms(),
+                image_limit: self.image_search_limit,
             },
         );
         self.search_diagnostic = diagnostic;
+        if self.is_active_image_search_query() {
+            if fast_lane_only {
+                self.has_more_images = false;
+            } else {
+                let image_file_hits = rows.iter().filter(|r| r.kind == ResultKind::File).count();
+                self.has_more_images =
+                    crate::search::has_more_image_results(image_file_hits, self.image_search_limit);
+            }
+        } else {
+            self.has_more_images = false;
+        }
 
         self.recent_files_pending_in_show = false;
         if self.settings.show_recent_files
@@ -1640,6 +1656,7 @@ impl HostCore {
         self.scope_stack.clear();
         self.mode = None;
         self.selected_index = 0;
+        self.reset_image_search_pagination();
         self.results.clear();
         self.bump_results_gen();
         self.pending_force_query_sync.store(true, Ordering::Release);

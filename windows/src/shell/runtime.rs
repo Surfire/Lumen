@@ -333,6 +333,8 @@ pub(super) struct AsyncSearchJob {
     pub(super) locale: String,
     pub(super) frecency: Arc<FrecencyStore>,
     pub(super) now_ms: u64,
+    pub(super) image_limit: usize,
+    pub(super) preserve_scroll: bool,
 }
 
 pub(super) struct PreviewRenderJob {
@@ -3802,6 +3804,13 @@ impl ShellRuntime {
                     frecency,
                     now_ms,
                 } => {
+                    let (image_limit, preserve_scroll) = {
+                        let core = self.core.borrow();
+                        (
+                            core.image_search_limit(),
+                            core.is_image_search_loading_more(),
+                        )
+                    };
                     self.schedule_async_search(AsyncSearchJob {
                         generation,
                         state,
@@ -3811,6 +3820,8 @@ impl ShellRuntime {
                         locale,
                         frecency,
                         now_ms,
+                        image_limit,
+                        preserve_scroll,
                     });
                 }
                 HostEffect::StartPreviewRender {

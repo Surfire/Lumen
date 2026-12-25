@@ -243,6 +243,8 @@
     selectedFilePaths: [],
     multiSelectAnchorIndex: -1,
     searchDiagnostic: null,
+    hasMoreImages: false,
+    loadingMoreImages: false,
   };
 
   let isComposing = false;
@@ -257,6 +259,7 @@
   let virtualWindowStart = -1;
   let virtualWindowEnd = -1;
   let virtualScrollRaf = null;
+  let preserveNextResultsScroll = false;
   let pendingHeaderDrag = null;
   let pendingRowDrag = null;
   let suppressRowClickUntil = 0;
@@ -2502,6 +2505,50 @@
     return el;
   }
 
+  function resetImagePaginationState() {
+    state.hasMoreImages = false;
+    state.loadingMoreImages = false;
+    preserveNextResultsScroll = false;
+  }
+
+  function requestLoadMoreImages() {
+    if (!state.hasMoreImages || state.loadingMoreImages || state.results.length === 0) {
+      return false;
+    }
+    state.loadingMoreImages = true;
+    postToHost({ type: "load_more_images", query: state.query });
+    return true;
+  }
+
+  function maybeLoadMoreImagesOnScroll() {
+    if (!state.hasMoreImages || state.loadingMoreImages || state.results.length === 0) {
+      return;
+    }
+    const virtualTotalHeight =
+      virtualOffsets.length === state.results.length + 1
+        ? virtualOffsets[state.results.length] || 0
+        : state.results.length * VIRTUAL_ROW_HEIGHT;
+    const scrollHeight =
+      dom.resultsPane.scrollHeight > 0 ? dom.resultsPane.scrollHeight : virtualTotalHeight;
+    const clientHeight = dom.resultsPane.clientHeight || 0;
+    const scrollTop = Math.max(0, dom.resultsPane.scrollTop || 0);
+    if (
+      scrollHeight > 0 &&
+      scrollTop + clientHeight >= scrollHeight - VIRTUAL_ROW_HEIGHT * 4
+    ) {
+      requestLoadMoreImages();
+    }
+  }
+
+  function maybeLoadMoreImagesForSelection() {
+    if (!state.hasMoreImages || state.loadingMoreImages || state.results.length === 0) {
+      return;
+    }
+    if (state.selectedIndex >= Math.max(0, state.results.length - 6)) {
+      requestLoadMoreImages();
+    }
+  }
+
   function rowPixelHeight(row) {
     if (!row) return VIRTUAL_ROW_HEIGHT;
     if (row.has_preview && row.snippet) return VIRTUAL_PREVIEW_ROW_HEIGHT;
@@ -2728,8 +2775,16 @@
     if (dom.launcherShell) dom.launcherShell.classList.remove("is-empty");
     dom.emptyState.hidden = true;
 
+    const skipScrollIntoView = preserveNextResultsScroll;
+    preserveNextResultsScroll = false;
+    const savedScrollTop = dom.resultsPane.scrollTop;
+
     rebuildVirtualMetrics(state.results);
-    scrollSelectedRowIntoView();
+    if (skipScrollIntoView) {
+      dom.resultsPane.scrollTop = savedScrollTop;
+    } else {
+      scrollSelectedRowIntoView();
+    }
     renderVirtualWindow(true);
   }
 
@@ -4597,6 +4652,7 @@
   function applyAcceptedQueryPayload(msg, forceSync) {
     const prevQuery = state.query;
     const prevScopeStack = state.scopeStack;
+    const prevSelectedIndex = state.selectedIndex;
     const q = String(msg.query || "");
     const nextScopeStack = Array.isArray(msg.scope_stack) ? msg.scope_stack : [];
     const nextResults = Array.isArray(msg.results) ? msg.results : [];
@@ -4604,6 +4660,7 @@
     const msgResultsGen = typeof msg.results_gen === "number" ? msg.results_gen : 0;
     const sameActiveQuery =
       !forceSync && q === prevQuery && scopeStackMatches(prevScopeStack, nextScopeStack);
+    const preserveScroll = msg.preserve_scroll === true && sameActiveQuery;
 
     state.query = q;
     state.scopeStack = nextScopeStack;
@@ -4618,6 +4675,12 @@
       msg.search_diagnostic && typeof msg.search_diagnostic === "object"
         ? msg.search_diagnostic
         : null;
+    if (forceSync || !sameActiveQuery || q === "") {
+      resetImagePaginationState();
+    }
+    state.hasMoreImages = Boolean(msg.has_more_images);
+    state.loadingMoreImages = false;
+    preserveNextResultsScroll = preserveScroll;
 
     if (forceSync) {
       clientQueryGen = Math.max(clientQueryGen, msgQueryGen);
@@ -4629,7 +4692,7 @@
       state.resultsGen = msgResultsGen;
     }
 
-    if (forceSync || state.query !== prevQuery) {
+    if (!preserveScroll && (forceSync || state.query !== prevQuery)) {
       dom.resultsPane.scrollTop = 0;
     }
     if (forceSync || !sameActiveQuery || state.results.length === 0) {
@@ -4647,7 +4710,21 @@
     }
 
     const hostSelectedIndex = typeof msg.selected_index === "number" ? msg.selected_index : 0;
-    if (
+    if (preserveScroll) {
+      if (state.results.length === 0) {
+        state.selectedIndex = 0;
+      } else if (state.navigatedSelection && state.selectedRowId) {
+        const relocatedIdx = state.results.findIndex(
+          (r) => r && String(r.id) === state.selectedRowId
+        );
+        state.selectedIndex =
+          relocatedIdx >= 0
+            ? relocatedIdx
+            : Math.max(0, Math.min(state.results.length - 1, prevSelectedIndex));
+      } else {
+        state.selectedIndex = Math.max(0, Math.min(state.results.length - 1, prevSelectedIndex));
+      }
+    } else if (
       sameActiveQuery &&
       state.navigatedSelection &&
       state.selectedRowId &&
@@ -4922,6 +4999,7 @@
     }
     lastSentQuery = query;
     clientQueryGen += 1;
+    resetImagePaginationState();
     renderHeaderControls();
     renderPinnedSnippets();
     renderFilterHints();
@@ -5853,6 +5931,7 @@
 
   dom.resultsPane.addEventListener("scroll", () => {
     if (isLocalQuickSwitchMode() || state.results.length === 0) return;
+    maybeLoadMoreImagesOnScroll();
     if (virtualScrollRaf !== null) return;
     virtualScrollRaf = requestAnimationFrame(() => {
       virtualScrollRaf = null;
@@ -6318,6 +6397,9 @@
         renderHeaderControls();
         renderClipboardDetailPane();
         postToHost({ type: "move_selection", delta });
+        if (isArrowDown) {
+          maybeLoadMoreImagesForSelection();
+        }
       }
       return;
     }
@@ -6371,6 +6453,7 @@
         renderClipboardDetailPane();
       }
       postToHost({ type: "move_selection", delta: 1 });
+      maybeLoadMoreImagesForSelection();
       return;
     }
     if (key === "ArrowUp") {
@@ -6406,6 +6489,9 @@
       renderHeaderControls();
       renderClipboardDetailPane();
       postToHost({ type: "move_selection", delta });
+      if (key === "PageDown") {
+        maybeLoadMoreImagesForSelection();
+      }
       return;
     }
     if (
@@ -6427,6 +6513,9 @@
       renderHeaderControls();
       renderClipboardDetailPane();
       postToHost({ type: "move_selection", delta: key === "End" ? 1000000 : -1000000 });
+      if (key === "End") {
+        maybeLoadMoreImagesForSelection();
+      }
       return;
     }
 

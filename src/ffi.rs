@@ -1,7 +1,7 @@
 //! Read-only C transport for the same search sessions and utility RPCs used by the CLI.
 use crate::{
     ContentFilter, GemmaModel, GemmaSearchSession, Hit, ImageSearchSession, LocalOpenAiConfig,
-    Mode, SearchSession, verify_cached_access,
+    MAX_IMAGE_RESULTS, Mode, SearchSession, verify_cached_access,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -243,7 +243,7 @@ fn search_checked(
 ) -> Result<Vec<Hit>> {
     let requested = limit.clamp(1, maximum);
     let fetch = if check_access {
-        requested.saturating_mul(4).min(100)
+        requested.saturating_mul(4).min(maximum.max(100))
     } else {
         requested
     };
@@ -938,7 +938,7 @@ pub unsafe extern "C" fn lumen_semantic_search_json(
                 gemma.warm_images().map(|()| Vec::new())
             }
             (OpenedSemantic::Image(img), SemanticMode::Semantic | SemanticMode::Image) => {
-                search_checked(limit, check_access, 20, |fetch| {
+                search_checked(limit, check_access, MAX_IMAGE_RESULTS, |fetch| {
                     if check_access {
                         img.session.search_candidates(&query, fetch)
                     } else {
@@ -947,7 +947,7 @@ pub unsafe extern "C" fn lumen_semantic_search_json(
                 })
             }
             (OpenedSemantic::Gemma(gemma), SemanticMode::Image) => {
-                search_checked(limit, check_access, 20, |fetch| {
+                search_checked(limit, check_access, MAX_IMAGE_RESULTS, |fetch| {
                     gemma.search_images(&query, fetch)
                 })
             }
@@ -963,7 +963,7 @@ pub unsafe extern "C" fn lumen_semantic_search_json(
                 // Only tear down the warm semantic handle when a persistent local child
                 // worker process has fatally terminated. Transient HTTP/network/SQLite/query
                 // errors preserve the warm QuantizedMatrixCache and session state.
-                if should_reset_semantic_session(&handle.config, &error) {
+                if should_reset_semantic_session(&handle.config, mode, &error) {
                     *session_guard = None;
                 }
                 Err(error)
@@ -1038,10 +1038,15 @@ pub unsafe extern "C" fn lumen_string_free(string: *mut c_char) {
     }
 }
 
-fn should_reset_semantic_session(config: &SemanticConfig, error: &anyhow::Error) -> bool {
-    // Local OpenAI sessions reconnect cleanly via LoopbackHttpPool on every request,
+fn should_reset_semantic_session(
+    config: &SemanticConfig,
+    mode: SemanticMode,
+    error: &anyhow::Error,
+) -> bool {
+    // Local OpenAI text sessions reconnect cleanly via LoopbackHttpPool on every request,
     // so transient HTTP/5xx/socket/timeout errors must preserve the warm QuantizedMatrixCache.
-    if config.openai.is_some() {
+    // Explicit image search still runs the persistent local Gemma text-tower child worker.
+    if config.openai.is_some() && !matches!(mode, SemanticMode::Image) {
         return false;
     }
     for cause in error.chain() {
@@ -3141,6 +3146,24 @@ mod tests {
         .unwrap();
         assert_eq!(seen_fetch[1], 20);
         assert_eq!(high.len(), 20);
+
+        // Explicit image search maximum (MAX_IMAGE_RESULTS = 240) must clamp to 240
+        // for both check_access = false and check_access = true without truncating at 100.
+        let img_unchecked = search_checked(9999, false, MAX_IMAGE_RESULTS, |fetch| {
+            seen_fetch.push(fetch);
+            Ok((0..fetch + 5).map(mk_hit).collect())
+        })
+        .unwrap();
+        assert_eq!(seen_fetch[2], MAX_IMAGE_RESULTS);
+        assert_eq!(img_unchecked.len(), MAX_IMAGE_RESULTS);
+
+        let img_checked = search_checked(MAX_IMAGE_RESULTS, true, MAX_IMAGE_RESULTS, |fetch| {
+            seen_fetch.push(fetch);
+            Ok(Vec::new())
+        })
+        .unwrap();
+        assert_eq!(seen_fetch[3], MAX_IMAGE_RESULTS);
+        assert!(img_checked.is_empty());
     }
 
     #[test]
@@ -3695,6 +3718,206 @@ mod tests {
             assert_eq!(state.current_phase(), Some(DoubleTapPhase::Idle));
             assert_eq!(state.has_triggered, 0);
             assert_eq!(state.last_trigger_ms, 0);
+        }
+    }
+
+    #[test]
+    fn ffi_semantic_image_mode_supports_dynamic_limit_up_to_240_and_progressive_cache() {
+        use std::sync::atomic::AtomicUsize;
+
+        let fixture = Fixture::new("ffi-image-dyn-limit");
+        let images = fixture.0.join("images");
+        fs::create_dir_all(&images).unwrap();
+
+        let dims = crate::gemma::DIMENSIONS;
+        let mut specs: Vec<(PathBuf, Vec<f32>)> = Vec::with_capacity(725);
+        for i in 0..260 {
+            let p = images.join(format!("deer-{i:03}.jpg"));
+            fs::write(&p, b"img").unwrap();
+            let c = 0.99_f32 - (i as f32) * 0.0005;
+            let mut v = vec![0.0_f32; dims];
+            v[0] = c;
+            v[2] = (1.0 - c * c).sqrt();
+            specs.push((p, v));
+        }
+        for j in 0..65 {
+            let p = images.join(format!("sunset-{j:03}.jpg"));
+            fs::write(&p, b"img").unwrap();
+            let c = 0.98_f32 - (j as f32) * 0.001;
+            let mut v = vec![0.0_f32; dims];
+            v[1] = c;
+            v[2] = (1.0 - c * c).sqrt();
+            specs.push((p, v));
+        }
+        for k in 0..400 {
+            let p = images.join(format!("noise-{k:03}.jpg"));
+            fs::write(&p, b"img").unwrap();
+            let mut v = vec![0.0_f32; dims];
+            v[3] = 1.0;
+            specs.push((p, v));
+        }
+
+        let db = fixture.0.join("index.sqlite");
+        crate::scan(
+            &db,
+            &crate::Scope {
+                roots: vec![images.clone()],
+                ..crate::Scope::default()
+            },
+        )
+        .unwrap();
+        crate::image_scope(&db, Some(&images)).unwrap();
+
+        {
+            let mut writer = rusqlite::Connection::open(&db).unwrap();
+            let tx = writer.transaction().unwrap();
+            let mut stmt = tx
+                .prepare("INSERT INTO image_embedding SELECT id,?1,?2,?3 FROM item WHERE path=?4")
+                .unwrap();
+            for (path, vec) in &specs {
+                let stamp = crate::diagnose::local_stamp(path, false).unwrap();
+                stmt.execute(rusqlite::params![
+                    crate::IMAGE_MODEL_ID,
+                    stamp,
+                    crate::vector::pack(vec),
+                    path.to_str().unwrap()
+                ])
+                .unwrap();
+            }
+            drop(stmt);
+            tx.commit().unwrap();
+        }
+
+        // Exercise both OpenedSemantic::Image and OpenedSemantic::Gemma through lumen_semantic_search_json.
+        for use_image_handle in [true, false] {
+            let encodes = Arc::new(AtomicUsize::new(0));
+            let encodes_cb = encodes.clone();
+            let make_encoder = move || {
+                let call = encodes_cb.fetch_add(1, Ordering::AcqRel) + 1;
+                let mut v = vec![0.0_f32; dims];
+                if call == 1 {
+                    v[0] = 1.0;
+                } else {
+                    v[1] = 1.0;
+                }
+                v
+            };
+
+            let opened = if use_image_handle {
+                let model = GemmaModel::installed(Some(&fixture.0)).unwrap();
+                let mut owned =
+                    OwnedImageSession::open(&db, model, fixture.0.join("unused-mmproj.gguf"))
+                        .unwrap();
+                owned
+                    .session
+                    .set_worker_for_test(crate::semantic::GemmaQuery::Fixture(Box::new(
+                        make_encoder,
+                    )));
+                OpenedSemantic::Image(Box::new(owned))
+            } else {
+                let gemma =
+                    GemmaSearchSession::open_image_fixture_for_test(&db, make_encoder).unwrap();
+                OpenedSemantic::Gemma(Box::new(gemma))
+            };
+
+            let handle = Box::into_raw(Box::new(LumenSemanticHandle {
+                config: SemanticConfig {
+                    db: db.clone(),
+                    gemma_home: Some(fixture.0.clone()),
+                    openai: None,
+                    projector: use_image_handle.then(|| fixture.0.join("unused-mmproj.gguf")),
+                },
+                session: Mutex::new(Some(opened)),
+            }));
+
+            unsafe {
+                let r48 = reply(lumen_semantic_search_json(
+                    handle,
+                    cjson(&json!({
+                        "id": 1,
+                        "query": "deer",
+                        "mode": "image",
+                        "limit": 48,
+                        "check_access": false
+                    }))
+                    .as_ptr(),
+                ));
+                let hits_48 = r48["hits"].as_array().unwrap();
+                assert_eq!(hits_48.len(), 48);
+                assert_eq!(encodes.load(Ordering::Acquire), 1);
+
+                let r96 = reply(lumen_semantic_search_json(
+                    handle,
+                    cjson(&json!({
+                        "id": 2,
+                        "query": "deer",
+                        "mode": "image",
+                        "limit": 96,
+                        "check_access": false
+                    }))
+                    .as_ptr(),
+                ));
+                let hits_96 = r96["hits"].as_array().unwrap();
+                assert_eq!(hits_96.len(), 96);
+                assert_eq!(encodes.load(Ordering::Acquire), 1);
+                assert_eq!(&hits_96[..48], &hits_48[..]);
+
+                let r240_checked = reply(lumen_semantic_search_json(
+                    handle,
+                    cjson(&json!({
+                        "id": 3,
+                        "query": "deer",
+                        "mode": "image",
+                        "limit": 240,
+                        "check_access": true
+                    }))
+                    .as_ptr(),
+                ));
+                let hits_240 = r240_checked["hits"].as_array().unwrap();
+                assert_eq!(hits_240.len(), MAX_IMAGE_RESULTS);
+                assert_eq!(encodes.load(Ordering::Acquire), 1);
+                assert_eq!(&hits_240[..96], &hits_96[..]);
+
+                let r_clamped = reply(lumen_semantic_search_json(
+                    handle,
+                    cjson(&json!({
+                        "id": 4,
+                        "query": "deer",
+                        "mode": "image",
+                        "limit": 999,
+                        "check_access": true
+                    }))
+                    .as_ptr(),
+                ));
+                assert_eq!(
+                    r_clamped["hits"].as_array().unwrap().len(),
+                    MAX_IMAGE_RESULTS
+                );
+                assert_eq!(encodes.load(Ordering::Acquire), 1);
+
+                // Relevance-driven adaptive_floor returns 65 (> 20, < 240) and filters low-similarity noise.
+                let r_sunset = reply(lumen_semantic_search_json(
+                    handle,
+                    cjson(&json!({
+                        "id": 5,
+                        "query": "sunset",
+                        "mode": "image",
+                        "limit": 240,
+                        "check_access": true
+                    }))
+                    .as_ptr(),
+                ));
+                let sunset_hits = r_sunset["hits"].as_array().unwrap();
+                assert_eq!(sunset_hits.len(), 65);
+                assert_eq!(encodes.load(Ordering::Acquire), 2);
+                assert!(
+                    sunset_hits
+                        .iter()
+                        .all(|h| { h["name"].as_str().unwrap().starts_with("sunset-") })
+                );
+
+                lumen_semantic_close(handle);
+            }
         }
     }
 }

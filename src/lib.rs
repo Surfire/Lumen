@@ -57,8 +57,8 @@ pub use gemma::{
     last_runtime_stderr_excerpt as gemma_last_runtime_stderr_excerpt,
 };
 pub use image_search::{
-    ImageCoverage, ImageSearchSession, MODEL_ID as IMAGE_MODEL_ID, coverage as image_coverage,
-    has_image_vectors, image_batch, image_scope, image_status,
+    ImageCoverage, ImageSearchSession, MAX_IMAGE_RESULTS, MODEL_ID as IMAGE_MODEL_ID,
+    coverage as image_coverage, has_image_vectors, image_batch, image_scope, image_status,
 };
 pub use index::{
     MftCandidateEntry, MftEnumOutcome, MftEnumSummary, MftVolumeProvider, MftVolumeRequest,

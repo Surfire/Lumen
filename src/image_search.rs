@@ -27,6 +27,7 @@ use std::{
 };
 
 pub const MODEL_ID: &str = "gemma2/image/imageio512-v1/q8_0/b11457/retrieval/768/l2/0531309472a6bc6f4b146c3736eee7795ec9db1903c25490d3c937490cef6dd8";
+pub const MAX_IMAGE_RESULTS: usize = 240;
 const MIN_IMAGE_VECTOR_BYTES: u64 = 32 * 1024 * 1024;
 const BALANCED_MAX_IMAGE_VECTOR_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_IMAGE_VECTOR_BYTES: u64 = 512 * 1024 * 1024;
@@ -1234,6 +1235,7 @@ pub struct ImageSearchSession<'a> {
     projector: PathBuf,
     worker: Option<GemmaQuery>,
     matrix: QuantizedMatrixCache<ImageRow>,
+    last_image_query: Option<(String, Vec<f32>)>,
 }
 
 impl<'a> ImageSearchSession<'a> {
@@ -1264,15 +1266,21 @@ impl<'a> ImageSearchSession<'a> {
             projector,
             worker: None,
             matrix: QuantizedMatrixCache::default(),
+            last_image_query: None,
         })
     }
 
     pub fn release_cached_matrices(&mut self) -> bool {
+        self.last_image_query = None;
         self.matrix.clear()
     }
 
     pub fn evict_idle(&mut self, max_idle: Duration) -> bool {
-        self.matrix.evict_if_idle(max_idle)
+        let evicted = self.matrix.evict_if_idle(max_idle);
+        if evicted {
+            self.last_image_query = None;
+        }
+        evicted
     }
 
     pub fn cached_matrix_bytes(&self) -> usize {
@@ -1283,6 +1291,12 @@ impl<'a> ImageSearchSession<'a> {
         self.worker.is_some() && self.matrix.is_loaded()
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_worker_for_test(&mut self, worker: GemmaQuery) {
+        self.worker = Some(worker);
+        self.last_image_query = None;
+    }
+
     /// Prewarm the pure text tower and preload the image vector matrix cache from
     /// private sidecar / SQLite so the first user query only encodes text and scores.
     pub fn warm(&mut self) -> Result<()> {
@@ -1290,6 +1304,7 @@ impl<'a> ImageSearchSession<'a> {
             return Ok(());
         }
         if self.worker.is_none() {
+            self.last_image_query = None;
             self.worker = Some(GemmaQuery::Worker(
                 self.model
                     .start_text_with_verified_projector(&self.projector)?,
@@ -1301,7 +1316,7 @@ impl<'a> ImageSearchSession<'a> {
     }
 
     pub fn search(&mut self, text: &str, limit: usize) -> Result<Vec<Hit>> {
-        self.search_candidates(text, limit.min(20))
+        self.search_candidates(text, limit.clamp(1, MAX_IMAGE_RESULTS))
     }
 
     #[doc(hidden)]
@@ -1311,23 +1326,44 @@ impl<'a> ImageSearchSession<'a> {
         {
             return Ok(Vec::new());
         }
-        let worker = match &mut self.worker {
-            Some(worker) => worker,
-            None => {
-                // O(1) cold-start check avoids launching an unused model.
-                // Ranking rechecks scope and availability after inference.
-                if !has_vectors(&self.conn)? {
-                    return Ok(Vec::new());
-                }
-                self.worker.insert(GemmaQuery::Worker(
-                    self.model
-                        .start_text_with_verified_projector(&self.projector)?,
-                ))
+        let prompt = image_query(text);
+        let query_slice: &[f32] = match self.last_image_query.as_ref() {
+            Some((cached_prompt, cached_vec))
+                if self.worker.is_some() && cached_prompt == prompt.as_ref() =>
+            {
+                cached_vec
+            }
+            _ => {
+                let worker = match &mut self.worker {
+                    Some(worker) => worker,
+                    None => {
+                        self.last_image_query = None;
+                        // O(1) cold-start check avoids launching an unused model.
+                        // Ranking rechecks scope and availability after inference.
+                        if !has_vectors(&self.conn)? {
+                            return Ok(Vec::new());
+                        }
+                        self.worker.insert(GemmaQuery::Worker(
+                            self.model
+                                .start_text_with_verified_projector(&self.projector)?,
+                        ))
+                    }
+                };
+                let encoded = match worker.encode(prompt.as_ref()) {
+                    Ok(vector) => vector,
+                    Err(error) => {
+                        self.last_image_query = None;
+                        return Err(error);
+                    }
+                };
+                &self
+                    .last_image_query
+                    .insert((prompt.into_owned(), encoded))
+                    .1
             }
         };
-        let query = worker.encode(&image_query(text))?;
         read_snapshot(&self.conn, |snapshot| {
-            rank_with_query_in_snapshot(snapshot, &mut self.matrix, &query, limit)
+            rank_with_query_in_snapshot(snapshot, &mut self.matrix, query_slice, limit)
         })
     }
 }
@@ -1547,7 +1583,7 @@ fn rank_images(
         // adaptive_floor + IVF coarse cluster probing / 1-bit residual screen + Int8 shortlist.
         let sample_scores = matrix.sample_scores(query, 512, |_| true);
         let floor = adaptive_floor(&sample_scores, MIN_COSINE, Z_THRESHOLD);
-        let shortlist_cap = (limit.saturating_mul(16)).clamp(64, 256).min(matrix.len());
+        let shortlist_cap = (limit.saturating_mul(4)).clamp(128, 512).min(matrix.len());
         let mut candidates: Vec<(usize, f32)> = matrix
             .shortlist(query, shortlist_cap)
             .into_iter()
@@ -1577,7 +1613,7 @@ fn rank_images(
         let stage1_floor = adaptive_floor(&scores, MIN_COSINE, Z_THRESHOLD);
 
         // Stage 2: Exact f16/f32 dot-product rescore for top shortlist candidates.
-        let shortlist_cap = (limit.saturating_mul(16)).clamp(64, 256).min(scores.len());
+        let shortlist_cap = (limit.saturating_mul(4)).clamp(128, 512).min(scores.len());
         let mut shortlist: Vec<(usize, f32)> = scores
             .iter()
             .enumerate()
@@ -1587,7 +1623,9 @@ fn rank_images(
             .map(|(idx, &s)| (idx, s))
             .collect();
         if shortlist.len() > shortlist_cap {
-            shortlist.select_nth_unstable_by(shortlist_cap - 1, |a, b| b.1.total_cmp(&a.1));
+            shortlist.select_nth_unstable_by(shortlist_cap - 1, |a, b| {
+                b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+            });
             shortlist.truncate(shortlist_cap);
         }
         if !shortlist.is_empty() {
@@ -1842,7 +1880,7 @@ mod tests {
             ImageSearchSession::open(&database, &model, "unused-projector".into()).unwrap();
         let text = "image fixture";
         let assert_visible = |session: &mut ImageSearchSession<'_>| {
-            session.worker = Some(GemmaQuery::Fixture(Box::new(query_vector)));
+            session.set_worker_for_test(GemmaQuery::Fixture(Box::new(query_vector)));
             let hits = session.search(text, 20).unwrap();
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0].path, path.to_str().unwrap());
@@ -1866,7 +1904,7 @@ mod tests {
         ] {
             assert_visible(&mut session);
             let database = database.clone();
-            session.worker = Some(GemmaQuery::Fixture(Box::new(move || {
+            session.set_worker_for_test(GemmaQuery::Fixture(Box::new(move || {
                 // Commit from a separate connection while search is encoding,
                 // before its ranking snapshot can be pinned.
                 Connection::open(&database)
@@ -3643,7 +3681,7 @@ mod tests {
         assert_eq!(session.matrix.full_load_count(), 1);
 
         // Subsequent search hits the prewarmed in-memory matrix with 0 additional reloads.
-        session.worker = Some(GemmaQuery::Fixture(Box::new(query_vector)));
+        session.set_worker_for_test(GemmaQuery::Fixture(Box::new(query_vector)));
         let hits = session.search("鹿", 5).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].name, "deer.jpg");
@@ -3651,6 +3689,175 @@ mod tests {
 
         image_scope(&db, None).unwrap();
         assert!(!has_image_vectors(&db).unwrap());
+
+        drop(session);
+        drop(writer);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn image_search_dynamic_limit_progressive_cache_and_eviction() {
+        use std::sync::Arc;
+
+        let root = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-image-dyn-limit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let images = root.join("images");
+        fs::create_dir_all(&images).unwrap();
+
+        // 260 deer matches (along e_0), 65 sunset matches (along e_1), 400 noise images (along e_3).
+        // Total = 725 images (> 512 so shortlist_cap scaling 192 -> 384 -> 512 is exercised).
+        let mut specs: Vec<(PathBuf, Vec<f32>)> = Vec::with_capacity(725);
+        for i in 0..260 {
+            let path = images.join(format!("deer-{i:03}.jpg"));
+            fs::write(&path, b"img").unwrap();
+            let c = 0.99_f32 - (i as f32) * 0.0005;
+            let mut v = vec![0.0_f32; DIMENSIONS];
+            v[0] = c;
+            v[2] = (1.0 - c * c).sqrt();
+            specs.push((path, v));
+        }
+        for j in 0..65 {
+            let path = images.join(format!("sunset-{j:03}.jpg"));
+            fs::write(&path, b"img").unwrap();
+            let c = 0.98_f32 - (j as f32) * 0.001;
+            let mut v = vec![0.0_f32; DIMENSIONS];
+            v[1] = c;
+            v[2] = (1.0 - c * c).sqrt();
+            specs.push((path, v));
+        }
+        for k in 0..400 {
+            let path = images.join(format!("noise-{k:03}.jpg"));
+            fs::write(&path, b"img").unwrap();
+            let mut v = vec![0.0_f32; DIMENSIONS];
+            v[3] = 1.0;
+            specs.push((path, v));
+        }
+
+        let db = root.join("index.db");
+        crate::scan(
+            &db,
+            &Scope {
+                roots: vec![images.clone()],
+                ..Scope::default()
+            },
+        )
+        .unwrap();
+        image_scope(&db, Some(&images)).unwrap();
+
+        let mut writer = Connection::open(&db).unwrap();
+        {
+            let tx = writer.transaction().unwrap();
+            let mut stmt = tx
+                .prepare("INSERT INTO image_embedding SELECT id,?1,?2,?3 FROM item WHERE path=?4")
+                .unwrap();
+            for (path, vec) in &specs {
+                let stamp = local_stamp(path, false).unwrap();
+                stmt.execute(params![MODEL_ID, stamp, pack(vec), path.to_str().unwrap()])
+                    .unwrap();
+            }
+            drop(stmt);
+            tx.commit().unwrap();
+        }
+
+        let model = GemmaModel::installed(Some(&root)).unwrap();
+        let mut session = ImageSearchSession::open(&db, &model, "unused-projector".into()).unwrap();
+
+        // Scripted query vectors per encode call:
+        // call 1 ("deer") -> e_0
+        // call 2 ("鹿" -> "鹿的照片") -> e_0
+        // call 3+ ("sunset") -> e_1
+        let encode_calls = Arc::new(AtomicUsize::new(0));
+        let encode_calls_cb = encode_calls.clone();
+        session.set_worker_for_test(GemmaQuery::Fixture(Box::new(move || {
+            let call = encode_calls_cb.fetch_add(1, Ordering::AcqRel) + 1;
+            let mut v = vec![0.0_f32; DIMENSIONS];
+            if call <= 2 {
+                v[0] = 1.0;
+            } else {
+                v[1] = 1.0;
+            }
+            v
+        })));
+
+        // Progressive expansion 48 -> 96 -> 160 -> 240 -> 999 encodes "deer" ONLY ONCE,
+        // and each page is an exact deterministic prefix of the wider page.
+        let hits_48 = session.search("deer", 48).unwrap();
+        assert_eq!(hits_48.len(), 48);
+        assert_eq!(encode_calls.load(Ordering::Acquire), 1);
+        assert!(hits_48.iter().all(|h| h.name.starts_with("deer-")));
+
+        let hits_96 = session.search("deer", 96).unwrap();
+        assert_eq!(hits_96.len(), 96);
+        assert_eq!(encode_calls.load(Ordering::Acquire), 1);
+        assert_eq!(
+            hits_48.iter().map(|h| &h.path).collect::<Vec<_>>(),
+            hits_96[..48].iter().map(|h| &h.path).collect::<Vec<_>>()
+        );
+
+        let hits_160 = session.search("  deer  ", 160).unwrap();
+        assert_eq!(hits_160.len(), 160);
+        assert_eq!(encode_calls.load(Ordering::Acquire), 1);
+        assert_eq!(
+            hits_96.iter().map(|h| &h.path).collect::<Vec<_>>(),
+            hits_160[..96].iter().map(|h| &h.path).collect::<Vec<_>>()
+        );
+
+        let hits_240 = session.search("deer", 240).unwrap();
+        assert_eq!(hits_240.len(), MAX_IMAGE_RESULTS);
+        assert_eq!(encode_calls.load(Ordering::Acquire), 1);
+        assert_eq!(
+            hits_160.iter().map(|h| &h.path).collect::<Vec<_>>(),
+            hits_240[..160].iter().map(|h| &h.path).collect::<Vec<_>>()
+        );
+
+        // Requests above MAX_IMAGE_RESULTS clamp cleanly to 240 without re-encoding.
+        let hits_clamped = session.search("deer", 999).unwrap();
+        assert_eq!(hits_clamped.len(), MAX_IMAGE_RESULTS);
+        assert_eq!(encode_calls.load(Ordering::Acquire), 1);
+
+        // Single-Han normalization ("鹿" -> "鹿的照片") keys the 1-entry cache on image_query(text).
+        let han_48 = session.search("鹿", 48).unwrap();
+        assert_eq!(han_48.len(), 48);
+        assert_eq!(encode_calls.load(Ordering::Acquire), 2);
+        let han_96 = session.search("鹿的照片", 96).unwrap();
+        assert_eq!(han_96.len(), 96);
+        assert_eq!(encode_calls.load(Ordering::Acquire), 2);
+
+        // Relevance-driven floor: only 65 sunset images pass adaptive_floor (> 20, < 240);
+        // all 660 orthogonal images below adaptive_floor are filtered out.
+        let sunset_hits = session.search("sunset", MAX_IMAGE_RESULTS).unwrap();
+        assert_eq!(sunset_hits.len(), 65);
+        assert_eq!(encode_calls.load(Ordering::Acquire), 3);
+        assert!(sunset_hits.iter().all(|h| h.name.starts_with("sunset-")));
+
+        // Non-evicting evict_idle preserves the 1-entry query cache.
+        assert!(!session.evict_idle(Duration::from_secs(3600)));
+        assert_eq!(session.search("sunset", 48).unwrap().len(), 48);
+        assert_eq!(encode_calls.load(Ordering::Acquire), 3);
+
+        // Evicting evict_idle clears last_image_query so the next query re-encodes.
+        assert!(session.evict_idle(Duration::ZERO));
+        assert_eq!(session.search("sunset", 48).unwrap().len(), 48);
+        assert_eq!(encode_calls.load(Ordering::Acquire), 4);
+
+        // release_cached_matrices clears last_image_query so the next query re-encodes.
+        assert!(session.release_cached_matrices());
+        assert_eq!(session.search("sunset", 48).unwrap().len(), 48);
+        assert_eq!(encode_calls.load(Ordering::Acquire), 5);
+
+        // Resetting the worker clears last_image_query as well.
+        let reset_calls = Arc::new(AtomicUsize::new(0));
+        let reset_calls_cb = reset_calls.clone();
+        session.set_worker_for_test(GemmaQuery::Fixture(Box::new(move || {
+            reset_calls_cb.fetch_add(1, Ordering::AcqRel);
+            let mut v = vec![0.0_f32; DIMENSIONS];
+            v[1] = 1.0;
+            v
+        })));
+        assert_eq!(session.search("sunset", 48).unwrap().len(), 48);
+        assert_eq!(reset_calls.load(Ordering::Acquire), 1);
 
         drop(session);
         drop(writer);

@@ -288,6 +288,18 @@ class ClosedLoopAndAutoRoiTests(unittest.TestCase):
         self.assertEqual(report["sync_offset_ms"], 400.0)
         self.assertFalse(report["roi_clipped"])
 
+        # Verify first decoded sync_offset_ms is preserved when tail PTS drifts.
+        buf_tail = bytearray([20, 20, 20] * (w * h))
+        stamp_sync_bar_rgb(buf_tail, w, h, t_ms=520, scale=1)
+        report_drift = analyze_frame_stream(
+            [(0, 100.0, w, h, bytes(buf)), (1, 12000.0, w, h, bytes(buf_tail))],
+            events_doc=events_doc,
+            tool_id="lumen",
+            ocr_fn=lambda _a, _r: [],
+            roi_auto=True,
+        )
+        self.assertEqual(report_drift["sync_offset_ms"], 400.0)
+
         win_report = analyze_win_observations(events_doc, tool_id="lumen-win", roi_auto=True)
         self.assertEqual(win_report["roi_norm"], [0.15, 0.12, 0.70, 0.50])
         self.assertEqual(win_report["state_desync_count"], 1)
@@ -304,8 +316,12 @@ class ClosedLoopAndAutoRoiTests(unittest.TestCase):
             "state_desync",
             "detected_roi_norm",
             "roi_clipped",
+            "CGEventSource(stateID: .privateState)",
+            "up.flags = []",
+            "down.flags = []",
         ):
             self.assertIn(token, swift_text)
+        self.assertNotIn("CGEventSource(stateID: .hidSystemState)", swift_text)
 
         cs_text = CS_HELPER.read_text(encoding="utf-8")
         for token in (

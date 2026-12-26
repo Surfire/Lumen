@@ -71,9 +71,9 @@
 
 ---
 
-## 三、macOS 与 Windows 双端能力对照（v0.14.2）
+## 三、macOS 与 Windows 双端能力对照（v0.15.0）
 
-| 能力模块 | macOS (`v0.14.2`) | Windows (`v0.14.2`) |
+| 能力模块 | macOS (`v0.15.0`) | Windows (`v0.15.0`) |
 | :--- | :--- | :--- |
 | Rust `mmap` 冷启、O(1) 最近文件、中文 2 字 Bigram 与零阻塞唤起 | ✅ `<db>-names.soa` + 二进制 FFI + 统一词法融合 + 可中断正文检索 | ✅ `<db>-names.soa` + 统一词法融合 + `query_gen`/`expected_id` 防错位 + 单键 `Win`/`RWin` |
 | Personal Agent 2.0（`ai` 独立窗口 / 并行多会话 / 快答首次写审批 / MCP） | ✅ 原生 SwiftUI 窗口 + MRU 流式 Markdown + 快答首次改文件必先审批 | ✅ 共享 WebView2 窗口 + **并行多会话隔离** + O(1) 流式 Markdown + 持久 MCP 池 |
@@ -91,7 +91,7 @@
 | 独立常用短语库（含 `{{date}}` 等变量） | ✅ 支持 | ✅ 支持 |
 | 私密剪贴板历史（`cb`，默认关闭，v0.13.0 增强） | ✅ 独立热键无前缀 + 多选/序号 + 行内编辑合并 + RTFD/HTML 混贴 + `⌘↵` 返回 + 确认删除与清理 | ✅ 独立热键无前缀 + 多选/序号 + 行内编辑合并 + `CF_HTML` 混贴 + `Ctrl+↵` 返回 + 确认删除与清理 |
 | 智能分屏 `win` 与自定义比例 | ✅ 支持 | ✅ 支持（每显示器 DPI + UIPI 安全跳过） |
-| 翻译 `tr` / 本地 Gemma 2 & `oMLX`/`Ollama` / 可选局域网 HTTP | ✅ Metal GPU + 温控节流 + opt-in LAN HTTP (`#93`) | ✅ Vulkan GPU / CPU AVX2 + opt-in LAN HTTP (`#93`) |
+| 翻译 `tr` / 本地 Gemma 2 & `oMLX`/`Ollama` / 可选私网与 Tailscale HTTP | ✅ Metal GPU + 独立搜图通道（`48→240` 动态扩容）+ opt-in 局域网/Tailscale HTTP | ✅ Vulkan GPU / CPU AVX2 + 独立搜图通道（`48→240` 动态扩容）+ opt-in 局域网/Tailscale HTTP |
 | 本地离线图像 OCR | ✅ Apple Vision OCR（常驻 `--batch` 池） | ✅ WinRT `Windows.Media.Ocr` |
 | 多浏览器书签检索 | Chrome / Canary / Edge / Brave / Arc / Vivaldi / Dia / **Safari** | Chrome / Canary / Edge / Brave / Arc / Vivaldi / **Firefox** |
 | 本地可执行脚本（`@lumen.*`） | ✅ 任意可执行脚本 | ✅ `.ps1` / `.cmd` / `.bat` |

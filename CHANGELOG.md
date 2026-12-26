@@ -1,5 +1,23 @@
 # 更新记录
 
+## 0.15.0（build 94）
+
+> 正式版：本地 AI 搜图毫秒级响应与动态滚底扩容（`48 → 240`）、文本/图片语义通道彻底解耦与峰值内存直降 69%、opt-in Tailscale 家用模型支持、双端空搜索结果界面修复、Windows Agent 交互补齐、Arke 与混合 HiDPI/QuickLook 增强、NTFS MFT 并发对账加固、Linux 共享核心 Phase 0 与 SLSA 构建来源证明。
+
+- **本地 AI 搜图毫秒级响应、动态扩容与双通道解耦（#141、#149、#151、#152，macOS / Windows / 核心层）**：
+  - **纯文本塔收口与内存直降 555 MB**：实证 EmbeddingGemma 2 纯文本塔（310 MB）与带 `--mmproj`（865 MB）编码查询向量逐比特一致（余弦相似度 `1.0000000`）。macOS 显式 `img <关键词>` 收口至共享 `semanticLane`（120–300s 保活），不再额外拉起 865 MB 视觉进程；移除关闭面板/切换搜索时对搜图会话的误杀，新增输入 `img ` / `图 ` 异步预热与 O(1) `has_vectors()` 检查，单汉字搜图自动补充视觉上下文并支持增量断点续建。
+  - **去硬编码动态滚底扩容（`48 → 96 → 160 → 240`）**：移除 macOS `5` 条与 Windows/Rust `20` 条硬截断，改为按语义相关性阈值驱动的动态滚底/键盘接近底部自动续载，并缓存最近查询向量实现 0 ms 零重编码扩容；普通混合搜索仍保持 2–3 条防刷屏。
+  - **文本/图片语义通道彻底解耦与 64 KB 流式侧车**：`GemmaSearchSession` 拆分为三把非嵌套细锁，macOS 拆分为独立 `textQueue`/`imageQueue`，消除 709 MB 文本向量侧车重建对搜图的队头阻塞（真实 27.8 GB 索引库并发实测 `img 骑车` 仅 `69.6 ms` 返 48 条）；侧车读写改为 64 KB 流式缓冲，峰值 RSS 由 `3,495 MB` 降至 `1,078 MB`（-69%）；`rank_images` 跳过云端占位图并在不足 `limit` 时自动拓宽粗排候选池。
+- **Tailscale 家用自建 AI 模型接入支持（#157、#159，macOS / Windows / 核心层）**：
+  - 保持默认 `LoopbackOnly` 零放松，在显式勾选「允许私有局域网 HTTP」后放行 RFC 6598 CGNAT（`100.64.0.0/10`、`::ffff:100.64.0.0/106`）、Tailscale IPv6 ULA（`fd7a:115c:a1e0::/48`）及 `*.ts.net` MagicDNS（强制 DNS 解析 IP 落在 Tailscale 网段内防重绑定，继续严格拦截公网与 `169.254.169.254`）；同步补齐 macOS ATS `ts.net` 定向例外、Windows WinHTTP 自动直连绕过系统代理与 8 语设置说明。
+- **双端空搜索结果界面防挤扁与 Windows 网页搜索回退修复（#158、#159，macOS / Windows）**：
+  - **Windows**：将 `.empty-state` 重构为左右横排（左侧 `.empty-state-copy` + 右侧不挤压 `.empty-state-action` 按钮），将 `PanelGeometry::EMPTY_HEIGHT` 提升至 `72px`（含诊断按钮时 `76px`）；当索引库已有数据时不再因常规受保护 NTFS 目录触发 `ScopeRestricted` 压掉零结果网页搜索回退行。
+  - **macOS**：将 `PanelGeometry.emptyResultsHeight` 由 `56pt` 提升至 `72pt` 并优化内边距与两行折行；修正 `!canSearch` 时面板主体塌缩与底栏拥挤，无选中项时隐藏无效 `↵ 打开` 提示。
+- **Windows Agent 交互补齐、Arke 适配、混合 HiDPI 与 QuickLook 加固（#133、#143、#149，Windows）**：
+  - Agent 支持原生拖拽附件、`@` 异步检索已索引文件、会话重命名、回到底部、中文 IME 保护、独立草稿与 8 语本地化；支持 Arke 在运行时作为显示/弹窗快速切换目标并无感回退原生资源管理器；改进多屏混合 DPI 定位与 QuickLook 跨标签页防旧预览。
+- **NTFS MFT 并发对账、Linux 共享核心 Phase 0、插件协议原型与供应链加固（#122、#125、#126、#142、#144–#146、#149、#154、#156）**：
+  - 修复 NTFS 首建硬链接与 USN 交接漏项并恢复多线程目录对账与有界启动重试；新增 Linux `x86_64` 共享核心与 CLI CI、插件命令协议 RFC（`docs/plan/PLUGIN_PROTOCOL.md`）与单次 MCP 示例；升级黑盒基准评测工具链 v2；工作流收紧最小权限，发布产物附带 GitHub SLSA Provenance v1 构建来源证明。
+
 ## 0.15.0-rc.3（build 93）
 
 > Pre-release 候选版本：彻底消除大文档向量库（709 MB 文本侧车）加载/重建对 AI 搜图的队头阻塞与峰值内存暴涨，并修复云端占位图挤占搜图粗排候选导致提前截断的问题。

@@ -71,9 +71,9 @@ Bookmark this page as a compact daily cheat sheet for both **macOS** and **Windo
 
 ---
 
-## 3. macOS vs. Windows Feature Parity (v0.14.2)
+## 3. macOS vs. Windows Feature Parity (v0.15.0)
 
-| Feature | macOS (`v0.14.2`) | Windows (`v0.14.2`) |
+| Feature | macOS (`v0.15.0`) | Windows (`v0.15.0`) |
 | :--- | :--- | :--- |
 | Rust `mmap` cold start, O(1) recent files, 2-char CJK bigram & non-blocking wake | ✅ `<db>-names.soa` + binary FFI + unified fusion + interruptible text search | ✅ `<db>-names.soa` + unified fusion + `query_gen`/`expected_id` safety + standalone `Win`/`RWin` |
 | Personal Agent 2.0 (`ai` window, parallel sessions, approvals, MCP) | ✅ Native SwiftUI + MRU streaming Markdown + approval-first Quick Ask writes | ✅ Shared WebView2 + **parallel multi-session runs** + O(1) streaming Markdown + MCP pool |
@@ -91,7 +91,7 @@ Bookmark this page as a compact daily cheat sheet for both **macOS** and **Windo
 | Dedicated Permanent Snippets (`{{date}}`, `{{clipboard}}`) | ✅ Supported | ✅ Supported |
 | Private Clipboard History (`cb`, off by default, v0.13.0 enhanced) | ✅ Direct hotkey + multi-select + inline edit/merge + RTFD/HTML paste + `⌘↵` return + confirm/cleanup | ✅ Direct hotkey + multi-select + inline edit/merge + `CF_HTML` paste + `Ctrl+↵` return + confirm/cleanup |
 | Adaptive Window Tiling `win` & custom ratios | ✅ Supported | ✅ Supported (per-monitor DPI + UIPI-safe skip) |
-| `tr` / Gemma 2 & `oMLX`/`Ollama` / opt-in LAN HTTP | ✅ Metal GPU + thermal pacing + opt-in LAN HTTP (`#93`) | ✅ Vulkan GPU / CPU AVX2 + opt-in LAN HTTP (`#93`) |
+| `tr` / Gemma 2 & `oMLX`/`Ollama` / opt-in LAN & Tailscale HTTP | ✅ Metal GPU + decoupled `48→240` image search + opt-in LAN/Tailscale HTTP | ✅ Vulkan GPU / CPU AVX2 + decoupled `48→240` image search + opt-in LAN/Tailscale HTTP |
 | Local Offline Image OCR | ✅ Apple Vision OCR (persistent `--batch` pool) | ✅ WinRT `Windows.Media.Ocr` |
 | Multi-Browser Bookmarks | Chrome / Canary / Edge / Brave / Arc / Vivaldi / Dia / **Safari** | Chrome / Canary / Edge / Brave / Arc / Vivaldi / **Firefox** |
 | Local Executable Scripts (`@lumen.*`) | ✅ Any executable script | ✅ `.ps1` / `.cmd` / `.bat` |

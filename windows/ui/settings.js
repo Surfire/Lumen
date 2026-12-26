@@ -283,6 +283,8 @@
     localOpenAiSaveBtn: document.getElementById("local-openai-save-btn"),
     localOpenAiTestBtn: document.getElementById("local-openai-test-btn"),
     aiDefaultTargetLang: document.getElementById("ai-default-target-lang"),
+    aiDiscoverMiraBtn: document.getElementById("ai-discover-mira-btn"),
+    aiDiscoverMiraStatus: document.getElementById("ai-discover-mira-status"),
     aiNewProviderBtn: document.getElementById("ai-new-provider-btn"),
     aiProvidersList: document.getElementById("ai-providers-list"),
     aiFormHeading: document.getElementById("ai-form-heading"),
@@ -303,6 +305,23 @@
     aiTestBtn: document.getElementById("ai-test-btn"),
     aiCancelEditBtn: document.getElementById("ai-cancel-edit-btn"),
     aiSaveBtn: document.getElementById("ai-save-btn"),
+    aiWebToolsDisclosure: document.getElementById("ai-web-tools-disclosure"),
+    aiWebToolsTitle: document.getElementById("ai-web-tools-title"),
+    aiWebToolsDesc: document.getElementById("ai-web-tools-desc"),
+    aiWebToolsEnableLabel: document.getElementById("ai-web-tools-enable-label"),
+    aiWebToolsEnableToggle: document.getElementById("ai-web-tools-enable-toggle"),
+    aiWebSearchForm: document.getElementById("ai-web-search-form"),
+    aiWebSearchProviderLabel: document.getElementById("ai-web-search-provider-label"),
+    aiWebSearchProviderSelect: document.getElementById("ai-web-search-provider-select"),
+    aiWebSearchApikeyLabel: document.getElementById("ai-web-search-apikey-label"),
+    aiWebSearchApikeyInput: document.getElementById("ai-web-search-apikey-input"),
+    aiWebSearchKeyBadge: document.getElementById("ai-web-search-key-badge"),
+    aiWebSearchBaseurlLabel: document.getElementById("ai-web-search-baseurl-label"),
+    aiWebSearchBaseurlInput: document.getElementById("ai-web-search-baseurl-input"),
+    aiWebSearchClearKeyWrap: document.getElementById("ai-web-search-clear-key-wrap"),
+    aiWebSearchClearKeyCheck: document.getElementById("ai-web-search-clear-key-check"),
+    aiWebSearchStatus: document.getElementById("ai-web-search-status"),
+    aiWebSearchSaveBtn: document.getElementById("ai-web-search-save-btn"),
     aliasForm: document.getElementById("alias-form"),
     aliasNameInput: document.getElementById("alias-name-input"),
     aliasPathInput: document.getElementById("alias-path-input"),
@@ -487,6 +506,11 @@
     },
     ai_providers: [],
     translation_target_lang: "simplified_chinese",
+    web_search_enabled: false,
+    web_search_provider: "",
+    web_search_base_url: "",
+    web_search_allow_fetch: false,
+    has_web_search_api_key: false,
     scripts_enabled: false,
     scripts_folder: null,
     scripts: [],
@@ -562,6 +586,10 @@
   let editingSnippetId = null;
   let editingQuicklinkId = null;
   let localOpenAiDisclosureTouched = false;
+  let webToolsDisclosureTouched = false;
+  let miraDiscoveryPending = false;
+  let miraPollTimer = null;
+  let pendingMiraAutoModelSave = null;
   let pendingGemmaDeleteTarget = null;
   let clipboardDebounceTimer = null;
   let toastTimer = null;
@@ -2259,6 +2287,40 @@
     return t(zhFallback, enFallback);
   }
 
+  function tKeyWithFallbackVars(key, vars, zhFallback, enFallback) {
+    if (window.LumenI18n && typeof window.LumenI18n.tKey === "function") {
+      const val = window.LumenI18n.tKey(key, vars);
+      if (val && val !== key) return val;
+    }
+    let text = t(zhFallback, enFallback);
+    if (vars && typeof vars === "object") {
+      for (const [k, v] of Object.entries(vars)) {
+        text = text.split(`{${k}}`).join(String(v));
+      }
+    }
+    return text;
+  }
+
+  function clearMiraPollTimer() {
+    if (miraPollTimer !== null) {
+      clearTimeout(miraPollTimer);
+      miraPollTimer = null;
+    }
+  }
+
+  function scheduleMiraPoll(ticksLeft) {
+    clearMiraPollTimer();
+    if (!miraDiscoveryPending || ticksLeft <= 0 || Boolean(window.__LUMEN_TEST__)) {
+      return;
+    }
+    miraPollTimer = setTimeout(() => {
+      miraPollTimer = null;
+      if (!miraDiscoveryPending) return;
+      postToHost({ type: "poll_async_results" });
+      scheduleMiraPoll(ticksLeft - 1);
+    }, 60);
+  }
+
   function renderSidebarStatusDot() {
     const idx = snapshot.index_status || { ready: true, indexing: false };
     if (!isFileIndexingEnabled() || idx.file_indexing_enabled === false) {
@@ -3484,8 +3546,94 @@
     }
   }
 
+  function renderWebToolsSection() {
+    if (dom.aiWebToolsTitle) {
+      dom.aiWebToolsTitle.textContent = tKeyWithFallback(
+        "settings.ai.web_tools_title",
+        "联网搜索与网页抓取（Agent）",
+        "Web Search & Fetch (Agent)"
+      );
+    }
+    if (dom.aiWebToolsDesc) {
+      dom.aiWebToolsDesc.textContent = tKeyWithFallback(
+        "settings.ai.web_tools_desc",
+        "默认关闭。开启后允许 AI 助手调用已配置的搜索 API 或抓取公开网页正文，并严格拦截内网与云元数据地址。",
+        "Off by default. Lets the AI Assistant query configured search APIs or fetch public web pages while strictly blocking private LAN & cloud metadata IPs."
+      );
+    }
+    if (dom.aiWebToolsEnableLabel) {
+      dom.aiWebToolsEnableLabel.textContent = tKeyWithFallback(
+        "settings.ai.web_tools_enable",
+        "启用 Agent 联网工具",
+        "Enable Agent web tools"
+      );
+    }
+    if (dom.aiWebSearchProviderLabel) {
+      dom.aiWebSearchProviderLabel.textContent = tKeyWithFallback(
+        "settings.ai.web_search_provider",
+        "搜索源",
+        "Search Provider"
+      );
+    }
+    if (dom.aiWebSearchApikeyLabel) {
+      dom.aiWebSearchApikeyLabel.textContent = tKeyWithFallback(
+        "settings.ai.web_search_api_key",
+        "搜索 API 密钥",
+        "Search API Key"
+      );
+    }
+    if (dom.aiWebSearchBaseurlLabel) {
+      dom.aiWebSearchBaseurlLabel.textContent = tKeyWithFallback(
+        "settings.ai.web_search_base_url",
+        "搜索服务地址（SearXNG / 自定义）",
+        "Search Endpoint (SearXNG / Custom)"
+      );
+    }
+    const enabled = Boolean(snapshot.web_search_enabled);
+    if (dom.aiWebToolsDisclosure && !webToolsDisclosureTouched) {
+      dom.aiWebToolsDisclosure.open = enabled;
+    }
+    if (dom.aiWebToolsEnableToggle) {
+      dom.aiWebToolsEnableToggle.checked = enabled;
+    }
+    if (dom.aiWebSearchProviderSelect) {
+      dom.aiWebSearchProviderSelect.value = snapshot.web_search_provider || "";
+    }
+    if (dom.aiWebSearchBaseurlInput) {
+      dom.aiWebSearchBaseurlInput.value = snapshot.web_search_base_url || "";
+    }
+    const hasKey = Boolean(snapshot.has_web_search_api_key);
+    if (dom.aiWebSearchKeyBadge) {
+      dom.aiWebSearchKeyBadge.className = "badge " + (hasKey ? "badge-accent" : "");
+      dom.aiWebSearchKeyBadge.textContent = hasKey
+        ? t("已存密钥", "Key Saved")
+        : t("无密钥", "No Key");
+    }
+    if (dom.aiWebSearchClearKeyWrap) {
+      dom.aiWebSearchClearKeyWrap.hidden = !hasKey;
+    }
+    if (dom.aiWebSearchClearKeyCheck) {
+      dom.aiWebSearchClearKeyCheck.checked = false;
+    }
+  }
+
   function renderAiTab() {
     renderGemmaSection();
+    renderWebToolsSection();
+    if (dom.aiDiscoverMiraBtn) {
+      dom.aiDiscoverMiraBtn.disabled = miraDiscoveryPending;
+      dom.aiDiscoverMiraBtn.textContent = miraDiscoveryPending
+        ? tKeyWithFallback(
+            "settings.ai.discover_mira_probing",
+            "正在探测本机 Mira…",
+            "Probing local Mira…"
+          )
+        : tKeyWithFallback(
+            "settings.ai.discover_mira",
+            "发现本机 Mira",
+            "Discover Local Mira"
+          );
+    }
     dom.aiDefaultTargetLang.value = normalizeTargetLang(snapshot.translation_target_lang);
 
     const providers = Array.isArray(snapshot.ai_providers) ? snapshot.ai_providers : [];
@@ -4446,6 +4594,136 @@
           `已获取 ${models.length} 个可用模型。`,
           `Discovered ${models.length} models.`
         );
+        if (pendingMiraAutoModelSave && models.length > 0) {
+          const autoTarget = pendingMiraAutoModelSave;
+          pendingMiraAutoModelSave = null;
+          if (!dom.aiModelInput.value.trim()) {
+            dom.aiModelInput.value = models[0];
+          }
+          const chosenModel = dom.aiModelInput.value.trim() || models[0];
+          postToHost({
+            type: "save_ai_provider",
+            id: autoTarget.id,
+            name: "Mira",
+            base_url: autoTarget.base_url,
+            model: chosenModel,
+            api_format: "openai_chat",
+            api_key: null,
+            clear_api_key: false,
+            set_active: true,
+          });
+        }
+        break;
+      }
+
+      case "mira_discovery_result": {
+        clearMiraPollTimer();
+        miraDiscoveryPending = false;
+        if (dom.aiDiscoverMiraBtn) {
+          dom.aiDiscoverMiraBtn.disabled = false;
+          dom.aiDiscoverMiraBtn.textContent = tKeyWithFallback(
+            "settings.ai.discover_mira",
+            "发现本机 Mira",
+            "Discover Local Mira"
+          );
+        }
+        if (!msg.ok || !msg.openai_base_url) {
+          pendingMiraAutoModelSave = null;
+          const detail = String(msg.error || t("未响应", "unreachable"));
+          const errText = tKeyWithFallbackVars(
+            "settings.ai.discover_mira_not_found",
+            { detail },
+            "未检测到运行中的 Mira（{detail}）。",
+            "No running Mira found ({detail})."
+          );
+          if (dom.aiDiscoverMiraStatus) {
+            dom.aiDiscoverMiraStatus.hidden = false;
+            dom.aiDiscoverMiraStatus.textContent = errText;
+          }
+          break;
+        }
+
+        const openaiBaseUrl = String(msg.openai_base_url).trim().replace(/\/+$/, "");
+        const providers = Array.isArray(snapshot.ai_providers) ? snapshot.ai_providers : [];
+        const existingMira = providers.find(
+          (p) =>
+            p &&
+            ((typeof p.name === "string" && p.name.trim().toLowerCase() === "mira") ||
+              (typeof p.base_url === "string" &&
+                p.base_url.trim().replace(/\/+$/, "").toLowerCase() ===
+                  openaiBaseUrl.toLowerCase()))
+        );
+        const providerId = existingMira ? existingMira.id : null;
+        const existingModel = existingMira ? existingMira.model || "" : "";
+        const hasStoredKey = Boolean(existingMira && existingMira.has_api_key);
+        const typedKey = dom.aiApikeyInput ? dom.aiApikeyInput.value.trim() : "";
+
+        postToHost({
+          type: "save_ai_provider",
+          id: providerId,
+          name: "Mira",
+          base_url: openaiBaseUrl,
+          model: existingModel,
+          api_format: "openai_chat",
+          api_key: typedKey || null,
+          clear_api_key: false,
+          set_active: true,
+        });
+
+        editingProviderId = providerId || "mira";
+        if (dom.aiNameInput) dom.aiNameInput.value = "Mira";
+        if (dom.aiBaseurlInput) dom.aiBaseurlInput.value = openaiBaseUrl;
+        if (dom.aiApiFormatSelect) dom.aiApiFormatSelect.value = "openai_chat";
+        if (dom.aiModelInput) dom.aiModelInput.value = existingModel;
+        if (dom.aiSetActiveCheck) dom.aiSetActiveCheck.checked = true;
+        if (dom.aiClearKeyWrap) dom.aiClearKeyWrap.hidden = !hasStoredKey;
+        if (dom.aiTestBtn) dom.aiTestBtn.disabled = false;
+        if (dom.aiCancelEditBtn) dom.aiCancelEditBtn.hidden = false;
+
+        const foundText = tKeyWithFallbackVars(
+          "settings.ai.discover_mira_found",
+          {
+            version: String(msg.version || "0.5.0"),
+            local: String(msg.local_models ?? 0),
+            cloud: String(msg.cloud_providers ?? 0),
+          },
+          "已发现 Mira v{version}（{local} 本地 / {cloud} 云端模型）",
+          "Found Mira v{version} ({local} local / {cloud} cloud)"
+        );
+
+        if (msg.auth_required && !hasStoredKey && !typedKey) {
+          pendingMiraAutoModelSave = null;
+          const authHint = tKeyWithFallback(
+            "settings.ai.discover_mira_auth_hint",
+            "Mira 需要 Bearer 密钥，请填写后保存并拉取模型。",
+            "Mira requires a Bearer token. Enter your key, save, and fetch models."
+          );
+          const combined = `${foundText} — ${authHint}`;
+          if (dom.aiDiscoverMiraStatus) {
+            dom.aiDiscoverMiraStatus.hidden = false;
+            dom.aiDiscoverMiraStatus.textContent = combined;
+          }
+          if (dom.aiModelsStatus) {
+            dom.aiModelsStatus.hidden = false;
+            dom.aiModelsStatus.textContent = authHint;
+          }
+          if (dom.aiApikeyInput && typeof dom.aiApikeyInput.focus === "function") {
+            dom.aiApikeyInput.focus();
+          }
+        } else {
+          if (dom.aiDiscoverMiraStatus) {
+            dom.aiDiscoverMiraStatus.hidden = false;
+            dom.aiDiscoverMiraStatus.textContent = foundText;
+          }
+          pendingMiraAutoModelSave = existingModel
+            ? null
+            : { id: providerId || "mira", base_url: openaiBaseUrl };
+          postToHost({
+            type: "fetch_ai_models",
+            base_url: openaiBaseUrl,
+            api_key: typedKey || null,
+          });
+        }
         break;
       }
 
@@ -5431,6 +5709,133 @@
     dom.aiCancelEditBtn.addEventListener("click", () => {
       loadProviderIntoForm(null);
     });
+
+    if (dom.aiDiscoverMiraBtn) {
+      dom.aiDiscoverMiraBtn.addEventListener("click", () => {
+        if (miraDiscoveryPending) return;
+        const formUrl = dom.aiBaseurlInput ? dom.aiBaseurlInput.value.trim() : "";
+        const formName = dom.aiNameInput ? dom.aiNameInput.value.trim().toLowerCase() : "";
+        const candidateUrl =
+          formUrl &&
+          /^http:\/\//i.test(formUrl) &&
+          (!formName || formName === "mira")
+            ? formUrl
+            : null;
+        if (candidateUrl) {
+          const check = validateEndpointUrlClient(candidateUrl, effectiveAllowLanHttp(), {
+            allowHttps: false,
+          });
+          if (!check.ok) {
+            if (dom.aiDiscoverMiraStatus) {
+              dom.aiDiscoverMiraStatus.hidden = false;
+              dom.aiDiscoverMiraStatus.textContent = check.error;
+            }
+            showToast(check.error, true);
+            return;
+          }
+        }
+        miraDiscoveryPending = true;
+        const probingText = tKeyWithFallback(
+          "settings.ai.discover_mira_probing",
+          "正在探测本机 Mira…",
+          "Probing local Mira…"
+        );
+        dom.aiDiscoverMiraBtn.disabled = true;
+        dom.aiDiscoverMiraBtn.textContent = probingText;
+        if (dom.aiDiscoverMiraStatus) {
+          dom.aiDiscoverMiraStatus.hidden = false;
+          dom.aiDiscoverMiraStatus.textContent = probingText;
+        }
+        postToHost({
+          type: "discover_mira",
+          base_url: candidateUrl,
+        });
+        scheduleMiraPoll(90);
+      });
+    }
+
+    if (dom.aiWebToolsDisclosure) {
+      dom.aiWebToolsDisclosure.addEventListener("toggle", () => {
+        webToolsDisclosureTouched = true;
+      });
+    }
+
+    function submitWebSearchSettings(fromToggle) {
+      const enabled = Boolean(dom.aiWebToolsEnableToggle && dom.aiWebToolsEnableToggle.checked);
+      const provider = dom.aiWebSearchProviderSelect ? dom.aiWebSearchProviderSelect.value : "";
+      const baseUrl = dom.aiWebSearchBaseurlInput ? dom.aiWebSearchBaseurlInput.value.trim() : "";
+      const apiKey = dom.aiWebSearchApikeyInput ? dom.aiWebSearchApikeyInput.value.trim() : "";
+      const clearKey = Boolean(
+        dom.aiWebSearchClearKeyCheck && dom.aiWebSearchClearKeyCheck.checked
+      );
+
+      if (enabled && provider === "searxng" && !baseUrl) {
+        const msg = t(
+          "使用 SearXNG 搜索源时请填写搜索服务地址。",
+          "Enter a Search Endpoint URL when SearXNG is selected."
+        );
+        if (dom.aiWebSearchStatus) {
+          dom.aiWebSearchStatus.hidden = false;
+          dom.aiWebSearchStatus.textContent = msg;
+        }
+        if (!fromToggle) {
+          showToast(msg, true);
+        }
+        return false;
+      }
+
+      if (baseUrl) {
+        const check = validateEndpointUrlClient(baseUrl, effectiveAllowLanHttp(), {
+          allowHttps: true,
+        });
+        if (!check.ok) {
+          if (dom.aiWebSearchStatus) {
+            dom.aiWebSearchStatus.hidden = false;
+            dom.aiWebSearchStatus.textContent = check.error;
+          }
+          showToast(check.error, true);
+          return false;
+        }
+      }
+
+      if (dom.aiWebSearchStatus) {
+        dom.aiWebSearchStatus.hidden = true;
+        dom.aiWebSearchStatus.textContent = "";
+      }
+      postToHost({
+        type: "set_web_search_config",
+        enabled,
+        provider,
+        base_url: baseUrl,
+        allow_fetch: enabled,
+        api_key: apiKey || null,
+        clear_api_key: clearKey,
+      });
+      if (dom.aiWebSearchApikeyInput) {
+        dom.aiWebSearchApikeyInput.value = "";
+      }
+      if (dom.aiWebSearchClearKeyCheck) {
+        dom.aiWebSearchClearKeyCheck.checked = false;
+      }
+      return true;
+    }
+
+    if (dom.aiWebToolsEnableToggle) {
+      dom.aiWebToolsEnableToggle.addEventListener("change", () => {
+        if (dom.aiWebToolsDisclosure && dom.aiWebToolsEnableToggle.checked) {
+          webToolsDisclosureTouched = true;
+          dom.aiWebToolsDisclosure.open = true;
+        }
+        submitWebSearchSettings(true);
+      });
+    }
+
+    if (dom.aiWebSearchForm) {
+      dom.aiWebSearchForm.addEventListener("submit", (e) => {
+        e.preventDefault();
+        submitWebSearchSettings(false);
+      });
+    }
 
     dom.aiDiscoveredSelect.addEventListener("change", () => {
       if (dom.aiDiscoveredSelect.value) {

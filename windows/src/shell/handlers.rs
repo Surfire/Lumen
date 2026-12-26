@@ -2217,6 +2217,175 @@ impl HostCore {
             .flatten()
     }
 
+    pub(super) fn handle_discover_mira(&self, base_url: Option<String>) -> Vec<HostEffect> {
+        let clean_url = base_url
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let policy = lumen_net::LocalHttpPolicy::from_allow_lan(self.settings.allow_lan_http);
+        let queue = Arc::clone(&self.pending_async_replies);
+        let _ = std::thread::Builder::new()
+            .name("lumen-win-mira-discover".to_string())
+            .spawn(move || {
+                let msg = match lumen_net::discover_mira(
+                    clean_url.as_deref(),
+                    policy,
+                    lumen_net::DEFAULT_MIRA_DISCOVERY_TIMEOUT,
+                ) {
+                    Ok(disc) => HostToUi::MiraDiscoveryResult {
+                        ok: true,
+                        version: Some(disc.version),
+                        openai_base_url: Some(disc.openai_base_url),
+                        auth_required: disc.auth_required,
+                        local_models: disc.local_models,
+                        cloud_providers: disc.cloud_providers,
+                        error: None,
+                    },
+                    Err(err) => HostToUi::MiraDiscoveryResult {
+                        ok: false,
+                        version: None,
+                        openai_base_url: None,
+                        auth_required: false,
+                        local_models: 0,
+                        cloud_providers: 0,
+                        error: Some(format!("{err:#}")),
+                    },
+                };
+                if let Ok(mut guard) = queue.lock() {
+                    guard.push(super::state::PendingAsyncUiReply::Settings(msg));
+                }
+                crate::agent_window::notify_async_reply_ready();
+            });
+        Vec::new()
+    }
+
+    pub(super) fn handle_fetch_provider_models(&self, provider_id: String) -> Vec<HostEffect> {
+        let trimmed_id = provider_id.trim();
+        let Some(provider) = self
+            .settings
+            .ai_providers
+            .iter()
+            .find(|p| p.id == trimmed_id)
+            .cloned()
+        else {
+            return vec![HostEffect::SendToAgent(HostToUi::ProviderModelsResult {
+                provider_id,
+                models: Vec::new(),
+                error: Some(
+                    self.t("未找到该 AI 服务商", "AI provider not found")
+                        .to_string(),
+                ),
+            })];
+        };
+        let api_key = self
+            .secrets
+            .get_secret(&ai_provider_secret_key(&provider.id))
+            .ok()
+            .flatten();
+        let policy = lumen_net::LocalHttpPolicy::from_allow_lan(self.settings.allow_lan_http);
+        let queue = Arc::clone(&self.pending_async_replies);
+        let pid = provider.id.clone();
+        let base_url = provider.base_url.clone();
+        let _ = std::thread::Builder::new()
+            .name("lumen-win-provider-models".to_string())
+            .spawn(move || {
+                let msg = match crate::translation::list_models_with_policy(
+                    &base_url,
+                    api_key.as_deref(),
+                    policy,
+                ) {
+                    Ok(models) => HostToUi::ProviderModelsResult {
+                        provider_id: pid,
+                        models,
+                        error: None,
+                    },
+                    Err(err) => HostToUi::ProviderModelsResult {
+                        provider_id: pid,
+                        models: Vec::new(),
+                        error: Some(err.to_string()),
+                    },
+                };
+                if let Ok(mut guard) = queue.lock() {
+                    guard.push(super::state::PendingAsyncUiReply::Agent(msg));
+                }
+                crate::agent_window::notify_async_reply_ready();
+            });
+        Vec::new()
+    }
+
+    pub(super) fn handle_set_web_search_config(
+        &mut self,
+        enabled: bool,
+        provider: String,
+        base_url: String,
+        allow_fetch: bool,
+        api_key: Option<String>,
+        clear_api_key: bool,
+    ) -> Vec<HostEffect> {
+        let normalized_provider = crate::settings::normalize_web_search_provider(&provider);
+        let trimmed_url = base_url.trim();
+        if enabled && normalized_provider == "searxng" && trimmed_url.is_empty() {
+            return vec![
+                toast_error(self.t(
+                    "使用 SearXNG 搜索源时请填写搜索服务地址",
+                    "Search endpoint URL is required when SearXNG is selected",
+                )),
+                self.settings_snapshot_effect(),
+            ];
+        }
+        if !trimmed_url.is_empty() {
+            let policy = lumen::LocalHttpPolicy::from_allow_lan(self.settings.allow_lan_http);
+            if let Err(err) = validate_endpoint_syntax_with_policy(trimmed_url, policy) {
+                return vec![
+                    toast_error(err.to_string()),
+                    self.settings_snapshot_effect(),
+                ];
+            }
+        }
+        if clear_api_key {
+            if let Err(err) = self
+                .secrets
+                .remove_secret(crate::settings::WEB_SEARCH_SECRET_KEY)
+            {
+                return vec![toast_error(if self.is_zh() {
+                    format!("清除搜索 API 密钥失败：{err}")
+                } else {
+                    format!("Failed to clear search API key: {err}")
+                })];
+            }
+        } else if let Some(key_val) = api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Err(err) = lumen_net::validate_api_key(key_val) {
+                return vec![
+                    toast_error(err.to_string()),
+                    self.settings_snapshot_effect(),
+                ];
+            }
+            if let Err(err) = self
+                .secrets
+                .set_secret(crate::settings::WEB_SEARCH_SECRET_KEY, key_val)
+            {
+                return vec![toast_error(if self.is_zh() {
+                    format!("加密保存搜索 API 密钥失败：{err}")
+                } else {
+                    format!("Failed to encrypt search API key: {err}")
+                })];
+            }
+        }
+
+        self.settings_mut().set_web_search_config(
+            enabled,
+            normalized_provider,
+            trimmed_url,
+            allow_fetch,
+        );
+        let mut effects = self.persist_settings();
+        effects.push(self.settings_snapshot_effect());
+        effects.push(toast_info(self.t(
+            "已保存 Agent 联网搜索设置",
+            "Saved Agent web search settings",
+        )));
+        effects
+    }
+
     pub(super) fn handle_run_ai_prompt(
         &mut self,
         mode: String,

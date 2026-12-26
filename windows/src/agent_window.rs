@@ -45,24 +45,29 @@ pub fn agent_url() -> String {
 #[derive(Default)]
 pub struct WinHttpAgentTransport;
 
-impl HttpTransport for WinHttpAgentTransport {
-    fn post_stream(
+impl WinHttpAgentTransport {
+    #[allow(clippy::too_many_arguments)]
+    fn send_stream_with_method(
         &self,
-        req: &HttpStreamRequest,
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+        timeout_secs: u64,
         cancel: &AtomicBool,
         on_chunk: &mut dyn FnMut(&[u8]) -> Result<bool>,
-    ) -> Result<HttpStreamOutcome> {
-        let (host, port, path) = parse_https_url(&req.url)?;
-        let timeout_ms = (req.timeout_secs.clamp(10, 300) * 1000) as i32;
+    ) -> Result<(u16, Option<String>, bool)> {
+        let (host, port, path) = parse_https_url(url)?;
+        let timeout_ms = (timeout_secs.clamp(10, 300) * 1000) as i32;
         let win_req = WinHttpRequest {
-            method: "POST",
+            method,
             host: &host,
             port,
             path: &path,
             is_https: true,
             user_agent: "Lumen-Agent/0.10",
-            headers: &req.headers,
-            body: (!req.body.is_empty()).then_some(req.body.as_slice()),
+            headers,
+            body: (!body.is_empty()).then_some(body),
             timeouts: WinHttpTimeouts {
                 resolve_ms: 5_000,
                 connect_ms: 10_000,
@@ -86,16 +91,111 @@ impl HttpTransport for WinHttpAgentTransport {
             },
             |chunk| on_chunk(chunk),
         )?;
-        if meta.cancelled {
+        Ok((meta.status, meta.content_type, meta.cancelled))
+    }
+}
+
+impl lumen_net::HttpTransport for WinHttpAgentTransport {
+    fn post_stream(
+        &self,
+        req: &lumen_net::HttpStreamRequest,
+        cancel: &AtomicBool,
+        on_chunk: &mut dyn FnMut(&[u8]) -> Result<bool>,
+    ) -> Result<lumen_net::HttpStreamOutcome> {
+        let (status, content_type, cancelled) = self.send_stream_with_method(
+            req.method.as_str(),
+            &req.url,
+            &req.headers,
+            &req.body,
+            req.timeout_secs,
+            cancel,
+            on_chunk,
+        )?;
+        if cancelled {
+            return Ok(lumen_net::HttpStreamOutcome {
+                status: 0,
+                content_type: None,
+                error_body: None,
+            });
+        }
+        Ok(lumen_net::HttpStreamOutcome {
+            status,
+            content_type,
+            error_body: None,
+        })
+    }
+}
+
+impl HttpTransport for WinHttpAgentTransport {
+    fn post_stream(
+        &self,
+        req: &HttpStreamRequest,
+        cancel: &AtomicBool,
+        on_chunk: &mut dyn FnMut(&[u8]) -> Result<bool>,
+    ) -> Result<HttpStreamOutcome> {
+        let (status, content_type, cancelled) = self.send_stream_with_method(
+            lumen_net::HttpMethod::Post.as_str(),
+            &req.url,
+            &req.headers,
+            &req.body,
+            req.timeout_secs,
+            cancel,
+            on_chunk,
+        )?;
+        if cancelled {
             return Ok(HttpStreamOutcome {
                 status: 0,
                 content_type: None,
             });
         }
         Ok(HttpStreamOutcome {
-            status: meta.status,
-            content_type: meta.content_type,
+            status,
+            content_type,
         })
+    }
+}
+
+#[cfg(windows)]
+struct HostWakeupChannel {
+    owner_hwnd: isize,
+    notify_msg: u32,
+    inbound_tx: Sender<UiToHost>,
+}
+
+#[cfg(windows)]
+static HOST_WAKEUP_CHANNEL: std::sync::OnceLock<Mutex<Option<HostWakeupChannel>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(windows)]
+fn register_host_wakeup(owner_hwnd: isize, notify_msg: u32, inbound_tx: Sender<UiToHost>) {
+    let slot = HOST_WAKEUP_CHANNEL.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(HostWakeupChannel {
+            owner_hwnd,
+            notify_msg,
+            inbound_tx,
+        });
+    }
+}
+
+/// Wakes the main Win32 UI thread to drain completed background replies queued on `HostCore`.
+pub(crate) fn notify_async_reply_ready() {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+        if let Some(slot) = HOST_WAKEUP_CHANNEL.get()
+            && let Ok(guard) = slot.lock()
+            && let Some(ch) = guard.as_ref()
+            && ch.inbound_tx.send(UiToHost::PollAsyncResults).is_ok()
+            && ch.owner_hwnd != 0
+        {
+            let hwnd = HWND(ch.owner_hwnd as *mut core::ffi::c_void);
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), ch.notify_msg, WPARAM(0), LPARAM(0));
+            }
+        }
     }
 }
 
@@ -571,6 +671,7 @@ mod windows_impl {
             inner.owner_hwnd.set(o.0 as isize);
         }
         inner.notify_msg.set(notify_msg);
+        register_host_wakeup(inner.owner_hwnd.get(), notify_msg, inbound_tx.clone());
 
         let existing_raw = inner.hwnd.get();
         if existing_raw != 0 {

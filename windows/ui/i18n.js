@@ -64,18 +64,7 @@
     return promise;
   }
 
-  async function ensureCatalog(locale) {
-    if (catalogCache.has(locale)) return catalogCache.get(locale);
-    if (!enByKey) {
-      enByKey = await loadLocaleScript("en");
-    }
-    let byKey = enByKey;
-    if (locale !== "en") {
-      const loaded = await loadLocaleScript(locale);
-      if (loaded && Object.keys(loaded).length > 0) {
-        byKey = loaded;
-      }
-    }
+  function buildCatalogEntry(locale, byKey) {
     const byEn = Object.create(null);
     if (locale !== "en" && enByKey && byKey) {
       for (const key of Object.keys(enByKey)) {
@@ -89,6 +78,41 @@
     const entry = { byKey: byKey || {}, byEn };
     catalogCache.set(locale, entry);
     return entry;
+  }
+
+  function hydrateSyncCatalog(locale) {
+    if (catalogCache.has(locale)) return true;
+    const preloaded = window.__LUMEN_LOCALES__;
+    if (!preloaded) return false;
+    if (!enByKey && preloaded.en) {
+      enByKey = preloaded.en;
+    }
+    if (locale === "en") {
+      if (!enByKey) return false;
+      buildCatalogEntry("en", enByKey);
+      return true;
+    }
+    const loc = preloaded[locale];
+    if (loc && Object.keys(loc).length > 0 && enByKey) {
+      buildCatalogEntry(locale, loc);
+      return true;
+    }
+    return false;
+  }
+
+  async function ensureCatalog(locale) {
+    if (hydrateSyncCatalog(locale)) return catalogCache.get(locale);
+    if (!enByKey) {
+      enByKey = await loadLocaleScript("en");
+    }
+    let byKey = enByKey;
+    if (locale !== "en") {
+      const loaded = await loadLocaleScript(locale);
+      if (loaded && Object.keys(loaded).length > 0) {
+        byKey = loaded;
+      }
+    }
+    return buildCatalogEntry(locale, byKey);
   }
 
   function t(zhText, enText) {
@@ -167,7 +191,7 @@
     if (document.documentElement) {
       document.documentElement.lang = resolved;
     }
-    if (catalogCache.has(resolved)) {
+    if (hydrateSyncCatalog(resolved)) {
       applyToDocument(document);
       if (typeof onReady === "function") onReady(resolved);
       return Promise.resolve(resolved);

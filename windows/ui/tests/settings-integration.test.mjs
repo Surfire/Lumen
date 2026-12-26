@@ -2101,7 +2101,7 @@ test("settings.js renders clipboard_feedback_sound and clipboard_feedback_hud (d
     "settings.clipboard_feedback_hud_label"
   );
   assert.equal(soundLabel.textContent, "复制与粘贴提示音");
-  assert.equal(hudLabel.textContent, "复制与粘贴右下角提示");
+  assert.equal(hudLabel.textContent, "右下角轻提示");
 
   // Disable sound while keeping HUD enabled.
   postedMessages.length = 0;
@@ -2132,7 +2132,7 @@ test("settings.js renders clipboard_feedback_sound and clipboard_feedback_hud (d
   assert.equal(soundToggle.checked, true);
   assert.equal(hudToggle.checked, false);
   assert.equal(soundLabel.textContent, "Copy & Paste Sound");
-  assert.equal(hudLabel.textContent, "Copy & Paste HUD");
+  assert.equal(hudLabel.textContent, "Bottom-Right Notification");
 });
 
 test("settings.js Mira one-click discovery handles failure, open discovery + auto-fetch, and auth_required key prompt", () => {

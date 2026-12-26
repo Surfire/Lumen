@@ -4856,6 +4856,9 @@ struct SwiftPropertyRunner {
         try runSuite("Issue #155 Agent Web Search & Fetch Privacy Opt-In, Secret Isolation & Host HTTPS GET/POST Bridge") {
             try testIssue155AgentWebSearchSettingsAndHttpsMethodBridge()
         }
+        try await runAsyncSuite("Issue #163 Clipboard Feedback Debounce, Privacy HUD, Settings Persistence & Duplicate-Copy Dedup") {
+            try await testIssue163ClipboardFeedbackDebounceAndDedup()
+        }
 
         print("ALL SWIFT PROPERTY SUITES PASSED: suites=\(gSuitesPassed) assertions=\(gChecksPassed)")
     }
@@ -6964,4 +6967,213 @@ private func testIssue155AgentWebSearchSettingsAndHttpsMethodBridge() throws {
     let httpPlainData = Data(#"{"method":"GET","url":"http://127.0.0.1:8080/search","headers":[],"body":"","timeout_secs":15}"#.utf8)
     try propCheck(makeHostHttpsURLRequest(from: httpPlainData) == nil,
                   "Host HTTPS bridge must continue rejecting non-https URLs")
+}
+
+@MainActor
+private func testIssue163ClipboardFeedbackDebounceAndDedup() async throws {
+    let tmpDir = try makeTempDirectory("clip-fb-163")
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let suiteName = "io.github.surfire.lumen.test.163.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    // 1. Both feedbackSoundEnabled & feedbackHUDEnabled default to true, persist independently, and never start polling when disabled.
+    let pasteboard = NSPasteboard.withUniqueName()
+    let center = NotificationCenter()
+    var simulatedBundleID: String? = "com.apple.TextEdit"
+    let manager = ClipboardManager(
+        defaults: defaults,
+        pasteboard: pasteboard,
+        directory: tmpDir,
+        automaticPolling: false,
+        sessionCenter: center,
+        isConsoleSessionActive: { true },
+        frontmostApplicationProvider: { (simulatedBundleID, "TestSource") }
+    )
+    try propCheck(manager.feedbackSoundEnabled == true && manager.feedbackHUDEnabled == true,
+                  "feedbackSoundEnabled and feedbackHUDEnabled must both default to true")
+    try propCheck(!manager.enabled && !manager.isPollingActive,
+                  "Clipboard history must remain disabled with zero polling by default")
+
+    manager.feedbackSoundEnabled = false
+    try propCheck(defaults.object(forKey: ClipboardManager.feedbackSoundEnabledKey) as? Bool == false &&
+                  manager.feedbackHUDEnabled == true,
+                  "Disabling feedbackSoundEnabled must persist false without altering feedbackHUDEnabled")
+
+    let reloaded1 = ClipboardManager(
+        defaults: defaults,
+        pasteboard: pasteboard,
+        directory: tmpDir,
+        automaticPolling: false,
+        sessionCenter: center,
+        isConsoleSessionActive: { true }
+    )
+    try propCheck(reloaded1.feedbackSoundEnabled == false && reloaded1.feedbackHUDEnabled == true,
+                  "Reloaded ClipboardManager failed to restore independent feedbackSoundEnabled=false / feedbackHUDEnabled=true")
+
+    reloaded1.feedbackSoundEnabled = true
+    reloaded1.feedbackHUDEnabled = false
+    let reloaded2 = ClipboardManager(
+        defaults: defaults,
+        pasteboard: pasteboard,
+        directory: tmpDir,
+        automaticPolling: false,
+        sessionCenter: center,
+        isConsoleSessionActive: { true }
+    )
+    try propCheck(reloaded2.feedbackSoundEnabled == true && reloaded2.feedbackHUDEnabled == false,
+                  "Reloaded ClipboardManager failed to restore independent feedbackSoundEnabled=true / feedbackHUDEnabled=false")
+
+    // With enabled == false, start() + pasteboard write + poll() must do zero capture and fire zero callbacks.
+    var disabledCallbacks = 0
+    manager.onUserCopyCaptured = { _ in disabledCallbacks += 1 }
+    manager.start()
+    try propCheck(!manager.isPollingActive, "start() must not activate polling when enabled == false")
+    pasteboard.clearContents()
+    pasteboard.setString("while-history-disabled", forType: .string)
+    try propCheck(manager.poll() == nil && disabledCallbacks == 0 && (try manager.store.items().isEmpty),
+                  "poll() must not capture or emit feedback when enabled == false")
+
+    // 2. Pure 400ms ClipboardFeedbackDebounce coalescing invariants.
+    var debouncer = ClipboardFeedbackDebounce()
+    try propCheck(debouncer.window == 0.4, "Default debounce window must be 0.4s")
+    try propCheck(debouncer.shouldEmit(action: .copied, key: "text:same", now: 100.0) == true,
+                  "Initial copy event must emit")
+    try propCheck(debouncer.shouldEmit(action: .copied, key: "text:same", now: 100.05) == false &&
+                  debouncer.shouldEmit(action: .copied, key: "text:same", now: 100.20) == false &&
+                  debouncer.shouldEmit(action: .copied, key: "text:same", now: 100.399) == false,
+                  "Identical (action, key) multi-write ticks within 400ms must coalesce")
+    try propCheck(debouncer.shouldEmit(action: .copied, key: "text:same", now: 100.45) == true,
+                  "Deliberate repeat copy >400ms after initial emission must fire")
+    try propCheck(debouncer.shouldEmit(action: .pasted, key: "text:same", now: 100.50) == true,
+                  "Different action (.pasted vs .copied) within 400ms must fire")
+    try propCheck(debouncer.shouldEmit(action: .pasted, key: "text:same", now: 100.75) == false,
+                  "Duplicate .pasted within 400ms must coalesce")
+    try propCheck(debouncer.shouldEmit(action: .pasted, key: "text:other", now: 100.80) == true,
+                  "Different key within 400ms must fire")
+
+    // 3. ClipboardFeedbackController(suppressSystemEffects: true) telemetry, privacy, and bottom-right geometry.
+    let controller = ClipboardFeedbackController(suppressSystemEffects: true)
+    try propCheck(!controller.trigger(.copied, key: "k", soundEnabled: false, hudEnabled: false, chinese: false, now: 10.0) &&
+                  controller.emittedCount == 0 && controller.lastAction == nil,
+                  "Controller must no-op when both sound and HUD are disabled")
+    try propCheck(controller.trigger(.copied, key: "top-secret-password-value", soundEnabled: true, hudEnabled: true, chinese: false, now: 10.0),
+                  "Controller must emit when sound or HUD is enabled")
+    try propCheck(controller.emittedCount == 1 &&
+                  controller.lastAction == .copied &&
+                  controller.lastStatusText == "Copied" &&
+                  !controller.hasCreatedPanel,
+                  "Suppressed controller must record telemetry without creating desktop NSPanel or leaking raw text")
+    try propCheck(!controller.trigger(.copied, key: "top-secret-password-value", soundEnabled: true, hudEnabled: true, chinese: true, now: 10.2) &&
+                  controller.emittedCount == 1,
+                  "Controller must coalesce duplicate trigger within 400ms")
+    try propCheck(controller.trigger(.pasted, key: "paste:1", soundEnabled: false, hudEnabled: true, chinese: true, now: 10.3) &&
+                  controller.emittedCount == 2 &&
+                  controller.lastAction == .pasted &&
+                  controller.lastStatusText == "已粘贴" &&
+                  !controller.hasCreatedPanel,
+                  "Controller must emit localized Chinese paste status without leaking payload")
+    try propCheck(ClipboardFeedbackAction.copied.symbolName == "checkmark.circle.fill" &&
+                  ClipboardFeedbackAction.pasted.symbolName == "doc.on.clipboard.fill",
+                  "Unexpected SF Symbols for ClipboardFeedbackAction")
+
+    let primaryVis = CGRect(x: 0, y: 40, width: 1440, height: 835)
+    let secondaryFrame = CGRect(x: 1440, y: 0, width: 1920, height: 1080)
+    let secondaryVis = CGRect(x: 1440, y: 48, width: 1920, height: 1007)
+    let pickedVis = ClipboardFeedbackController.resolvedVisibleFrame(
+        mouseLocation: CGPoint(x: 2000, y: 500),
+        screenFrames: [(CGRect(x: 0, y: 0, width: 1440, height: 900), primaryVis), (secondaryFrame, secondaryVis)],
+        fallbackVisibleFrame: primaryVis
+    )
+    try propCheck(pickedVis == secondaryVis, "HUD must target the screen containing NSEvent.mouseLocation")
+    let hudRect = ClipboardFeedbackController.bottomRightFrame(
+        for: CGSize(width: 104, height: 34),
+        in: secondaryVis
+    )
+    try propCheck(hudRect == CGRect(x: secondaryVis.maxX - 104 - 20, y: secondaryVis.minY + 20, width: 104, height: 34),
+                  "HUD bottom-right frame must inset 20pt from visibleFrame maxX and minY, got \(hudRect)")
+
+    // 4. Repeated identical copies keep items.count == 1 (zero duplicate rows) while firing onUserCopyCaptured;
+    //    concealed, sensitive, internal, remote, RDP, and ignored-app copies fire ZERO callbacks.
+    var capturedKeys: [String] = []
+    manager.onUserCopyCaptured = { key in capturedKeys.append(key) }
+    manager.setEnabled(true)
+
+    // Consecutive identical text copies -> 1 stored item, 3 capture callbacks with identical key.
+    for _ in 0..<3 {
+        pasteboard.clearContents()
+        pasteboard.setString("dedup-text-163", forType: .string)
+        _ = manager.poll()
+    }
+    try propCheck(try manager.store.items().count == 1 &&
+                  manager.items.count == 1 &&
+                  manager.items.first?.text == "dedup-text-163",
+                  "Repeated identical text copies must keep items.count == 1 (zero duplicates), got \(manager.items.count)")
+    try propCheck(capturedKeys.count == 3 && Set(capturedKeys).count == 1 &&
+                  !capturedKeys[0].contains("dedup-text-163"),
+                  "Repeated identical text copies must emit stable hashed key without raw text: \(capturedKeys)")
+
+    // Consecutive identical file URL copies -> +1 stored item total (2 items: file + text), 2 file callbacks.
+    let outsideDir = try makeTempDirectory("clip-fb-ext-163")
+    defer { try? FileManager.default.removeItem(at: outsideDir) }
+    let externalFile = outsideDir.appendingPathComponent("note.txt")
+    try Data("hello".utf8).write(to: externalFile)
+    capturedKeys.removeAll()
+    for _ in 0..<2 {
+        pasteboard.clearContents()
+        try propCheck(pasteboard.writeObjects([externalFile as NSURL]), "Failed writing fileURL to pasteboard")
+        _ = manager.poll()
+    }
+    try propCheck(try manager.store.items().count == 2 &&
+                  manager.items.count == 2 &&
+                  manager.items.first?.filePath == externalFile.path &&
+                  capturedKeys.count == 2 &&
+                  capturedKeys[0] == capturedKeys[1],
+                  "Repeated identical file copies must not create duplicate rows while firing onUserCopyCaptured")
+
+    // Consecutive identical image copies -> +1 stored item total (3 items), 2 image callbacks.
+    let validPNG = try makeValidPNG(width: 4, height: 4)
+    capturedKeys.removeAll()
+    for _ in 0..<2 {
+        pasteboard.clearContents()
+        pasteboard.setData(validPNG, forType: .png)
+        if let task = manager.poll() {
+            await task.value
+        }
+    }
+    try propCheck(try manager.store.items().count == 3 &&
+                  manager.items.count == 3 &&
+                  manager.items.first?.isImage == true &&
+                  capturedKeys.count == 2 &&
+                  capturedKeys[0] == capturedKeys[1],
+                  "Repeated identical image copies must not create duplicate rows while firing onUserCopyCaptured")
+
+    // Sensitive / concealed / transient / auto-generated / 1Password / remote / internal copies -> ZERO callbacks & ZERO items added.
+    capturedKeys.removeAll()
+    let blockedMarkers: [NSPasteboard.PasteboardType] = Array(ClipboardManager.sensitiveClipboardTypes)
+        + Array(ClipboardManager.remoteClipboardTypes)
+        + [ClipboardManager.internalType]
+    for marker in blockedMarkers {
+        let item = NSPasteboardItem()
+        item.setString("secret-\(marker.rawValue)", forType: .string)
+        item.setData(Data(), forType: marker)
+        pasteboard.clearContents()
+        try propCheck(pasteboard.writeObjects([item]), "Failed writing marker \(marker.rawValue)")
+        _ = manager.poll()
+    }
+    try propCheck(capturedKeys.isEmpty && manager.items.count == 3,
+                  "Sensitive/concealed/remote/internal pasteboard markers must fire ZERO onUserCopyCaptured callbacks, got \(capturedKeys)")
+
+    // Ignored application & RDP client copies -> ZERO callbacks & ZERO items added.
+    manager.addIgnoredBundleID("com.example.IgnoredVault")
+    for blockedBundle in ["com.example.ignoredvault", "com.microsoft.rdc.macos"] {
+        simulatedBundleID = blockedBundle
+        pasteboard.clearContents()
+        pasteboard.setString("blocked-from-\(blockedBundle)", forType: .string)
+        _ = manager.poll()
+    }
+    try propCheck(capturedKeys.isEmpty && manager.items.count == 3,
+                  "Ignored-app and RDP copies must fire ZERO onUserCopyCaptured callbacks, got \(capturedKeys)")
+
+    manager.stop()
 }

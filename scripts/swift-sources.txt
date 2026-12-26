@@ -47,6 +47,7 @@ app/AgentStore.swift
 app/AgentMarkdownView.swift
 app/AgentWindow.swift
 app/ClipboardStore.swift
+app/ClipboardFeedbackHUD.swift
 app/ClipboardManager.swift
 app/ClipboardViews.swift
 app/InlinePreview.swift

@@ -305,6 +305,312 @@ struct TranslationProvider: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
+extension LumenLocale {
+    static func tr(
+        _ key: String,
+        locale: LumenLocale? = nil,
+        args: [String: String] = [:],
+        fallbackZh: String,
+        fallbackEn: String,
+        chinese: Bool? = nil
+    ) -> String {
+        let resolved = L10n.t(key, locale: locale, args)
+        if resolved != key {
+            return resolved
+        }
+        var text: String
+        if let chinese {
+            text = L10n.pick(fallbackZh, fallbackEn, chinese: chinese)
+        } else {
+            text = L10n.pick(fallbackZh, fallbackEn, locale: locale)
+        }
+        if !args.isEmpty {
+            for (name, value) in args {
+                text = text.replacingOccurrences(of: "{\(name)}", with: value)
+            }
+        }
+        return text
+    }
+}
+
+// MARK: - Mira One-Click Auto-Discovery (#153)
+
+@objc(LumenMiraDiscoveryFFIProviding)
+protocol LumenMiraDiscoveryFFIProviding: AnyObject {
+    @objc static func discoverJSON(_ baseURL: NSString?, allowLanHttp: Bool) -> NSString?
+}
+
+struct MiraDiscoveryInfo: Codable, Equatable, Sendable {
+    let service: String
+    let version: String
+    let openai_base_url: String
+    let auth_required: Bool
+    let capabilities: [String]
+    let local_models: Int
+    let cloud_providers: Int
+    let bonjour_service: String?
+
+    init(
+        service: String = "mira",
+        version: String,
+        openai_base_url: String,
+        auth_required: Bool,
+        capabilities: [String] = [],
+        local_models: Int = 0,
+        cloud_providers: Int = 0,
+        bonjour_service: String? = nil
+    ) {
+        self.service = service
+        self.version = version
+        self.openai_base_url = openai_base_url
+        self.auth_required = auth_required
+        self.capabilities = capabilities
+        self.local_models = local_models
+        self.cloud_providers = cloud_providers
+        self.bonjour_service = bonjour_service
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case service, version, openai_base_url, auth_required, capabilities
+        case local_models, cloud_providers, bonjour_service
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.service = try c.decode(String.self, forKey: .service)
+        self.version = try c.decode(String.self, forKey: .version)
+        self.openai_base_url = try c.decode(String.self, forKey: .openai_base_url)
+        self.auth_required = try c.decode(Bool.self, forKey: .auth_required)
+        self.capabilities = (try? c.decode([String].self, forKey: .capabilities)) ?? []
+        self.local_models = (try? c.decode(Int.self, forKey: .local_models)) ?? 0
+        self.cloud_providers = (try? c.decode(Int.self, forKey: .cloud_providers)) ?? 0
+        self.bonjour_service = try? c.decodeIfPresent(String.self, forKey: .bonjour_service)
+    }
+}
+
+struct MiraDiscoveryResult: Codable, Equatable, Sendable {
+    let ok: Bool
+    let discovery: MiraDiscoveryInfo?
+    let error: String?
+
+    static func success(_ info: MiraDiscoveryInfo) -> Self {
+        Self(ok: true, discovery: info, error: nil)
+    }
+
+    static func failure(_ message: String) -> Self {
+        Self(ok: false, discovery: nil, error: message)
+    }
+
+    static func decode(jsonString: String) -> Self {
+        guard let data = jsonString.data(using: .utf8),
+              let parsed = try? JSONDecoder().decode(Self.self, from: data) else {
+            return .failure("invalid Mira discovery JSON reply")
+        }
+        if parsed.ok {
+            guard let disc = parsed.discovery,
+                  disc.service == "mira",
+                  !disc.version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return .failure("invalid Mira discovery payload")
+            }
+        }
+        return parsed
+    }
+}
+
+// MARK: - Agent Web Search & Fetch Opt-In Settings (#155)
+
+enum AgentWebSearchProvider: String, CaseIterable, Codable, Identifiable, Sendable {
+    case deepseek = "deepseek"
+    case tavily = "tavily"
+    case exa = "exa"
+    case searxng = "searxng"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .deepseek: return "DeepSeek Search"
+        case .tavily: return "Tavily"
+        case .exa: return "Exa"
+        case .searxng: return "SearXNG"
+        }
+    }
+
+    var requiresApiKey: Bool {
+        switch self {
+        case .deepseek, .tavily, .exa: return true
+        case .searxng: return false
+        }
+    }
+
+    var secretAccountID: UUID {
+        switch self {
+        case .deepseek: return UUID(uuidString: "9B4E2D10-6C81-4F3A-9D51-1A2B3C4D5E01")!
+        case .tavily:   return UUID(uuidString: "9B4E2D10-6C81-4F3A-9D51-1A2B3C4D5E02")!
+        case .exa:      return UUID(uuidString: "9B4E2D10-6C81-4F3A-9D51-1A2B3C4D5E03")!
+        case .searxng:  return UUID(uuidString: "9B4E2D10-6C81-4F3A-9D51-1A2B3C4D5E04")!
+        }
+    }
+
+    var defaultSecretScopeURL: String {
+        switch self {
+        case .deepseek: return "https://api.deepseek.com/v1"
+        case .tavily:   return "https://api.tavily.com/v1"
+        case .exa:      return "https://api.exa.ai/v1"
+        case .searxng:  return "https://searxng.local.invalid/v1"
+        }
+    }
+}
+
+struct AgentWebSearchPayload: Codable, Equatable, Sendable {
+    var enabled: Bool
+    var provider: String
+    var api_key: String?
+    var base_url: String?
+    var allow_lan_http: Bool
+    var allow_web_fetch: Bool
+}
+
+/// Non-secret persisted preferences for Agent Web Search & Fetch (`UserDefaults`).
+/// API keys are strictly stored via `TranslationSecrets` (`0600` secret store / Keychain),
+/// NEVER in `UserDefaults`.
+struct AgentWebSearchSettings: Codable, Equatable, Sendable {
+    static let defaultsKey = "agent.webSearch.settings.v1"
+
+    var enabled: Bool = false
+    var provider: String = AgentWebSearchProvider.deepseek.rawValue
+    var baseUrl: String = ""
+    var allowWebFetch: Bool = false
+
+    var resolvedProvider: AgentWebSearchProvider {
+        get { AgentWebSearchProvider(rawValue: provider.lowercased()) ?? .deepseek }
+        set { provider = newValue.rawValue }
+    }
+
+    static func load(from defaults: UserDefaults?) -> Self {
+        guard let data = defaults?.data(forKey: defaultsKey),
+              var decoded = try? JSONDecoder().decode(Self.self, from: data) else {
+            return Self()
+        }
+        decoded.provider = decoded.resolvedProvider.rawValue
+        decoded.baseUrl = decoded.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        return decoded
+    }
+
+    func save(to defaults: UserDefaults?) {
+        var normalized = self
+        normalized.provider = normalized.resolvedProvider.rawValue
+        normalized.baseUrl = normalized.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let data = try? JSONEncoder().encode(normalized) {
+            defaults?.set(data, forKey: Self.defaultsKey)
+        }
+    }
+
+    /// Validates an optional search endpoint URL without appending `/v1` (so SearXNG `<base_url>/search`
+    /// and custom HTTPS search endpoints keep their exact base path).
+    static func validateBaseURL(_ raw: String, allowLanHttp: Bool) throws -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return "" }
+        guard trimmed.utf8.count <= 1_024,
+              !TranslationClient.containsControlCharacters(trimmed),
+              var parts = URLComponents(string: trimmed),
+              let scheme = parts.scheme?.lowercased(),
+              let host = parts.host?.lowercased(), !host.isEmpty,
+              parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
+              parts.port.map({ (1...65_535).contains($0) }) ?? true else {
+            throw TranslationFailure.invalidEndpoint
+        }
+        if scheme == "https" {
+            parts.scheme = "https"
+            if !host.contains(":") { parts.host = host }
+        } else if scheme == "http" {
+            guard LocalHttpEndpointPolicy.isAllowedEndpointURL(trimmed, allowLanHttp: allowLanHttp) else {
+                throw TranslationFailure.invalidEndpoint
+            }
+            parts.scheme = "http"
+            if host == "localhost" {
+                parts.host = "127.0.0.1"
+            } else if !host.contains(":") {
+                parts.host = host
+            }
+        } else {
+            throw TranslationFailure.invalidEndpoint
+        }
+        while parts.percentEncodedPath.hasSuffix("/") {
+            parts.percentEncodedPath.removeLast()
+        }
+        guard let url = parts.url else { throw TranslationFailure.invalidEndpoint }
+        return url.absoluteString
+    }
+
+    func secretScopeEndpoint() throws -> TranslationEndpoint {
+        let prov = resolvedProvider
+        let trimmedBase = baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedBase.isEmpty {
+            let normalized = try Self.validateBaseURL(trimmedBase, allowLanHttp: true)
+            return try TranslationEndpoint(normalized, allowLanHttp: true)
+        }
+        return try TranslationEndpoint(prov.defaultSecretScopeURL, allowLanHttp: false)
+    }
+
+    func storedApiKey(in secrets: any TranslationSecrets) -> String? {
+        guard let scope = try? secretScopeEndpoint(),
+              let key = try? secrets.key(provider: resolvedProvider.secretAccountID, endpoint: scope),
+              !key.isEmpty else {
+            return nil
+        }
+        return key
+    }
+
+    func saveApiKey(_ key: String, in secrets: any TranslationSecrets) throws {
+        guard TranslationClient.isValidKey(key) else { throw TranslationFailure.invalidKey }
+        let scope = try secretScopeEndpoint()
+        try secrets.save(key, provider: resolvedProvider.secretAccountID, endpoint: scope)
+    }
+
+    func removeApiKey(in secrets: any TranslationSecrets) throws {
+        try secrets.remove(provider: resolvedProvider.secretAccountID)
+    }
+
+    func toPayload(secrets: any TranslationSecrets, allowLanHttp: Bool) -> AgentWebSearchPayload? {
+        guard enabled else { return nil }
+        let prov = resolvedProvider
+        let trimmedBase = baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let validatedBase: String? = {
+            guard !trimmedBase.isEmpty else { return nil }
+            return try? Self.validateBaseURL(trimmedBase, allowLanHttp: allowLanHttp)
+        }()
+        // If a custom base URL was configured (or required by SearXNG) and fails current local HTTP policy,
+        // avoid forwarding an unvalidated URL or mismatched secret.
+        if !trimmedBase.isEmpty && validatedBase == nil {
+            return AgentWebSearchPayload(
+                enabled: true,
+                provider: prov.rawValue,
+                api_key: nil,
+                base_url: nil,
+                allow_lan_http: allowLanHttp,
+                allow_web_fetch: allowWebFetch
+            )
+        }
+        return AgentWebSearchPayload(
+            enabled: true,
+            provider: prov.rawValue,
+            api_key: storedApiKey(in: secrets),
+            base_url: validatedBase,
+            allow_lan_http: allowLanHttp,
+            allow_web_fetch: allowWebFetch
+        )
+    }
+
+    static func resolvePayload(
+        from defaults: UserDefaults?,
+        secrets: any TranslationSecrets,
+        allowLanHttp: Bool
+    ) -> AgentWebSearchPayload? {
+        load(from: defaults).toPayload(secrets: secrets, allowLanHttp: allowLanHttp)
+    }
+}
+
 enum TranslationLanguage: String, CaseIterable, Codable, Identifiable, Sendable {
     case automatic, english, simplifiedChinese, traditionalChinese, japanese, korean
     case french, german, spanish, italian, portuguese, russian, arabic
@@ -714,12 +1020,37 @@ struct TranslationClient: Sendable {
         }
     }
 
+    typealias MiraProbe = @Sendable (_ baseURL: String?, _ allowLanHttp: Bool) -> MiraDiscoveryResult
+
     let secrets: any TranslationSecrets
     private let timeout: TimeInterval
+    private let miraProbe: MiraProbe?
 
-    init(secrets: any TranslationSecrets = LocalTranslationSecrets(), timeout: TimeInterval = 30) {
+    init(
+        secrets: any TranslationSecrets = LocalTranslationSecrets(),
+        timeout: TimeInterval = 30,
+        miraProbe: MiraProbe? = nil
+    ) {
         self.secrets = secrets
         self.timeout = timeout
+        self.miraProbe = miraProbe
+    }
+
+    /// Probes a local or private-LAN Mira hub (`GET /.well-known/mira.json`) strictly off the main thread.
+    func discoverMira(baseURL: String? = nil, allowLanHttp: Bool = false) async -> MiraDiscoveryResult {
+        let overrideProbe = miraProbe
+        return await Task.detached(priority: .userInitiated) {
+            if let overrideProbe {
+                return overrideProbe(baseURL, allowLanHttp)
+            }
+            guard let bridge = NSClassFromString("LumenMiraDiscoveryFFIBridge") as? LumenMiraDiscoveryFFIProviding.Type else {
+                return .failure("Mira discovery runtime bridge unavailable")
+            }
+            guard let rawJSON = bridge.discoverJSON(baseURL as NSString?, allowLanHttp: allowLanHttp) as String? else {
+                return .failure("null Mira discovery FFI reply")
+            }
+            return MiraDiscoveryResult.decode(jsonString: rawJSON)
+        }.value
     }
 
     func models(_ provider: TranslationProvider, testKey: String? = nil, allowLanHttp: Bool? = nil) async throws -> [String] {

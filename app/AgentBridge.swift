@@ -46,8 +46,24 @@ struct AgentRunRequestPayload: Codable, Sendable {
     var workspace_dir: String?
     var provider: AgentProviderPayload
     var context: AgentContextPayload
+    var web_search: AgentWebSearchPayload? = nil
     var max_steps: Int?
     var locale: String?
+}
+
+@objc(LumenMiraDiscoveryFFIBridge)
+final class LumenMiraDiscoveryFFIBridge: NSObject, LumenMiraDiscoveryFFIProviding {
+    @objc static func discoverJSON(_ baseURL: NSString?, allowLanHttp: Bool) -> NSString? {
+        let ptr: UnsafeMutablePointer<CChar>?
+        if let raw = baseURL as String?, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            ptr = raw.withCString { lumen_discover_mira_json($0, allowLanHttp) }
+        } else {
+            ptr = lumen_discover_mira_json(nil, allowLanHttp)
+        }
+        guard let ptr else { return nil }
+        defer { lumen_string_free(ptr) }
+        return String(cString: ptr) as NSString
+    }
 }
 
 struct AgentSessionSummary: Codable, Equatable, Identifiable, Sendable {
@@ -471,11 +487,39 @@ private final class AgentNativeHttpSessionPool: NSObject, URLSessionDataDelegate
     }
 }
 
-private struct HostHttpRequest: Decodable {
+struct HostHttpRequest: Decodable, Equatable {
+    let method: String?
     let url: String
     let headers: [[String]]
     let body: String
     let timeout_secs: Double
+
+    var resolvedMethod: String {
+        let trimmed = (method ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        return trimmed.isEmpty ? "POST" : trimmed
+    }
+}
+
+func makeHostHttpsURLRequest(from data: Data) -> URLRequest? {
+    guard let decoded = try? JSONDecoder().decode(HostHttpRequest.self, from: data),
+          let url = URL(string: decoded.url),
+          url.scheme?.lowercased() == "https" else {
+        return nil
+    }
+    let method = decoded.resolvedMethod
+    guard method == "GET" || method == "POST" else {
+        return nil
+    }
+    let timeout = max(10, decoded.timeout_secs)
+    var request = URLRequest(url: url, timeoutInterval: timeout)
+    request.httpMethod = method
+    if method != "GET" {
+        request.httpBody = Data(decoded.body.utf8)
+    }
+    for pair in decoded.headers where pair.count == 2 {
+        request.setValue(pair[1], forHTTPHeaderField: pair[0])
+    }
+    return request
 }
 
 private let agentNativeHttpsCallback: LumenHttpPostStreamCallback = { reqPtr, sink, sinkCtx, isCancelled, cancelCtx, errBuf, errBufLen, _ in
@@ -492,19 +536,9 @@ private let agentNativeHttpsCallback: LumenHttpPostStreamCallback = { reqPtr, si
         return -1
     }
     let data = Data(String(cString: reqPtr).utf8)
-    guard let decoded = try? JSONDecoder().decode(HostHttpRequest.self, from: data),
-          let url = URL(string: decoded.url),
-          url.scheme?.lowercased() == "https" else {
+    guard let request = makeHostHttpsURLRequest(from: data) else {
         writeErr("invalid HTTPS request payload")
         return -1
-    }
-
-    let timeout = max(10, decoded.timeout_secs)
-    var request = URLRequest(url: url, timeoutInterval: timeout)
-    request.httpMethod = "POST"
-    request.httpBody = Data(decoded.body.utf8)
-    for pair in decoded.headers where pair.count == 2 {
-        request.setValue(pair[1], forHTTPHeaderField: pair[0])
     }
 
     let result = AgentNativeHttpSessionPool.shared.perform(
@@ -556,6 +590,7 @@ final class AgentBridge: @unchecked Sendable {
         agentHomeDir: String? = nil,
         scriptsDir: String? = nil
     ) {
+        _ = LumenMiraDiscoveryFFIBridge.self
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support", isDirectory: true)
         let defaultHome = appSupport.appendingPathComponent("Lumen/agent", isDirectory: true)

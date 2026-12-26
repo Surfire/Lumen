@@ -139,6 +139,8 @@
     clipboardMigrationClearBtn: document.getElementById("clipboard-migration-clear-btn"),
     clipboardMigrationDismissBtn: document.getElementById("clipboard-migration-dismiss-btn"),
     clipboardEnabledToggle: document.getElementById("clipboard-enabled-toggle"),
+    clipboardFeedbackSoundToggle: document.getElementById("clipboard-feedback-sound-toggle"),
+    clipboardFeedbackHudToggle: document.getElementById("clipboard-feedback-hud-toggle"),
     clipboardHotkeyKeycaps: document.getElementById("clipboard-hotkey-keycaps"),
     clipboardHotkeyRecordBtn: document.getElementById("clipboard-hotkey-record-btn"),
     clipboardHotkeyClearBtn: document.getElementById("clipboard-hotkey-clear-btn"),
@@ -434,6 +436,8 @@
     backdrop_active: false,
     clipboard_enabled: false,
     clipboard_migration_pending: false,
+    clipboard_feedback_sound: true,
+    clipboard_feedback_hud: true,
     clipboard_limit: 200,
     clipboard_ignored_apps: [],
     clipboard_items: [],
@@ -1434,6 +1438,18 @@
 
   let lastSettingsLocaleTag = "";
 
+  function applyI18nKeys() {
+    if (!window.LumenI18n || typeof window.LumenI18n.tKey !== "function") return;
+    document.querySelectorAll("[data-i18n-key]").forEach((el) => {
+      const key = el.getAttribute("data-i18n-key");
+      if (!key) return;
+      const val = window.LumenI18n.tKey(key);
+      if (val && val !== key) {
+        el.textContent = val;
+      }
+    });
+  }
+
   function applyLocale() {
     const raw = snapshot.locale || navigator.language || "en";
     if (window.LumenI18n) {
@@ -1443,10 +1459,14 @@
       if (localeChanged) {
         lastSettingsLocaleTag = resolved;
         window.LumenI18n.setLocale(raw, () => {
+          applyI18nKeys();
           applyLocale();
           renderAll();
         });
         window.LumenI18n.applyToDocument(document);
+        applyI18nKeys();
+      } else {
+        applyI18nKeys();
       }
     } else {
       const fallbackLang = isZh() ? "zh-CN" : "en";
@@ -2097,6 +2117,12 @@
 
     dom.selectionEnabledToggle.checked = Boolean(snapshot.selection_enabled);
     dom.clipboardEnabledToggle.checked = Boolean(snapshot.clipboard_enabled);
+    if (dom.clipboardFeedbackSoundToggle) {
+      dom.clipboardFeedbackSoundToggle.checked = snapshot.clipboard_feedback_sound !== false;
+    }
+    if (dom.clipboardFeedbackHudToggle) {
+      dom.clipboardFeedbackHudToggle.checked = snapshot.clipboard_feedback_hud !== false;
+    }
     if (dom.clipDeleteConfirm) {
       dom.clipDeleteConfirm.checked = !snapshot.skip_clip_delete_confirmation;
     }
@@ -4760,6 +4786,22 @@
     });
   }
 
+  function commitClipboardFeedback() {
+    const sound = dom.clipboardFeedbackSoundToggle
+      ? Boolean(dom.clipboardFeedbackSoundToggle.checked)
+      : snapshot.clipboard_feedback_sound !== false;
+    const hud = dom.clipboardFeedbackHudToggle
+      ? Boolean(dom.clipboardFeedbackHudToggle.checked)
+      : snapshot.clipboard_feedback_hud !== false;
+    snapshot.clipboard_feedback_sound = sound;
+    snapshot.clipboard_feedback_hud = hud;
+    postToHost({
+      type: "set_clipboard_feedback",
+      sound,
+      hud,
+    });
+  }
+
   function wireEvents() {
     // Sidebar tab selection + keyboard navigation
     dom.sidebarNav.addEventListener("click", (e) => {
@@ -5200,6 +5242,18 @@
     dom.clipboardEnabledToggle.addEventListener("change", () => {
       commitClipboardLimit(dom.clipboardLimitInput.value);
     });
+
+    if (dom.clipboardFeedbackSoundToggle) {
+      dom.clipboardFeedbackSoundToggle.addEventListener("change", () => {
+        commitClipboardFeedback();
+      });
+    }
+
+    if (dom.clipboardFeedbackHudToggle) {
+      dom.clipboardFeedbackHudToggle.addEventListener("change", () => {
+        commitClipboardFeedback();
+      });
+    }
 
     if (dom.clipboardMigrationKeepBtn) {
       dom.clipboardMigrationKeepBtn.addEventListener("click", () => {

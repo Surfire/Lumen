@@ -185,6 +185,12 @@ pub enum UiToHost {
         enabled: bool,
         limit: usize,
     },
+    SetClipboardFeedback {
+        #[serde(default = "default_true_flag")]
+        sound: bool,
+        #[serde(default = "default_true_flag")]
+        hud: bool,
+    },
     SetClipboardIgnoredApps {
         apps: Vec<String>,
     },
@@ -1364,6 +1370,10 @@ pub struct SettingsSnapshot {
     pub clipboard_migration_pending: bool,
     #[serde(default)]
     pub skip_clip_delete_confirmation: bool,
+    #[serde(default = "default_true_flag")]
+    pub clipboard_feedback_sound: bool,
+    #[serde(default = "default_true_flag")]
+    pub clipboard_feedback_hud: bool,
     pub clipboard_limit: usize,
     #[serde(default)]
     pub clipboard_ignored_apps: Vec<String>,
@@ -1464,6 +1474,8 @@ impl Default for SettingsSnapshot {
             clipboard_enabled: false,
             clipboard_migration_pending: false,
             skip_clip_delete_confirmation: false,
+            clipboard_feedback_sound: true,
+            clipboard_feedback_hud: true,
             clipboard_limit: 0,
             clipboard_ignored_apps: Vec::new(),
             clipboard_items: Vec::new(),
@@ -1733,6 +1745,10 @@ mod tests {
             UiToHost::SetClipboardConfig {
                 enabled: true,
                 limit: 200,
+            },
+            UiToHost::SetClipboardFeedback {
+                sound: false,
+                hud: true,
             },
             UiToHost::SetClipboardIgnoredApps {
                 apps: vec!["1password".to_string(), "keepassxc".to_string()],
@@ -2108,6 +2124,8 @@ mod tests {
             clipboard_enabled: true,
             clipboard_migration_pending: false,
             skip_clip_delete_confirmation: false,
+            clipboard_feedback_sound: true,
+            clipboard_feedback_hud: true,
             clipboard_limit: 250,
             clipboard_ignored_apps: vec!["1password".to_string()],
             clipboard_items: vec![ClipboardItemView {
@@ -2773,6 +2791,7 @@ mod tests {
                 UiToHost::ExportDiagnosticsReport { .. } => "export_diagnostics_report",
                 UiToHost::SetLaunchAtLogin { .. } => "set_launch_at_login",
                 UiToHost::SetClipboardConfig { .. } => "set_clipboard_config",
+                UiToHost::SetClipboardFeedback { .. } => "set_clipboard_feedback",
                 UiToHost::SetClipboardIgnoredApps { .. } => "set_clipboard_ignored_apps",
                 UiToHost::ResolveClipboardMigration { .. } => "resolve_clipboard_migration",
                 UiToHost::SetClipDeleteConfirmation { .. } => "set_clip_delete_confirmation",
@@ -2917,6 +2936,10 @@ mod tests {
             UiToHost::SetClipboardHotKey {
                 shortcut: Some("Ctrl+Shift+V".to_string()),
             },
+            UiToHost::SetClipboardFeedback {
+                sound: true,
+                hud: false,
+            },
             UiToHost::SetHotKeyRecording { active: true },
             UiToHost::ClipboardEditText {
                 id: "clip-1".to_string(),
@@ -3038,6 +3061,7 @@ mod tests {
             "export_diagnostics_report",
             "set_launch_at_login",
             "set_clipboard_config",
+            "set_clipboard_feedback",
             "resolve_clipboard_migration",
             "clipboard_action",
             "clipboard_edit_text",
@@ -3180,9 +3204,22 @@ mod tests {
             assert_eq!(decoded, msg);
         }
 
-        // Legacy SettingsSnapshot JSON without clipboard_hotkey_status deserializes to None.
+        // Legacy SettingsSnapshot JSON without clipboard_hotkey_status deserializes to None,
+        // and clipboard_feedback_sound / clipboard_feedback_hud default to true.
         let legacy_snap: SettingsSnapshot = serde_json::from_str("{}").unwrap();
         assert_eq!(legacy_snap.clipboard_hotkey_status, None);
+        assert!(legacy_snap.clipboard_feedback_sound);
+        assert!(legacy_snap.clipboard_feedback_hud);
+
+        let bare_feedback: UiToHost =
+            serde_json::from_str(r#"{"type":"set_clipboard_feedback"}"#).unwrap();
+        assert_eq!(
+            bare_feedback,
+            UiToHost::SetClipboardFeedback {
+                sound: true,
+                hud: true
+            }
+        );
     }
 
     #[test]

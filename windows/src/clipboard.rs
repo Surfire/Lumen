@@ -388,6 +388,42 @@ enum ClipboardHistoryFile {
     List(Vec<ClipboardHistoryItem>),
 }
 
+/// Typed outcome returned when recording an entry into [`ClipboardHistoryStore`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipboardRecordOutcome {
+    /// A new item was inserted at index 0, or a non-top duplicate (`existing_idx > 0`) was promoted to index 0.
+    Recorded(ClipboardHistoryItem),
+    /// The copied payload is identical to the entry already at index 0 (`existing_idx == 0`);
+    /// no list mutation or `clipboard-history.json` disk rewrite is required.
+    AlreadyTop(ClipboardHistoryItem),
+    /// The payload was empty, invalid, oversized, or all slots were occupied by pinned entries.
+    Skipped,
+}
+
+impl ClipboardRecordOutcome {
+    /// Converts the outcome into `Option<ClipboardHistoryItem>`, returning `Some` for both
+    /// [`Self::Recorded`] and [`Self::AlreadyTop`].
+    pub fn into_item(self) -> Option<ClipboardHistoryItem> {
+        match self {
+            Self::Recorded(item) | Self::AlreadyTop(item) => Some(item),
+            Self::Skipped => None,
+        }
+    }
+
+    /// Returns a reference to the recorded or already-top item, if any.
+    pub fn item(&self) -> Option<&ClipboardHistoryItem> {
+        match self {
+            Self::Recorded(item) | Self::AlreadyTop(item) => Some(item),
+            Self::Skipped => None,
+        }
+    }
+
+    /// Returns `true` only when the store's persistent list actually changed ([`Self::Recorded`]).
+    pub fn did_mutate(&self) -> bool {
+        matches!(self, Self::Recorded(_))
+    }
+}
+
 /// Persistent JSON-backed clipboard history store (`%LOCALAPPDATA%\Lumen\clipboard-history.json`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClipboardHistoryStore {
@@ -468,26 +504,44 @@ impl ClipboardHistoryStore {
         now_ms: u64,
         source_app: Option<String>,
     ) -> Option<ClipboardHistoryItem> {
-        let bounded = bounded_non_empty_text(text, MAX_ITEM_TEXT_BYTES)?;
+        self.record_text_with_outcome(text, now_ms, source_app)
+            .into_item()
+    }
+
+    /// Records copied plain text and returns a [`ClipboardRecordOutcome`] distinguishing
+    /// newly inserted/promoted items (`Recorded`) from consecutive identical copies of the
+    /// already-top entry (`AlreadyTop`), avoiding redundant list mutation and disk rewrites.
+    pub fn record_text_with_outcome(
+        &mut self,
+        text: &str,
+        now_ms: u64,
+        source_app: Option<String>,
+    ) -> ClipboardRecordOutcome {
+        let Some(bounded) = bounded_non_empty_text(text, MAX_ITEM_TEXT_BYTES) else {
+            return ClipboardRecordOutcome::Skipped;
+        };
 
         if let Some(existing_idx) = self
             .items
             .iter()
             .position(|item| item.kind == "text" && item.text.as_deref() == Some(bounded.as_str()))
         {
+            if existing_idx == 0 {
+                return ClipboardRecordOutcome::AlreadyTop(self.items[0].clone());
+            }
             let mut item = self.items.remove(existing_idx);
             item.captured_at_ms = now_ms;
             if source_app.is_some() {
                 item.source_app = source_app;
             }
             self.items.insert(0, item.clone());
-            return Some(item);
+            return ClipboardRecordOutcome::Recorded(item);
         }
 
         // Preserve pinned entries strictly: if all slots are pinned, skip new unpinned insert.
         let pinned_count = self.items.iter().filter(|item| item.pinned).count();
         if pinned_count >= self.max_items {
-            return None;
+            return ClipboardRecordOutcome::Skipped;
         }
 
         let seq = ITEM_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -507,7 +561,7 @@ impl ClipboardHistoryStore {
         };
         self.items.insert(0, item.clone());
         self.prune_unpinned_to_limit();
-        Some(item)
+        ClipboardRecordOutcome::Recorded(item)
     }
 
     /// Records a copied PNG image (`<= 8 MiB`), deduplicating identical images by SHA-256,
@@ -520,11 +574,24 @@ impl ClipboardHistoryStore {
         source_app: Option<String>,
         now_ms: u64,
     ) -> Option<ClipboardHistoryItem> {
+        self.record_image_with_outcome(png_bytes, thumbnail_data_uri, source_app, now_ms)
+            .into_item()
+    }
+
+    /// Variant of [`Self::record_image`] returning a [`ClipboardRecordOutcome`] so consecutive
+    /// identical copies of the top image skip redundant PNG and JSON disk rewrites.
+    pub fn record_image_with_outcome(
+        &mut self,
+        png_bytes: &[u8],
+        thumbnail_data_uri: Option<String>,
+        source_app: Option<String>,
+        now_ms: u64,
+    ) -> ClipboardRecordOutcome {
         if png_bytes.is_empty()
             || png_bytes.len() > MAX_IMAGE_PNG_BYTES
             || !png_bytes.starts_with(PNG_MAGIC)
         {
-            return None;
+            return ClipboardRecordOutcome::Skipped;
         }
         let thumbnail_data_uri = thumbnail_data_uri.filter(|s| !s.trim().is_empty());
         let mut hasher = Sha256::new();
@@ -534,6 +601,13 @@ impl ClipboardHistoryStore {
         if let Some(existing_idx) = self.items.iter().position(|item| {
             item.kind == "image" && item.sha256.as_deref() == Some(digest.as_str())
         }) {
+            let existing_media_ok = self.items[existing_idx]
+                .file_path
+                .as_deref()
+                .is_some_and(|p| Path::new(p).is_file());
+            if existing_idx == 0 && existing_media_ok {
+                return ClipboardRecordOutcome::AlreadyTop(self.items[0].clone());
+            }
             let mut item = self.items.remove(existing_idx);
             let media_path = item
                 .file_path
@@ -541,7 +615,9 @@ impl ClipboardHistoryStore {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| self.media_file_path(&item.id));
             if !media_path.is_file() {
-                write_private_atomic(&media_path, png_bytes).ok()?;
+                let Ok(()) = write_private_atomic(&media_path, png_bytes) else {
+                    return ClipboardRecordOutcome::Skipped;
+                };
                 item.file_path = Some(media_path.to_string_lossy().into_owned());
             }
             item.captured_at_ms = now_ms;
@@ -552,18 +628,20 @@ impl ClipboardHistoryStore {
                 item.image_data_uri = thumbnail_data_uri;
             }
             self.items.insert(0, item.clone());
-            return Some(item);
+            return ClipboardRecordOutcome::Recorded(item);
         }
 
         let pinned_count = self.items.iter().filter(|item| item.pinned).count();
         if pinned_count >= self.max_items {
-            return None;
+            return ClipboardRecordOutcome::Skipped;
         }
 
         let seq = ITEM_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
         let id = format!("clip-{now_ms}-{seq}");
         let media_path = self.media_file_path(&id);
-        write_private_atomic(&media_path, png_bytes).ok()?;
+        let Ok(()) = write_private_atomic(&media_path, png_bytes) else {
+            return ClipboardRecordOutcome::Skipped;
+        };
 
         let item = ClipboardHistoryItem {
             id,
@@ -581,7 +659,7 @@ impl ClipboardHistoryStore {
         };
         self.items.insert(0, item.clone());
         self.prune_unpinned_to_limit();
-        Some(item)
+        ClipboardRecordOutcome::Recorded(item)
     }
 
     /// Records a copied file path list without opening, stating, or hydrating any path.
@@ -591,6 +669,18 @@ impl ClipboardHistoryStore {
         source_app: Option<String>,
         now_ms: u64,
     ) -> Option<ClipboardHistoryItem> {
+        self.record_files_with_outcome(paths, source_app, now_ms)
+            .into_item()
+    }
+
+    /// Variant of [`Self::record_files`] returning a [`ClipboardRecordOutcome`] so consecutive
+    /// identical file copies of the already-top entry skip list mutation and disk rewrites.
+    pub fn record_files_with_outcome(
+        &mut self,
+        paths: Vec<String>,
+        source_app: Option<String>,
+        now_ms: u64,
+    ) -> ClipboardRecordOutcome {
         let mut seen = HashSet::new();
         let mut sanitized = Vec::new();
         for raw in paths {
@@ -606,7 +696,7 @@ impl ClipboardHistoryStore {
             }
         }
         if sanitized.is_empty() {
-            return None;
+            return ClipboardRecordOutcome::Skipped;
         }
 
         if let Some(existing_idx) = self
@@ -614,18 +704,21 @@ impl ClipboardHistoryStore {
             .iter()
             .position(|item| item.kind == "files" && item.paths == sanitized)
         {
+            if existing_idx == 0 {
+                return ClipboardRecordOutcome::AlreadyTop(self.items[0].clone());
+            }
             let mut item = self.items.remove(existing_idx);
             item.captured_at_ms = now_ms;
             if source_app.is_some() {
                 item.source_app = source_app;
             }
             self.items.insert(0, item.clone());
-            return Some(item);
+            return ClipboardRecordOutcome::Recorded(item);
         }
 
         let pinned_count = self.items.iter().filter(|item| item.pinned).count();
         if pinned_count >= self.max_items {
-            return None;
+            return ClipboardRecordOutcome::Skipped;
         }
 
         let seq = ITEM_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -646,7 +739,7 @@ impl ClipboardHistoryStore {
         };
         self.items.insert(0, item.clone());
         self.prune_unpinned_to_limit();
-        Some(item)
+        ClipboardRecordOutcome::Recorded(item)
     }
 
     /// Toggles `pinned` on the entry matching `id`, returning the new state if found.
@@ -3603,6 +3696,109 @@ mod tests {
             "deleted image media must be cleaned up"
         );
         assert!(keep_media.is_file(), "kept image media must stay intact");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn consecutive_identical_copies_return_already_top_without_duplicates_for_text_image_and_files()
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "lumen-win-clip-already-top-{}",
+            ITEM_ID_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Consecutive identical text copies -> Recorded then AlreadyTop, items.len() == 1.
+        let text_path = dir.join("text-history.json");
+        let mut text_store = ClipboardHistoryStore::load(&text_path, 50).unwrap();
+        let first_text = match text_store.record_text_with_outcome(
+            "same text payload",
+            1_000,
+            Some("Code".into()),
+        ) {
+            ClipboardRecordOutcome::Recorded(it) => it,
+            other => panic!("expected Recorded on first text copy, got {other:?}"),
+        };
+        assert_eq!(text_store.items.len(), 1);
+
+        let second_text =
+            text_store.record_text_with_outcome("same text payload", 2_500, Some("Notepad".into()));
+        assert_eq!(
+            second_text,
+            ClipboardRecordOutcome::AlreadyTop(first_text.clone())
+        );
+        assert_eq!(text_store.items.len(), 1);
+        assert_eq!(
+            text_store.items[0].captured_at_ms, 1_000,
+            "AlreadyTop must not mutate top entry in place"
+        );
+
+        // 2. Consecutive identical image copies -> Recorded then AlreadyTop, items.len() == 1.
+        let img_path = dir.join("image-history.json");
+        let mut img_store = ClipboardHistoryStore::load(&img_path, 50).unwrap();
+        let png = encode_png_rgba(2, 2, &[42; 16]).unwrap();
+        let first_img = match img_store.record_image_with_outcome(
+            &png,
+            None,
+            Some("SnippingTool".into()),
+            3_000,
+        ) {
+            ClipboardRecordOutcome::Recorded(it) => it,
+            other => panic!("expected Recorded on first image copy, got {other:?}"),
+        };
+        assert_eq!(img_store.items.len(), 1);
+
+        let second_img =
+            img_store.record_image_with_outcome(&png, None, Some("SnippingTool".into()), 4_000);
+        assert_eq!(
+            second_img,
+            ClipboardRecordOutcome::AlreadyTop(first_img.clone())
+        );
+        assert_eq!(img_store.items.len(), 1);
+        assert_eq!(img_store.items[0].captured_at_ms, 3_000);
+
+        // 3. Consecutive identical file copies -> Recorded then AlreadyTop, items.len() == 1.
+        let files_path = dir.join("files-history.json");
+        let mut files_store = ClipboardHistoryStore::load(&files_path, 50).unwrap();
+        let paths = vec![
+            r"C:\Users\alice\report.pdf".to_string(),
+            r"C:\Users\alice\deck.pptx".to_string(),
+        ];
+        let first_files = match files_store.record_files_with_outcome(
+            paths.clone(),
+            Some("Explorer".into()),
+            5_000,
+        ) {
+            ClipboardRecordOutcome::Recorded(it) => it,
+            other => panic!("expected Recorded on first files copy, got {other:?}"),
+        };
+        assert_eq!(files_store.items.len(), 1);
+
+        let second_files =
+            files_store.record_files_with_outcome(paths.clone(), Some("Explorer".into()), 6_000);
+        assert_eq!(
+            second_files,
+            ClipboardRecordOutcome::AlreadyTop(first_files.clone())
+        );
+        assert_eq!(files_store.items.len(), 1);
+        assert_eq!(files_store.items[0].captured_at_ms, 5_000);
+
+        // Promoting a non-top (existing_idx > 0) duplicate still returns Recorded and moves to index 0.
+        let _other = files_store
+            .record_files(vec![r"C:\Users\alice\other.txt".to_string()], None, 7_000)
+            .unwrap();
+        assert_eq!(files_store.items.len(), 2);
+        match files_store.record_files_with_outcome(paths, None, 8_000) {
+            ClipboardRecordOutcome::Recorded(promoted) => {
+                assert_eq!(promoted.id, first_files.id);
+                assert_eq!(promoted.captured_at_ms, 8_000);
+            }
+            other => panic!("expected Recorded when promoting non-top item, got {other:?}"),
+        }
+        assert_eq!(files_store.items.len(), 2);
+        assert_eq!(files_store.items[0].id, first_files.id);
 
         let _ = fs::remove_dir_all(&dir);
     }

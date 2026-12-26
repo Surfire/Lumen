@@ -1383,6 +1383,13 @@ impl HostCore {
         let empty_query = self.query.trim().is_empty() && self.scope_stack.is_empty();
         let (mut w, mut h) =
             PanelGeometry::compute_size(&self.results, &self.overlay, has_banner, empty_query);
+        if !empty_query
+            && self.results.is_empty()
+            && self.search_diagnostic.is_some()
+            && matches!(self.overlay, OverlayState::None)
+        {
+            h += PanelGeometry::DIAGNOSTIC_EMPTY_HEIGHT - PanelGeometry::EMPTY_HEIGHT;
+        }
         let migration_banner_h = if self.settings.clipboard_migration_pending {
             40
         } else {
@@ -1910,5 +1917,91 @@ impl HostCore {
                 DialogKind::Save => "save".to_string(),
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::smoke::{SmokeMockDialog, create_smoke_temp_dir};
+    use super::*;
+    use crate::protocol::{ResultKind, ResultRow, SearchDiagnostic, SearchDiagnosticKind};
+
+    #[test]
+    fn current_logical_size_allocates_empty_and_diagnostic_empty_heights() {
+        let temp = create_smoke_temp_dir().unwrap();
+        let db = temp.0.join("state-empty-size.sqlite");
+        let engine = EngineHandle::open(&db).unwrap();
+        let settings = WinSettings {
+            onboarding_completed: true,
+            ..WinSettings::default()
+        };
+        let mut core = HostCore::new(
+            engine,
+            AppCatalog::default(),
+            settings,
+            temp.0.join("settings.json"),
+            Box::new(SmokeMockDialog::default()),
+            true,
+            "en-US".to_string(),
+        );
+
+        let shell = PanelGeometry::HEADER_HEIGHT + PanelGeometry::FOOTER_HEIGHT;
+
+        // 1. Empty query + no rows -> compact idle bar.
+        assert_eq!(
+            core.current_logical_size(),
+            (PanelGeometry::DEFAULT_WIDTH, shell)
+        );
+
+        // 2. Non-empty query + 0 rows + no diagnostic -> shell + EMPTY_HEIGHT (72px).
+        core.query = "zzznomatch999".to_string();
+        core.results.clear();
+        core.search_diagnostic = None;
+        assert_eq!(
+            core.current_logical_size(),
+            (
+                PanelGeometry::DEFAULT_WIDTH,
+                shell + PanelGeometry::EMPTY_HEIGHT
+            )
+        );
+
+        // 3. Non-empty query + 0 rows + active diagnostic -> shell + DIAGNOSTIC_EMPTY_HEIGHT (76px).
+        core.search_diagnostic = Some(SearchDiagnostic {
+            kind: SearchDiagnosticKind::ScopeRestricted,
+            title: "No files indexed in current scope".to_string(),
+            detail: "Check indexed folder scope in Settings or run an index refresh.".to_string(),
+            action_tab: Some("index".to_string()),
+        });
+        assert_eq!(
+            core.current_logical_size(),
+            (
+                PanelGeometry::DEFAULT_WIDTH,
+                shell + PanelGeometry::DIAGNOSTIC_EMPTY_HEIGHT
+            )
+        );
+
+        // 4. Non-empty query + 1 result row (e.g. web fallback) + diagnostic -> normal row height.
+        core.results.push(ResultRow {
+            id: "web-fallback:google".to_string(),
+            title: "Search Google for \"zzznomatch999\"".to_string(),
+            subtitle: "https://www.google.com/search?q=zzznomatch999".to_string(),
+            path: Some("https://www.google.com/search?q=zzznomatch999".to_string()),
+            kind: ResultKind::WebQuicklink,
+            availability: None,
+            category_badge: Some("Web".to_string()),
+            icon_data_uri: None,
+            symbol: Some("globe".to_string()),
+            snippet: None,
+            pdf_page: None,
+            has_preview: false,
+            highlight_ranges: Vec::new(),
+        });
+        assert_eq!(
+            core.current_logical_size(),
+            (
+                PanelGeometry::DEFAULT_WIDTH,
+                shell + PanelGeometry::ROW_HEIGHT
+            )
+        );
     }
 }

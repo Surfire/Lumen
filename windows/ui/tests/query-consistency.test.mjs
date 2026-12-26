@@ -994,10 +994,44 @@ test("search_diagnostic distinguishes empty-state errors and preserves partial r
   });
   assert.equal(app.dom.emptyState.hidden, false);
   assert.equal(app.dom.emptyStateTitle.textContent, "本地搜索引擎暂时异常");
+  const copyCol = app.dom.emptyState.querySelector(".empty-state-copy");
+  assert.ok(copyCol, ".empty-state must wrap title and hint inside .empty-state-copy (#158)");
+  assert.deepEqual(
+    copyCol.children.map((el) => el.id),
+    ["empty-state-title", "empty-state-hint"],
+    ".empty-state-copy must stack title and hint vertically on the left"
+  );
   const actionBtn = app.dom.emptyState.querySelector(".empty-state-action");
   assert.ok(actionBtn);
+  assert.deepEqual(
+    app.dom.emptyState.children.map((el) => el.className),
+    ["empty-state-copy", "panel-btn empty-state-action"],
+    ".empty-state must render 2 horizontal siblings (.empty-state-copy + .empty-state-action), never a 3-element vertical crush (#158)"
+  );
   actionBtn.click();
   assert.deepEqual(postedMessages.at(-1), { type: "open_settings", tab: "about" });
+
+  // 1b. CSS contract for .empty-state enforces flex-direction: row and height >= 72px (never max-height: 56px) (#158).
+  const stylesSrc = fs.readFileSync(path.join(UI_DIR, "styles.css"), "utf8");
+  const emptyRuleMatch = stylesSrc.match(/\.empty-state\s*\{([^}]*)\}/);
+  assert.ok(emptyRuleMatch, ".empty-state CSS rule must exist");
+  const emptyRuleBody = emptyRuleMatch[1];
+  assert.match(emptyRuleBody, /flex-direction\s*:\s*row\b/);
+  assert.doesNotMatch(emptyRuleBody, /flex-direction\s*:\s*column\b/);
+  assert.doesNotMatch(emptyRuleBody, /max-height\s*:\s*56px\b/);
+  const minHeightMatch = emptyRuleBody.match(/min-height\s*:\s*(\d+)px\b/);
+  assert.ok(minHeightMatch && Number(minHeightMatch[1]) >= 72, ".empty-state min-height must be >= 72px");
+  const maxHeightMatch = emptyRuleBody.match(/max-height\s*:\s*(\d+)px\b/);
+  if (maxHeightMatch) {
+    assert.ok(Number(maxHeightMatch[1]) >= 72, ".empty-state max-height must be >= 72px");
+  }
+  const copyRuleMatch = stylesSrc.match(/\.empty-state-copy\s*\{([^}]*)\}/);
+  assert.ok(copyRuleMatch, ".empty-state-copy CSS rule must exist");
+  assert.match(copyRuleMatch[1], /flex-direction\s*:\s*column\b/);
+  assert.match(copyRuleMatch[1], /min-width\s*:\s*0\b/);
+  const actionRuleMatch = stylesSrc.match(/\.empty-state-action\s*\{([^}]*)\}/);
+  assert.ok(actionRuleMatch, ".empty-state-action CSS rule must exist");
+  assert.match(actionRuleMatch[1], /flex-shrink\s*:\s*0\b/);
 
   // 2. Partial results + ScopeRestricted diagnostic keeps results and shows clickable footer hint.
   sendHost({
@@ -1023,6 +1057,23 @@ test("search_diagnostic distinguishes empty-state errors and preserves partial r
   assert.equal(typeof app.dom.statusText.onclick, "function");
   app.dom.statusText.onclick();
   assert.deepEqual(postedMessages.at(-1), { type: "open_settings", tab: "index" });
+
+  // 3. Normal zero-match without diagnostic removes .empty-state-action while preserving .empty-state-copy.
+  sendHost({
+    type: "results_update",
+    query: "budget",
+    scope_stack: [],
+    results: [],
+    selected_index: 0,
+    panel_mode: "search",
+    query_gen: 1,
+    results_gen: 13,
+    force_query_sync: false,
+    search_diagnostic: null,
+  });
+  assert.equal(app.dom.emptyState.hidden, false);
+  assert.equal(app.dom.emptyState.querySelector(".empty-state-action"), null);
+  assert.deepEqual(app.dom.emptyState.children.map((el) => el.className), ["empty-state-copy"]);
 });
 
 test("settings.js focuses #hotkey-record-btn on #general-hotkey and focus_settings_target reuse", () => {

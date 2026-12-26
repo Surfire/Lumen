@@ -803,7 +803,7 @@
                 <div class="row-between">
                   <div>
                     <label id="allow-lan-http-title" for="allow-lan-http-toggle" class="row-label">Allow LAN / Private-Network HTTP</label>
-                    <div id="allow-lan-http-desc" class="row-sub">Allow plaintext HTTP endpoints on private LANs (RFC 1918, IPv6 ULA, or .local) for local AI and embeddings. Loopback-only by default.</div>
+                    <div id="allow-lan-http-desc" class="row-sub">Allow plaintext HTTP endpoints on private LANs and Tailscale (RFC 1918, IPv6 ULA, .local, 100.64.0.0/10, fd7a::/48, or *.ts.net) for local AI and embeddings. Loopback-only by default.</div>
                   </div>
                   <label class="switch">
                     <input id="allow-lan-http-toggle" type="checkbox" />

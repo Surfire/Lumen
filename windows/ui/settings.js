@@ -669,6 +669,20 @@
     return false;
   }
 
+  function isTailscaleCgnatOctets(octets) {
+    return Boolean(
+      octets &&
+        octets.length === 4 &&
+        octets[0] === 100 &&
+        octets[1] >= 64 &&
+        octets[1] <= 127
+    );
+  }
+
+  function isPrivateLanIpv4Octets(octets) {
+    return isRfc1918Octets(octets) || isTailscaleCgnatOctets(octets);
+  }
+
   function parseIpv6Groups(raw) {
     let text = String(raw || "").trim().toLowerCase();
     if (!text || text.includes("%")) return null;
@@ -738,7 +752,7 @@
         (groups[7] >> 8) & 0xff,
         groups[7] & 0xff,
       ];
-      return isRfc1918Octets(octets);
+      return isPrivateLanIpv4Octets(octets);
     }
     return false;
   }
@@ -750,6 +764,25 @@
     const labels = host.split(".");
     if (labels.length < 2) return false;
     if (labels[labels.length - 1].toLowerCase() !== "local") return false;
+    for (const label of labels) {
+      if (!label || label.length > 63) return false;
+      if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label)) return false;
+    }
+    return true;
+  }
+
+  function isValidTailscaleMagicDnsHost(host) {
+    if (!host || host.length > 253 || host.startsWith(".") || host.endsWith(".")) {
+      return false;
+    }
+    const labels = host.split(".");
+    if (labels.length < 3) return false;
+    if (
+      labels[labels.length - 2].toLowerCase() !== "ts" ||
+      labels[labels.length - 1].toLowerCase() !== "net"
+    ) {
+      return false;
+    }
     for (const label of labels) {
       if (!label || label.length > 63) return false;
       if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label)) return false;
@@ -846,17 +879,17 @@
     }
 
     const lanDisabledHint = t(
-      "检测到内网 HTTP 地址。请先开启「允许局域网 / 内网 HTTP 端点」，或改用 HTTPS。",
-      "Private LAN HTTP requires enabling \"Allow LAN / Private-Network HTTP\" first (or use HTTPS)."
+      "检测到内网或 Tailscale HTTP 地址。请先开启「允许局域网 / 内网 HTTP 端点」，或改用 HTTPS。",
+      "Private LAN or Tailscale HTTP requires enabling \"Allow LAN / Private-Network HTTP\" first (or use HTTPS)."
     );
     const publicHttpRejectedHint = allowHttps
       ? t(
-          "公网地址或受限网段 (如 169.254.x.x / 0.0.0.0) 不允许明文 HTTP，请使用 HTTPS 或本机/私网地址。",
-          "Plaintext HTTP is rejected for public domains, public IPs, 169.254.x.x, and 0.0.0.0. Use HTTPS or a loopback/RFC1918/ULA/.local host."
+          "公网地址或受限网段 (如 169.254.x.x / 0.0.0.0) 不允许明文 HTTP，请使用 HTTPS 或本机/私网/Tailscale (100.64.0.0/10、fd7a::/48、*.ts.net) 地址。",
+          "Plaintext HTTP is rejected for public domains, public IPs, 169.254.x.x, and 0.0.0.0. Use HTTPS or a loopback/RFC1918/ULA/.local/Tailscale (100.64.0.0/10, fd7a::/48, *.ts.net) host."
         )
       : t(
-          "本地 Embedding 拒绝公网或受限明文 HTTP (如 169.254.x.x / 0.0.0.0)；请使用 127.0.0.1 / localhost 或开启局域网选项后的内网地址。",
-          "Plaintext HTTP is rejected for public domains, public IPs, 169.254.x.x, and 0.0.0.0. Use loopback or an opt-in RFC1918/ULA/.local address."
+          "本地 Embedding 拒绝公网或受限明文 HTTP (如 169.254.x.x / 0.0.0.0)；请使用 127.0.0.1 / localhost 或开启局域网选项后的内网/Tailscale (100.64.0.0/10、fd7a::/48、*.ts.net) 地址。",
+          "Plaintext HTTP is rejected for public domains, public IPs, 169.254.x.x, and 0.0.0.0. Use loopback or an opt-in RFC1918/ULA/.local/Tailscale (100.64.0.0/10, fd7a::/48, *.ts.net) address."
         );
 
     if (authority.startsWith("[")) {
@@ -897,12 +930,12 @@
     }
     const v4 = parseStrictIpv4(host);
     if (v4) {
-      if (isRfc1918Octets(v4)) {
+      if (isPrivateLanIpv4Octets(v4)) {
         return allowLanHttp ? { ok: true } : { ok: false, error: lanDisabledHint };
       }
       return { ok: false, error: publicHttpRejectedHint };
     }
-    if (isValidMdnsLocalHost(host)) {
+    if (isValidMdnsLocalHost(host) || isValidTailscaleMagicDnsHost(host)) {
       return allowLanHttp ? { ok: true } : { ok: false, error: lanDisabledHint };
     }
     return { ok: false, error: publicHttpRejectedHint };
@@ -3265,17 +3298,17 @@
 
     dom.gemmaSemanticToggle.checked = Boolean(snapshot.gemma_semantic_enabled);
     if (dom.allowLanHttpTitle) {
-      dom.allowLanHttpTitle.textContent = tKey(
+      dom.allowLanHttpTitle.textContent = tKeyWithFallback(
         "settings.network.allow_lan_http_title",
-        null,
+        "允许局域网 / 内网 HTTP",
         "Allow LAN / Private-Network HTTP"
       );
     }
     if (dom.allowLanHttpDesc) {
-      dom.allowLanHttpDesc.textContent = tKey(
+      dom.allowLanHttpDesc.textContent = tKeyWithFallback(
         "settings.network.allow_lan_http_desc",
-        null,
-        "Allow plaintext HTTP endpoints on private LANs (RFC 1918, IPv6 ULA, or .local) for local AI and embeddings. Loopback-only by default."
+        "允许通过明文 HTTP 连接私网与 Tailscale（RFC 1918、IPv6 ULA、.local、100.64.0.0/10、fd7a::/48 或 *.ts.net）上的本地 AI 与向量服务；默认仅限本机回环。",
+        "Allow plaintext HTTP endpoints on private LANs and Tailscale (RFC 1918, IPv6 ULA, .local, 100.64.0.0/10, fd7a::/48, or *.ts.net) for local AI and embeddings. Loopback-only by default."
       );
     }
     if (dom.allowLanHttpToggle) {

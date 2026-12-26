@@ -1199,23 +1199,44 @@ test("settings.js renders opt-in LAN HTTP toggle, dispatches set_allow_lan_http,
     "LAN HTTP description must render human-readable text"
   );
 
-  // 2. While allow_lan_http == false, RFC 1918 / ULA / .local HTTP is blocked in UI validation.
-  assert.equal(
-    settings.validateEndpointUrlClient("http://127.0.0.1:11434/v1", false, { allowHttps: false }).ok,
-    true
-  );
-  assert.equal(
-    settings.validateEndpointUrlClient("http://192.168.1.50:11434/v1", false, { allowHttps: false }).ok,
-    false
-  );
-  assert.equal(
-    settings.validateEndpointUrlClient("http://[fd12:3456::1]:11434/v1", false, { allowHttps: true }).ok,
-    false
-  );
-  assert.equal(
-    settings.validateEndpointUrlClient("http://ollama.local:11434/v1", false, { allowHttps: true }).ok,
-    false
-  );
+  // 2. While allow_lan_http == false, RFC 1918 / ULA / .local / Tailscale HTTP is blocked in UI validation,
+  // while loopback (127.0.0.1, localhost, [::1]) remains accepted (#157).
+  for (const loopbackUrl of [
+    "http://127.0.0.1:11434/v1",
+    "http://localhost:11434/v1",
+    "http://[::1]:11434/v1",
+  ]) {
+    assert.equal(
+      settings.validateEndpointUrlClient(loopbackUrl, false, { allowHttps: false }).ok,
+      true,
+      `Expected loopback ${loopbackUrl} accepted when allow_lan_http=false`
+    );
+  }
+  for (const gatedPrivateOrTailscale of [
+    "http://192.168.1.50:11434/v1",
+    "http://[fd12:3456::1]:11434/v1",
+    "http://ollama.local:11434/v1",
+    "http://100.64.0.0:11434/v1",
+    "http://100.64.0.1:11434/v1",
+    "http://100.127.255.254:11434/v1",
+    "http://[::ffff:100.64.0.1]:11434/v1",
+    "http://[fd7a:115c:a1e0::1]:11434/v1",
+    "http://box.ts.net:11434/v1",
+    "http://home.tailnet.ts.net:11434/v1",
+  ]) {
+    const gatedRes = settings.validateEndpointUrlClient(gatedPrivateOrTailscale, false, { allowHttps: true });
+    assert.equal(
+      gatedRes.ok,
+      false,
+      `Expected ${gatedPrivateOrTailscale} rejected when allow_lan_http=false`
+    );
+    assert.match(gatedRes.error || "", /Tailscale|Allow LAN/i);
+  }
+
+  const rawSettingsHtml = fs.readFileSync(path.join(UI_DIR, "settings.html"), "utf8");
+  assert.match(rawSettingsHtml, /100\.64\.0\.0\/10/);
+  assert.match(rawSettingsHtml, /fd7a::\/48/);
+  assert.match(rawSettingsHtml, /\*\.ts\.net/);
 
   settings.dom.aiNameInput.value = "LAN Ollama";
   settings.dom.aiBaseurlInput.value = "http://192.168.1.50:11434/v1";
@@ -1227,7 +1248,15 @@ test("settings.js renders opt-in LAN HTTP toggle, dispatches set_allow_lan_http,
     "LAN HTTP AI provider submit must be blocked while allow_lan_http is false"
   );
 
-  // 3. Toggling allow_lan_http dispatches set_allow_lan_http { enabled: true } and unlocks private LAN HTTP.
+  settings.dom.aiBaseurlInput.value = "http://home.tailnet.ts.net:11434/v1";
+  settings.dom.aiProviderForm.dispatchEvent({ type: "submit", bubbles: true });
+  assert.equal(
+    postedMessages.some((m) => m.type === "save_ai_provider"),
+    false,
+    "Tailscale HTTP AI provider submit must be blocked while allow_lan_http is false"
+  );
+
+  // 3. Toggling allow_lan_http dispatches set_allow_lan_http { enabled: true } and unlocks private LAN + Tailscale HTTP (#157).
   settings.dom.allowLanHttpToggle.checked = true;
   settings.dom.allowLanHttpToggle.dispatchEvent({ type: "change", bubbles: true });
   assert.deepEqual(postedMessages.at(-1), {
@@ -1240,45 +1269,74 @@ test("settings.js renders opt-in LAN HTTP toggle, dispatches set_allow_lan_http,
     "http://172.16.4.2:11434/v1",
     "http://172.31.255.1:11434/v1",
     "http://192.168.1.50:11434/v1",
+    "http://100.64.0.0:11434/v1",
+    "http://100.64.0.1:11434/v1",
+    "http://100.100.100.100:8000/v1",
+    "http://100.127.255.254:11434/v1",
     "http://[fc00::1]:11434/v1",
     "http://[fd12:3456::1]:11434/v1",
+    "http://[fd7a:115c:a1e0::1]:11434/v1",
+    "http://[::ffff:192.168.1.50]:11434/v1",
+    "http://[::ffff:100.64.0.1]:11434/v1",
+    "http://[::ffff:100.127.255.254]:11434/v1",
     "http://ollama.local:11434/v1",
+    "http://box.ts.net:11434/v1",
+    "http://home.tailnet.ts.net:11434/v1",
   ]) {
     assert.equal(
       settings.validateEndpointUrlClient(allowedLan, true, { allowHttps: false }).ok,
       true,
       `Expected ${allowedLan} accepted when allow_lan_http=true`
     );
+    assert.equal(
+      settings.validateEndpointUrlClient(allowedLan, true, { allowHttps: true }).ok,
+      true,
+      `Expected ${allowedLan} accepted for AI provider when allow_lan_http=true`
+    );
   }
 
-  // Public IPs, 169.254.*, 0.0.0.0, CGNAT, and public domains over http:// remain rejected even when enabled.
+  // Public IPs, 169.254.*, 0.0.0.0, outside-CGNAT boundaries (100.63.255.255 / 100.128.0.0),
+  // bare/malformed ts.net, and public domains over http:// remain rejected under both false and true.
   for (const rejectedHttp of [
     "http://8.8.8.8:8000/v1",
     "http://169.254.169.254/v1",
     "http://0.0.0.0:11434/v1",
-    "http://100.64.0.1:11434/v1",
+    "http://100.63.255.255:11434/v1",
+    "http://100.128.0.0:11434/v1",
+    "http://[::ffff:100.63.255.255]:11434/v1",
+    "http://[::ffff:100.128.0.0]:11434/v1",
     "http://172.32.0.1:11434/v1",
     "http://[fe80::1]:11434/v1",
+    "http://ts.net:11434/v1",
+    "http://.ts.net:11434/v1",
+    "http://box.ts.net.:11434/v1",
+    "http://foo.ts.net.evil.com:11434/v1",
+    "http://evil-ts.net:11434/v1",
+    "http://-box.ts.net:11434/v1",
+    "http://box-.ts.net:11434/v1",
     "http://example.com/v1",
     "http://api.openai.com/v1",
   ]) {
-    const res = settings.validateEndpointUrlClient(rejectedHttp, true, { allowHttps: true });
-    assert.equal(res.ok, false, `Expected ${rejectedHttp} rejected even when allow_lan_http=true`);
-    assert.ok(res.error && res.error.length > 0, `Expected clear hint for ${rejectedHttp}`);
+    for (const allowLan of [false, true]) {
+      const res = settings.validateEndpointUrlClient(rejectedHttp, allowLan, { allowHttps: true });
+      assert.equal(res.ok, false, `Expected ${rejectedHttp} rejected when allow_lan_http=${allowLan}`);
+      assert.ok(res.error && res.error.length > 0, `Expected clear hint for ${rejectedHttp}`);
+    }
   }
 
-  // Submitting RFC 1918 AI provider and Local OpenAI embedding now succeeds and posts to host.
+  // Submitting Tailscale MagicDNS AI provider and Tailscale CGNAT Local OpenAI embedding succeeds and posts to host.
   postedMessages.length = 0;
+  settings.dom.aiBaseurlInput.value = "http://home.tailnet.ts.net:11434/v1";
   settings.dom.aiProviderForm.dispatchEvent({ type: "submit", bubbles: true });
   assert.equal(postedMessages.at(-1).type, "save_ai_provider");
-  assert.equal(postedMessages.at(-1).base_url, "http://192.168.1.50:11434/v1");
+  assert.equal(postedMessages.at(-1).base_url, "http://home.tailnet.ts.net:11434/v1");
 
   settings.dom.embeddingBackendSelect.value = "local_openai";
-  settings.dom.localOpenAiUrlInput.value = "http://ollama.local:11434/v1";
+  settings.dom.localOpenAiUrlInput.value = "http://100.100.42.9:11434/v1";
   settings.dom.localOpenAiModelInput.value = "nomic-embed-text";
   settings.dom.localOpenAiSaveBtn.click();
   assert.equal(postedMessages.at(-1).type, "set_embedding_config");
-  assert.equal(postedMessages.at(-1).local_openai_url, "http://ollama.local:11434/v1");
+  assert.equal(postedMessages.at(-1).local_openai_url, "http://100.100.42.9:11434/v1");
 });
 
 test("settings.js renders Double-Tap hotkey chips, dispatches double_tap set_hotkey, and records direct Ctrl double-tap (#94)", () => {

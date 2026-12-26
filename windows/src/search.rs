@@ -1226,15 +1226,19 @@ fn evaluate_search_core(
     }
     disambiguate_file_subtitles(&mut out);
     let has_file_hits = out.iter().any(|r| r.kind == ResultKind::File);
+    let cached_status = services.engine.cached_status();
     let diagnostic = diagnose_search_state(
         raw_trimmed,
         engine_error.as_deref(),
-        &services.engine.cached_status(),
+        &cached_status,
         has_file_hits,
         is_zh,
     );
+    let can_allow_web_fallback = diagnostic.as_ref().is_none_or(|diag| {
+        diag.kind == SearchDiagnosticKind::ScopeRestricted && cached_status.total_items > 0
+    });
     if out.is_empty()
-        && diagnostic.is_none()
+        && can_allow_web_fallback
         && !(options.fast_lane_only && requested_mode == Mode::Text)
         && !file_query.is_filtered()
         && is_eligible_web_fallback_query(raw_trimmed)
@@ -6041,7 +6045,7 @@ mod tests {
         assert_eq!(nl_rows.len(), 1);
         assert_eq!(nl_rows[0].kind, ResultKind::QuickAnswer);
 
-        // 6. Active search diagnostic (empty unindexed catalog) suppresses fallback web rows.
+        // 6. Active search diagnostic on truly empty/unindexed catalog (`total_items == 0`) suppresses fallback web rows.
         let empty_db = root.join("empty-index.db");
         let empty_engine = EngineHandle::open(&empty_db).unwrap();
         let empty_services = SearchServices {
@@ -6056,8 +6060,56 @@ mod tests {
             &empty_services,
             SearchEvalOptions::default(),
         );
-        assert!(active_diag.is_some());
+        assert_eq!(
+            active_diag.as_ref().map(|d| &d.kind),
+            Some(&SearchDiagnosticKind::ScopeRestricted)
+        );
         assert!(diag_rows.is_empty());
+
+        // 6b. Populated catalog (`total_items > 0`) with routine protected NTFS unreadable entries
+        // (`entries_unreadable > 0`) preserves PR #130 web search fallback while keeping the
+        // non-destructive ScopeRestricted diagnostic for footer display (#158).
+        let partial_db = root.join("partial-index.db");
+        {
+            let seed_engine = EngineHandle::open(&partial_db).unwrap();
+            seed_engine.index_directory(&root, false).unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&partial_db).unwrap();
+            let scan_raw: String = conn
+                .query_row("SELECT value FROM info WHERE key='scan'", [], |r| r.get(0))
+                .unwrap();
+            let mut scan_json: serde_json::Value = serde_json::from_str(&scan_raw).unwrap();
+            scan_json["entries_unreadable"] = serde_json::json!(14);
+            conn.execute(
+                "UPDATE info SET value=?1 WHERE key='scan'",
+                [serde_json::to_string(&scan_json).unwrap()],
+            )
+            .unwrap();
+        }
+        let partial_engine = EngineHandle::open(&partial_db).unwrap();
+        let partial_status = partial_engine.cached_status();
+        assert!(partial_status.total_items > 0);
+        assert_eq!(partial_status.entries_unreadable, 14);
+        let partial_services = SearchServices {
+            engine: &partial_engine,
+            ..en_services
+        };
+        let (partial_rows, partial_diag) = evaluate_search_with_diagnostics(
+            &QueryState {
+                query: "rust tokio select".to_string(),
+                ..Default::default()
+            },
+            &partial_services,
+            SearchEvalOptions::default(),
+        );
+        assert_eq!(
+            partial_diag.as_ref().map(|d| &d.kind),
+            Some(&SearchDiagnosticKind::ScopeRestricted)
+        );
+        assert_eq!(partial_rows.len(), 1);
+        assert!(is_web_fallback_row(&partial_rows[0]));
+        assert_eq!(partial_rows[0].id, "web-fallback:google");
 
         // 7. Lane 2 lexical fusion drops fallback row when real hits arrive, and keeps it when still empty.
         let fallback_row = rows[0].clone();

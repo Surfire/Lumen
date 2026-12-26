@@ -54,9 +54,29 @@ pub trait HttpTransport: Send + Sync {
     ) -> Result<HttpStreamOutcome>;
 }
 
+impl HttpTransport for lumen_net::PublicHttpClient {
+    fn post_stream(
+        &self,
+        req: &HttpStreamRequest,
+        cancel: &AtomicBool,
+        on_chunk: &mut dyn FnMut(&[u8]) -> Result<bool>,
+    ) -> Result<HttpStreamOutcome> {
+        let mut net_req =
+            lumen_net::HttpStreamRequest::post(&req.url, req.headers.clone(), req.body.clone());
+        net_req.timeout_secs = req.timeout_secs.max(5);
+        net_req.max_response_bytes = MAX_RESPONSE_BYTES;
+        net_req.local_http_policy = req.local_http_policy;
+        let outcome = lumen_net::HttpTransport::post_stream(self, &net_req, cancel, on_chunk)?;
+        Ok(HttpStreamOutcome {
+            status: outcome.status,
+            content_type: outcome.content_type,
+        })
+    }
+}
+
 /// Routes local/LAN `http://` to `lumen_net::LoopbackHttpPool` (enforcing per-request
 /// [`LocalHttpPolicy`], redirect refusal, and resolved-IP validation) and remote `https://`
-/// to an optional native host transport (`URLSession` / `WinHTTP`).
+/// to an optional native host transport (`URLSession`, `WinHTTP`, or `PublicHttpClient`).
 pub struct HybridHttpTransport {
     local_pool: LoopbackHttpPool,
     remote: Option<Arc<dyn HttpTransport>>,
@@ -74,6 +94,14 @@ impl HybridHttpTransport {
             local_pool: LoopbackHttpPool::new(8, limits),
             remote,
         }
+    }
+
+    /// Creates a [`HybridHttpTransport`] wired with [`lumen_net::PublicHttpClient`]
+    /// so standalone headless CLI calls support both local/LAN HTTP and public HTTPS.
+    pub fn new_with_public_https() -> Result<Self> {
+        Ok(Self::new(Some(Arc::new(
+            lumen_net::PublicHttpClient::new()?
+        ))))
     }
 }
 

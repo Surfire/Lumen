@@ -16,7 +16,7 @@ pub enum ProviderApiFormat {
     AnthropicMessages,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentProviderConfig {
     #[serde(default)]
     pub id: String,
@@ -50,6 +50,37 @@ pub enum AgentRunMode {
     LauncherQuick,
     /// Invoked inside the dedicated persistent AI window.
     WorkspaceAgent,
+    /// Invoked from headless CLI (`lumen agent run --mode readonly`).
+    /// Hard-disables MCP tools, hard-allowlists only built-in read-only tools
+    /// (rejecting `run_shell` and all L1/L2 tools), and never writes to `agent.db`.
+    HeadlessReadonly,
+    /// Invoked from headless CLI (`lumen agent run --mode approve`).
+    /// Enforces `ApprovalPolicy::Ask` on every L1/L2/shell/MCP tool and runs
+    /// transiently by default unless `session_id` is explicitly provided.
+    HeadlessApprove,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WebSearchConfig {
+    pub enabled: bool,
+    pub provider: String, // "deepseek" | "tavily" | "exa" | "searxng" | ""
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    pub allow_lan_http: bool,
+    pub allow_web_fetch: bool,
+}
+
+impl WebSearchConfig {
+    pub fn search_enabled(&self) -> bool {
+        self.enabled && !self.provider.trim().is_empty()
+    }
+
+    pub fn fetch_enabled(&self) -> bool {
+        self.enabled || self.allow_web_fetch
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,7 +131,7 @@ pub enum ThinkingLevel {
     High,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RunRequest {
     #[serde(default)]
     pub session_id: Option<String>,
@@ -121,6 +152,8 @@ pub struct RunRequest {
     /// Optional language hint (e.g. "zh-Hans", "en") for UI-facing summaries.
     #[serde(default)]
     pub locale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_search: Option<WebSearchConfig>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

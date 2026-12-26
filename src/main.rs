@@ -3,6 +3,16 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use lumen::{
     ContentFilter, FilenameFilter, GemmaModel, LocalOpenAiConfig, Mode, Model, ModelBackend,
     PdfHelperPolicy, Scope,
+    agent::{
+        AgentRuntime,
+        loop_engine::classify_error_message,
+        tools::search::query_local_index_readonly,
+        types::{
+            AgentEvent, AgentProviderConfig, AgentRunMode, ApprovalDecisionKind, ApprovalPolicy,
+            ApprovalSubmission, ContextAttachment, ProviderApiFormat, RunRequest, ThinkingLevel,
+            WebSearchConfig,
+        },
+    },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -260,6 +270,99 @@ impl From<SearchMode> for Mode {
             SearchMode::All => Self::All,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum HeadlessSearchMode {
+    All,
+    Name,
+    Text,
+    Semantic,
+    Image,
+}
+
+impl HeadlessSearchMode {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Name => "name",
+            Self::Text => "text",
+            Self::Semantic => "semantic",
+            Self::Image => "image",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum CliAgentMode {
+    Readonly,
+    Approve,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum CliAgentApiFormat {
+    #[value(name = "openai_chat", alias = "openai-chat")]
+    OpenAiChat,
+    #[value(name = "anthropic_messages", alias = "anthropic-messages")]
+    AnthropicMessages,
+}
+
+impl From<CliAgentApiFormat> for ProviderApiFormat {
+    fn from(val: CliAgentApiFormat) -> Self {
+        match val {
+            CliAgentApiFormat::OpenAiChat => Self::OpenAiChat,
+            CliAgentApiFormat::AnthropicMessages => Self::AnthropicMessages,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum AgentCommand {
+    /// Run an autonomous agent turn and stream AgentEvent NDJSON lines on stdout.
+    Run(Box<AgentRunArgs>),
+}
+
+#[derive(Args, Clone, Debug)]
+struct AgentRunArgs {
+    goal: String,
+    /// Stream structured NDJSON AgentEvent lines on stdout (enabled by default).
+    #[arg(long)]
+    json: bool,
+    /// Security mode: 'readonly' (hard-allowlisted read-only tools, zero DB writes) or 'approve' (interactive NDJSON approval gate).
+    #[arg(long, value_enum, default_value = "readonly")]
+    mode: CliAgentMode,
+    /// Overall wall-clock timeout in seconds before cancelling the run.
+    #[arg(long, default_value_t = 120)]
+    timeout_secs: u64,
+    /// Explicit OpenAI/Anthropic base URL; when omitted, auto-discovers local Mira on 127.0.0.1:8003.
+    #[arg(long, value_name = "URL")]
+    base_url: Option<String>,
+    /// Model ID; when omitted with local Mira/OpenAI HTTP, selects the first advertised model.
+    #[arg(long, value_name = "ID")]
+    model: Option<String>,
+    #[arg(long, value_enum, default_value = "openai_chat")]
+    api_format: CliAgentApiFormat,
+    /// Opt in to plaintext HTTP on private LAN / Tailscale endpoints.
+    #[arg(long)]
+    allow_lan_http: bool,
+    /// Optional web search provider ('deepseek' | 'tavily' | 'exa' | 'searxng').
+    #[arg(long, value_name = "PROVIDER")]
+    web_search_provider: Option<String>,
+    /// Optional web search endpoint override (required for 'searxng').
+    #[arg(long, value_name = "URL")]
+    web_search_url: Option<String>,
+    /// Enable the SSRF-hardened web_fetch tool.
+    #[arg(long)]
+    enable_web_fetch: bool,
+    /// Working directory for relative tool paths and shell execution.
+    #[arg(long, value_name = "DIR")]
+    workspace: Option<PathBuf>,
+    /// Existing session ID to resume and persist (requires --mode approve).
+    #[arg(long, value_name = "ID")]
+    session: Option<String>,
+    /// Persist a new session to agent.db (requires --mode approve).
+    #[arg(long)]
+    persist: bool,
 }
 #[derive(Args)]
 struct ScopeArgs {
@@ -610,6 +713,24 @@ enum Action {
         #[arg(long)]
         check_access: bool,
     },
+    /// Read-only JSON search over the saved local index (credential-filtered, zero cloud download).
+    Search {
+        query: String,
+        /// Emit compact JSON output (accepted explicitly; default output format).
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        #[arg(long, value_enum, default_value = "all")]
+        mode: HeadlessSearchMode,
+        #[arg(long, value_name = "DIR")]
+        scope: Option<PathBuf>,
+    },
+    /// Headless Personal Agent CLI over NDJSON stdio.
+    Agent {
+        #[command(subcommand)]
+        command: AgentCommand,
+    },
 }
 #[derive(Deserialize)]
 struct Request {
@@ -869,8 +990,532 @@ fn serve_gemma(
     }
 }
 
+fn resolve_headless_index_db(explicit_db: Option<&Path>) -> PathBuf {
+    if let Some(db) = explicit_db {
+        return db.to_path_buf();
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        lumen::standard_database()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let xdg = std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| PathBuf::from(h).join(".local").join("share"))
+            })
+            .unwrap_or_else(std::env::temp_dir)
+            .join("lumen")
+            .join("index.sqlite");
+        if xdg.is_file() {
+            return xdg;
+        }
+        let std_db = lumen::standard_database();
+        if std_db.is_file() {
+            return std_db;
+        }
+        xdg
+    }
+}
+
+fn non_empty_env(keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn fetch_first_local_openai_model(
+    openai_base_url: &str,
+    api_key: Option<&str>,
+    policy: lumen_net::LocalHttpPolicy,
+) -> Result<String> {
+    let models_url = lumen_net::normalize_models_endpoint_with_policy(openai_base_url, policy)?;
+    let pool = lumen_net::LoopbackHttpPool::new_with_policy(
+        1,
+        lumen_net::ResponseLimits {
+            label: "local models discovery",
+            max_headers: 16 * 1024,
+            max_body: 512 * 1024,
+            max_chunk_line: 4 * 1024,
+            max_trailers: 8 * 1024,
+            reject_redirects: true,
+        },
+        policy,
+    );
+    let mut headers = vec![
+        ("Accept".to_owned(), "application/json".to_owned()),
+        ("Connection".to_owned(), "close".to_owned()),
+    ];
+    if let Some(k) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
+        headers.push(("Authorization".to_owned(), format!("Bearer {k}")));
+    }
+    let mut req = lumen_net::HttpStreamRequest::get(models_url, headers)
+        .with_timeout_secs(5)
+        .with_max_response_bytes(512 * 1024)
+        .with_local_http_policy(policy);
+    req.local_http_policy = policy;
+    let resp = pool.send_request_with_policy(&req, policy, &AtomicBool::new(false))?;
+    if !(200..300).contains(&resp.status) {
+        let detail = lumen_net::sanitize_error_body(&resp.body);
+        if detail.is_empty() {
+            anyhow::bail!("GET /models returned HTTP {}", resp.status);
+        }
+        anyhow::bail!("GET /models returned HTTP {}: {detail}", resp.status);
+    }
+    let val: serde_json::Value =
+        serde_json::from_slice(&resp.body).context("invalid JSON payload from GET /models")?;
+    if let Some(arr) = val.get("data").and_then(serde_json::Value::as_array) {
+        for item in arr {
+            if let Some(id) = item
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Ok(id.to_owned());
+            }
+        }
+    }
+    if let Some(arr) = val.get("models").and_then(serde_json::Value::as_array) {
+        for item in arr {
+            let id_opt = item
+                .as_str()
+                .or_else(|| item.get("id").and_then(serde_json::Value::as_str))
+                .or_else(|| item.get("name").and_then(serde_json::Value::as_str));
+            if let Some(id) = id_opt.map(str::trim).filter(|s| !s.is_empty()) {
+                return Ok(id.to_owned());
+            }
+        }
+    }
+    anyhow::bail!("no models advertised at '{openai_base_url}'")
+}
+
+fn resolve_headless_agent_provider(
+    base_url: Option<&str>,
+    model: Option<&str>,
+    api_format: ProviderApiFormat,
+    allow_lan_http: bool,
+    mira_probe_override: Option<&str>,
+) -> Result<AgentProviderConfig> {
+    let explicit_model = model.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(raw_base) = base_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let policy = lumen_net::LocalHttpPolicy::from_allow_lan(allow_lan_http);
+        let api_key = match api_format {
+            ProviderApiFormat::AnthropicMessages => {
+                non_empty_env(&["LUMEN_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"])
+            }
+            ProviderApiFormat::OpenAiChat => non_empty_env(&[
+                "LUMEN_API_KEY",
+                "OPENAI_API_KEY",
+                "MIRA_API_KEY",
+                "DEEPSEEK_API_KEY",
+            ]),
+        };
+        let resolved_model = match explicit_model {
+            Some(m) => m.to_owned(),
+            None if api_format == ProviderApiFormat::OpenAiChat
+                && lumen_net::is_allowed_http_base_url(raw_base, policy) =>
+            {
+                fetch_first_local_openai_model(raw_base, api_key.as_deref(), policy)
+                    .context("no --model specified and failed auto-selecting model from local OpenAI endpoint")?
+            }
+            None => {
+                anyhow::bail!("provider model must not be empty; pass --model <id>");
+            }
+        };
+        return Ok(AgentProviderConfig {
+            id: "cli".to_owned(),
+            name: "CLI Provider".to_owned(),
+            base_url: raw_base.to_owned(),
+            model: resolved_model,
+            api_key,
+            api_format,
+            allow_lan_http,
+        });
+    }
+
+    // No --base-url supplied: auto-probe local Mira (`http://127.0.0.1:8003/.well-known/mira.json`).
+    let discovery = lumen_net::discover_mira(
+        mira_probe_override,
+        lumen_net::LocalHttpPolicy::LoopbackOnly,
+        lumen_net::DEFAULT_MIRA_DISCOVERY_TIMEOUT,
+    )
+    .map_err(|err| {
+        anyhow::anyhow!(
+            "no provider configured (--base-url omitted) and local Mira discovery failed: {err}"
+        )
+    })?;
+    let api_key = non_empty_env(&["LUMEN_API_KEY", "MIRA_API_KEY", "OPENAI_API_KEY"]);
+    if discovery.auth_required && api_key.is_none() {
+        anyhow::bail!(
+            "local Mira v{} requires authentication; set MIRA_API_KEY or LUMEN_API_KEY",
+            discovery.version
+        );
+    }
+    let resolved_model = match explicit_model {
+        Some(m) => m.to_owned(),
+        None => fetch_first_local_openai_model(
+            &discovery.openai_base_url,
+            api_key.as_deref(),
+            lumen_net::LocalHttpPolicy::LoopbackOnly,
+        )
+        .context("discovered local Mira but failed fetching model list from /models")?,
+    };
+    Ok(AgentProviderConfig {
+        id: "mira-local".to_owned(),
+        name: format!("Mira v{}", discovery.version),
+        base_url: discovery.openai_base_url,
+        model: resolved_model,
+        api_key,
+        api_format: ProviderApiFormat::OpenAiChat,
+        allow_lan_http: false,
+    })
+}
+
+fn build_cli_web_search_config(args: &AgentRunArgs) -> Option<WebSearchConfig> {
+    let provider = args
+        .web_search_provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if provider.is_empty() && !args.enable_web_fetch {
+        return None;
+    }
+    let api_key = match provider.as_str() {
+        "deepseek" => non_empty_env(&[
+            "LUMEN_WEB_SEARCH_API_KEY",
+            "DEEPSEEK_API_KEY",
+            "LUMEN_API_KEY",
+        ]),
+        "tavily" => non_empty_env(&["LUMEN_WEB_SEARCH_API_KEY", "TAVILY_API_KEY"]),
+        "exa" => non_empty_env(&["LUMEN_WEB_SEARCH_API_KEY", "EXA_API_KEY"]),
+        "searxng" => non_empty_env(&["LUMEN_WEB_SEARCH_API_KEY", "SEARXNG_API_KEY"]),
+        _ => non_empty_env(&["LUMEN_WEB_SEARCH_API_KEY"]),
+    };
+    Some(WebSearchConfig {
+        enabled: !provider.is_empty(),
+        provider,
+        api_key,
+        base_url: args
+            .web_search_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        allow_lan_http: args.allow_lan_http,
+        allow_web_fetch: args.enable_web_fetch,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum StdinControlFrame {
+    ApprovalResponse {
+        approval_id: String,
+        decision: ApprovalDecisionKind,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    Cancel,
+}
+
+enum HeadlessAgentMsg {
+    Event(Box<AgentEvent>),
+    StdinLine(String),
+    StdinEof,
+}
+
+fn emit_cli_agent_error_and_exit(run_id: &str, session_id: Option<String>, message: &str) -> ! {
+    let classified = classify_error_message(message);
+    let ev = AgentEvent::Error {
+        run_id: run_id.to_owned(),
+        session_id,
+        code: classified.code,
+        message: message.to_owned(),
+        retryable: Some(classified.retryable),
+        suggested_action: Some(classified.suggested_action),
+        retry_after_secs: classified.retry_after_secs,
+        technical_detail: classified.technical_detail,
+    };
+    let _ = write_json_line(&ev);
+    std::process::exit(1);
+}
+
+fn run_headless_agent_cli(explicit_db: Option<&Path>, args: AgentRunArgs) -> Result<()> {
+    let _ = args.json;
+    if args.mode == CliAgentMode::Readonly && (args.persist || args.session.is_some()) {
+        emit_cli_agent_error_and_exit(
+            "run_init",
+            None,
+            "--persist and --session require --mode approve; --mode readonly never writes to agent.db",
+        );
+    }
+
+    let index_db = resolve_headless_index_db(explicit_db);
+    let agent_home_dir = match explicit_db {
+        Some(custom_db) => custom_db
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("agent"),
+        None => lumen::agent::default_agent_home(),
+    };
+    let agent_db_path = agent_home_dir.join("agent.db");
+
+    let provider = match resolve_headless_agent_provider(
+        args.base_url.as_deref(),
+        args.model.as_deref(),
+        args.api_format.into(),
+        args.allow_lan_http,
+        None,
+    ) {
+        Ok(p) => p,
+        Err(err) => emit_cli_agent_error_and_exit("run_init", None, &format!("{err:#}")),
+    };
+
+    let runtime = match AgentRuntime::open_headless(
+        agent_db_path,
+        index_db.is_file().then_some(index_db),
+        agent_home_dir,
+        None,
+    ) {
+        Ok(rt) => rt,
+        Err(err) => emit_cli_agent_error_and_exit("run_init", None, &format!("{err:#}")),
+    };
+
+    let workspace_dir = args
+        .workspace
+        .clone()
+        .or_else(|| std::env::current_dir().ok());
+
+    let session_id = match args.mode {
+        CliAgentMode::Readonly => None,
+        CliAgentMode::Approve => {
+            if let Some(sid) = args
+                .session
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(sid.to_owned())
+            } else if args.persist {
+                match runtime.store().create_session(
+                    &args.goal,
+                    workspace_dir.as_deref().and_then(Path::to_str),
+                    Some(&provider.id),
+                    Some(&provider.model),
+                ) {
+                    Ok(created) => Some(created.id),
+                    Err(err) => {
+                        emit_cli_agent_error_and_exit("run_init", None, &format!("{err:#}"))
+                    }
+                }
+            } else {
+                None
+            }
+        }
+    };
+
+    let run_mode = match args.mode {
+        CliAgentMode::Readonly => AgentRunMode::HeadlessReadonly,
+        CliAgentMode::Approve => AgentRunMode::HeadlessApprove,
+    };
+    let web_search = build_cli_web_search_config(&args);
+    let req = RunRequest {
+        session_id: session_id.clone(),
+        prompt: args.goal.clone(),
+        mode: run_mode,
+        approval_policy: ApprovalPolicy::Ask,
+        thinking_level: ThinkingLevel::Auto,
+        workspace_dir,
+        provider,
+        context: ContextAttachment::default(),
+        max_steps: None,
+        locale: None,
+        web_search,
+    };
+
+    install_stream_stop_handler();
+    let (tx, rx) = std::sync::mpsc::channel::<HeadlessAgentMsg>();
+
+    if args.mode == CliAgentMode::Approve {
+        let tx_stdin = tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("lumen-agent-stdin".into())
+            .spawn(move || {
+                let stdin = io::stdin();
+                let mut reader = stdin.lock();
+                let mut buf = Vec::new();
+                loop {
+                    buf.clear();
+                    match std::io::Read::take(&mut reader, 64 * 1024).read_until(b'\n', &mut buf) {
+                        Ok(0) | Err(_) => {
+                            let _ = tx_stdin.send(HeadlessAgentMsg::StdinEof);
+                            break;
+                        }
+                        Ok(_) => {
+                            if let Ok(line) = String::from_utf8(buf.clone()) {
+                                let trimmed = line.trim();
+                                if !trimmed.is_empty()
+                                    && tx_stdin
+                                        .send(HeadlessAgentMsg::StdinLine(trimmed.to_owned()))
+                                        .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+    }
+
+    let tx_events = tx.clone();
+    let run_id = match runtime.start_run(req, move |ev| {
+        let _ = tx_events.send(HeadlessAgentMsg::Event(Box::new(ev)));
+    }) {
+        Ok(id) => id,
+        Err(err) => emit_cli_agent_error_and_exit("run_init", session_id, &format!("{err:#}")),
+    };
+    drop(tx);
+
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_secs(args.timeout_secs.max(1));
+    let mut pending_approval_id: Option<String> = None;
+    let mut stdin_eof_seen = false;
+    let mut cancel_sent = false;
+    let mut timed_out = false;
+    let mut exit_failed = false;
+
+    loop {
+        if !cancel_sent {
+            if STOP_STREAM.load(Ordering::Acquire) {
+                let _ = runtime.cancel_run(&run_id);
+                cancel_sent = true;
+                exit_failed = true;
+            } else if std::time::Instant::now() >= deadline {
+                timed_out = true;
+                let _ = runtime.cancel_run(&run_id);
+                cancel_sent = true;
+                exit_failed = true;
+            }
+        }
+
+        match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+            Ok(HeadlessAgentMsg::Event(ev_box)) => {
+                let ev = *ev_box;
+                if let AgentEvent::ApprovalRequired { ref prompt } = ev {
+                    pending_approval_id = Some(prompt.approval_id.clone());
+                }
+                let is_terminal =
+                    matches!(ev, AgentEvent::TurnDone { .. } | AgentEvent::Error { .. });
+                match &ev {
+                    AgentEvent::Error { .. } => exit_failed = true,
+                    AgentEvent::TurnDone {
+                        cancelled: true, ..
+                    } => exit_failed = true,
+                    _ => {}
+                }
+                write_json_line(&ev)?;
+
+                // If stdin already hit EOF before or right as ApprovalRequired arrived, deny immediately instead of hanging!
+                if stdin_eof_seen && let Some(aid) = pending_approval_id.take() {
+                    let _ = runtime.submit_approval(&ApprovalSubmission {
+                        run_id: run_id.clone(),
+                        approval_id: aid,
+                        decision: ApprovalDecisionKind::Deny,
+                        note: Some("stdin reached EOF while waiting for approval".to_owned()),
+                    });
+                    let _ = runtime.cancel_run(&run_id);
+                    cancel_sent = true;
+                }
+
+                if is_terminal {
+                    break;
+                }
+            }
+            Ok(HeadlessAgentMsg::StdinLine(line)) => {
+                if let Ok(ctrl) = serde_json::from_str::<StdinControlFrame>(&line) {
+                    match ctrl {
+                        StdinControlFrame::ApprovalResponse {
+                            approval_id,
+                            decision,
+                            note,
+                        } => {
+                            if pending_approval_id.as_deref() == Some(approval_id.as_str()) {
+                                pending_approval_id = None;
+                            }
+                            let _ = runtime.submit_approval(&ApprovalSubmission {
+                                run_id: run_id.clone(),
+                                approval_id,
+                                decision,
+                                note,
+                            });
+                        }
+                        StdinControlFrame::Cancel => {
+                            let _ = runtime.cancel_run(&run_id);
+                            cancel_sent = true;
+                            exit_failed = true;
+                        }
+                    }
+                }
+            }
+            Ok(HeadlessAgentMsg::StdinEof) => {
+                stdin_eof_seen = true;
+                if let Some(aid) = pending_approval_id.take() {
+                    let _ = runtime.submit_approval(&ApprovalSubmission {
+                        run_id: run_id.clone(),
+                        approval_id: aid,
+                        decision: ApprovalDecisionKind::Deny,
+                        note: Some("stdin reached EOF while waiting for approval".to_owned()),
+                    });
+                    let _ = runtime.cancel_run(&run_id);
+                    cancel_sent = true;
+                    exit_failed = true;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    runtime.cancel_all_and_wait();
+    if timed_out {
+        let ev = AgentEvent::Error {
+            run_id,
+            session_id,
+            code: "timeout".to_owned(),
+            message: format!("agent run timed out after {}s", args.timeout_secs.max(1)),
+            retryable: Some(true),
+            suggested_action: Some("retry".to_owned()),
+            retry_after_secs: None,
+            technical_detail: None,
+        };
+        let _ = write_json_line(&ev);
+        std::process::exit(1);
+    }
+    if exit_failed {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    let explicit_db = cli.db.clone();
     let db = cli.db.unwrap_or_else(lumen::standard_database);
     match cli.command {
         Action::Index(args) => {
@@ -1197,6 +1842,56 @@ fn main() -> Result<()> {
                 check_access,
             )?;
         }
+        Action::Search {
+            query,
+            json: _,
+            limit,
+            mode,
+            scope,
+        } => {
+            let search_db = resolve_headless_index_db(explicit_db.as_deref());
+            let resolved_scope = match scope {
+                Some(raw_scope) => match lumen::agent::policy::resolve_tool_path(
+                    &raw_scope.to_string_lossy(),
+                    std::env::current_dir().ok().as_deref(),
+                ) {
+                    Ok(p) => Some(p),
+                    Err(err) => {
+                        write_json_line(&json!({
+                            "ok": false,
+                            "error": {
+                                "code": "invalid_scope",
+                                "message": format!("{err:#}"),
+                            }
+                        }))?;
+                        std::process::exit(1);
+                    }
+                },
+                None => None,
+            };
+            match query_local_index_readonly(
+                &search_db,
+                &query,
+                mode.as_str(),
+                limit,
+                resolved_scope.as_deref(),
+            ) {
+                Ok(report) => write_json_line(&report)?,
+                Err(err) => {
+                    write_json_line(&json!({
+                        "ok": false,
+                        "error": {
+                            "code": "search_failed",
+                            "message": format!("{err:#}"),
+                        }
+                    }))?;
+                    std::process::exit(1);
+                }
+            }
+        }
+        Action::Agent { command } => match command {
+            AgentCommand::Run(args) => run_headless_agent_cli(explicit_db.as_deref(), *args)?,
+        },
     }
     Ok(())
 }
@@ -1338,6 +2033,117 @@ mod tests {
         assert!(Cli::try_parse_from(["lumen", "model-status", "--language", "zh"]).is_ok());
         assert!(Cli::try_parse_from(["lumen", "embed", "--bge"]).is_err());
         assert!(Cli::try_parse_from(["lumen", "model-status", "--bge-home", "/tmp"]).is_err());
+    }
+
+    #[test]
+    fn headless_search_and_agent_cli_flags_parse_and_auto_discover_local_mira() {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
+            thread,
+        };
+
+        assert!(
+            Cli::try_parse_from([
+                "lumen",
+                "search",
+                "quarterly report",
+                "--json",
+                "--limit",
+                "10",
+                "--mode",
+                "all",
+                "--scope",
+                "/tmp",
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "lumen",
+                "agent",
+                "run",
+                "summarize repository",
+                "--json",
+                "--mode",
+                "readonly",
+                "--timeout-secs",
+                "90",
+                "--api-format",
+                "anthropic_messages",
+                "--web-search-provider",
+                "searxng",
+                "--web-search-url",
+                "http://127.0.0.1:8080",
+                "--enable-web-fetch",
+                "--workspace",
+                "/tmp",
+            ])
+            .is_ok()
+        );
+
+        // Mock local Mira serving `/.well-known/mira.json` and `/v1/models`.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&mut sock);
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                loop {
+                    let mut h = String::new();
+                    reader.read_line(&mut h).unwrap();
+                    if h.trim().is_empty() {
+                        break;
+                    }
+                }
+                let body = if req_line.starts_with("GET /.well-known/mira.json ") {
+                    serde_json::json!({
+                        "service": "mira",
+                        "version": "0.5.0",
+                        "openai_base_url": format!("http://127.0.0.1:{port}/v1"),
+                        "auth_required": false,
+                        "capabilities": ["chat", "embeddings"],
+                        "local_models": 2,
+                        "cloud_providers": 1
+                    })
+                    .to_string()
+                } else {
+                    assert!(
+                        req_line.starts_with("GET /v1/models "),
+                        "unexpected request: {req_line}"
+                    );
+                    serde_json::json!({
+                        "data": [
+                            { "id": "qwen3-coder-30b" },
+                            { "id": "deepseek-chat" }
+                        ]
+                    })
+                    .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let resolved = resolve_headless_agent_provider(
+            None,
+            None,
+            ProviderApiFormat::OpenAiChat,
+            false,
+            Some(&format!("http://127.0.0.1:{port}")),
+        )
+        .unwrap();
+        assert_eq!(resolved.id, "mira-local");
+        assert_eq!(resolved.base_url, format!("http://127.0.0.1:{port}/v1"));
+        assert_eq!(resolved.model, "qwen3-coder-30b");
+        assert_eq!(resolved.api_format, ProviderApiFormat::OpenAiChat);
+        srv.join().unwrap();
     }
 
     #[test]

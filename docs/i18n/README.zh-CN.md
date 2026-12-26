@@ -124,6 +124,36 @@ Read https://surfire.github.io/Lumen/SKILL.md and set up Lumen on this machine.
 <a id="benchmarks"></a>
 ## 实测性能表现
 
+### 50 万文件同层 GUI 120fps 黑盒横评（`v0.15.0` · 开源可复现 [`benchmarks/launcher-bench/`](../../benchmarks/launcher-bench/)）
+
+严格遵循 [基准测试协议](../BENCHMARK.md) 同层 GUI 规则，基于未修改的正式版二进制、`ScreenCaptureKit`/`BitBlt` 像素录屏与 34-bit 光学同步条实测（采样自 `v0.15.0-rc.3` build 93，macOS 与 Windows 严格分表不混比）：
+
+- **macOS 4 强黑盒横评（`Apple M5 Max · macOS 27.0.1 · 50 万 APFS 文件`）** — [`benchmarks/v0.15-macos-shootout.md`](../../benchmarks/v0.15-macos-shootout.md)：
+  - **唤起延迟 `p95`**：**`24.0 ms`**（`p50 8.0 ms`），较 Spotlight（`64.0 ms`）快 **2.7×**，较 Raycast Root（`479.0 ms`）快 **20×**。
+  - **搜索出屏 `p95` 与召回**：**`14.0 ms`**、非拼音 Top-5 召回 **`100.0%`**（`90/90`）、拼音首字母 **`30/30`（`9.0 ms`）**（Spotlight 与 Raycast 均为 `0/30`）；**新文件可搜 `p95` 仅 `1.22 s`**（较 Raycast `3.73 s` 快 **3×**），且完全独立于 macOS 系统共享进程 `mds/mds_stores`（本机实测达 **`2,068.6 MiB`**）。
+
+<div align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/bench-shootout-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="../assets/bench-shootout-light.svg">
+  <img src="../assets/bench-shootout-light.svg" width="920" alt="macOS 50 万文件黑盒横评：Lumen 24 ms 唤起 / 14 ms 命中 / 1.22 s 新文件可搜对比 Spotlight 与 Raycast">
+</picture>
+</div>
+
+- **Windows 11 同机黑盒横评（`Ryzen 7 5800X · Windows 11 26300 · 50 万 NTFS 文件`）** — [`benchmarks/v0.15-windows-shootout.md`](../../benchmarks/v0.15-windows-shootout.md)：
+  - **唤起延迟 `p95`**：**`44.1 ms`**，快于 Everything `1.4`（`57.2 ms`，快 **22.8%**）；非拼音 Top-5 召回 **`100.0%`**（`90/90`），拼音首字母 **`30/30`（`66.8 ms`）**。
+  - **常驻内存（Private WS）**：Lumen 核心仅 **`87.7 MiB`**（较 Everything `342.2 MiB` 省 **74.4%**），即使同时开启本地离线 AI（`llama-server`）总计 **`183.3 MiB`** 仍省 **46.4%**。（*诚实边界：Everything 为纯 NTFS 文件名检索参考，不含启动器/预览/AI，其纯文件名搜索 `p95 37.4 ms` 快于 Lumen 的 `54.9 ms`。*）
+
+<div align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/bench-win-shootout-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="../assets/bench-win-shootout-light.svg">
+  <img src="../assets/bench-win-shootout-light.svg" width="920" alt="Windows 11 50 万文件黑盒横评：Lumen 44.1 ms 唤起 / 100% 召回 / 87.7-183.3 MiB 内存对比 Everything">
+</picture>
+</div>
+
+### 同层 CLI 与内存引擎基准
+
 <div align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/benchmark-dark.svg">
@@ -183,19 +213,19 @@ python3 scripts/benchmark.py --entries 500000 --profile 8gb
 1. **零遥测与不可逆哈希**：无统计埋点、无账号体系、无后台上传。使用频率偏好仅存不可逆 `SHA-256` 哈希，不存明文路径；只有当你主动按回车提交 `tr` / `ai` 至自己配置的远端端点时才发出请求。
 2. **绝不静默下载云盘文件**：对 iCloud Drive（`SF_DATALESS` + `O_NOFOLLOW_ANY`）与 OneDrive（`FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS`）的仅在线占位文件仅索引元数据，绝不在被动扫描或搜索时触发下载。
 3. **密码框硬中止与剪贴板默认关闭**：焦点处于密码输入框或 5 类密码管理器标记时硬中止读取选区和剪贴板；双端剪贴板历史均**默认关闭**，跳过 `rdpclip.exe` 等远程桌面剪贴板桥接，并把 60 秒内存临时取用与硬盘落盘彻底隔离。
-4. **最小权限与可验证更新**：基础搜索、预览、短语、词典和汇率无需辅助功能权限；自动更新强制校验 `ECDSA P-256 + SHA-256` 信封并防降级回滚；`v0.12.1+` 新增一键 **导出脱敏诊断报告**（自动剔除用户名、密钥、搜索词与路径）。
+4. **最小权限、验签更新与 SLSA 来源证明**：基础搜索、预览、短语、词典和汇率无需辅助功能权限；自动更新强制校验 `ECDSA P-256 + SHA-256` 信封并防降级回滚，发行资产附带 **GitHub SLSA Provenance v1** 构建来源证明，支持一键 **导出脱敏诊断报告**（自动剔除用户名、密钥、搜索词与路径）。
 
 ---
 
 <a id="workflows"></a>
 ## 核心工作流
 
-- **01 · 全盘 Rust 秒搜与通用预览**：共享 `crates/lumen-domain` 将文件名、拼音全拼/首字母、驼峰缩写、1 字符拼写容错、`content_cjk_bigram` 与语义向量通过 RRF 统一融合，防止目录名把唯一正文命中挤出前排。按 `⌘Y` / `Ctrl+Y` 或 `Space` 预览 Markdown、Word/RTF、多表 Excel、代码与高亮页码 PDF。
-- **02 · 文件弹窗 Quick Switch 与 `Tab` 路径钻取**：在「打开/保存」弹窗里置顶当前访达/资源管理器文件夹或模糊跳转全盘，保留保存文件名；对目录按 `Tab` 进入面包屑子目录筛选，按 `⌘K` / `Ctrl+K` 直达 AI 工具打开、终端、复制文件或 Windows 管理员运行（`Ctrl+Shift+Enter`）。
-- **03 · 双击修饰键唤醒、单键 `Win` 与全量自定义快捷键（`v0.13.0`）**：共享纯 Rust `DoubleTapState` 状态机，支持 macOS 双击 `Ctrl`/`Option`/`Shift`/`Cmd` 与 Windows 双击 `Ctrl`/`Alt`/`Shift`/`Win`（以及单敲 `Win`/`RWin`），并开放全量面板动作快捷键自定义、实时系统冲突检测与一键互换/重置。
-- **04 · 划词直通、永久短语与剪贴板历史增强（`v0.13.0`）**：跨原生应用、浏览器及 Electron/VS Code 抓取选区文本或最多 32 个文件（`tr` + `⌘↵` / `Ctrl+↵` 原位替换）；永久短语支持 `{{date}}`/`{{clipboard}}` 模板变量。剪贴板历史增强（`#87` / PR `#98`）新增独立热键无前缀直达、精确 `图片`/`image` 筛选、原生 `Shift`/`⌘`/`Ctrl` 与带序号多选、行内编辑与自定义分隔符合并、图文混选富文本粘贴（RTFD/`CF_HTML`）、`⌘/Ctrl+↵` 粘贴并返回、删除确认弹窗及按时间×类型清理。
-- **05 · Personal Agent 2.0、并行多会话与可选局域网 HTTP（`v0.13.0`）**：`ai` / `qa` 快答附带 `[1] file.pdf · P.12` 点击跳页与 Diff 审批卡（自动备份一键回退）。Windows 新增**并行多会话 Agent** 对齐 macOS。支持一键部署 **Gemma 2**、本地 **oMLX / Ollama**（`127.0.0.1`）以及**默认关闭、按需开启的局域网/私网 HTTP**（`192.168.x.x` / `*.local`，`#93`）、`MEMORY.md`、`SKILL.md` 及纯 Rust MCP。
-- **06 · 电池优先 Schema v6、一键迁移与 8 国原生界面（`v0.13.0`）**：`PowerPolicy` + E-core / EcoQoS 在电池模式下自动延后重型向量/图像构建，Schema v6 外置 `content_fts` 与 `scope_policy_v7` 消除双倍正文存储并实现 O(1) 语义覆盖率查询；支持从 Alfred/Raycast 无密钥预览导入、`win 21` 自适应分屏、`$100 to cny` 离线汇率换算与 8 国母语界面。
+- **01 · 全盘 Rust 秒搜、全格式预览与零死胡同兜底**：共享 `crates/lumen-domain` 将文件名、拼音全拼/首字母、驼峰缩写、1 字符拼写容错、`content_cjk_bigram` 与语义向量通过 RRF 统一融合，本地无命中时自动提供网页搜索兜底。按 `⌘Y` / `Ctrl+Y` 或 `Space` 预览 Markdown、Word/RTF、多表 Excel、代码与高亮页码 PDF。
+- **02 · 文件弹窗 Quick Switch、右键秒填与 Arke 适配**：搜索结果右键一键填入当前「打开/保存」文件对话框（另存为严格保留文件名、后台弹窗不抢回车），Windows 同步支持原生资源管理器与第三方 **Arke** 文件管理器。对目录按 `Tab` 稳定下钻，按 `⌘K` / `Ctrl+K` 直达 AI 工具、终端或管理员启动。
+- **03 · 双击修饰键唤醒、单键 `Win` 与全量自定义快捷键**：共享纯 Rust `DoubleTapState` 状态机，支持 macOS 双击 `Ctrl`/`Option`/`Shift`/`Cmd` 与 Windows 双击 `Ctrl`/`Alt`/`Shift`/`Win`（以及单敲 `Win`/`RWin`），开放全量面板动作快捷键自定义、实时系统冲突检测与一键互换/重置。
+- **04 · 划词直通、永久短语与私密剪贴板历史**：跨原生应用、浏览器及 Electron/VS Code 抓取选区文本或最多 32 个文件（`tr` + `⌘↵` / `Ctrl+↵` 原位替换）；永久短语支持 `{{date}}`/`{{clipboard}}` 模板变量。默认关闭的剪贴板历史提供独立热键直达、忽略应用名单、`Shift`/`⌘`/`Ctrl` 与序号多选、行内编辑合并、图文混贴（RTFD/`CF_HTML`）与 `⌘/Ctrl+↵` 粘贴并返回。
+- **05 · 毫秒离线 AI 搜图（`img`）、Personal Agent 2.0 与 Tailscale 接入（`v0.15.0`）**：显式 `img <关键词>` 收口至 310 MB 纯文本塔（**省 555 MB 内存**）并彻底解耦文本/图片语义通道（27.8 GB / 3 万图实库并发 **`69.6 ms`** 返 48 条，峰值内存直降 **69%**），支持滚底动态扩容 `48 → 240`。Personal Agent 2.0 补齐 Windows `@` 搜文件、拖拽附件、结构化错误恢复卡与并行多会话，支持一键 Gemma 2、oMLX/Ollama 与默认关闭、按需开启的 **局域网与 Tailscale HTTP**（`192.168.x.x`、`100.64.0.0/10`、`fd7a::/48`、`*.ts.net`）。
+- **06 · 电池优先 Schema v6、独立索引总开关与 8 国原生界面**：支持随时关闭「启用文件索引」总开关将 Windows 内存直降 **95%**（应用启动、计算器、剪贴板与 AI 照常可用）；`PowerPolicy` + E-core / EcoQoS 与 Schema v6 / NTFS MFT 并发对账兼顾续航与速度，内置 Alfred/Raycast 导入、`win 21` 分屏、离线汇率与 8 国原生界面。
 
 ---
 
@@ -208,7 +238,7 @@ python3 scripts/benchmark.py --entries 500000 --profile 8gb
 | **协议与费用** | **MIT · 永久免费 $0** | 系统内置 | 基础免费 / Pro &amp; AI 付费 | Powerpack 付费 | 闭源免费软件 |
 | **全盘速度与内存** | **0.36–0.93 ms**（50 万文件 `42.6–70.1 MiB`） | 新建/中文索引常偏慢 | 依赖 Spotlight/基础索引 | 依赖 Spotlight | **亚毫秒 NTFS MFT** |
 | **打开/保存弹窗秒切** | **原生内置** | 无 | 无 | 无 | 需配 Listary 等第三方 |
-| **离线本地 / 局域网 AI 与 PDF RAG** | **内置（Gemma 2 / Ollama / 可选 LAN）** | 绑定系统/云端 | 需付费订阅或 BYOK | 仅靠工作流扩展 | 无 |
+| **离线本地 / 局域网 / Tailscale AI 与搜图** | **内置（Gemma 2 / Ollama / LAN 与 Tailscale）** | 绑定系统/云端 | 需付费订阅或 BYOK | 仅靠工作流扩展 | 无 |
 | **图文多选剪贴板历史** | **内置（默认关闭 · RTFD/`CF_HTML`）** | 无 | 基础 / Pro 历史 | Powerpack 付费 | 无 |
 | **资源管理器空格 QuickLook** | **原生内置（Windows）** | 仅 macOS 访达 | 无 | 无 | 需装第三方 QuickLook |
 | **原生中文拼音/双字加速** | **原生内置** | 部分支持 | 基础支持 | 需装扩展 | 需装外挂插件 |
@@ -217,7 +247,7 @@ python3 scripts/benchmark.py --entries 500000 --profile 8gb
 **什么时候不该换掉你手里的工具？**
 - **重度依赖 Raycast / Alfred 的数百个第三方 SaaS 扩展**（Linear、Jira、Figma、Notion）：完全不需要卸载，把它们留在 `⌘Space`，把 Lumen 绑成 `⌥Space` 共存即可。
 - **macOS 代码签名现状**：社区版目前为自签名，未购买 Apple 付费公证，首次安装需要使用 `--no-quarantine` 或执行一次 `xattr`。
-- **Linux 桌面**：暂不支持（目前仅支持 `macOS 14+` 与 `Windows 10/11 x64`）。
+- **Linux 桌面**：共享 Rust 核心与 CLI 已通过 Linux `x86_64` CI（Phase 0），原生 Linux GUI 桌面端尚未发布（桌面应用目前支持 `macOS 14+` 与 `Windows 10/11 x64`）。
 
 ---
 

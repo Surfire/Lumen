@@ -123,6 +123,36 @@ Or install manually (verified against `SHA256SUMS.txt` on every release):
 
 ## Verified Benchmarks
 
+### 500K Same-Layer GUI Black-Box Shootout (`v0.15.0` · Reproducible via [`benchmarks/launcher-bench/`](benchmarks/launcher-bench/))
+
+Measured via unmodified retail binaries with pixel-level 120fps `ScreenCaptureKit` / `BitBlt` + 34-bit optical sync bar (`docs/BENCHMARK.md` same-layer GUI rules; sampled on `v0.15.0-rc.3` build 93, strictly separated by OS):
+
+- **macOS (`Apple M5 Max · macOS 27.0.1 · 500,000 APFS Files`)** — [`benchmarks/v0.15-macos-shootout.md`](benchmarks/v0.15-macos-shootout.md):
+  - **GUI Wake `p95`**: **24.0 ms** (`p50 8.0 ms`) — **2.7× faster** than Spotlight (`64.0 ms`) and **20× faster** than Raycast Root (`479.0 ms`).
+  - **File Hit `p95` &amp; Recall**: **14.0 ms** with **100.0%** Top-5 recall (`90/90`) + **100%** Pinyin initials (`30/30`, `9.0 ms`, Capability Gap on Spotlight/Raycast); **New-File Searchable `p95`: 1.22 s** (**3× faster** than Raycast `3.73 s`), with zero dependence on macOS's `2,068.6 MiB` shared `mds`/`mds_stores`.
+
+<div align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-shootout-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/bench-shootout-light.svg">
+  <img src="docs/assets/bench-shootout-light.svg" width="920" alt="macOS 500K Black-Box Launcher Shootout: Lumen 24 ms wake / 14 ms hit / 1.22 s new-file searchable vs Spotlight and Raycast">
+</picture>
+</div>
+
+- **Windows 11 (`Ryzen 7 5800X · Windows 11 26300 · 500,000 NTFS Files`)** — [`benchmarks/v0.15-windows-shootout.md`](benchmarks/v0.15-windows-shootout.md):
+  - **GUI Wake `p95`**: **44.1 ms** vs. Everything `1.4` (`57.2 ms`, **22.8% faster**), **100.0%** Top-5 recall (`90/90`) + **100%** Pinyin initials (`30/30`, `66.8 ms`).
+  - **RAM**: Lumen core Private WS is **87.7 MiB** (**74.4% less** than Everything `342.2 MiB`), or **183.3 MiB** with local `llama-server` AI active (**46.4% less**). *(Honest boundary: Everything is a pure NTFS filename reference without launcher/AI/previews and reaches `37.4 ms` hit `p95` vs. Lumen's `54.9 ms`.)*
+
+<div align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-win-shootout-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/bench-win-shootout-light.svg">
+  <img src="docs/assets/bench-win-shootout-light.svg" width="920" alt="Windows 11 500K Black-Box Launcher Shootout: Lumen 44.1 ms wake / 100% recall / 87.7-183.3 MiB Private WS vs Everything NTFS reference">
+</picture>
+</div>
+
+### Same-Layer CLI &amp; In-Memory Engine Benchmarks
+
 <div align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmark-dark.svg">
@@ -181,18 +211,18 @@ python3 scripts/benchmark.py --entries 500000 --profile 8gb
 1. **Zero Telemetry &amp; Hashed Affinity**: No analytics, accounts, or background uploads. Frecency is stored as irreversible `SHA-256` hashes—never plaintext paths. AI requests leave your machine only when you explicitly invoke `tr` / `ai` toward a remote endpoint you configured.
 2. **Zero Silent Cloud Hydration**: Online-only placeholders in iCloud Drive and OneDrive (`SF_DATALESS` + `O_NOFOLLOW_ANY` on macOS; `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS` on Windows) are indexed strictly by metadata without triggering downloads.
 3. **Hard Password &amp; Clipboard Guardrails**: Focused password fields and 5 password-manager markers hard-abort before touching selection or clipboard fallback. Clipboard history is **off by default** on both OSes, skips remote-desktop bridges (`rdpclip.exe`, Microsoft Remote Desktop), and keeps 60-second ephemeral quick-pick separate from disk storage.
-4. **Minimal Permissions &amp; Signed Updates**: Search, previews, Snippets, Dictionary, and FX math work without Accessibility. Auto-updates verify `ECDSA P-256 + SHA-256` envelopes with monotonic rollback protection, and `v0.12.1+` adds one-click **redacted diagnostic export** (stripping usernames, tokens, search terms, and file paths).
+4. **Minimal Permissions, Signed Updates &amp; SLSA Provenance**: Search, previews, Snippets, Dictionary, and FX math work without Accessibility. Auto-updates verify `ECDSA P-256 + SHA-256` envelopes with monotonic rollback protection, releases ship **GitHub SLSA Provenance v1** build attestations, and one-click **redacted diagnostic export** strips usernames, tokens, search terms, and file paths.
 
 ---
 
 ## Core Workflows
 
-- **01 · Whole-Disk Rust Search &amp; Universal Previews**: Shared `crates/lumen-domain` fuses filename, pinyin/initials, camelCase acronyms, 1-char typos, `content_cjk_bigram`, and semantic vectors via RRF without letting directory matches bury exact content hits. Inspect Markdown, Word/RTF, multi-sheet Excel, code, and highlighted PDFs via `⌘Y` / `Ctrl+Y` or `Space`.
-- **02 · Open/Save Dialog Quick Switch &amp; `Tab` Breadcrumbs**: Pin open Finder/Explorer folders or jump across disk inside any Save/Open sheet while keeping your Save filename intact. Hit `Tab` on any directory for space-safe breadcrumb drilling or `⌘K` / `Ctrl+K` for Open in AI Tools, Terminal, Copy File, or Windows `Ctrl+Shift+Enter` Run as Admin.
-- **03 · Double-Tap Modifier Wake, Single-Key `Win` &amp; Custom Keybindings (`v0.13.0`)**: Bind double-tap `Ctrl` / `Option` / `Shift` / `Cmd` (macOS) or `Ctrl` / `Alt` / `Shift` / `Win` (Windows) via a shared pure-Rust `DoubleTapState` machine, single-tap `Win` / `RWin` on Windows, and full custom panel action shortcuts with live OS conflict detection and one-click swap/reset.
-- **04 · Selection Pass-Through, Snippets &amp; Enhanced Clipboard (`v0.13.0`)**: Capture selected text or up to 32 files across native apps, browsers, and Electron/VS Code (`tr` + `⌘↵` / `Ctrl+↵` in-place replace); keep `{{date}}`/`{{clipboard}}` templates in permanent Snippets. Enhanced clipboard history (`#87` / PR `#98`) adds a dedicated global hotkey with prefix-free search, exact `image`/`图片` filtering, native `Shift`/`⌘`/`Ctrl` &amp; numbered multi-select, inline text editing &amp; custom-separator merge, mixed text+image rich paste (RTFD/`CF_HTML`), `⌘/Ctrl+↵` paste-and-return, delete confirmation, and age×type cleanup.
-- **05 · Personal Agent 2.0, Parallel Sessions &amp; Opt-In LAN AI (`v0.13.0`)**: Inline `ai` / `qa` answers cite clickable `[1] file.pdf · P.12` pages with diff approval cards and Auto Safe backups. Windows now supports **parallel multi-session Agent runs** aligned with macOS. Runs with 1-click **Gemma 2**, local **oMLX / Ollama** (`127.0.0.1`), and **opt-in LAN / private-network HTTP** (`192.168.x.x` / `*.local`, loopback-only by default; `#93`), plus `MEMORY.md`, `SKILL.md`, and pure-Rust MCP tools.
-- **06 · Battery-First Schema v6, Migration &amp; 8 Native Languages (`v0.13.0`)**: `PowerPolicy` + E-core / EcoQoS throttling defers heavy embedding on battery, while Schema v6 external-content `content_fts` and `scope_policy_v7` eliminate duplicate text storage and deliver O(1) semantic coverage. Preview-import Alfred/Raycast without secrets; tile windows (`win 21`, `win restore`); convert currencies offline (`$100 to cny`); ships in 8 native UI languages.
+- **01 · Whole-Disk Rust Search, Universal Previews &amp; Zero-Dead-End Fallback**: Shared `crates/lumen-domain` fuses filename, pinyin/initials, camelCase acronyms, 1-char typos, `content_cjk_bigram`, and semantic vectors via RRF, with automatic web-search fallback on zero local matches. Inspect Markdown, Word/RTF, multi-sheet Excel, code, and highlighted PDFs via `⌘Y` / `Ctrl+Y` or `Space`.
+- **02 · Open/Save Dialog Quick Switch, Right-Click Fill &amp; Arke Support**: Right-click any hit to send it straight into an active Open/Save dialog (Save keeps your filename intact and background dialogs never hijack Return), with Windows Explorer &amp; third-party **Arke** file-manager support. Hit `Tab` on any directory for space-safe breadcrumb drilling or `⌘K` / `Ctrl+K` for AI tools, Terminal, or Windows Admin launch.
+- **03 · Double-Tap Modifier Wake, Single-Key `Win` &amp; Custom Keybindings**: Bind double-tap `Ctrl` / `Option` / `Shift` / `Cmd` (macOS) or `Ctrl` / `Alt` / `Shift` / `Win` (Windows) via a shared pure-Rust `DoubleTapState` machine, single-tap `Win` / `RWin` on Windows, and full custom panel action shortcuts with live OS conflict detection and one-click swap/reset.
+- **04 · Selection Pass-Through, Snippets &amp; Private Clipboard History**: Capture selected text or up to 32 files across native apps, browsers, and Electron/VS Code (`tr` + `⌘↵` / `Ctrl+↵` in-place replace); keep `{{date}}`/`{{clipboard}}` templates in permanent Snippets. Opt-in clipboard history adds a dedicated global hotkey, ignored-app list, `Shift`/`⌘`/`Ctrl` &amp; numbered multi-select, inline edit/merge, mixed RTFD/`CF_HTML` paste, `⌘/Ctrl+↵` paste-and-return, and age×type cleanup.
+- **05 · Millisecond Offline Image Search (`img`), Personal Agent 2.0 &amp; Tailscale AI (`v0.15.0`)**: Explicit `img <query>` runs on a shared 310 MB text tower (**-555 MB RAM**) with decoupled text/image semantic lanes (`69.6 ms` concurrent on a 27.8 GB / 30K-image real DB, peak RSS **-69%**) and progressive `48 → 240` scroll loading. Personal Agent 2.0 adds `@` file search, drag attachments, structured error recovery, parallel Windows sessions, `MEMORY.md`, `SKILL.md`, pure-Rust MCP, and opt-in **Private LAN &amp; Tailscale HTTP** (`192.168.x.x`, `100.64.0.0/10`, `fd7a::/48`, `*.ts.net`; loopback-only by default).
+- **06 · Battery-First Schema v6, Indexing Master Toggle &amp; 8 Native Languages**: Toggle **Enable File Indexing** off anytime to drop Windows RAM by **95%** while keeping apps, calculator, clipboard, and AI intact. `PowerPolicy` + E-core / EcoQoS defers heavy embedding on battery, Schema v6 + NTFS MFT acceleration keep disk/RAM lean, and Alfred/Raycast import, `win 21` tiling, offline FX math, and 8 native UI languages come built in.
 
 ---
 
@@ -204,7 +234,7 @@ python3 scripts/benchmark.py --entries 500000 --profile 8gb
 | **License &amp; Cost** | **MIT · $0 forever** | Built-in OS | Free core / Paid Pro &amp; AI | Paid Powerpack | Freeware (closed) |
 | **Whole-disk speed &amp; RAM** | **0.36–0.93 ms** (`42.6–70.1 MiB` @ 500k) | Often slow on fresh/CJK | Spotlight/basic index | Spotlight-backed | **Sub-ms NTFS MFT** |
 | **Open/Save Quick Switch** | **Built-in** | No | No | No | Via Listary/3rd-party |
-| **Offline Local / LAN AI &amp; PDF RAG** | **Built-in (Gemma 2 / Ollama / opt-in LAN)** | Cloud/OS-tied | Paid subscription / BYOK | Workflows only | No |
+| **Offline Local / LAN / Tailscale AI &amp; Image Search** | **Built-in (Gemma 2 / Ollama / LAN &amp; Tailscale)** | Cloud/OS-tied | Paid subscription / BYOK | Workflows only | No |
 | **Rich Multi-Select Clipboard** | **Built-in (Opt-in · RTFD/`CF_HTML`)** | No | Basic / Pro history | Paid Powerpack | No |
 | **Explorer `Space` QuickLook** | **Built-in (Windows)** | macOS Finder only | No | No | Via external QuickLook |
 | **Native Chinese Pinyin/Bigram** | **Built-in** | Partial | Basic | Via plugins | External plugins |
@@ -213,7 +243,7 @@ python3 scripts/benchmark.py --entries 500000 --profile 8gb
 **Tradeoffs &amp; when to pick something else:**
 - **Pick Raycast or Alfred** if your workflow revolves around hundreds of third-party SaaS extensions (Linear, Jira, Figma, Notion). Lumen can stay peacefully on `⌥Space` right beside them.
 - **macOS Code Signing**: Community builds are ad-hoc signed rather than Apple-notarized (use `--no-quarantine` or one-time `xattr`).
-- **Linux Host**: Not supported yet (`macOS 14+` and `Windows 10/11 x64` only).
+- **Linux Desktop**: Shared Rust core &amp; CLI compile and pass CI on Linux `x86_64` (Phase 0); native Linux GUI is not shipped yet (`macOS 14+` and `Windows 10/11 x64` desktop apps).
 
 ---
 

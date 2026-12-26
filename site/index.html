@@ -160,7 +160,7 @@
         <div class="hero-copy">
           <div class="hero-badges">
             <span class="meta-pill" data-i18n="heroBadge">v0.15.0 · macOS 14+ Universal &amp; Windows 10/11 · MIT Open Source</span>
-            <a class="bench-rank-badge" id="bench-rank-slot" href="#benchmarks" hidden data-slot="launcher-benchmark-rank" data-i18n="benchRankBadge">Benchmarked #1 fastest Mac file launcher →</a>
+            <a class="bench-rank-badge" id="bench-rank-slot" href="#bench-shootout-slot" data-slot="launcher-benchmark-rank" data-i18n="benchRankBadge">500K 120fps Shootout: 24 ms Wake · 14 ms Hit →</a>
           </div>
 
           <h1 class="hero-title" data-i18n="heroTitle">Zero-subscription whole-disk search, Open/Save Quick Switch &amp; offline AI.</h1>
@@ -438,15 +438,47 @@
           <img class="theme-light-only" src="./docs/assets/benchmark-light.svg" width="920" height="530" alt="Lumen verified benchmarks: 6.00x faster p95 cold CLI vs Spotlight mdfind, 0.36 ms macOS / 0.93 ms Windows 500K-file engine latency inside 70.1 / 42.6 MiB RAM, and 0.0% steady idle CPU">
         </figure>
 
-        <div id="bench-shootout-slot" hidden data-upcoming-slot="bench-shootout"></div>
+        <div id="bench-shootout-slot" class="shootout-section" data-upcoming-slot="bench-shootout">
+          <div class="shootout-head">
+            <h3 data-i18n="shootoutTitle">500K Same-Layer GUI Black-Box Shootout (v0.15.0)</h3>
+            <p data-i18n="shootoutLead">Recorded at 120fps on unmodified retail binaries using open-source benchmarks/launcher-bench/ (sampled on v0.15.0-rc.3 build 93; macOS and Windows are never mixed in the same chart).</p>
+          </div>
+
+          <div class="shootout-grid">
+            <article class="shootout-card">
+              <div class="shootout-card-head">
+                <span class="platform-pill" data-i18n="shootoutMacPill">macOS · Apple M5 Max · 500K APFS</span>
+                <p data-i18n="shootoutMacSummary">24.0 ms wake p95 (2.7× faster than Spotlight, 20× faster than Raycast Root), 14.0 ms file hit (100% Top-5 + 30/30 Pinyin in 9 ms), and 1.22 s new-file searchable (3× faster than Raycast)—independent of macOS's 2,068.6 MiB mds/mds_stores.</p>
+              </div>
+              <figure class="svg-showcase">
+                <img class="theme-dark-only" src="./docs/assets/bench-shootout-dark.svg" width="960" height="740" alt="macOS 500K Black-Box Launcher Shootout (Dark Theme)">
+                <img class="theme-light-only" src="./docs/assets/bench-shootout-light.svg" width="960" height="740" alt="macOS 500K Black-Box Launcher Shootout (Light Theme)">
+              </figure>
+            </article>
+
+            <article class="shootout-card">
+              <div class="shootout-card-head">
+                <span class="platform-pill platform-pill-win" data-i18n="shootoutWinPill">Windows 11 · Ryzen 7 5800X · 500K NTFS</span>
+                <p data-i18n="shootoutWinSummary">44.1 ms wake p95 (22.8% faster than Everything 1.4's 57.2 ms), 100% Top-5 recall + 30/30 Pinyin initials, and 87.7 MiB core Private WS (-74.4% vs. Everything 342.2 MiB; 183.3 MiB with local llama-server AI active). Everything remains faster on pure filename lookup (37.4 ms vs. 54.9 ms).</p>
+              </div>
+              <figure class="svg-showcase">
+                <img class="theme-dark-only" src="./docs/assets/bench-win-shootout-dark.svg" width="960" height="580" alt="Windows 11 500K Black-Box Launcher Shootout (Dark Theme)">
+                <img class="theme-light-only" src="./docs/assets/bench-win-shootout-light.svg" width="960" height="580" alt="Windows 11 500K Black-Box Launcher Shootout (Light Theme)">
+              </figure>
+            </article>
+          </div>
+        </div>
 
         <details class="verify-drawer">
           <summary data-i18n="benchReproSummary">Inspect raw benchmark tables &amp; reproduce locally</summary>
           <div class="verify-drawer-body">
             <p class="verify-intro">
+              <a href="https://github.com/Surfire/Lumen/blob/main/benchmarks/v0.15-macos-shootout.md" target="_blank" rel="noopener noreferrer">v0.15 macOS Shootout ↗</a> ·
+              <a href="https://github.com/Surfire/Lumen/blob/main/benchmarks/v0.15-windows-shootout.md" target="_blank" rel="noopener noreferrer">v0.15 Windows Shootout ↗</a> ·
+              <a href="https://github.com/Surfire/Lumen/tree/main/benchmarks/launcher-bench" target="_blank" rel="noopener noreferrer">launcher-bench Harness ↗</a> ·
               <a href="https://github.com/Surfire/Lumen/blob/main/docs/BENCHMARK.md" target="_blank" rel="noopener noreferrer">docs/BENCHMARK.md ↗</a> ·
-              <a href="https://github.com/Surfire/Lumen/blob/main/benchmarks/v0.5.1-spotlight.md" target="_blank" rel="noopener noreferrer">benchmarks/v0.5.1-spotlight.md ↗</a> ·
-              <a href="https://github.com/Surfire/Lumen/blob/main/benchmarks/v0.9-matrix.md" target="_blank" rel="noopener noreferrer">benchmarks/v0.9-matrix.md ↗</a>
+              <a href="https://github.com/Surfire/Lumen/blob/main/benchmarks/v0.5.1-spotlight.md" target="_blank" rel="noopener noreferrer">v0.5.1 Spotlight CLI ↗</a> ·
+              <a href="https://github.com/Surfire/Lumen/blob/main/benchmarks/v0.9-matrix.md" target="_blank" rel="noopener noreferrer">v0.9 8GB Matrix ↗</a>
             </p>
             <div class="cmd-row cmd-row-compact">
               <span class="cmd-prompt" aria-hidden="true">$</span>
@@ -476,7 +508,7 @@
           <article class="boundary-item">
             <div class="boundary-tag" data-i18n="priv1Tag">01 · Zero Telemetry &amp; SHA-256 Affinity</div>
             <h3 data-i18n="priv1Title">No accounts, tracking, or query history uploads</h3>
-            <p data-i18n="priv1Body">Zero analytics or background telemetry. Frecency is stored locally as irreversible SHA-256 hashes—never plaintext paths. AI requests leave your machine only when you press Return on tr or ai toward an endpoint you configured (loopback-only by default; private LAN HTTP requires explicit opt-in).</p>
+            <p data-i18n="priv1Body">Zero analytics or background telemetry. Frecency is stored locally as irreversible SHA-256 hashes—never plaintext paths. AI requests leave your machine only when you press Return on tr or ai toward an endpoint you configured (loopback-only by default; private LAN &amp; Tailscale HTTP require explicit opt-in).</p>
           </article>
 
           <article class="boundary-item">
@@ -492,9 +524,9 @@
           </article>
 
           <article class="boundary-item">
-            <div class="boundary-tag" data-i18n="priv4Tag">04 · ECDSA P-256 · Redacted Export</div>
-            <h3 data-i18n="priv4Title">Minimal permissions, signed updates &amp; redacted diagnostics</h3>
-            <p data-i18n="priv4Body">Search, previews, Snippets, Dictionary, and FX math require zero Accessibility prompts. Auto-updates verify ECDSA P-256 + SHA-256 envelopes against rollback, and v0.12.1+ adds 1-click redacted diagnostic export stripping usernames, tokens, and paths.</p>
+            <div class="boundary-tag" data-i18n="priv4Tag">04 · ECDSA P-256 · SLSA v1 · Redacted Export</div>
+            <h3 data-i18n="priv4Title">Minimal permissions, signed updates &amp; SLSA provenance</h3>
+            <p data-i18n="priv4Body">Search, previews, Snippets, Dictionary, and FX math require zero Accessibility prompts. Auto-updates verify ECDSA P-256 + SHA-256 envelopes against rollback, releases carry GitHub SLSA Provenance v1 attestations, and 1-click redacted diagnostic export strips usernames, tokens, and paths.</p>
           </article>
         </div>
       </div>
@@ -516,8 +548,8 @@
 
           <article class="workflow-card">
             <span class="workflow-num">02</span>
-            <h3 data-i18n="wf2Title">Quick Switch &amp; Tab Breadcrumbs</h3>
-            <p data-i18n="wf2Body">Pin active Finder/Explorer folders or jump across disk inside Open/Save panels without wiping your filename. Press Tab on any directory for space-safe drilling or ⌘K / Ctrl+K for AI tools, Terminal, and Admin launch.</p>
+            <h3 data-i18n="wf2Title">Quick Switch, Right-Click Fill &amp; Arke Support</h3>
+            <p data-i18n="wf2Body">Right-click any result to send it into an Open/Save dialog (Save preserves your filename; background dialogs never hijack Return), with Finder, Explorer, and Windows Arke support. Press Tab for space-safe folder drilling or ⌘K / Ctrl+K for AI tools, Terminal, and Admin launch.</p>
           </article>
 
           <article class="workflow-card">
@@ -534,14 +566,14 @@
 
           <article class="workflow-card">
             <span class="workflow-num">05</span>
-            <h3 data-i18n="wf5Title">Personal Agent 2.0, Parallel Runs &amp; LAN AI</h3>
-            <p data-i18n="wf5Body">Inline ai / qa answers cite clickable [1] file.pdf · P.12 pages with diff approval cards and Auto Safe backups. Windows now runs parallel multi-session Agent tasks. Supports Gemma 2, oMLX/Ollama, opt-in LAN HTTP (192.168.x.x / *.local), MEMORY.md, SKILL.md, and Rust MCP.</p>
+            <h3 data-i18n="wf5Title">Millisecond AI Image Search, Agent 2.0 &amp; Tailscale</h3>
+            <p data-i18n="wf5Body">Offline img search runs on a shared 310 MB text tower (-555 MB RAM) with decoupled lanes (69.6 ms concurrent on 30K images, peak RSS -69%) and progressive 48→240 scrolling. Agent 2.0 adds @ file search, drag attachments, diff approvals, Gemma 2, oMLX/Ollama, and opt-in LAN + Tailscale HTTP (100.64.0.0/10, *.ts.net).</p>
           </article>
 
           <article class="workflow-card">
             <span class="workflow-num">06</span>
-            <h3 data-i18n="wf6Title">Battery-First Schema v6, Migration &amp; 8 Languages</h3>
-            <p data-i18n="wf6Body">PowerPolicy + E-core / EcoQoS defers heavy embedding on battery while Schema v6 external-content FTS5 &amp; scope_policy_v7 cut duplicate text storage with O(1) coverage. Includes Alfred/Raycast import, win 21 tiling, offline FX math, and 8 UI languages.</p>
+            <h3 data-i18n="wf6Title">Indexing Master Toggle, Schema v6 &amp; 8 Languages</h3>
+            <p data-i18n="wf6Body">Turn off File Indexing anytime to cut Windows RAM by 95% while keeping apps, calculator, clipboard, and AI working. PowerPolicy + E-core/EcoQoS, NTFS MFT acceleration, Schema v6, Alfred/Raycast import, win 21 tiling, offline FX math, and 8 UI languages come built in.</p>
           </article>
         </div>
       </div>
@@ -600,8 +632,8 @@
                 <td data-i18n="cmpEvQs">Via Listary/3rd-party</td>
               </tr>
               <tr>
-                <th scope="row" data-i18n="cmpRowAi">Offline Local / LAN AI &amp; PDF RAG</th>
-                <td class="col-lumen" data-i18n="cmpLumAi">Built-in (Gemma 2 / Ollama / LAN)</td>
+                <th scope="row" data-i18n="cmpRowAi">Offline Local / LAN / Tailscale AI &amp; Image Search</th>
+                <td class="col-lumen" data-i18n="cmpLumAi">Built-in (Gemma 2 / Ollama / LAN &amp; Tailscale)</td>
                 <td data-i18n="cmpSpotAi">Cloud/OS-tied</td>
                 <td data-i18n="cmpRayAi">Paid subscription / BYOK</td>
                 <td data-i18n="cmpAlfAi">Workflows only</td>
@@ -648,7 +680,7 @@
           <ul>
             <li data-i18n="tradeoff1"><strong>Pick Raycast or Alfred</strong> if your workflow revolves around hundreds of third-party SaaS extensions (Linear, Jira, Figma, Notion). Keep them on <code>⌘Space</code> and bind Lumen to <code>⌥Space</code> right beside them.</li>
             <li data-i18n="tradeoff2"><strong>macOS Code Signing</strong>: Community builds are ad-hoc signed rather than Apple-notarized (install with <code>brew --no-quarantine</code> or run one-time <code>xattr</code>).</li>
-            <li data-i18n="tradeoff3"><strong>Linux Host</strong>: Not supported yet (macOS 14+ and Windows 10/11 x64 only).</li>
+            <li data-i18n="tradeoff3"><strong>Linux Desktop</strong>: Shared Rust core &amp; CLI pass Linux x86_64 CI (Phase 0); native Linux GUI is not shipped yet (macOS 14+ and Windows 10/11 x64 desktop apps).</li>
           </ul>
         </div>
       </div>

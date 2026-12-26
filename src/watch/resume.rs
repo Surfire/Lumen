@@ -71,8 +71,42 @@ struct Identity {
 
 pub(super) struct Journal {
     identity: Identity,
-    relative: PathBuf,
+    relative_paths: Vec<PathBuf>,
     pub(super) device: libc::dev_t,
+}
+
+/// Converts absolute logical watch roots into sorted, deduplicated,
+/// ancestor-pruned paths relative to `/` (e.g. `["/Applications", "/Users/alice"]`
+/// -> `["Applications", "Users/alice"]`, without collapsing to `[""]`).
+pub(super) fn relative_watch_paths(roots: &[PathBuf]) -> Option<Vec<PathBuf>> {
+    if roots.is_empty() {
+        return None;
+    }
+    let mut candidates = Vec::with_capacity(roots.len());
+    for root in roots {
+        let stripped = root.strip_prefix("/").ok()?;
+        let mut clean = PathBuf::new();
+        for comp in stripped.components() {
+            match comp {
+                std::path::Component::Normal(part) => clean.push(part),
+                std::path::Component::CurDir => {}
+                _ => return None,
+            }
+        }
+        candidates.push(clean);
+    }
+    candidates.sort();
+    candidates.dedup();
+    let mut pruned: Vec<PathBuf> = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        if !pruned
+            .iter()
+            .any(|ancestor| candidate.starts_with(ancestor))
+        {
+            pruned.push(candidate);
+        }
+    }
+    Some(pruned)
 }
 
 impl Journal {
@@ -81,14 +115,14 @@ impl Journal {
     // still use the existing host watcher and reconciliation.
     pub(super) fn open(coverage: &Coverage, roots: &[PathBuf]) -> Option<Self> {
         let data = fs::symlink_metadata(DATA).ok()?.dev();
-        if data == 0 || roots.is_empty() || other_mount(coverage, roots)? {
+        let relative_paths = relative_watch_paths(roots)?;
+        if data == 0 || other_mount(coverage, roots)? {
             return None;
         }
         let device = data as libc::dev_t;
         let uuid = fsevents::uuid(device)?;
         let boot = boot_session()?;
         let mut identities = Vec::with_capacity(roots.len());
-        let mut relative = roots[0].strip_prefix("/").ok()?.to_owned();
         for root in roots {
             let relative_root = root.strip_prefix("/").ok()?;
             let meta = fs::symlink_metadata(root).ok()?;
@@ -98,11 +132,6 @@ impl Journal {
             if root != Path::new("/") {
                 let physical = fs::symlink_metadata(Path::new(DATA).join(relative_root)).ok()?;
                 if (meta.dev(), meta.ino()) != (data, physical.ino()) || physical.dev() != data {
-                    return None;
-                }
-            }
-            while !relative_root.starts_with(&relative) {
-                if !relative.pop() {
                     return None;
                 }
             }
@@ -140,13 +169,13 @@ impl Journal {
                 ),
                 pdf_helper,
             },
-            relative,
+            relative_paths,
             device,
         })
     }
 
-    pub(super) fn paths(&self) -> Vec<PathBuf> {
-        vec![self.relative.clone()]
+    pub(super) fn paths(&self) -> &[PathBuf] {
+        &self.relative_paths
     }
 
     pub(super) fn unchanged(&self, coverage: &Coverage, roots: &[PathBuf]) -> bool {
@@ -543,5 +572,103 @@ mod tests {
             )
             .unwrap();
         assert_eq!(unverified, 2);
+    }
+
+    #[test]
+    fn multi_root_relative_watch_paths_do_not_collapse_and_prune_ancestors() {
+        let multi = relative_watch_paths(&[
+            PathBuf::from("/Applications"),
+            PathBuf::from("/Users/alice"),
+        ])
+        .unwrap();
+        assert_eq!(
+            multi,
+            vec![PathBuf::from("Applications"), PathBuf::from("Users/alice")],
+            "disjoint roots must not collapse to whole-volume empty relative path"
+        );
+
+        let overlapping = relative_watch_paths(&[
+            PathBuf::from("/Users/alice/Documents"),
+            PathBuf::from("/Users/alice"),
+            PathBuf::from("/Users/alice/Documents/Sub"),
+            PathBuf::from("/Users/alice"),
+        ])
+        .unwrap();
+        assert_eq!(overlapping, vec![PathBuf::from("Users/alice")]);
+
+        // Component-boundary safety: `/Users/alice` is not an ancestor of `/Users/alice-work`.
+        let sibling_prefix = relative_watch_paths(&[
+            PathBuf::from("/Users/alice-work"),
+            PathBuf::from("/Users/alice"),
+        ])
+        .unwrap();
+        assert_eq!(
+            sibling_prefix,
+            vec![
+                PathBuf::from("Users/alice"),
+                PathBuf::from("Users/alice-work"),
+            ]
+        );
+
+        // Explicit `/` root legitimately subsumes subpaths to `[""]`.
+        let volume_root =
+            relative_watch_paths(&[PathBuf::from("/Users/alice"), PathBuf::from("/")]).unwrap();
+        assert_eq!(volume_root, vec![PathBuf::new()]);
+
+        assert!(relative_watch_paths(&[]).is_none());
+        assert!(relative_watch_paths(&[PathBuf::from("relative/path")]).is_none());
+    }
+
+    #[test]
+    fn journal_open_retains_multi_root_paths_and_loads_legacy_checkpoint() {
+        let base = std::env::temp_dir().join(format!(
+            "lumen-journal-multi-root-{}-{}",
+            std::process::id(),
+            fsevents::current_id().unwrap_or(0)
+        ));
+        let root_a = base.join("apps");
+        let root_b = base.join("home");
+        fs::create_dir_all(&root_a).unwrap();
+        fs::create_dir_all(&root_b).unwrap();
+        let root_a = fs::canonicalize(&root_a).unwrap();
+        let root_b = fs::canonicalize(&root_b).unwrap();
+        let db = fs::canonicalize(&base).unwrap().join("index.sqlite");
+        let scope = Scope {
+            roots: vec![root_a.clone(), root_b.clone()],
+            ..Scope::default()
+        };
+        let coverage = Coverage::new(db, &scope).unwrap();
+        let roots = vec![root_a.clone(), root_b.clone()];
+
+        if let Some(journal) = Journal::open(&coverage, &roots) {
+            assert_eq!(journal.paths().len(), 2);
+            assert!(
+                journal.paths().iter().all(|p| !p.as_os_str().is_empty()),
+                "multi-root journal paths must not collapse to empty string: {:?}",
+                journal.paths()
+            );
+            assert_eq!(
+                journal.paths(),
+                &[
+                    root_a.strip_prefix("/").unwrap().to_path_buf(),
+                    root_b.strip_prefix("/").unwrap().to_path_buf(),
+                ]
+            );
+
+            // Verify backwards-compatible `(Identity, Scope, u64)` checkpoint deserialization.
+            let conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch("CREATE TABLE info(key TEXT PRIMARY KEY, value TEXT NOT NULL);")
+                .unwrap();
+            let cur = journal.current_id().unwrap();
+            let legacy_json =
+                serde_json::to_string(&(&journal.identity, &coverage.scope, cur)).unwrap();
+            conn.execute(
+                "INSERT INTO info(key, value) VALUES (?1, ?2)",
+                params![KEY, legacy_json],
+            )
+            .unwrap();
+            assert_eq!(journal.load(&conn, &coverage.scope).unwrap(), Some(cur));
+        }
+        let _ = fs::remove_dir_all(&base);
     }
 }

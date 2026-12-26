@@ -1296,5 +1296,11 @@
   "settings.ai.web_tools_enable": "Enable Agent web tools",
   "settings.ai.web_search_provider": "Search Provider",
   "settings.ai.web_search_api_key": "Search API Key",
-  "settings.ai.web_search_base_url": "Search Endpoint (SearXNG / Custom)"
+  "settings.ai.web_search_base_url": "Search Endpoint (SearXNG / Custom)",
+  "settings.clipboard_feedback_sound_label": "Copy & Paste Sound",
+  "settings.clipboard_feedback_sound_desc": "Play a subtle system sound when copying or pasting succeeds.",
+  "settings.clipboard_feedback_hud_label": "Bottom-Right Notification",
+  "settings.clipboard_feedback_hud_desc": "Show a brief non-intrusive badge in the bottom-right corner on copy or paste.",
+  "clipboard.feedback.copied": "Copied",
+  "clipboard.feedback.pasted": "Pasted"
 }

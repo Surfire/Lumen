@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::net::IpAddr;
 use std::sync::{Arc, atomic::AtomicBool};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const WEB_FETCH_MAX_REDIRECTS: usize = 5;
 pub const WEB_FETCH_MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -43,12 +44,56 @@ const DEEPSEEK_DEFAULT_URL: &str = "https://api.deepseek.com/v1/tools/search";
 const TAVILY_DEFAULT_URL: &str = "https://api.tavily.com/search";
 const EXA_DEFAULT_URL: &str = "https://api.exa.ai/search";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WebSearchTimeRange {
+    Day,
+    Week,
+    Month,
+    Year,
+}
+
+impl WebSearchTimeRange {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Day => "day",
+            Self::Week => "week",
+            Self::Month => "month",
+            Self::Year => "year",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        let trimmed = raw.trim();
+        match trimmed.to_ascii_lowercase().as_str() {
+            "day" => Ok(Self::Day),
+            "week" => Ok(Self::Week),
+            "month" => Ok(Self::Month),
+            "year" => Ok(Self::Year),
+            _ => bail!(
+                "invalid web_search 'time_range' value '{trimmed}'; expected 'day', 'week', 'month', or 'year'"
+            ),
+        }
+    }
+
+    const fn lookback_days(self) -> u64 {
+        match self {
+            Self::Day => 1,
+            Self::Week => 7,
+            Self::Month => 30,
+            Self::Year => 365,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebSearchRequest {
     pub query: String,
     pub max_results: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub include_domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_range: Option<WebSearchTimeRange>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +147,11 @@ pub fn web_search_schema() -> Value {
                 "type": "array",
                 "items": { "type": "string" },
                 "description": "Optional bare public domain filter(s) such as ['docs.rs', 'rust-lang.org'] (no scheme, path, port, or wildcard)."
+            },
+            "time_range": {
+                "type": "string",
+                "enum": ["day", "week", "month", "year"],
+                "description": "Optional recency filter ('day', 'week', 'month', 'year'). Providers that do not support time filtering fail explicitly rather than silently dropping it."
             }
         },
         "required": ["query"]
@@ -464,6 +514,33 @@ fn normalize_leaf_search_endpoint(base_url: Option<&str>, default_url: &str) -> 
     }
 }
 
+fn utc_civil_from_days(days_since_unix_epoch: i64) -> (i32, u32, u32) {
+    // Proleptic Gregorian civil calendar conversion (Howard Hinnant's `civil_from_days`).
+    let z = days_since_unix_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    (year as i32, m as u32, d as u32)
+}
+
+fn exa_start_published_date_at(now: SystemTime, time_range: WebSearchTimeRange) -> String {
+    const SECS_PER_DAY: u64 = 86_400;
+    let lookback = Duration::from_secs(time_range.lookback_days() * SECS_PER_DAY);
+    let target = now.checked_sub(lookback).unwrap_or(UNIX_EPOCH);
+    let days_since_epoch = match target.duration_since(UNIX_EPOCH) {
+        Ok(dur) => (dur.as_secs() / SECS_PER_DAY) as i64,
+        Err(err) => -((err.duration().as_secs().div_ceil(SECS_PER_DAY)) as i64),
+    };
+    let (year, month, day) = utc_civil_from_days(days_since_epoch);
+    format!("{year:04}-{month:02}-{day:02}T00:00:00Z")
+}
+
 fn compact_snippet(raw: &str, max_chars: usize) -> String {
     let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     truncate_at_char_boundary(&collapsed, max_chars)
@@ -617,6 +694,11 @@ impl WebSearchProvider for DeepSeekSearchProvider {
     fn search(&self, req: &WebSearchRequest, cancel: &AtomicBool) -> Result<Vec<WebSearchResult>> {
         let query = req.query.trim();
         ensure!(!query.is_empty(), "web_search query must not be empty");
+        if req.time_range.is_some() {
+            bail!(
+                "web_search provider 'deepseek' does not support time_range filtering; omit time_range or use 'tavily', 'exa', or 'searxng'"
+            );
+        }
         let domains = validate_include_domains(&req.include_domains)?;
         let effective_query = apply_single_domain_site_query(self.id(), query, &domains)?;
         let max_results = req.max_results.clamp(1, WEB_SEARCH_MAX_RESULTS);
@@ -682,12 +764,15 @@ impl WebSearchProvider for TavilySearchProvider {
             ("Content-Type".to_owned(), "application/json".to_owned()),
             ("Accept".to_owned(), "application/json".to_owned()),
         ];
-        let payload = json!({
+        let mut payload = json!({
             "api_key": self.api_key,
             "query": query,
             "max_results": max_results,
             "include_domains": domains,
         });
+        if let Some(tr) = req.time_range {
+            payload["time_range"] = json!(tr.as_str());
+        }
         let val = self
             .http
             .post_json(self.id(), &self.endpoint, &headers, &payload, cancel)?;
@@ -746,6 +831,10 @@ impl WebSearchProvider for ExaSearchProvider {
         });
         if !domains.is_empty() {
             payload["includeDomains"] = json!(domains);
+        }
+        if let Some(tr) = req.time_range {
+            payload["startPublishedDate"] =
+                json!(exa_start_published_date_at(SystemTime::now(), tr));
         }
         let val = self
             .http
@@ -815,10 +904,14 @@ impl WebSearchProvider for SearxngSearchProvider {
             headers.push(("Authorization".to_owned(), format!("Bearer {key}")));
         }
 
-        let qs = format!(
+        let mut qs = format!(
             "q={}&format=json",
             percent_encode_query_value(&effective_query)
         );
+        if let Some(tr) = req.time_range {
+            qs.push_str("&time_range=");
+            qs.push_str(tr.as_str());
+        }
         let val = self.http.get_json_with_query(
             self.id(),
             &self.search_endpoint,
@@ -886,6 +979,13 @@ pub fn execute_web_search(
         }
         Some(_) => bail!("web_search 'include_domains' must be an array of strings"),
     };
+    let time_range = match args.get("time_range") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => Some(WebSearchTimeRange::parse(raw)?),
+        Some(_) => {
+            bail!("web_search 'time_range' must be a string ('day', 'week', 'month', or 'year')")
+        }
+    };
 
     let provider = build_web_search_provider(cfg)?;
     let provider_id = provider.id().to_owned();
@@ -893,6 +993,7 @@ pub fn execute_web_search(
         query: query.clone(),
         max_results,
         include_domains,
+        time_range,
     };
     let results = provider.search(&req, cancel)?;
 
@@ -1846,4 +1947,308 @@ fn resolve_html_entity(entity: &str) -> Option<String> {
         _ => return None,
     };
     Some(s.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Mutex;
+    use std::thread;
+
+    #[derive(Clone, Debug)]
+    struct RecordedRequest {
+        method: String,
+        target: String,
+        body: Vec<u8>,
+    }
+
+    impl RecordedRequest {
+        fn json_body(&self) -> Value {
+            serde_json::from_slice(&self.body).unwrap_or(Value::Null)
+        }
+    }
+
+    fn spawn_single_shot_json_server(reply: Value) -> (String, Arc<Mutex<Vec<RecordedRequest>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("local_addr").port();
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded_bg = Arc::clone(&recorded);
+        let reply_bytes = reply.to_string().into_bytes();
+
+        thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                return;
+            }
+            let mut parts = request_line.split_whitespace();
+            let method = parts.next().unwrap_or("").to_owned();
+            let target = parts.next().unwrap_or("").to_owned();
+
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse::<usize>().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            if content_len > 0 {
+                let _ = reader.read_exact(&mut body);
+            }
+            recorded_bg
+                .lock()
+                .expect("lock recorded")
+                .push(RecordedRequest {
+                    method,
+                    target,
+                    body,
+                });
+
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                reply_bytes.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(&reply_bytes);
+            let _ = stream.flush();
+        });
+
+        (format!("http://127.0.0.1:{port}"), recorded)
+    }
+
+    #[test]
+    fn time_range_parse_serde_and_schema_contract() {
+        for (raw, expected, canonical) in [
+            ("day", WebSearchTimeRange::Day, "day"),
+            (" WEEK ", WebSearchTimeRange::Week, "week"),
+            ("Month", WebSearchTimeRange::Month, "month"),
+            ("YEAR", WebSearchTimeRange::Year, "year"),
+        ] {
+            let parsed = WebSearchTimeRange::parse(raw).expect("valid time_range");
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.as_str(), canonical);
+            let ser = serde_json::to_value(parsed).expect("serialize");
+            assert_eq!(ser, json!(canonical));
+            let de: WebSearchTimeRange = serde_json::from_value(ser).expect("deserialize");
+            assert_eq!(de, expected);
+        }
+
+        for invalid in ["", "   ", "hour", "7d", "30d", "decade", "all"] {
+            let err = WebSearchTimeRange::parse(invalid).expect_err("must reject invalid value");
+            assert!(
+                err.to_string().contains("invalid web_search 'time_range'"),
+                "unexpected error for '{invalid}': {err}"
+            );
+        }
+
+        let req_without = WebSearchRequest {
+            query: "rust".to_owned(),
+            max_results: 5,
+            include_domains: Vec::new(),
+            time_range: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&req_without).unwrap(),
+            json!({ "query": "rust", "max_results": 5 })
+        );
+
+        let req_with = WebSearchRequest {
+            query: "rust".to_owned(),
+            max_results: 5,
+            include_domains: Vec::new(),
+            time_range: Some(WebSearchTimeRange::Week),
+        };
+        assert_eq!(
+            serde_json::to_value(&req_with).unwrap(),
+            json!({ "query": "rust", "max_results": 5, "time_range": "week" })
+        );
+
+        let schema = web_search_schema();
+        assert_eq!(
+            schema["properties"]["time_range"]["enum"],
+            json!(["day", "week", "month", "year"])
+        );
+    }
+
+    #[test]
+    fn exa_start_published_date_math_and_iso_utc_format() {
+        const DAY_SECS: u64 = 86_400;
+
+        // 2024-03-01 15:30:00 UTC -> leap year check: 2024-03-01 is day 19783 since 1970-01-01.
+        assert_eq!(utc_civil_from_days(0), (1970, 1, 1));
+        assert_eq!(utc_civil_from_days(19_783), (2024, 3, 1));
+        let mar_1_2024 = UNIX_EPOCH + Duration::from_secs(19_783 * DAY_SECS + 15 * 3600 + 1800);
+        assert_eq!(
+            exa_start_published_date_at(mar_1_2024, WebSearchTimeRange::Day),
+            "2024-02-29T00:00:00Z"
+        );
+        assert_eq!(
+            exa_start_published_date_at(mar_1_2024, WebSearchTimeRange::Week),
+            "2024-02-23T00:00:00Z"
+        );
+        assert_eq!(
+            exa_start_published_date_at(mar_1_2024, WebSearchTimeRange::Month),
+            "2024-01-31T00:00:00Z"
+        );
+        assert_eq!(
+            exa_start_published_date_at(mar_1_2024, WebSearchTimeRange::Year),
+            "2023-03-02T00:00:00Z"
+        );
+
+        // Non-leap year 2025-03-01 (day 20148): -1d -> 2025-02-28.
+        assert_eq!(utc_civil_from_days(20_148), (2025, 3, 1));
+        let mar_1_2025 = UNIX_EPOCH + Duration::from_secs(20_148 * DAY_SECS + 42);
+        assert_eq!(
+            exa_start_published_date_at(mar_1_2025, WebSearchTimeRange::Day),
+            "2025-02-28T00:00:00Z"
+        );
+
+        // Year boundary 2026-01-03 (day 20456): -7d -> 2025-12-27.
+        assert_eq!(utc_civil_from_days(20_456), (2026, 1, 3));
+        let jan_3_2026 = UNIX_EPOCH + Duration::from_secs(20_456 * DAY_SECS);
+        assert_eq!(
+            exa_start_published_date_at(jan_3_2026, WebSearchTimeRange::Week),
+            "2025-12-27T00:00:00Z"
+        );
+    }
+
+    #[test]
+    fn tavily_searxng_exa_and_deepseek_handle_time_range_explicitly() {
+        let cancel = AtomicBool::new(false);
+        let mock_results = json!({
+            "results": [{
+                "title": "Release Notes",
+                "url": "https://doc.rust-lang.org/releases.html",
+                "content": "Recent release details."
+            }]
+        });
+
+        // 1. Tavily forwards `"time_range": "week"` in JSON payload.
+        let (tv_url, tv_reqs) = spawn_single_shot_json_server(mock_results.clone());
+        let tv_cfg = WebSearchConfig {
+            enabled: true,
+            provider: "tavily".to_owned(),
+            api_key: Some("tv-key".to_owned()),
+            base_url: Some(tv_url),
+            allow_lan_http: false,
+            allow_web_fetch: false,
+        };
+        execute_web_search(
+            &tv_cfg,
+            &json!({ "query": "rust release", "max_results": 3, "time_range": "Week" }),
+            &cancel,
+        )
+        .expect("tavily search with time_range");
+        let tv_captured = tv_reqs.lock().unwrap();
+        assert_eq!(tv_captured.len(), 1);
+        assert_eq!(tv_captured[0].method, "POST");
+        assert_eq!(tv_captured[0].json_body()["time_range"], json!("week"));
+
+        // 2. SearXNG appends `&time_range=month` to query string.
+        let (sx_url, sx_reqs) = spawn_single_shot_json_server(mock_results.clone());
+        let sx_cfg = WebSearchConfig {
+            enabled: true,
+            provider: "searxng".to_owned(),
+            api_key: None,
+            base_url: Some(sx_url),
+            allow_lan_http: false,
+            allow_web_fetch: false,
+        };
+        execute_web_search(
+            &sx_cfg,
+            &json!({ "query": "rust release", "time_range": "month" }),
+            &cancel,
+        )
+        .expect("searxng search with time_range");
+        let sx_captured = sx_reqs.lock().unwrap();
+        assert_eq!(sx_captured.len(), 1);
+        assert_eq!(sx_captured[0].method, "GET");
+        assert_eq!(
+            sx_captured[0].target,
+            "/search?q=rust+release&format=json&time_range=month"
+        );
+
+        // 3. Exa sets `"startPublishedDate": "<YYYY-MM-DD>T00:00:00Z"` in JSON payload.
+        let (exa_url, exa_reqs) = spawn_single_shot_json_server(mock_results);
+        let exa_cfg = WebSearchConfig {
+            enabled: true,
+            provider: "exa".to_owned(),
+            api_key: Some("exa-key".to_owned()),
+            base_url: Some(exa_url),
+            allow_lan_http: false,
+            allow_web_fetch: false,
+        };
+        let before = exa_start_published_date_at(SystemTime::now(), WebSearchTimeRange::Year);
+        execute_web_search(
+            &exa_cfg,
+            &json!({ "query": "rust release", "time_range": "year" }),
+            &cancel,
+        )
+        .expect("exa search with time_range");
+        let after = exa_start_published_date_at(SystemTime::now(), WebSearchTimeRange::Year);
+        let exa_captured = exa_reqs.lock().unwrap();
+        assert_eq!(exa_captured.len(), 1);
+        let start_pub = exa_captured[0].json_body()["startPublishedDate"]
+            .as_str()
+            .expect("startPublishedDate string")
+            .to_owned();
+        assert_eq!(start_pub.len(), 20);
+        assert!(start_pub.ends_with("T00:00:00Z"), "got {start_pub}");
+        assert!(
+            start_pub == before || start_pub == after,
+            "expected {before} or {after}, got {start_pub}"
+        );
+
+        // 4. DeepSeek explicitly rejects `time_range` rather than silently dropping it.
+        let ds_cfg = WebSearchConfig {
+            enabled: true,
+            provider: "deepseek".to_owned(),
+            api_key: Some("ds-key".to_owned()),
+            base_url: Some("http://127.0.0.1:9".to_owned()),
+            allow_lan_http: false,
+            allow_web_fetch: false,
+        };
+        let ds_err = execute_web_search(
+            &ds_cfg,
+            &json!({ "query": "rust release", "time_range": "day" }),
+            &cancel,
+        )
+        .err()
+        .expect("deepseek must reject time_range");
+        assert_eq!(
+            ds_err.to_string(),
+            "web_search provider 'deepseek' does not support time_range filtering; omit time_range or use 'tavily', 'exa', or 'searxng'"
+        );
+
+        // 5. `execute_web_search` rejects invalid `time_range` values and wrong JSON types.
+        let bad_val_err = execute_web_search(
+            &tv_cfg,
+            &json!({ "query": "rust release", "time_range": "fortnight" }),
+            &cancel,
+        )
+        .err()
+        .expect("must reject unknown time_range");
+        assert!(bad_val_err.to_string().contains("fortnight"));
+
+        let bad_type_err = execute_web_search(
+            &tv_cfg,
+            &json!({ "query": "rust release", "time_range": 7 }),
+            &cancel,
+        )
+        .err()
+        .expect("must reject non-string time_range");
+        assert!(bad_type_err.to_string().contains("time_range"));
+    }
 }

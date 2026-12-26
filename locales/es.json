@@ -1296,5 +1296,11 @@
   "settings.ai.web_tools_enable": "Activar herramientas web del Agent",
   "settings.ai.web_search_provider": "Proveedor de búsqueda",
   "settings.ai.web_search_api_key": "Clave API de búsqueda",
-  "settings.ai.web_search_base_url": "Endpoint de búsqueda (SearXNG / personalizado)"
+  "settings.ai.web_search_base_url": "Endpoint de búsqueda (SearXNG / personalizado)",
+  "settings.clipboard_feedback_sound_label": "Sonido al copiar y pegar",
+  "settings.clipboard_feedback_sound_desc": "Reproducir un sonido sutil del sistema cuando se copie o pegue correctamente.",
+  "settings.clipboard_feedback_hud_label": "Notificación inferior derecha",
+  "settings.clipboard_feedback_hud_desc": "Mostrar un aviso breve y discreto en la esquina inferior derecha al copiar o pegar.",
+  "clipboard.feedback.copied": "Copiado",
+  "clipboard.feedback.pasted": "Pegado"
 }

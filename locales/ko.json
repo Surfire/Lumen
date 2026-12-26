@@ -1296,5 +1296,11 @@
   "settings.ai.web_tools_enable": "Agent 웹 도구 활성화",
   "settings.ai.web_search_provider": "검색 공급자",
   "settings.ai.web_search_api_key": "검색 API 키",
-  "settings.ai.web_search_base_url": "검색 엔드포인트 (SearXNG / 사용자 지정)"
+  "settings.ai.web_search_base_url": "검색 엔드포인트 (SearXNG / 사용자 지정)",
+  "settings.clipboard_feedback_sound_label": "복사 및 붙여넣기 효과음",
+  "settings.clipboard_feedback_sound_desc": "복사 또는 붙여넣기에 성공하면 가벼운 시스템 알림음을 재생합니다.",
+  "settings.clipboard_feedback_hud_label": "우측 하단 알림 배지",
+  "settings.clipboard_feedback_hud_desc": "복사 또는 붙여넣기 시 포커스를 빼앗지 않는 짧은 알림 배지를 화면 우측 하단에 표시합니다.",
+  "clipboard.feedback.copied": "복사됨",
+  "clipboard.feedback.pasted": "붙여넣음"
 }

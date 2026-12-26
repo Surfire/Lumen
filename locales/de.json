@@ -1296,5 +1296,11 @@
   "settings.ai.web_tools_enable": "Agent-Web-Tools aktivieren",
   "settings.ai.web_search_provider": "Suchanbieter",
   "settings.ai.web_search_api_key": "Such-API-Schlüssel",
-  "settings.ai.web_search_base_url": "Such-Endpunkt (SearXNG / Benutzerdefiniert)"
+  "settings.ai.web_search_base_url": "Such-Endpunkt (SearXNG / Benutzerdefiniert)",
+  "settings.clipboard_feedback_sound_label": "Ton beim Kopieren & Einfügen",
+  "settings.clipboard_feedback_sound_desc": "Einen dezenten Systemton abspielen, wenn das Kopieren oder Einfügen erfolgreich ist.",
+  "settings.clipboard_feedback_hud_label": "Benachrichtigung unten rechts",
+  "settings.clipboard_feedback_hud_desc": "Beim Kopieren oder Einfügen kurz ein unaufdringliches Abzeichen unten rechts einblenden.",
+  "clipboard.feedback.copied": "Kopiert",
+  "clipboard.feedback.pasted": "Eingefügt"
 }

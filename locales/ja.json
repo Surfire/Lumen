@@ -1296,5 +1296,11 @@
   "settings.ai.web_tools_enable": "Agent の Web ツールを有効にする",
   "settings.ai.web_search_provider": "検索プロバイダー",
   "settings.ai.web_search_api_key": "検索 API キー",
-  "settings.ai.web_search_base_url": "検索エンドポイント（SearXNG / カスタム）"
+  "settings.ai.web_search_base_url": "検索エンドポイント（SearXNG / カスタム）",
+  "settings.clipboard_feedback_sound_label": "コピーとペーストの効果音",
+  "settings.clipboard_feedback_sound_desc": "コピーまたはペーストの成功時に控えめなシステム音を再生します。",
+  "settings.clipboard_feedback_hud_label": "右下の通知バッジ",
+  "settings.clipboard_feedback_hud_desc": "コピーまたはペースト時にフォーカスを奪わない短い通知バッジを画面右下に表示します。",
+  "clipboard.feedback.copied": "コピーしました",
+  "clipboard.feedback.pasted": "ペーストしました"
 }

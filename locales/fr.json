@@ -1296,5 +1296,11 @@
   "settings.ai.web_tools_enable": "Activer les outils Web de l’Agent",
   "settings.ai.web_search_provider": "Fournisseur de recherche",
   "settings.ai.web_search_api_key": "Clé API de recherche",
-  "settings.ai.web_search_base_url": "URL de recherche (SearXNG / personnalisé)"
+  "settings.ai.web_search_base_url": "URL de recherche (SearXNG / personnalisé)",
+  "settings.clipboard_feedback_sound_label": "Son de copie et collage",
+  "settings.clipboard_feedback_sound_desc": "Jouer un son système discret lorsqu’une copie ou un collage réussit.",
+  "settings.clipboard_feedback_hud_label": "Notification en bas à droite",
+  "settings.clipboard_feedback_hud_desc": "Afficher un bref badge discret dans le coin inférieur droit lors d’une copie ou d’un collage.",
+  "clipboard.feedback.copied": "Copié",
+  "clipboard.feedback.pasted": "Collé"
 }

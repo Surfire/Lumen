@@ -1296,5 +1296,11 @@
   "settings.ai.web_tools_enable": "启用 Agent 联网工具",
   "settings.ai.web_search_provider": "搜索源",
   "settings.ai.web_search_api_key": "搜索 API 密钥",
-  "settings.ai.web_search_base_url": "搜索服务地址（SearXNG / 自定义）"
+  "settings.ai.web_search_base_url": "搜索服务地址（SearXNG / 自定义）",
+  "settings.clipboard_feedback_sound_label": "复制与粘贴提示音",
+  "settings.clipboard_feedback_sound_desc": "复制或粘贴成功时播放轻量系统提示音。",
+  "settings.clipboard_feedback_hud_label": "右下角轻提示",
+  "settings.clipboard_feedback_hud_desc": "复制或粘贴成功时在屏幕右下角显示不抢焦的短暂轻提示。",
+  "clipboard.feedback.copied": "已复制",
+  "clipboard.feedback.pasted": "已粘贴"
 }

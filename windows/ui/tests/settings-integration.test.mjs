@@ -2072,6 +2072,69 @@ test("settings.js renders clipboard_ignored_apps, adds normalized process names,
   assert.equal(settings.dom.clipboardIgnoredAppsList.children.length, 1);
 });
 
+test("settings.js renders clipboard_feedback_sound and clipboard_feedback_hud (default ON) and posts independent set_clipboard_feedback updates", () => {
+  const { settings, document, postedMessages, sendHost } = bootRealSettingsApp();
+
+  // Omitted fields on legacy snapshot default both independent toggles to true (ON).
+  sendHost({
+    type: "settings_snapshot",
+    ...makeBaseSnapshot({
+      locale: "zh-Hans",
+      clipboard_enabled: true,
+    }),
+  });
+
+  const soundToggle = document.getElementById("clipboard-feedback-sound-toggle");
+  const hudToggle = document.getElementById("clipboard-feedback-hud-toggle");
+  const soundLabel = document.querySelector("[for=\"clipboard-feedback-sound-toggle\"]");
+  const hudLabel = document.querySelector("[for=\"clipboard-feedback-hud-toggle\"]");
+
+  assert.ok(soundToggle && hudToggle);
+  assert.equal(soundToggle.checked, true);
+  assert.equal(hudToggle.checked, true);
+  assert.equal(
+    soundLabel.getAttribute("data-i18n-key"),
+    "settings.clipboard_feedback_sound_label"
+  );
+  assert.equal(
+    hudLabel.getAttribute("data-i18n-key"),
+    "settings.clipboard_feedback_hud_label"
+  );
+  assert.equal(soundLabel.textContent, "复制与粘贴提示音");
+  assert.equal(hudLabel.textContent, "复制与粘贴右下角提示");
+
+  // Disable sound while keeping HUD enabled.
+  postedMessages.length = 0;
+  soundToggle.checked = false;
+  soundToggle.dispatchEvent({ type: "change" });
+  assert.deepEqual(postedMessages, [
+    { type: "set_clipboard_feedback", sound: false, hud: true },
+  ]);
+
+  // Disable HUD too -> posts { sound: false, hud: false }.
+  postedMessages.length = 0;
+  hudToggle.checked = false;
+  hudToggle.dispatchEvent({ type: "change" });
+  assert.deepEqual(postedMessages, [
+    { type: "set_clipboard_feedback", sound: false, hud: false },
+  ]);
+
+  // Host snapshot update re-renders English labels and syncs independent toggle states.
+  sendHost({
+    type: "settings_snapshot",
+    ...makeBaseSnapshot({
+      locale: "en-US",
+      clipboard_enabled: true,
+      clipboard_feedback_sound: true,
+      clipboard_feedback_hud: false,
+    }),
+  });
+  assert.equal(soundToggle.checked, true);
+  assert.equal(hudToggle.checked, false);
+  assert.equal(soundLabel.textContent, "Copy & Paste Sound");
+  assert.equal(hudLabel.textContent, "Copy & Paste HUD");
+});
+
 test("settings.js Mira one-click discovery handles failure, open discovery + auto-fetch, and auth_required key prompt", () => {
   const { settings, postedMessages, sendHost } = bootRealSettingsApp({ language: "en-US" });
 

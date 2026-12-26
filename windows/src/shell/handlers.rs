@@ -1808,6 +1808,17 @@ impl HostCore {
         effects
     }
 
+    pub(super) fn handle_set_clipboard_feedback(
+        &mut self,
+        sound: bool,
+        hud: bool,
+    ) -> Vec<HostEffect> {
+        self.settings_mut().set_clipboard_feedback(sound, hud);
+        let mut effects = self.persist_settings();
+        effects.push(self.settings_snapshot_effect());
+        effects
+    }
+
     pub(super) fn handle_clipboard_action(
         &mut self,
         action: &str,

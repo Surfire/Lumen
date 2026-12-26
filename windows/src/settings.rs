@@ -427,6 +427,10 @@ pub struct WinSettings {
     pub clipboard_migration_pending: bool,
     #[serde(default)]
     pub skip_clip_delete_confirmation: bool,
+    #[serde(default = "default_true")]
+    pub clipboard_feedback_sound: bool,
+    #[serde(default = "default_true")]
+    pub clipboard_feedback_hud: bool,
     #[serde(default = "default_clipboard_limit")]
     pub clipboard_limit: usize,
     #[serde(default)]
@@ -513,6 +517,8 @@ impl Default for WinSettings {
             clipboard_default_migrated: true,
             clipboard_migration_pending: false,
             skip_clip_delete_confirmation: false,
+            clipboard_feedback_sound: true,
+            clipboard_feedback_hud: true,
             clipboard_limit: DEFAULT_CLIPBOARD_LIMIT,
             clipboard_ignored_apps: Vec::new(),
             selection_enabled: true,
@@ -840,6 +846,12 @@ impl WinSettings {
         self.clipboard_limit = clamp_clipboard_limit(limit);
         self.clipboard_default_migrated = true;
         self.clipboard_migration_pending = false;
+    }
+
+    /// Updates independent clipboard copy/paste sound and bottom-right HUD feedback toggles.
+    pub fn set_clipboard_feedback(&mut self, sound: bool, hud: bool) {
+        self.clipboard_feedback_sound = sound;
+        self.clipboard_feedback_hud = hud;
     }
 
     /// Updates the normalized, deduplicated list of Windows process names excluded from clipboard capture.
@@ -2442,6 +2454,39 @@ mod tests {
         let disabled_resolved = invalid.resolved_web_search_config_with_secrets(&secrets);
         assert!(!disabled_resolved.enabled);
         assert!(!disabled_resolved.allow_web_fetch);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clipboard_feedback_sound_and_hud_default_true_on_fresh_and_legacy_and_persist_independently()
+    {
+        let dir = unique_temp_dir("clipboard-feedback");
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let fresh = WinSettings::default();
+        assert!(fresh.clipboard_feedback_sound);
+        assert!(fresh.clipboard_feedback_hud);
+
+        let legacy_path = dir.join("legacy.json");
+        fs::write(&legacy_path, r#"{"clipboard_enabled":true}"#).expect("write legacy json");
+        let upgraded = WinSettings::load(&legacy_path).expect("load legacy json");
+        assert!(upgraded.clipboard_feedback_sound);
+        assert!(upgraded.clipboard_feedback_hud);
+
+        let roundtrip_path = dir.join("feedback-roundtrip.json");
+        let mut custom = WinSettings::default();
+        custom.set_clipboard_feedback(false, true);
+        custom.save(&roundtrip_path).expect("save sound=false");
+        let loaded_1 = WinSettings::load(&roundtrip_path).expect("load sound=false");
+        assert!(!loaded_1.clipboard_feedback_sound);
+        assert!(loaded_1.clipboard_feedback_hud);
+
+        custom.set_clipboard_feedback(true, false);
+        custom.save(&roundtrip_path).expect("save hud=false");
+        let loaded_2 = WinSettings::load(&roundtrip_path).expect("load hud=false");
+        assert!(loaded_2.clipboard_feedback_sound);
+        assert!(!loaded_2.clipboard_feedback_hud);
 
         let _ = fs::remove_dir_all(&dir);
     }

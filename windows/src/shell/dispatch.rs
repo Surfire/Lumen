@@ -562,6 +562,9 @@ impl HostCore {
                 effects.push(HostEffect::ResizePanel);
                 effects
             }
+            UiToHost::SetClipboardFeedback { sound, hud } => {
+                self.handle_set_clipboard_feedback(sound, hud)
+            }
             UiToHost::SetClipboardIgnoredApps { apps } => {
                 self.settings_mut().set_clipboard_ignored_apps(apps);
                 let mut effects = self.persist_settings();

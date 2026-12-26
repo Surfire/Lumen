@@ -960,6 +960,16 @@ impl HostCore {
         text: Option<String>,
         source_app: Option<String>,
     ) {
+        let _ = self.record_system_clipboard_change_with_outcome(seq, sensitive, text, source_app);
+    }
+
+    pub fn record_system_clipboard_change_with_outcome(
+        &mut self,
+        seq: u32,
+        sensitive: bool,
+        text: Option<String>,
+        source_app: Option<String>,
+    ) -> crate::clipboard::ClipboardRecordOutcome {
         if let Ok(mut tracker) = self.clipboard_tracker.lock() {
             tracker.record_system_change(seq, sensitive, Instant::now());
         }
@@ -969,14 +979,15 @@ impl HostCore {
             && !raw.trim().is_empty()
         {
             let now_ms = current_unix_ms();
-            if self
+            let outcome = self
                 .clipboard
-                .record_text_with_source(&raw, now_ms, source_app)
-                .is_some()
-            {
+                .record_text_with_outcome(&raw, now_ms, source_app);
+            if outcome.did_mutate() {
                 self.schedule_clipboard_save();
             }
+            return outcome;
         }
+        crate::clipboard::ClipboardRecordOutcome::Skipped
     }
 
     pub fn record_system_clipboard_image(
@@ -987,19 +998,40 @@ impl HostCore {
         thumbnail_data_uri: Option<String>,
         source_app: Option<String>,
     ) {
+        let _ = self.record_system_clipboard_image_with_outcome(
+            seq,
+            sensitive,
+            png_bytes,
+            thumbnail_data_uri,
+            source_app,
+        );
+    }
+
+    pub fn record_system_clipboard_image_with_outcome(
+        &mut self,
+        seq: u32,
+        sensitive: bool,
+        png_bytes: Vec<u8>,
+        thumbnail_data_uri: Option<String>,
+        source_app: Option<String>,
+    ) -> crate::clipboard::ClipboardRecordOutcome {
         if let Ok(mut tracker) = self.clipboard_tracker.lock() {
             tracker.record_system_change(seq, sensitive, Instant::now());
         }
         if self.settings.clipboard_enabled && !sensitive && !png_bytes.is_empty() {
             let now_ms = current_unix_ms();
-            if self
-                .clipboard
-                .record_image(&png_bytes, thumbnail_data_uri, source_app, now_ms)
-                .is_some()
-            {
+            let outcome = self.clipboard.record_image_with_outcome(
+                &png_bytes,
+                thumbnail_data_uri,
+                source_app,
+                now_ms,
+            );
+            if outcome.did_mutate() {
                 self.schedule_clipboard_save();
             }
+            return outcome;
         }
+        crate::clipboard::ClipboardRecordOutcome::Skipped
     }
 
     pub fn record_system_clipboard_files(
@@ -1009,19 +1041,30 @@ impl HostCore {
         paths: Vec<String>,
         source_app: Option<String>,
     ) {
+        let _ = self.record_system_clipboard_files_with_outcome(seq, sensitive, paths, source_app);
+    }
+
+    pub fn record_system_clipboard_files_with_outcome(
+        &mut self,
+        seq: u32,
+        sensitive: bool,
+        paths: Vec<String>,
+        source_app: Option<String>,
+    ) -> crate::clipboard::ClipboardRecordOutcome {
         if let Ok(mut tracker) = self.clipboard_tracker.lock() {
             tracker.record_system_change(seq, sensitive, Instant::now());
         }
         if self.settings.clipboard_enabled && !sensitive && !paths.is_empty() {
             let now_ms = current_unix_ms();
-            if self
+            let outcome = self
                 .clipboard
-                .record_files(paths, source_app, now_ms)
-                .is_some()
-            {
+                .record_files_with_outcome(paths, source_app, now_ms);
+            if outcome.did_mutate() {
                 self.schedule_clipboard_save();
             }
+            return outcome;
         }
+        crate::clipboard::ClipboardRecordOutcome::Skipped
     }
 
     pub fn mark_clipboard_self_write(&mut self, seq: u32, consume: bool) {
@@ -1864,6 +1907,8 @@ impl HostCore {
             clipboard_enabled: self.settings.clipboard_enabled,
             clipboard_migration_pending: self.settings.clipboard_migration_pending,
             skip_clip_delete_confirmation: self.settings.skip_clip_delete_confirmation,
+            clipboard_feedback_sound: self.settings.clipboard_feedback_sound,
+            clipboard_feedback_hud: self.settings.clipboard_feedback_hud,
             clipboard_limit: self.settings.clipboard_limit,
             clipboard_ignored_apps: self.settings.clipboard_ignored_apps.clone(),
             clipboard_items: self.clipboard.items.iter().map(|i| i.to_view()).collect(),
@@ -2231,5 +2276,78 @@ mod tests {
         assert_eq!(resolved.provider, "exa");
         assert_eq!(resolved.api_key.as_deref(), Some(secret));
         assert!(resolved.allow_web_fetch);
+    }
+
+    #[test]
+    fn host_core_persists_clipboard_feedback_toggles_and_skips_already_top_disk_rewrite() {
+        let temp = create_smoke_temp_dir().unwrap();
+        let db = temp.0.join("state-clip-feedback.sqlite");
+        let engine = EngineHandle::open(&db).unwrap();
+        let settings_path = temp.0.join("settings.json");
+        let mut core = HostCore::new(
+            engine,
+            AppCatalog::default(),
+            WinSettings {
+                onboarding_completed: true,
+                clipboard_enabled: true,
+                ..WinSettings::default()
+            },
+            settings_path.clone(),
+            Box::new(SmokeMockDialog::default()),
+            true,
+            "zh-CN".to_string(),
+        );
+
+        let initial_snap = core.settings_snapshot();
+        assert!(initial_snap.clipboard_feedback_sound);
+        assert!(initial_snap.clipboard_feedback_hud);
+
+        let effects = core.handle_ui_message(UiToHost::SetClipboardFeedback {
+            sound: false,
+            hud: true,
+        });
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
+                if !s.clipboard_feedback_sound && s.clipboard_feedback_hud
+        )));
+        let reloaded = WinSettings::load(&settings_path).unwrap();
+        assert!(!reloaded.clipboard_feedback_sound);
+        assert!(reloaded.clipboard_feedback_hud);
+
+        // First system clipboard text capture records and flushes to disk.
+        let first = core.record_system_clipboard_change_with_outcome(
+            501,
+            false,
+            Some("dedup-me".to_string()),
+            Some("Code".to_string()),
+        );
+        assert!(matches!(
+            first,
+            crate::clipboard::ClipboardRecordOutcome::Recorded(_)
+        ));
+        core.flush_clipboard_persistence().unwrap();
+        let clip_path = core.clipboard.path().to_path_buf();
+        assert!(clip_path.is_file());
+        assert_eq!(core.clipboard.items.len(), 1);
+
+        // Remove disk file temporarily to prove consecutive identical copy (AlreadyTop) skips disk rewrite.
+        std::fs::remove_file(&clip_path).unwrap();
+        let second = core.record_system_clipboard_change_with_outcome(
+            502,
+            false,
+            Some("dedup-me".to_string()),
+            Some("Code".to_string()),
+        );
+        assert!(matches!(
+            second,
+            crate::clipboard::ClipboardRecordOutcome::AlreadyTop(_)
+        ));
+        core.flush_clipboard_persistence().unwrap();
+        assert_eq!(core.clipboard.items.len(), 1);
+        assert!(
+            !clip_path.exists(),
+            "AlreadyTop copy must skip redundant clipboard-history.json disk rewrite"
+        );
     }
 }

@@ -11,6 +11,7 @@ pub mod currency;
 pub mod dictionary;
 pub mod drag_drop;
 pub mod engine;
+pub mod feedback_hud;
 #[cfg(any(windows, test))]
 mod file_manager;
 pub mod frecency;

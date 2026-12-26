@@ -157,6 +157,36 @@ impl AgentRuntime {
         })
     }
 
+    /// Opens an [`AgentRuntime`] pre-wired with [`HybridHttpTransport::new_with_public_https`]
+    /// so standalone headless CLI runs support both local/LAN HTTP and public HTTPS APIs.
+    pub fn open_headless(
+        agent_db_path: PathBuf,
+        index_db_path: Option<PathBuf>,
+        agent_home_dir: PathBuf,
+        scripts_dir: Option<PathBuf>,
+    ) -> Result<Self> {
+        let store = Arc::new(AgentStore::open(&agent_db_path)?);
+        let home = Arc::new(AgentHome::open(&agent_home_dir)?);
+        let transport: Arc<dyn HttpTransport> =
+            Arc::new(HybridHttpTransport::new_with_public_https()?);
+        let approvals = Arc::new(ApprovalBroker::new());
+        let mcp_pool = Arc::new(tools::mcp::StdioMcpPool::new());
+        let deps = Arc::new(loop_engine::LoopDeps {
+            store,
+            home,
+            index_db: index_db_path,
+            scripts_dir,
+            transport,
+            approvals,
+            mcp_pool,
+        });
+        Ok(Self {
+            deps,
+            runs: Arc::new(Mutex::new(HashMap::new())),
+            active_sessions: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
     pub fn store(&self) -> &AgentStore {
         &self.deps.store
     }

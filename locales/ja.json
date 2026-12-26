@@ -1204,7 +1204,7 @@
   "settings.battery.continue_button": "バッテリー駆動のまま続行",
   "settings.battery.continuing_notice": "バッテリー駆動で AI インデックス作成を続行中（省電力モード）",
   "settings.network.allow_lan_http_title": "LAN / プライベートネットワークの HTTP を許可",
-  "settings.network.allow_lan_http_desc": "プライベート LAN IP（RFC 1918、IPv6 ULA）または *.local mDNS ホスト上のローカル AI・埋め込みサーバーへの平文 http:// 接続を許可します。パブリック IP とクラウドメタデータは引き続きブロックされます。",
+  "settings.network.allow_lan_http_desc": "プライベート LAN IP（RFC 1918、IPv6 ULA）、Tailscale（100.64.0.0/10、fd7a::/48、*.ts.net）、または *.local mDNS ホスト上のローカル AI・埋め込みサーバーへの平文 http:// 接続を許可します。パブリック IP とクラウドメタデータは引き続きブロックされます。",
   "settings.hotkey.double_tap_label": "修飾キーのダブルタップ起動",
   "settings.hotkey.double_tap_none": "標準ショートカット",
   "settings.hotkey.double_tap_ctrl": "Ctrl 2回押し",

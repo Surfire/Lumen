@@ -1204,7 +1204,7 @@
   "settings.battery.continue_button": "电池下仍要继续",
   "settings.battery.continuing_notice": "正在电池下继续 AI 索引（已降频节能）",
   "settings.network.allow_lan_http_title": "允许局域网 / 内网 HTTP 端点",
-  "settings.network.allow_lan_http_desc": "允许通过明文 http:// 连接私有局域网 IP（RFC 1918、IPv6 ULA）或 *.local mDNS 主机上的本地 AI 与嵌入服务。公网 IP 与云元数据地址仍会被拦截。",
+  "settings.network.allow_lan_http_desc": "允许通过明文 http:// 连接私有局域网 IP（RFC 1918、IPv6 ULA）、Tailscale（100.64.0.0/10、fd7a::/48、*.ts.net）或 *.local mDNS 主机上的本地 AI 与嵌入服务。公网 IP 与云元数据地址仍会被拦截。",
   "settings.hotkey.double_tap_label": "双击修饰键唤起",
   "settings.hotkey.double_tap_none": "标准快捷键",
   "settings.hotkey.double_tap_ctrl": "双击 Ctrl",

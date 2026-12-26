@@ -50,8 +50,9 @@ pub(crate) const PARALLEL_SLOTS: usize = 2;
 pub struct LocalOpenAiConfig {
     pub url: String,
     pub model: String,
-    /// Opt-in flag allowing plaintext `http://` endpoints on private LANs
-    /// (RFC 1918 IPv4, IPv6 ULA `fc00::/7`, or `.local` mDNS resolving strictly to local/LAN IPs).
+    /// Opt-in flag allowing plaintext `http://` endpoints on private LANs and Tailscale
+    /// (RFC 1918 IPv4, Tailscale CGNAT `100.64.0.0/10`, IPv6 ULA `fc00::/7` / `fd7a:115c:a1e0::/48`,
+    /// `.local` mDNS, or `*.ts.net` Tailscale MagicDNS).
     #[serde(default)]
     pub allow_lan_http: bool,
 }
@@ -158,8 +159,8 @@ pub fn validate_local_http_url_syntax(raw: &str, policy: LocalHttpPolicy) -> Res
 }
 
 /// Validates a local OpenAI endpoint URL (`http://` or `unix://`) against `policy`,
-/// resolving HTTP hostnames and enforcing that EVERY resolved IP satisfies
-/// [`is_local_or_private_lan_ip`].
+/// resolving HTTP hostnames and enforcing each target's resolved-IP boundary
+/// (`localhost` -> loopback, `.local` -> [`is_local_or_private_lan_ip`], `*.ts.net` -> Tailscale IPs).
 pub fn validate_local_http_url(raw: &str, policy: LocalHttpPolicy) -> Result<ValidatedEndpoint> {
     let raw = raw.trim();
     ensure!(
@@ -2386,54 +2387,79 @@ mod tests {
     fn validate_local_http_url_and_endpoint_connect_enforce_lan_policy() {
         use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-        // Private LAN accepted only under LoopbackAndPrivateLan.
+        // Private LAN and Tailscale IPs accepted only under LoopbackAndPrivateLan.
         for lan in [
             "http://10.0.0.5:11434/v1",
+            "http://100.64.0.0:11434/v1",
+            "http://100.64.0.1:11434/v1",
+            "http://100.127.255.254:8000/v1",
             "http://172.16.0.1:8000/v1",
             "http://192.168.1.100:11434/v1",
             "http://[fd12:3456::1]:11434/v1",
+            "http://[fd7a:115c:a1e0::1]:11434/v1",
+            "http://[::ffff:100.64.0.1]:8000/v1",
             "http://[fc00::1]:8000",
         ] {
             assert!(validate_local_http_url(lan, LocalHttpPolicy::LoopbackOnly).is_err());
             assert!(
                 validate_local_http_url(lan, LocalHttpPolicy::LoopbackAndPrivateLan).is_ok(),
-                "expected LAN URL accepted: {lan}"
+                "expected LAN/Tailscale URL accepted: {lan}"
             );
         }
 
-        // mDNS `.local` syntax validation succeeds without DNS hang only under LoopbackAndPrivateLan.
-        assert!(
-            validate_local_http_url_syntax(
-                "http://ollama.local:11434/v1",
-                LocalHttpPolicy::LoopbackOnly
-            )
-            .is_err()
-        );
-        assert!(
-            validate_local_http_url_syntax(
-                "http://ollama.local:11434/v1",
-                LocalHttpPolicy::LoopbackAndPrivateLan
-            )
-            .is_ok()
-        );
+        // mDNS `.local` and Tailscale `*.ts.net` syntax validation succeeds without DNS hang only under LoopbackAndPrivateLan.
+        for host_url in [
+            "http://ollama.local:11434/v1",
+            "http://home.tailnet.ts.net:11434/v1",
+            "http://box.ts.net:8000",
+        ] {
+            assert!(
+                validate_local_http_url_syntax(host_url, LocalHttpPolicy::LoopbackOnly).is_err()
+            );
+            assert!(
+                validate_local_http_url_syntax(host_url, LocalHttpPolicy::LoopbackAndPrivateLan)
+                    .is_ok(),
+                "expected hostname syntax accepted under LoopbackAndPrivateLan: {host_url}"
+            );
+        }
+        for rejected_syntax in [
+            "http://100.63.255.255:11434/v1",
+            "http://100.128.0.0:11434/v1",
+            "http://ts.net:11434/v1",
+            "http://evil.ts.net.com:11434/v1",
+        ] {
+            assert!(
+                validate_local_http_url_syntax(
+                    rejected_syntax,
+                    LocalHttpPolicy::LoopbackAndPrivateLan
+                )
+                .is_err(),
+                "expected boundary URL rejected: {rejected_syntax}"
+            );
+        }
 
         // Defense-in-depth: EndpointStream::connect rejects forbidden targets even if forged.
         let deadline = Instant::now() + Duration::from_secs(2);
-        let forged_lan = ValidatedEndpoint::Http {
-            host: "192.168.1.100".into(),
-            addrs: vec![SocketAddr::new(
-                IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100)),
-                11434,
-            )],
-            base_path: "/v1".into(),
-        };
-        let err = EndpointStream::connect(&forged_lan, LocalHttpPolicy::LoopbackOnly, deadline)
-            .err()
-            .expect("LoopbackOnly must refuse LAN socket addr");
-        assert!(err.to_string().contains("outside permitted policy"));
+        for forged_private in [
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100)),
+            IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
+            IpAddr::V6(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 1)),
+        ] {
+            let forged_lan = ValidatedEndpoint::Http {
+                host: forged_private.to_string(),
+                addrs: vec![SocketAddr::new(forged_private, 11434)],
+                base_path: "/v1".into(),
+            };
+            let err = EndpointStream::connect(&forged_lan, LocalHttpPolicy::LoopbackOnly, deadline)
+                .err()
+                .expect("LoopbackOnly must refuse LAN/Tailscale socket addr");
+            assert!(err.to_string().contains("outside permitted policy"));
+        }
 
         for forbidden_ip in [
             IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+            IpAddr::V4(Ipv4Addr::new(100, 63, 255, 255)),
+            IpAddr::V4(Ipv4Addr::new(100, 128, 0, 0)),
             IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
             IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)),

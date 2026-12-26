@@ -18,9 +18,10 @@ pub enum LocalHttpPolicy {
     /// Strict loopback only (`127.0.0.1`, `[::1]`, `localhost`).
     #[default]
     LoopbackOnly,
-    /// Loopback plus opt-in private LAN endpoints (RFC 1918 IPv4, IPv6 ULA `fc00::/7`,
-    /// IPv4-mapped RFC 1918, and `.local` mDNS hostnames whose resolved IPs are strictly
-    /// loopback or private LAN).
+    /// Loopback plus opt-in private LAN / Tailscale endpoints (RFC 1918 IPv4, Tailscale CGNAT
+    /// `100.64.0.0/10`, IPv6 ULA `fc00::/7` including `fd7a:115c:a1e0::/48`, IPv4-mapped
+    /// RFC 1918 / CGNAT, `.local` mDNS hostnames resolving strictly to local/LAN IPs, and
+    /// `*.ts.net` Tailscale MagicDNS hostnames resolving strictly to Tailscale IPs).
     LoopbackAndPrivateLan,
 }
 
@@ -66,27 +67,48 @@ impl ParsedLoopback {
     }
 }
 
-fn is_rfc1918_v4(v4: Ipv4Addr) -> bool {
+fn is_cgnat_v4(v4: Ipv4Addr) -> bool {
+    matches!(v4.octets(), [100, b, ..] if (64..=127).contains(&b))
+}
+
+fn is_private_or_cgnat_v4(v4: Ipv4Addr) -> bool {
     match v4.octets() {
         [10, ..] => true,
+        [100, b, ..] if (64..=127).contains(&b) => true,
         [172, b, ..] if (16..=31).contains(&b) => true,
         [192, 168, ..] => true,
         _ => false,
     }
 }
 
-/// Returns `true` ONLY for private LAN IP addresses:
-/// - IPv4 RFC 1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`)
-/// - IPv6 Unique Local Addresses (`fc00::/7`) and IPv4-mapped RFC 1918 (`::ffff:10.x.x.x`, etc.)
+/// Returns `true` ONLY for private LAN or Tailscale IP addresses:
+/// - IPv4 RFC 1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) and RFC 6598 CGNAT (`100.64.0.0/10`)
+/// - IPv6 Unique Local Addresses (`fc00::/7`, including Tailscale `fd7a:115c:a1e0::/48`) and
+///   IPv4-mapped RFC 1918 / CGNAT (`::ffff:10.x.x.x`, `::ffff:100.64.0.0/106`, etc.)
 ///
 /// Explicitly rejects loopback, `0.0.0.0/8`, link-local / cloud metadata (`169.254.0.0/16`,
-/// `fe80::/10`), CGNAT (`100.64.0.0/10`), multicast, broadcast, documentation ranges,
+/// `fe80::/10`), `100.63.255.255`, `100.128.0.0`, multicast, broadcast, documentation ranges,
 /// unspecified (`::`), and all public IPs.
 pub fn is_private_lan_ip(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => is_rfc1918_v4(v4),
+        IpAddr::V4(v4) => is_private_or_cgnat_v4(v4),
         IpAddr::V6(v6) => {
-            (v6.segments()[0] & 0xfe00) == 0xfc00 || v6.to_ipv4_mapped().is_some_and(is_rfc1918_v4)
+            (v6.segments()[0] & 0xfe00) == 0xfc00
+                || v6.to_ipv4_mapped().is_some_and(is_private_or_cgnat_v4)
+        }
+    }
+}
+
+/// Returns `true` ONLY for Tailscale IP addresses:
+/// - IPv4 Tailscale CGNAT (`100.64.0.0/10`, RFC 6598)
+/// - IPv6 Tailscale ULA (`fd7a:115c:a1e0::/48`)
+/// - IPv4-mapped Tailscale CGNAT (`::ffff:100.64.0.0/106`)
+pub fn is_tailscale_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_cgnat_v4(v4),
+        IpAddr::V6(v6) => {
+            matches!(v6.segments(), [0xfd7a, 0x115c, 0xa1e0, ..])
+                || v6.to_ipv4_mapped().is_some_and(is_cgnat_v4)
         }
     }
 }
@@ -102,15 +124,10 @@ pub fn is_local_or_private_lan_ip(ip: IpAddr, policy: LocalHttpPolicy) -> bool {
     }
 }
 
-/// Returns `true` when `host` is a syntactically valid mDNS `.local` hostname:
-/// at least one non-empty ASCII alphanumeric/hyphen label before `.local`, no empty labels
-/// (`..`), no leading/trailing dot or hyphen, and total length `<= 253`.
-pub fn is_valid_mdns_local_host(host: &str) -> bool {
+fn has_valid_ascii_hostname_labels(host: &str) -> bool {
     if host.is_empty() || host.len() > 253 || host.starts_with('.') || host.ends_with('.') {
         return false;
     }
-    let mut count = 0usize;
-    let mut last = "";
     for label in host.split('.') {
         if label.is_empty() || label.len() > 63 {
             return false;
@@ -125,10 +142,37 @@ pub fn is_valid_mdns_local_host(host: &str) -> bool {
         {
             return false;
         }
-        count += 1;
-        last = label;
     }
-    count >= 2 && last.eq_ignore_ascii_case("local")
+    true
+}
+
+/// Returns `true` when `host` is a syntactically valid mDNS `.local` hostname:
+/// at least one non-empty ASCII alphanumeric/hyphen label before `.local`, no empty labels
+/// (`..`), no leading/trailing dot or hyphen, and total length `<= 253`.
+pub fn is_valid_mdns_local_host(host: &str) -> bool {
+    if !has_valid_ascii_hostname_labels(host) {
+        return false;
+    }
+    let mut labels = host.rsplit('.');
+    let Some(tld) = labels.next() else {
+        return false;
+    };
+    tld.eq_ignore_ascii_case("local") && labels.next().is_some()
+}
+
+/// Returns `true` when `host` is a syntactically valid Tailscale MagicDNS `*.ts.net` hostname:
+/// ASCII alphanumeric/hyphen labels (`1..=63` bytes each, total `<= 253`), no leading/trailing
+/// dot or hyphen, and at least 3 labels ending with `.ts.net` (e.g. `home.tailnet.ts.net`,
+/// `box.ts.net`; rejects bare `ts.net` and `foo.ts.net.evil.com`).
+pub fn is_valid_tailscale_magicdns_host(host: &str) -> bool {
+    if !has_valid_ascii_hostname_labels(host) {
+        return false;
+    }
+    let mut labels = host.rsplit('.');
+    let (Some(tld), Some(sld), Some(_sub)) = (labels.next(), labels.next(), labels.next()) else {
+        return false;
+    };
+    sld.eq_ignore_ascii_case("ts") && tld.eq_ignore_ascii_case("net")
 }
 
 /// Returns `true` when `host` (unbracketed or bracketed IPv6 literal, IPv4 literal, or hostname)
@@ -160,6 +204,7 @@ pub fn is_allowed_local_http_host(host: &str, policy: LocalHttpPolicy) -> bool {
                 is_private_lan_ip(ip)
             } else {
                 is_valid_mdns_local_host(unbracketed)
+                    || is_valid_tailscale_magicdns_host(unbracketed)
             }
         }
     }
@@ -168,7 +213,9 @@ pub fn is_allowed_local_http_host(host: &str, policy: LocalHttpPolicy) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum LocalHttpTarget {
     Literal(IpAddr),
-    Hostname(String),
+    LoopbackHostname(String),
+    MdnsHostname(String),
+    TailscaleHostname(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -237,7 +284,7 @@ fn parse_local_http_parts(url: &str, policy: LocalHttpPolicy) -> Result<ParsedLo
             )
         } else if policy.allows_private_lan() {
             bail!(
-                "IPv6 HTTP host '[{inner}]' rejected; only [::1] or private LAN ULA (fc00::/7) is permitted"
+                "IPv6 HTTP host '[{inner}]' rejected; only [::1], private LAN ULA (fc00::/7), or IPv4-mapped LAN/Tailscale IP is permitted"
             );
         } else {
             bail!("only [::1] IPv6 loopback is permitted");
@@ -262,14 +309,14 @@ fn parse_local_http_parts(url: &str, policy: LocalHttpPolicy) -> Result<ParsedLo
         } else if h.eq_ignore_ascii_case("localhost") {
             (
                 "localhost".to_owned(),
-                LocalHttpTarget::Hostname("localhost".to_owned()),
+                LocalHttpTarget::LoopbackHostname("localhost".to_owned()),
                 port,
             )
         } else if policy.allows_private_lan() {
             if let Ok(v4) = h.parse::<Ipv4Addr>() {
                 ensure!(
                     is_private_lan_ip(IpAddr::V4(v4)),
-                    "HTTP host '{h}' rejected; only loopback or RFC1918 private LAN IPs are permitted"
+                    "HTTP host '{h}' rejected; only loopback, RFC1918 private LAN, or Tailscale CGNAT (100.64.0.0/10) IPs are permitted"
                 );
                 (
                     v4.to_string(),
@@ -278,10 +325,17 @@ fn parse_local_http_parts(url: &str, policy: LocalHttpPolicy) -> Result<ParsedLo
                 )
             } else if is_valid_mdns_local_host(h) {
                 let lower = h.to_ascii_lowercase();
-                (lower.clone(), LocalHttpTarget::Hostname(lower), port)
+                (lower.clone(), LocalHttpTarget::MdnsHostname(lower), port)
+            } else if is_valid_tailscale_magicdns_host(h) {
+                let lower = h.to_ascii_lowercase();
+                (
+                    lower.clone(),
+                    LocalHttpTarget::TailscaleHostname(lower),
+                    port,
+                )
             } else {
                 bail!(
-                    "HTTP host '{h}' rejected; only loopback, private LAN IP (RFC1918/ULA), or .local mDNS hostname is permitted"
+                    "HTTP host '{h}' rejected; only loopback, private LAN / Tailscale IP (RFC1918, 100.64.0.0/10, ULA), .local mDNS, or *.ts.net MagicDNS hostname is permitted"
                 );
             }
         } else {
@@ -315,9 +369,14 @@ pub fn is_loopback_base_url(raw: &str) -> bool {
     is_allowed_http_base_url(raw, LocalHttpPolicy::LoopbackOnly)
 }
 
-/// Parses and validates an `http://` URL under `policy`, resolving hostnames and verifying
-/// that EVERY resolved `SocketAddr::ip()` satisfies [`is_local_or_private_lan_ip`].
-pub fn parse_local_http_with_policy(url: &str, policy: LocalHttpPolicy) -> Result<ParsedLoopback> {
+fn parse_local_http_with_resolver<F>(
+    url: &str,
+    policy: LocalHttpPolicy,
+    resolve: F,
+) -> Result<ParsedLoopback>
+where
+    F: FnOnce(&str, u16) -> Result<Vec<SocketAddr>>,
+{
     let parts = parse_local_http_parts(url, policy)?;
 
     let mut addrs = Vec::new();
@@ -330,14 +389,42 @@ pub fn parse_local_http_with_policy(url: &str, policy: LocalHttpPolicy) -> Resul
             );
             addrs.push(SocketAddr::new(*ip, parts.port));
         }
-        LocalHttpTarget::Hostname(resolve_host) => {
-            for addr in (resolve_host.as_str(), parts.port)
-                .to_socket_addrs()
-                .with_context(|| format!("resolve local HTTP host '{}'", parts.display_host))?
-            {
+        LocalHttpTarget::LoopbackHostname(resolve_host) => {
+            for addr in resolve(resolve_host.as_str(), parts.port)? {
+                ensure!(
+                    addr.ip().is_loopback(),
+                    "host '{}' resolved outside loopback policy ({})",
+                    parts.display_host,
+                    addr.ip()
+                );
+                if !addrs.contains(&addr) {
+                    addrs.push(addr);
+                }
+            }
+        }
+        LocalHttpTarget::MdnsHostname(resolve_host) => {
+            for addr in resolve(resolve_host.as_str(), parts.port)? {
                 ensure!(
                     is_local_or_private_lan_ip(addr.ip(), policy),
                     "host '{}' resolved outside permitted local HTTP policy ({})",
+                    parts.display_host,
+                    addr.ip()
+                );
+                if !addrs.contains(&addr) {
+                    addrs.push(addr);
+                }
+            }
+        }
+        LocalHttpTarget::TailscaleHostname(resolve_host) => {
+            ensure!(
+                policy.allows_private_lan(),
+                "Tailscale host '{}' requires private LAN HTTP policy",
+                parts.display_host
+            );
+            for addr in resolve(resolve_host.as_str(), parts.port)? {
+                ensure!(
+                    is_tailscale_ip(addr.ip()),
+                    "Tailscale host '{}' resolved outside permitted Tailscale IP range ({})",
                     parts.display_host,
                     addr.ip()
                 );
@@ -360,6 +447,18 @@ pub fn parse_local_http_with_policy(url: &str, policy: LocalHttpPolicy) -> Resul
         pool_key,
         addrs,
         path: parts.path,
+    })
+}
+
+/// Parses and validates an `http://` URL under `policy`, resolving hostnames and verifying
+/// that EVERY resolved `SocketAddr::ip()` satisfies the target's IP boundary (`localhost` ->
+/// `is_loopback()`, `.local` -> [`is_local_or_private_lan_ip`], `*.ts.net` -> [`is_tailscale_ip`]).
+pub fn parse_local_http_with_policy(url: &str, policy: LocalHttpPolicy) -> Result<ParsedLoopback> {
+    parse_local_http_with_resolver(url, policy, |host, port| {
+        Ok((host, port)
+            .to_socket_addrs()
+            .with_context(|| format!("resolve local HTTP host '{host}'"))?
+            .collect())
     })
 }
 
@@ -422,7 +521,7 @@ fn validate_and_split_base_url_with_policy(
     if !is_https && !is_allowed_http {
         if policy.allows_private_lan() {
             bail!(
-                "provider URL must use https:// or local/private LAN http:// (loopback, RFC1918/ULA IP, or .local)"
+                "provider URL must use https:// or local/private LAN http:// (loopback, RFC1918/Tailscale/ULA IP, .local, or *.ts.net)"
             );
         } else {
             bail!(
@@ -618,11 +717,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn private_lan_ip_enforces_rfc1918_and_ula_only() {
+    fn private_lan_ip_enforces_rfc1918_cgnat_and_ula_only() {
         for allowed in [
             "10.0.0.0",
             "10.0.0.5",
             "10.255.255.255",
+            "100.64.0.0",
+            "100.64.0.1",
+            "100.100.100.100",
+            "100.127.255.254",
+            "100.127.255.255",
             "172.16.0.0",
             "172.16.0.1",
             "172.31.255.254",
@@ -633,8 +737,12 @@ mod tests {
             "fc00::1",
             "fd00::1",
             "fd12:3456::1",
+            "fd7a:115c:a1e0::1",
             "fdff:ffff::1",
             "::ffff:10.0.0.5",
+            "::ffff:100.64.0.0",
+            "::ffff:100.64.0.1",
+            "::ffff:100.127.255.254",
             "::ffff:172.16.0.1",
             "::ffff:192.168.1.100",
         ] {
@@ -656,8 +764,8 @@ mod tests {
             "127.0.0.1",
             "169.254.0.1",
             "169.254.169.254",
-            "100.64.0.1",
-            "100.127.255.254",
+            "100.63.255.255",
+            "100.128.0.0",
             "172.15.255.255",
             "172.32.0.0",
             "192.0.2.1",
@@ -679,6 +787,8 @@ mod tests {
             "2001:4860:4860::8888",
             "::ffff:0.0.0.0",
             "::ffff:127.0.0.1",
+            "::ffff:100.63.255.255",
+            "::ffff:100.128.0.0",
             "::ffff:169.254.169.254",
             "::ffff:8.8.8.8",
         ] {
@@ -701,6 +811,253 @@ mod tests {
                 LocalHttpPolicy::LoopbackAndPrivateLan
             ));
         }
+    }
+
+    #[test]
+    fn tailscale_ip_magicdns_and_dns_rebinding_guards() {
+        for ts_ip_str in [
+            "100.64.0.0",
+            "100.64.0.1",
+            "100.100.100.100",
+            "100.127.255.254",
+            "100.127.255.255",
+            "fd7a:115c:a1e0::1",
+            "fd7a:115c:a1e0:ab12:4843:cd96:626b:430b",
+            "::ffff:100.64.0.0",
+            "::ffff:100.64.0.1",
+            "::ffff:100.127.255.254",
+        ] {
+            let ip: IpAddr = ts_ip_str.parse().unwrap();
+            assert!(is_tailscale_ip(ip), "expected Tailscale IP: {ts_ip_str}");
+            assert!(
+                is_private_lan_ip(ip),
+                "every Tailscale IP must satisfy is_private_lan_ip: {ts_ip_str}"
+            );
+            assert!(
+                !is_local_or_private_lan_ip(ip, LocalHttpPolicy::LoopbackOnly),
+                "Tailscale IP must be rejected under LoopbackOnly: {ts_ip_str}"
+            );
+        }
+
+        for non_ts_ip_str in [
+            "100.63.255.255",
+            "100.128.0.0",
+            "10.0.0.5",
+            "172.16.0.1",
+            "192.168.1.100",
+            "127.0.0.1",
+            "169.254.169.254",
+            "0.0.0.0",
+            "8.8.8.8",
+            "::1",
+            "fc00::1",
+            "fd12:3456::1",
+            "fd7a:115c:a1df:ffff::1",
+            "fd7a:115c:a1e1::1",
+            "fe80::1",
+            "::ffff:100.63.255.255",
+            "::ffff:100.128.0.0",
+            "::ffff:192.168.1.100",
+            "::ffff:169.254.169.254",
+            "::ffff:8.8.8.8",
+        ] {
+            let ip: IpAddr = non_ts_ip_str.parse().unwrap();
+            assert!(
+                !is_tailscale_ip(ip),
+                "expected non-Tailscale IP to be rejected by is_tailscale_ip: {non_ts_ip_str}"
+            );
+        }
+
+        let max_label = "a".repeat(63);
+        let valid_63 = format!("{max_label}.tailnet.ts.net");
+        for ok in [
+            "home.tailnet.ts.net",
+            "box.ts.net",
+            "gpu-1.tail-1234.ts.net",
+            "HOME.TAILNET.TS.NET",
+            "a.b.c.ts.net",
+            valid_63.as_str(),
+        ] {
+            assert!(
+                is_valid_tailscale_magicdns_host(ok),
+                "expected valid Tailscale MagicDNS host: {ok}"
+            );
+            assert!(
+                !is_allowed_local_http_host(ok, LocalHttpPolicy::LoopbackOnly),
+                "MagicDNS host must fail LoopbackOnly: {ok}"
+            );
+            assert!(
+                is_allowed_local_http_host(ok, LocalHttpPolicy::LoopbackAndPrivateLan),
+                "MagicDNS host must pass LoopbackAndPrivateLan: {ok}"
+            );
+        }
+
+        let over_63 = format!("{}.ts.net", "a".repeat(64));
+        let over_253 = format!(
+            "{}.{}.{}.{}.ts.net",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(60)
+        );
+        assert!(over_253.len() > 253);
+        for bad in [
+            "",
+            "ts.net",
+            ".ts.net",
+            "box.ts.net.",
+            "box..ts.net",
+            "-box.ts.net",
+            "box-.ts.net",
+            "box.-tail.ts.net",
+            "evil.ts.net.com",
+            "foo.ts.net.evil.com",
+            "fakets.net",
+            "a.fakets.net",
+            "bad_name.ts.net",
+            "ollama.local",
+            over_63.as_str(),
+            over_253.as_str(),
+        ] {
+            assert!(
+                !is_valid_tailscale_magicdns_host(bad),
+                "expected invalid Tailscale MagicDNS host: {bad}"
+            );
+        }
+
+        // Endpoint normalization for Tailscale IP & MagicDNS requires LoopbackAndPrivateLan for http://,
+        // while https://*.ts.net remains allowed under LoopbackOnly.
+        assert_eq!(
+            normalize_provider_endpoint(
+                "https://home.tailnet.ts.net/v1",
+                ProviderApiFormat::OpenAiChat
+            )
+            .unwrap(),
+            "https://home.tailnet.ts.net/v1/chat/completions"
+        );
+        for ts_http in [
+            "http://100.64.0.1:11434",
+            "http://[fd7a:115c:a1e0::1]:11434",
+            "http://[::ffff:100.64.0.1]:11434",
+            "http://home.tailnet.ts.net:11434",
+        ] {
+            assert!(normalize_provider_endpoint(ts_http, ProviderApiFormat::OpenAiChat).is_err());
+            assert!(normalize_models_endpoint(ts_http).is_err());
+            assert!(
+                normalize_provider_endpoint_with_policy(
+                    ts_http,
+                    ProviderApiFormat::OpenAiChat,
+                    LocalHttpPolicy::LoopbackAndPrivateLan
+                )
+                .is_ok(),
+                "expected provider normalize ok under LoopbackAndPrivateLan: {ts_http}"
+            );
+            assert!(
+                normalize_models_endpoint_with_policy(
+                    ts_http,
+                    LocalHttpPolicy::LoopbackAndPrivateLan
+                )
+                .is_ok(),
+                "expected models normalize ok under LoopbackAndPrivateLan: {ts_http}"
+            );
+        }
+
+        // Deterministic DNS resolution & DNS-rebinding guards in parse_local_http_with_resolver:
+        // 1) *.ts.net accepts ONLY when EVERY resolved IP satisfies is_tailscale_ip.
+        let parsed_ts = parse_local_http_with_resolver(
+            "http://Home.Tailnet.TS.NET:11434/v1",
+            LocalHttpPolicy::LoopbackAndPrivateLan,
+            |host, port| {
+                assert_eq!(host, "home.tailnet.ts.net");
+                assert_eq!(port, 11434);
+                Ok(vec![
+                    "100.64.0.1:11434".parse().unwrap(),
+                    "[fd7a:115c:a1e0::1]:11434".parse().unwrap(),
+                ])
+            },
+        )
+        .unwrap();
+        assert_eq!(parsed_ts.display_host(), "home.tailnet.ts.net");
+        assert_eq!(parsed_ts.host_header, "home.tailnet.ts.net:11434");
+        assert_eq!(parsed_ts.addrs.len(), 2);
+
+        for rebound_addrs in [
+            vec!["8.8.8.8:11434".parse().unwrap()],
+            vec!["169.254.169.254:11434".parse().unwrap()],
+            vec![
+                "100.64.0.1:11434".parse().unwrap(),
+                "8.8.8.8:11434".parse().unwrap(),
+            ],
+            vec![
+                "100.64.0.1:11434".parse().unwrap(),
+                "169.254.169.254:11434".parse().unwrap(),
+            ],
+            vec!["192.168.1.1:11434".parse().unwrap()],
+            vec!["127.0.0.1:11434".parse().unwrap()],
+            vec!["[fd12:3456::1]:11434".parse().unwrap()],
+            vec!["100.63.255.255:11434".parse().unwrap()],
+            vec!["100.128.0.0:11434".parse().unwrap()],
+        ] {
+            let err = parse_local_http_with_resolver(
+                "http://home.tailnet.ts.net:11434/v1",
+                LocalHttpPolicy::LoopbackAndPrivateLan,
+                |_, _| Ok(rebound_addrs.clone()),
+            )
+            .expect_err("DNS rebinding outside Tailscale IPs must be rejected");
+            assert!(
+                err.to_string().contains("Tailscale"),
+                "unexpected error for {rebound_addrs:?}: {err}"
+            );
+        }
+
+        // 2) localhost STILL strictly enforces is_loopback() even under LoopbackAndPrivateLan.
+        assert!(
+            parse_local_http_with_resolver(
+                "http://localhost:11434/v1",
+                LocalHttpPolicy::LoopbackAndPrivateLan,
+                |_, _| Ok(vec![
+                    "127.0.0.1:11434".parse().unwrap(),
+                    "[::1]:11434".parse().unwrap(),
+                ]),
+            )
+            .is_ok()
+        );
+        for non_loopback in [
+            "192.168.1.10:11434".parse().unwrap(),
+            "100.64.0.1:11434".parse().unwrap(),
+            "8.8.8.8:11434".parse().unwrap(),
+        ] {
+            assert!(
+                parse_local_http_with_resolver(
+                    "http://localhost:11434/v1",
+                    LocalHttpPolicy::LoopbackAndPrivateLan,
+                    |_, _| Ok(vec![non_loopback]),
+                )
+                .is_err(),
+                "localhost must reject non-loopback IP {non_loopback} even under LoopbackAndPrivateLan"
+            );
+        }
+
+        // 3) *.local mDNS enforces is_local_or_private_lan_ip(ip, policy) on every resolved IP.
+        assert!(
+            parse_local_http_with_resolver(
+                "http://ollama.local:11434/v1",
+                LocalHttpPolicy::LoopbackAndPrivateLan,
+                |_, _| Ok(vec!["192.168.1.10:11434".parse().unwrap()]),
+            )
+            .is_ok()
+        );
+        assert!(
+            parse_local_http_with_resolver(
+                "http://ollama.local:11434/v1",
+                LocalHttpPolicy::LoopbackAndPrivateLan,
+                |_, _| Ok(vec![
+                    "192.168.1.10:11434".parse().unwrap(),
+                    "169.254.169.254:11434".parse().unwrap(),
+                ]),
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -1204,7 +1204,7 @@
   "settings.battery.continue_button": "Continuer sur batterie",
   "settings.battery.continuing_notice": "Poursuite de l’indexation IA sur batterie (mode économie d’énergie)",
   "settings.network.allow_lan_http_title": "Autoriser HTTP sur le réseau local / privé",
-  "settings.network.allow_lan_http_desc": "Autorise les serveurs locaux d'IA et d'embeddings en http:// clair sur les IP privées LAN (RFC 1918, IPv6 ULA) ou les hôtes mDNS *.local. Les IP publiques et les métadonnées cloud restent bloquées.",
+  "settings.network.allow_lan_http_desc": "Autorise les serveurs locaux d'IA et d'embeddings en http:// clair sur les IP privées LAN (RFC 1918, IPv6 ULA), Tailscale (100.64.0.0/10, fd7a::/48, *.ts.net) ou les hôtes mDNS *.local. Les IP publiques et les métadonnées cloud restent bloquées.",
   "settings.hotkey.double_tap_label": "Déclenchement par double appui",
   "settings.hotkey.double_tap_none": "Raccourci standard",
   "settings.hotkey.double_tap_ctrl": "Double-Ctrl",

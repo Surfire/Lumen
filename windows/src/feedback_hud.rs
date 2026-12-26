@@ -237,7 +237,12 @@ pub fn composite_capsule_argb(width: u32, height: u32, dpi: u32, dark_mode: bool
     let stroke_half = 0.95 * scale;
 
     let w_usize = width as usize;
-    for (idx, px) in bgra[..expected_len].chunks_exact_mut(4).enumerate() {
+    for (idx, px) in bgra[..expected_len]
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
         let x = (idx % w_usize) as f32 + 0.5;
         let y = (idx / w_usize) as f32 + 0.5;
 
@@ -860,7 +865,7 @@ mod tests {
         // Outer corner (0, 0) must be completely transparent outside the rounded pill.
         assert_eq!(&bgra[0..4], &[0, 0, 0, 0]);
         // Every pixel must satisfy premultiplied alpha invariant (B <= A, G <= A, R <= A).
-        for px in bgra.chunks_exact(4) {
+        for px in bgra.as_chunks::<4>().0 {
             assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]);
         }
         // Glyph pixel in dark mode renders bright high-opacity text.

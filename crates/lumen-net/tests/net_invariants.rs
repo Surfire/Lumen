@@ -501,3 +501,73 @@ fn loopback_pool_retries_stale_keepalive_and_rejects_malformed_chunks_and_honors
     assert_eq!(frames[0].event.as_deref(), Some("update"));
     assert_eq!(frames[0].data, b"line1\nline2");
 }
+
+#[test]
+fn crate_root_reexports_mira_discovery_and_public_http_ssrf_contracts() {
+    use lumen_net::{
+        DEFAULT_MIRA_DISCOVERY_TIMEOUT, HybridHttpTransport, LocalHttpPolicy, MiraDiscovery,
+        ProxyConfig, PublicFetchOptions, PublicHttpClient, discover_mira, is_public_unicast_ip,
+    };
+
+    assert!(is_public_unicast_ip("1.1.1.1".parse().unwrap()));
+    assert!(!is_public_unicast_ip("169.254.169.254".parse().unwrap()));
+    assert!(!is_public_unicast_ip(
+        "::ffff:169.254.169.254".parse().unwrap()
+    ));
+
+    // Verify `HybridHttpTransport::new(Some(Arc::new(PublicHttpClient::new()?)))` constructs
+    // cleanly and enforces SSRF + max_redirects=0 on remote HTTPS requests.
+    let public_client = PublicHttpClient::with_proxy_config(ProxyConfig::default()).unwrap();
+    let hybrid = HybridHttpTransport::new(Some(Arc::new(public_client)));
+    let cancel = AtomicBool::new(false);
+    let ssrf_err = hybrid
+        .post_stream(
+            &HttpStreamRequest::post(
+                "https://169.254.169.254/v1/chat/completions",
+                vec![],
+                vec![],
+            ),
+            &cancel,
+            &mut |_| Ok(true),
+        )
+        .expect_err("SSRF guard must block IMDS over HTTPS HttpTransport");
+    assert!(ssrf_err.to_string().contains("SSRF"));
+
+    // Verify `discover_mira` re-export round-trips a valid MiraDiscovery over local HTTP.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let mut req_buf = [0u8; 1024];
+        let _ = sock.read(&mut req_buf);
+        let payload = serde_json::to_string(&MiraDiscovery {
+            service: "mira".into(),
+            version: "0.5.0".into(),
+            openai_base_url: format!("http://127.0.0.1:{port}/v1"),
+            auth_required: true,
+            capabilities: vec!["chat".into(), "embeddings".into()],
+            local_models: 3,
+            cloud_providers: 1,
+            bonjour_service: None,
+        })
+        .unwrap();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            payload.len(),
+            payload
+        );
+        sock.write_all(resp.as_bytes()).unwrap();
+    });
+
+    let found = discover_mira(
+        Some(&format!("http://127.0.0.1:{port}")),
+        LocalHttpPolicy::LoopbackOnly,
+        DEFAULT_MIRA_DISCOVERY_TIMEOUT,
+    )
+    .unwrap();
+    assert_eq!(found.service, "mira");
+    assert!(found.auth_required);
+    assert_eq!(found.local_models, 3);
+    let _ = PublicFetchOptions::default();
+    srv.join().unwrap();
+}

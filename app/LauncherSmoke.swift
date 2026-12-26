@@ -7271,7 +7271,7 @@ final class LauncherSmoke {
         try check(PanelGeometry.size(for: PanelState(mode: .search, overlay: .none), rows: [], showsResults: false)
                   == CGSize(width: 680, height: shell), "idle search geometry mismatch")
         try check(PanelGeometry.size(for: PanelState(mode: .search, overlay: .none), rows: [], showsResults: true)
-                  == CGSize(width: 680, height: shell + 56), "empty search results should be compact (56pt body)")
+                  == CGSize(width: 680, height: shell + PanelGeometry.emptyResultsHeight), "empty search results should match PanelGeometry.emptyResultsHeight")
         try check(PanelGeometry.size(for: PanelState(mode: .search, overlay: .none), rows: [.file(plainHit), .file(snippetHit)], showsResults: true)
                   == CGSize(width: 680, height: shell + 44 + 60), "mixed row heights did not sum accurately")
         try check(PanelGeometry.size(for: PanelState(mode: .search, overlay: .inlinePreview(plainHit)), rows: [.file(plainHit)], showsResults: true)

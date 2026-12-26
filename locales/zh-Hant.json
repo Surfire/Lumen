@@ -1173,7 +1173,7 @@
   "agent.select_model": "選擇提供商與模型",
   "agent.model_default": "預設",
   "agent.models_section": "可用模型",
-  "agent.refresh_models": "重新整理模型清單",
+  "agent.refresh_models": "重新整理模型",
   "agent.thinking_auto": "思考：自動",
   "agent.thinking_off": "思考：關閉",
   "agent.thinking_low": "思考：低",
@@ -1283,5 +1283,18 @@
   "quick_switch.open_hint_macos": "↵ 或右鍵在對話方塊中選取",
   "quick_switch.error_dialog_lost": "目標檔案對話方塊已失去焦點或已關閉",
   "quick_switch.error_uipi_or_rejected": "無法寫入目標檔案對話方塊（可能為管理員權限視窗或遭拒絕）",
-  "quick_switch.error_navigate_failed": "無法切換至目標檔案對話方塊"
+  "quick_switch.error_navigate_failed": "無法切換至目標檔案對話方塊",
+  "settings.ai.discover_mira": "探索本機 Mira",
+  "settings.ai.discover_mira_probing": "正在偵測本機 Mira…",
+  "settings.ai.discover_mira_found": "已發現 Mira v{version}（{local} 本機 / {cloud} 雲端模型）",
+  "settings.ai.discover_mira_auth_hint": "Mira 需要 Bearer 金鑰，請輸入後儲存並取得模型。",
+  "settings.ai.discover_mira_not_found": "未偵測到執行中的 Mira（{detail}）。",
+  "agent.models_loading": "正在載入模型…",
+  "agent.models_count": "{count} 個可用模型",
+  "settings.ai.web_tools_title": "連網搜尋與網頁擷取（Agent）",
+  "settings.ai.web_tools_desc": "預設關閉。開啟後允許 AI 助手呼叫已設定的搜尋 API 或擷取公開網頁內文，並嚴格攔截內網與雲端中繼資料位址。",
+  "settings.ai.web_tools_enable": "啟用 Agent 連網工具",
+  "settings.ai.web_search_provider": "搜尋來源",
+  "settings.ai.web_search_api_key": "搜尋 API 金鑰",
+  "settings.ai.web_search_base_url": "搜尋服務位址（SearXNG / 自訂）"
 }

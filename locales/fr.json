@@ -1283,5 +1283,18 @@
   "quick_switch.open_hint_macos": "↵ ou clic droit pour sélectionner dans la boîte de dialogue",
   "quick_switch.error_dialog_lost": "La boîte de dialogue de fichier cible a perdu le focus ou a été fermée",
   "quick_switch.error_uipi_or_rejected": "Impossible de remplir la boîte de dialogue de fichier cible (privilèges élevés ou refusé)",
-  "quick_switch.error_navigate_failed": "Impossible de naviguer dans la boîte de dialogue de fichier cible"
+  "quick_switch.error_navigate_failed": "Impossible de naviguer dans la boîte de dialogue de fichier cible",
+  "settings.ai.discover_mira": "Découvrir Mira local",
+  "settings.ai.discover_mira_probing": "Recherche de Mira local…",
+  "settings.ai.discover_mira_found": "Mira v{version} détecté ({local} local / {cloud} cloud)",
+  "settings.ai.discover_mira_auth_hint": "Mira requiert un jeton Bearer. Saisissez votre clé, enregistrez, puis chargez les modèles.",
+  "settings.ai.discover_mira_not_found": "Aucune instance Mira active détectée ({detail}).",
+  "agent.models_loading": "Chargement des modèles…",
+  "agent.models_count": "{count} modèles disponibles",
+  "settings.ai.web_tools_title": "Recherche et lecture Web (Agent)",
+  "settings.ai.web_tools_desc": "Désactivé par défaut. Permet à l’Assistant IA d’interroger les API de recherche configurées ou de lire des pages Web publiques, tout en bloquant strictement le réseau local privé et les IP de métadonnées cloud.",
+  "settings.ai.web_tools_enable": "Activer les outils Web de l’Agent",
+  "settings.ai.web_search_provider": "Fournisseur de recherche",
+  "settings.ai.web_search_api_key": "Clé API de recherche",
+  "settings.ai.web_search_base_url": "URL de recherche (SearXNG / personnalisé)"
 }

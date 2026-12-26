@@ -1173,7 +1173,7 @@
   "agent.select_model": "Anbieter & Modell wählen",
   "agent.model_default": "Standard",
   "agent.models_section": "Verfügbare Modelle",
-  "agent.refresh_models": "Modellliste aktualisieren",
+  "agent.refresh_models": "Modelle aktualisieren",
   "agent.thinking_auto": "Denken: Auto",
   "agent.thinking_off": "Denken: Aus",
   "agent.thinking_low": "Denken: Niedrig",
@@ -1283,5 +1283,18 @@
   "quick_switch.open_hint_macos": "↵ oder Rechtsklick zur Auswahl im Dialog",
   "quick_switch.error_dialog_lost": "Der Ziel-Dateidialog hat den Fokus verloren oder wurde geschlossen",
   "quick_switch.error_uipi_or_rejected": "Ziel-Dateidialog konnte nicht ausgefüllt werden (erhöhte Rechte oder abgelehnt)",
-  "quick_switch.error_navigate_failed": "Navigation im Ziel-Dateidialog fehlgeschlagen"
+  "quick_switch.error_navigate_failed": "Navigation im Ziel-Dateidialog fehlgeschlagen",
+  "settings.ai.discover_mira": "Lokales Mira erkennen",
+  "settings.ai.discover_mira_probing": "Suche nach lokalem Mira…",
+  "settings.ai.discover_mira_found": "Mira v{version} gefunden ({local} lokal / {cloud} Cloud)",
+  "settings.ai.discover_mira_auth_hint": "Mira erfordert ein Bearer-Token. Schlüssel eingeben, speichern und Modelle laden.",
+  "settings.ai.discover_mira_not_found": "Kein laufendes Mira gefunden ({detail}).",
+  "agent.models_loading": "Modelle werden geladen…",
+  "agent.models_count": "{count} Modelle verfügbar",
+  "settings.ai.web_tools_title": "Websuche & Seitenabruf (Agent)",
+  "settings.ai.web_tools_desc": "Standardmäßig deaktiviert. Erlaubt dem KI-Assistenten, konfigurierte Such-APIs abzufragen oder öffentliche Webseiten abzurufen, während private LAN- und Cloud-Metadaten-IPs strikt blockiert werden.",
+  "settings.ai.web_tools_enable": "Agent-Web-Tools aktivieren",
+  "settings.ai.web_search_provider": "Suchanbieter",
+  "settings.ai.web_search_api_key": "Such-API-Schlüssel",
+  "settings.ai.web_search_base_url": "Such-Endpunkt (SearXNG / Benutzerdefiniert)"
 }

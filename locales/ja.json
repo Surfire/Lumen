@@ -1173,7 +1173,7 @@
   "agent.select_model": "プロバイダーとモデルを選択",
   "agent.model_default": "既定",
   "agent.models_section": "利用可能なモデル",
-  "agent.refresh_models": "モデル一覧を更新",
+  "agent.refresh_models": "モデルを更新",
   "agent.thinking_auto": "思考: 自動",
   "agent.thinking_off": "思考: オフ",
   "agent.thinking_low": "思考: 低",
@@ -1283,5 +1283,18 @@
   "quick_switch.open_hint_macos": "↵ または右クリックでダイアログ内選択",
   "quick_switch.error_dialog_lost": "対象のファイルダイアログがフォーカスを失ったか閉じられました",
   "quick_switch.error_uipi_or_rejected": "対象のファイルダイアログに入力できませんでした（管理者権限または拒否）",
-  "quick_switch.error_navigate_failed": "対象のファイルダイアログに移動できませんでした"
+  "quick_switch.error_navigate_failed": "対象のファイルダイアログに移動できませんでした",
+  "settings.ai.discover_mira": "ローカル Mira を検出",
+  "settings.ai.discover_mira_probing": "ローカル Mira を検出中…",
+  "settings.ai.discover_mira_found": "Mira v{version} を検出しました（ローカル {local} / クラウド {cloud}）",
+  "settings.ai.discover_mira_auth_hint": "Mira には Bearer トークンが必要です。キーを入力して保存し、モデルを取得してください。",
+  "settings.ai.discover_mira_not_found": "実行中の Mira が見つかりませんでした（{detail}）。",
+  "agent.models_loading": "モデルを読み込み中…",
+  "agent.models_count": "{count} 個の利用可能なモデル",
+  "settings.ai.web_tools_title": "Web 検索とページ取得（Agent）",
+  "settings.ai.web_tools_desc": "デフォルトはオフです。AI アシスタントが設定済みの検索 API への問い合わせや公開 Web ページの取得を行えるようにします（プライベート LAN とクラウドメタデータ IP は厳格にブロックされます）。",
+  "settings.ai.web_tools_enable": "Agent の Web ツールを有効にする",
+  "settings.ai.web_search_provider": "検索プロバイダー",
+  "settings.ai.web_search_api_key": "検索 API キー",
+  "settings.ai.web_search_base_url": "検索エンドポイント（SearXNG / カスタム）"
 }

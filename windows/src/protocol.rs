@@ -303,6 +303,26 @@ pub enum UiToHost {
         #[serde(default)]
         api_key: Option<String>,
     },
+    DiscoverMira {
+        #[serde(default)]
+        base_url: Option<String>,
+    },
+    FetchProviderModels {
+        provider_id: String,
+    },
+    SetWebSearchConfig {
+        enabled: bool,
+        provider: String,
+        #[serde(default)]
+        base_url: String,
+        #[serde(default)]
+        allow_fetch: bool,
+        #[serde(default)]
+        api_key: Option<String>,
+        #[serde(default)]
+        clear_api_key: bool,
+    },
+    PollAsyncResults,
     RunAiPrompt {
         mode: String,
         text: String,
@@ -624,6 +644,27 @@ pub enum HostToUi {
     SettingsSnapshot(Box<SettingsSnapshot>),
     AiModelsResult {
         models: Vec<String>,
+        error: Option<String>,
+    },
+    MiraDiscoveryResult {
+        ok: bool,
+        #[serde(default)]
+        version: Option<String>,
+        #[serde(default)]
+        openai_base_url: Option<String>,
+        #[serde(default)]
+        auth_required: bool,
+        #[serde(default)]
+        local_models: usize,
+        #[serde(default)]
+        cloud_providers: usize,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    ProviderModelsResult {
+        provider_id: String,
+        models: Vec<String>,
+        #[serde(default)]
         error: Option<String>,
     },
     AiStreamUpdate(TranslationStateView),
@@ -1346,6 +1387,16 @@ pub struct SettingsSnapshot {
     pub external_volumes: Vec<ExternalVolumeView>,
     pub ai_providers: Vec<TranslationProviderView>,
     pub translation_target_lang: String,
+    #[serde(default)]
+    pub web_search_enabled: bool,
+    #[serde(default)]
+    pub web_search_provider: String,
+    #[serde(default)]
+    pub web_search_base_url: String,
+    #[serde(default)]
+    pub web_search_allow_fetch: bool,
+    #[serde(default)]
+    pub has_web_search_api_key: bool,
     pub scripts_enabled: bool,
     pub scripts_folder: Option<String>,
     pub scripts: Vec<ScriptEntryView>,
@@ -1431,6 +1482,11 @@ impl Default for SettingsSnapshot {
             external_volumes: Vec::new(),
             ai_providers: Vec::new(),
             translation_target_lang: String::new(),
+            web_search_enabled: false,
+            web_search_provider: String::new(),
+            web_search_base_url: String::new(),
+            web_search_allow_fetch: false,
+            has_web_search_api_key: false,
             scripts_enabled: false,
             scripts_folder: None,
             scripts: Vec::new(),
@@ -2206,6 +2262,11 @@ mod tests {
             keybinding_conflict: None,
             keybinding_external_conflicts: BTreeMap::new(),
             settings_catalog: None,
+            web_search_enabled: false,
+            web_search_provider: String::new(),
+            web_search_base_url: String::new(),
+            web_search_allow_fetch: false,
+            has_web_search_api_key: false,
         };
 
         let mut messages = vec![
@@ -2741,6 +2802,10 @@ mod tests {
                 UiToHost::SetTranslationTargetLang { .. } => "set_translation_target_lang",
                 UiToHost::TestAiProvider { .. } => "test_ai_provider",
                 UiToHost::FetchAiModels { .. } => "fetch_ai_models",
+                UiToHost::DiscoverMira { .. } => "discover_mira",
+                UiToHost::FetchProviderModels { .. } => "fetch_provider_models",
+                UiToHost::SetWebSearchConfig { .. } => "set_web_search_config",
+                UiToHost::PollAsyncResults => "poll_async_results",
                 UiToHost::RunAiPrompt { .. } => "run_ai_prompt",
                 UiToHost::CancelAiPrompt => "cancel_ai_prompt",
                 UiToHost::ApplyAiResult { .. } => "apply_ai_result",
@@ -2818,6 +2883,8 @@ mod tests {
                 HostToUi::IndexStatusUpdate { .. } => "index_status_update",
                 HostToUi::SettingsSnapshot(_) => "settings_snapshot",
                 HostToUi::AiModelsResult { .. } => "ai_models_result",
+                HostToUi::MiraDiscoveryResult { .. } => "mira_discovery_result",
+                HostToUi::ProviderModelsResult { .. } => "provider_models_result",
                 HostToUi::AiStreamUpdate(_) => "ai_stream_update",
                 HostToUi::ScriptOutput(_) => "script_output",
                 HostToUi::PickedFolder { .. } => "picked_folder",
@@ -2995,6 +3062,10 @@ mod tests {
             "set_translation_target_lang",
             "test_ai_provider",
             "fetch_ai_models",
+            "discover_mira",
+            "fetch_provider_models",
+            "set_web_search_config",
+            "poll_async_results",
             "run_ai_prompt",
             "cancel_ai_prompt",
             "apply_ai_result",
@@ -3062,6 +3133,8 @@ mod tests {
             "index_status_update",
             "settings_snapshot",
             "ai_models_result",
+            "mira_discovery_result",
+            "provider_models_result",
             "ai_stream_update",
             "script_output",
             "picked_folder",
@@ -3200,5 +3273,92 @@ mod tests {
             serde_json::from_value::<HostToUi>(expanded_val).unwrap(),
             expanded_results
         );
+    }
+
+    #[test]
+    fn mira_discovery_provider_models_and_web_search_protocol_roundtrip() {
+        let ui_msgs = [
+            UiToHost::DiscoverMira { base_url: None },
+            UiToHost::DiscoverMira {
+                base_url: Some("http://127.0.0.1:8003".to_string()),
+            },
+            UiToHost::FetchProviderModels {
+                provider_id: "mira".to_string(),
+            },
+            UiToHost::SetWebSearchConfig {
+                enabled: true,
+                provider: "searxng".to_string(),
+                base_url: "http://127.0.0.1:8080".to_string(),
+                allow_fetch: true,
+                api_key: Some("secret-token".to_string()),
+                clear_api_key: false,
+            },
+            UiToHost::PollAsyncResults,
+        ];
+        for msg in ui_msgs {
+            let encoded = serde_json::to_string(&msg).expect("encode UiToHost");
+            let decoded: UiToHost = serde_json::from_str(&encoded).expect("decode UiToHost");
+            assert_eq!(decoded, msg);
+        }
+
+        // Omitted optional fields on DiscoverMira and SetWebSearchConfig deserialize cleanly.
+        let bare_discover: UiToHost =
+            serde_json::from_str(r#"{"type":"discover_mira"}"#).expect("bare discover_mira");
+        assert_eq!(bare_discover, UiToHost::DiscoverMira { base_url: None });
+
+        let bare_web_cfg: UiToHost = serde_json::from_str(
+            r#"{"type":"set_web_search_config","enabled":false,"provider":""}"#,
+        )
+        .expect("bare set_web_search_config");
+        assert_eq!(
+            bare_web_cfg,
+            UiToHost::SetWebSearchConfig {
+                enabled: false,
+                provider: String::new(),
+                base_url: String::new(),
+                allow_fetch: false,
+                api_key: None,
+                clear_api_key: false,
+            }
+        );
+
+        let host_msgs = [
+            HostToUi::MiraDiscoveryResult {
+                ok: true,
+                version: Some("0.5.0".to_string()),
+                openai_base_url: Some("http://127.0.0.1:8003/v1".to_string()),
+                auth_required: true,
+                local_models: 4,
+                cloud_providers: 2,
+                error: None,
+            },
+            HostToUi::MiraDiscoveryResult {
+                ok: false,
+                version: None,
+                openai_base_url: None,
+                auth_required: false,
+                local_models: 0,
+                cloud_providers: 0,
+                error: Some("connection refused".to_string()),
+            },
+            HostToUi::ProviderModelsResult {
+                provider_id: "mira".to_string(),
+                models: (1..=32).map(|i| format!("mira/model-{i}")).collect(),
+                error: None,
+            },
+        ];
+        for msg in host_msgs {
+            let encoded = serde_json::to_string(&msg).expect("encode HostToUi");
+            let decoded: HostToUi = serde_json::from_str(&encoded).expect("decode HostToUi");
+            assert_eq!(decoded, msg);
+        }
+
+        // Legacy SettingsSnapshot JSON defaults all web_search_* booleans to false (opt-in privacy).
+        let legacy_snap: SettingsSnapshot = serde_json::from_str("{}").unwrap();
+        assert!(!legacy_snap.web_search_enabled);
+        assert_eq!(legacy_snap.web_search_provider, "");
+        assert_eq!(legacy_snap.web_search_base_url, "");
+        assert!(!legacy_snap.web_search_allow_fetch);
+        assert!(!legacy_snap.has_web_search_api_key);
     }
 }

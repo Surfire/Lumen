@@ -2071,3 +2071,227 @@ test("settings.js renders clipboard_ignored_apps, adds normalized process names,
   });
   assert.equal(settings.dom.clipboardIgnoredAppsList.children.length, 1);
 });
+
+test("settings.js Mira one-click discovery handles failure, open discovery + auto-fetch, and auth_required key prompt", () => {
+  const { settings, postedMessages, sendHost } = bootRealSettingsApp({ language: "en-US" });
+
+  const existingOpenAi = {
+    id: "openai",
+    name: "OpenAI",
+    base_url: "https://api.openai.com/v1",
+    model: "gpt-4o-mini",
+    api_format: "openai_chat",
+    has_api_key: true,
+    active: true,
+  };
+  sendHost({
+    type: "settings_snapshot",
+    ...makeBaseSnapshot({
+      locale: "en-US",
+      ai_providers: [existingOpenAi],
+    }),
+  });
+  settings.setActiveTab("ai", false);
+
+  assert.equal(settings.dom.aiDiscoverMiraBtn.textContent, "Discover Local Mira");
+
+  // 1. Failure leaves existing providers untouched and renders inline error status.
+  postedMessages.length = 0;
+  settings.dom.aiDiscoverMiraBtn.dispatchEvent({ type: "click" });
+  assert.equal(settings.dom.aiDiscoverMiraBtn.disabled, true);
+  assert.deepEqual(postedMessages, [{ type: "discover_mira", base_url: null }]);
+
+  postedMessages.length = 0;
+  sendHost({
+    type: "mira_discovery_result",
+    ok: false,
+    version: null,
+    openai_base_url: null,
+    auth_required: false,
+    local_models: 0,
+    cloud_providers: 0,
+    error: "connection refused",
+  });
+  assert.equal(settings.dom.aiDiscoverMiraBtn.disabled, false);
+  assert.equal(settings.dom.aiDiscoverMiraStatus.hidden, false);
+  assert.ok(settings.dom.aiDiscoverMiraStatus.textContent.includes("connection refused"));
+  assert.equal(postedMessages.length, 0);
+  assert.equal(settings.getSnapshot().ai_providers.length, 1);
+
+  // 2. Success with auth_required=false upserts Mira, shows counts, auto-fetches /v1/models, and auto-picks first model.
+  postedMessages.length = 0;
+  settings.dom.aiDiscoverMiraBtn.dispatchEvent({ type: "click" });
+  assert.deepEqual(postedMessages, [{ type: "discover_mira", base_url: null }]);
+
+  postedMessages.length = 0;
+  sendHost({
+    type: "mira_discovery_result",
+    ok: true,
+    version: "0.5.0",
+    openai_base_url: "http://127.0.0.1:8003/v1",
+    auth_required: false,
+    local_models: 2,
+    cloud_providers: 0,
+    error: null,
+  });
+  assert.equal(
+    settings.dom.aiDiscoverMiraStatus.textContent,
+    "Found Mira v0.5.0 (2 local / 0 cloud)"
+  );
+  assert.deepEqual(postedMessages, [
+    {
+      type: "save_ai_provider",
+      id: null,
+      name: "Mira",
+      base_url: "http://127.0.0.1:8003/v1",
+      model: "",
+      api_format: "openai_chat",
+      api_key: null,
+      clear_api_key: false,
+      set_active: true,
+    },
+    {
+      type: "fetch_ai_models",
+      base_url: "http://127.0.0.1:8003/v1",
+      api_key: null,
+    },
+  ]);
+
+  postedMessages.length = 0;
+  sendHost({
+    type: "ai_models_result",
+    models: ["mlx-community/Qwen3-8B-4bit", "deepseek/deepseek-chat"],
+    error: null,
+  });
+  assert.equal(settings.dom.aiModelInput.value, "mlx-community/Qwen3-8B-4bit");
+  assert.deepEqual(postedMessages, [
+    {
+      type: "save_ai_provider",
+      id: "mira",
+      name: "Mira",
+      base_url: "http://127.0.0.1:8003/v1",
+      model: "mlx-community/Qwen3-8B-4bit",
+      api_format: "openai_chat",
+      api_key: null,
+      clear_api_key: false,
+      set_active: true,
+    },
+  ]);
+
+  // 3. Success with auth_required=true and no saved key focuses API key field and prompts instead of fetching models.
+  sendHost({
+    type: "settings_snapshot",
+    ...makeBaseSnapshot({
+      locale: "en-US",
+      ai_providers: [],
+    }),
+  });
+  settings.dom.aiModelInput.value = "";
+  settings.dom.aiApikeyInput.value = "";
+  const focusBefore = settings.dom.aiApikeyInput._focusedCount;
+  postedMessages.length = 0;
+
+  sendHost({
+    type: "mira_discovery_result",
+    ok: true,
+    version: "0.5.0",
+    openai_base_url: "http://127.0.0.1:8003/v1",
+    auth_required: true,
+    local_models: 3,
+    cloud_providers: 1,
+    error: null,
+  });
+  assert.ok(
+    settings.dom.aiDiscoverMiraStatus.textContent.includes(
+      "Found Mira v0.5.0 (3 local / 1 cloud)"
+    )
+  );
+  assert.ok(settings.dom.aiDiscoverMiraStatus.textContent.includes("Bearer"));
+  assert.equal(settings.dom.aiApikeyInput._focusedCount, focusBefore + 1);
+  assert.equal(
+    postedMessages.filter((m) => m.type === "fetch_ai_models").length,
+    0,
+    "must wait for API key before fetching models when auth_required is true"
+  );
+});
+
+test("settings.js Web Search & Fetch disclosure defaults collapsed/off, validates SearXNG LAN policy, and clears password input on save", () => {
+  const { settings, postedMessages, sendHost } = bootRealSettingsApp({ language: "en-US" });
+
+  sendHost({
+    type: "settings_snapshot",
+    ...makeBaseSnapshot({
+      locale: "en-US",
+      allow_lan_http: false,
+      web_search_enabled: false,
+      web_search_provider: "",
+      web_search_base_url: "",
+      web_search_allow_fetch: false,
+      has_web_search_api_key: false,
+    }),
+  });
+  settings.setActiveTab("ai", false);
+
+  // Collapsed progressive disclosure and default-off privacy state.
+  assert.equal(settings.dom.aiWebToolsDisclosure.open, false);
+  assert.equal(settings.dom.aiWebToolsEnableToggle.checked, false);
+  assert.equal(settings.dom.aiWebSearchKeyBadge.textContent, "No Key");
+  assert.equal(settings.dom.aiWebSearchClearKeyWrap.hidden, true);
+
+  // SearXNG rejects LAN HTTP when allow_lan_http is false.
+  postedMessages.length = 0;
+  settings.dom.aiWebToolsEnableToggle.checked = true;
+  settings.dom.aiWebSearchProviderSelect.value = "searxng";
+  settings.dom.aiWebSearchBaseurlInput.value = "http://192.168.1.50:8080";
+  settings.dom.aiWebSearchForm.dispatchEvent({ type: "submit" });
+  assert.equal(
+    postedMessages.filter((m) => m.type === "set_web_search_config").length,
+    0
+  );
+  assert.equal(settings.dom.aiWebSearchStatus.hidden, false);
+
+  // Loopback SearXNG succeeds without allow_lan_http; LAN SearXNG succeeds once allow_lan_http is enabled.
+  settings.dom.allowLanHttpToggle.checked = true;
+  postedMessages.length = 0;
+  settings.dom.aiWebSearchForm.dispatchEvent({ type: "submit" });
+  assert.deepEqual(postedMessages[0], {
+    type: "set_web_search_config",
+    enabled: true,
+    provider: "searxng",
+    base_url: "http://192.168.1.50:8080",
+    allow_fetch: true,
+    api_key: null,
+    clear_api_key: false,
+  });
+
+  // Saving Tavily with API key clears raw password value from DOM and displays Key Saved on snapshot.
+  postedMessages.length = 0;
+  settings.dom.aiWebSearchProviderSelect.value = "tavily";
+  settings.dom.aiWebSearchBaseurlInput.value = "";
+  settings.dom.aiWebSearchApikeyInput.value = "tvly-secret-key-999";
+  settings.dom.aiWebSearchForm.dispatchEvent({ type: "submit" });
+  assert.deepEqual(postedMessages[0], {
+    type: "set_web_search_config",
+    enabled: true,
+    provider: "tavily",
+    base_url: "",
+    allow_fetch: true,
+    api_key: "tvly-secret-key-999",
+    clear_api_key: false,
+  });
+  assert.equal(settings.dom.aiWebSearchApikeyInput.value, "");
+
+  sendHost({
+    type: "settings_snapshot",
+    ...makeBaseSnapshot({
+      locale: "en-US",
+      web_search_enabled: true,
+      web_search_provider: "tavily",
+      web_search_base_url: "",
+      web_search_allow_fetch: true,
+      has_web_search_api_key: true,
+    }),
+  });
+  assert.equal(settings.dom.aiWebSearchKeyBadge.textContent, "Key Saved");
+  assert.equal(settings.dom.aiWebSearchClearKeyWrap.hidden, false);
+});

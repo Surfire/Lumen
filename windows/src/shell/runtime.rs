@@ -1862,7 +1862,7 @@ impl ShellRuntime {
         active_skill: Option<String>,
         attached_files: Vec<String>,
     ) {
-        let (rt_res, provider_opt, locale, approval_policy, thinking_level) = {
+        let (rt_res, provider_opt, locale, approval_policy, thinking_level, web_search) = {
             let mut core = self.core.borrow_mut();
             (
                 core.ensure_agent_runtime(),
@@ -1870,6 +1870,7 @@ impl ShellRuntime {
                 core.locale().to_string(),
                 crate::settings::parse_agent_approval_policy(&core.settings.agent_approval_policy),
                 crate::settings::parse_agent_thinking_level(&core.settings.agent_thinking_level),
+                core.resolved_web_search_config().into_agent_config(),
             )
         };
         let Some(provider) = provider_opt else {
@@ -1903,6 +1904,7 @@ impl ShellRuntime {
             },
             max_steps: None,
             locale: Some(locale),
+            web_search,
         };
         let tx = self.agent_tx.clone();
         let hwnd_raw = self.hwnd.get();

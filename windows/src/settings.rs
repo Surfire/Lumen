@@ -259,6 +259,24 @@ pub struct WinWebSearchSettings {
     pub allow_web_fetch: bool,
 }
 
+impl WinWebSearchSettings {
+    /// Converts resolved Windows web search settings into the shared Rust agent config
+    /// (returning `None` when disabled to keep `RunRequest` compact).
+    pub fn into_agent_config(self) -> Option<lumen::agent::types::WebSearchConfig> {
+        if !self.enabled && !self.allow_web_fetch {
+            return None;
+        }
+        Some(lumen::agent::types::WebSearchConfig {
+            enabled: self.enabled,
+            provider: self.provider,
+            api_key: self.api_key,
+            base_url: self.base_url,
+            allow_lan_http: self.allow_lan_http,
+            allow_web_fetch: self.allow_web_fetch,
+        })
+    }
+}
+
 impl std::fmt::Debug for WinWebSearchSettings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let redacted_key = self.api_key.as_ref().map(|_| "<redacted>");

@@ -2041,6 +2041,9 @@ pub fn verify_authenticode_signature(
 
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+
         let output = std::process::Command::new("powershell")
             .args([
                 "-NoProfile",
@@ -2052,6 +2055,7 @@ pub fn verify_authenticode_signature(
                  | ConvertTo-Json -Compress",
             ])
             .env("LUMEN_SIG_TARGET", path)
+            .creation_flags(CREATE_NO_WINDOW.0)
             .output()
             .context("failed to invoke PowerShell Get-AuthenticodeSignature")?;
         ensure!(
@@ -3817,6 +3821,7 @@ mod tests {
             &good_zip,
             &[
                 ("lumen-win.exe", b"new-exe-v2", None),
+                ("lumen.exe", b"new-cli-v2", None),
                 ("gemma-assets.json", b"new-assets-v2", None),
                 ("portable.flag", b"overwrite-attempt", None),
             ],
@@ -3845,6 +3850,10 @@ mod tests {
         assert_eq!(
             fs::read(install_dir.join("lumen-win.exe")).unwrap(),
             b"new-exe-v2"
+        );
+        assert_eq!(
+            fs::read(install_dir.join("lumen.exe")).unwrap(),
+            b"new-cli-v2"
         );
         assert_eq!(
             fs::read(install_dir.join("gemma-assets.json")).unwrap(),
@@ -3897,5 +3906,38 @@ mod tests {
             assert!(verify_authenticode_signature(&bin, true).is_err());
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn verify_authenticode_signature_sets_create_no_window_flag() {
+        let prod_src = include_str!("updater.rs")
+            .split("\n#[cfg(test)]")
+            .next()
+            .expect("updater.rs must have production section above #[cfg(test)]");
+        let fn_start = prod_src
+            .find("pub fn verify_authenticode_signature(")
+            .expect("verify_authenticode_signature definition must exist");
+        let rest = &prod_src[fn_start..];
+        let fn_end = rest
+            .find("\n#[cfg(windows)]\nfn shell_execute_installer(")
+            .unwrap_or(rest.len());
+        let body = &rest[..fn_end];
+
+        assert!(
+            body.contains("Command::new(\"powershell\")"),
+            "verify_authenticode_signature should invoke powershell"
+        );
+        assert!(
+            body.contains("std::os::windows::process::CommandExt"),
+            "verify_authenticode_signature must import Windows CommandExt"
+        );
+        assert!(
+            body.contains("CREATE_NO_WINDOW"),
+            "verify_authenticode_signature must reference CREATE_NO_WINDOW"
+        );
+        assert!(
+            body.contains(".creation_flags(CREATE_NO_WINDOW.0)"),
+            "verify_authenticode_signature must set .creation_flags(CREATE_NO_WINDOW.0) to prevent console flash"
+        );
     }
 }

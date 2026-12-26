@@ -2047,12 +2047,21 @@ impl ShellRuntime {
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
         let work = window_monitor_work_area(hwnd);
         let mut cur = RECT::default();
-        let current_rect = unsafe { GetWindowRect(hwnd, &mut cur).is_ok() }.then_some((
+        let current_full_rect = unsafe { GetWindowRect(hwnd, &mut cur).is_ok() }.then_some((
             cur.left,
             cur.top,
-            (cur.right - cur.left).max(1),
+            cur.right - cur.left,
+            cur.bottom - cur.top,
         ));
-        let (x, y, phys_w, phys_h) = compute_resized_window_rect(work, current_rect, logical, dpi);
+        let current_anchor =
+            current_full_rect.map(|(left, top, width, _)| (left, top, width.max(1)));
+        let target = compute_resized_window_rect(work, current_anchor, logical, dpi);
+        if let Some(current) = current_full_rect
+            && !needs_window_resize(current, target)
+        {
+            return;
+        }
+        let (x, y, phys_w, phys_h) = target;
         unsafe {
             let _ = SetWindowPos(
                 hwnd,
@@ -5702,5 +5711,48 @@ unsafe extern "system" fn floating_wnd_proc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// Returns `true` when the target window rect `(x, y, width, height)` differs from `current`.
+#[inline]
+fn needs_window_resize(current: (i32, i32, i32, i32), target: (i32, i32, i32, i32)) -> bool {
+    current != target
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn needs_window_resize_skips_identical_rect_and_detects_geometry_changes() {
+        let rect = (620, 180, 680, 420);
+        assert!(
+            !needs_window_resize(rect, rect),
+            "identical (x, y, w, h) must skip SetWindowPos"
+        );
+
+        // Height change (e.g. empty search bar -> populated results list).
+        assert!(needs_window_resize((620, 180, 680, 74), rect));
+        // Symmetric width change (e.g. inline preview 680 -> 860 shifts x and w).
+        assert!(needs_window_resize(rect, (530, 180, 860, 460)));
+        // Position-only changes (x or y clamped inside monitor work area).
+        assert!(needs_window_resize(rect, (621, 180, 680, 420)));
+        assert!(needs_window_resize(rect, (620, 181, 680, 420)));
+        // Width-only or height-only delta of 1 physical pixel.
+        assert!(needs_window_resize(rect, (620, 180, 681, 420)));
+        assert!(needs_window_resize(rect, (620, 180, 680, 421)));
+    }
+
+    #[test]
+    fn needs_window_resize_reaches_steady_state_after_compute_resized_window_rect() {
+        let work = (0, 0, 1920, 1040);
+        let first = compute_resized_window_rect(work, Some((620, 180, 680)), (860, 460), 96);
+        assert!(needs_window_resize((620, 180, 680, 400), first));
+
+        let second =
+            compute_resized_window_rect(work, Some((first.0, first.1, first.2)), (860, 460), 96);
+        assert_eq!(first, second);
+        assert!(!needs_window_resize(first, second));
     }
 }

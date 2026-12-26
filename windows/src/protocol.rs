@@ -1504,7 +1504,8 @@ impl PanelGeometry {
     pub const MAX_VISIBLE_ROWS: usize = 8;
     pub const ROW_HEIGHT: i32 = 44;
     pub const PREVIEW_ROW_HEIGHT: i32 = 60;
-    pub const EMPTY_HEIGHT: i32 = 56;
+    pub const EMPTY_HEIGHT: i32 = 72;
+    pub const DIAGNOSTIC_EMPTY_HEIGHT: i32 = 76;
     pub const INLINE_PREVIEW_MIN_HEIGHT: i32 = 420;
     pub const BANNER_HEIGHT: i32 = 34;
 
@@ -2315,6 +2316,21 @@ mod tests {
             PanelGeometry::compute_size(&[], &OverlayState::None, false, true),
             (PanelGeometry::DEFAULT_WIDTH, shell)
         );
+
+        // Non-empty query with zero results -> comfortable >=72px empty results row.
+        const {
+            assert!(PanelGeometry::EMPTY_HEIGHT >= 72);
+            assert!(PanelGeometry::DIAGNOSTIC_EMPTY_HEIGHT >= PanelGeometry::EMPTY_HEIGHT);
+        }
+        let empty_size = PanelGeometry::compute_size(&[], &OverlayState::None, false, false);
+        assert_eq!(
+            empty_size,
+            (
+                PanelGeometry::DEFAULT_WIDTH,
+                shell + PanelGeometry::EMPTY_HEIGHT
+            )
+        );
+        assert!(empty_size.1 - shell >= 72);
 
         // Non-empty query with zero results + banner -> empty results row + banner.
         assert_eq!(

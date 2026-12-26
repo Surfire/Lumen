@@ -2739,6 +2739,18 @@
       const hasQuery = dom.searchInput.value.trim().length > 0 || state.scopeStack.length > 0;
       const existingAction = dom.emptyState.querySelector(".empty-state-action");
       if (existingAction) existingAction.remove();
+      let copyEl = dom.emptyState.querySelector(".empty-state-copy");
+      if (!copyEl) {
+        copyEl = document.createElement("div");
+        copyEl.className = "empty-state-copy";
+        dom.emptyState.appendChild(copyEl);
+      }
+      if (dom.emptyStateTitle.parentNode !== copyEl) {
+        copyEl.appendChild(dom.emptyStateTitle);
+      }
+      if (dom.emptyStateHint.parentNode !== copyEl) {
+        copyEl.appendChild(dom.emptyStateHint);
+      }
       if (hasQuery) {
         dom.emptyState.hidden = false;
         const diag = state.searchDiagnostic;

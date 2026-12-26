@@ -1,4 +1,4 @@
-//! Regression & security-boundary tests for opt-in private LAN HTTP endpoints (#93).
+//! Regression & security-boundary tests for opt-in private LAN & Tailscale HTTP endpoints (#93, #157).
 
 use lumen::{
     LocalHttpPolicy, LocalOpenAiConfig, LocalOpenAiWorker, ValidatedEndpoint,
@@ -20,6 +20,7 @@ use lumen::{
     local_openai::list_models_for_url_with_policy,
     net::{
         HttpStreamRequest, LoopbackHttpPool, ProviderApiFormat as NetApiFormat, ResponseLimits,
+        endpoint::{is_tailscale_ip, is_valid_tailscale_magicdns_host},
         is_loopback_base_url, normalize_models_endpoint, normalize_models_endpoint_with_policy,
         parse_local_http_with_policy, parse_loopback_http,
     },
@@ -89,21 +90,35 @@ fn loopback_endpoints_allowed_under_both_policies() {
 }
 
 #[test]
-fn private_lan_rfc1918_ula_and_mdns_require_opt_in() {
+fn private_lan_rfc1918_tailscale_ula_mdns_and_magicdns_require_opt_in() {
     let lan_ip_urls = [
-        ("http://10.0.0.5:11434/v1", "10.0.0.5"),
-        ("http://172.16.0.1:8000/v1", "172.16.0.1"),
-        ("http://172.31.255.254:8000/v1", "172.31.255.254"),
-        ("http://192.168.1.100:11434/v1", "192.168.1.100"),
-        ("http://[fd12:3456::1]:11434/v1", "[fd12:3456::1]"),
-        ("http://[fc00::1]:8000", "[fc00::1]"),
+        ("http://10.0.0.5:11434/v1", "10.0.0.5", false),
+        ("http://100.64.0.0:11434/v1", "100.64.0.0", true),
+        ("http://100.64.0.1:11434/v1", "100.64.0.1", true),
+        ("http://100.127.255.254:8000/v1", "100.127.255.254", true),
+        ("http://172.16.0.1:8000/v1", "172.16.0.1", false),
+        ("http://172.31.255.254:8000/v1", "172.31.255.254", false),
+        ("http://192.168.1.100:11434/v1", "192.168.1.100", false),
+        ("http://[fd12:3456::1]:11434/v1", "[fd12:3456::1]", false),
+        (
+            "http://[fd7a:115c:a1e0::1]:11434/v1",
+            "[fd7a:115c:a1e0::1]",
+            true,
+        ),
+        ("http://[fc00::1]:8000", "[fc00::1]", false),
+        (
+            "http://[::ffff:100.64.0.1]:8000/v1",
+            "[::ffff:100.64.0.1]",
+            true,
+        ),
         (
             "http://[::ffff:192.168.1.100]:8000/v1",
             "[::ffff:192.168.1.100]",
+            false,
         ),
     ];
 
-    for (url, host) in lan_ip_urls {
+    for (url, host, expect_tailscale) in lan_ip_urls {
         // Strictly rejected under default LoopbackOnly policy.
         assert!(
             !is_loopback_base_url(url),
@@ -136,6 +151,11 @@ fn private_lan_rfc1918_ula_and_mdns_require_opt_in() {
             parse_local_http_with_policy(url, LocalHttpPolicy::LoopbackAndPrivateLan).unwrap();
         assert_eq!(parsed.addrs.len(), 1);
         assert!(is_private_lan_ip(parsed.addrs[0].ip()));
+        assert_eq!(
+            is_tailscale_ip(parsed.addrs[0].ip()),
+            expect_tailscale,
+            "unexpected is_tailscale_ip for {url}"
+        );
 
         let validated =
             validate_local_http_url(url, LocalHttpPolicy::LoopbackAndPrivateLan).unwrap();
@@ -155,37 +175,66 @@ fn private_lan_rfc1918_ula_and_mdns_require_opt_in() {
         );
     }
 
-    // mDNS `.local` hostnames: rejected under LoopbackOnly, accepted syntactically under LoopbackAndPrivateLan.
-    for mdns_url in [
-        "http://ollama.local:11434/v1",
-        "http://mac-studio.local:8000",
-        "http://ollama.home.local:11434/v1/",
+    // mDNS `.local` and Tailscale MagicDNS `*.ts.net` hostnames:
+    // rejected under LoopbackOnly, accepted syntactically under LoopbackAndPrivateLan.
+    for (host_url, host_only, is_magicdns) in [
+        ("http://ollama.local:11434/v1", "ollama.local", false),
+        ("http://mac-studio.local:8000", "mac-studio.local", false),
+        (
+            "http://ollama.home.local:11434/v1/",
+            "ollama.home.local",
+            false,
+        ),
+        (
+            "http://home.tailnet.ts.net:11434/v1",
+            "home.tailnet.ts.net",
+            true,
+        ),
+        ("http://box.ts.net:8000", "box.ts.net", true),
+        (
+            "http://GPU-1.TAILNET.TS.NET:11434/v1/",
+            "GPU-1.TAILNET.TS.NET",
+            true,
+        ),
     ] {
-        assert!(!is_allowed_http_base_url(
-            mdns_url,
+        assert_eq!(
+            is_valid_tailscale_magicdns_host(host_only),
+            is_magicdns,
+            "unexpected MagicDNS classification for {host_only}"
+        );
+        assert!(!is_allowed_local_http_host(
+            host_only,
             LocalHttpPolicy::LoopbackOnly
         ));
-        assert!(validate_local_http_url_syntax(mdns_url, LocalHttpPolicy::LoopbackOnly).is_err());
-        assert!(normalize_provider_endpoint(mdns_url, ProviderApiFormat::OpenAiChat).is_err());
+        assert!(is_allowed_local_http_host(
+            host_only,
+            LocalHttpPolicy::LoopbackAndPrivateLan
+        ));
+        assert!(!is_allowed_http_base_url(
+            host_url,
+            LocalHttpPolicy::LoopbackOnly
+        ));
+        assert!(validate_local_http_url_syntax(host_url, LocalHttpPolicy::LoopbackOnly).is_err());
+        assert!(normalize_provider_endpoint(host_url, ProviderApiFormat::OpenAiChat).is_err());
 
         assert!(is_allowed_http_base_url(
-            mdns_url,
+            host_url,
             LocalHttpPolicy::LoopbackAndPrivateLan
         ));
         assert!(
-            validate_local_http_url_syntax(mdns_url, LocalHttpPolicy::LoopbackAndPrivateLan)
+            validate_local_http_url_syntax(host_url, LocalHttpPolicy::LoopbackAndPrivateLan)
                 .is_ok()
         );
         assert!(
             normalize_provider_endpoint_with_policy(
-                mdns_url,
+                host_url,
                 ProviderApiFormat::OpenAiChat,
                 LocalHttpPolicy::LoopbackAndPrivateLan
             )
             .is_ok()
         );
         assert!(
-            normalize_models_endpoint_with_policy(mdns_url, LocalHttpPolicy::LoopbackAndPrivateLan)
+            normalize_models_endpoint_with_policy(host_url, LocalHttpPolicy::LoopbackAndPrivateLan)
                 .is_ok()
         );
     }
@@ -208,18 +257,30 @@ fn public_link_local_imds_unspecified_and_malformed_urls_always_rejected() {
         "http://[fe80::1]:8000/v1",
         "http://[::ffff:169.254.169.254]:8000/v1",
         "http://[::ffff:8.8.8.8]:8000/v1",
-        // CGNAT, unspecified, multicast, broadcast, documentation
-        "http://100.64.0.1:8000/v1",
+        // CGNAT boundary neighbors, unspecified, multicast, broadcast, documentation
+        "http://100.63.255.255:8000/v1",
+        "http://100.128.0.0:8000/v1",
+        "http://[::ffff:100.63.255.255]:8000/v1",
+        "http://[::ffff:100.128.0.0]:8000/v1",
         "http://0.0.0.0:8000/v1",
         "http://[::]:8000/v1",
         "http://224.0.0.1:8000/v1",
         "http://255.255.255.255:8000/v1",
         "http://[ff02::1]:8000/v1",
         "http://192.0.2.1:8000/v1",
-        // Public domains & malformed mDNS
+        // Public domains, malformed mDNS, & malformed Tailscale MagicDNS
         "http://example.com/v1",
         "http://ollama.local.evil.com/v1",
         "http://localhost.evil.com/v1",
+        "http://ts.net:8000/v1",
+        "http://.ts.net:8000/v1",
+        "http://evil.ts.net.com:8000/v1",
+        "http://foo.ts.net.evil.com:8000/v1",
+        "http://home..ts.net:8000/v1",
+        "http://home.tailnet.ts.net.:8000/v1",
+        "http://-bad.ts.net:8000/v1",
+        "http://bad-.ts.net:8000/v1",
+        "http://bad_name.ts.net:8000/v1",
         "http://.local:8000/v1",
         "http://local:8000/v1",
         "http://ollama..local:8000/v1",
@@ -228,6 +289,8 @@ fn public_link_local_imds_unspecified_and_malformed_urls_always_rejected() {
         "http://bad-.local:8000/v1",
         // Userinfo, query, fragment, traversal, control/backslash, port 0
         "http://user:pass@192.168.1.2/v1",
+        "http://user:pass@100.64.0.1:8000/v1",
+        "http://user:pass@home.tailnet.ts.net:8000/v1",
         "http://user@127.0.0.1:8000/v1",
         "http://192.168.1.2:8000/v1?x=1",
         "http://192.168.1.2:8000/v1#frag",
@@ -524,10 +587,36 @@ fn agent_provider_config_serde_and_validate_request_basics_respect_allow_lan_htt
     mdns_req.provider.allow_lan_http = true;
     assert!(validate_request_basics(&mdns_req).is_ok());
 
-    // Public IP & IMDS still fail request validation even when allow_lan_http is true.
+    for ts_url in [
+        "http://100.64.0.1:11434/v1",
+        "http://[fd7a:115c:a1e0::1]:11434/v1",
+        "http://home.tailnet.ts.net:11434/v1",
+    ] {
+        let mut ts_blocked = req_blocked.clone();
+        ts_blocked.provider.base_url = ts_url.into();
+        ts_blocked.provider.allow_lan_http = false;
+        assert!(
+            validate_request_basics(&ts_blocked).is_err(),
+            "Tailscale HTTP URL must be rejected when allow_lan_http is false: {ts_url}"
+        );
+
+        let mut ts_opt_in = ts_blocked;
+        ts_opt_in.provider.allow_lan_http = true;
+        assert!(
+            validate_request_basics(&ts_opt_in).is_ok(),
+            "Tailscale HTTP URL must pass validate_request_basics when allow_lan_http is true: {ts_url}"
+        );
+    }
+
+    // Public IP, CGNAT boundaries, malformed MagicDNS, & IMDS still fail request validation even when allow_lan_http is true.
     for forbidden in [
         "http://169.254.169.254/v1",
+        "http://100.63.255.255:11434/v1",
+        "http://100.128.0.0:11434/v1",
+        "http://ts.net:11434/v1",
+        "http://evil.ts.net.com:11434/v1",
         "http://8.8.8.8:8000/v1",
+        "http://0.0.0.0:8000/v1",
         "http://example.com/v1",
     ] {
         let mut bad = req_blocked.clone();

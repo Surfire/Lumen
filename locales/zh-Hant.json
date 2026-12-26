@@ -1204,7 +1204,7 @@
   "settings.battery.continue_button": "使用電池時仍繼續",
   "settings.battery.continuing_notice": "正在使用電池繼續 AI 索引（節能降頻模式）",
   "settings.network.allow_lan_http_title": "允許區域網路 / 內網 HTTP 端點",
-  "settings.network.allow_lan_http_desc": "允許透過明文 http:// 連線至私有區域網路 IP（RFC 1918、IPv6 ULA）或 *.local mDNS 主機上的本地 AI 與嵌入服務。公網 IP 與雲端中繼資料位址仍會被攔截。",
+  "settings.network.allow_lan_http_desc": "允許透過明文 http:// 連線至私有區域網路 IP（RFC 1918、IPv6 ULA）、Tailscale（100.64.0.0/10、fd7a::/48、*.ts.net）或 *.local mDNS 主機上的本地 AI 與嵌入服務。公網 IP 與雲端中繼資料位址仍會被攔截。",
   "settings.hotkey.double_tap_label": "雙擊修飾鍵喚起",
   "settings.hotkey.double_tap_none": "標準快速鍵",
   "settings.hotkey.double_tap_ctrl": "雙擊 Ctrl",

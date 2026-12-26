@@ -160,8 +160,9 @@ pub fn is_loopback_host(host: &str) -> bool {
     false
 }
 
-/// Returns `true` when `host` targets loopback, an RFC 1918 / IPv6 ULA private LAN address,
-/// or a valid `.local` mDNS hostname — targets that must always bypass system HTTP proxies.
+/// Returns `true` when `host` targets loopback, an RFC 1918 / RFC 6598 Tailscale CGNAT /
+/// IPv6 ULA private LAN address, a valid `.local` mDNS hostname, or a Tailscale `*.ts.net`
+/// MagicDNS hostname — targets that must always bypass system HTTP proxies.
 pub fn is_local_or_private_lan_host(host: &str) -> bool {
     is_loopback_host(host)
         || lumen_net::is_allowed_local_http_host(
@@ -1626,7 +1627,11 @@ mod tests {
             "172.16.4.2",
             "192.168.1.50",
             "[fd12:3456::1]",
+            "[fd7a:115c:a1e0::1]",
+            "100.64.0.1",
+            "100.127.255.254",
             "ollama.local",
+            "home.tailnet.ts.net",
         ] {
             assert!(
                 is_local_or_private_lan_host(host),
@@ -1645,8 +1650,17 @@ mod tests {
             );
         }
 
-        // Public hosts and link-local metadata must NOT be classified as private LAN bypass.
-        for host in ["api.openai.com", "8.8.8.8", "169.254.169.254", "0.0.0.0"] {
+        // Public hosts, non-CGNAT neighbors, and link-local metadata must NOT bypass proxies.
+        for host in [
+            "api.openai.com",
+            "8.8.8.8",
+            "100.63.255.255",
+            "100.128.0.0",
+            "ts.net",
+            "evil.ts.net.example.com",
+            "169.254.169.254",
+            "0.0.0.0",
+        ] {
             assert!(
                 !is_local_or_private_lan_host(host),
                 "must NOT bypass proxy for {host}"

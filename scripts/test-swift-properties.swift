@@ -3951,29 +3951,39 @@ private func testOptInLanHttpEndpointPolicy() throws {
                       "isAllowedEndpointURL(true) rejected loopback URL: \(url)")
     }
 
-    // 2. Private LAN (RFC 1918, IPv6 ULA, IPv4-mapped RFC 1918, mDNS *.local) rejected by default, accepted when opted in.
+    // 2. Private LAN (RFC 1918, IPv6 ULA, IPv4-mapped RFC 1918, mDNS *.local) and Tailscale
+    //    (RFC 6598 CGNAT 100.64.0.0/10, fd7a:115c:a1e0::/48, ::ffff:100.64.0.0/106, MagicDNS *.ts.net)
+    //    rejected by default, accepted when opted in.
     let lanOnlyValid = [
         "http://10.0.0.5:8000/v1",
         "http://172.16.0.1:11434",
         "http://172.31.255.254:8000/v1",
         "http://192.168.1.50:11434/v1",
+        "http://100.64.0.0:8000/v1",
+        "http://100.64.0.1:8000/v1",
+        "http://100.127.255.254:11434/v1",
         "http://[fc00::1]:8000/v1",
         "http://[fd12:3456:789a::1]:11434/v1",
+        "http://[fd7a:115c:a1e0::1]:8000/v1",
         "http://[::ffff:192.168.1.10]:8000/v1",
+        "http://[::ffff:100.64.0.1]:8000/v1",
         "http://ollama.local:11434/v1",
         "http://mac-studio.local:8000",
         "http://my-node-1.lab.local:8080/v1",
+        "http://home.tailnet.ts.net:11434/v1",
+        "http://box.ts.net:8000/v1",
     ]
     for url in lanOnlyValid {
         try propCheck(!TextEmbeddingBackendConfig.isLoopbackEndpointURL(url),
-                      "isLoopbackEndpointURL must reject LAN URL: \(url)")
+                      "isLoopbackEndpointURL must reject LAN/Tailscale URL: \(url)")
         try propCheck(!TextEmbeddingBackendConfig.isAllowedEndpointURL(url, allowLanHttp: false),
-                      "isAllowedEndpointURL(false) must reject LAN URL: \(url)")
+                      "isAllowedEndpointURL(false) must reject LAN/Tailscale URL: \(url)")
         try propCheck(TextEmbeddingBackendConfig.isAllowedEndpointURL(url, allowLanHttp: true),
-                      "isAllowedEndpointURL(true) must accept LAN URL: \(url)")
+                      "isAllowedEndpointURL(true) must accept LAN/Tailscale URL: \(url)")
     }
 
-    // 3. Public IPs, IMDS/link-local, 0.0.0.0, public domains, userinfo, query, fragment, malformed hosts ALWAYS rejected.
+    // 3. Public IPs, CGNAT out-of-range boundaries, IMDS/link-local, 0.0.0.0, public domains,
+    //    bare/spoofed ts.net, userinfo, query, fragment, malformed hosts ALWAYS rejected.
     let alwaysRejected = [
         "",
         "https://api.openai.com/v1",
@@ -3983,18 +3993,30 @@ private func testOptInLanHttpEndpointPolicy() throws {
         "http://172.15.255.255:8000/v1",
         "http://172.32.0.1:8000/v1",
         "http://192.169.1.1:8000/v1",
-        "http://100.64.0.1:8000/v1",
+        "http://100.63.255.255:8000/v1",
+        "http://100.128.0.0:8000/v1",
         "http://169.254.169.254/latest/meta-data",
         "http://0.0.0.0:8000/v1",
         "http://[::]:8000/v1",
         "http://[fe80::1]:8000/v1",
         "http://[2001:db8::1]:8000/v1",
+        "http://[::ffff:100.63.255.255]:8000/v1",
+        "http://[::ffff:100.128.0.0]:8000/v1",
+        "http://[::ffff:169.254.169.254]:8000/v1",
         "http://api.openai.com/v1",
         "http://ollama.local.evil.com:11434/v1",
         "http://.local:11434/v1",
         "http://bad..local:11434/v1",
         "http://-bad.local:11434/v1",
         "http://bad-.local:11434/v1",
+        "http://ts.net:11434/v1",
+        "http://.ts.net:11434/v1",
+        "http://evil.ts.net.com:11434/v1",
+        "http://foo.ts.net.evil.com:11434/v1",
+        "http://bad..ts.net:11434/v1",
+        "http://-bad.ts.net:11434/v1",
+        "http://bad-.ts.net:11434/v1",
+        "http://home.tailnet.ts.net.:11434/v1",
         "http://user:pass@192.168.1.50:8000/v1",
         "http://192.168.1.50:8000/v1?token=1",
         "http://192.168.1.50:8000/v1#frag",
@@ -4097,10 +4119,69 @@ private func testOptInLanHttpEndpointPolicy() throws {
     let mdnsEp = try TranslationEndpoint("http://ollama.local:11434/v1", allowLanHttp: true)
     try propCheck(mdnsEp.url.absoluteString == "http://ollama.local:11434/v1",
                   "TranslationEndpoint mDNS .local normalization failed: \(mdnsEp.url.absoluteString)")
-    try propCheck((try? TranslationEndpoint("http://169.254.169.254/v1", allowLanHttp: true)) == nil,
-                  "TranslationEndpoint(allowLanHttp: true) must still reject IMDS IP")
-    try propCheck((try? TranslationEndpoint("http://8.8.8.8:8000/v1", allowLanHttp: true)) == nil,
-                  "TranslationEndpoint(allowLanHttp: true) must still reject public IP")
+    for tsURL in [
+        "http://100.64.0.0:8000/v1",
+        "http://100.64.0.1:11434",
+        "http://100.127.255.254:11434/v1",
+        "http://[fd7a:115c:a1e0::1]:8000",
+        "http://[::ffff:100.64.0.1]:8000/v1",
+        "http://home.tailnet.ts.net:11434",
+    ] {
+        try propCheck((try? TranslationEndpoint(tsURL, allowLanHttp: false)) == nil,
+                      "TranslationEndpoint(allowLanHttp: false) must reject Tailscale URL: \(tsURL)")
+        try propCheck((try? TranslationEndpoint(tsURL, allowLanHttp: true)) != nil,
+                      "TranslationEndpoint(allowLanHttp: true) must accept Tailscale URL: \(tsURL)")
+    }
+    let tsMagicEp = try TranslationEndpoint("http://home.tailnet.ts.net:11434", allowLanHttp: true)
+    try propCheck(tsMagicEp.url.absoluteString == "http://home.tailnet.ts.net:11434/v1",
+                  "TranslationEndpoint Tailscale MagicDNS normalization failed: \(tsMagicEp.url.absoluteString)")
+    for badTS in [
+        "http://100.63.255.255:8000/v1",
+        "http://100.128.0.0:8000/v1",
+        "http://ts.net:11434/v1",
+        "http://evil.ts.net.com:11434/v1",
+        "http://169.254.169.254/v1",
+        "http://0.0.0.0:8000/v1",
+        "http://8.8.8.8:8000/v1",
+    ] {
+        try propCheck((try? TranslationEndpoint(badTS, allowLanHttp: false)) == nil,
+                      "TranslationEndpoint(allowLanHttp: false) accepted invalid URL: \(badTS)")
+        try propCheck((try? TranslationEndpoint(badTS, allowLanHttp: true)) == nil,
+                      "TranslationEndpoint(allowLanHttp: true) accepted invalid URL: \(badTS)")
+    }
+
+    // 7. Tailscale MagicDNS hostname & Tailscale IP helper boundaries + build-app.sh ATS scoping (#157).
+    for validMagicHost in ["home.tailnet.ts.net", "box.ts.net", "GPU-1.TAIL123.TS.NET"] {
+        try propCheck(LocalHttpEndpointPolicy.isValidTailscaleMagicDNSHost(validMagicHost),
+                      "Expected valid Tailscale MagicDNS host: \(validMagicHost)")
+        try propCheck(!TextEmbeddingBackendConfig.isAllowedLocalHTTPHost(validMagicHost, allowLanHttp: false),
+                      "isAllowedLocalHTTPHost(false) must reject \(validMagicHost)")
+        try propCheck(TextEmbeddingBackendConfig.isAllowedLocalHTTPHost(validMagicHost, allowLanHttp: true),
+                      "isAllowedLocalHTTPHost(true) must accept \(validMagicHost)")
+    }
+    for invalidMagicHost in ["", "ts.net", ".ts.net", "home.tailnet.ts.net.", "evil.ts.net.com",
+                             "foo.ts.net.evil.com", "-box.ts.net", "box-.ts.net", "bad_name.ts.net", "a..ts.net"] {
+        try propCheck(!LocalHttpEndpointPolicy.isValidTailscaleMagicDNSHost(invalidMagicHost),
+                      "Expected invalid Tailscale MagicDNS host: \(invalidMagicHost)")
+    }
+    for validTSIP in ["100.64.0.0", "100.64.0.1", "100.127.255.254", "fd7a:115c:a1e0::1",
+                      "[fd7a:115c:a1e0:ab12::42]", "::ffff:100.64.0.1", "[::ffff:100.127.255.254]"] {
+        try propCheck(LocalHttpEndpointPolicy.isTailscaleIPString(validTSIP),
+                      "Expected valid Tailscale IP: \(validTSIP)")
+    }
+    for nonTSIP in ["100.63.255.255", "100.128.0.0", "192.168.1.50", "10.0.0.1", "127.0.0.1",
+                    "169.254.169.254", "0.0.0.0", "8.8.8.8", "fd12:3456::1", "fd7a:115c:a1e1::1",
+                    "::ffff:192.168.1.1", "::ffff:100.63.255.255", "::ffff:100.128.0.0"] {
+        try propCheck(!LocalHttpEndpointPolicy.isTailscaleIPString(nonTSIP),
+                      "Expected non-Tailscale IP to be rejected by isTailscaleIPString: \(nonTSIP)")
+    }
+    let buildAppScript = try String(contentsOfFile: "scripts/build-app.sh", encoding: .utf8)
+    try propCheck(!buildAppScript.contains("NSAllowsArbitraryLoads"),
+                  "scripts/build-app.sh must never enable NSAllowsArbitraryLoads")
+    try propCheck(buildAppScript.contains("<key>NSAllowsLocalNetworking</key><true/>")
+                  && buildAppScript.contains("<key>ts.net</key>")
+                  && buildAppScript.contains("<key>NSIncludesSubdomains</key><true/>"),
+                  "scripts/build-app.sh must keep NSAllowsLocalNetworking and scoped ts.net NSIncludesSubdomains ATS exception")
 
     let payload = AgentProviderPayload(
         id: "p1", name: "LAN Ollama", base_url: "http://192.168.1.50:11434/v1",
@@ -4765,6 +4846,9 @@ struct SwiftPropertyRunner {
         }
         try await runAsyncSuite("Shared semanticLane Zero-HoL Concurrency (Blocked Text Semantic vs Immediate warmImages & searchImages)") {
             try await testSharedSemanticLaneZeroHeadOfLineBlocking()
+        }
+        try runSuite("Issue #158 Empty Search Results Geometry (72pt) & Non-Collapsed Unindexed Query Visibility") {
+            try testEmptySearchResultsGeometryAndVisibility()
         }
 
         print("ALL SWIFT PROPERTY SUITES PASSED: suites=\(gSuitesPassed) assertions=\(gChecksPassed)")
@@ -6215,4 +6299,136 @@ private func testSharedSemanticLaneZeroHeadOfLineBlocking() async throws {
                   "closeSemanticAndWait() either blocked MainActor or returned before waiting on in-flight worker call")
     try propCheck(stopProbe.stateSnapshot().inFlight == 0 && !engine.hasSemanticLane,
                   "closeSemanticAndWait() returned while worker call was still in flight")
+}
+
+// MARK: - Issue #158: Empty Search Results Geometry & Unindexed Query Visibility
+
+@MainActor
+private func testEmptySearchResultsGeometryAndVisibility() throws {
+    // 1. PanelGeometry.emptyResultsHeight must allocate >= 72pt (48pt inner height with 12pt vertical padding)
+    //    so 2-line .callout empty-state explanations never clip to 24pt.
+    try propCheck(PanelGeometry.emptyResultsHeight >= 72 && PanelGeometry.emptyResultsHeight == 72,
+                  "Expected PanelGeometry.emptyResultsHeight == 72, got \(PanelGeometry.emptyResultsHeight)")
+    let shell = PanelGeometry.headerHeight + PanelGeometry.footerHeight
+    let searchState = PanelState(mode: .search, overlay: .none)
+    try propCheck(
+        PanelGeometry.size(for: searchState, rows: [], showsResults: false) == CGSize(width: 680, height: shell),
+        "Collapsed search panel must remain \(Int(shell))pt tall when showsResults == false"
+    )
+    try propCheck(
+        PanelGeometry.size(for: searchState, rows: [], showsResults: true)
+            == CGSize(width: 680, height: shell + PanelGeometry.emptyResultsHeight),
+        "Empty search results panel must allocate shell + emptyResultsHeight (72pt)"
+    )
+
+    // 2. Launcher.showsResults reconciliation with emptyResultsLabel:
+    //    - Empty query with no home rows MUST stay collapsed (showsResults == false).
+    //    - Non-empty unmatched query when !canSearch && fileIndexingEnabled MUST show empty-state body (showsResults == true).
+    let tmp = FileManager.default.temporaryDirectory
+        .appendingPathComponent("lumen-empty-results-158-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmp) }
+
+    let suite = "io.github.surfire.lumen.prop.empty158.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+
+    let engine = LauncherEngine(executable: URL(fileURLWithPath: "/usr/bin/true"),
+                                database: tmp.appendingPathComponent("unindexed.sqlite"))
+    let model = Launcher(
+        engine: engine,
+        defaults: defaults,
+        locale: "en",
+        bookmarkLibrary: BookmarkLibrary(defaults: defaults, sources: [])
+    )
+    defer { model.close() }
+
+    // Empty query: must stay collapsed at 84pt.
+    try propCheck(!model.hasQuery && model.visibleResults.isEmpty && !model.showsResults,
+                  "Empty query with no home items must keep showsResults == false")
+    try propCheck(
+        PanelGeometry.size(for: searchState, rows: model.visibleResults, showsResults: model.showsResults).height == shell,
+        "Empty query panel height must be \(Int(shell))pt"
+    )
+
+    // Non-empty unmatched query while !canSearch && fileIndexingEnabled:
+    // webFallback is intentionally suppressed while file indexing is enabled & not yet ready,
+    // so showsResults MUST be true to display emptyResultsLabel's index guidance in the 72pt body.
+    model.setQuery("zzzxq_unindexed_query_158")
+    try propCheck(model.hasQuery && !model.canSearch && model.fileIndexingEnabled && model.visibleResults.isEmpty,
+                  "Expected unmatched query under !canSearch && fileIndexingEnabled to have empty visibleResults")
+    try propCheck(model.showsResults,
+                  "Issue #158 regression: showsResults evaluated false when hasQuery && !canSearch && fileIndexingEnabled")
+    let unindexedEmptySize = PanelGeometry.size(
+        for: searchState,
+        rows: model.visibleResults,
+        showsResults: model.showsResults
+    )
+    try propCheck(unindexedEmptySize == CGSize(width: 680, height: shell + 72),
+                  "Unindexed query empty-state size must be 680x156, got \(unindexedEmptySize)")
+
+    // Verify offscreen SearchWindow lays out cleanly at 680x156 in the unindexed empty-results state.
+    let cmds = LauncherCommands()
+    let ctx = ContextActions()
+    let translationModel = TranslationPanelModel()
+    let inlinePreviewModel = LauncherInlinePreview()
+    let hostView = NSHostingView(rootView: SearchWindow(
+        model: model,
+        applicationIcons: ResultIconDisplay(),
+        contextActions: ctx,
+        translation: translationModel,
+        commands: cmds,
+        windowManagement: WindowManagement(),
+        inlinePreview: inlinePreviewModel,
+        imageSearch: LauncherImageSearch(engine: engine, defaults: defaults),
+        clipboard: ClipboardManager(defaults: defaults, pasteboard: NSPasteboard(name: .init("empty-158-\(UUID().uuidString)"))),
+        selectClipboard: { _ in },
+        previewClipboard: { _ in },
+        deleteClipboard: {},
+        activateCommand: {},
+        activateExecution: {},
+        copyOutput: {},
+        cancelExecution: {},
+        copyDefinition: {},
+        closeDefinition: {},
+        searchCommandAsFiles: {},
+        closeInlinePreview: {},
+        activateTranslation: {},
+        toggleContextActions: {},
+        showSettings: {},
+        openSnippets: { _ in },
+        beginIndex: {},
+        open: { _ in },
+        selectRow: { _, _ in },
+        moveSelection: { _ in },
+        fileAction: { _, _ in },
+        contextItemsForResult: { _ in [] },
+        dismissFileDialog: {},
+        dismissContext: {},
+        replaceTranslationSelection: {}
+    ))
+    hostView.frame = NSRect(origin: .zero, size: unindexedEmptySize)
+    hostView.needsLayout = true
+    hostView.layoutSubtreeIfNeeded()
+    try propCheck(hostView.frame.size == unindexedEmptySize,
+                  "SearchWindow NSHostingView frame did not hold 680x156 empty-results geometry")
+
+    // Clearing the query returns to collapsed idle state.
+    model.setQuery("")
+    try propCheck(!model.hasQuery && model.visibleResults.isEmpty && !model.showsResults,
+                  "Clearing query must restore collapsed showsResults == false")
+
+    // When fileIndexingEnabled == false:
+    // - Empty query stays collapsed.
+    // - Bare unmatched query emits webFallback row (showsResults == true).
+    // - Filtered file query with zero results and no searchNotice stays collapsed (showsResults == false).
+    model.setFileIndexingEnabled(false)
+    try propCheck(!model.fileIndexingEnabled && !model.canSearch && !model.showsResults,
+                  "Disabling file indexing on empty query must keep showsResults == false")
+    model.setQuery("zzzxq_web_fallback_when_indexing_off_158")
+    try propCheck(!model.visibleResults.isEmpty && model.showsResults,
+                  "Bare unmatched query with fileIndexingEnabled == false must show webFallback row")
+    model.setQuery("ext:pdf zzzxq_filtered_when_indexing_off_158")
+    try propCheck(model.visibleResults.isEmpty && !model.showsResults,
+                  "Filtered query with fileIndexingEnabled == false and no notice must keep showsResults == false")
 }

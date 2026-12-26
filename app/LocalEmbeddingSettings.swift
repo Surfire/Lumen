@@ -371,7 +371,7 @@ struct TextEmbeddingEngineCard: View {
             VStack(alignment: .leading, spacing: 5) {
                 Text(
                     (model.allowLanHttp
-                        ? model.t("服务端点（本机回环或局域网内网）", "ENDPOINT URL (LOOPBACK OR PRIVATE LAN)")
+                        ? model.t("服务端点（本机回环、局域网或 Tailscale）", "ENDPOINT URL (LOOPBACK, PRIVATE LAN, OR TAILSCALE)")
                         : model.t("服务端点（仅本机回环）", "ENDPOINT URL (LOOPBACK ONLY)")
                     ).uppercased()
                 )
@@ -397,12 +397,12 @@ struct TextEmbeddingEngineCard: View {
                 if !draft.trimmedBaseURL.isEmpty && !urlValid {
                     Text(model.allowLanHttp
                         ? model.t(
-                            "允许本机回环、私有局域网 HTTP（10.x / 172.16–31.x / 192.168.x、[fc00::/7]、*.local）或 unix:///abs/path.sock；仍禁止公网地址与云元数据地址（169.254.x）。",
-                            "Allows loopback, private LAN HTTP (10.x, 172.16–31.x, 192.168.x, [fc00::/7], *.local), or unix:///abs/path.sock. Public hosts and link-local/metadata addresses (169.254.x) remain rejected."
+                            "允许本机回环、私有局域网与 Tailscale HTTP（10.x / 172.16–31.x / 192.168.x、100.64.0.0/10、[fc00::/7] 含 fd7a::/48、*.local、*.ts.net）或 unix:///abs/path.sock；仍禁止公网地址与云元数据地址（169.254.x）。",
+                            "Allows loopback, private LAN, and Tailscale HTTP (10.x, 172.16–31.x, 192.168.x, 100.64.0.0/10, [fc00::/7] incl. fd7a::/48, *.local, *.ts.net), or unix:///abs/path.sock. Public hosts and link-local/metadata addresses (169.254.x) remain rejected."
                         )
                         : model.t(
-                            "仅允许本机回环 HTTP（127.0.0.1、localhost、[ ::1 ]）或 unix:///abs/path.sock；如需连接局域网服务，请先开启下方「允许局域网 / 内网 HTTP 端点」。",
-                            "Loopback HTTP only (http://127.0.0.1, localhost, [::1]) or unix:///abs/path.sock. Enable \"Allow LAN / Private-Network HTTP\" below to connect to private LAN hosts."
+                            "仅允许本机回环 HTTP（127.0.0.1、localhost、[ ::1 ]）或 unix:///abs/path.sock；如需连接局域网或 Tailscale 服务，请先开启下方「允许局域网 / 内网 HTTP 端点」。",
+                            "Loopback HTTP only (http://127.0.0.1, localhost, [::1]) or unix:///abs/path.sock. Enable \"Allow LAN / Private-Network HTTP\" below to connect to private LAN or Tailscale hosts."
                         )
                     )
                     .font(.system(size: 11))
@@ -507,8 +507,8 @@ struct TextEmbeddingEngineCard: View {
                         .accessibilityHidden(true)
                     Text(model.allowLanHttp
                         ? model.t(
-                            "已开启局域网 / 内网 HTTP 端点（允许 RFC1918 内网 IP、IPv6 ULA 与 *.local），仍拒绝公网与云元数据地址。如需鉴权请设置环境变量 LUMEN_EMBEDDING_API_KEY。以文搜图仍独立由内置 Gemma 2 多模态模型驱动。",
-                            "Private LAN HTTP is enabled (RFC1918, IPv6 ULA, and *.local); public hosts and cloud metadata remain blocked. Set LUMEN_EMBEDDING_API_KEY in the environment if your server requires auth. Image search remains independently powered by built-in Gemma 2."
+                            "已开启局域网 / 内网 HTTP 端点（允许 RFC1918 内网 IP、IPv6 ULA、*.local 及 Tailscale 100.64.0.0/10、fd7a::/48、*.ts.net），仍拒绝公网与云元数据地址。如需鉴权请设置环境变量 LUMEN_EMBEDDING_API_KEY。以文搜图仍独立由内置 Gemma 2 多模态模型驱动。",
+                            "Private LAN & Tailscale HTTP is enabled (RFC1918, IPv6 ULA, *.local, and Tailscale 100.64.0.0/10, fd7a::/48, *.ts.net); public hosts and cloud metadata remain blocked. Set LUMEN_EMBEDDING_API_KEY in the environment if your server requires auth. Image search remains independently powered by built-in Gemma 2."
                         )
                         : model.t(
                             "仅连接本机回环地址（127.0.0.1 / localhost / [::1] / unix://），文档正文绝不离开本机。如需鉴权请设置环境变量 LUMEN_EMBEDDING_API_KEY。以文搜图仍独立由内置 Gemma 2 多模态模型驱动。",

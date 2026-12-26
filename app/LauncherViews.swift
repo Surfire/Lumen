@@ -186,9 +186,13 @@ struct SearchWindow: View {
                     results.overlay {
                         if model.visibleResults.isEmpty {
                             Text(emptyResultsLabel)
-                                .font(.callout).foregroundStyle(.secondary)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                                .padding(16)
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 12)
                         }
                     }
                 }
@@ -436,8 +440,10 @@ struct SearchWindow: View {
                     keyHint("↵", model.t("问本机 AI", "Ask Local AI"))
                 case .webFallback:
                     keyHint("↵", model.t("在浏览器中搜索", "Search Web"))
-                case .contact, .action, .none:
+                case .contact, .action:
                     keyHint("↵", fileActionTitle(.open))
+                case .none:
+                    EmptyView()
                 }
             } else {
                 switch model.selectedResult {
@@ -475,8 +481,10 @@ struct SearchWindow: View {
                     keyHint("↵", model.t("问本机 AI", "Ask Local AI"))
                 case .webFallback:
                     keyHint("↵", model.t("在浏览器中搜索", "Search Web"))
-                case .contact, .action, .none:
+                case .contact, .action:
                     keyHint("↵", fileActionTitle(.open))
+                case .none:
+                    EmptyView()
                 }
             }
         }

@@ -263,6 +263,11 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
    <key>127.0.0.1</key><dict><key>NSExceptionAllowsInsecureHTTPLoads</key><true/></dict>
    <key>localhost</key><dict><key>NSExceptionAllowsInsecureHTTPLoads</key><true/></dict>
    <key>::1</key><dict><key>NSExceptionAllowsInsecureHTTPLoads</key><true/></dict>
+   <key>ts.net</key>
+   <dict>
+    <key>NSIncludesSubdomains</key><true/>
+    <key>NSExceptionAllowsInsecureHTTPLoads</key><true/>
+   </dict>
   </dict>
  </dict>
 </dict>

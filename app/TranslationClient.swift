@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 import Security
 
-/// Single source of truth for opt-in local & private-LAN HTTP endpoint policy on macOS.
+/// Single source of truth for opt-in local, private-LAN, and Tailscale HTTP endpoint policy on macOS.
 /// Mirrors Rust `lumen_net::endpoint::parse_local_http_parts` and `local_openai::validate_local_http_url_syntax`.
 enum LocalHttpEndpointPolicy {
     static let allowLanHttpDefaultsKey = "network.allowLanHttp.v1"
@@ -108,9 +108,9 @@ enum LocalHttpEndpointPolicy {
         }
         guard allowLanHttp else { return false }
         if let octets = parseStrictIPv4(host) {
-            return isRFC1918IPv4(octets.0, octets.1, octets.2, octets.3)
+            return isPrivateLanOrTailscaleIPv4(octets.0, octets.1, octets.2, octets.3)
         }
-        return isValidMdnsLocalHost(host)
+        return isValidMdnsLocalHost(host) || isValidTailscaleMagicDNSHost(host)
     }
 
     private static func isAllowedIPv6Literal(_ inner: String, allowLanHttp: Bool) -> Bool {
@@ -126,14 +126,14 @@ enum LocalHttpEndpointPolicy {
         guard allowLanHttp else { return false }
         return withUnsafeBytes(of: addr) { raw -> Bool in
             guard raw.count == 16 else { return false }
-            // IPv6 ULA fc00::/7 (fc.. or fd..)
+            // IPv6 ULA fc00::/7 (fc.. or fd.., including Tailscale fd7a:115c:a1e0::/48)
             if (raw[0] & 0xFE) == 0xFC {
                 return true
             }
-            // IPv4-mapped RFC 1918 (::ffff:a.b.c.d)
+            // IPv4-mapped RFC 1918 or Tailscale CGNAT (::ffff:a.b.c.d)
             let isV4Mapped = (0..<10).allSatisfy { raw[$0] == 0 } && raw[10] == 0xFF && raw[11] == 0xFF
             if isV4Mapped {
-                return isRFC1918IPv4(raw[12], raw[13], raw[14], raw[15])
+                return isPrivateLanOrTailscaleIPv4(raw[12], raw[13], raw[14], raw[15])
             }
             return false
         }
@@ -153,12 +153,104 @@ enum LocalHttpEndpointPolicy {
         return (out[0], out[1], out[2], out[3])
     }
 
-    private static func isRFC1918IPv4(_ a: UInt8, _ b: UInt8, _ c: UInt8, _ d: UInt8) -> Bool {
+    private static func isPrivateLanOrTailscaleIPv4(_ a: UInt8, _ b: UInt8, _ c: UInt8, _ d: UInt8) -> Bool {
         _ = (c, d)
         if a == 10 { return true }
         if a == 172 && (16...31).contains(b) { return true }
         if a == 192 && b == 168 { return true }
+        return isTailscaleIPv4(a, b, c, d)
+    }
+
+    static func isTailscaleIPv4(_ a: UInt8, _ b: UInt8, _ c: UInt8, _ d: UInt8) -> Bool {
+        _ = (c, d)
+        return a == 100 && (64...127).contains(b)
+    }
+
+    static func isTailscaleIPv6Bytes(_ raw: UnsafeRawBufferPointer) -> Bool {
+        guard raw.count == 16 else { return false }
+        // Tailscale IPv6 ULA prefix fd7a:115c:a1e0::/48
+        if raw[0] == 0xFD && raw[1] == 0x7A && raw[2] == 0x11
+            && raw[3] == 0x5C && raw[4] == 0xA1 && raw[5] == 0xE0 {
+            return true
+        }
+        // IPv4-mapped Tailscale CGNAT ::ffff:100.64.0.0/106
+        let isV4Mapped = (0..<10).allSatisfy { raw[$0] == 0 } && raw[10] == 0xFF && raw[11] == 0xFF
+        if isV4Mapped {
+            return isTailscaleIPv4(raw[12], raw[13], raw[14], raw[15])
+        }
         return false
+    }
+
+    static func isTailscaleIPString(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let unbracketed: String
+        if trimmed.hasPrefix("[") && trimmed.hasSuffix("]") {
+            unbracketed = String(trimmed.dropFirst().dropLast())
+        } else {
+            unbracketed = trimmed
+        }
+        guard !unbracketed.isEmpty, !unbracketed.contains("%") else { return false }
+        if let octets = parseStrictIPv4(unbracketed) {
+            return isTailscaleIPv4(octets.0, octets.1, octets.2, octets.3)
+        }
+        var addr6 = in6_addr()
+        let parsed6 = unbracketed.withCString { inet_pton(AF_INET6, $0, &addr6) }
+        guard parsed6 == 1 else { return false }
+        return withUnsafeBytes(of: addr6) { isTailscaleIPv6Bytes($0) }
+    }
+
+    static func validateTailscaleMagicDNSResolution(_ host: String) throws {
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_STREAM
+        var result: UnsafeMutablePointer<addrinfo>?
+        let status = host.withCString { getaddrinfo($0, nil, &hints, &result) }
+        guard status == 0, let first = result else {
+            throw TranslationFailure.transport
+        }
+        defer { freeaddrinfo(first) }
+        var count = 0
+        var cursor: UnsafeMutablePointer<addrinfo>? = first
+        while let info = cursor {
+            defer { cursor = info.pointee.ai_next }
+            guard let sa = info.pointee.ai_addr else { continue }
+            switch Int32(sa.pointee.sa_family) {
+            case AF_INET:
+                guard Int(info.pointee.ai_addrlen) >= MemoryLayout<sockaddr_in>.size else {
+                    throw TranslationFailure.invalidEndpoint
+                }
+                let sin = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+                let allowed = withUnsafeBytes(of: sin.sin_addr) { raw in
+                    raw.count == 4 && isTailscaleIPv4(raw[0], raw[1], raw[2], raw[3])
+                }
+                guard allowed else { throw TranslationFailure.invalidEndpoint }
+                count += 1
+            case AF_INET6:
+                guard Int(info.pointee.ai_addrlen) >= MemoryLayout<sockaddr_in6>.size else {
+                    throw TranslationFailure.invalidEndpoint
+                }
+                let sin6 = sa.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
+                let allowed = withUnsafeBytes(of: sin6.sin6_addr) { isTailscaleIPv6Bytes($0) }
+                guard allowed else { throw TranslationFailure.invalidEndpoint }
+                count += 1
+            default:
+                continue
+            }
+        }
+        guard count > 0 else { throw TranslationFailure.transport }
+    }
+
+    private static func isValidASCIIHostnameLabels(_ labels: [Substring]) -> Bool {
+        for label in labels {
+            let bytes = Array(label.utf8)
+            guard (1...63).contains(bytes.count) else { return false }
+            if bytes.first == 45 || bytes.last == 45 { return false } // '-'
+            let validChars = bytes.allSatisfy { b in
+                (48...57).contains(b) || (65...90).contains(b) || (97...122).contains(b) || b == 45
+            }
+            if !validChars { return false }
+        }
+        return true
     }
 
     private static func isValidMdnsLocalHost(_ host: String) -> Bool {
@@ -170,16 +262,21 @@ enum LocalHttpEndpointPolicy {
         guard labels.count >= 2, labels.last?.lowercased() == "local" else {
             return false
         }
-        for label in labels {
-            let bytes = Array(label.utf8)
-            guard (1...63).contains(bytes.count) else { return false }
-            if bytes.first == 45 || bytes.last == 45 { return false } // '-'
-            let validChars = bytes.allSatisfy { b in
-                (48...57).contains(b) || (65...90).contains(b) || (97...122).contains(b) || b == 45
-            }
-            if !validChars { return false }
+        return isValidASCIIHostnameLabels(labels)
+    }
+
+    static func isValidTailscaleMagicDNSHost(_ host: String) -> Bool {
+        guard !host.isEmpty, host.utf8.count <= 253,
+              !host.hasPrefix("."), !host.hasSuffix(".") else {
+            return false
         }
-        return true
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.count >= 3,
+              labels[labels.count - 2].lowercased() == "ts",
+              labels[labels.count - 1].lowercased() == "net" else {
+            return false
+        }
+        return isValidASCIIHostnameLabels(labels)
     }
 
     private static func isDisallowedURLScalar(_ ch: Character) -> Bool {
@@ -248,8 +345,8 @@ enum TranslationFailure: Error, Equatable, Sendable {
         case .invalidProvider: message = ("请输入有效的提供商名称。", "Enter a valid provider name.")
         case .invalidEndpoint:
             message = lanEnabled
-                ? ("请输入 HTTPS API 基址，或使用本机回环 / 私有局域网 HTTP 地址。",
-                   "Enter an HTTPS API base URL, or a loopback / private LAN HTTP address.")
+                ? ("请输入 HTTPS API 基址，或使用本机回环 / 私有局域网与 Tailscale HTTP 地址。",
+                   "Enter an HTTPS API base URL, or a loopback / private LAN or Tailscale HTTP address.")
                 : ("请输入 HTTPS API 基址，或使用本机回环 HTTP 地址。",
                    "Enter an HTTPS API base URL or a loopback HTTP address.")
         case .missingModel: message = ("请选择或填写模型 ID。", "Choose or enter a model ID.")
@@ -765,6 +862,13 @@ struct TranslationClient: Sendable {
                              allowLanHttp: Bool? = nil,
                              consume: (URLSession.AsyncBytes, URLResponse) async throws -> T) async throws -> T {
         let endpoint = try TranslationEndpoint(provider.endpoint, allowLanHttp: allowLanHttp)
+        if endpoint.url.scheme?.lowercased() == "http",
+           let host = endpoint.url.host,
+           LocalHttpEndpointPolicy.isValidTailscaleMagicDNSHost(host) {
+            try await Task.detached(priority: .userInitiated) {
+                try LocalHttpEndpointPolicy.validateTailscaleMagicDNSResolution(host)
+            }.value
+        }
         let url = path.reduce(endpoint.url) { $0.appendingPathComponent($1) }
         var request = URLRequest(url: url, timeoutInterval: timeout)
         request.httpMethod = body == nil ? "GET" : "POST"

@@ -400,7 +400,10 @@ final class Launcher: ObservableObject {
         scopePending || indexPhase == .needsIndex || indexPhase == .unreadable || watchState == .needsSetup
     }
 
-    var showsResults: Bool { hasQuery ? (canSearch || !visibleResults.isEmpty) : !visibleResults.isEmpty }
+    var showsResults: Bool {
+        guard hasQuery else { return !visibleResults.isEmpty }
+        return canSearch || fileIndexingEnabled || searchNotice != nil || !visibleResults.isEmpty
+    }
 
     var installedActions: [LaunchAction] {
         appActions.sorted { $0.title(chinese: zh).localizedStandardCompare($1.title(chinese: zh)) == .orderedAscending }
@@ -2141,7 +2144,7 @@ final class Launcher: ObservableObject {
         let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
         guard TextEmbeddingBackendConfig.isAllowedEndpointURL(trimmedURL, allowLanHttp: allowLanHttp) else {
             let message = allowLanHttp
-                ? t("仅支持本机回环、私有局域网 HTTP 或 unix:// 地址。", "Only loopback, private LAN HTTP, or unix:// addresses are supported.")
+                ? t("仅支持本机回环、私有局域网 / Tailscale HTTP 或 unix:// 地址。", "Only loopback, private LAN / Tailscale HTTP, or unix:// addresses are supported.")
                 : t("仅支持本机回环地址。", "Only loopback addresses are supported.")
             return .failure(SearchFailure(message))
         }
@@ -2168,7 +2171,7 @@ final class Launcher: ObservableObject {
         let allowLan = allowLanHttp
         guard probeConfig.isValidLocalOpenAI(allowLanHttp: allowLan) else {
             let message = allowLan
-                ? t("请填写有效的本机或局域网 HTTP 端点地址和模型 ID。", "Enter a valid loopback or private LAN endpoint URL and model ID.")
+                ? t("请填写有效的本机、局域网或 Tailscale HTTP 端点地址和模型 ID。", "Enter a valid loopback, private LAN, or Tailscale endpoint URL and model ID.")
                 : t("请填写有效的本机回环地址和模型 ID。", "Enter a valid loopback endpoint URL and model ID.")
             return .failure(SearchFailure(message))
         }

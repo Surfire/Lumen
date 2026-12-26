@@ -125,7 +125,7 @@ enum PanelGeometry {
     static let maximumVisibleRows = 8
     static let standardRowHeight: CGFloat = 44
     static let previewRowHeight: CGFloat = 60
-    static let emptyResultsHeight: CGFloat = 56
+    static let emptyResultsHeight: CGFloat = 72
     static let inlinePreviewMinimumHeight: CGFloat = 420
 
     static func rowHeight(for result: LauncherResult) -> CGFloat {

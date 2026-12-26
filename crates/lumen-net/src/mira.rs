@@ -87,7 +87,6 @@ pub fn discover_mira_with_cancel(
     } else {
         timeout.min(MAX_MIRA_DISCOVERY_TIMEOUT)
     };
-    let timeout_secs = (bounded_timeout.as_millis().div_ceil(1000) as u64).clamp(1, 5);
 
     let pool = LoopbackHttpPool::new_with_policy(
         1,
@@ -102,16 +101,16 @@ pub fn discover_mira_with_cancel(
         policy,
     );
 
-    let mut req = HttpStreamRequest::get(
+    let req = HttpStreamRequest::get(
         probe_url,
         vec![
             ("Accept".to_owned(), "application/json".to_owned()),
             ("Connection".to_owned(), "close".to_owned()),
         ],
-    );
-    req.timeout_secs = timeout_secs;
-    req.max_response_bytes = MAX_MIRA_DISCOVERY_BYTES;
-    req.local_http_policy = policy;
+    )
+    .with_timeout(bounded_timeout)
+    .with_max_response_bytes(MAX_MIRA_DISCOVERY_BYTES)
+    .with_local_http_policy(policy);
 
     let resp = pool.send_request_with_policy(&req, policy, cancel)?;
     ensure!(resp.status != 0, "Mira discovery cancelled");
@@ -411,5 +410,32 @@ mod tests {
         )
         .expect_err("oversized discovery payload must fail");
         assert!(format!("{err_big:#}").contains("body cap"));
+    }
+
+    #[test]
+    fn discover_mira_enforces_sub_second_timeout_without_rounding_up() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let srv = thread::spawn(move || {
+            let (_sock, _) = listener.accept().unwrap();
+            let _ = done_rx.recv_timeout(Duration::from_secs(3));
+        });
+
+        let started = std::time::Instant::now();
+        let err = discover_mira(
+            Some(&format!("http://127.0.0.1:{port}")),
+            LocalHttpPolicy::LoopbackOnly,
+            Duration::from_millis(300),
+        )
+        .expect_err("stalled discovery endpoint must time out");
+        let elapsed = started.elapsed();
+        let _ = done_tx.send(());
+        srv.join().unwrap();
+
+        assert!(
+            elapsed < Duration::from_millis(900),
+            "sub-second 300ms timeout should not round up to >=1s: elapsed={elapsed:?} err={err:#}"
+        );
     }
 }

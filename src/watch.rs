@@ -5178,16 +5178,44 @@ mod macos {
                 saw_history_done,
                 "multi-root device-relative stream must emit aggregated history_done"
             );
-            // Drain any pre-fence chunk events delivered before our live writes.
+
+            // Causally flush asynchronous `fseventsd` ingestion of the setup `create_dir_all`
+            // calls before measuring kernel exclusion behavior: `FSEventStreamSetExclusionPaths`
+            // filters descendants beneath excluded directories, whereas the initial `mkdir` event
+            // on `Library/Caches` itself can arrive after `fence` if `fseventsd` lags behind VFS.
+            let flush_a = docs_a.join("setup_flush_a.txt");
+            let flush_b = docs_b.join("setup_flush_b.txt");
+            fs::write(&flush_a, "flush").unwrap();
+            fs::write(&flush_b, "flush").unwrap();
+            let mut flushed_a = false;
+            let mut flushed_b = false;
+            let flush_deadline = Instant::now() + Duration::from_secs(5);
+            while (!flushed_a || !flushed_b) && Instant::now() < flush_deadline {
+                if let Ok(Event::Change(change)) = raw_rx.recv_timeout(Duration::from_millis(100)) {
+                    if change.path == flush_a {
+                        flushed_a = true;
+                    }
+                    if change.path == flush_b {
+                        flushed_b = true;
+                    }
+                }
+            }
+            assert!(
+                flushed_a && flushed_b,
+                "expected causal setup flush markers on both roots (flushed_a={flushed_a}, flushed_b={flushed_b})"
+            );
             while raw_rx.try_recv().is_ok() {}
 
             let cache_noise = caches_b.join("safari_cache_noise.txt");
+            let cache_nested = caches_b.join("nested_cache/deep_noise.txt");
             let db_noise = db_dir.join("wal_churn.tmp");
             let sibling_noise = sibling_c.join("unwatched_noise.txt");
             let live_a = docs_a.join("kernel_alpha.txt");
             let live_b = docs_b.join("kernel_beta.txt");
             fs::write(&sibling_noise, "ignore").unwrap();
+            fs::create_dir_all(cache_nested.parent().unwrap()).unwrap();
             fs::write(&cache_noise, "ignore").unwrap();
+            fs::write(&cache_nested, "ignore").unwrap();
             fs::write(&db_noise, "ignore").unwrap();
             fs::write(&live_a, "a").unwrap();
             fs::write(&live_b, "b").unwrap();
@@ -5226,7 +5254,10 @@ mod macos {
                     "kernel FSEventStreamSetExclusionPaths failed to suppress DB dir event: {p:?}"
                 );
             }
+            let _ = fs::remove_file(&flush_a);
+            let _ = fs::remove_file(&flush_b);
             let _ = fs::remove_file(&cache_noise);
+            let _ = fs::remove_dir_all(caches_b.join("nested_cache"));
             let _ = fs::remove_file(&db_noise);
 
             // Part 2: End-to-end `watch_with_control` multi-root live indexing + offline journal replay.

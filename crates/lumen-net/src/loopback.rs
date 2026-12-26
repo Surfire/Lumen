@@ -196,7 +196,7 @@ impl LoopbackHttpPool {
         let parsed = parse_local_http_with_policy(&req.url, policy)?;
         let limits = self.effective_limits(req);
         let wire = build_http11_request(req, &parsed)?;
-        let deadline = Instant::now() + Duration::from_secs(req.timeout_secs.max(1));
+        let deadline = Instant::now() + req.effective_timeout();
 
         // Attempt once on a pooled keep-alive socket; retry on a fresh socket only when
         // the pooled socket was closed by the peer before delivering any response bytes.

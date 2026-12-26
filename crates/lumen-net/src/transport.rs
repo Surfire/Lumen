@@ -4,6 +4,7 @@ use crate::endpoint::LocalHttpPolicy;
 use crate::loopback::LoopbackHttpPool;
 use anyhow::{Result, bail};
 use std::sync::{Arc, atomic::AtomicBool};
+use std::time::Duration;
 
 /// Default upper bound on buffered/streamed response body bytes (`4 MiB`).
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -35,6 +36,7 @@ pub struct HttpStreamRequest {
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub timeout_secs: u64,
+    pub timeout: Option<Duration>,
     pub max_response_bytes: usize,
     pub local_http_policy: LocalHttpPolicy,
 }
@@ -47,6 +49,7 @@ impl HttpStreamRequest {
             headers,
             body,
             timeout_secs: DEFAULT_REQUEST_TIMEOUT_SECS,
+            timeout: None,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             local_http_policy: LocalHttpPolicy::LoopbackOnly,
         }
@@ -59,6 +62,7 @@ impl HttpStreamRequest {
             headers,
             body: Vec::new(),
             timeout_secs: DEFAULT_REQUEST_TIMEOUT_SECS,
+            timeout: None,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             local_http_policy: LocalHttpPolicy::LoopbackOnly,
         }
@@ -71,7 +75,20 @@ impl HttpStreamRequest {
 
     pub fn with_timeout_secs(mut self, timeout_secs: u64) -> Self {
         self.timeout_secs = timeout_secs;
+        self.timeout = None;
         self
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self.timeout_secs = timeout.as_secs().max(1);
+        self
+    }
+
+    pub fn effective_timeout(&self) -> Duration {
+        self.timeout
+            .filter(|d| !d.is_zero())
+            .unwrap_or_else(|| Duration::from_secs(self.timeout_secs.max(1)))
     }
 
     pub fn with_max_response_bytes(mut self, max_response_bytes: usize) -> Self {

@@ -3,6 +3,128 @@ import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 
+// MARK: - Unbounded Multi-Model Menu Layout (#153, replaces models.prefix(20) cap)
+
+struct AgentModelMenuGroup: Equatable, Identifiable {
+    var id: String { title }
+    let title: String
+    let models: [String]
+}
+
+struct AgentModelMenuPlan: Equatable {
+    static let groupingThreshold = 25
+    static let safetyCap = 200
+
+    let pinnedActiveModel: String?
+    let totalCount: Int
+    let flatModels: [String]
+    let groups: [AgentModelMenuGroup]
+
+    var isGrouped: Bool { !groups.isEmpty }
+
+    var allSelectableModels: [String] {
+        var out: [String] = []
+        if let pinned = pinnedActiveModel {
+            out.append(pinned)
+        }
+        if isGrouped {
+            for group in groups {
+                for m in group.models where !out.contains(m) {
+                    out.append(m)
+                }
+            }
+        } else {
+            for m in flatModels where !out.contains(m) {
+                out.append(m)
+            }
+        }
+        return out
+    }
+
+    static func build(discoveredModels: [String], activeModel: String?) -> AgentModelMenuPlan {
+        var seen = Set<String>()
+        var unique: [String] = []
+        unique.reserveCapacity(discoveredModels.count)
+        for raw in discoveredModels {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { continue }
+            unique.append(trimmed)
+        }
+        let totalCount = unique.count
+        let trimmedActive = activeModel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pinned = (trimmedActive?.isEmpty == false) ? trimmedActive : nil
+
+        var bounded = Array(unique.prefix(safetyCap))
+        if let pinned, unique.contains(pinned), !bounded.contains(pinned) {
+            if bounded.count >= safetyCap {
+                bounded.removeLast()
+            }
+            bounded.append(pinned)
+        }
+
+        guard bounded.count > groupingThreshold else {
+            return AgentModelMenuPlan(
+                pinnedActiveModel: pinned,
+                totalCount: totalCount,
+                flatModels: bounded,
+                groups: []
+            )
+        }
+
+        var buckets: [String: [String]] = [:]
+        var bucketOrder: [String] = []
+        for modelID in bounded {
+            let prefix = groupPrefix(for: modelID)
+            if buckets[prefix] == nil {
+                bucketOrder.append(prefix)
+                buckets[prefix] = []
+            }
+            buckets[prefix]?.append(modelID)
+        }
+
+        if bucketOrder.count <= 1 {
+            return AgentModelMenuPlan(
+                pinnedActiveModel: pinned,
+                totalCount: totalCount,
+                flatModels: bounded,
+                groups: []
+            )
+        }
+
+        let sortedGroups = bucketOrder.sorted { a, b in
+            if a == "other" { return false }
+            if b == "other" { return true }
+            return a.localizedCaseInsensitiveCompare(b) == .orderedAscending
+        }.compactMap { key -> AgentModelMenuGroup? in
+            guard let items = buckets[key], !items.isEmpty else { return nil }
+            return AgentModelMenuGroup(title: key, models: items)
+        }
+
+        return AgentModelMenuPlan(
+            pinnedActiveModel: pinned,
+            totalCount: totalCount,
+            flatModels: [],
+            groups: sortedGroups
+        )
+    }
+
+    private static func groupPrefix(for modelID: String) -> String {
+        let slashIdx = modelID.firstIndex(of: "/")
+        let colonIdx = modelID.firstIndex(of: ":")
+        let splitIdx: String.Index? = {
+            switch (slashIdx, colonIdx) {
+            case let (s?, c?): return s < c ? s : c
+            case let (s?, nil): return s
+            case let (nil, c?): return c
+            case (nil, nil): return nil
+            }
+        }()
+        guard let idx = splitIdx else { return "other" }
+        let head = String(modelID[..<idx]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return head.isEmpty ? "other" : head
+    }
+}
+
 // MARK: - Dedicated Persistent macOS AI Window Controller
 
 @MainActor
@@ -1093,6 +1215,80 @@ struct AgentWorkspaceView: View {
         return accepted
     }
 
+    private func trFallback(_ key: String, zh: String, en: String, _ args: [String: String] = [:]) -> String {
+        LumenLocale.tr(key, locale: locale, args: args, fallbackZh: zh, fallbackEn: en)
+    }
+
+    @ViewBuilder
+    private func modelChoiceButtons(
+        provider: TranslationProvider,
+        plan: AgentModelMenuPlan,
+        effectiveModel: String,
+        isSelectedProvider: Bool
+    ) -> some View {
+        if let pinned = plan.pinnedActiveModel {
+            Button {
+                let overrideVal: String? = (pinned == provider.model) ? nil : pinned
+                store.selectProvider(provider.id, model: overrideVal)
+            } label: {
+                HStack {
+                    if pinned == provider.model {
+                        Text(verbatim: "\(pinned) (\(tr("agent.model_default")))")
+                    } else {
+                        Text(verbatim: pinned)
+                    }
+                    if isSelectedProvider && effectiveModel == pinned {
+                        Image(systemName: "checkmark")
+                    }
+                }
+            }
+            if isSelectedProvider, store.selectedModelOverride != nil, !provider.model.isEmpty, provider.model != pinned {
+                Button {
+                    store.selectProvider(provider.id, model: nil)
+                } label: {
+                    Text(verbatim: "\(provider.model) (\(tr("agent.model_default")))")
+                }
+            }
+            Divider()
+        }
+
+        if plan.isGrouped {
+            ForEach(plan.groups) { group in
+                Menu("\(group.title) (\(group.models.count))") {
+                    ForEach(group.models, id: \.self) { modelID in
+                        Button {
+                            let overrideVal: String? = (modelID == provider.model) ? nil : modelID
+                            store.selectProvider(provider.id, model: overrideVal)
+                        } label: {
+                            HStack {
+                                Text(verbatim: modelID)
+                                if isSelectedProvider && effectiveModel == modelID {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            ForEach(plan.flatModels, id: \.self) { modelID in
+                if modelID != plan.pinnedActiveModel {
+                    Button {
+                        let overrideVal: String? = (modelID == provider.model) ? nil : modelID
+                        store.selectProvider(provider.id, model: overrideVal)
+                    } label: {
+                        HStack {
+                            Text(verbatim: modelID)
+                            if isSelectedProvider && effectiveModel == modelID {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private var providerModelMenu: some View {
         Menu {
             if store.availableProviders.isEmpty {
@@ -1101,34 +1297,19 @@ struct AgentWorkspaceView: View {
                 ForEach(store.availableProviders, id: \.id) { prov in
                     let isSelectedProv = (store.activeProviderRecord?.id == prov.id)
                     let models = store.discoveredModelsByProvider[prov.id] ?? []
+                    let effectiveModel = isSelectedProv ? (store.selectedModelOverride ?? prov.model) : prov.model
                     if models.count > 1 {
+                        let plan = AgentModelMenuPlan.build(discoveredModels: models, activeModel: effectiveModel)
                         Menu {
-                            Button {
-                                store.selectProvider(prov.id, model: nil)
-                            } label: {
-                                HStack {
-                                    Text(verbatim: "\(prov.model) (\(tr("agent.model_default")))")
-                                    if isSelectedProv && store.selectedModelOverride == nil {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
-                            }
-                            Divider()
-                            ForEach(models, id: \.self) { modelID in
-                                Button {
-                                    store.selectProvider(prov.id, model: modelID)
-                                } label: {
-                                    HStack {
-                                        Text(verbatim: modelID)
-                                        if isSelectedProv && store.selectedModelOverride == modelID {
-                                            Image(systemName: "checkmark")
-                                        }
-                                    }
-                                }
-                            }
+                            modelChoiceButtons(
+                                provider: prov,
+                                plan: plan,
+                                effectiveModel: effectiveModel,
+                                isSelectedProvider: isSelectedProv
+                            )
                         } label: {
                             HStack {
-                                Text(verbatim: "\(prov.name) · \(prov.model)")
+                                Text(verbatim: "\(prov.name) · \(effectiveModel.isEmpty ? prov.model : effectiveModel)")
                                 if isSelectedProv { Image(systemName: "checkmark") }
                             }
                         }
@@ -1143,23 +1324,28 @@ struct AgentWorkspaceView: View {
                         }
                     }
                 }
-                if let active = store.activeProviderRecord,
-                   let models = store.discoveredModelsByProvider[active.id],
-                   models.count > 1 {
-                    Divider()
-                    Section(tr("agent.models_section")) {
-                        ForEach(models.prefix(20), id: \.self) { modelID in
-                            Button {
-                                store.selectProvider(active.id, model: modelID)
-                            } label: {
-                                HStack {
-                                    Text(verbatim: modelID)
-                                    let effectiveModel = store.selectedModelOverride ?? active.model
-                                    if effectiveModel == modelID {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
-                            }
+                if let active = store.activeProviderRecord {
+                    let models = store.discoveredModelsByProvider[active.id] ?? []
+                    let effectiveModel = store.selectedModelOverride ?? active.model
+                    if store.fetchingModels {
+                        Divider()
+                        Text(trFallback("agent.models_loading", zh: "正在拉取模型…", en: "Loading models…"))
+                    } else if models.count > 1 {
+                        let plan = AgentModelMenuPlan.build(discoveredModels: models, activeModel: effectiveModel)
+                        let countLabel = trFallback(
+                            "agent.models_count",
+                            zh: "{count} 个可用模型",
+                            en: "{count} models available",
+                            ["count": String(plan.totalCount)]
+                        )
+                        Divider()
+                        Section("\(tr("agent.models_section")) · \(countLabel)") {
+                            modelChoiceButtons(
+                                provider: active,
+                                plan: plan,
+                                effectiveModel: effectiveModel,
+                                isSelectedProvider: true
+                            )
                         }
                     }
                 }
@@ -1167,8 +1353,12 @@ struct AgentWorkspaceView: View {
                 Button {
                     store.refreshModelsForCurrentProvider()
                 } label: {
-                    Label(tr("agent.refresh_models"), systemImage: "arrow.clockwise")
+                    Label(
+                        trFallback("agent.refresh_models", zh: "刷新模型", en: "Refresh Models"),
+                        systemImage: "arrow.clockwise"
+                    )
                 }
+                .disabled(store.fetchingModels)
                 Button {
                     openSettings()
                 } label: {

@@ -83,8 +83,20 @@ struct TranslationCommand: Equatable {
 
 @MainActor
 final class TranslationPanelModel: ObservableObject {
-    enum Activity: Equatable { case translating, testing, listing }
-    enum Status: Equatable { case saved, removedProvider, removedKey, connected, models(Int), canceled, failure(TranslationFailure) }
+    enum Activity: Equatable { case translating, testing, listing, discoveringMira }
+    enum Status: Equatable {
+        case saved
+        case removedProvider
+        case removedKey
+        case connected
+        case models(Int)
+        case miraDiscovered(version: String, localModels: Int, cloudProviders: Int, authRequiredNeedsKey: Bool)
+        case miraNotFound(detail: String)
+        case webSearchSaved
+        case webSearchRemovedKey
+        case canceled
+        case failure(TranslationFailure)
+    }
 
     private struct Preferences: Codable {
         var providers: [TranslationProvider]
@@ -103,10 +115,16 @@ final class TranslationPanelModel: ObservableObject {
     @Published private(set) var copied = false
     @Published private(set) var draft: TranslationProvider
     @Published var keyInput = ""
+    @Published var shouldFocusKeyField = false
     @Published private(set) var activity: Activity?
     @Published private(set) var status: Status?
     @Published private var discovered: [String] = []
     private var discoveredEndpoint: TranslationEndpoint?
+
+    // Opt-in Agent Web Search & Fetch configuration (#155)
+    @Published private(set) var webSearchSettings: AgentWebSearchSettings
+    @Published var webSearchKeyInput = ""
+    @Published private(set) var webSearchStatus: Status?
 
     private static let preferenceKey = "translation.preferences.v1"
     private let defaults: UserDefaults?
@@ -138,6 +156,14 @@ final class TranslationPanelModel: ObservableObject {
         source = saved?.source ?? .automatic
         let storedTarget = saved?.target ?? .simplifiedChinese
         target = storedTarget == .automatic ? .simplifiedChinese : storedTarget
+        webSearchSettings = AgentWebSearchSettings.load(from: defaults)
+    }
+
+    var needsMiraAuthKeyHighlight: Bool {
+        if case .miraDiscovered(_, _, _, let needsKey) = status {
+            return needsKey
+        }
+        return false
     }
 
     var provider: TranslationProvider? { providers.first { $0.id == selected } }
@@ -236,6 +262,7 @@ final class TranslationPanelModel: ObservableObject {
             selected = proposed.id
             draft = proposed
             keyInput = ""
+            shouldFocusKeyField = false
             output = ""
             store()
             status = .saved
@@ -298,6 +325,207 @@ final class TranslationPanelModel: ObservableObject {
         }
     }
 
+    /// Selects the optional custom URL to probe when clicking "Discover Local Mira".
+    /// Defaults to `nil` (probing `http://127.0.0.1:8003`) so existing non-Mira loopback presets
+    /// like `oMLX` (`127.0.0.1:8000`) or HTTPS cloud providers never divert the Mira probe,
+    /// while custom LAN/Tailscale HTTP hosts (under `allowLanHttp`) or custom Mira ports are honored.
+    static func preferredMiraProbeBaseURL(draft: TranslationProvider, allowLanHttp: Bool) -> String? {
+        let trimmed = draft.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.lowercased().hasPrefix("http://"),
+              LocalHttpEndpointPolicy.isAllowedEndpointURL(trimmed, allowLanHttp: allowLanHttp),
+              let parts = URLComponents(string: trimmed),
+              let host = parts.host?.lowercased(), !host.isEmpty else {
+            return nil
+        }
+        let isLoopback = (host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]")
+        if !isLoopback {
+            return trimmed
+        }
+        let trimmedName = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedName.caseInsensitiveCompare("Mira") == .orderedSame || parts.port == 8003 {
+            return trimmed
+        }
+        return nil
+    }
+
+    private static func compactMiraErrorDetail(_ raw: String?) -> String {
+        let trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "unreachable" }
+        let singleLine = trimmed
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        if singleLine.count <= 120 { return singleLine }
+        return String(singleLine.prefix(117)) + "…"
+    }
+
+    /// Explicit user-triggered one-click local/LAN Mira discovery (`GET /.well-known/mira.json`).
+    /// Zero startup network probing; runs off the main thread and degrades gracefully on failure.
+    func discoverLocalMira() {
+        guard activity == nil else { return }
+        let allowLan = allowLanHttp
+        let probeURL = Self.preferredMiraProbeBaseURL(draft: draft, allowLanHttp: allowLan)
+        let pendingKey = keyInput
+        shouldFocusKeyField = false
+        start(.discoveringMira) { [client] model in
+            let result = await client.discoverMira(baseURL: probeURL, allowLanHttp: allowLan)
+            try Task.checkCancellation()
+            guard result.ok, let disc = result.discovery else {
+                model.status = .miraNotFound(detail: Self.compactMiraErrorDetail(result.error))
+                return
+            }
+            let endpoint: TranslationEndpoint
+            do {
+                endpoint = try TranslationEndpoint(disc.openai_base_url, allowLanHttp: allowLan)
+            } catch {
+                model.status = .miraNotFound(detail: Self.compactMiraErrorDetail("invalid openai_base_url"))
+                return
+            }
+
+            let existingIndex = model.providers.firstIndex { existing in
+                if existing.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .caseInsensitiveCompare("Mira") == .orderedSame {
+                    return true
+                }
+                if let ep = try? TranslationEndpoint(existing.endpoint, allowLanHttp: allowLan) {
+                    return ep == endpoint
+                }
+                return false
+            }
+
+            var miraProvider: TranslationProvider
+            if let existingIndex {
+                miraProvider = model.providers[existingIndex]
+                miraProvider.name = "Mira"
+                miraProvider.endpoint = endpoint.url.absoluteString
+                miraProvider.resolvedApiFormat = "openai_chat"
+            } else {
+                miraProvider = TranslationProvider(
+                    name: "Mira",
+                    endpoint: endpoint.url.absoluteString,
+                    model: "",
+                    apiFormat: nil
+                )
+            }
+
+            if !pendingKey.isEmpty, TranslationClient.isValidKey(pendingKey) {
+                try? client.secrets.save(pendingKey, provider: miraProvider.id, endpoint: endpoint)
+                model.keyInput = ""
+            }
+
+            let savedKey = try? client.secrets.key(provider: miraProvider.id, endpoint: endpoint)
+            let hasSavedKey = !(savedKey ?? "").isEmpty
+
+            if let existingIndex {
+                model.providers[existingIndex] = miraProvider
+            } else {
+                model.providers.append(miraProvider)
+            }
+            model.selected = miraProvider.id
+            model.draft = miraProvider
+            model.output = ""
+            model.store()
+
+            if disc.auth_required && !hasSavedKey {
+                model.discoveredEndpoint = nil
+                model.discovered = []
+                model.shouldFocusKeyField = true
+                model.status = .miraDiscovered(
+                    version: disc.version,
+                    localModels: disc.local_models,
+                    cloudProviders: disc.cloud_providers,
+                    authRequiredNeedsKey: true
+                )
+                return
+            }
+
+            let fetchedModels = (try? await client.models(miraProvider, allowLanHttp: allowLan)) ?? []
+            try Task.checkCancellation()
+            if !fetchedModels.isEmpty {
+                model.discoveredEndpoint = endpoint
+                model.discovered = fetchedModels
+                if miraProvider.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    miraProvider.model = fetchedModels[0]
+                    if let idx = model.providers.firstIndex(where: { $0.id == miraProvider.id }) {
+                        model.providers[idx] = miraProvider
+                    }
+                    model.draft = miraProvider
+                    model.store()
+                }
+            }
+            model.shouldFocusKeyField = false
+            model.status = .miraDiscovered(
+                version: disc.version,
+                localModels: disc.local_models,
+                cloudProviders: disc.cloud_providers,
+                authRequiredNeedsKey: false
+            )
+        }
+    }
+
+    // MARK: - Agent Web Search & Fetch Settings (#155)
+
+    var hasWebSearchApiKey: Bool {
+        webSearchSettings.storedApiKey(in: client.secrets) != nil
+    }
+
+    func setWebToolsEnabled(_ enabled: Bool) {
+        var next = webSearchSettings
+        next.enabled = enabled
+        next.allowWebFetch = enabled
+        webSearchSettings = next
+        next.save(to: defaults)
+        webSearchStatus = nil
+    }
+
+    func setWebSearchProvider(_ provider: AgentWebSearchProvider) {
+        var next = webSearchSettings
+        next.resolvedProvider = provider
+        webSearchSettings = next
+        webSearchKeyInput = ""
+        next.save(to: defaults)
+        webSearchStatus = nil
+    }
+
+    func editWebSearchBaseURL(_ raw: String) {
+        var next = webSearchSettings
+        next.baseUrl = raw
+        webSearchSettings = next
+    }
+
+    func saveWebSearchSettings() {
+        do {
+            var next = webSearchSettings
+            let validatedURL = try AgentWebSearchSettings.validateBaseURL(next.baseUrl, allowLanHttp: allowLanHttp)
+            next.baseUrl = validatedURL
+            if !webSearchKeyInput.isEmpty {
+                try next.saveApiKey(webSearchKeyInput, in: client.secrets)
+                webSearchKeyInput = ""
+            }
+            webSearchSettings = next
+            next.save(to: defaults)
+            webSearchStatus = .webSearchSaved
+        } catch {
+            webSearchStatus = .failure(error as? TranslationFailure ?? .invalidEndpoint)
+        }
+    }
+
+    func removeWebSearchKey() {
+        do {
+            try webSearchSettings.removeApiKey(in: client.secrets)
+            webSearchKeyInput = ""
+            webSearchStatus = .webSearchRemovedKey
+            objectWillChange.send()
+        } catch {
+            webSearchStatus = .failure(error as? TranslationFailure ?? .keychain)
+        }
+    }
+
+    func resolvedAgentWebSearchPayload() -> AgentWebSearchPayload? {
+        webSearchSettings.toPayload(secrets: client.secrets, allowLanHttp: allowLanHttp)
+    }
+
     func translate() {
         guard canTranslate, let command, let provider else { return }
         let allowLan = allowLanHttp
@@ -327,8 +555,10 @@ final class TranslationPanelModel: ObservableObject {
     func noteCopied() { copied = true }
 
     func endSettingsSession() {
-        if activity == .testing || activity == .listing { cancel() }
+        if activity == .testing || activity == .listing || activity == .discoveringMira { cancel() }
         keyInput = ""
+        webSearchKeyInput = ""
+        shouldFocusKeyField = false
     }
 
     func cancel() {
@@ -365,6 +595,7 @@ final class TranslationPanelModel: ObservableObject {
 
     private func resetDraftState() {
         keyInput = ""
+        shouldFocusKeyField = false
         discoveredEndpoint = nil
         discovered = []
         status = nil

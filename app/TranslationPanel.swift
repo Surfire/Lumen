@@ -273,6 +273,8 @@ struct TranslationSettingsView: View {
     @Environment(\.colorSchemeContrast) private var contrast
     @ObservedObject var model: TranslationPanelModel
     let chinese: Bool
+    @FocusState private var apiKeyFieldFocused: Bool
+    @State private var webToolsExpanded = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -295,11 +297,28 @@ struct TranslationSettingsView: View {
                 }
                 Spacer(minLength: 8)
                 HStack(spacing: 6) {
+                    Button {
+                        model.discoverLocalMira()
+                    } label: {
+                        Label(
+                            trKey(
+                                "settings.ai.discover_mira",
+                                zh: "发现本机 Mira",
+                                en: "Discover Local Mira"
+                            ),
+                            systemImage: "sparkles"
+                        )
+                    }
+                    .buttonStyle(TranslationSecondaryButtonStyle())
+                    .disabled(model.activity != nil)
+                    .accessibilityIdentifier("translation-discover-mira")
+
                     Button(t("新建提供商", "New Provider"), action: model.newProvider)
                         .buttonStyle(TranslationSecondaryButtonStyle())
+                        .disabled(model.activity != nil)
                     Button(t("恢复已保存设置", "Restore")) { model.choose(model.selected) }
                         .buttonStyle(TranslationSecondaryButtonStyle())
-                        .disabled(model.provider == nil || (model.draft == model.provider && model.keyInput.isEmpty))
+                        .disabled(model.activity != nil || model.provider == nil || (model.draft == model.provider && model.keyInput.isEmpty))
                     Button(t("删除提供商", "Delete"), role: .destructive, action: model.removeProvider)
                         .buttonStyle(TranslationSecondaryButtonStyle(isDestructive: true))
                         .disabled(!model.canRemoveProvider)
@@ -360,8 +379,9 @@ struct TranslationSettingsView: View {
                     Text(t("API 密钥（可选）", "API KEY (OPTIONAL)").uppercased())
                         .font(.system(size: 10, weight: .semibold))
                         .tracking(0.8)
-                        .foregroundStyle(LumenTheme.textTertiary)
+                        .foregroundStyle(model.needsMiraAuthKeyHighlight ? LumenTheme.amber : LumenTheme.textTertiary)
                     SecureField(t("留空保留已保存密钥", "Leave blank to keep the saved key"), text: $model.keyInput)
+                        .focused($apiKeyFieldFocused)
                         .textFieldStyle(.plain)
                         .font(.system(size: 12.5))
                         .foregroundStyle(LumenTheme.textPrimary)
@@ -373,13 +393,23 @@ struct TranslationSettingsView: View {
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: LumenTheme.cornerMD, style: .continuous)
-                                .strokeBorder(LumenTheme.inputBorder(contrast: contrast), lineWidth: contrast == .increased ? 1 : 0.75)
+                                .strokeBorder(
+                                    model.needsMiraAuthKeyHighlight
+                                        ? LumenTheme.amber
+                                        : LumenTheme.inputBorder(contrast: contrast),
+                                    lineWidth: model.needsMiraAuthKeyHighlight ? 1.5 : (contrast == .increased ? 1 : 0.75)
+                                )
                                 .allowsHitTesting(false)
                         )
                         .accessibilityIdentifier("translation-provider-key")
                 }
+                .onChange(of: model.shouldFocusKeyField) { _, shouldFocus in
+                    if shouldFocus {
+                        apiKeyFieldFocused = true
+                    }
+                }
 
-                if let endpoint = try? TranslationEndpoint(model.draft.endpoint) {
+                if let endpoint = try? TranslationEndpoint(model.draft.endpoint, allowLanHttp: model.allowLanHttp) {
                     Text(t("连接测试和模型列表将请求 ", "Test and model discovery will contact ")
                          + endpoint.url.absoluteString)
                         .font(.system(size: 11))
@@ -420,9 +450,199 @@ struct TranslationSettingsView: View {
                 Text(statusMessage(status))
                     .font(.system(size: 12))
                     .foregroundStyle(statusColor(status))
+                    .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("translation-settings-status")
             }
+
+            Rectangle()
+                .fill(LumenTheme.hairline(contrast: contrast))
+                .frame(height: 1)
+                .padding(.top, 2)
+                .accessibilityHidden(true)
+
+            agentWebToolsDisclosure
         }
+        .onAppear {
+            if model.webSearchSettings.enabled {
+                webToolsExpanded = true
+            }
+        }
+    }
+
+    private var agentWebToolsDisclosure: some View {
+        DisclosureGroup(isExpanded: $webToolsExpanded) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(trKey(
+                    "settings.ai.web_tools_desc",
+                    zh: "默认关闭。开启后允许 AI 助手调用已配置的搜索 API 或抓取公开网页正文，并严格拦截内网与云元数据地址。",
+                    en: "Off by default. Lets the AI Assistant query configured search APIs or fetch public web pages while strictly blocking private LAN & cloud metadata IPs."
+                ))
+                .font(.system(size: 11.5))
+                .foregroundStyle(LumenTheme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+                Toggle(
+                    trKey(
+                        "settings.ai.web_tools_enable",
+                        zh: "启用 Agent 联网工具",
+                        en: "Enable Agent web tools"
+                    ),
+                    isOn: Binding(
+                        get: { model.webSearchSettings.enabled },
+                        set: { model.setWebToolsEnabled($0) }
+                    )
+                )
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(LumenTheme.textPrimary)
+                .accessibilityIdentifier("agent-web-tools-enable")
+
+                HStack(alignment: .top, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(trKey(
+                            "settings.ai.web_search_provider",
+                            zh: "搜索源",
+                            en: "Search Provider"
+                        ).uppercased())
+                        .font(.system(size: 10, weight: .semibold))
+                        .tracking(0.8)
+                        .foregroundStyle(LumenTheme.textTertiary)
+
+                        Picker(
+                            trKey(
+                                "settings.ai.web_search_provider",
+                                zh: "搜索源",
+                                en: "Search Provider"
+                            ),
+                            selection: Binding(
+                                get: { model.webSearchSettings.resolvedProvider },
+                                set: { model.setWebSearchProvider($0) }
+                            )
+                        ) {
+                            ForEach(AgentWebSearchProvider.allCases) { prov in
+                                Text(verbatim: prov.displayName).tag(prov)
+                            }
+                        }
+                        .labelsHidden()
+                        .accessibilityIdentifier("agent-web-search-provider")
+                    }
+                    .frame(width: 180, alignment: .leading)
+
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(trKey(
+                            "settings.ai.web_search_api_key",
+                            zh: "搜索 API 密钥",
+                            en: "Search API Key"
+                        ).uppercased())
+                        .font(.system(size: 10, weight: .semibold))
+                        .tracking(0.8)
+                        .foregroundStyle(LumenTheme.textTertiary)
+
+                        SecureField(
+                            model.hasWebSearchApiKey
+                                ? t("已保存密钥（留空保留）", "Key saved (leave blank to keep)")
+                                : (model.webSearchSettings.resolvedProvider.requiresApiKey
+                                    ? t("输入搜索 API 密钥", "Enter search API key")
+                                    : t("可选 API 密钥", "Optional API key")),
+                            text: $model.webSearchKeyInput
+                        )
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(LumenTheme.textPrimary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(
+                            RoundedRectangle(cornerRadius: LumenTheme.cornerMD, style: .continuous)
+                                .fill(LumenTheme.inputBackground)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: LumenTheme.cornerMD, style: .continuous)
+                                .strokeBorder(LumenTheme.inputBorder(contrast: contrast), lineWidth: contrast == .increased ? 1 : 0.75)
+                                .allowsHitTesting(false)
+                        )
+                        .onSubmit { model.saveWebSearchSettings() }
+                        .accessibilityIdentifier("agent-web-search-key")
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(trKey(
+                        "settings.ai.web_search_base_url",
+                        zh: "搜索服务地址（SearXNG / 自定义）",
+                        en: "Search Endpoint (SearXNG / Custom)"
+                    ).uppercased())
+                    .font(.system(size: 10, weight: .semibold))
+                    .tracking(0.8)
+                    .foregroundStyle(LumenTheme.textTertiary)
+
+                    TextField(
+                        model.webSearchSettings.resolvedProvider == .searxng
+                            ? "http://127.0.0.1:8080"
+                            : t("留空使用官方默认 HTTPS 地址", "Leave blank to use default HTTPS endpoint"),
+                        text: Binding(
+                            get: { model.webSearchSettings.baseUrl },
+                            set: { model.editWebSearchBaseURL($0) }
+                        )
+                    )
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(LumenTheme.textPrimary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(
+                        RoundedRectangle(cornerRadius: LumenTheme.cornerMD, style: .continuous)
+                            .fill(LumenTheme.inputBackground)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: LumenTheme.cornerMD, style: .continuous)
+                            .strokeBorder(LumenTheme.inputBorder(contrast: contrast), lineWidth: contrast == .increased ? 1 : 0.75)
+                            .allowsHitTesting(false)
+                    )
+                    .onSubmit { model.saveWebSearchSettings() }
+                    .accessibilityIdentifier("agent-web-search-url")
+                }
+
+                HStack(spacing: 8) {
+                    if let wsStatus = model.webSearchStatus {
+                        Text(statusMessage(wsStatus))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(statusColor(wsStatus))
+                            .accessibilityIdentifier("agent-web-search-status")
+                    }
+                    Spacer()
+                    Button(t("移除密钥", "Remove Key"), action: model.removeWebSearchKey)
+                        .buttonStyle(TranslationSecondaryButtonStyle())
+                        .disabled(!model.hasWebSearchApiKey)
+                        .accessibilityIdentifier("agent-web-search-remove-key")
+                    Button(t("保存搜索配置", "Save Web Settings"), action: model.saveWebSearchSettings)
+                        .buttonStyle(TranslationSecondaryButtonStyle())
+                        .accessibilityIdentifier("agent-web-search-save")
+                }
+            }
+            .padding(.top, 8)
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "globe")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(model.webSearchSettings.enabled ? LumenTheme.amber : LumenTheme.textSecondary)
+                    .accessibilityHidden(true)
+                Text(trKey(
+                    "settings.ai.web_tools_title",
+                    zh: "联网搜索与网页抓取（Agent）",
+                    en: "Web Search & Fetch (Agent)"
+                ))
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(LumenTheme.textPrimary)
+                Spacer()
+                Text(model.webSearchSettings.enabled ? t("已启用", "On") : t("已关闭", "Off"))
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(model.webSearchSettings.enabled ? LumenTheme.green : LumenTheme.textTertiary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(LumenTheme.wellBackground, in: Capsule())
+            }
+        }
+        .accessibilityIdentifier("agent-web-tools-disclosure")
     }
 
     private func field(_ title: String, field: WritableKeyPath<TranslationProvider, String>, identifier: String) -> some View {
@@ -455,30 +675,64 @@ struct TranslationSettingsView: View {
 
     private func statusColor(_ status: TranslationPanelModel.Status) -> Color {
         switch status {
-        case .saved, .connected, .models: return LumenTheme.green
+        case .saved, .connected, .models, .webSearchSaved: return LumenTheme.green
+        case .miraDiscovered(_, _, _, let needsKey):
+            return needsKey ? LumenTheme.amber : LumenTheme.green
+        case .miraNotFound:
+            return LumenTheme.amber
         case .failure: return LumenTheme.red
-        case .removedProvider, .removedKey, .canceled: return LumenTheme.textSecondary
+        case .removedProvider, .removedKey, .webSearchRemovedKey, .canceled: return LumenTheme.textSecondary
         }
     }
 
     private func activityLabel(_ activity: TranslationPanelModel.Activity) -> String {
         switch activity {
-        case .translating: t("正在翻译…", "Translating…")
-        case .testing: t("正在测试连接…", "Testing connection…")
-        case .listing: t("正在获取模型…", "Listing models…")
+        case .translating: return t("正在翻译…", "Translating…")
+        case .testing: return t("正在测试连接…", "Testing connection…")
+        case .listing: return t("正在获取模型…", "Listing models…")
+        case .discoveringMira:
+            return trKey("settings.ai.discover_mira_probing", zh: "正在探测本机 Mira…", en: "Probing local Mira…")
         }
     }
 
     private func statusMessage(_ status: TranslationPanelModel.Status) -> String {
         switch status {
-        case .saved: t("已保存提供商。", "Provider saved.")
-        case .removedProvider: t("已删除提供商。", "Provider deleted.")
-        case .removedKey: t("已移除 API 密钥。", "API key removed.")
-        case .connected: t("已连通模型接口。", "The model endpoint responded.")
-        case .models(let count): t("发现 \(count) 个模型。", "Found \(count) models.")
-        case .canceled: t("已取消。", "Canceled.")
-        case .failure(let failure): failure.message(chinese: chinese)
+        case .saved: return t("已保存提供商。", "Provider saved.")
+        case .removedProvider: return t("已删除提供商。", "Provider deleted.")
+        case .removedKey, .webSearchRemovedKey: return t("已移除 API 密钥。", "API key removed.")
+        case .webSearchSaved: return t("已保存联网搜索配置。", "Web search settings saved.")
+        case .connected: return t("已连通模型接口。", "The model endpoint responded.")
+        case .models(let count): return t("发现 \(count) 个模型。", "Found \(count) models.")
+        case .miraDiscovered(let version, let local, let cloud, let needsKey):
+            let found = trKey(
+                "settings.ai.discover_mira_found",
+                zh: "已发现 Mira v{version}（{local} 本地 / {cloud} 云端模型）",
+                en: "Found Mira v{version} ({local} local / {cloud} cloud)",
+                args: ["version": version, "local": String(local), "cloud": String(cloud)]
+            )
+            if needsKey {
+                let hint = trKey(
+                    "settings.ai.discover_mira_auth_hint",
+                    zh: "Mira 需要 Bearer 密钥，请填写后保存并拉取模型。",
+                    en: "Mira requires a Bearer token. Enter your key, save, and fetch models."
+                )
+                return "\(found) — \(hint)"
+            }
+            return found
+        case .miraNotFound(let detail):
+            return trKey(
+                "settings.ai.discover_mira_not_found",
+                zh: "未检测到运行中的 Mira（{detail}）。",
+                en: "No running Mira found ({detail}).",
+                args: ["detail": detail]
+            )
+        case .canceled: return t("已取消。", "Canceled.")
+        case .failure(let failure): return failure.message(chinese: chinese, allowLanHttp: model.allowLanHttp)
         }
+    }
+
+    private func trKey(_ key: String, zh: String, en: String, args: [String: String] = [:]) -> String {
+        LumenLocale.tr(key, args: args, fallbackZh: zh, fallbackEn: en, chinese: chinese)
     }
 
     private func t(_ cn: String, _ en: String) -> String { L10n.pick(cn, en, chinese: chinese) }

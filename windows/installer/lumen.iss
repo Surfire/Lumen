@@ -1,7 +1,7 @@
 ﻿; Lumen for Windows - Inno Setup 6.5+ Installer Script
 ; Per-user, zero-UAC by default ({localappdata}\Programs\Lumen).
 ; Override defaults via ISCC /D flags, e.g.:
-;   ISCC.exe /DMyAppVersion=0.8.0 /DMySourceExe=..\target\release\lumen-win.exe /DMyOutputDir=..\dist lumen.iss
+;   ISCC.exe /DMyAppVersion=0.8.0 /DMySourceExe=..\target\release\lumen-win.exe /DMyCliExe=..\..\target\release\lumen.exe /DMyOutputDir=..\dist lumen.iss
 
 #ifndef MyAppVersion
   #define MyAppVersion "0.15.0"
@@ -9,6 +9,10 @@
 
 #ifndef MySourceExe
   #define MySourceExe "..\target\release\lumen-win.exe"
+#endif
+
+#ifndef MyCliExe
+  #define MyCliExe "..\..\target\release\lumen.exe"
 #endif
 
 #ifndef MyOutputDir
@@ -122,6 +126,7 @@ Name: "launchonlogin"; Description: "{cm:LaunchOnLogin}"; GroupDescription: "{cm
 
 [Files]
 Source: "{#MySourceExe}"; DestDir: "{app}"; DestName: "lumen-win.exe"; Flags: ignoreversion
+Source: "{#MyCliExe}"; DestDir: "{app}"; DestName: "lumen.exe"; Flags: ignoreversion
 Source: "..\..\scripts\gemma-assets.json"; DestDir: "{app}"; DestName: "gemma-assets.json"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE"; Flags: ignoreversion
 Source: "..\..\THIRD_PARTY.md"; DestDir: "{app}"; DestName: "THIRD_PARTY.md"; Flags: ignoreversion

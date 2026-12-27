@@ -1,5 +1,29 @@
 # 更新记录
 
+## 0.16.0（build 97）
+
+> 正式版：跨平台零插件浏览器标签页搜索（`tab`）与默认内嵌预览直跳、双端多选文件/AI 搜图/剪贴板原生拖出到外部软件（含 `⌘/⇧` 鼠标多选与跨目录 `CF_HDROP` 加固）、窗口平铺互换/轮换与 6 组可选全局分屏热键、剪贴板离线截图 OCR + 90s 敏感条目自动过期 + 复制/粘贴提示音与非抢焦轻提示 HUD、Mira 一键自动发现与无限模型切换器、opt-in 联网搜索/网页正文提取与无头 JSON CLI、5 大分类 `?` 命令面板与 30 秒动效速览。
+
+- **跨平台零插件浏览器标签页搜索与默认预览直跳（#167、#172，macOS / Windows / 共享核心）**：
+  - 新增 `tab <关键词>` / `标签页 <关键词>` 跨浏览器标签页搜索（支持 Safari / Chrome / Edge / Arc / Brave / Vivaldi / Firefox），默认展开浏览器标签页预览窗（展示域名、页面地址与快捷跳转按钮），回车、双击或点击按钮直接切换到目标窗口与标签页；`⌘K` / `Ctrl+K` 支持切换、关闭、复制链接与复制 Markdown 链接。
+  - 默认开启主搜索低权重混排（高置信度最多 2 条，可在设置中关闭），后台异步 + 5s 短缓存、绝不持久化无痕/隐私窗口；macOS 新增「设置 → 通用 → 浏览器标签页与自动化权限」统一配置卡（`AEDeterminePermissionToAutomateTarget(..., false)` 静默探活，修复 AppleScript `tab` 关键字冲突），Windows 使用原生 `IUIAutomation` 零调试端口。
+- **双端搜索结果、AI 搜图与剪贴板原生多文件拖出与鼠标多选（#172，macOS / Windows）**：
+  - **多选批量拖出（上限 32 个）**：搜索列表、AI 搜图（`img`）与剪贴板（`cb`）支持键盘 `⇧↑↓` 与鼠标 `⌘/Ctrl+点击`、`⇧+点击` 连续范围多选；选中后可直接从任意选中行或底部多选操作栏拖入微信、飞书、钉钉、Slack、浏览器上传框、邮件或访达/资源管理器，严格过滤 `SF_DATALESS` / `FILE_ATTRIBUTE_RECALL_*` 云占位符，绝不隐式下载。
+  - **双端原生拖拽加固**：macOS 新增 AppKit `FileDragSession.swift`（`NSDraggingSession` + 多项计数角标，修复 macOS 14+ `LazyVStack` `bounds.intersection(visibleRect)` 命中判定，拖出边缘自动淡化避让目标窗口）；Windows 升级 `SHCreateShellItemArrayFromIDLists` + 跨目录 `SHCreateDataObject` Unicode `CF_HDROP` 回退，确保跨文件夹多选文件拖入外部软件全部生效。
+- **剪贴板离线截图 OCR、90s 敏感条目自动过期与复制/粘贴轻提示（#163、#164、#168、#172，macOS / Windows / 共享核心）**：
+  - **纯按需离线 OCR 识图**：`cb` 截图条目支持一键离线提取文字并复制（macOS 原生 `Vision.framework`、Windows 复用 `Windows.Media.Ocr`，零额外模型体积，绝不后台静默跑图）。
+  - **敏感条目自动过期**：共享 `lumen-domain` 识别强特征密钥（`sk-`/`ghp_`/`AKIA`/JWT/PEM/Bearer）与带验证码上下文的短码（不误伤普通 6 位数字），**默认开启 90s 自动过期**（可选 关闭 / 60s / 90s / 120s），已置顶条目永不自动过期。
+  - **复制与粘贴反馈**：新增默认开启且相互独立的「复制与粘贴提示音」与「右下角轻提示」（macOS `.nonactivatingPanel` + `NSSound`，Windows 纯 Win32 `feedback_hud.rs` + `PlaySoundW`），400ms 防抖且绝不泄露正文，密码管理器 / 敏感标记 / 忽略应用零触发。
+- **窗口平铺互换/轮换与 6 组可选全局平铺热键（#166、#172，macOS / Windows / 共享核心）**：
+  - 共享 `lumen-domain` 新增 `win swap`（互换双窗保持比例）、`win rotate` / `win rotate-ccw`（2–4 窗顺/逆时针轮换），保留 `win restore` 批次撤销与 Windows UIPI 提权窗口跳过；设置页新增 6 组默认关闭、内置冲突检测的可选全局分屏热键（左半屏 / 右半屏 / 最大化 / 居中 / 互换 / 轮换）。
+- **Mira 一键自动发现、opt-in 联网搜索/网页正文提取与无头 JSON CLI（#153、#155、#164，macOS / Windows / Linux / 核心层）**：
+  - 共享 `crates/lumen-net` 新增 `discover_mira`（探测 `/.well-known/mira.json`，亚秒超时、禁重定向、同源校验），双端设置页一键接入 Mira 聚合模型；取消 macOS Agent 20 个模型上限，Windows Agent 新增模型下拉切换器与即时刷新按钮。
+  - 新增纯 Rust `rustls` `PublicHttpClient`（IP-pinning + 逐跳 SSRF 复检 + 2 MiB 硬上限，拦截内网/回环/CGNAT/ULA/`169.254.169.254`），支持默认关闭的 `web_search`（DeepSeek Search / Tavily / Exa / SearXNG）与 `web_fetch`（HTML→Markdown + `<untrusted_web_content>` 注入隔离）。
+  - 新增无头 JSON CLI：`lumen search "<query>" --json --limit N` 与 `lumen agent run --json --mode readonly|approve "<goal>"`（Windows 安装包与便携版内置独立 `lumen.exe`）。
+- **可发现性、过滤器 `Tab` 补全与底层功耗加固（#164、#169、#170、#172，macOS / Windows / Docs）**：
+  - `?` 命令面板重构为 5 大工作流分类与实时示例；双端重做 3 卡动效「30 秒功能速览」（macOS 点击「试一试」保持速览窗在侧便于连续体验，Windows 提供一键返回栏）；修复 macOS `AppleKeyboardUIMode = 1` 下 `ext:` / `ext：` 筛选提示 `Tab` 补全失效问题。
+  - macOS `watch` 多根 FSEvents 精细化排除与 20s 游标节流落盘；Windows `resize_main_only` 几何短路与 `updater.rs` `CREATE_NO_WINDOW` 零闪框；`README.md` / `README.zh-CN.md` 新增朱红 Stars 徽章与双主题 Star History 图表。
+
 ## 0.16.0-rc.2（build 96）
 
 > Pre-release 候选版本：双端无插件浏览器标签页搜索（`tab`）、窗口平铺互换/轮换与 6 组可选全局分屏热键、剪贴板离线截图 OCR 与敏感条目自动过期、双端多选文件/AI 搜图/剪贴板原生拖出到外部软件、5 大分类 `?` 命令面板与 30 秒速览卡片，以及 README 星标趋势与 Wiki 同步。

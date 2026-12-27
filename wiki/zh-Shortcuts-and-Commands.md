@@ -33,9 +33,9 @@
 | **执行备用动作 / 翻译原位替换** | `⌘↩` | `Ctrl+↩` | 普通文件互换「打开 ↔ 在访达/资源管理器中显示」；`tr` 译文完成后原位替换原文 |
 | **展开上下文动作菜单** | `⌘K` | `Ctrl+K` 或 `Alt+↩` | **在 AI 工具中打开…（桌面端 & CLI）**、复制文件实体、终端打开、打开方式、所在目录搜索、置顶应用等 |
 | **以管理员身份运行** | — | `Ctrl+Shift+↩` | Windows 按需提权启动应用与本地可执行文件/脚本（Lumen 保持零 UAC，拦截纯云端占位） |
-| **直接拖出文件到外部应用** | 拖动结果行 | 拖动结果行（`>=6px`） | 双端常驻本地文件均可直接拖入聊天/邮件/IDE（严守云占位零回源） |
-| **开关右侧内嵌预览** | `⌘Y` | `Ctrl+Y` | macOS 开启后锁定 `960pt` `40/60` 无缝玻璃预览并随选中项自动跟随 |
-| **多选文件 / 文件夹用于 AI 问答** | `⇧↓` / `⇧↑` / 点击勾选框 | `Shift+↓` / `Shift+↑` / `Ctrl+点击` / `Shift+点击` / `Ctrl+Space` / 勾选框 | 批量勾选多个本地文件或文件夹（严守云占位拦截） |
+| **直接拖出多选文件到外部应用** | 拖动选中行或底部多选栏（最多 32 个） | 拖动选中行或底部多选栏（`>=6px`，最多 32 个） | 搜索结果、`img` 搜图与 `cb` 截图/文件均可直接拖入微信/飞书/浏览器/IDE（严守云占位零回源） |
+| **开关右侧内嵌预览** | `⌘Y` | `Ctrl+Y` | macOS 开启后锁定 `960pt` `40/60` 无缝玻璃预览并随选中项自动跟随；`tab` 搜索默认展开预览直跳 |
+| **多选文件 / 文件夹（拖出或问 AI）** | `⇧↓` / `⇧↑` / `⌘+点击` / `⇧+点击` / 勾选框 | `Shift+↓` / `Shift+↑` / `Ctrl+点击` / `Shift+点击` / `Ctrl+Space` / 勾选框 | 批量勾选多个本地文件或文件夹（严守云占位拦截） |
 | **将已选文件送入 AI 助手窗口** | `⇧⌘A` | `Ctrl+Shift+A` | 自动带入 `@filename` 草稿与文件上下文进入持久 AI 窗口 |
 | **划词 / 选文件空态快捷动作** | `⌘1`–`⌘4` | `Ctrl+1`–`Ctrl+4` | 呼出空态一键触发翻译 / 问 AI / 总结要点 / 存为短语（或用选中文件问 AI/总结） |
 | **开关独立悬浮预览窗** | `空格`（浏览列表时） | `空格`（浏览列表时） / `F4` / `Ctrl+Shift+Space` | 打字时空格正常上屏，浏览列表时触发预览 |
@@ -55,9 +55,10 @@
 | **`?` / `？`** | 浏览全部内置指令、`s:`/`m:`/`kind:`/`ext:` 筛选入口、自定义快捷链接与分屏动作（空面板底栏可直点） | `?`、`？` |
 | **`tr` / `译` / `translate` / `翻译`** | 流式翻译（自动中英互译或指定 12 种语言） | `tr:en 产品发布`、`译日 早上好`、划词后直敲 `tr` |
 | **`ai` / `qa` / `问`** | **个人 AI 助手（Personal Agent 2.0）与本地目录 RAG**（只读快答留在卡片、`⌘↩`/`Ctrl+↩` 升入持久化 AI 窗口，支持会话/记忆/技能/MCP 与审批 Diff） | `ai 帮我总结这个目录`、`qa 用 Rust 怎么写原子写入`、`Tab` 进文件夹后输 `ai 违约金怎么算？` |
+| **`tab` / `标签页`** | 跨浏览器零插件标签页搜索（默认展开预览直跳目标标签页，`⌘K`/`Ctrl+K` 支持关闭或复制 Markdown 链接） | `tab github`、`标签页 飞书` |
 | **`img`** | 100% 离线自然语言以文搜图 | `img 红色帆船`、`img 白板架构图` |
-| **`cb` / `clip`** | 打开私密剪贴板历史（支持关键词过滤） | `cb`、`cb 合同` |
-| **`win`**（Windows 亦支持 `分屏`/`窗口`） | 自适应分屏、自定义比例分屏与一键恢复 | `win auto`、`win 21`、`win 70:30`、`win restore` |
+| **`cb` / `clip`** | 打开私密剪贴板历史（支持关键词过滤、按需离线截图 OCR 与 90s 敏感条目自动过期） | `cb`、`cb 合同` |
+| **`win`**（Windows 亦支持 `分屏`/`窗口`） | 自适应分屏、自定义比例、互换/轮换分屏与一键恢复（设置页另含 6 组可选全局分屏热键） | `win auto`、`win 21`、`win swap`、`win rotate`、`win restore` |
 | **`g`** | Google 搜索（默认启用） | `g rust soa` |
 | **`gh` / `wiki` / `map`** | GitHub / 维基百科 / Google Maps（设置 → 快捷链接按需启用） | `gh Surfire/Lumen`、`wiki 贝叶斯` |
 | **`s:` / `size:`** | 按文件大小亚毫秒过滤（带实时补全提示，`Tab` 采纳） | `report s:>10mb`、`s:1mb..50mb pdf` |
@@ -71,15 +72,16 @@
 
 ---
 
-## 三、macOS 与 Windows 双端能力对照（v0.15.0）
+## 三、macOS 与 Windows 双端能力对照（v0.16.0）
 
-| 能力模块 | macOS (`v0.15.0`) | Windows (`v0.15.0`) |
+| 能力模块 | macOS (`v0.16.0`) | Windows (`v0.16.0`) |
 | :--- | :--- | :--- |
 | Rust `mmap` 冷启、O(1) 最近文件、中文 2 字 Bigram 与零阻塞唤起 | ✅ `<db>-names.soa` + 二进制 FFI + 统一词法融合 + 可中断正文检索 | ✅ `<db>-names.soa` + 统一词法融合 + `query_gen`/`expected_id` 防错位 + 单键 `Win`/`RWin` |
 | Personal Agent 2.0（`ai` 独立窗口 / 并行多会话 / 快答首次写审批 / MCP） | ✅ 原生 SwiftUI 窗口 + MRU 流式 Markdown + 快答首次改文件必先审批 | ✅ 共享 WebView2 窗口 + **并行多会话隔离** + O(1) 流式 Markdown + 持久 MCP 池 |
 | 满血 `CoarseIvf` ANN 混合 RRF 本地 RAG & 多选直通 AI | ✅ `872 B/条` 粗召回重排 + `1..=5` 文件 `<5ms` 预装配 + `⌘1`–`⌘4` | ✅ `872 B/条` 粗召回重排 + `Ctrl/Shift+点击`/`Ctrl+Shift+A` + `Ctrl+1`–`4` |
 | 全新安装 3 步轻引导、微动效与原生质感 | ✅ `LumenTheme`/`LumenMotion` + `960pt` 40/60 玻璃预览 | ✅ `tokens.css` 统一微动效 + Win11 Acrylic/Mica + 5s 空闲休眠 |
-| 在 AI 工具中打开（桌面端 & CLI）& 直接拖出文件 | ✅ 懒加载二级菜单 + `.onDrag` 文件拖出 | ✅ 懒加载二级菜单（`-EncodedCommand`）+ OLE `DoDragDrop` 拖出 |
+| 在 AI 工具中打开（桌面端 & CLI）& 多选原生拖出文件（最多 32 个） | ✅ 懒加载二级菜单 + AppKit `NSDraggingSession` 多文件/`img`/`cb` 拖出 | ✅ 懒加载二级菜单 + OLE `DoDragDrop`（跨目录 `CF_HDROP` 加固） |
+| 零插件浏览器标签页搜索（`tab`）与默认内嵌预览直跳 | ✅ 7 大浏览器 AppleScript 静默检测 + 统一权限设置卡 + 默认预览直跳 | ✅ 原生 `IUIAutomation` 零调试端口 + 默认预览直跳 |
 | 自定义 Web 快捷链接、置顶应用 & 配置包迁移 | ✅ 完整支持 + 预览确认迁移 | ✅ **完整支持** + 跨端 `quicklinks` 双向迁移 |
 | `Tab` 多层目录作用域、`s:`/`m:` 亚毫秒过滤补全 & 项目别名 | ✅ 支持（`0.28–0.42 ms`） | ✅ 支持（`0.28–0.42 ms`） |
 | 8 语实时动态界面 & 免代理 ECDSA P-256 签名镜像更新 | ✅ `LumenLocaleState` 实时热切 + `CryptoKit.P256` + `setup-local-signing.sh` | ✅ `windows/ui/i18n.js` + Win32 CNG `BCryptVerifySignature` + 8 语零 UAC 安装向导 |
@@ -89,9 +91,9 @@
 | 打开/保存文件弹窗 Quick Switch | ✅ 支持（含沙盒文件弹窗） | ✅ 支持（`IFileDialog` / `#32770` + Win11 标签页） |
 | 划词直通（含 Electron/Antigravity）& 60s 剪贴板 & 原位替换 | ✅ AX 双属性唤醒 + `SystemWide` + 深度 BFS + `⌘↩` 替换 | ✅ UIA 64 跳 + `FindAll` 嵌套 WebView 文档 + `Ctrl+↩` 替换 |
 | 独立常用短语库（含 `{{date}}` 等变量） | ✅ 支持 | ✅ 支持 |
-| 私密剪贴板历史（`cb`，默认关闭，v0.13.0 增强） | ✅ 独立热键无前缀 + 多选/序号 + 行内编辑合并 + RTFD/HTML 混贴 + `⌘↵` 返回 + 确认删除与清理 | ✅ 独立热键无前缀 + 多选/序号 + 行内编辑合并 + `CF_HTML` 混贴 + `Ctrl+↵` 返回 + 确认删除与清理 |
-| 智能分屏 `win` 与自定义比例 | ✅ 支持 | ✅ 支持（每显示器 DPI + UIPI 安全跳过） |
-| 翻译 `tr` / 本地 Gemma 2 & `oMLX`/`Ollama` / 可选私网与 Tailscale HTTP | ✅ Metal GPU + 独立搜图通道（`48→240` 动态扩容）+ opt-in 局域网/Tailscale HTTP | ✅ Vulkan GPU / CPU AVX2 + 独立搜图通道（`48→240` 动态扩容）+ opt-in 局域网/Tailscale HTTP |
+| 私密剪贴板历史（`cb`，默认关闭，v0.16.0 增强） | ✅ 独立热键 + 离线 Vision OCR + 90s 敏感自动过期 + 非抢焦复制/粘贴轻提示 + 多选拖出/合并/RTFD 混贴 | ✅ 独立热键 + 离线 WinRT OCR + 90s 敏感自动过期 + Win32 轻提示 HUD + 多选拖出/合并/`CF_HTML` 混贴 |
+| 智能分屏 `win`、互换/轮换与 6 组可选全局热键 | ✅ `win swap`/`rotate`/`rotate-ccw` + 6 组可选全局分屏热键 | ✅ `win swap`/`rotate`/`rotate-ccw` + 6 组可选全局分屏热键（UIPI 安全跳过） |
+| 翻译 `tr` / 本地 Gemma 2、Mira 一键发现、联网搜索与无头 CLI | ✅ Metal GPU + Mira 发现 + opt-in `web_search`/`web_fetch` + `lumen search/agent --json` | ✅ Vulkan/AVX2 + Mira 发现 + opt-in `web_search`/`web_fetch` + 内置 `lumen.exe` |
 | 本地离线图像 OCR | ✅ Apple Vision OCR（常驻 `--batch` 池） | ✅ WinRT `Windows.Media.Ocr` |
 | 多浏览器书签检索 | Chrome / Canary / Edge / Brave / Arc / Vivaldi / Dia / **Safari** | Chrome / Canary / Edge / Brave / Arc / Vivaldi / **Firefox** |
 | 本地可执行脚本（`@lumen.*`） | ✅ 任意可执行脚本 | ✅ `.ps1` / `.cmd` / `.bat` |

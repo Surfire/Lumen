@@ -33,9 +33,9 @@ Bookmark this page as a compact daily cheat sheet for both **macOS** and **Windo
 | **Secondary Action / Replace Text** | `⌘↩` | `Ctrl+↩` | Swaps Open ↔ Reveal for regular files; replaces editable source text after `tr` |
 | **Context Actions Menu** | `⌘K` | `Ctrl+K` or `Alt+↩` | **Open in AI Tool… (Desktop & CLI)**, Copy File, Open in Terminal, Open With, Search in Folder, Pin App |
 | **Run as Administrator** | — | `Ctrl+Shift+↩` | Elevated on-demand launch for apps & local executables/scripts on Windows (Lumen stays zero-UAC; cloud placeholders blocked) |
-| **Drag Resident Files Out** | Drag result row | Drag result row (`>=6px`) | Drag resident local files directly into chat, mail, Explorer, or IDEs (zero cloud hydration) |
-| **Toggle Inline Right-Pane Preview** | `⌘Y` | `Ctrl+Y` | macOS opens a steady `960pt` `40/60` seamless glass split pane |
-| **Multi-Select Files / Folders for AI** | `⇧↓` / `⇧↑` / row checkbox | `Shift+↓` / `Shift+↑` / `Ctrl+Click` / `Shift+Click` / `Ctrl+Space` / checkbox | Select multiple resident local files/folders (cloud placeholders blocked) |
+| **Drag Multi-Selected Files Out** | Drag selected row or multi-select bar (up to 32) | Drag selected row or multi-select bar (`>=6px`, up to 32) | Drag resident search hits, `img` results, or `cb` screenshots/files into chat, mail, browsers, or IDEs (zero cloud hydration) |
+| **Toggle Inline Right-Pane Preview** | `⌘Y` | `Ctrl+Y` | macOS opens a steady `960pt` `40/60` seamless glass split pane; `tab` search opens split preview by default |
+| **Multi-Select Files / Folders (Drag or AI)** | `⇧↓` / `⇧↑` / `⌘+Click` / `⇧+Click` / checkbox | `Shift+↓` / `Shift+↑` / `Ctrl+Click` / `Shift+Click` / `Ctrl+Space` / checkbox | Select multiple resident local files/folders (cloud placeholders blocked) |
 | **Send Selected Files to AI Window** | `⇧⌘A` | `Ctrl+Shift+A` | Opens persistent AI window with `@filename` draft & attached files |
 | **Empty-Bar Context Quick Actions** | `⌘1`–`⌘4` | `Ctrl+1`–`Ctrl+4` | One-key Translate / Ask AI / Summarize / Save Snippet (or Ask/Summarize selected files) |
 | **Toggle Standalone Floating Preview** | `Space` (while browsing) | `Space` (while browsing) / `F4` / `Ctrl+Shift+Space` | Never interrupts typing inside the search input |
@@ -55,9 +55,10 @@ Bookmark this page as a compact daily cheat sheet for both **macOS** and **Windo
 | **`?` / `？`** | Browse all built-in commands, `s:`/`m:`/`kind:`/`ext:` filters, custom quicklinks & window presets (clickable footer) | `?`, `？` |
 | **`tr` / `translate` / `译` / `翻译`** | Streaming translation (auto `zh`↔`en` or 12 target languages) | `tr:zh Launch notes`, `tr:ja Good morning`, bare `tr` with selection |
 | **`ai` / `qa` / `问`** | **Personal Agent 2.0 & Local Folder RAG** (fast inline block Markdown; `⌘↩`/`Ctrl+↩` escalates to persistent AI window with Sessions, `MEMORY.md`, `SKILL.md`, MCP & diff approvals) | `ai summarize this folder`, `qa Explain Rust atomics`, `Tab` into folder → `ai late fee?` |
+| **`tab` / `标签页`** | Zero-extension cross-browser tab search (default split preview + direct jump; `⌘K`/`Ctrl+K` to close or copy Markdown link) | `tab github`, `tab docs` |
 | **`img`** | 100% offline natural-language image search | `img red sailboat`, `img architecture whiteboard` |
-| **`cb` / `clip`** | Private clipboard history (with instant filtering) | `cb`, `cb invoice` |
-| **`win`** (also `分屏` / `窗口` on Win) | Adaptive window tiling, custom ratios & batch restore | `win auto`, `win 21`, `win 70:30`, `win restore` |
+| **`cb` / `clip`** | Private clipboard history (instant filtering, on-demand offline screenshot OCR & 90s sensitive auto-expiry) | `cb`, `cb invoice` |
+| **`win`** (also `分屏` / `窗口` on Win) | Adaptive tiling, custom ratios, swap/rotate & batch restore (+ 6 optional global tiling hotkeys in Settings) | `win auto`, `win 21`, `win swap`, `win rotate`, `win restore` |
 | **`g`** | Google Search (enabled by default) | `g rust soa` |
 | **`gh` / `wiki` / `map`** | GitHub / Wikipedia / Google Maps (opt-in under Settings → Quicklinks) | `gh Surfire/Lumen`, `wiki Bayes` |
 | **`s:` / `size:`** | Sub-ms file size filter (with live Tab autocomplete) | `report s:>10mb`, `s:1mb..50mb pdf` |
@@ -71,15 +72,16 @@ Bookmark this page as a compact daily cheat sheet for both **macOS** and **Windo
 
 ---
 
-## 3. macOS vs. Windows Feature Parity (v0.15.0)
+## 3. macOS vs. Windows Feature Parity (v0.16.0)
 
-| Feature | macOS (`v0.15.0`) | Windows (`v0.15.0`) |
+| Feature | macOS (`v0.16.0`) | Windows (`v0.16.0`) |
 | :--- | :--- | :--- |
 | Rust `mmap` cold start, O(1) recent files, 2-char CJK bigram & non-blocking wake | ✅ `<db>-names.soa` + binary FFI + unified fusion + interruptible text search | ✅ `<db>-names.soa` + unified fusion + `query_gen`/`expected_id` safety + standalone `Win`/`RWin` |
 | Personal Agent 2.0 (`ai` window, parallel sessions, approvals, MCP) | ✅ Native SwiftUI + MRU streaming Markdown + approval-first Quick Ask writes | ✅ Shared WebView2 + **parallel multi-session runs** + O(1) streaming Markdown + MCP pool |
 | Active `CoarseIvf` ANN hybrid RRF RAG & multi-file AI | ✅ `872 B/vec` shortlist + `<5ms` 1..=5 file pre-assembly + `⌘1`–`⌘4` | ✅ `872 B/vec` shortlist + `Ctrl/Shift+Click`/`Ctrl+Shift+A` + `Ctrl+1`–`4` |
 | 3-step first-run onboarding, micro-motion & native surfaces | ✅ `LumenTheme`/`LumenMotion` + `960pt` 40/60 glass preview | ✅ `tokens.css` motion + Win11 Acrylic/Mica + 5s idle suspend |
-| Open in AI Tools (Desktop & CLI) & File Drag-Out | ✅ Lazy submenu + `.onDrag` resident file drag | ✅ Lazy submenu (`-EncodedCommand`) + OLE `DoDragDrop` |
+| Open in AI Tools (Desktop & CLI) & Multi-File Drag-Out (up to 32) | ✅ Lazy submenu + AppKit `NSDraggingSession` multi-file/`img`/`cb` drag | ✅ Lazy submenu + OLE `DoDragDrop` (cross-folder `CF_HDROP` hardened) |
+| Zero-Extension Browser Tab Search (`tab`) & Split Preview Jump | ✅ 7 browsers via silent AppleScript check + unified permissions card + default preview | ✅ Native `IUIAutomation` (zero debug ports) + default preview jump |
 | Custom Web Quicklinks, Pinned Apps & Migration | ✅ Supported + preview-confirmed import | ✅ **Full parity** + cross-platform `quicklinks` bundle sync |
 | Multi-level `Tab` scope, live `s:`/`m:` autocomplete & aliases | ✅ Supported (`0.28–0.42 ms`) | ✅ Supported (`0.28–0.42 ms`) |
 | Live 8-Language UI & ECDSA P-256 Signed Mirror Updates | ✅ Live `LumenLocaleState` hot-switch + `CryptoKit.P256` + `setup-local-signing.sh` | ✅ `windows/ui/i18n.js` + Win32 CNG `BCryptVerifySignature` + 8-lang zero-UAC installer |
@@ -89,9 +91,9 @@ Bookmark this page as a compact daily cheat sheet for both **macOS** and **Windo
 | Open/Save Dialog Quick Switch | ✅ Supported (incl. sandboxed sheets) | ✅ Supported (`IFileDialog` / `#32770` + Win11 tabs) |
 | Selection Pass-Through (incl. Electron/AGY), 60s clipboard & replace | ✅ Dual AX wake + `SystemWide` + deep BFS + `⌘↩` replace | ✅ UIA 64-hop + `FindAll` nested WebView docs + `Ctrl+↩` replace |
 | Dedicated Permanent Snippets (`{{date}}`, `{{clipboard}}`) | ✅ Supported | ✅ Supported |
-| Private Clipboard History (`cb`, off by default, v0.13.0 enhanced) | ✅ Direct hotkey + multi-select + inline edit/merge + RTFD/HTML paste + `⌘↵` return + confirm/cleanup | ✅ Direct hotkey + multi-select + inline edit/merge + `CF_HTML` paste + `Ctrl+↵` return + confirm/cleanup |
-| Adaptive Window Tiling `win` & custom ratios | ✅ Supported | ✅ Supported (per-monitor DPI + UIPI-safe skip) |
-| `tr` / Gemma 2 & `oMLX`/`Ollama` / opt-in LAN & Tailscale HTTP | ✅ Metal GPU + decoupled `48→240` image search + opt-in LAN/Tailscale HTTP | ✅ Vulkan GPU / CPU AVX2 + decoupled `48→240` image search + opt-in LAN/Tailscale HTTP |
+| Private Clipboard History (`cb`, off by default, v0.16.0 enhanced) | ✅ Direct hotkey + offline Vision OCR + 90s sensitive expiry + non-activating feedback HUD + multi-select drag/merge/RTFD | ✅ Direct hotkey + offline WinRT OCR + 90s sensitive expiry + Win32 feedback HUD + multi-select drag/merge/`CF_HTML` |
+| Adaptive Window Tiling `win`, Swap/Rotate & 6 Optional Global Hotkeys | ✅ `win swap`/`rotate`/`rotate-ccw` + 6 optional global tiling hotkeys | ✅ `win swap`/`rotate`/`rotate-ccw` + 6 optional global tiling hotkeys (UIPI-safe skip) |
+| `tr` / Gemma 2, 1-Click Mira Discovery, Web Search & Headless CLI | ✅ Metal GPU + Mira discovery + opt-in `web_search`/`web_fetch` + `lumen search/agent --json` | ✅ Vulkan/AVX2 + Mira discovery + opt-in `web_search`/`web_fetch` + bundled `lumen.exe` |
 | Local Offline Image OCR | ✅ Apple Vision OCR (persistent `--batch` pool) | ✅ WinRT `Windows.Media.Ocr` |
 | Multi-Browser Bookmarks | Chrome / Canary / Edge / Brave / Arc / Vivaldi / Dia / **Safari** | Chrome / Canary / Edge / Brave / Arc / Vivaldi / **Firefox** |
 | Local Executable Scripts (`@lumen.*`) | ✅ Any executable script | ✅ `.ps1` / `.cmd` / `.bat` |

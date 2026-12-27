@@ -1,5 +1,23 @@
 # 更新记录
 
+## 0.16.0-rc.1（build 95）
+
+> Pre-release 候选版本：Mira 一键自动发现与双端无限模型切换器、opt-in 联网搜索/网页正文提取与无头 JSON CLI、双端剪贴板复制/粘贴提示音与右下角非抢焦轻提示 HUD、macOS 多根 FSEvents 降噪与 Windows 热路径/更新器零闪框优化。
+
+- **Mira 本机/私网一键自动发现与双端 Agent 多模型切换（#153、#164，macOS / Windows / 核心层）**：
+  - 共享 `crates/lumen-net` 新增 `discover_mira`（探测 `GET /.well-known/mira.json`，严格亚秒级超时、禁止重定向、64 KiB 响应上限、同源防钓鱼校验）并暴露 C FFI `lumen_discover_mira_json`。
+  - macOS 与 Windows 设置页新增「自动发现 Mira / 一键接入」，可自动拉取 `/v1/models` 聚合的本地与云端模型；取消 macOS Agent 20 个模型上限，并在 Windows Agent 新增模型切换下拉框与即时刷新按钮。
+- **Agent 联网搜索 / 网页正文提取与无头 JSON CLI（#155、#164，macOS / Windows / Linux / 核心层）**：
+  - 新增纯 Rust `rustls` `PublicHttpClient`（支持环境变量代理 `CONNECT`、直连 DNS 解析后校验并 IP-pinning、手动逐跳重定向复检 SSRF、流式 2 MiB 硬上限与总超时），严格拦截回环、RFC 1918 内网、CGNAT `100.64/10`、ULA 与云元数据 `169.254.169.254`。
+  - 新增默认关闭的 `web_search`（支持 `WebSearchProvider` 抽象与 DeepSeek Search / Tavily / Exa / SearXNG 四个内置源，支持 `include_domains` 与 `time_range`: `day`/`week`/`month`/`year`，不支持过滤的后端显式报错不静默丢弃）与 `web_fetch`（HTML→Markdown 提取、PDF/二进制与客户端 JS 空壳页显式识别、`<untrusted_web_content>` 注入隔离壳）。
+  - 新增无头 CLI：`lumen search "<query>" --json --limit N`（毫秒级复用本地索引，零 GUI、零云端水合）与 `lumen agent run --json --mode readonly|approve "<goal>"`（默认瞬态零 Keychain 弹窗，`readonly` 硬禁用 MCP 与 `run_shell`）；Windows 安装包与便携版同步内置独立 `lumen.exe`。
+- **双端剪贴板复制/粘贴音效、右下角轻提示与连按去重加固（#163、#164，macOS / Windows）**：
+  - 新增 2 个默认开启且相互独立的剪贴板设置开关：**「复制与粘贴提示音」**与**「右下角轻提示」**（8 语言完整本地化）；支持 400ms 多写应用事件防抖，且仅显示「已复制 / 已粘贴」状态胶囊（绝不展示剪贴板原文，密码管理器 / 敏感标记 / 忽略应用 / 内部写回零触发）。
+  - **macOS**：新增 `ClipboardFeedbackHUD.swift`（原生 `NSSound` + `.nonactivatingPanel` 鼠标穿透右下角胶囊，1.2s 自动淡出，不抢焦点）。
+  - **Windows**：新增纯 Win32 `feedback_hud.rs`（`WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED` 零 WebView2 内存开销 + 异步 `PlaySoundW`）；优化连续复制命中队首相同项（`AlreadyTop`）时跳过冗余 `clipboard-history.json` 落盘与前端刷屏；修复 `windows/ui/i18n.js` 同步水合预加载词典以消除首帧英文闪屏。
+- **性能、后台功耗与发布工程加固（#164，macOS / Windows / CI）**：
+  - macOS `watch` 多根 FSEvents 不再塌缩为整卷监控，新增 `<=8` 高噪目录内核级排除与 20s 无变动游标节流落盘；Windows `resize_main_only` 几何短路、热路径按脏标记跳过无效重绘、`updater.rs` 补齐 `CREATE_NO_WINDOW`；`package-release.sh` 增加 `hdiutil` 3 次重试，新增 `scripts/sync-homebrew-cask.py` 与更新 `PARITY_MATRIX.md`。
+
 ## 0.15.0（build 94）
 
 > 正式版：本地 AI 搜图毫秒级响应与动态滚底扩容（`48 → 240`）、文本/图片语义通道彻底解耦与峰值内存直降 69%、opt-in Tailscale 家用模型支持、双端空搜索结果界面修复、Windows Agent 交互补齐、Arke 与混合 HiDPI/QuickLook 增强、NTFS MFT 并发对账加固、Linux 共享核心 Phase 0 与 SLSA 构建来源证明。

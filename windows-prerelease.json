@@ -1,13 +1,13 @@
 {
-    "version":  "0.16.0-rc.1",
-    "build":  "95",
-    "url":  "https://github.com/Surfire/Lumen/releases/download/v0.16.0-rc.1/Lumen-0.16.0-rc.1-win64-setup.exe",
-    "sha256":  "83feacaeeac13144c825ae0f1985549136c667d404f3111d718800a6bb048370",
-    "size":  10654808,
-    "notes":  "Lumen 0.16.0-rc.1 for Windows",
+    "version":  "0.16.0-rc.2",
+    "build":  "96",
+    "url":  "https://github.com/Surfire/Lumen/releases/download/v0.16.0-rc.2/Lumen-0.16.0-rc.2-win64-setup.exe",
+    "sha256":  "5890ce82dd09458966d9a29afadffa1e0835a20a7015a91b6ebd7eb0aff629cc",
+    "size":  10752593,
+    "notes":  "Lumen 0.16.0-rc.2 for Windows",
     "portable":  {
-                     "url":  "https://github.com/Surfire/Lumen/releases/download/v0.16.0-rc.1/Lumen-0.16.0-rc.1-win64-portable.zip",
-                     "sha256":  "80194271364c0f543083bf5da660e8ce775fd6c0b5bc25087dd8561d1d123ed8",
-                     "size":  12781904
+                     "url":  "https://github.com/Surfire/Lumen/releases/download/v0.16.0-rc.2/Lumen-0.16.0-rc.2-win64-portable.zip",
+                     "sha256":  "571490fe19b20acc080f16eb2727d4873333d1cb4cc0a7cd2084f65744267aa2",
+                     "size":  12961977
                  }
 }

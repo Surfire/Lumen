@@ -199,7 +199,7 @@ struct QuickTourShowcaseView: View {
 
     private var cardHeaderIcon: String {
         switch tourState.cardIndex {
-        case 0: return "bolt.magnifyingglass"
+        case 0: return "sparkle.magnifyingglass"
         case 1: return "rectangle.split.2x1.fill"
         default: return "sparkles.rectangle.stack.fill"
         }
@@ -1114,6 +1114,39 @@ struct QuickTourShowcaseView: View {
                             )
                         }
                     }
+
+                    let activePreview: (cmd: String, desc: String) = {
+                        switch activeCat {
+                        case 0: return ("report s:>10mb ext:pdf", model.t("按大小与类型毫秒精筛文件", "Filter files by size & type"))
+                        case 1: return ("win 21  /  win swap", model.t("2:1 黄金分屏或互换双窗", "2:1 ratio split or swap windows"))
+                        case 2: return ("cb  →  离线 OCR", model.t("搜历史记录、识别截图文字", "Search history & offline OCR"))
+                        case 3: return ("img 鹿  /  ai 总结", model.t("离线以文搜图与本地文档问答", "Offline photo search & local AI"))
+                        default: return ("tab github", model.t("免插件直切已打开浏览器标签", "Jump straight to open browser tab"))
+                        }
+                    }()
+                    HStack(spacing: 7) {
+                        Text(verbatim: activePreview.cmd)
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .foregroundStyle(categories[activeCat].accent)
+                            .lineLimit(1)
+                        Text("→")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(LumenTheme.textTertiary)
+                        Text(activePreview.desc)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(LumenTheme.textSecondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                        Text("↵")
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .foregroundStyle(categories[activeCat].accent)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(categories[activeCat].accent.opacity(0.14)))
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(stageSubtleFill.opacity(0.75)))
                     Spacer(minLength: 0)
                 }
                 .padding(10)
@@ -1260,8 +1293,8 @@ struct QuickTourShowcaseView: View {
                 TakeawayItem(
                     badge: "?",
                     title: model.t("五大分类命令面板", "5-Category Command Palette"),
-                    detail: model.t("随时输入 ? 查看全部命令与实时示例，回车即填前缀。",
-                                    "Type ? anytime to browse all 5 command groups and Enter to prefill."),
+                    detail: model.t("输入 ? 浏览全部命令与示例，回车即填。",
+                                    "Type ? to browse all 5 groups and Enter to prefill."),
                     tryPrefix: "?"
                 ),
             ]

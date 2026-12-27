@@ -176,6 +176,11 @@
     clipboardIgnoredAppsList: document.getElementById("clipboard-ignored-apps-list"),
     clipboardItemsSummary: document.getElementById("clipboard-items-summary"),
     clipboardItemsList: document.getElementById("clipboard-items-list"),
+    browserTabsNativeTitle: document.getElementById("browser-tabs-native-title"),
+    browserTabsNativeBadge: document.getElementById("browser-tabs-native-badge"),
+    browserTabsNativeDesc: document.getElementById("browser-tabs-native-desc"),
+    browserTabsSupportedRow: document.getElementById("browser-tabs-supported-row"),
+    browserTabsPrivacyPill: document.getElementById("browser-tabs-privacy-pill"),
     browserTabsBlendToggle: document.getElementById("browser-tabs-blend-toggle"),
     bookmarksEnabledToggle: document.getElementById("bookmarks-enabled-toggle"),
     currencyAutoToggle: document.getElementById("currency-auto-toggle"),
@@ -2504,6 +2509,30 @@
       }
     }
 
+    if (dom.browserTabsNativeTitle) {
+      dom.browserTabsNativeTitle.textContent = t(
+        "已打开浏览器标签页检索（tab）",
+        "Open Browser Tab Search (tab)"
+      );
+    }
+    if (dom.browserTabsNativeBadge) {
+      dom.browserTabsNativeBadge.textContent = t(
+        "原生 Win32 UIA · 免扩展 · 免授权弹窗",
+        "Native Win32 UIA · Zero-Extension · No Permission Popup"
+      );
+    }
+    if (dom.browserTabsNativeDesc) {
+      dom.browserTabsNativeDesc.textContent = t(
+        "通过 Windows 原生 UI Automation 按需读取已打开标签页，无需安装浏览器扩展、无需额外系统授权弹窗，也绝不需要开启 --remote-debugging-port；自动跳过无痕 / InPrivate 隐私窗口。输入 tab 关键词即可秒切、复制链接或关闭标签页。",
+        "Reads open tabs on demand via native Win32 UI Automation — zero browser extensions, no extra permission popup needed on Windows, and zero --remote-debugging-port required. Automatically skips Incognito / InPrivate windows; type tab github to switch, copy URL, or close tabs."
+      );
+    }
+    if (dom.browserTabsPrivacyPill) {
+      dom.browserTabsPrivacyPill.textContent = t(
+        "零调试端口 · 自动过滤无痕窗",
+        "Zero Debug Port · Skips Incognito"
+      );
+    }
     if (dom.browserTabsBlendToggle) {
       dom.browserTabsBlendToggle.checked = snapshot.browser_tabs_blend_enabled !== false;
     }

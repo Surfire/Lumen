@@ -7746,6 +7746,17 @@ fn rc2_host_core_tiling_hotkeys_browser_tabs_clipboard_ocr_ttl_and_quick_tour() 
             .iter()
             .any(|e| matches!(e, HostEffect::SendToUi(HostToUi::ShowQuickTour)))
     );
+    assert_eq!(core.current_logical_size(), (840, 560));
+
+    let dismiss_tour_eff = core.handle_ui_message(UiToHost::DismissCard);
+    assert!(!core.quick_tour_open);
+    assert!(
+        dismiss_tour_eff
+            .iter()
+            .any(|e| matches!(e, HostEffect::ResizePanel))
+    );
+    assert_eq!(core.current_logical_size().0, 680);
+    assert!(core.current_logical_size().1 < 560);
 
     // 4. Clipboard offline OCR action dispatches RunClipboardOcr and handles success/empty/error.
     let png = encode_png_rgba(2, 2, &[120; 16]).unwrap();
@@ -7848,6 +7859,9 @@ fn start_file_drag_supports_multi_file_ai_images_and_clipboard_files_and_pngs() 
     std::fs::write(&file_b, b"docx").unwrap();
     std::fs::write(&img_hit, b"jpeg").unwrap();
     std::fs::write(&cloud_placeholder, b"stub").unwrap();
+    let expected_file_a = crate::drag_drop::validate_draggable_local_file(&file_a).unwrap();
+    let expected_file_b = crate::drag_drop::validate_draggable_local_file(&file_b).unwrap();
+    let expected_img_hit = crate::drag_drop::validate_draggable_local_file(&img_hit).unwrap();
 
     let mut core = make_host_core(root);
 
@@ -7909,7 +7923,7 @@ fn start_file_drag_supports_multi_file_ai_images_and_clipboard_files_and_pngs() 
     });
     assert!(img_single.iter().any(|e| matches!(
         e,
-        HostEffect::StartFileDrag { path } if path == &img_hit
+        HostEffect::StartFileDrag { path } if path == &expected_img_hit
     )));
 
     // Multi-file drag across file + img + cloud placeholder + UNC + duplicate -> StartFilesDrag with resident files only.
@@ -7932,7 +7946,10 @@ fn start_file_drag_supports_multi_file_ai_images_and_clipboard_files_and_pngs() 
             _ => None,
         })
         .expect("multi-file drag must emit HostEffect::StartFilesDrag");
-    assert_eq!(dragged_multi, vec![file_a.clone(), img_hit.clone()]);
+    assert_eq!(
+        dragged_multi,
+        vec![expected_file_a.clone(), expected_img_hit.clone()]
+    );
 
     // 2. Clipboard `image`, `files`, and `text` rows (`cb` mode).
     let png = crate::clipboard::encode_png_rgba(2, 2, &[200; 16]).unwrap();
@@ -7942,6 +7959,8 @@ fn start_file_drag_supports_multi_file_ai_images_and_clipboard_files_and_pngs() 
         .unwrap();
     let clip_img_path = PathBuf::from(clip_img.file_path.as_deref().unwrap());
     assert!(clip_img_path.exists());
+    let expected_clip_img =
+        crate::drag_drop::validate_draggable_local_file(&clip_img_path).unwrap();
 
     let clip_files = core
         .clipboard
@@ -7995,7 +8014,7 @@ fn start_file_drag_supports_multi_file_ai_images_and_clipboard_files_and_pngs() 
     });
     assert!(img_clip_drag.iter().any(|e| matches!(
         e,
-        HostEffect::StartFileDrag { path } if path == &clip_img_path
+        HostEffect::StartFileDrag { path } if path == &expected_clip_img
     )));
 
     // Clipboard `files` row drags all resident local files while skipping vanished/non-resident items.
@@ -8012,7 +8031,10 @@ fn start_file_drag_supports_multi_file_ai_images_and_clipboard_files_and_pngs() 
             _ => None,
         })
         .expect("clipboard files entry with 2 resident files must emit StartFilesDrag");
-    assert_eq!(dragged_clip_files, vec![file_a.clone(), file_b.clone()]);
+    assert_eq!(
+        dragged_clip_files,
+        vec![expected_file_a.clone(), expected_file_b.clone()]
+    );
 
     // Clipboard multi-select combining screenshot PNG + copied files drags all 3 files together.
     let multi_clip_drag = core.handle_ui_message(UiToHost::StartFileDrag {
@@ -8032,5 +8054,8 @@ fn start_file_drag_supports_multi_file_ai_images_and_clipboard_files_and_pngs() 
             _ => None,
         })
         .expect("multi-selected clipboard image + files must emit StartFilesDrag");
-    assert_eq!(dragged_multi_clips, vec![clip_img_path, file_a, file_b]);
+    assert_eq!(
+        dragged_multi_clips,
+        vec![expected_clip_img, expected_file_a, expected_file_b]
+    );
 }

@@ -1944,8 +1944,11 @@ final class Launcher: ObservableObject {
     }
 
     func containsCurrentFile(_ hit: SearchHit) -> Bool {
-        !closed && canSearch &&
-            (resultsRevision == revision ||
+        guard !closed && canSearch else { return false }
+        if !hasQuery && recentFiles.contains(hit) {
+            return true
+        }
+        return (resultsRevision == revision ||
                 (presentedQuery == query && presentedScope == activeFileQueryContext.scopedDirectory)) &&
             hits.contains(hit)
     }

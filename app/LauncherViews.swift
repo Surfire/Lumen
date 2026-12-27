@@ -92,6 +92,7 @@ struct SearchWindow: View {
                 }
             }
             if state.mode == .search, case .none = state.overlay, !model.selectedFilePaths.isEmpty {
+                let launcherModel = self.model
                 MultiSelectActionBar(
                     count: model.selectedFilePaths.count,
                     chinese: model.zh,
@@ -100,6 +101,37 @@ struct SearchWindow: View {
                     onClear: clearSelectedFiles
                 )
                 .frame(height: MultiSelectActionBar.launcherHeight)
+                .fileDragSource(
+                    isEnabled: true,
+                    resolveURLs: { [weak launcherModel] in
+                        guard let model = launcherModel else { return [] }
+                        let selectedPaths = model.selectedFilePaths
+                        guard let firstPath = selectedPaths.first else { return [] }
+                        var knownHitsByPath: [String: SearchHit] = [:]
+                        for row in model.visibleResults {
+                            if case .file(let candidate) = row {
+                                knownHitsByPath[candidate.path] = candidate
+                            }
+                        }
+                        for candidate in model.hits where knownHitsByPath[candidate.path] == nil {
+                            knownHitsByPath[candidate.path] = candidate
+                        }
+                        let resolved = FileDragSession.resolveDragURLs(
+                            primaryPath: firstPath,
+                            selectedPaths: selectedPaths
+                        ) { path in
+                            if let known = knownHitsByPath[path] {
+                                return LocalFile.dragURL(for: known)
+                            }
+                            return FileDragSession.residentDragURL(forPath: path)
+                        }
+                        FileDragSession.logger.notice(
+                            "resolveURLs bar selectedCount=\(selectedPaths.count, privacy: .public) resolvedCount=\(resolved.count, privacy: .public)"
+                        )
+                        return resolved
+                    },
+                    onDropSucceeded: onDragDropSucceeded
+                )
             }
             if state.mode == .search,
                case .none = state.overlay,
@@ -1097,7 +1129,11 @@ struct SearchWindow: View {
                         return []
                     }
                     let selectedPaths = model.selectedFilePaths
-                    guard selectedPaths.count > 1, selectedPaths.contains(hit.path) else {
+                    let hitInSelection = selectedPaths.contains(hit.path)
+                    guard selectedPaths.count > 1, hitInSelection else {
+                        FileDragSession.logger.notice(
+                            "resolveURLs single selectedCount=\(selectedPaths.count, privacy: .public) hitInSelection=\(hitInSelection, privacy: .public)"
+                        )
                         return [primaryURL]
                     }
                     var knownHitsByPath: [String: SearchHit] = [hit.path: hit]
@@ -1109,7 +1145,7 @@ struct SearchWindow: View {
                     for candidate in model.hits where knownHitsByPath[candidate.path] == nil {
                         knownHitsByPath[candidate.path] = candidate
                     }
-                    return FileDragSession.resolveDragURLs(
+                    let resolved = FileDragSession.resolveDragURLs(
                         primaryPath: hit.path,
                         selectedPaths: selectedPaths
                     ) { path in
@@ -1119,6 +1155,10 @@ struct SearchWindow: View {
                         }
                         return FileDragSession.residentDragURL(forPath: path)
                     }
+                    FileDragSession.logger.notice(
+                        "resolveURLs multi selectedCount=\(selectedPaths.count, privacy: .public) resolvedCount=\(resolved.count, privacy: .public)"
+                    )
+                    return resolved
                 },
                 onDropSucceeded: onDragDropSucceeded
             )
@@ -1868,10 +1908,11 @@ enum QueryFilterHints {
             break
         }
 
-        guard let colon = lower.firstIndex(of: ":"), colon > lower.startIndex else { return nil }
-        let key = String(lower[..<colon])
-        let val = String(lower[lower.index(after: colon)...])
-        let rawPrefix = String(token[...token.index(token.startIndex, offsetBy: lower.distance(from: lower.startIndex, to: colon))])
+        let normalizedLower = lower.replacingOccurrences(of: "：", with: ":")
+        guard let colon = normalizedLower.firstIndex(of: ":"), colon > normalizedLower.startIndex else { return nil }
+        let key = String(normalizedLower[..<colon])
+        let val = String(normalizedLower[normalizedLower.index(after: colon)...])
+        let rawPrefix = "\(key):"
         let presets: [String]
         switch key {
         case "size", "sz", "s":

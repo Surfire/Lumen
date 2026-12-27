@@ -358,6 +358,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             return field.bounds.contains(field.convert(point, from: nil))
         }
         panel.onResetPosition = { [weak self] in self?.resetSearchPanelPosition() }
+        panel.onTab = { [weak self] in
+            guard let self else { return false }
+            self.handleTabCompletion(in: self.searchField.currentEditor() as? NSTextView)
+            return true
+        }
         panel.onSpace = { [weak self] in
             guard let self else { return false }
             let state = self.panelState
@@ -1767,21 +1772,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }
     }
 
-    private func handleTabCompletion(in textView: NSTextView) {
+    private func handleTabCompletion(in textView: NSTextView?) {
         let state = panelState
         if state.mode == .commandCard, commands.resolution == .discovery,
            let item = commands.selectedEntry, item.keyword != "?" {
-            textView.insertText(item.fillText,
-                                replacementRange: NSRange(location: 0, length: textView.string.utf16.count))
+            applyFilterHintCompletion(item.fillText)
             return
         }
         if case .contextMenu = state.overlay { return }
-        let raw = textView.string
+        let raw = textView?.string ?? searchText
         if case .translation(let command) = state.mode {
             if !raw.isEmpty, command.text.isEmpty,
                !raw.contains(where: { $0.isWhitespace || $0 == "/" || $0 == "\\" }) {
                 let completed = raw.allSatisfy(\.isASCII) ? raw.lowercased() + " " : raw + " "
-                textView.insertText(completed, replacementRange: NSRange(location: 0, length: raw.utf16.count))
+                applyFilterHintCompletion(completed)
             }
             return
         }
@@ -1800,6 +1804,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 return nil
             }
         }()
+        if state.mode == .search,
+           state.overlay == .none,
+           let hints = QueryFilterHints.suggestions(for: raw),
+           let first = hints.first {
+            let trailing = raw.split(whereSeparator: \.isWhitespace).last.map(String.init)?.lowercased() ?? ""
+            let isExplicit = trailing.contains(":") || trailing.contains("：") || raw.contains(where: \.isWhitespace) || trailing.count >= 2 || selectedFolder == nil
+            let isExactCommand = !raw.contains(where: \.isWhitespace) && catalog.entries.contains(where: { $0.keyword != "?" && $0.keyword == trailing })
+            if isExplicit && !isExactCommand {
+                applyFilterHintCompletion(first.replacement)
+                return
+            }
+        }
         if model.activeScopedDirectory != nil {
             if let folder = selectedFolder {
                 enterDirectoryScope(folder, in: textView)
@@ -1810,28 +1826,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             enterDirectoryScope(folder, in: textView)
             return
         }
-        if state.mode == .search,
-           !panel.browsing,
-           let hints = QueryFilterHints.suggestions(for: raw),
-           let first = hints.first {
-            let trailing = raw.split(whereSeparator: \.isWhitespace).last.map(String.init)?.lowercased() ?? ""
-            let isExplicit = trailing.contains(":") || raw.contains(where: \.isWhitespace) || trailing.count >= 2 || selectedFolder == nil
-            let isExactCommand = !raw.contains(where: \.isWhitespace) && catalog.entries.contains(where: { $0.keyword != "?" && $0.keyword == trailing })
-            if isExplicit && !isExactCommand {
-                textView.insertText(first.replacement,
-                                    replacementRange: NSRange(location: 0, length: raw.utf16.count))
-                return
-            }
-        }
         if !raw.isEmpty, !raw.contains(where: { $0.isWhitespace || $0 == "/" || $0 == "\\" }) {
             let lower = raw.lowercased()
             let keywords = catalog.entries.map(\.keyword).filter { $0 != "?" }
             if let exact = keywords.first(where: { $0 == lower }) {
-                textView.insertText(exact + " ", replacementRange: NSRange(location: 0, length: raw.utf16.count))
+                applyFilterHintCompletion(exact + " ")
                 return
             }
             if state.mode == .clipboard && lower == "clip" {
-                textView.insertText("clip ", replacementRange: NSRange(location: 0, length: raw.utf16.count))
+                applyFilterHintCompletion("clip ")
                 return
             }
             if state.mode == .search,
@@ -1842,7 +1845,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             }
             if lower.count >= 2 || selectedFolder == nil,
                let prefix = keywords.first(where: { $0.hasPrefix(lower) }) {
-                textView.insertText(prefix + " ", replacementRange: NSRange(location: 0, length: raw.utf16.count))
+                applyFilterHintCompletion(prefix + " ")
                 return
             }
         }
@@ -4893,6 +4896,7 @@ final class SearchPanel: NSPanel {
     var isSearchFieldClick: ((NSPoint) -> Bool)?
     var isHeaderResetClick: ((NSPoint) -> Bool)?
     var onResetPosition: (() -> Void)?
+    var onTab: (() -> Bool)?
     var onClipboardDeleteKey: ((NSEvent) -> Bool)?
     var onSpace: (() -> Bool)?
     var onCancel: (() -> Void)?
@@ -4996,6 +5000,7 @@ final class SearchPanel: NSPanel {
            (firstResponder as? NSTextView)?.hasMarkedText() != true {
             if event.keyCode == kVK_Escape { onCancel?(); return }
             if isTextEditingActive?() != true {
+                if event.keyCode == kVK_Tab, onTab?() == true { return }
                 if event.keyCode == kVK_Space, browsing, event.isARepeat || onSpace?() == true { return }
                 if event.keyCode == kVK_DownArrow, onNavigate?(.step(1)) == true { return }
                 if event.keyCode == kVK_UpArrow, onNavigate?(.step(-1)) == true { return }

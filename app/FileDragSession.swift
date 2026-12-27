@@ -1,9 +1,11 @@
 import AppKit
 import Darwin
 import Foundation
+import os
 import SwiftUI
 
 enum FileDragSession {
+    static let logger = Logger(subsystem: "io.github.surfire.lumen", category: "FileDrag")
     static let maxDraggedFiles = 32
     static let maxCachedDragImages = 8
     static let minimumDragDistance: CGFloat = 5.0
@@ -478,6 +480,13 @@ final class FileDragSourceNSView: NSView, NSDraggingSource {
         let session = beginDraggingSession(with: items, event: event, source: self)
         session.animatesToStartingPositionsOnCancelOrFail = true
         session.draggingFormation = .none
+        let pbItemsCount = session.draggingPasteboard.pasteboardItems?.count ?? -1
+        let pbFilenamesCount = (session.draggingPasteboard.propertyList(
+            forType: NSPasteboard.PasteboardType("NSFilenamesPboardType")
+        ) as? [Any])?.count ?? -1
+        FileDragSession.logger.notice(
+            "startDraggingSession urls=\(urls.count, privacy: .public) items=\(items.count, privacy: .public) pbItems=\(pbItemsCount, privacy: .public) pbFilenames=\(pbFilenamesCount, privacy: .public)"
+        )
         return session
     }
 
@@ -522,6 +531,9 @@ final class FileDragSourceNSView: NSView, NSDraggingSource {
             }
             panel.alphaValue = 1.0
         }
+        FileDragSession.logger.notice(
+            "draggingSession ended operation=\(operation.rawValue, privacy: .public) dismiss=\(FileDragSession.shouldDismissAfterDrag(operation: operation), privacy: .public)"
+        )
         if FileDragSession.shouldDismissAfterDrag(operation: operation) {
             onDropSucceeded?()
         }
@@ -705,8 +717,11 @@ final class FileDragEventTracker {
                   candidate.isEnabled,
                   !candidate.isHiddenOrHasHiddenAncestor else { continue }
             let local = candidate.convert(pointInWindow, from: nil)
-            let visible = candidate.visibleRect
-            guard !visible.isEmpty, visible.contains(local) else { continue }
+            // On macOS 14+, SwiftUI NSViews default to `clipsToBounds = false`, so `visibleRect`
+            // expands to the entire ScrollView viewport instead of this row's frame. Intersecting
+            // with `bounds` guarantees we only match the exact visible portion of this row.
+            let hitRect = candidate.bounds.intersection(candidate.visibleRect)
+            guard !hitRect.isEmpty, hitRect.contains(local) else { continue }
             let depth = viewDepth(of: candidate)
             if depth >= bestDepth {
                 bestDepth = depth

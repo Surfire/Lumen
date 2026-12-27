@@ -7678,6 +7678,13 @@ private func testIssue167BrowserTabSearchBlendAndZeroPopupGuard() async throws {
     model.clearFileSelection()
     try propCheck(model.selectedFilePaths.isEmpty && model.selectionAnchorPath == nil,
                   "clearFileSelection should reset paths and anchor")
+
+    // QueryFilterHints Tab completion for ASCII and full-width Chinese colons (`ext:` / `ext：` / `ext:p`).
+    try propCheck(QueryFilterHints.suggestions(for: "ext:")?.first?.replacement == "ext:pdf " &&
+                  QueryFilterHints.suggestions(for: "ext:p")?.first?.replacement == "ext:pdf " &&
+                  QueryFilterHints.suggestions(for: "ext：")?.first?.replacement == "ext:pdf " &&
+                  QueryFilterHints.suggestions(for: "report ext:p")?.first?.replacement == "report ext:pdf ",
+                  "QueryFilterHints Tab completion mismatch for ext:/ext：")
 }
 
 @MainActor
@@ -8258,6 +8265,47 @@ private func testFileDragSessionMultiFileCloudGuardAndClipboardStaging(rng: inou
                   (multiItems[0].imageComponents?.count == 2) &&
                   multiItems[0].draggingFrame.origin != multiItems[1].draggingFrame.origin,
                   "Multi-item NSDraggingItems must carry all NSURLs, stack offsets, and primary count badge pill")
+
+    // 6. Regression: SwiftUI ScrollView/LazyVStack NSViews default to `clipsToBounds == false` on macOS 14+,
+    // so `visibleRect` spans the whole viewport. `deepestMatchingSourceView` MUST intersect `bounds`
+    // and `visibleRect` so dragging row N resolves row N rather than an arbitrary row in the hash table.
+    let hitTestWin = NSWindow(
+        contentRect: NSRect(x: 0, y: 0, width: 320, height: 220),
+        styleMask: [.titled],
+        backing: .buffered,
+        defer: false
+    )
+    let rowURLs = [realFileA, realFileB, realFolder]
+    let hostView = NSHostingView(rootView: ScrollView {
+        LazyVStack(spacing: 0) {
+            ForEach(Array(rowURLs.enumerated()), id: \.offset) { idx, rowURL in
+                Text("Row \(idx)")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(height: 44)
+                    .fileDragSource(isEnabled: true, resolveURLs: { [rowURL] })
+            }
+        }
+    }.frame(width: 320, height: 220))
+    hostView.frame = NSRect(x: 0, y: 0, width: 320, height: 220)
+    hitTestWin.contentView = hostView
+    hitTestWin.layoutIfNeeded()
+    hostView.layoutSubtreeIfNeeded()
+    defer { hitTestWin.contentView = nil }
+
+    let expectedMidYs: [(CGFloat, URL)] = [
+        (220 - 22, realFileA),
+        (220 - 66, realFileB),
+        (220 - 110, realFolder),
+    ]
+    for (midY, expectedURL) in expectedMidYs {
+        let matched = FileDragEventTracker.shared.deepestMatchingSourceView(
+            at: NSPoint(x: 100, y: midY),
+            in: hitTestWin
+        )
+        let resolved = matched?.resolveURLs?().first
+        try propCheck(resolved == expectedURL,
+                      "deepestMatchingSourceView at y=\(midY) resolved \(resolved?.lastPathComponent ?? "nil"), expected \(expectedURL.lastPathComponent)")
+    }
 
     // Verify FileDragSourceNSView never intercepts hitTest or swallows single/double/Cmd/Shift clicks (< 5pt).
     struct RowClickProbe: NSViewRepresentable {

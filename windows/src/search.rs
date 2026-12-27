@@ -2,6 +2,7 @@
 
 use crate::apps::{AppCatalog, normalize_text, score_candidate};
 use crate::bookmarks::{BookmarkLibrary, IndexedBookmark};
+use crate::browser_tabs::{BrowserTabCache, RankedPlatformTab};
 use crate::calc;
 use crate::clipboard::ClipboardHistoryStore;
 use crate::currency::CurrencyRateSnapshot;
@@ -78,6 +79,7 @@ pub struct SearchEvalOptions<'a> {
     pub fast_lane_only: bool,
     pub include_semantic: bool,
     pub frecency: Option<&'a FrecencyStore>,
+    pub browser_tabs: Option<&'a BrowserTabCache>,
     pub now_ms: u64,
     pub image_limit: usize,
 }
@@ -336,6 +338,7 @@ pub fn frecency_key_for_row(row: &ResultRow) -> Option<&str> {
         | ResultKind::WindowAction => Some(row.id.as_str()),
         ResultKind::Calculation
         | ResultKind::ClipboardItem
+        | ResultKind::BrowserTab
         | ResultKind::Dictionary
         | ResultKind::Translation
         | ResultKind::QuickAnswer
@@ -386,6 +389,8 @@ pub(crate) struct Lane2FilePlan {
     pub allow_text: bool,
     pub allow_semantic: bool,
     pub is_image_query: Option<String>,
+    pub is_tab_query: Option<String>,
+    pub allow_tab_blend: bool,
     pub scoped_mode: bool,
 }
 
@@ -718,10 +723,26 @@ pub(crate) fn plan_lane2_query(
                 allow_text: false,
                 allow_semantic: false,
                 is_image_query: Some(sub.to_string()),
+                is_tab_query: None,
+                allow_tab_blend: false,
                 scoped_mode: false,
             });
         }
         return None;
+    }
+    if is_raw_tab_command(raw_trimmed, active_scope.is_some(), state.mode.as_deref()) {
+        let sub = split_command_prefix(raw_trimmed, &["tab", "tabs", "标签页"]).unwrap_or("");
+        return Some(Lane2FilePlan {
+            engine_query: String::new(),
+            highlight_terms: sub.split_whitespace().map(str::to_string).collect(),
+            allow_name: false,
+            allow_text: false,
+            allow_semantic: false,
+            is_image_query: None,
+            is_tab_query: Some(sub.to_string()),
+            allow_tab_blend: false,
+            scoped_mode: false,
+        });
     }
     if active_scope.is_none()
         && !raw_trimmed.starts_with('@')
@@ -764,6 +785,12 @@ pub(crate) fn plan_lane2_query(
         && is_descriptive_semantic_query(&engine_query)
         && lumen::query_allows_semantic(&engine_query);
 
+    let allow_tab_blend = settings.browser_tabs_blend_enabled
+        && !scoped_mode
+        && !file_query.is_filtered()
+        && matches!(mode, Mode::All)
+        && raw_trimmed.chars().count() >= 2;
+
     Some(Lane2FilePlan {
         engine_query,
         highlight_terms: file_query.highlight_terms(),
@@ -771,6 +798,8 @@ pub(crate) fn plan_lane2_query(
         allow_text,
         allow_semantic,
         is_image_query: None,
+        is_tab_query: None,
+        allow_tab_blend,
         scoped_mode,
     })
 }
@@ -789,6 +818,7 @@ fn is_explicit_unscoped_command(
         || is_qa_command(raw_trimmed)
         || dictionary::parse_dictionary_query(raw_trimmed).is_some()
         || split_command_prefix(raw_trimmed, &["bm", "书签"]).is_some()
+        || split_command_prefix(raw_trimmed, &["tab", "tabs", "标签页"]).is_some()
         || split_command_prefix(raw_trimmed, &["img", "图"]).is_some()
 }
 
@@ -873,6 +903,16 @@ fn evaluate_search_core(
             raw_trimmed,
             services.bookmarks,
             services.settings.bookmarks_enabled,
+            is_zh,
+        ) {
+            return (rows, None);
+        }
+        if let Some(rows) = match_browser_tab_command(
+            raw_trimmed,
+            options.browser_tabs,
+            options.fast_lane_only,
+            options.now_ms,
+            locale_tag,
             is_zh,
         ) {
             return (rows, None);
@@ -1074,6 +1114,17 @@ fn evaluate_search_core(
                     let score =
                         apply_frecency_bonus(base_score, &row, options.frecency, options.now_ms);
                     ranked.push((score, seq, row));
+                    seq += 1;
+                }
+            }
+
+            if services.settings.browser_tabs_blend_enabled
+                && let Some(tab_cache) = options.browser_tabs
+            {
+                for (row, base_score) in
+                    blend_browser_tab_matches(raw_trimmed, tab_cache, options.now_ms, is_zh)
+                {
+                    ranked.push((base_score, seq, row));
                     seq += 1;
                 }
             }
@@ -2204,6 +2255,16 @@ fn clipboard_item_to_row(item: ClipboardItemView, terms: &[String], is_zh: bool)
     if let Some(app) = item.source_app.as_deref().filter(|s| !s.is_empty()) {
         sub_parts.push(app.to_string());
     }
+    if !item.pinned && item.expires_at_ms.is_some() {
+        sub_parts.push(
+            if is_zh {
+                "敏感 · 自动过期"
+            } else {
+                "Auto-expires"
+            }
+            .to_string(),
+        );
+    }
     sub_parts.push(if item.pinned {
         if is_zh {
             "已置顶".to_string()
@@ -2748,7 +2809,8 @@ pub(crate) fn match_command_discovery(
     match_command_discovery_for_locale(raw, settings, if is_zh { "zh-Hans" } else { "en" })
 }
 
-/// Returns command & search-filter discovery hints localized across all 8 supported locales.
+/// Returns command & search-filter discovery hints localized across all 8 supported locales,
+/// visually grouped into 5 categories (`#169`) with 1-line live examples and Enter-to-prefill.
 pub(crate) fn match_command_discovery_for_locale(
     raw: &str,
     settings: &WinSettings,
@@ -2759,139 +2821,24 @@ pub(crate) fn match_command_discovery_for_locale(
     }
     let is_zh = crate::i18n::AppLocale::from_locale_str(locale) == crate::i18n::AppLocale::ZhHans;
 
+    let cat_search = crate::i18n::t(locale, "palette.cat.search_preview").to_string();
+    let cat_window = crate::i18n::t(locale, "palette.cat.window_tiling").to_string();
+    let cat_clipboard = crate::i18n::t(locale, "palette.cat.clipboard_snippets").to_string();
+    let cat_ai = crate::i18n::t(locale, "palette.cat.local_ai").to_string();
+    let cat_tabs = crate::i18n::t(locale, "palette.cat.tabs_scripts").to_string();
+
     struct HintSpec {
         id: &'static str,
         fill_prefix: &'static str,
         badge: &'static str,
+        symbol: &'static str,
         zh_title: &'static str,
         en_title: &'static str,
         zh_sub: &'static str,
         en_sub: &'static str,
     }
 
-    const SPECS: &[HintSpec] = &[
-        HintSpec {
-            id: "tr",
-            fill_prefix: "tr ",
-            badge: "tr",
-            zh_title: "AI 翻译 — tr <目标语言> <文本>",
-            en_title: "AI Translate — tr <lang> <text>",
-            zh_sub: "按 Enter / Tab 填入前缀 · 支持选中或剪贴板文本",
-            en_sub: "Press Enter / Tab to fill · Works with selection or clipboard",
-        },
-        HintSpec {
-            id: "qa",
-            fill_prefix: "qa ",
-            badge: "qa",
-            zh_title: "AI 问答 — qa <问题> 或 ? <问题>",
-            en_title: "Ask AI — qa <question> or ? <question>",
-            zh_sub: "按 Enter / Tab 填入前缀 · 支持结合当前选中文本提问",
-            en_sub: "Press Enter / Tab to fill · Includes selected text context",
-        },
-        HintSpec {
-            id: "cb",
-            fill_prefix: "cb ",
-            badge: "cb",
-            zh_title: "剪贴板历史 — cb <关键词>",
-            en_title: "Clipboard History — cb <filter>",
-            zh_sub: "搜索、粘贴或置顶剪贴板文本、图片与文件",
-            en_sub: "Search, paste, or pin clipboard text, images & files",
-        },
-        HintSpec {
-            id: "sn",
-            fill_prefix: "sn ",
-            badge: "sn",
-            zh_title: "短语片段 — sn <关键词>",
-            en_title: "Snippets — sn <filter>",
-            zh_sub: "快速展开常用文本模板与变量",
-            en_sub: "Expand reusable text snippets and templates",
-        },
-        HintSpec {
-            id: "win",
-            fill_prefix: "win ",
-            badge: "win",
-            zh_title: "窗口分屏 — win <方向/比例>",
-            en_title: "Window Management — win <layout>",
-            zh_sub: "左半屏、右半屏、居中、最大化或自动平铺窗口",
-            en_sub: "Left/right half, center, maximize, or auto-tile windows",
-        },
-        HintSpec {
-            id: "img",
-            fill_prefix: "img ",
-            badge: "img",
-            zh_title: "以文搜图 — img <画面描述>",
-            en_title: "Image Search — img <description>",
-            zh_sub: "基于本地 EmbeddingGemma 2 离线检索图片",
-            en_sub: "Offline image search powered by EmbeddingGemma 2",
-        },
-        HintSpec {
-            id: "bm",
-            fill_prefix: "bm ",
-            badge: "bm",
-            zh_title: "浏览器书签 — bm <关键词>",
-            en_title: "Bookmarks — bm <keyword>",
-            zh_sub: "检索 Chrome / Edge 浏览器书签",
-            en_sub: "Search Chrome / Edge browser bookmarks",
-        },
-        HintSpec {
-            id: "g",
-            fill_prefix: "g ",
-            badge: "g",
-            zh_title: "Google 搜索 — g <关键词>",
-            en_title: "Google Search — g <query>",
-            zh_sub: "在默认浏览器打开 Google 搜索",
-            en_sub: "Search Google in default browser",
-        },
-        HintSpec {
-            id: "bd",
-            fill_prefix: "bd ",
-            badge: "bd",
-            zh_title: "百度搜索 — bd <关键词>",
-            en_title: "Baidu Search — bd <query>",
-            zh_sub: "在默认浏览器打开百度搜索",
-            en_sub: "Search Baidu in default browser",
-        },
-        HintSpec {
-            id: "zh",
-            fill_prefix: "zh ",
-            badge: "zh",
-            zh_title: "知乎搜索 — zh <关键词>",
-            en_title: "Zhihu Search — zh <query>",
-            zh_sub: "在默认浏览器打开知乎搜索",
-            en_sub: "Search Zhihu in default browser",
-        },
-        HintSpec {
-            id: "gh",
-            fill_prefix: "gh ",
-            badge: "gh",
-            zh_title: "GitHub 搜索 — gh <关键词>",
-            en_title: "GitHub Search — gh <query>",
-            zh_sub: "在默认浏览器检索 GitHub 仓库与代码",
-            en_sub: "Search GitHub repositories and code",
-        },
-        HintSpec {
-            id: "wiki",
-            fill_prefix: "wiki ",
-            badge: "wiki",
-            zh_title: "维基百科 — wiki <词条>",
-            en_title: "Wikipedia — wiki <query>",
-            zh_sub: "在默认浏览器检索维基百科",
-            en_sub: "Search Wikipedia in default browser",
-        },
-        HintSpec {
-            id: "map",
-            fill_prefix: "map ",
-            badge: "map",
-            zh_title: "地图搜索 — map <地点>",
-            en_title: "Maps Search — map <place>",
-            zh_sub: "在默认浏览器打开 Google 地图搜索",
-            en_sub: "Search Google Maps in default browser",
-        },
-    ];
-
-    let mut rows: Vec<ResultRow> =
-        Vec::with_capacity(SPECS.len() + 5 + settings.folder_aliases.len());
-    for spec in SPECS {
+    let push_spec = |rows: &mut Vec<ResultRow>, header: &mut Option<String>, spec: &HintSpec| {
         rows.push(ResultRow {
             id: format!("hint:{}", spec.id),
             title: if is_zh { spec.zh_title } else { spec.en_title }.to_string(),
@@ -2901,60 +2848,227 @@ pub(crate) fn match_command_discovery_for_locale(
             availability: None,
             category_badge: Some(spec.badge.to_string()),
             icon_data_uri: None,
-            symbol: Some("command".to_string()),
-            snippet: None,
+            symbol: Some(spec.symbol.to_string()),
+            snippet: header.take(),
             pdf_page: None,
             has_preview: false,
             highlight_ranges: Vec::new(),
         });
-        if spec.id == "bm" {
-            for (id, prefix, title_key, sub_key, example) in [
-                (
-                    "filter:size",
-                    "s:",
-                    "discovery.filter_size",
-                    "discovery.filter_size_sub",
-                    "s:>10mb / size:<1mb",
-                ),
-                (
-                    "filter:modified",
-                    "m:",
-                    "discovery.filter_modified",
-                    "discovery.filter_modified_sub",
-                    "m:today / m:7d",
-                ),
-                (
-                    "filter:kind",
-                    "kind:",
-                    "discovery.filter_kind",
-                    "discovery.filter_kind_sub",
-                    "kind:folder / doc / image / code",
-                ),
-                (
-                    "filter:ext",
-                    "ext:",
-                    "discovery.filter_ext",
-                    "discovery.filter_ext_sub",
-                    "ext:pdf / ext:md / ext:xlsx",
-                ),
-            ] {
-                rows.push(ResultRow {
-                    id: format!("hint:{id}"),
-                    title: format!("{} — {example}", crate::i18n::t(locale, title_key)),
-                    subtitle: crate::i18n::t(locale, sub_key).to_string(),
-                    path: Some(prefix.to_string()),
-                    kind: ResultKind::CommandHint,
-                    availability: None,
-                    category_badge: Some(prefix.to_string()),
-                    icon_data_uri: None,
-                    symbol: Some("command".to_string()),
-                    snippet: None,
-                    pdf_page: None,
-                    has_preview: false,
-                    highlight_ranges: Vec::new(),
-                });
-            }
-        }
+    };
+
+    let mut rows: Vec<ResultRow> = Vec::with_capacity(24 + settings.folder_aliases.len());
+
+    // 1. Search & Preview (`palette.cat.search_preview`)
+    let mut h1 = Some(cat_search);
+    for (id, prefix, title_key, sub_key, example) in [
+        (
+            "filter:kind",
+            "kind:",
+            "discovery.filter_kind",
+            "discovery.filter_kind_sub",
+            "kind:folder / doc / image / code",
+        ),
+        (
+            "filter:ext",
+            "ext:",
+            "discovery.filter_ext",
+            "discovery.filter_ext_sub",
+            "ext:pdf / ext:md / ext:xlsx",
+        ),
+        (
+            "filter:modified",
+            "m:",
+            "discovery.filter_modified",
+            "discovery.filter_modified_sub",
+            "m:today / m:7d",
+        ),
+        (
+            "filter:size",
+            "s:",
+            "discovery.filter_size",
+            "discovery.filter_size_sub",
+            "s:>10mb / size:<1mb",
+        ),
+    ] {
+        rows.push(ResultRow {
+            id: format!("hint:{id}"),
+            title: format!("{} — {example}", crate::i18n::t(locale, title_key)),
+            subtitle: crate::i18n::t(locale, sub_key).to_string(),
+            path: Some(prefix.to_string()),
+            kind: ResultKind::CommandHint,
+            availability: None,
+            category_badge: Some(prefix.to_string()),
+            icon_data_uri: None,
+            symbol: Some("command".to_string()),
+            snippet: h1.take(),
+            pdf_page: None,
+            has_preview: false,
+            highlight_ranges: Vec::new(),
+        });
+    }
+    for (alias, folder_path) in &settings.folder_aliases {
+        rows.push(ResultRow {
+            id: format!("hint:alias:{alias}"),
+            title: if is_zh {
+                format!("文件夹别名 — @{alias} <文件名>")
+            } else {
+                format!("Folder Alias — @{alias} <file>")
+            },
+            subtitle: folder_path.to_string_lossy().into_owned(),
+            path: Some(format!("@{alias} ")),
+            kind: ResultKind::CommandHint,
+            availability: None,
+            category_badge: Some(format!("@{alias}")),
+            icon_data_uri: None,
+            symbol: Some("folder".to_string()),
+            snippet: h1.take(),
+            pdf_page: None,
+            has_preview: false,
+            highlight_ranges: Vec::new(),
+        });
+    }
+    rows.push(ResultRow {
+        id: "hint:shortcuts".to_string(),
+        title: crate::i18n::t(locale, "discovery.shortcuts_title").to_string(),
+        subtitle: crate::i18n::t(locale, "discovery.shortcuts_win_legend").to_string(),
+        path: None,
+        kind: ResultKind::CommandHint,
+        availability: None,
+        category_badge: Some(crate::i18n::t(locale, "discovery.shortcuts_badge").to_string()),
+        icon_data_uri: None,
+        symbol: Some("command".to_string()),
+        snippet: h1.take(),
+        pdf_page: None,
+        has_preview: false,
+        highlight_ranges: Vec::new(),
+    });
+
+    // 2. Window Tiling (`palette.cat.window_tiling`)
+    let mut h2 = Some(cat_window);
+    for spec in &[
+        HintSpec {
+            id: "win",
+            fill_prefix: "win ",
+            badge: "win",
+            symbol: "window",
+            zh_title: "窗口分屏 — win <方向/比例>",
+            en_title: "Window Tiling — win <layout/ratio>",
+            zh_sub: "例：win left → 左半屏 · win max → 最大化 · win restore → 恢复原尺寸",
+            en_sub: "e.g. win left → Left Half · win max → Maximize · win restore → Undo",
+        },
+        HintSpec {
+            id: "win-21",
+            fill_prefix: "win 21",
+            badge: "win 21",
+            symbol: "window",
+            zh_title: "比例分屏 — win 21 → 2:1 分屏",
+            en_title: "Weighted Split — win 21 → 2:1 Split",
+            zh_sub: "按 Enter 填入 win 21（支持 70:30 / 1:2:1 等任意多栏比例）",
+            en_sub: "Press Enter to prefill win 21 (also supports 70:30, 1:2:1, etc.)",
+        },
+        HintSpec {
+            id: "win-swap",
+            fill_prefix: "win swap",
+            badge: "win swap",
+            symbol: "window",
+            zh_title: "互换与轮换 — win swap → 互换双窗",
+            en_title: "Swap & Rotate — win swap → Swap Two Windows",
+            zh_sub: "例：win swap → 互换双窗 · win rotate → 顺时针轮换 2–4 窗",
+            en_sub: "e.g. win swap → Swap top 2 panes · win rotate → Cycle 2–4 panes",
+        },
+    ] {
+        push_spec(&mut rows, &mut h2, spec);
+    }
+
+    // 3. Clipboard & Snippets (`palette.cat.clipboard_snippets`)
+    let mut h3 = Some(cat_clipboard);
+    for spec in &[
+        HintSpec {
+            id: "cb",
+            fill_prefix: "cb ",
+            badge: "cb",
+            symbol: "clipboard",
+            zh_title: "剪贴板历史 — cb <关键词>",
+            en_title: "Clipboard History — cb <filter>",
+            zh_sub: "例：cb 图片 → 离线截图 OCR 识字、粘贴或置顶文本与文件",
+            en_sub: "e.g. cb image → Offline screenshot OCR, paste, or pin clips & files",
+        },
+        HintSpec {
+            id: "sn",
+            fill_prefix: "sn ",
+            badge: "sn",
+            symbol: "snippet",
+            zh_title: "短语片段 — sn <关键词>",
+            en_title: "Snippets — sn <filter>",
+            zh_sub: "例：sn 日报 → 快速展开常用文本模板与 {{date}} 动态变量",
+            en_sub: "e.g. sn standup → Expand reusable templates & {{date}} variables",
+        },
+    ] {
+        push_spec(&mut rows, &mut h3, spec);
+    }
+
+    // 4. Local AI & Web (`palette.cat.local_ai`)
+    let mut h4 = Some(cat_ai);
+    for spec in &[
+        HintSpec {
+            id: "qa",
+            fill_prefix: "qa ",
+            badge: "qa",
+            symbol: "quick_answer",
+            zh_title: "AI 问答 — qa <问题> 或 ? <问题>",
+            en_title: "Ask AI — qa <question> or ? <question>",
+            zh_sub: "例：qa 总结重点 → 本地文档引用问答或结合当前选中文本提问",
+            en_sub: "e.g. qa summarize → Cited local doc Q&A or ask with selected text",
+        },
+        HintSpec {
+            id: "img",
+            fill_prefix: "img ",
+            badge: "img",
+            symbol: "image",
+            zh_title: "以文搜图 — img <画面描述>",
+            en_title: "Image Search — img <description>",
+            zh_sub: "例：img 鹿 → 基于本地 EmbeddingGemma 2 离线搜图",
+            en_sub: "e.g. img deer → Offline image search powered by EmbeddingGemma 2",
+        },
+        HintSpec {
+            id: "tr",
+            fill_prefix: "tr ",
+            badge: "tr",
+            symbol: "translation",
+            zh_title: "AI 翻译 — tr <目标语言> <文本>",
+            en_title: "AI Translate — tr <lang> <text>",
+            zh_sub: "例：tr en 你好 → 流式翻译输入、当前选中或剪贴板文本",
+            en_sub: "e.g. tr zh hello → Stream-translate typed, selected, or copied text",
+        },
+    ] {
+        push_spec(&mut rows, &mut h4, spec);
+    }
+
+    // 5. Browser Tabs, Scripts & Quicklinks (`palette.cat.tabs_scripts`)
+    let mut h5 = Some(cat_tabs);
+    for spec in &[
+        HintSpec {
+            id: "tab",
+            fill_prefix: "tab ",
+            badge: "tab",
+            symbol: "browser_tab",
+            zh_title: "浏览器标签页 — tab <关键词>",
+            en_title: "Browser Tabs — tab <query>",
+            zh_sub: "例：tab github → 切换浏览器标签页（零扩展 · 自动跳过无痕窗口）",
+            en_sub: "e.g. tab github → Switch open browser tabs (zero extension · skips private)",
+        },
+        HintSpec {
+            id: "bm",
+            fill_prefix: "bm ",
+            badge: "bm",
+            symbol: "bookmark",
+            zh_title: "浏览器书签 — bm <关键词>",
+            en_title: "Bookmarks — bm <keyword>",
+            zh_sub: "例：bm rust → 检索 Chrome / Edge / Brave / Firefox 本地书签",
+            en_sub: "e.g. bm rust → Search Chrome / Edge / Brave / Firefox bookmarks",
+        },
+    ] {
+        push_spec(&mut rows, &mut h5, spec);
     }
 
     for link in &settings.custom_quicklinks {
@@ -2977,50 +3091,77 @@ pub(crate) fn match_command_discovery_for_locale(
             category_badge: Some(link.keyword.clone()),
             icon_data_uri: None,
             symbol: Some("globe".to_string()),
-            snippet: None,
+            snippet: h5.take(),
             pdf_page: None,
             has_preview: false,
             highlight_ranges: Vec::new(),
         });
     }
 
-    for (alias, folder_path) in &settings.folder_aliases {
-        rows.push(ResultRow {
-            id: format!("hint:alias:{alias}"),
-            title: if is_zh {
-                format!("文件夹别名 — @{alias} <文件名>")
-            } else {
-                format!("Folder Alias — @{alias} <file>")
-            },
-            subtitle: folder_path.to_string_lossy().into_owned(),
-            path: Some(format!("@{alias} ")),
-            kind: ResultKind::CommandHint,
-            availability: None,
-            category_badge: Some(format!("@{alias}")),
-            icon_data_uri: None,
-            symbol: Some("folder".to_string()),
-            snippet: None,
-            pdf_page: None,
-            has_preview: false,
-            highlight_ranges: Vec::new(),
-        });
+    for spec in &[
+        HintSpec {
+            id: "g",
+            fill_prefix: "g ",
+            badge: "g",
+            symbol: "globe",
+            zh_title: "Google 搜索 — g <关键词>",
+            en_title: "Google Search — g <query>",
+            zh_sub: "例：g rust async → 在默认浏览器打开 Google 搜索",
+            en_sub: "e.g. g rust async → Search Google in default browser",
+        },
+        HintSpec {
+            id: "gh",
+            fill_prefix: "gh ",
+            badge: "gh",
+            symbol: "globe",
+            zh_title: "GitHub 搜索 — gh <关键词>",
+            en_title: "GitHub Search — gh <query>",
+            zh_sub: "例：gh lumen → 在默认浏览器检索 GitHub 仓库与代码",
+            en_sub: "e.g. gh lumen → Search GitHub repositories and code",
+        },
+        HintSpec {
+            id: "bd",
+            fill_prefix: "bd ",
+            badge: "bd",
+            symbol: "globe",
+            zh_title: "百度搜索 — bd <关键词>",
+            en_title: "Baidu Search — bd <query>",
+            zh_sub: "在默认浏览器打开百度搜索",
+            en_sub: "Search Baidu in default browser",
+        },
+        HintSpec {
+            id: "zh",
+            fill_prefix: "zh ",
+            badge: "zh",
+            symbol: "globe",
+            zh_title: "知乎搜索 — zh <关键词>",
+            en_title: "Zhihu Search — zh <query>",
+            zh_sub: "在默认浏览器打开知乎搜索",
+            en_sub: "Search Zhihu in default browser",
+        },
+        HintSpec {
+            id: "wiki",
+            fill_prefix: "wiki ",
+            badge: "wiki",
+            symbol: "globe",
+            zh_title: "维基百科 — wiki <词条>",
+            en_title: "Wikipedia — wiki <query>",
+            zh_sub: "在默认浏览器检索维基百科",
+            en_sub: "Search Wikipedia in default browser",
+        },
+        HintSpec {
+            id: "map",
+            fill_prefix: "map ",
+            badge: "map",
+            symbol: "globe",
+            zh_title: "地图搜索 — map <地点>",
+            en_title: "Maps Search — map <place>",
+            zh_sub: "在默认浏览器打开 Google 地图搜索",
+            en_sub: "Search Google Maps in default browser",
+        },
+    ] {
+        push_spec(&mut rows, &mut h5, spec);
     }
-
-    rows.push(ResultRow {
-        id: "hint:shortcuts".to_string(),
-        title: crate::i18n::t(locale, "discovery.shortcuts_title").to_string(),
-        subtitle: crate::i18n::t(locale, "discovery.shortcuts_win_legend").to_string(),
-        path: None,
-        kind: ResultKind::CommandHint,
-        availability: None,
-        category_badge: Some(crate::i18n::t(locale, "discovery.shortcuts_badge").to_string()),
-        icon_data_uri: None,
-        symbol: Some("command".to_string()),
-        snippet: None,
-        pdf_page: None,
-        has_preview: false,
-        highlight_ranges: Vec::new(),
-    });
 
     Some(rows)
 }
@@ -3374,6 +3515,241 @@ fn bookmark_to_row(b: IndexedBookmark, terms: &[String], is_zh: bool) -> ResultR
     }
 }
 
+/// O(1) check whether `query` enters dedicated `tab` / `tabs` / `标签页` browser-tab mode.
+pub(crate) fn is_raw_tab_command(query: &str, has_scope: bool, mode: Option<&str>) -> bool {
+    if mode == Some("clipboard") || has_scope {
+        return false;
+    }
+    let raw = query.trim();
+    !raw.starts_with('@') && split_command_prefix(raw, &["tab", "tabs", "标签页"]).is_some()
+}
+
+pub(crate) fn browser_tab_to_row(
+    ranked: RankedPlatformTab,
+    terms: &[String],
+    is_zh: bool,
+) -> ResultRow {
+    let pt = ranked.entry;
+    let id = pt.row_id();
+    let title = pt.tab.title;
+    let url_clean = pt.tab.url.trim().to_string();
+    let subtitle = if url_clean.is_empty() {
+        pt.tab.browser
+    } else {
+        format!("{} · {}", pt.tab.browser, url_clean)
+    };
+    let badge = if pt.tab.active {
+        if is_zh {
+            "当前标签页"
+        } else {
+            "Active Tab"
+        }
+    } else if is_zh {
+        "标签页"
+    } else {
+        "Tab"
+    };
+    let highlight_ranges = compute_highlight_ranges(&title, terms);
+    ResultRow {
+        id,
+        title,
+        subtitle,
+        path: (!url_clean.is_empty()).then_some(url_clean),
+        kind: ResultKind::BrowserTab,
+        availability: None,
+        category_badge: Some(badge.to_string()),
+        icon_data_uri: None,
+        symbol: Some("browser_tab".to_string()),
+        snippet: None,
+        pdf_page: None,
+        has_preview: false,
+        highlight_ranges,
+    }
+}
+
+pub(crate) fn browser_tab_empty_row(locale: &str, is_zh: bool) -> ResultRow {
+    ResultRow {
+        id: "tab:empty".to_string(),
+        title: crate::i18n::t(locale, "tab.empty").to_string(),
+        subtitle: if is_zh {
+            "支持 Chrome / Edge / Brave / Vivaldi / Arc / Firefox（自动跳过无痕窗口）".to_string()
+        } else {
+            "Supports Chrome, Edge, Brave, Vivaldi, Arc & Firefox (private windows excluded)"
+                .to_string()
+        },
+        path: None,
+        kind: ResultKind::BrowserTab,
+        availability: None,
+        category_badge: Some(if is_zh { "标签页" } else { "Tab" }.to_string()),
+        icon_data_uri: None,
+        symbol: Some("browser_tab".to_string()),
+        snippet: None,
+        pdf_page: None,
+        has_preview: false,
+        highlight_ranges: Vec::new(),
+    }
+}
+
+fn browser_tab_loading_row(is_zh: bool) -> ResultRow {
+    ResultRow {
+        id: "tab:loading".to_string(),
+        title: if is_zh {
+            "正在读取已打开的浏览器标签页…".to_string()
+        } else {
+            "Reading open browser tabs…".to_string()
+        },
+        subtitle: if is_zh {
+            "零浏览器扩展 · 原生 UI Automation 后台扫描中".to_string()
+        } else {
+            "Zero-extension native UI Automation scan in progress".to_string()
+        },
+        path: None,
+        kind: ResultKind::BrowserTab,
+        availability: None,
+        category_badge: Some(if is_zh { "标签页" } else { "Tab" }.to_string()),
+        icon_data_uri: None,
+        symbol: Some("browser_tab".to_string()),
+        snippet: None,
+        pdf_page: None,
+        has_preview: false,
+        highlight_ranges: Vec::new(),
+    }
+}
+
+fn match_browser_tab_command(
+    raw: &str,
+    tab_cache: Option<&BrowserTabCache>,
+    fast_lane_only: bool,
+    now_ms: u64,
+    locale: &str,
+    is_zh: bool,
+) -> Option<Vec<ResultRow>> {
+    let rest = split_command_prefix(raw, &["tab", "tabs", "标签页"])?;
+    let terms: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
+    if let Some(cache) = tab_cache
+        && let Some(ranked) = cache.try_search_cached(rest, MAX_RESULTS, false, now_ms)
+    {
+        if ranked.is_empty() {
+            return Some(vec![browser_tab_empty_row(locale, is_zh)]);
+        }
+        return Some(
+            ranked
+                .into_iter()
+                .map(|r| browser_tab_to_row(r, &terms, is_zh))
+                .collect(),
+        );
+    }
+    if fast_lane_only {
+        Some(vec![browser_tab_loading_row(is_zh)])
+    } else {
+        Some(vec![browser_tab_empty_row(locale, is_zh)])
+    }
+}
+
+fn blend_browser_tab_matches(
+    raw: &str,
+    tab_cache: &BrowserTabCache,
+    now_ms: u64,
+    is_zh: bool,
+) -> Vec<(ResultRow, i32)> {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() < 2 {
+        return Vec::new();
+    }
+    let Some(ranked) = tab_cache.try_search_cached(
+        trimmed,
+        lumen_domain::browser_tabs::MAIN_SEARCH_MAX_TAB_HITS,
+        true,
+        now_ms,
+    ) else {
+        return Vec::new();
+    };
+    if ranked.is_empty() {
+        return Vec::new();
+    }
+    let terms: Vec<String> = trimmed.split_whitespace().map(str::to_string).collect();
+    ranked
+        .into_iter()
+        .map(|item| {
+            // Calibrated strictly below strong local file/app hits (79+) and above weak path filler (62).
+            let blend_score = if item.score >= 90 { 66 } else { 64 };
+            (browser_tab_to_row(item, &terms, is_zh), blend_score)
+        })
+        .collect()
+}
+
+/// Merges up to 2 asynchronously refreshed browser tab hits into `merged_rows` without ever
+/// displacing strong local file/app hits (`score >= 79`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn merge_blended_tabs_into_rows(
+    ranked_tabs: Vec<RankedPlatformTab>,
+    merged_rows: &mut Vec<ResultRow>,
+    weak_path_keys: &mut HashSet<String>,
+    highlight_terms: &[String],
+    is_zh: bool,
+    limit: usize,
+) -> bool {
+    if ranked_tabs.is_empty() || limit == 0 {
+        return false;
+    }
+    let existing_ids: HashSet<String> = merged_rows.iter().map(|r| r.id.clone()).collect();
+    let new_rows: Vec<ResultRow> = ranked_tabs
+        .into_iter()
+        .take(lumen_domain::browser_tabs::MAIN_SEARCH_MAX_TAB_HITS)
+        .filter(|r| !existing_ids.contains(&r.entry.row_id()))
+        .map(|r| browser_tab_to_row(r, highlight_terms, is_zh))
+        .collect();
+    if new_rows.is_empty() {
+        return false;
+    }
+
+    if merged_rows.iter().any(is_web_fallback_row) {
+        merged_rows.retain(|r| !is_web_fallback_row(r));
+    }
+    let trailing_nl = merged_rows
+        .iter()
+        .position(|r| r.id == "ai:nl-suggest")
+        .map(|idx| merged_rows.remove(idx));
+    let effective_cap = limit.saturating_sub(usize::from(trailing_nl.is_some()));
+
+    let is_weak_row = |row: &ResultRow, weak_keys: &HashSet<String>| -> bool {
+        row.kind == ResultKind::File
+            && row
+                .path
+                .as_deref()
+                .map(normalize_cmp_path)
+                .is_some_and(|k| weak_keys.contains(&k))
+    };
+
+    let mut changed = false;
+    for row in new_rows {
+        if merged_rows.len() >= effective_cap {
+            if let Some(evict_idx) = merged_rows
+                .iter()
+                .rposition(|r| is_weak_row(r, weak_path_keys))
+            {
+                let evicted = merged_rows.remove(evict_idx);
+                if let Some(p) = evicted.path.as_deref() {
+                    weak_path_keys.remove(&normalize_cmp_path(p));
+                }
+            } else {
+                break;
+            }
+        }
+        let insert_idx = merged_rows
+            .iter()
+            .position(|r| is_weak_row(r, weak_path_keys))
+            .unwrap_or(merged_rows.len());
+        merged_rows.insert(insert_idx, row);
+        changed = true;
+    }
+
+    if let Some(nl) = trailing_nl {
+        merged_rows.push(nl);
+    }
+    changed
+}
+
 fn blend_script_matches(raw: &str, scripts: &ScriptCatalog, is_zh: bool) -> Vec<(ResultRow, i32)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -3460,6 +3836,9 @@ pub fn has_query_filter_hints(raw: &str) -> bool {
                 | "win"
                 | "img"
                 | "bm"
+                | "tab"
+                | "tabs"
+                | "标签页"
                 | "g"
                 | "bd"
                 | "zh"
@@ -5005,6 +5384,7 @@ mod tests {
             captured_at: 100,
             image_data_uri: Some("data:image/png;base64,iVBOR==".to_string()),
             paths: Vec::new(),
+            expires_at_ms: None,
         };
         let img_row_zh = clipboard_item_to_row(img_view.clone(), &[], true);
         assert_eq!(img_row_zh.category_badge.as_deref(), Some("图片"));
@@ -5027,6 +5407,7 @@ mod tests {
             captured_at: 101,
             image_data_uri: None,
             paths: vec![r"C:\Docs\a.txt".to_string(), r"C:\Docs\b.pdf".to_string()],
+            expires_at_ms: None,
         };
         let files_row_zh = clipboard_item_to_row(files_view.clone(), &[], true);
         assert_eq!(files_row_zh.category_badge.as_deref(), Some("文件"));
@@ -6247,5 +6628,235 @@ mod tests {
             !has_more_image_results(240, 240),
             "terminal 240 tier must report has_more_images = false"
         );
+    }
+
+    #[test]
+    fn command_palette_five_categories_live_examples_and_browser_tab_prefix_and_blending() {
+        use crate::browser_tabs::{BrowserTabCache, PlatformBrowserTab};
+        use lumen_domain::browser_tabs::BrowserTab;
+
+        let (root, docs, engine) = setup_engine_fixture("rc2-palette-tabs");
+        fs::write(docs.join("github_notes.md"), "github release checklist").unwrap();
+        engine.index_directory(&root, false).unwrap();
+
+        let apps = sample_apps();
+        let file_icons = FileIconCache::new();
+        let mut settings = WinSettings::default();
+        let rates = CurrencyRateSnapshot::fallback();
+        let snippets = SnippetLibrary::load(root.join("Snippets").join("snippets.json")).unwrap();
+        let clipboard = ClipboardHistoryStore::load(root.join("clipboard.json"), 50).unwrap();
+        let bookmarks = BookmarkLibrary::new(false);
+        let scripts = ScriptCatalog::default();
+
+        // 1. `?` groups CommandHint rows into 5 localized categories with live examples & prefill paths.
+        let zh_services = SearchServices {
+            engine: &engine,
+            apps: &apps,
+            file_icons: &file_icons,
+            settings: &settings,
+            currency_rates: &rates,
+            snippets: &snippets,
+            clipboard: &clipboard,
+            bookmarks: &bookmarks,
+            scripts: &scripts,
+            captured_context: None,
+            resolved_locale: Some("zh-CN"),
+        };
+        let palette_rows = evaluate_search_with_services(
+            &QueryState {
+                query: "?".to_string(),
+                ..Default::default()
+            },
+            &zh_services,
+        );
+        assert!(
+            palette_rows
+                .iter()
+                .all(|r| r.kind == ResultKind::CommandHint)
+        );
+        let headers: Vec<&str> = palette_rows
+            .iter()
+            .filter_map(|r| r.command_section_header())
+            .collect();
+        assert_eq!(
+            headers,
+            vec![
+                "搜索与预览",
+                "窗口平铺（win）",
+                "剪贴板与文本片段",
+                "本地 AI 与联网（ai / qa / img / tr）",
+                "浏览器标签页、脚本与快捷链接",
+            ]
+        );
+        for required_prefill in ["win 21", "win swap", "tab ", "img "] {
+            assert!(
+                palette_rows
+                    .iter()
+                    .any(|r| r.path.as_deref() == Some(required_prefill)),
+                "`?` palette missing prefill `{required_prefill}`: {palette_rows:?}"
+            );
+        }
+
+        // 2. `tab` / `标签页` dedicated prefix + private-filtered `BrowserTabCache`.
+        let make_ptab = |hwnd: isize,
+                         browser: &str,
+                         win: u32,
+                         idx: u32,
+                         title: &str,
+                         url: &str,
+                         active: bool| PlatformBrowserTab {
+            tab: BrowserTab {
+                browser: browser.to_string(),
+                window_index: win,
+                tab_index: idx,
+                title: title.to_string(),
+                url: url.to_string(),
+                active,
+            },
+            hwnd,
+        };
+        let tab_cache = BrowserTabCache::new();
+        let now_ms = 1_000;
+        tab_cache.store_snapshot(
+            vec![
+                make_ptab(
+                    10,
+                    "Microsoft Edge",
+                    1,
+                    0,
+                    "Lumen PR #167 · GitHub",
+                    "https://github.com/unicorn/lumen/pull/167",
+                    true,
+                ),
+                make_ptab(
+                    11,
+                    "Google Chrome",
+                    2,
+                    0,
+                    "GitHub Actions Run",
+                    "https://github.com/unicorn/lumen/actions",
+                    false,
+                ),
+                make_ptab(
+                    12,
+                    "Firefox",
+                    3,
+                    0,
+                    "GitHub Security Advisory",
+                    "https://github.com/advisories",
+                    false,
+                ),
+                // Incognito window title must be strictly filtered out by BrowserTabCache::store_snapshot!
+                make_ptab(
+                    13,
+                    "Google Chrome",
+                    4,
+                    0,
+                    "GitHub Secret - Incognito",
+                    "https://github.com/secret",
+                    false,
+                ),
+            ],
+            now_ms,
+        );
+        let all_cached = tab_cache
+            .try_search_cached("", 10, false, now_ms)
+            .expect("fresh snapshot");
+        assert_eq!(all_cached.len(), 3);
+
+        let tab_rows = match_browser_tab_command(
+            "tab github",
+            Some(&tab_cache),
+            false,
+            now_ms,
+            "zh-Hans",
+            true,
+        )
+        .expect("tab query");
+        assert_eq!(tab_rows.len(), 3);
+        assert!(tab_rows.iter().all(|r| r.kind == ResultKind::BrowserTab));
+        assert_eq!(tab_rows[0].title, "Lumen PR #167 · GitHub");
+
+        let empty_tab_rows = match_browser_tab_command(
+            "标签页 nonexistent_xyz",
+            Some(&tab_cache),
+            false,
+            now_ms,
+            "zh-Hans",
+            true,
+        )
+        .expect("empty tab query");
+        assert_eq!(empty_tab_rows.len(), 1);
+        assert_eq!(empty_tab_rows[0].id, "tab:empty");
+
+        // 3. Main-search low-weight blending caps at 2 hits, stays below local files, and respects toggle.
+        let base_rows = evaluate_search_with_services(
+            &QueryState {
+                query: "github".to_string(),
+                ..Default::default()
+            },
+            &zh_services,
+        );
+        assert!(
+            base_rows
+                .iter()
+                .any(|r| r.kind == ResultKind::File && r.title == "github_notes.md")
+        );
+
+        let blended_scored = blend_browser_tab_matches("github", &tab_cache, now_ms, true);
+        assert_eq!(
+            blended_scored.len(),
+            2,
+            "blended browser tabs must cap at 2 hits"
+        );
+        assert!(
+            blended_scored.iter().all(|(_, s)| *s <= 66),
+            "blended tab score must stay strictly below strong local file/app hits"
+        );
+
+        let ranked_for_merge = tab_cache
+            .try_search_cached(
+                "github",
+                lumen_domain::browser_tabs::MAIN_SEARCH_MAX_TAB_HITS,
+                true,
+                now_ms,
+            )
+            .unwrap();
+        let mut merged = base_rows.clone();
+        let mut weak_keys = HashSet::new();
+        assert!(merge_blended_tabs_into_rows(
+            ranked_for_merge,
+            &mut merged,
+            &mut weak_keys,
+            &["github".to_string()],
+            true,
+            MAX_RESULTS,
+        ));
+        let first_file_pos = merged
+            .iter()
+            .position(|r| r.kind == ResultKind::File && r.title == "github_notes.md")
+            .expect("local file present");
+        let first_tab_pos = merged
+            .iter()
+            .position(|r| r.kind == ResultKind::BrowserTab)
+            .expect("blended tab present");
+        assert!(
+            first_file_pos < first_tab_pos,
+            "blended browser tabs must never drown out matching local files: {merged:?}"
+        );
+
+        settings.browser_tabs_blend_enabled = false;
+        let plan_off = plan_lane2_query(
+            &QueryState {
+                query: "github".to_string(),
+                ..Default::default()
+            },
+            &settings,
+            None,
+        )
+        .expect("lane2 plan");
+        assert!(!plan_off.allow_tab_blend);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

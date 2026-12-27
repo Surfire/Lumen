@@ -206,7 +206,7 @@ struct ReminderHit: Identifiable, Equatable, Hashable, Sendable {
 
 enum LauncherResult: Identifiable, Equatable {
     case file(SearchHit), action(LaunchAction), shortcut(SavedShortcut), calculation(CalculationResult)
-    case dictionary(DictionaryQuickResult), bookmark(BookmarkHit), contact(ContactHit)
+    case dictionary(DictionaryQuickResult), bookmark(BookmarkHit), browserTab(BrowserTabItem), contact(ContactHit)
     case calendarEvent(CalendarEventHit), reminder(ReminderHit)
     case snippet(SavedSnippet), finderFolder(OpenFinderFolder)
     case askAI(prompt: String)
@@ -220,6 +220,7 @@ enum LauncherResult: Identifiable, Equatable {
         case .calculation: return "calculation"
         case .dictionary(let d): return "dict:\(d.word.lowercased())"
         case .bookmark(let b): return "bm:\(b.id)"
+        case .browserTab(let t): return "tab:\(t.id)"
         case .contact(let c): return "contact:\(c.id)"
         case .calendarEvent(let e): return "event:\(e.id)"
         case .reminder(let r): return "rem:\(r.id)"
@@ -287,6 +288,9 @@ enum LaunchCatalog {
             (.bottomTwoThirds, "Bottom Two Thirds", "下三分之二", "rectangle.bottomhalf.inset.filled", ["two thirds bottom", "bottom 2/3", "下2/3", "下三分二"]),
             (.maximize, "Maximize", "最大化", "arrow.up.left.and.arrow.down.right", ["max", "maximize window"]),
             (.center, "Center", "居中", "rectangle.center.inset.filled", ["centre", "center window", "窗口居中"]),
+            (.swap, "Swap Two Windows", "互换两个窗口", "arrow.left.arrow.right", ["swap", "flip", "switch", "swap windows", "互换", "互换双窗", "交换窗口"]),
+            (.rotate, "Rotate Windows Clockwise", "顺时针轮换窗口", "arrow.clockwise", ["rotate", "cycle", "rot", "rotate windows", "顺时针轮换", "轮换", "轮换窗口"]),
+            (.rotateCcw, "Rotate Windows Counter-Clockwise", "逆时针轮换窗口", "arrow.counterclockwise", ["rotate-ccw", "rotate ccw", "ccw", "rotate-left", "cycle-prev", "逆时针轮换"]),
             (.almostMaximize, "Almost Maximize", "接近最大化", "arrow.up.left.and.arrow.down.right", ["almost max"]),
             (.reasonableSize, "Reasonable Size", "合适大小", "macwindow", ["reasonable", "resize window"]),
             (.nextDisplay, "Next Display", "移至下一屏幕", "arrow.right.to.line", ["next screen", "下一屏"]),
@@ -315,8 +319,8 @@ enum LaunchCatalog {
             return matches(term, actions: all, includeDictionary: false).map(\.action)
         }
         let portrait: [WindowCommand] = [.autoTile, .topHalf, .bottomHalf, .topThird, .middleThird, .bottomThird,
-                                         .topTwoThirds, .bottomTwoThirds, .maximize, .center, .leftHalf, .rightHalf]
-        let landscape: [WindowCommand] = [.autoTile, .leftHalf, .rightHalf, .topHalf, .bottomHalf, .maximize, .center]
+                                         .topTwoThirds, .bottomTwoThirds, .maximize, .center, .swap, .rotate, .rotateCcw, .leftHalf, .rightHalf]
+        let landscape: [WindowCommand] = [.autoTile, .leftHalf, .rightHalf, .topHalf, .bottomHalf, .maximize, .center, .swap, .rotate, .rotateCcw]
         let order = (isPortrait ? portrait : landscape).map { "window:" + $0.rawValue }
         func rank(_ action: LaunchAction) -> Int { order.firstIndex(of: action.id) ?? order.count }
         return all.enumerated().sorted { (rank($0.element), $0.offset) < (rank($1.element), $1.offset) }.map(\.element)

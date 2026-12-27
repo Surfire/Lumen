@@ -109,6 +109,12 @@ pub enum UiToHost {
         #[serde(default)]
         shortcut: Option<String>,
     },
+    #[serde(rename = "set_tiling_hotkey")]
+    SetTilingHotKey {
+        action: String,
+        #[serde(default)]
+        shortcut: Option<String>,
+    },
     #[serde(rename = "set_hotkey_recording")]
     SetHotKeyRecording {
         active: bool,
@@ -194,6 +200,9 @@ pub enum UiToHost {
     SetClipboardIgnoredApps {
         apps: Vec<String>,
     },
+    SetClipboardSensitiveTtl {
+        ttl_secs: u64,
+    },
     ResolveClipboardMigration {
         keep_enabled: bool,
         #[serde(default)]
@@ -239,6 +248,9 @@ pub enum UiToHost {
         enabled: bool,
     },
     SetBookmarksEnabled {
+        enabled: bool,
+    },
+    SetBrowserTabsBlendEnabled {
         enabled: bool,
     },
     SetCurrencyAutoRefresh {
@@ -431,6 +443,8 @@ pub enum UiToHost {
         expected_id: Option<String>,
         #[serde(default)]
         results_gen: Option<u64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        paths: Vec<String>,
     },
     SaveCustomQuicklink {
         #[serde(default)]
@@ -523,6 +537,7 @@ pub enum UiToHost {
         #[serde(default)]
         ai_preset: Option<String>,
     },
+    OpenQuickTour,
     LoadMoreImages {
         #[serde(default)]
         query: Option<String>,
@@ -731,6 +746,8 @@ pub enum HostToUi {
     },
     /// Asks the launcher WebView2 UI to focus the search input if no modal/secondary input is open.
     FocusSearchInput,
+    /// Opens the 3-card 30-Second Quick Tour overlay inside the main launcher panel (`#169`).
+    ShowQuickTour,
 }
 
 /// Indexed file suggestion returned for `@` mentions in the Windows agent composer.
@@ -782,6 +799,7 @@ pub enum ResultKind {
     Snippet,
     ClipboardItem,
     Bookmark,
+    BrowserTab,
     WindowAction,
     Script,
     Dictionary,
@@ -1055,6 +1073,8 @@ pub struct ClipboardItemView {
     pub image_data_uri: Option<String>,
     #[serde(default)]
     pub paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
 }
 
 /// Removable or network volume exposed in index settings.
@@ -1357,6 +1377,8 @@ pub struct SettingsSnapshot {
     pub hotkey_status: Option<HotKeyStatusView>,
     #[serde(default)]
     pub clipboard_hotkey_status: Option<HotKeyStatusView>,
+    #[serde(default)]
+    pub tiling_hotkey_statuses: BTreeMap<String, HotKeyStatusView>,
     pub hotkey_modifiers: u32,
     pub hotkey_vk: u32,
     #[serde(default)]
@@ -1375,11 +1397,15 @@ pub struct SettingsSnapshot {
     #[serde(default = "default_true_flag")]
     pub clipboard_feedback_hud: bool,
     pub clipboard_limit: usize,
+    #[serde(default = "default_clipboard_sensitive_ttl_secs")]
+    pub clipboard_sensitive_ttl_secs: u64,
     #[serde(default)]
     pub clipboard_ignored_apps: Vec<String>,
     pub clipboard_items: Vec<ClipboardItemView>,
     pub selection_enabled: bool,
     pub bookmarks_enabled: bool,
+    #[serde(default = "default_true_flag")]
+    pub browser_tabs_blend_enabled: bool,
     pub currency_auto_refresh: bool,
     pub currency_updated_at: Option<u64>,
     #[serde(default = "default_true_flag")]
@@ -1465,6 +1491,7 @@ impl Default for SettingsSnapshot {
             default_file_action: DefaultFileAction::default(),
             hotkey_status: None,
             clipboard_hotkey_status: None,
+            tiling_hotkey_statuses: BTreeMap::new(),
             hotkey_modifiers: 0,
             hotkey_vk: 0,
             hotkey_double_tap: None,
@@ -1477,10 +1504,12 @@ impl Default for SettingsSnapshot {
             clipboard_feedback_sound: true,
             clipboard_feedback_hud: true,
             clipboard_limit: 0,
+            clipboard_sensitive_ttl_secs: default_clipboard_sensitive_ttl_secs(),
             clipboard_ignored_apps: Vec::new(),
             clipboard_items: Vec::new(),
             selection_enabled: false,
             bookmarks_enabled: false,
+            browser_tabs_blend_enabled: true,
             currency_auto_refresh: false,
             currency_updated_at: None,
             explorer_quicklook_enabled: true,
@@ -1561,6 +1590,21 @@ pub struct ContextActionItem {
     pub destructive: bool,
 }
 
+fn default_clipboard_sensitive_ttl_secs() -> u64 {
+    lumen_domain::clipboard_policy::DEFAULT_SENSITIVE_TTL_SECS
+}
+
+impl ResultRow {
+    /// Returns the optional category header attached to the first row of a `?` command palette group.
+    pub fn command_section_header(&self) -> Option<&str> {
+        if self.kind == ResultKind::CommandHint {
+            self.snippet.as_deref().filter(|s| !s.is_empty())
+        } else {
+            None
+        }
+    }
+}
+
 /// Fixed DPI-independent pixel geometry constants matching Lumen's launcher layout.
 pub struct PanelGeometry;
 
@@ -1572,6 +1616,7 @@ impl PanelGeometry {
     pub const MAX_VISIBLE_ROWS: usize = 8;
     pub const ROW_HEIGHT: i32 = 44;
     pub const PREVIEW_ROW_HEIGHT: i32 = 60;
+    pub const SECTION_HEADER_HEIGHT: i32 = 26;
     pub const EMPTY_HEIGHT: i32 = 72;
     pub const DIAGNOSTIC_EMPTY_HEIGHT: i32 = 76;
     pub const INLINE_PREVIEW_MIN_HEIGHT: i32 = 420;
@@ -1579,10 +1624,15 @@ impl PanelGeometry {
 
     /// Returns the expected logical height for a single result row.
     pub fn row_height(row: &ResultRow) -> i32 {
-        if row.has_preview {
+        let base = if row.has_preview {
             Self::PREVIEW_ROW_HEIGHT
         } else {
             Self::ROW_HEIGHT
+        };
+        if row.command_section_header().is_some() {
+            base + Self::SECTION_HEADER_HEIGHT
+        } else {
+            base
         }
     }
 
@@ -2108,6 +2158,7 @@ mod tests {
                 shortcut: "Ctrl+Shift+V".to_string(),
                 conflict: None,
             }),
+            tiling_hotkey_statuses: BTreeMap::new(),
             hotkey_modifiers: 0x0001,
             hotkey_vk: 0x20,
             hotkey_double_tap: None,
@@ -2127,6 +2178,7 @@ mod tests {
             clipboard_feedback_sound: true,
             clipboard_feedback_hud: true,
             clipboard_limit: 250,
+            clipboard_sensitive_ttl_secs: 90,
             clipboard_ignored_apps: vec!["1password".to_string()],
             clipboard_items: vec![ClipboardItemView {
                 id: "clip-1".to_string(),
@@ -2140,9 +2192,11 @@ mod tests {
                 captured_at: 1_760_000_123,
                 image_data_uri: None,
                 paths: Vec::new(),
+                expires_at_ms: None,
             }],
             selection_enabled: true,
             bookmarks_enabled: true,
+            browser_tabs_blend_enabled: true,
             currency_auto_refresh: false,
             currency_updated_at: Some(1_760_000_200),
             snippets: vec![snippet],
@@ -2657,6 +2711,13 @@ mod tests {
                 index: 3,
                 expected_id: Some("file:b".to_string()),
                 results_gen: Some(5),
+                paths: Vec::new(),
+            },
+            UiToHost::StartFileDrag {
+                index: 1,
+                expected_id: Some("file:multi".to_string()),
+                results_gen: Some(6),
+                paths: vec![r"C:\Docs\a.pdf".to_string(), r"C:\Docs\b.png".to_string()],
             },
             UiToHost::SaveCustomQuicklink {
                 id: Some("rs".to_string()),
@@ -2768,6 +2829,7 @@ mod tests {
                 UiToHost::RemoveFolderAlias { .. } => "remove_folder_alias",
                 UiToHost::SetHotKey { .. } => "set_hotkey",
                 UiToHost::SetClipboardHotKey { .. } => "set_clipboard_hotkey",
+                UiToHost::SetTilingHotKey { .. } => "set_tiling_hotkey",
                 UiToHost::SetHotKeyRecording { .. } => "set_hotkey_recording",
                 UiToHost::SetPanelKeybindingRecording { .. } => "set_panel_keybinding_recording",
                 UiToHost::SetKeybinding { .. } => "set_keybinding",
@@ -2793,6 +2855,7 @@ mod tests {
                 UiToHost::SetClipboardConfig { .. } => "set_clipboard_config",
                 UiToHost::SetClipboardFeedback { .. } => "set_clipboard_feedback",
                 UiToHost::SetClipboardIgnoredApps { .. } => "set_clipboard_ignored_apps",
+                UiToHost::SetClipboardSensitiveTtl { .. } => "set_clipboard_sensitive_ttl",
                 UiToHost::ResolveClipboardMigration { .. } => "resolve_clipboard_migration",
                 UiToHost::SetClipDeleteConfirmation { .. } => "set_clip_delete_confirmation",
                 UiToHost::CountClips { .. } => "count_clips",
@@ -2804,6 +2867,7 @@ mod tests {
                 UiToHost::ClipboardDeleteMany { .. } => "clipboard_delete_many",
                 UiToHost::SetSelectionEnabled { .. } => "set_selection_enabled",
                 UiToHost::SetBookmarksEnabled { .. } => "set_bookmarks_enabled",
+                UiToHost::SetBrowserTabsBlendEnabled { .. } => "set_browser_tabs_blend_enabled",
                 UiToHost::SetCurrencyAutoRefresh { .. } => "set_currency_auto_refresh",
                 UiToHost::RefreshCurrencyRates => "refresh_currency_rates",
                 UiToHost::SaveSnippet { .. } => "save_snippet",
@@ -2883,6 +2947,7 @@ mod tests {
                 UiToHost::AgentOpenTerminal { .. } => "agent_open_terminal",
                 UiToHost::AskAgentWithFiles { .. } => "ask_agent_with_files",
                 UiToHost::CompleteOnboarding { .. } => "complete_onboarding",
+                UiToHost::OpenQuickTour => "open_quick_tour",
                 UiToHost::LoadMoreImages { .. } => "load_more_images",
             }
         }
@@ -2914,6 +2979,7 @@ mod tests {
                 HostToUi::AgentEvent { .. } => "agent_event",
                 HostToUi::FocusSettingsTarget { .. } => "focus_settings_target",
                 HostToUi::FocusSearchInput => "focus_search_input",
+                HostToUi::ShowQuickTour => "show_quick_tour",
             }
         }
 
@@ -3043,6 +3109,7 @@ mod tests {
             "remove_folder_alias",
             "set_hotkey",
             "set_clipboard_hotkey",
+            "set_tiling_hotkey",
             "set_hotkey_recording",
             "ime_composition",
             "preview_sheet_select",
@@ -3069,6 +3136,10 @@ mod tests {
             "clipboard_delete_many",
             "set_selection_enabled",
             "set_bookmarks_enabled",
+            "set_browser_tabs_blend_enabled",
+            "set_clipboard_sensitive_ttl",
+            "open_quick_tour",
+            "show_quick_tour",
             "set_currency_auto_refresh",
             "refresh_currency_rates",
             "save_snippet",

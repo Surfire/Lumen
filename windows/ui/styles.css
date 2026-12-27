@@ -465,6 +465,21 @@ kbd {
   pointer-events: none;
 }
 
+.palette-section-header {
+  display: flex;
+  align-items: center;
+  height: 26px;
+  min-height: 26px;
+  max-height: 26px;
+  padding: 4px 10px 2px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.25px;
+  color: var(--muted);
+  user-select: none;
+  pointer-events: none;
+}
+
 .result-row {
   display: flex;
   align-items: center;
@@ -722,6 +737,14 @@ kbd {
   background: var(--cloud-bg);
   color: var(--cloud);
   border: 1px solid var(--border);
+  font-weight: 600;
+}
+
+.row-badge--expiring,
+.clipboard-expiring-badge {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid var(--accent-border);
   font-weight: 600;
 }
 
@@ -1675,6 +1698,53 @@ kbd {
 
 .onboarding-status-pill.is-warn {
   color: var(--accent);
+}
+
+.onboarding-tour-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.onboarding-tour-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 9px;
+  border-radius: 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 11.5px;
+}
+
+.onboarding-tour-chip.is-clickable {
+  cursor: pointer;
+  transition:
+    border-color var(--lumen-motion-fast, 140ms) var(--lumen-ease-spring, cubic-bezier(0.22, 1, 0.36, 1)),
+    background-color var(--lumen-motion-fast, 140ms) var(--lumen-ease-spring, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+.onboarding-tour-chip.is-clickable:hover {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+.onboarding-tour-kbd {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--accent);
+}
+
+.onboarding-tour-label {
+  color: var(--muted);
+  font-size: 11px;
 }
 
 .onboarding-choice-grid {

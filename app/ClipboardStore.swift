@@ -94,10 +94,13 @@ struct ClipboardItem: Identifiable, Equatable, Sendable {
     /// Absolute path of a copied file reference; its bytes are never stored.
     let filePath: String?
     let alias: String?
+    /// Optional auto-expiry timestamp for unpinned sensitive clips (`#168`).
+    let expiresAt: Date?
 
     var isFile: Bool { filePath != nil }
     var isImage: Bool { text == nil && filePath == nil }
     var hasAlias: Bool { alias?.isEmpty == false }
+    var isExpiringSensitive: Bool { !pinned && expiresAt != nil }
 
     private struct SearchField: Equatable, Sendable {
         let bytes: [UInt8]
@@ -258,7 +261,7 @@ struct ClipboardItem: Identifiable, Equatable, Sendable {
     private let searchableFields: [SearchField]
 
     init(id: Int64, text: String?, capturedAt: Date, sourceBundleID: String?, sourceAppName: String?, pinned: Bool,
-         filePath: String? = nil, alias: String? = nil) {
+         filePath: String? = nil, alias: String? = nil, expiresAt: Date? = nil) {
         self.id = id
         self.text = text
         self.capturedAt = capturedAt
@@ -268,12 +271,13 @@ struct ClipboardItem: Identifiable, Equatable, Sendable {
         self.filePath = filePath
         let nonEmptyAlias = alias.flatMap { $0.isEmpty ? nil : $0 }
         self.alias = nonEmptyAlias
+        self.expiresAt = pinned ? nil : expiresAt
         let fileFields = filePath.map { [($0 as NSString).lastPathComponent, $0] } ?? []
         searchableFields = ([text, nonEmptyAlias, sourceAppName, sourceBundleID] + fileFields).compactMap { $0.map(SearchField.init) }
     }
 
     private init(id: Int64, text: String?, capturedAt: Date, sourceBundleID: String?, sourceAppName: String?,
-                 pinned: Bool, filePath: String?, alias: String?, searchableFields: [SearchField]) {
+                 pinned: Bool, filePath: String?, alias: String?, expiresAt: Date?, searchableFields: [SearchField]) {
         self.id = id
         self.text = text
         self.capturedAt = capturedAt
@@ -282,18 +286,21 @@ struct ClipboardItem: Identifiable, Equatable, Sendable {
         self.pinned = pinned
         self.filePath = filePath
         self.alias = alias
+        self.expiresAt = pinned ? nil : expiresAt
         self.searchableFields = searchableFields
     }
 
     func withPinned(_ pinned: Bool) -> ClipboardItem {
         ClipboardItem(id: id, text: text, capturedAt: capturedAt, sourceBundleID: sourceBundleID,
                       sourceAppName: sourceAppName, pinned: pinned, filePath: filePath, alias: alias,
+                      expiresAt: pinned ? nil : expiresAt,
                       searchableFields: searchableFields)
     }
 
     func withMetadata(pinned: Bool, alias: String?) -> ClipboardItem {
         ClipboardItem(id: id, text: text, capturedAt: capturedAt, sourceBundleID: sourceBundleID,
-                      sourceAppName: sourceAppName, pinned: pinned, filePath: filePath, alias: alias)
+                      sourceAppName: sourceAppName, pinned: pinned, filePath: filePath, alias: alias,
+                      expiresAt: pinned ? nil : expiresAt)
     }
 
     private static func fold(_ value: String) -> String {
@@ -366,6 +373,25 @@ final class ClipboardStore: @unchecked Sendable {
     static let maximumImageBytes = 2 * 1024 * 1024
     static let defaultLimit = 200
     private static let maximumLimit = 500
+    static let defaultSensitiveTTL = 90
+    static let allowedSensitiveTTLs: [Int] = [0, 60, 90, 120]
+
+    static func normalizeSensitiveTTL(_ raw: Int) -> Int {
+        if raw <= 0 { return 0 }
+        let candidates = [60, 90, 120]
+        return candidates.min { lhs, rhs in
+            let dl = abs(raw - lhs)
+            let dr = abs(raw - rhs)
+            if dl != dr { return dl < dr }
+            return lhs == defaultSensitiveTTL
+        } ?? defaultSensitiveTTL
+    }
+
+    static func isSensitiveText(_ text: String) -> Bool {
+        text.withCString { ptr in
+            lumen_is_sensitive_clipboard_text(ptr)
+        }
+    }
     static let defaultDirectory = canonicalStorageAnchor(FileManager.default.homeDirectoryForCurrentUser)
         .appendingPathComponent("Library/Application Support/Lumen/Clipboard", isDirectory: true)
 
@@ -455,22 +481,26 @@ final class ClipboardStore: @unchecked Sendable {
 
     private func selectItemsLocked(_ db: OpaquePointer, whereClause: String = "", orderBy: String) throws -> [ClipboardItem] {
         typealias RawRow = (id: Int64, text: String?, capturedAt: Date, bundleID: String?, appName: String?,
-                            pinned: Bool, filePath: String?, alias: String?)
-        let sql = "SELECT id, text, captured, bundle_id, app_name, pinned, file_path, alias FROM clips \(whereClause) ORDER BY \(orderBy)"
+                            pinned: Bool, filePath: String?, alias: String?, expiresAt: Date?)
+        let sql = "SELECT id, text, captured, bundle_id, app_name, pinned, file_path, alias, expires_at FROM clips \(whereClause) ORDER BY \(orderBy)"
         let rows: [RawRow] = try statement(db, sql) { row in
             var records: [RawRow] = []
             while try next(row) {
+                let isPinned = sqlite3_column_int(row, 5) != 0
+                let rawExpires: Date? = sqlite3_column_type(row, 8) == SQLITE_NULL
+                    ? nil
+                    : Date(timeIntervalSince1970: sqlite3_column_double(row, 8))
                 records.append((sqlite3_column_int64(row, 0), text(row, 1),
                                 Date(timeIntervalSince1970: sqlite3_column_double(row, 2)),
-                                text(row, 3), text(row, 4), sqlite3_column_int(row, 5) != 0,
-                                text(row, 6), text(row, 7)))
+                                text(row, 3), text(row, 4), isPinned,
+                                text(row, 6), text(row, 7), isPinned ? nil : rawExpires))
             }
             return records
         }
         return rows.map {
             ClipboardItem(id: $0.id, text: $0.text, capturedAt: $0.capturedAt,
                           sourceBundleID: $0.bundleID, sourceAppName: $0.appName, pinned: $0.pinned,
-                          filePath: $0.filePath, alias: $0.alias)
+                          filePath: $0.filePath, alias: $0.alias, expiresAt: $0.expiresAt)
         }
     }
 
@@ -489,14 +519,21 @@ final class ClipboardStore: @unchecked Sendable {
         }
     }
 
-    func addText(_ value: String, capturedAt: Date, bundleID: String?, appName: String?) throws -> Bool {
-        try upsertText(value, capturedAt: capturedAt, bundleID: bundleID, appName: appName) != nil
+    func addText(_ value: String, capturedAt: Date, bundleID: String?, appName: String?,
+                 sensitiveTTLSeconds: Int = 0) throws -> Bool {
+        try upsertText(value, capturedAt: capturedAt, bundleID: bundleID, appName: appName,
+                       sensitiveTTLSeconds: sensitiveTTLSeconds) != nil
     }
 
-    func upsertText(_ value: String, capturedAt: Date, bundleID: String?, appName: String?) throws -> UpsertResult? {
+    func upsertText(_ value: String, capturedAt: Date, bundleID: String?, appName: String?,
+                    sensitiveTTLSeconds: Int = 0) throws -> UpsertResult? {
         guard let bounded = Self.boundedText(value) else { return nil }
+        let normalizedTTL = Self.normalizeSensitiveTTL(sensitiveTTLSeconds)
+        let expiresAt: Date? = (normalizedTTL > 0 && Self.isSensitiveText(bounded))
+            ? capturedAt.addingTimeInterval(TimeInterval(normalizedTTL))
+            : nil
         return try upsert(text: bounded, image: nil, thumbnail: nil, filePath: nil, bytes: Data(bounded.utf8),
-                          capturedAt: capturedAt, bundleID: bundleID, appName: appName)
+                          capturedAt: capturedAt, bundleID: bundleID, appName: appName, expiresAt: expiresAt)
     }
 
     func addImage(_ png: Data, thumbnail: Data, capturedAt: Date, bundleID: String?, appName: String?) throws -> Bool {
@@ -528,42 +565,57 @@ final class ClipboardStore: @unchecked Sendable {
     }
 
     private func upsert(text: String?, image: Data?, thumbnail: Data?, filePath: String?, bytes: Data,
-                        capturedAt: Date, bundleID: String?, appName: String?) throws -> UpsertResult? {
+                        capturedAt: Date, bundleID: String?, appName: String?, expiresAt: Date? = nil) throws -> UpsertResult? {
         // Distinguish text, images and files even if their bytes match (domain byte 0 = text,
         // 1 = image, 2 = file). At capacity with only pins, don't write a new entry that would
         // immediately be evicted.
         let persistedTimestamp = capturedAt.timeIntervalSince1970
         let storedCapturedAt = Date(timeIntervalSince1970: persistedTimestamp)
+        let persistedExpiresAt = expiresAt?.timeIntervalSince1970
+        let storedExpiresAt = persistedExpiresAt.map(Date.init(timeIntervalSince1970:))
         let digest = Self.contentDigest(domainByte: filePath != nil ? 2 : (image == nil ? 0 : 1), bytes: bytes)
-        let committed: (id: Int64, pinned: Bool, alias: String?, evicted: Set<Int64>)? = try lock.withLock {
+        let committed: (id: Int64, pinned: Bool, alias: String?, expiresAt: Date?, evicted: Set<Int64>)? = try lock.withLock {
             guard let db = try databaseLocked(create: true) else { throw StoreError.unavailable }
             return try transaction(db) {
+                let expiredEvicted = try purgeExpiredLocked(db, nowTimestamp: persistedTimestamp)
                 let existing = try statement(db, """
-                    SELECT id, pinned, alias, recency = (SELECT MAX(recency) FROM clips)
+                    SELECT id, pinned, alias, recency = (SELECT MAX(recency) FROM clips), expires_at
                     FROM clips WHERE digest = ? ORDER BY recency DESC LIMIT 1
-                    """) { row -> (id: Int64, pinned: Bool, alias: String?, newest: Bool)? in
+                    """) { row -> (id: Int64, pinned: Bool, alias: String?, newest: Bool, expiresAt: Double?)? in
                     try bind(digest, to: row, at: 1)
                     guard try next(row) else { return nil }
+                    let exp = sqlite3_column_type(row, 4) == SQLITE_NULL ? nil : sqlite3_column_double(row, 4)
                     return (sqlite3_column_int64(row, 0), sqlite3_column_int(row, 1) != 0,
-                            self.text(row, 2), sqlite3_column_int(row, 3) != 0)
+                            self.text(row, 2), sqlite3_column_int(row, 3) != 0, exp)
                 }
                 if let existing {
-                    guard !existing.newest else { return nil }
+                    let effectiveExp = existing.pinned ? nil : persistedExpiresAt
+                    if existing.newest && existing.expiresAt == effectiveExp && expiredEvicted.isEmpty {
+                        return nil
+                    }
                     try statement(db, """
-                        UPDATE clips SET captured = ?1, bundle_id = ?2, app_name = ?3,
-                            recency = (SELECT MAX(recency) + 1 FROM clips) WHERE id = ?4
+                        UPDATE clips SET captured = ?1, bundle_id = ?2, app_name = ?3, expires_at = ?4,
+                            recency = CASE WHEN ?5 THEN recency ELSE (SELECT MAX(recency) + 1 FROM clips) END
+                        WHERE id = ?6
                         """) { row in
                         try requireOK(sqlite3_bind_double(row, 1, persistedTimestamp))
                         try bind(bundleID, to: row, at: 2)
                         try bind(appName, to: row, at: 3)
-                        try requireOK(sqlite3_bind_int64(row, 4, existing.id))
+                        if let effectiveExp {
+                            try requireOK(sqlite3_bind_double(row, 4, effectiveExp))
+                        } else {
+                            try requireOK(sqlite3_bind_null(row, 4))
+                        }
+                        try requireOK(sqlite3_bind_int(row, 5, existing.newest ? 1 : 0))
+                        try requireOK(sqlite3_bind_int64(row, 6, existing.id))
                         _ = try next(row)
                     }
-                    return (existing.id, existing.pinned, existing.alias, [])
+                    return (existing.id, existing.pinned, existing.alias,
+                            existing.pinned ? nil : storedExpiresAt, expiredEvicted)
                 }
                 try statement(db, """
-                    INSERT INTO clips (text, image, thumbnail, captured, bundle_id, app_name, digest, file_path, recency)
-                    SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?9, COALESCE(MAX(recency), 0) + 1 FROM clips
+                    INSERT INTO clips (text, image, thumbnail, captured, bundle_id, app_name, digest, file_path, expires_at, recency)
+                    SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?9, ?10, COALESCE(MAX(recency), 0) + 1 FROM clips
                     HAVING (SELECT COUNT(*) FROM clips WHERE pinned = 1) < ?8
                     """) { row in
                     try bind(text, to: row, at: 1)
@@ -575,19 +627,49 @@ final class ClipboardStore: @unchecked Sendable {
                     try bind(digest, to: row, at: 7)
                     try requireOK(sqlite3_bind_int64(row, 8, Int64(limit)))
                     try bind(filePath, to: row, at: 9)
+                    if let persistedExpiresAt {
+                        try requireOK(sqlite3_bind_double(row, 10, persistedExpiresAt))
+                    } else {
+                        try requireOK(sqlite3_bind_null(row, 10))
+                    }
                     _ = try next(row)
                 }
                 guard sqlite3_changes(db) != 0 else { return nil }
                 let id = sqlite3_last_insert_rowid(db)
-                let evicted = try pruneLocked(db, limit: limit)
-                return (id, false, nil, evicted)
+                var evicted = try pruneLocked(db, limit: limit)
+                evicted.formUnion(expiredEvicted)
+                return (id, false, nil, storedExpiresAt, evicted)
             }
         }
         guard let committed else { return nil }
         let item = ClipboardItem(id: committed.id, text: text, capturedAt: storedCapturedAt,
                                  sourceBundleID: bundleID, sourceAppName: appName, pinned: committed.pinned,
-                                 filePath: filePath, alias: committed.alias)
+                                 filePath: filePath, alias: committed.alias, expiresAt: committed.expiresAt)
         return UpsertResult(item: item, evictedIDs: committed.evicted)
+    }
+
+    /// Purges unpinned expired sensitive items (`pinned == 0 && expires_at <= now`).
+    /// Pinned items NEVER auto-expire.
+    func purgeExpired(now: Date = .now) throws -> Set<Int64> {
+        try lock.withLock {
+            guard let db = try databaseLocked() else { return [] }
+            return try purgeExpiredLocked(db, nowTimestamp: now.timeIntervalSince1970)
+        }
+    }
+
+    private func purgeExpiredLocked(_ db: OpaquePointer, nowTimestamp: Double) throws -> Set<Int64> {
+        try statement(db, """
+            DELETE FROM clips
+            WHERE pinned = 0 AND expires_at IS NOT NULL AND expires_at <= ?1
+            RETURNING id
+            """) { row in
+            try requireOK(sqlite3_bind_double(row, 1, nowTimestamp))
+            var removed = Set<Int64>()
+            while try next(row) {
+                removed.insert(sqlite3_column_int64(row, 0))
+            }
+            return removed
+        }
     }
 
     func image(id: Int64) throws -> Data? { try validatedPNG("image", id: id) }
@@ -713,7 +795,12 @@ final class ClipboardStore: @unchecked Sendable {
         try lock.withLock {
             guard let db = try databaseLocked() else { return nil }
             return try transaction(db) {
-                let pinned = try statement(db, "UPDATE clips SET pinned = 1 - pinned WHERE id = ? RETURNING pinned") { row -> Bool? in
+                let pinned = try statement(db, """
+                    UPDATE clips
+                    SET pinned = 1 - pinned,
+                        expires_at = CASE WHEN pinned = 0 THEN NULL ELSE expires_at END
+                    WHERE id = ? RETURNING pinned
+                    """) { row -> Bool? in
                     try requireOK(sqlite3_bind_int64(row, 1, id))
                     var value: Bool?
                     while try next(row) { value = sqlite3_column_int(row, 0) != 0 }
@@ -1171,6 +1258,7 @@ final class ClipboardStore: @unchecked Sendable {
             try addFilePathColumnIfNeeded(db)
             try addAliasColumnIfNeeded(db)
             try addColumnIfNeeded(db, named: "last_pasted", definition: "REAL")
+            try addColumnIfNeeded(db, named: "expires_at", definition: "REAL")
             connection = db
             return db
         } catch {

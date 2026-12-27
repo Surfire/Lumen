@@ -240,10 +240,58 @@ pub enum WindowCommand {
     Restore,
     AutoTile,
     AutoTileRatio { ratio: WindowSplitRatio },
+    Swap,
+    Rotate,
+    RotateCcw,
+}
+
+/// Optional user-configurable global window tiling hotkey actions (`#166`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TilingHotkeyAction {
+    LeftHalf,
+    RightHalf,
+    Maximize,
+    Center,
+    Swap,
+    Rotate,
+}
+
+impl TilingHotkeyAction {
+    pub const ALL: [TilingHotkeyAction; 6] = [
+        Self::LeftHalf,
+        Self::RightHalf,
+        Self::Maximize,
+        Self::Center,
+        Self::Swap,
+        Self::Rotate,
+    ];
+
+    pub const fn to_window_command(self) -> WindowCommand {
+        match self {
+            Self::LeftHalf => WindowCommand::LeftHalf,
+            Self::RightHalf => WindowCommand::RightHalf,
+            Self::Maximize => WindowCommand::Maximize,
+            Self::Center => WindowCommand::Center,
+            Self::Swap => WindowCommand::Swap,
+            Self::Rotate => WindowCommand::Rotate,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LeftHalf => "left_half",
+            Self::RightHalf => "right_half",
+            Self::Maximize => "maximize",
+            Self::Center => "center",
+            Self::Swap => "swap",
+            Self::Rotate => "rotate",
+        }
+    }
 }
 
 /// Parses an explicit `win <arg>` query into a [`WindowCommand`] (e.g., `win 21`, `win 70:30`,
-/// `win left`, `win tile`, `win max`).
+/// `win left`, `win tile`, `win max`, `win swap`, `win rotate`, `win rotate-ccw`).
 pub fn parse_window_command(query: &str) -> Option<WindowCommand> {
     let rest = strip_win_prefix(query.trim())?.trim();
     if rest.is_empty() {
@@ -265,6 +313,9 @@ pub fn parse_window_command(query: &str) -> Option<WindowCommand> {
         "prev" | "previous" | "previous-display" => Some(WindowCommand::PreviousDisplay),
         "restore" | "undo" => Some(WindowCommand::Restore),
         "tile" | "auto" | "auto-tile" => Some(WindowCommand::AutoTile),
+        "swap" | "flip" | "switch" => Some(WindowCommand::Swap),
+        "rotate" | "cycle" | "rot" => Some(WindowCommand::Rotate),
+        "rotate-ccw" | "ccw" | "rotate-left" | "cycle-prev" => Some(WindowCommand::RotateCcw),
         "top-third" => Some(WindowCommand::TopThird),
         "middle-third" => Some(WindowCommand::MiddleThird),
         "bottom-third" => Some(WindowCommand::BottomThird),
@@ -272,6 +323,39 @@ pub fn parse_window_command(query: &str) -> Option<WindowCommand> {
         "bottom-two-thirds" => Some(WindowCommand::BottomTwoThirds),
         _ => None,
     }
+}
+
+/// Swaps the target slots of the first two tiled windows (`[frames[1], frames[0], ...]`),
+/// keeping any remaining slots unchanged. Returns `None` when `frames.len() < 2`.
+pub fn swap_frames(frames: &[Rect]) -> Option<Vec<Rect>> {
+    if frames.len() < 2 {
+        return None;
+    }
+    let mut out = frames.to_vec();
+    out.swap(0, 1);
+    Some(out)
+}
+
+/// Cyclically rotates `frames` across `[0..n]`:
+/// - `clockwise == true`: window `i` moves to slot `(i + 1) % n` (`target[i] = frames[(i + 1) % n]`)
+/// - `clockwise == false`: window `i` moves to slot `(i + n - 1) % n` (`target[i] = frames[(i + n - 1) % n]`)
+///
+/// Returns `None` when `frames.len() < 2`.
+pub fn rotate_frames(frames: &[Rect], clockwise: bool) -> Option<Vec<Rect>> {
+    let n = frames.len();
+    if n < 2 {
+        return None;
+    }
+    let out = (0..n)
+        .map(|i| {
+            if clockwise {
+                frames[(i + 1) % n]
+            } else {
+                frames[(i + n - 1) % n]
+            }
+        })
+        .collect();
+    Some(out)
 }
 
 /// Structured multi-window tiling geometry.
@@ -431,7 +515,11 @@ impl WindowLayoutPlanner {
                 }
                 prev
             }
-            WindowCommand::AutoTile | WindowCommand::AutoTileRatio { .. } => return None,
+            WindowCommand::AutoTile
+            | WindowCommand::AutoTileRatio { .. }
+            | WindowCommand::Swap
+            | WindowCommand::Rotate
+            | WindowCommand::RotateCcw => return None,
             _ => current,
         };
 
@@ -512,7 +600,11 @@ impl WindowLayoutPlanner {
                 let size = fit(reference, bounds);
                 Rect::new(reference.x, reference.y, size.width, size.height)
             }
-            WindowCommand::AutoTile | WindowCommand::AutoTileRatio { .. } => return None,
+            WindowCommand::AutoTile
+            | WindowCommand::AutoTileRatio { .. }
+            | WindowCommand::Swap
+            | WindowCommand::Rotate
+            | WindowCommand::RotateCcw => return None,
         };
 
         Some(frame.clamp_to(bounds))
@@ -1023,5 +1115,127 @@ fn fraction(offset: f64, travel: f64) -> f64 {
         (offset / travel).clamp(0.0, 1.0)
     } else {
         0.5
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_window_command_handles_swap_and_rotate_aliases() {
+        for alias in ["win swap", "win flip", "WIN SWITCH", "  win   swap  "] {
+            assert_eq!(parse_window_command(alias), Some(WindowCommand::Swap));
+        }
+        for alias in ["win rotate", "win cycle", "win rot", "WIN ROTATE"] {
+            assert_eq!(parse_window_command(alias), Some(WindowCommand::Rotate));
+        }
+        for alias in [
+            "win rotate-ccw",
+            "win ccw",
+            "win rotate-left",
+            "win cycle-prev",
+            "WIN CCW",
+        ] {
+            assert_eq!(parse_window_command(alias), Some(WindowCommand::RotateCcw));
+        }
+    }
+
+    #[test]
+    fn swap_frames_swaps_first_two_slots_and_preserves_split_ratios_and_tail() {
+        let r0 = Rect::new(0.0, 0.0, 1120.0, 900.0);
+        let r1 = Rect::new(1120.0, 0.0, 480.0, 900.0);
+        let r2 = Rect::new(0.0, 900.0, 800.0, 300.0);
+        let r3 = Rect::new(800.0, 900.0, 800.0, 300.0);
+
+        assert_eq!(swap_frames(&[]), None);
+        assert_eq!(swap_frames(&[r0]), None);
+        assert_eq!(swap_frames(&[r0, r1]), Some(vec![r1, r0]));
+        assert_eq!(swap_frames(&[r0, r1, r2]), Some(vec![r1, r0, r2]));
+        assert_eq!(swap_frames(&[r0, r1, r2, r3]), Some(vec![r1, r0, r2, r3]));
+
+        // Involution: swapping twice restores original slots.
+        let once = swap_frames(&[r0, r1, r2]).unwrap();
+        assert_eq!(swap_frames(&once), Some(vec![r0, r1, r2]));
+    }
+
+    #[test]
+    fn rotate_frames_cycles_2_3_4_windows_and_round_trips_cw_ccw() {
+        let r0 = Rect::new(0.0, 0.0, 800.0, 500.0);
+        let r1 = Rect::new(800.0, 0.0, 800.0, 500.0);
+        let r2 = Rect::new(800.0, 500.0, 800.0, 500.0);
+        let r3 = Rect::new(0.0, 500.0, 800.0, 500.0);
+
+        assert_eq!(rotate_frames(&[], true), None);
+        assert_eq!(rotate_frames(&[r0], false), None);
+
+        // 2 windows: cw and ccw both swap slots, and 2 rotations restore identity.
+        let two = vec![r0, r1];
+        assert_eq!(rotate_frames(&two, true), Some(vec![r1, r0]));
+        assert_eq!(rotate_frames(&two, false), Some(vec![r1, r0]));
+        let two_cw = rotate_frames(&two, true).unwrap();
+        assert_eq!(rotate_frames(&two_cw, false), Some(two.clone()));
+        assert_eq!(rotate_frames(&two_cw, true), Some(two));
+
+        // 3 windows: check exact slot permutation + cw/ccw inverse + 3x cycle identity.
+        let three = vec![r0, r1, r2];
+        let three_cw = rotate_frames(&three, true).unwrap();
+        assert_eq!(three_cw, vec![r1, r2, r0]);
+        let three_ccw = rotate_frames(&three, false).unwrap();
+        assert_eq!(three_ccw, vec![r2, r0, r1]);
+        assert_eq!(rotate_frames(&three_cw, false), Some(three.clone()));
+        assert_eq!(rotate_frames(&three_ccw, true), Some(three.clone()));
+        let three_cw2 = rotate_frames(&three_cw, true).unwrap();
+        assert_eq!(rotate_frames(&three_cw2, true), Some(three));
+
+        // 4 windows: check exact slot permutation + cw/ccw inverse + 4x cycle identity.
+        let four = vec![r0, r1, r2, r3];
+        let four_cw = rotate_frames(&four, true).unwrap();
+        assert_eq!(four_cw, vec![r1, r2, r3, r0]);
+        let four_ccw = rotate_frames(&four, false).unwrap();
+        assert_eq!(four_ccw, vec![r3, r0, r1, r2]);
+        assert_eq!(rotate_frames(&four_cw, false), Some(four.clone()));
+        assert_eq!(rotate_frames(&four_ccw, true), Some(four.clone()));
+
+        let mut cur = four.clone();
+        for _ in 0..4 {
+            cur = rotate_frames(&cur, true).unwrap();
+        }
+        assert_eq!(cur, four);
+    }
+
+    #[test]
+    fn tiling_hotkey_action_all_serde_and_command_mapping() {
+        assert_eq!(TilingHotkeyAction::ALL.len(), 6);
+        let expected = [
+            (
+                TilingHotkeyAction::LeftHalf,
+                "left_half",
+                WindowCommand::LeftHalf,
+            ),
+            (
+                TilingHotkeyAction::RightHalf,
+                "right_half",
+                WindowCommand::RightHalf,
+            ),
+            (
+                TilingHotkeyAction::Maximize,
+                "maximize",
+                WindowCommand::Maximize,
+            ),
+            (TilingHotkeyAction::Center, "center", WindowCommand::Center),
+            (TilingHotkeyAction::Swap, "swap", WindowCommand::Swap),
+            (TilingHotkeyAction::Rotate, "rotate", WindowCommand::Rotate),
+        ];
+
+        for (idx, (action, slug, cmd)) in expected.into_iter().enumerate() {
+            assert_eq!(TilingHotkeyAction::ALL[idx], action);
+            assert_eq!(action.as_str(), slug);
+            assert_eq!(action.to_window_command(), cmd);
+            let json = serde_json::to_string(&action).unwrap();
+            assert_eq!(json, format!("\"{slug}\""));
+            let roundtrip: TilingHotkeyAction = serde_json::from_str(&json).unwrap();
+            assert_eq!(roundtrip, action);
+        }
     }
 }

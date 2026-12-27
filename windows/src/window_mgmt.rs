@@ -71,6 +71,9 @@ pub enum WindowCommand {
     Restore,
     AutoTile,
     AutoTileRatio(WindowSplitRatio),
+    Swap,
+    Rotate,
+    RotateCcw,
     TopThird,
     MiddleThird,
     BottomThird,
@@ -102,6 +105,9 @@ impl WindowCommand {
                     .join("-");
                 format!("window:auto-tile-{suffix}")
             }
+            Self::Swap => "window:swap".to_string(),
+            Self::Rotate => "window:rotate".to_string(),
+            Self::RotateCcw => "window:rotate-ccw".to_string(),
             Self::TopThird => "window:top-third".to_string(),
             Self::MiddleThird => "window:middle-third".to_string(),
             Self::BottomThird => "window:bottom-third".to_string(),
@@ -154,6 +160,11 @@ impl WindowCommand {
                         format!("Auto-Tile {} ({})", ratio.label(), joined)
                     }
                 }
+            }
+            Self::Swap => localize(is_zh, "互换两个窗口", "Swap Two Windows"),
+            Self::Rotate => localize(is_zh, "顺时针轮换窗口", "Rotate Windows Clockwise"),
+            Self::RotateCcw => {
+                localize(is_zh, "逆时针轮换窗口", "Rotate Windows Counter-Clockwise")
             }
             Self::TopThird => localize(is_zh, "上三分之一", "Top Third"),
             Self::MiddleThird => localize(is_zh, "中间三分之一", "Middle Third"),
@@ -231,6 +242,21 @@ impl WindowCommand {
                     )
                 }
             }
+            Self::Swap => localize(
+                is_zh,
+                "保持当前分屏比例，互换前两个窗口位置。",
+                "Swap the positions of the two primary tiled windows while keeping the split ratio.",
+            ),
+            Self::Rotate => localize(
+                is_zh,
+                "将 2–4 个平铺窗口按顺时针循环轮换位置。",
+                "Cyclically rotate 2–4 tiled windows clockwise across their slots.",
+            ),
+            Self::RotateCcw => localize(
+                is_zh,
+                "将 2–4 个平铺窗口按逆时针循环轮换位置。",
+                "Cyclically rotate 2–4 tiled windows counter-clockwise across their slots.",
+            ),
             Self::TopThird => localize(is_zh, "贴靠到屏幕上方三分之一", "Snap window to top third"),
             Self::MiddleThird => localize(
                 is_zh,
@@ -289,6 +315,48 @@ fn fixed_command_specs() -> Vec<(WindowCommand, &'static [&'static str])> {
                 "整理窗口",
                 "fenping",
                 "zidongfenping",
+            ],
+        ),
+        (
+            WindowCommand::Swap,
+            &[
+                "swap",
+                "flip",
+                "switch",
+                "swap windows",
+                "互换",
+                "交换",
+                "互换双窗",
+                "互换两个窗口",
+                "huhuan",
+            ],
+        ),
+        (
+            WindowCommand::Rotate,
+            &[
+                "rotate",
+                "cycle",
+                "rot",
+                "rotate clockwise",
+                "轮换",
+                "顺时针轮换",
+                "轮换窗口",
+                "循环轮换",
+                "lunhuan",
+            ],
+        ),
+        (
+            WindowCommand::RotateCcw,
+            &[
+                "rotate-ccw",
+                "rotate ccw",
+                "ccw",
+                "rotate-left",
+                "cycle-prev",
+                "counter-clockwise",
+                "逆时针轮换",
+                "逆时针",
+                "反向轮换",
             ],
         ),
         (
@@ -787,7 +855,11 @@ impl WindowLayoutPlanner {
     ) -> Option<RectPx> {
         if matches!(
             command,
-            WindowCommand::AutoTile | WindowCommand::AutoTileRatio(_)
+            WindowCommand::AutoTile
+                | WindowCommand::AutoTileRatio(_)
+                | WindowCommand::Swap
+                | WindowCommand::Rotate
+                | WindowCommand::RotateCcw
         ) {
             return None;
         }
@@ -881,7 +953,12 @@ impl WindowLayoutPlanner {
                 let y = next_work.top + (fy * f64::from(next_work.height() - h)).round() as i32;
                 RectPx::from_xywh(x, y, w, h)
             }
-            WindowCommand::Restore | WindowCommand::AutoTile | WindowCommand::AutoTileRatio(_) => {
+            WindowCommand::Restore
+            | WindowCommand::AutoTile
+            | WindowCommand::AutoTileRatio(_)
+            | WindowCommand::Swap
+            | WindowCommand::Rotate
+            | WindowCommand::RotateCcw => {
                 unreachable!()
             }
         };
@@ -1409,6 +1486,9 @@ trait WindowPlatform {
     fn window_rect(&self, hwnd: isize) -> Option<RectPx>;
     fn set_window_rect(&mut self, hwnd: isize, target: &RectPx) -> SetBoundsStatus;
     fn foreground_window(&self) -> Option<isize>;
+    fn is_window_elevated(&self, _hwnd: isize) -> bool {
+        false
+    }
 }
 
 /// Stateful controller executing window commands and maintaining per-window + batch restore history.
@@ -1493,6 +1573,13 @@ impl WindowController {
 }
 
 #[cfg(any(windows, test))]
+struct MonitorEligibleWindows {
+    display_idx: usize,
+    eligible: Vec<(isize, RectPx)>,
+    skipped_elevated: usize,
+}
+
+#[cfg(any(windows, test))]
 impl WindowController {
     fn execute_with_backend(
         &mut self,
@@ -1523,6 +1610,15 @@ impl WindowController {
                 Some(ratio),
                 is_zh,
             ),
+            WindowCommand::Swap => {
+                self.swap_windows(backend, &planner, target_hwnd, launcher_hwnd, is_zh)
+            }
+            WindowCommand::Rotate => {
+                self.rotate_windows(backend, &planner, target_hwnd, launcher_hwnd, true, is_zh)
+            }
+            WindowCommand::RotateCcw => {
+                self.rotate_windows(backend, &planner, target_hwnd, launcher_hwnd, false, is_zh)
+            }
             WindowCommand::Restore => {
                 self.execute_restore(backend, &planner, target_hwnd, launcher_hwnd, is_zh)
             }
@@ -1909,6 +2005,372 @@ impl WindowController {
     fn forget_single(&mut self, hwnd: isize) {
         self.history.retain(|(h, _)| *h != hwnd);
     }
+
+    fn collect_eligible_monitor_windows(
+        &self,
+        backend: &dyn WindowPlatform,
+        planner: &WindowLayoutPlanner,
+        target_hwnd: Option<isize>,
+        launcher_hwnd: Option<isize>,
+        is_zh: bool,
+    ) -> Result<MonitorEligibleWindows> {
+        let candidates = backend.visible_windows(launcher_hwnd)?;
+        if candidates.is_empty() {
+            bail!(
+                "{}",
+                localize(
+                    is_zh,
+                    "没有可操作的可见窗口",
+                    "no eligible visible windows available",
+                )
+            );
+        }
+        let active = self.resolve_target_hwnd(backend, target_hwnd, launcher_hwnd);
+        let anchor_rect = active
+            .and_then(|hwnd| {
+                candidates
+                    .iter()
+                    .find(|(h, _)| *h == hwnd)
+                    .map(|(_, r)| *r)
+                    .or_else(|| backend.window_rect(hwnd))
+            })
+            .unwrap_or(candidates[0].1);
+
+        let display_idx = planner.display_index_for(&anchor_rect).with_context(|| {
+            localize(
+                is_zh,
+                "无法定位当前显示器",
+                "unable to resolve active monitor",
+            )
+        })?;
+
+        let mut eligible = Vec::new();
+        let mut skipped_elevated = 0usize;
+        for (hwnd, rect) in candidates {
+            if planner.display_index_for(&rect) != Some(display_idx) {
+                continue;
+            }
+            if backend.is_window_elevated(hwnd) {
+                skipped_elevated += 1;
+                continue;
+            }
+            eligible.push((hwnd, rect));
+        }
+        Ok(MonitorEligibleWindows {
+            display_idx,
+            eligible,
+            skipped_elevated,
+        })
+    }
+
+    fn apply_permuted_frames(
+        &mut self,
+        backend: &mut dyn WindowPlatform,
+        selected: &[(isize, RectPx)],
+        target_rects: &[lumen_domain::window_layout::Rect],
+        work_area: &RectPx,
+        mut skipped_elevated: usize,
+        is_zh: bool,
+    ) -> Result<WindowExecReport> {
+        let mut applied_rollbacks: Vec<(isize, RectPx)> = Vec::with_capacity(selected.len());
+        let mut next_batch_history = Vec::with_capacity(selected.len());
+        let mut moved_count = 0usize;
+
+        for (&(hwnd, orig_rect), domain_target) in selected.iter().zip(target_rects.iter()) {
+            let target = domain_rect_to_px(*domain_target).clamp_to(work_area);
+            if approx_equal_rect(&orig_rect, &target) {
+                next_batch_history.push((hwnd, orig_rect));
+                continue;
+            }
+            match backend.set_window_rect(hwnd, &target) {
+                SetBoundsStatus::Applied => {
+                    applied_rollbacks.push((hwnd, orig_rect));
+                    next_batch_history.push((hwnd, orig_rect));
+                    moved_count += 1;
+                }
+                SetBoundsStatus::AccessDenied => {
+                    skipped_elevated += 1;
+                    // Strictly avoid partial half-swaps when an unexpected UIPI denial occurs.
+                    for (prev_hwnd, prev_rect) in applied_rollbacks.into_iter().rev() {
+                        let _ = backend.set_window_rect(prev_hwnd, &prev_rect);
+                    }
+                    return Ok(WindowExecReport {
+                        moved_count: 0,
+                        skipped_elevated,
+                        restored_count: 0,
+                        message: Some(if is_zh {
+                            format!("已跳过 {skipped_elevated} 个高权限窗口（UIPI 保护）")
+                        } else {
+                            format!("Skipped {skipped_elevated} elevated window(s) due to UIPI")
+                        }),
+                    });
+                }
+                SetBoundsStatus::Failed => {
+                    for (prev_hwnd, prev_rect) in applied_rollbacks.into_iter().rev() {
+                        let _ = backend.set_window_rect(prev_hwnd, &prev_rect);
+                    }
+                    bail!(
+                        "{}",
+                        localize(is_zh, "移动目标窗口失败", "failed to move target window")
+                    );
+                }
+            }
+        }
+
+        if moved_count > 0 {
+            for &(hwnd, _) in &next_batch_history {
+                self.forget_single(hwnd);
+            }
+            self.batch_history = next_batch_history;
+        }
+
+        Ok(WindowExecReport {
+            moved_count,
+            skipped_elevated,
+            restored_count: 0,
+            message: (skipped_elevated > 0).then(|| {
+                if is_zh {
+                    format!("已跳过 {skipped_elevated} 个高权限窗口（UIPI 保护）")
+                } else {
+                    format!("Skipped {skipped_elevated} elevated window(s) due to UIPI")
+                }
+            }),
+        })
+    }
+
+    fn swap_windows(
+        &mut self,
+        backend: &mut dyn WindowPlatform,
+        planner: &WindowLayoutPlanner,
+        target_hwnd: Option<isize>,
+        launcher_hwnd: Option<isize>,
+        is_zh: bool,
+    ) -> Result<WindowExecReport> {
+        let MonitorEligibleWindows {
+            display_idx,
+            mut eligible,
+            skipped_elevated,
+        } = self.collect_eligible_monitor_windows(
+            backend,
+            planner,
+            target_hwnd,
+            launcher_hwnd,
+            is_zh,
+        )?;
+        if eligible.len() < 2 {
+            if skipped_elevated > 0 {
+                return Ok(WindowExecReport {
+                    moved_count: 0,
+                    skipped_elevated,
+                    restored_count: 0,
+                    message: Some(if is_zh {
+                        format!("已跳过 {skipped_elevated} 个高权限窗口（UIPI 保护）")
+                    } else {
+                        format!("Skipped {skipped_elevated} elevated window(s) due to UIPI")
+                    }),
+                });
+            }
+            bail!(
+                "{}",
+                localize(
+                    is_zh,
+                    "当前显示器至少需要 2 个可操作窗口才能互换位置",
+                    "at least 2 eligible windows on active monitor are required to swap",
+                )
+            );
+        }
+
+        let work_area = planner.displays()[display_idx].work_area;
+        let is_portrait = work_area.height() > work_area.width();
+        eligible.truncate(4);
+        if is_portrait {
+            eligible.sort_by_key(|(_, r)| (r.top, r.left));
+        } else {
+            eligible.sort_by_key(|(_, r)| (r.left, r.top));
+        }
+
+        let current_frames: Vec<lumen_domain::window_layout::Rect> =
+            eligible.iter().map(|(_, r)| px_to_domain_rect(r)).collect();
+        let target_frames = lumen_domain::window_layout::swap_frames(&current_frames)
+            .with_context(|| {
+                localize(
+                    is_zh,
+                    "无法计算互换窗口位置",
+                    "unable to compute swapped frames",
+                )
+            })?;
+
+        self.apply_permuted_frames(
+            backend,
+            &eligible,
+            &target_frames,
+            &work_area,
+            skipped_elevated,
+            is_zh,
+        )
+    }
+
+    fn rotate_windows(
+        &mut self,
+        backend: &mut dyn WindowPlatform,
+        planner: &WindowLayoutPlanner,
+        target_hwnd: Option<isize>,
+        launcher_hwnd: Option<isize>,
+        clockwise: bool,
+        is_zh: bool,
+    ) -> Result<WindowExecReport> {
+        let MonitorEligibleWindows {
+            display_idx,
+            mut eligible,
+            skipped_elevated,
+        } = self.collect_eligible_monitor_windows(
+            backend,
+            planner,
+            target_hwnd,
+            launcher_hwnd,
+            is_zh,
+        )?;
+        if eligible.len() < 2 {
+            if skipped_elevated > 0 {
+                return Ok(WindowExecReport {
+                    moved_count: 0,
+                    skipped_elevated,
+                    restored_count: 0,
+                    message: Some(if is_zh {
+                        format!("已跳过 {skipped_elevated} 个高权限窗口（UIPI 保护）")
+                    } else {
+                        format!("Skipped {skipped_elevated} elevated window(s) due to UIPI")
+                    }),
+                });
+            }
+            bail!(
+                "{}",
+                localize(
+                    is_zh,
+                    "当前显示器至少需要 2 个可操作窗口才能轮换位置",
+                    "at least 2 eligible windows on active monitor are required to rotate",
+                )
+            );
+        }
+
+        let work_area = planner.displays()[display_idx].work_area;
+        eligible.truncate(4);
+        sort_windows_for_rotation(&mut eligible);
+
+        let current_frames: Vec<lumen_domain::window_layout::Rect> =
+            eligible.iter().map(|(_, r)| px_to_domain_rect(r)).collect();
+        let target_frames = lumen_domain::window_layout::rotate_frames(&current_frames, clockwise)
+            .with_context(|| {
+                localize(
+                    is_zh,
+                    "无法计算轮换窗口位置",
+                    "unable to compute rotated frames",
+                )
+            })?;
+
+        self.apply_permuted_frames(
+            backend,
+            &eligible,
+            &target_frames,
+            &work_area,
+            skipped_elevated,
+            is_zh,
+        )
+    }
+}
+
+#[cfg(any(windows, test))]
+fn px_to_domain_rect(r: &RectPx) -> lumen_domain::window_layout::Rect {
+    lumen_domain::window_layout::Rect::new(
+        f64::from(r.left),
+        f64::from(r.top),
+        f64::from(r.width()),
+        f64::from(r.height()),
+    )
+}
+
+#[cfg(any(windows, test))]
+fn domain_rect_to_px(r: lumen_domain::window_layout::Rect) -> RectPx {
+    RectPx::from_xywh(
+        r.x.round() as i32,
+        r.y.round() as i32,
+        r.width.round() as i32,
+        r.height.round() as i32,
+    )
+}
+
+#[cfg(any(windows, test))]
+fn sort_windows_for_rotation(windows: &mut [(isize, RectPx)]) {
+    if windows.len() <= 1 {
+        return;
+    }
+    if windows.len() == 2 {
+        let dy = (windows[0].1.center_y() - windows[1].1.center_y()).abs();
+        let dx = (windows[0].1.center_x() - windows[1].1.center_x()).abs();
+        if dy > dx {
+            windows.sort_by_key(|(_, r)| (r.center_y(), r.center_x()));
+        } else {
+            windows.sort_by_key(|(_, r)| (r.center_x(), r.center_y()));
+        }
+        return;
+    }
+
+    let min_cx = windows.iter().map(|(_, r)| r.center_x()).min().unwrap_or(0);
+    let max_cx = windows.iter().map(|(_, r)| r.center_x()).max().unwrap_or(0);
+    let min_cy = windows.iter().map(|(_, r)| r.center_y()).min().unwrap_or(0);
+    let max_cy = windows.iter().map(|(_, r)| r.center_y()).max().unwrap_or(0);
+    let min_w = windows
+        .iter()
+        .map(|(_, r)| r.width())
+        .min()
+        .unwrap_or(1)
+        .max(1);
+    let min_h = windows
+        .iter()
+        .map(|(_, r)| r.height())
+        .min()
+        .unwrap_or(1)
+        .max(1);
+
+    // Collinear columns (e.g., 3 side-by-side panes): order left-to-right.
+    if max_cy - min_cy <= min_h / 3 {
+        windows.sort_by_key(|(_, r)| (r.center_x(), r.center_y()));
+        return;
+    }
+    // Collinear rows (e.g., 3 or 4 stacked portrait panes): order top-to-bottom.
+    if max_cx - min_cx <= min_w / 3 {
+        windows.sort_by_key(|(_, r)| (r.center_y(), r.center_x()));
+        return;
+    }
+
+    // 2D layouts (Master-Stack 3 panes or 2x2 Grid 4 panes): sort clockwise around centroid
+    // starting from West (-pi) -> Top-Left -> Top-Right -> Bottom-Right -> Bottom-Left.
+    let n = windows.len() as f64;
+    let mean_x: f64 = windows
+        .iter()
+        .map(|(_, r)| f64::from(r.center_x()))
+        .sum::<f64>()
+        / n;
+    let mean_y: f64 = windows
+        .iter()
+        .map(|(_, r)| f64::from(r.center_y()))
+        .sum::<f64>()
+        / n;
+    let cw_angle = |r: &RectPx| -> f64 {
+        let dx = f64::from(r.center_x()) - mean_x;
+        let dy = f64::from(r.center_y()) - mean_y;
+        if dy.abs() < 1e-6 && dx < 0.0 {
+            -std::f64::consts::PI
+        } else {
+            dy.atan2(dx)
+        }
+    };
+    windows.sort_by(|(_, a), (_, b)| {
+        cw_angle(a)
+            .total_cmp(&cw_angle(b))
+            .then_with(|| a.top.cmp(&b.top))
+            .then_with(|| a.left.cmp(&b.left))
+    });
 }
 
 #[cfg(any(windows, test))]
@@ -2172,6 +2634,95 @@ impl WindowPlatform for Win32WindowPlatform {
         let fg = unsafe { GetForegroundWindow() };
         (!fg.0.is_null()).then_some(fg.0 as isize)
     }
+
+    fn is_window_elevated(&self, hwnd: isize) -> bool {
+        use std::ffi::c_void;
+        use std::sync::OnceLock;
+        use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HWND};
+        use windows::Win32::Security::{
+            GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation,
+            TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel,
+        };
+        use windows::Win32::System::Threading::{
+            GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+        use windows_core::HRESULT;
+
+        struct HandleDrop(HANDLE);
+        impl Drop for HandleDrop {
+            fn drop(&mut self) {
+                if !self.0.is_invalid() {
+                    unsafe {
+                        let _ = CloseHandle(self.0);
+                    }
+                }
+            }
+        }
+
+        fn token_integrity_rid(process: HANDLE) -> Result<u32, windows_core::Error> {
+            let mut token = HANDLE::default();
+            unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }?;
+            let _tok_guard = HandleDrop(token);
+            let mut needed = 0u32;
+            let _ =
+                unsafe { GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut needed) };
+            if needed == 0 || needed > 1024 {
+                return Ok(0x2000);
+            }
+            let mut buf = vec![0u8; needed as usize];
+            unsafe {
+                GetTokenInformation(
+                    token,
+                    TokenIntegrityLevel,
+                    Some(buf.as_mut_ptr().cast()),
+                    needed,
+                    &mut needed,
+                )
+            }?;
+            let label = unsafe { &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL) };
+            let sid = label.Label.Sid;
+            if sid.0.is_null() {
+                return Ok(0x2000);
+            }
+            let count_ptr = unsafe { GetSidSubAuthorityCount(sid) };
+            if count_ptr.is_null() {
+                return Ok(0x2000);
+            }
+            let count = unsafe { *count_ptr };
+            if count == 0 {
+                return Ok(0x2000);
+            }
+            let rid_ptr = unsafe { GetSidSubAuthority(sid, u32::from(count - 1)) };
+            if rid_ptr.is_null() {
+                return Ok(0x2000);
+            }
+            Ok(unsafe { *rid_ptr })
+        }
+
+        static SELF_INTEGRITY_RID: OnceLock<u32> = OnceLock::new();
+        let self_rid = *SELF_INTEGRITY_RID
+            .get_or_init(|| token_integrity_rid(unsafe { GetCurrentProcess() }).unwrap_or(0x2000));
+
+        let handle = HWND(hwnd as *mut c_void);
+        let mut pid = 0u32;
+        let _ = unsafe { GetWindowThreadProcessId(handle, Some(&mut pid)) };
+        if pid == 0 {
+            return false;
+        }
+        let proc_handle =
+            match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+                Ok(h) => h,
+                Err(err) => {
+                    return err.code() == HRESULT::from_win32(ERROR_ACCESS_DENIED.0);
+                }
+            };
+        let _proc_guard = HandleDrop(proc_handle);
+        match token_integrity_rid(proc_handle) {
+            Ok(target_rid) => target_rid > self_rid,
+            Err(err) => err.code() == HRESULT::from_win32(ERROR_ACCESS_DENIED.0),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2363,6 +2914,10 @@ mod tests {
         fn foreground_window(&self) -> Option<isize> {
             self.foreground
         }
+
+        fn is_window_elevated(&self, hwnd: isize) -> bool {
+            self.elevated.contains(&hwnd)
+        }
     }
 
     #[test]
@@ -2493,5 +3048,135 @@ mod tests {
         assert_eq!(r_batch_rest.restored_count, 2);
         assert_eq!(platform.windows[&101], orig_1);
         assert_eq!(platform.windows[&102], orig_2);
+    }
+
+    #[test]
+    fn parse_window_query_swap_rotate_and_chinese_aliases() {
+        for (query, expected) in [
+            ("win swap", WindowCommand::Swap),
+            ("win rotate", WindowCommand::Rotate),
+            ("win cycle", WindowCommand::Rotate),
+            ("win rotate-ccw", WindowCommand::RotateCcw),
+            ("win 互换", WindowCommand::Swap),
+            ("win 轮换", WindowCommand::Rotate),
+            ("win 逆时针轮换", WindowCommand::RotateCcw),
+            ("窗口 互换", WindowCommand::Swap),
+            ("分屏 轮换", WindowCommand::Rotate),
+            ("窗口 逆时针轮换", WindowCommand::RotateCcw),
+        ] {
+            let matches = parse_window_query(query, true);
+            assert!(
+                !matches.is_empty(),
+                "query `{query}` should match window command"
+            );
+            assert_eq!(
+                matches[0].command, expected,
+                "query `{query}` top hit should be {expected:?}, got {:?}",
+                matches[0]
+            );
+        }
+        assert!(
+            parse_window_query("互换双窗", true).is_empty(),
+            "unprefixed normal query must not hijack local file search"
+        );
+    }
+
+    #[test]
+    fn swap_and_rotate_windows_preserve_ratios_skip_elevated_and_push_restore_stack() {
+        let display = DisplayWorkArea {
+            monitor: RectPx::new(0, 0, 1920, 1080),
+            work_area: RectPx::new(0, 0, 1920, 1040),
+            is_primary: true,
+        };
+        let left_two_thirds = RectPx::new(0, 0, 1276, 1040);
+        let right_one_third = RectPx::new(1284, 0, 1920, 1040);
+        let elevated_rect = RectPx::new(200, 200, 900, 700);
+
+        let mut platform = MockWindowPlatform {
+            displays: vec![display],
+            windows: HashMap::from([
+                (101, left_two_thirds),
+                (102, right_one_third),
+                (999, elevated_rect),
+            ]),
+            order: vec![999, 101, 102],
+            elevated: HashSet::from([999]),
+            failing: HashSet::new(),
+            min_widths: HashMap::new(),
+            foreground: Some(101),
+        };
+        let mut controller = WindowController::new();
+
+        // 1. Swap preserves the 2:1 split ratio on the left (102 takes left 2/3, 101 takes right 1/3)
+        //    and strictly skips UIPI-elevated window 999 without touching it.
+        let r_swap = controller
+            .execute_with_backend(
+                &mut platform,
+                &WindowCommand::Swap,
+                Some(101),
+                Some(777),
+                false,
+            )
+            .expect("swap 2 eligible windows");
+        assert_eq!(r_swap.moved_count, 2);
+        assert_eq!(r_swap.skipped_elevated, 1);
+        assert_eq!(platform.windows[&999], elevated_rect);
+        assert_eq!(platform.windows[&102].left, 0);
+        assert_eq!(platform.windows[&102].width(), left_two_thirds.width());
+        assert_eq!(platform.windows[&101].right, 1920);
+        assert_eq!(platform.windows[&101].width(), right_one_third.width());
+
+        // Restore undoes the swap back to exact original frames.
+        let r_undo = controller
+            .execute_with_backend(
+                &mut platform,
+                &WindowCommand::Restore,
+                Some(101),
+                Some(777),
+                false,
+            )
+            .expect("restore swap");
+        assert_eq!(r_undo.restored_count, 2);
+        assert_eq!(platform.windows[&101], left_two_thirds);
+        assert_eq!(platform.windows[&102], right_one_third);
+
+        // 2. 3-window clockwise & counter-clockwise rotation (Left, Top-Right, Bottom-Right).
+        let slot_left = RectPx::new(0, 0, 956, 1040);
+        let slot_tr = RectPx::new(964, 0, 1920, 516);
+        let slot_br = RectPx::new(964, 524, 1920, 1040);
+        platform.windows.insert(101, slot_left);
+        platform.windows.insert(102, slot_tr);
+        platform.windows.insert(103, slot_br);
+        platform.order = vec![101, 102, 103];
+        platform.elevated.clear();
+
+        let r_cw = controller
+            .execute_with_backend(
+                &mut platform,
+                &WindowCommand::Rotate,
+                Some(101),
+                Some(777),
+                false,
+            )
+            .expect("rotate clockwise");
+        assert_eq!(r_cw.moved_count, 3);
+        // Clockwise: Left(101) -> Top-Right, Top-Right(102) -> Bottom-Right, Bottom-Right(103) -> Left.
+        assert_eq!(platform.windows[&101], slot_tr);
+        assert_eq!(platform.windows[&102], slot_br);
+        assert_eq!(platform.windows[&103], slot_left);
+
+        let r_ccw = controller
+            .execute_with_backend(
+                &mut platform,
+                &WindowCommand::RotateCcw,
+                Some(101),
+                Some(777),
+                false,
+            )
+            .expect("rotate counter-clockwise");
+        assert_eq!(r_ccw.moved_count, 3);
+        assert_eq!(platform.windows[&101], slot_left);
+        assert_eq!(platform.windows[&102], slot_tr);
+        assert_eq!(platform.windows[&103], slot_br);
     }
 }

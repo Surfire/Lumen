@@ -24,7 +24,9 @@
 
 欢迎使用 **Lumen v0.15.0**！如果你刚安装好 Lumen，建议先花 1 分钟浏览 **快速安装与上手**，然后按需查阅各项效率功能：
 
-> **新用户推荐先看（3 分钟上手）**：[**▶ Lumen v0.9.1 官方新手导览视频（B 站 · 作者原声）**](https://www.bilibili.com/video/BV1r3koznEvo/) — 23 秒全景速览 + 8 章手把手实操，看完只记 3 个键（热键 · `?` · `Tab`），也可在 [官网主页](https://surfire.github.io/Lumen/#demos) 免登录直接播放。
+> **官方视频导览（3 分钟上手）**：
+> - [**▶ Lumen v0.15.0 3 分钟实机导览（B 站 · 最新功能全景）**](https://www.bilibili.com/video/BV1KMS7zvEh6/) — 覆盖毫秒级全盘检索、文件弹窗秒切、离线以文搜图 `img` 与 Personal Agent 2.0 核心工作流。
+> - [**▶ Lumen v0.9.1 官方新手导览视频（B 站 · 作者原声）**](https://www.bilibili.com/video/BV1r3koznEvo/) — 23 秒全景速览 + 8 章手把手实操，看完只记 3 个键（热键 · `?` · `Tab`），也可在 [官网主页](https://surfire.github.io/Lumen/#demos) 免登录直接播放。
 
 | 主题分类 | 文档页面 | 你将了解 |
 | :--- | :--- | :--- |
@@ -46,6 +48,10 @@
 ## 🇺🇸 English Documentation
 
 Welcome to the **Lumen v0.15.0** Wiki! Start with **Installation & 1-Minute Setup**, then dive into the workflows you use every day across **macOS** and **Windows**:
+
+> **Featured Video Walkthroughs (3-Minute Tours)**:
+> - [**▶ Lumen v0.15.0 3-Minute Walkthrough (Bilibili)**](https://www.bilibili.com/video/BV1KMS7zvEh6/) — Live walkthrough of millisecond whole-disk search, Open/Save Quick Switch, offline image search (`img`), and Personal Agent 2.0.
+> - [**▶ Lumen v0.9.1 Beginner Onboarding Tour (Bilibili · Creator Voiceover)**](https://www.bilibili.com/video/BV1r3koznEvo/) — 23-second overview + 8 hands-on chapters built around 3 keys (Hotkey · `?` · `Tab`), also playable without login on the [official website](https://surfire.github.io/Lumen/#demos).
 
 | Category | Guide | What You Will Learn |
 | :--- | :--- | :--- |

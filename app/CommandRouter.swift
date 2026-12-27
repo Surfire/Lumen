@@ -1,7 +1,7 @@
 import Foundation
 
 /// Pure command router & zero-prefix smart intent classifier extracted from `LumenApp.swift`.
-/// Keeps deterministic command verbs (`tr`, `qa`, `ai`, `img`, `cb`, `win`, `?`) rock-solid
+/// Keeps deterministic command verbs (`tr`, `qa`, `ai`, `img`, `cb`, `win`, `tab`, `?`) rock-solid
 /// while allowing Tab directory scoping to compose cleanly with `qa`/`ai`, `img`, `tr`, and scripts.
 enum CommandRouter {
     struct Resolution: Equatable {

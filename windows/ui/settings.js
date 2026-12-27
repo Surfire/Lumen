@@ -42,6 +42,15 @@
   const VK_LWIN = 0x5b;
   const VK_RWIN = 0x5c;
 
+  const TILING_HOTKEY_ACTIONS = [
+    { id: "left_half", key: "settings.tiling_hotkey.left_half", zh: "左半屏", en: "Left Half" },
+    { id: "right_half", key: "settings.tiling_hotkey.right_half", zh: "右半屏", en: "Right Half" },
+    { id: "maximize", key: "settings.tiling_hotkey.maximize", zh: "最大化", en: "Maximize" },
+    { id: "center", key: "settings.tiling_hotkey.center", zh: "居中", en: "Center" },
+    { id: "swap", key: "settings.tiling_hotkey.swap", zh: "互换双窗", en: "Swap Two Windows" },
+    { id: "rotate", key: "settings.tiling_hotkey.rotate", zh: "轮换窗口", en: "Rotate Windows" },
+  ];
+
   const VK_LABELS = {
     0x20: "Space",
     0x0d: "Enter",
@@ -121,6 +130,13 @@
     panelQuickKeybindingsDetails: document.getElementById("panel-quick-keybindings-details"),
     panelQuickKeybindingsMeta: document.getElementById("panel-quick-keybindings-meta"),
     panelQuickKeybindingsList: document.getElementById("panel-quick-keybindings-list"),
+    tilingHotkeysDetails: document.getElementById("tiling-hotkeys-details"),
+    tilingHotkeysSummaryTitle: document.getElementById("tiling-hotkeys-summary-title"),
+    tilingHotkeysSummaryMeta: document.getElementById("tiling-hotkeys-summary-meta"),
+    tilingHotkeysDesc: document.getElementById("tiling-hotkeys-desc"),
+    tilingHotkeyConflictBanner: document.getElementById("tiling-hotkey-conflict-banner"),
+    tilingHotkeysList: document.getElementById("tiling-hotkeys-list"),
+    openQuickTourBtn: document.getElementById("open-quick-tour-btn"),
     fileActionHelpNote: document.getElementById("file-action-help-note"),
     aboutKeybindingsSummary: document.getElementById("about-keybindings-summary"),
     aboutOpenKeybindingsBtn: document.getElementById("about-open-keybindings-btn"),
@@ -145,6 +161,7 @@
     clipboardHotkeyRecordBtn: document.getElementById("clipboard-hotkey-record-btn"),
     clipboardHotkeyClearBtn: document.getElementById("clipboard-hotkey-clear-btn"),
     clipboardHotkeyConflictBanner: document.getElementById("clipboard-hotkey-conflict-banner"),
+    clipboardSensitiveTtlSelect: document.getElementById("clipboard-sensitive-ttl-select"),
     clipboardLimitRange: document.getElementById("clipboard-limit-range"),
     clipboardLimitInput: document.getElementById("clipboard-limit-input"),
     clipDeleteConfirm: document.getElementById("clip-delete-confirm"),
@@ -159,6 +176,7 @@
     clipboardIgnoredAppsList: document.getElementById("clipboard-ignored-apps-list"),
     clipboardItemsSummary: document.getElementById("clipboard-items-summary"),
     clipboardItemsList: document.getElementById("clipboard-items-list"),
+    browserTabsBlendToggle: document.getElementById("browser-tabs-blend-toggle"),
     bookmarksEnabledToggle: document.getElementById("bookmarks-enabled-toggle"),
     currencyAutoToggle: document.getElementById("currency-auto-toggle"),
     currencyRefreshBtn: document.getElementById("currency-refresh-btn"),
@@ -528,12 +546,16 @@
     local_openai_test_result: null,
     keybindings: [],
     keybinding_conflict: null,
+    tiling_hotkey_statuses: {},
+    clipboard_sensitive_ttl_secs: 90,
+    browser_tabs_blend_enabled: true,
   };
 
   const kbRegistry = window.LumenKeybindings
     ? window.LumenKeybindings.createRegistry()
     : null;
   let recordingPanelActionId = null;
+  let recordingTilingAction = null;
 
   let scopeDraft = cloneScope(snapshot.index_scope);
   let scopeDirty = false;
@@ -1293,6 +1315,9 @@
     if (next && recordingClipboardHotkey) {
       stopClipboardHotkeyRecording(true);
     }
+    if (next && recordingTilingAction) {
+      stopTilingHotkeyRecording(false);
+    }
     const changed = recordingHotkey !== next;
     recordingHotkey = next;
     pendingStandaloneWinVk = null;
@@ -1316,6 +1341,9 @@
     if (next && recordingPanelActionId) {
       stopPanelKeybindingRecording(true);
     }
+    if (next && recordingTilingAction) {
+      stopTilingHotkeyRecording(true);
+    }
     const changed = recordingClipboardHotkey !== next;
     recordingClipboardHotkey = next;
     renderClipboardHotkeySection();
@@ -1329,6 +1357,31 @@
     setClipboardHotkeyRecording(false, notifyHost);
   }
 
+  function setTilingHotkeyRecording(actionId, notifyHost = true) {
+    const next = actionId || null;
+    if (next && recordingHotkey) {
+      stopHotkeyRecording(false);
+    }
+    if (next && recordingClipboardHotkey) {
+      stopClipboardHotkeyRecording(true);
+    }
+    if (next && recordingPanelActionId) {
+      stopPanelKeybindingRecording(true);
+    }
+    const wasActive = Boolean(recordingTilingAction);
+    const isActive = Boolean(next);
+    recordingTilingAction = next;
+    renderTilingHotkeysSection();
+    if (notifyHost && wasActive !== isActive) {
+      postToHost({ type: "set_hotkey_recording", active: isActive });
+    }
+  }
+
+  function stopTilingHotkeyRecording(notifyHost = true) {
+    if (!recordingTilingAction) return;
+    setTilingHotkeyRecording(null, notifyHost);
+  }
+
   function setPanelKeybindingRecording(actionId, notifyHost = true) {
     const next = actionId || null;
     if (next && recordingHotkey) {
@@ -1336,6 +1389,9 @@
     }
     if (next && recordingClipboardHotkey) {
       stopClipboardHotkeyRecording(true);
+    }
+    if (next && recordingTilingAction) {
+      stopTilingHotkeyRecording(true);
     }
     const wasActive = Boolean(recordingPanelActionId);
     const isActive = Boolean(next);
@@ -1354,6 +1410,7 @@
   function setActiveTab(tabName, updateHash) {
     stopHotkeyRecording();
     stopClipboardHotkeyRecording();
+    stopTilingHotkeyRecording();
     stopPanelKeybindingRecording();
     if (window.LumenSettingsAssist && typeof window.LumenSettingsAssist.closeHelpPopover === "function") {
       window.LumenSettingsAssist.closeHelpPopover();
@@ -1737,6 +1794,144 @@
     }
   }
 
+  function renderTilingHotkeysSection() {
+    if (!dom.tilingHotkeysList) return;
+    const statuses =
+      snapshot.tiling_hotkey_statuses && typeof snapshot.tiling_hotkey_statuses === "object"
+        ? snapshot.tiling_hotkey_statuses
+        : {};
+
+    if (dom.tilingHotkeysSummaryTitle) {
+      dom.tilingHotkeysSummaryTitle.textContent = tKeyWithFallback(
+        "settings.tiling_hotkeys_title",
+        "全局窗口平铺快捷键（可选）",
+        "Global Window Tiling Hotkeys (Optional)"
+      );
+    }
+    if (dom.tilingHotkeysDesc) {
+      dom.tilingHotkeysDesc.textContent = tKeyWithFallback(
+        "settings.tiling_hotkeys_desc",
+        "默认全部关闭，绝不抢占系统快捷键；仅按需录制常用分屏动作。",
+        "Disabled by default so system shortcuts are never hijacked. Record only the actions you want."
+      );
+    }
+
+    let activeCount = 0;
+    const conflicts = [];
+    dom.tilingHotkeysList.textContent = "";
+
+    for (const spec of TILING_HOTKEY_ACTIONS) {
+      const status = statuses[spec.id] || null;
+      const shortcutText = (status && status.shortcut) || "";
+      const conflictText = (status && status.conflict) || "";
+      if (shortcutText) {
+        activeCount += 1;
+      }
+      if (conflictText) {
+        conflicts.push(`${tKeyWithFallback(spec.key, spec.zh, spec.en)}: ${conflictText}`);
+      }
+
+      const isRecordingThis = recordingTilingAction === spec.id;
+      const row = document.createElement("div");
+      row.className = "kb-row";
+      row.dataset.tilingAction = spec.id;
+
+      const labelWrap = document.createElement("div");
+      labelWrap.className = "kb-row-label";
+      const nameSpan = document.createElement("span");
+      nameSpan.textContent = tKeyWithFallback(spec.key, spec.zh, spec.en);
+      labelWrap.appendChild(nameSpan);
+      if (shortcutText) {
+        const dot = document.createElement("span");
+        dot.className = "kb-dot";
+        dot.title = t("已启用", "Active");
+        labelWrap.appendChild(dot);
+      }
+      if (conflictText) {
+        const warnBadge = document.createElement("span");
+        warnBadge.className = "kb-ext-badge";
+        warnBadge.textContent = t("冲突", "Conflict");
+        warnBadge.title = conflictText;
+        labelWrap.appendChild(warnBadge);
+      }
+      row.appendChild(labelWrap);
+
+      const controls = document.createElement("div");
+      controls.className = "kb-row-controls";
+
+      const caps = document.createElement("div");
+      caps.className = "keycaps" + (isRecordingThis ? " is-recording" : "");
+      if (isRecordingThis) {
+        caps.textContent = t(
+          "请按下组合键或功能键（Esc 取消）",
+          "Press a modifier combo or F-key (Esc cancels)"
+        );
+      } else if (shortcutText) {
+        for (const tok of shortcutText.split("+").filter(Boolean)) {
+          const kbd = document.createElement("kbd");
+          kbd.textContent = tok;
+          caps.appendChild(kbd);
+        }
+      } else {
+        const unbound = document.createElement("span");
+        unbound.className = "kb-unbound";
+        unbound.textContent = t("未设置", "Off");
+        caps.appendChild(unbound);
+      }
+      controls.appendChild(caps);
+
+      const recBtn = document.createElement("button");
+      recBtn.type = "button";
+      recBtn.className = "btn btn-secondary btn-sm tiling-hotkey-record-btn";
+      recBtn.dataset.tilingAction = spec.id;
+      recBtn.textContent = isRecordingThis ? t("取消", "Cancel") : t("录制", "Record");
+      recBtn.addEventListener("click", () => {
+        if (recordingTilingAction === spec.id) {
+          stopTilingHotkeyRecording(true);
+        } else {
+          setTilingHotkeyRecording(spec.id, true);
+        }
+      });
+      controls.appendChild(recBtn);
+
+      const clearBtn = document.createElement("button");
+      clearBtn.type = "button";
+      clearBtn.className = "btn btn-secondary btn-sm tiling-hotkey-clear-btn";
+      clearBtn.dataset.tilingAction = spec.id;
+      clearBtn.textContent = t("清除", "Clear");
+      clearBtn.disabled = !shortcutText && !conflictText;
+      clearBtn.addEventListener("click", () => {
+        stopTilingHotkeyRecording(true);
+        postToHost({ type: "set_tiling_hotkey", action: spec.id, shortcut: null });
+      });
+      controls.appendChild(clearBtn);
+
+      row.appendChild(controls);
+      dom.tilingHotkeysList.appendChild(row);
+    }
+
+    if (dom.tilingHotkeysSummaryMeta) {
+      dom.tilingHotkeysSummaryMeta.classList.toggle(
+        "is-customized",
+        activeCount > 0 || conflicts.length > 0
+      );
+      dom.tilingHotkeysSummaryMeta.textContent =
+        activeCount > 0
+          ? t(`已启用 ${activeCount} 项`, `${activeCount} active`)
+          : t("默认全部关闭", "All off by default");
+    }
+
+    if (dom.tilingHotkeyConflictBanner) {
+      if (conflicts.length > 0) {
+        dom.tilingHotkeyConflictBanner.hidden = false;
+        dom.tilingHotkeyConflictBanner.textContent = `${t("快捷键冲突：", "Shortcut conflict: ")}${conflicts.join(" · ")}`;
+      } else {
+        dom.tilingHotkeyConflictBanner.hidden = true;
+        dom.tilingHotkeyConflictBanner.textContent = "";
+      }
+    }
+  }
+
   function buildPanelKeybindingRow(item) {
     const KB = window.LumenKeybindings;
     const isRecordingThis = recordingPanelActionId === item.action_id;
@@ -2093,6 +2288,14 @@
     dom.launchAtLoginToggle.checked = Boolean(snapshot.launch_at_login);
     renderHotkeySection();
     renderPanelKeybindingsSection();
+    renderTilingHotkeysSection();
+    if (dom.openQuickTourBtn) {
+      dom.openQuickTourBtn.textContent = tKeyWithFallback(
+        "onboarding.tour_reopen_btn",
+        "打开 30 秒功能速览",
+        "Open 30s Quick Tour"
+      );
+    }
 
     const activeTheme = String(snapshot.theme_mode || "system").toLowerCase();
     dom.themeSegmented.querySelectorAll(".seg-btn").forEach((btn) => {
@@ -2127,6 +2330,11 @@
       dom.clipDeleteConfirm.checked = !snapshot.skip_clip_delete_confirmation;
     }
     renderClipboardHotkeySection();
+    if (dom.clipboardSensitiveTtlSelect) {
+      const rawTtl = Number(snapshot.clipboard_sensitive_ttl_secs);
+      const normalizedTtl = [0, 60, 90, 120].includes(rawTtl) ? rawTtl : 90;
+      dom.clipboardSensitiveTtlSelect.value = String(normalizedTtl);
+    }
 
     if (dom.clipboardMigrationBanner) {
       const migrationPending = Boolean(snapshot.clipboard_migration_pending);
@@ -2227,6 +2435,15 @@
           pin.className = "badge badge-accent";
           pin.textContent = t("已置顶", "Pinned");
           top.appendChild(pin);
+        } else if (typeof item.expires_at_ms === "number" && item.expires_at_ms > 0) {
+          const exp = document.createElement("span");
+          exp.className = "badge badge-warn";
+          exp.textContent = tKeyWithFallback(
+            "clipboard.badge.expiring",
+            "敏感 · 自动过期",
+            "Auto-expires"
+          );
+          top.appendChild(exp);
         }
         main.appendChild(top);
 
@@ -2287,6 +2504,9 @@
       }
     }
 
+    if (dom.browserTabsBlendToggle) {
+      dom.browserTabsBlendToggle.checked = snapshot.browser_tabs_blend_enabled !== false;
+    }
     dom.bookmarksEnabledToggle.checked = Boolean(snapshot.bookmarks_enabled);
     dom.currencyAutoToggle.checked = Boolean(snapshot.currency_auto_refresh);
     const formattedTime = formatTimestamp(snapshot.currency_updated_at);
@@ -4918,15 +5138,23 @@
       });
     }
 
+    if (dom.openQuickTourBtn) {
+      dom.openQuickTourBtn.addEventListener("click", () => {
+        postToHost({ type: "open_quick_tour" });
+      });
+    }
+
     window.addEventListener("blur", () => {
       stopHotkeyRecording(true);
       stopClipboardHotkeyRecording(true);
+      stopTilingHotkeyRecording(true);
       stopPanelKeybindingRecording(true);
     });
     document.addEventListener("visibilitychange", () => {
       if (document.hidden) {
         stopHotkeyRecording(true);
         stopClipboardHotkeyRecording(true);
+        stopTilingHotkeyRecording(true);
         stopPanelKeybindingRecording(true);
       }
     });
@@ -5042,6 +5270,65 @@
         const shortcut = formatHotkeyString(modifiers, vk);
         stopClipboardHotkeyRecording(false);
         postToHost({ type: "set_clipboard_hotkey", shortcut });
+        return;
+      }
+      if (recordingTilingAction) {
+        if (e.repeat) {
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
+        const key = String(e.key || "");
+        const code = String(e.code || "");
+        if (
+          MODIFIER_CODES.has(code) ||
+          key === "Control" ||
+          key === "Shift" ||
+          key === "Alt" ||
+          key === "AltGraph" ||
+          key === "Meta" ||
+          key === "OS"
+        ) {
+          return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        if (code === "Escape" || key === "Escape") {
+          stopTilingHotkeyRecording(true);
+          return;
+        }
+        let modifiers = 0;
+        if (e.altKey) modifiers |= MOD_ALT;
+        if (e.ctrlKey) modifiers |= MOD_CONTROL;
+        if (e.shiftKey) modifiers |= MOD_SHIFT;
+        if (e.metaKey) modifiers |= MOD_WIN;
+
+        const vk = domEventToVk(e);
+        if (!vk) {
+          showToast(
+            t(
+              "不支持此按键，请使用字母、数字、空格或功能键。",
+              "Unsupported key. Use letters, digits, Space, or F-keys."
+            ),
+            true
+          );
+          return;
+        }
+        const isFunctionKey = vk >= 0x70 && vk <= 0x87;
+        if (modifiers === 0 && !isFunctionKey) {
+          showToast(
+            t(
+              "请搭配 Ctrl / Alt / Shift / Win 修饰键，或使用功能键。",
+              "Combine with Ctrl, Alt, Shift, or Win, or use an F-key."
+            ),
+            true
+          );
+          return;
+        }
+        const targetAction = recordingTilingAction;
+        const shortcut = formatHotkeyString(modifiers, vk);
+        stopTilingHotkeyRecording(true);
+        postToHost({ type: "set_tiling_hotkey", action: targetAction, shortcut });
         return;
       }
       if (!recordingHotkey) return;
@@ -5339,6 +5626,23 @@
       postToHost({ type: "clean_clips", ...cleanupFilter() });
       renderGeneralTab();
     });
+
+    if (dom.clipboardSensitiveTtlSelect) {
+      dom.clipboardSensitiveTtlSelect.addEventListener("change", () => {
+        const raw = Number(dom.clipboardSensitiveTtlSelect.value);
+        const ttl = [0, 60, 90, 120].includes(raw) ? raw : 90;
+        snapshot.clipboard_sensitive_ttl_secs = ttl;
+        postToHost({ type: "set_clipboard_sensitive_ttl", ttl_secs: ttl });
+      });
+    }
+
+    if (dom.browserTabsBlendToggle) {
+      dom.browserTabsBlendToggle.addEventListener("change", () => {
+        const enabled = Boolean(dom.browserTabsBlendToggle.checked);
+        snapshot.browser_tabs_blend_enabled = enabled;
+        postToHost({ type: "set_browser_tabs_blend_enabled", enabled });
+      });
+    }
 
     dom.bookmarksEnabledToggle.addEventListener("change", () => {
       postToHost({ type: "set_bookmarks_enabled", enabled: dom.bookmarksEnabledToggle.checked });
@@ -6176,7 +6480,12 @@
         getLocaleIsZh: () => isZh(),
         onNavigate: (tab) => setActiveTab(tab, true),
         isRecordingShortcut: () =>
-          Boolean(recordingHotkey || recordingClipboardHotkey || recordingPanelActionId),
+          Boolean(
+            recordingHotkey ||
+            recordingClipboardHotkey ||
+            recordingTilingAction ||
+            recordingPanelActionId
+          ),
       });
     }
     applySettingsTarget(window.location.hash, false);

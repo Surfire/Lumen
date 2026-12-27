@@ -27,6 +27,53 @@ pub const VK_LMENU: u32 = 0xA4;
 pub const VK_RMENU: u32 = 0xA5;
 /// Distinct Win32 `RegisterHotKey` ID for the standalone global Clipboard History shortcut.
 pub const CLIPBOARD_HOTKEY_ID: i32 = 2;
+/// Base Win32 `RegisterHotKey` ID (`0x4C70..=0x4C75`) for the 6 optional global window tiling shortcuts (`#166`).
+pub const TILING_HOTKEY_BASE_ID: i32 = 0x4C70;
+
+/// Maps a [`lumen_domain::window_layout::TilingHotkeyAction`] to its dedicated Win32 `RegisterHotKey` ID (`0x4C70..=0x4C75`).
+pub const fn tiling_hotkey_id(action: lumen_domain::window_layout::TilingHotkeyAction) -> i32 {
+    use lumen_domain::window_layout::TilingHotkeyAction as A;
+    match action {
+        A::LeftHalf => TILING_HOTKEY_BASE_ID,
+        A::RightHalf => TILING_HOTKEY_BASE_ID + 1,
+        A::Maximize => TILING_HOTKEY_BASE_ID + 2,
+        A::Center => TILING_HOTKEY_BASE_ID + 3,
+        A::Swap => TILING_HOTKEY_BASE_ID + 4,
+        A::Rotate => TILING_HOTKEY_BASE_ID + 5,
+    }
+}
+
+/// Maps a Win32 `WM_HOTKEY` identifier in `0x4C70..=0x4C75` back to its [`lumen_domain::window_layout::TilingHotkeyAction`].
+pub const fn tiling_action_from_hotkey_id(
+    id: i32,
+) -> Option<lumen_domain::window_layout::TilingHotkeyAction> {
+    use lumen_domain::window_layout::TilingHotkeyAction as A;
+    match id {
+        0x4C70 => Some(A::LeftHalf),
+        0x4C71 => Some(A::RightHalf),
+        0x4C72 => Some(A::Maximize),
+        0x4C73 => Some(A::Center),
+        0x4C74 => Some(A::Swap),
+        0x4C75 => Some(A::Rotate),
+        _ => None,
+    }
+}
+
+/// Parses a snake_case or kebab-case tiling hotkey action slug (`"left_half"`, `"swap"`, `"rotate"`, etc.).
+pub fn parse_tiling_hotkey_action(
+    raw: &str,
+) -> Option<lumen_domain::window_layout::TilingHotkeyAction> {
+    use lumen_domain::window_layout::TilingHotkeyAction as A;
+    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "left_half" => Some(A::LeftHalf),
+        "right_half" => Some(A::RightHalf),
+        "maximize" => Some(A::Maximize),
+        "center" => Some(A::Center),
+        "swap" => Some(A::Swap),
+        "rotate" => Some(A::Rotate),
+        _ => None,
+    }
+}
 /// Maximum duration (ms) for a bare Windows key press-and-release to count as a tap.
 pub const MAX_WIN_TAP_HOLD_MS: u64 = 800;
 
@@ -1047,6 +1094,22 @@ pub fn probe_external_keybinding_conflicts(
     active_global: HotKeyConfig,
     active_clipboard_global: Option<HotKeyConfig>,
 ) -> std::collections::BTreeMap<String, String> {
+    probe_external_keybinding_conflicts_with_extra(
+        resolved,
+        active_global,
+        active_clipboard_global,
+        &[],
+    )
+}
+
+/// Variant of [`probe_external_keybinding_conflicts`] that also skips Lumen's own active optional
+/// global tiling hotkeys (`#166`).
+pub fn probe_external_keybinding_conflicts_with_extra(
+    resolved: &[lumen_domain::keybindings::ResolvedKeybinding],
+    active_global: HotKeyConfig,
+    active_clipboard_global: Option<HotKeyConfig>,
+    extra_own_globals: &[HotKeyConfig],
+) -> std::collections::BTreeMap<String, String> {
     #[cfg(windows)]
     {
         let mut conflicts = std::collections::BTreeMap::new();
@@ -1066,7 +1129,10 @@ pub fn probe_external_keybinding_conflicts(
             if cfg.is_double_tap() || cfg.is_standalone_win_key() {
                 continue;
             }
-            if cfg == active_global || active_clipboard_global == Some(cfg) {
+            if cfg == active_global
+                || active_clipboard_global == Some(cfg)
+                || extra_own_globals.contains(&cfg)
+            {
                 continue;
             }
             let is_function_key = (0x70..=0x87).contains(&cfg.vk);
@@ -1091,7 +1157,12 @@ pub fn probe_external_keybinding_conflicts(
     }
     #[cfg(not(windows))]
     {
-        let _ = (resolved, active_global, active_clipboard_global);
+        let _ = (
+            resolved,
+            active_global,
+            active_clipboard_global,
+            extra_own_globals,
+        );
         std::collections::BTreeMap::new()
     }
 }

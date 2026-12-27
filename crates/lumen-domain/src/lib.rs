@@ -5,7 +5,9 @@
 
 pub mod ai_tools;
 pub mod bookmarks;
+pub mod browser_tabs;
 pub mod calc;
+pub mod clipboard_policy;
 pub mod crypto;
 pub mod diagnostics;
 pub mod double_tap;

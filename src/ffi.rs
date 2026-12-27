@@ -1194,6 +1194,8 @@ struct DomainWindowLayoutRequest {
     display_index: Option<usize>,
     ratio: Option<String>,
     weights: Option<Vec<u32>>,
+    frames: Option<Vec<lumen_domain::window_layout::Rect>>,
+    clockwise: Option<bool>,
 }
 
 #[unsafe(no_mangle)]
@@ -1259,9 +1261,62 @@ pub unsafe extern "C" fn lumen_domain_window_layout_json(
                     "cells": cells,
                 }))
             }
+            "swap" => {
+                let frames = req.frames.context("swap requires frames")?;
+                let target = lumen_domain::window_layout::swap_frames(&frames);
+                Ok(serde_json::json!({ "frames": target }))
+            }
+            "rotate" => {
+                let frames = req.frames.context("rotate requires frames")?;
+                let target = lumen_domain::window_layout::rotate_frames(
+                    &frames,
+                    req.clockwise.unwrap_or(true),
+                );
+                Ok(serde_json::json!({ "frames": target }))
+            }
             other => bail!("unsupported window layout op: {other}"),
         }
     })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_is_sensitive_clipboard_text(text: *const c_char) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        if text.is_null() {
+            return false;
+        }
+        let Ok(raw) = (unsafe { CStr::from_ptr(text) }).to_str() else {
+            return false;
+        };
+        lumen_domain::clipboard_policy::is_sensitive_expiring_text(raw)
+    }))
+    .unwrap_or(false)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_rank_browser_tabs_json(
+    tabs_json: *const c_char,
+    query: *const c_char,
+    max_results: usize,
+    main_search_blend: bool,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| -> Option<*mut c_char> {
+        let tabs_raw = unsafe { input(tabs_json).ok()? };
+        let query_raw = unsafe { input(query).ok()? };
+        let tabs: Vec<lumen_domain::browser_tabs::BrowserTab> =
+            serde_json::from_str(tabs_raw).ok()?;
+        let ranked = lumen_domain::browser_tabs::rank_browser_tabs(
+            &tabs,
+            query_raw,
+            max_results,
+            main_search_blend,
+        );
+        let payload = serde_json::to_vec(&ranked).ok()?;
+        CString::new(payload).ok().map(CString::into_raw)
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or(ptr::null_mut())
 }
 
 #[derive(Deserialize)]
@@ -4242,5 +4297,122 @@ mod tests {
         assert_eq!(out_get.status, 200);
         assert_eq!(out_post.status, 200);
         assert_eq!(seen_methods, vec!["GET".to_owned(), "POST".to_owned()]);
+    }
+
+    #[test]
+    fn lumen_is_sensitive_clipboard_text_ffi_handles_null_invalid_utf8_and_secrets() {
+        unsafe {
+            assert!(!lumen_is_sensitive_clipboard_text(ptr::null()));
+            let invalid_utf8 = [0xff_u8, 0xfe, 0];
+            assert!(!lumen_is_sensitive_clipboard_text(
+                invalid_utf8.as_ptr().cast()
+            ));
+            assert!(!lumen_is_sensitive_clipboard_text(c"".as_ptr()));
+            assert!(!lumen_is_sensitive_clipboard_text(c"600519".as_ptr()));
+            assert!(!lumen_is_sensitive_clipboard_text(
+                c"Order #123456".as_ptr()
+            ));
+
+            let api_key = cstr("OPENAI_API_KEY=sk-proj-AbCdEfGhIjKlMnOpQr12");
+            assert!(lumen_is_sensitive_clipboard_text(api_key.as_ptr()));
+
+            let otp = cstr("【阿里云】您的验证码为 482910，5分钟内有效。");
+            assert!(lumen_is_sensitive_clipboard_text(otp.as_ptr()));
+        }
+    }
+
+    #[test]
+    fn lumen_rank_browser_tabs_json_ffi_roundtrips_and_rejects_bad_inputs() {
+        let invalid_utf8 = [0xff_u8, 0];
+        let tabs = json!([
+            {
+                "browser": "Safari",
+                "window_index": 1,
+                "tab_index": 1,
+                "title": "Rust Documentation",
+                "url": "https://doc.rust-lang.org/std/",
+                "active": false
+            },
+            {
+                "browser": "Chrome",
+                "window_index": 1,
+                "tab_index": 2,
+                "title": "Surfire/Lumen: Pull Requests",
+                "url": "https://github.com/Surfire/Lumen/pulls",
+                "active": true
+            },
+            {
+                "browser": "Chrome",
+                "window_index": 2,
+                "tab_index": 1,
+                "title": "Lumen Secret - Google Chrome (Incognito)",
+                "url": "https://github.com/Surfire/Lumen/security",
+                "active": true
+            }
+        ]);
+        let tabs_c = cjson(&tabs);
+
+        unsafe {
+            assert!(lumen_rank_browser_tabs_json(ptr::null(), c"".as_ptr(), 10, false).is_null());
+            assert!(
+                lumen_rank_browser_tabs_json(tabs_c.as_ptr(), ptr::null(), 10, false).is_null()
+            );
+            assert!(
+                lumen_rank_browser_tabs_json(
+                    invalid_utf8.as_ptr().cast(),
+                    c"lumen".as_ptr(),
+                    10,
+                    false
+                )
+                .is_null()
+            );
+            assert!(
+                lumen_rank_browser_tabs_json(c"{not_an_array}".as_ptr(), c"".as_ptr(), 10, false)
+                    .is_null()
+            );
+
+            // Explicit `tab` mode with empty query -> active first, incognito excluded.
+            let all_ranked = reply(lumen_rank_browser_tabs_json(
+                tabs_c.as_ptr(),
+                c"".as_ptr(),
+                10,
+                false,
+            ));
+            let arr = all_ranked.as_array().unwrap();
+            assert_eq!(arr.len(), 2);
+            assert_eq!(
+                arr[0]["tab"]["title"],
+                json!("Surfire/Lumen: Pull Requests")
+            );
+            assert_eq!(arr[1]["tab"]["title"], json!("Rust Documentation"));
+
+            // Main search blend -> high-confidence match only, < 2 chars returns `[]`.
+            let short_blend = reply(lumen_rank_browser_tabs_json(
+                tabs_c.as_ptr(),
+                c"l".as_ptr(),
+                10,
+                true,
+            ));
+            assert_eq!(short_blend, json!([]));
+
+            let lumen_blend = reply(lumen_rank_browser_tabs_json(
+                tabs_c.as_ptr(),
+                c"lumen".as_ptr(),
+                10,
+                true,
+            ));
+            let blend_arr = lumen_blend.as_array().unwrap();
+            assert_eq!(blend_arr.len(), 1);
+            assert_eq!(
+                blend_arr[0]["tab"]["url"],
+                json!("https://github.com/Surfire/Lumen/pulls")
+            );
+            assert!(blend_arr[0]["score"].as_i64().unwrap() >= 70);
+        }
+
+        // Also verify window_layout swap/rotate JSON bridge ops parse and permute cleanly.
+        let parse_swap = cjson(&json!({"op": "parse_command", "query": "win swap"}));
+        let parsed = unsafe { reply(lumen_domain_window_layout_json(parse_swap.as_ptr())) };
+        assert_eq!(parsed["result"]["command"]["kind"], json!("swap"));
     }
 }

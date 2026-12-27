@@ -2358,3 +2358,106 @@ test("settings.js Web Search & Fetch disclosure defaults collapsed/off, validate
   assert.equal(settings.dom.aiWebSearchKeyBadge.textContent, "Key Saved");
   assert.equal(settings.dom.aiWebSearchClearKeyWrap.hidden, false);
 });
+
+test("v0.16-rc2 settings controls: collapsed tiling hotkeys, browser tab blend default ON, sensitive TTL 90s, and reopen quick tour", () => {
+  const { settings, document, postedMessages, sendHost } = bootRealSettingsApp();
+  settings.setActiveTab("general", false);
+
+  sendHost({
+    type: "settings_snapshot",
+    ...makeBaseSnapshot({
+      locale: "zh-Hans",
+      clipboard_items: [
+        {
+          id: "clip-otp",
+          kind: "text",
+          preview: "OTP 482910",
+          text: "482910",
+          pinned: false,
+          expires_at_ms: 1700090000000,
+        },
+      ],
+    }),
+  });
+
+  // 1. Tiling hotkeys disclosure is collapsed by default with all 6 actions unbound, and expiring clip badge renders.
+  assert.equal(Boolean(settings.dom.tilingHotkeysDetails.open), false);
+  assert.ok(settings.dom.clipboardItemsList.textContent.includes("敏感 · 自动过期"));
+  const tilingRows = settings.dom.tilingHotkeysList.querySelectorAll(".kb-row");
+  assert.equal(tilingRows.length, 6);
+  assert.deepEqual(
+    tilingRows.map((r) => r.dataset.tilingAction),
+    ["left_half", "right_half", "maximize", "center", "swap", "rotate"]
+  );
+
+  // Record a shortcut on `swap`, then clear it.
+  postedMessages.length = 0;
+  const swapRow = tilingRows.find((r) => r.dataset.tilingAction === "swap");
+  const swapRecBtn = swapRow.querySelector(".tiling-hotkey-record-btn");
+  const swapClearBtn = swapRow.querySelector(".tiling-hotkey-clear-btn");
+  assert.equal(swapClearBtn.disabled, true);
+
+  swapRecBtn.click();
+  assert.deepEqual(postedMessages.at(-1), { type: "set_hotkey_recording", active: true });
+  document.dispatchEvent({
+    type: "keydown",
+    code: "KeyS",
+    key: "s",
+    ctrlKey: true,
+    altKey: true,
+    bubbles: true,
+  });
+  assert.deepEqual(postedMessages.at(-1), {
+    type: "set_tiling_hotkey",
+    action: "swap",
+    shortcut: "Ctrl+Alt+S",
+  });
+
+  // Host confirms active swap hotkey -> Clear button enables and posts null shortcut on click.
+  sendHost({
+    type: "settings_snapshot",
+    ...makeBaseSnapshot({
+      locale: "zh-Hans",
+      tiling_hotkey_statuses: {
+        swap: { active: true, shortcut: "Ctrl+Alt+S", conflict: null },
+      },
+    }),
+  });
+  const activeSwapRow = settings.dom.tilingHotkeysList
+    .querySelectorAll(".kb-row")
+    .find((r) => r.dataset.tilingAction === "swap");
+  const activeClearBtn = activeSwapRow.querySelector(".tiling-hotkey-clear-btn");
+  assert.equal(activeClearBtn.disabled, false);
+  postedMessages.length = 0;
+  activeClearBtn.click();
+  assert.deepEqual(postedMessages.at(-1), {
+    type: "set_tiling_hotkey",
+    action: "swap",
+    shortcut: null,
+  });
+
+  // 2. Browser tabs main-search blending defaults to ON and dispatches toggle updates.
+  assert.equal(settings.dom.browserTabsBlendToggle.checked, true);
+  postedMessages.length = 0;
+  settings.dom.browserTabsBlendToggle.checked = false;
+  settings.dom.browserTabsBlendToggle.dispatchEvent({ type: "change" });
+  assert.deepEqual(postedMessages.at(-1), {
+    type: "set_browser_tabs_blend_enabled",
+    enabled: false,
+  });
+
+  // 3. Clipboard sensitive auto-expiry TTL defaults to 90s and updates cleanly.
+  assert.equal(settings.dom.clipboardSensitiveTtlSelect.value, "90");
+  postedMessages.length = 0;
+  settings.dom.clipboardSensitiveTtlSelect.value = "60";
+  settings.dom.clipboardSensitiveTtlSelect.dispatchEvent({ type: "change" });
+  assert.deepEqual(postedMessages.at(-1), {
+    type: "set_clipboard_sensitive_ttl",
+    ttl_secs: 60,
+  });
+
+  // 4. Open 30s Quick Tour button dispatches open_quick_tour.
+  postedMessages.length = 0;
+  settings.dom.openQuickTourBtn.click();
+  assert.deepEqual(postedMessages.at(-1), { type: "open_quick_tour" });
+});

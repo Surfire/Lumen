@@ -256,6 +256,8 @@ impl ShellRuntime {
         let file_icons = self.core.borrow().file_icons_handle();
         let preview_registry = self.core.borrow().preview_registry();
         let search_gen = self.core.borrow().search_gen_handle();
+        let browser_tabs = self.core.borrow().browser_tabs_handle();
+        let browser_tab_provider = self.core.borrow().browser_tab_provider_handle();
         let shutdown_flag = Arc::clone(&self.shutdown_flag);
         let tx = self.search_tx.clone();
         let agent_tx = self.agent_tx.clone();
@@ -392,6 +394,42 @@ impl ShellRuntime {
                         continue;
                     };
                     let is_zh = job.locale.to_ascii_lowercase().starts_with("zh");
+
+                    if let Some(ref tab_query) = plan.is_tab_query {
+                        let ranked = browser_tabs.search_or_refresh(
+                            &*browser_tab_provider,
+                            tab_query,
+                            24,
+                            false,
+                            job.now_ms,
+                        );
+                        if is_stale(job.generation) {
+                            continue;
+                        }
+                        let rows = if ranked.is_empty() {
+                            vec![crate::search::browser_tab_empty_row(&job.locale, is_zh)]
+                        } else {
+                            ranked
+                                .into_iter()
+                                .map(|r| {
+                                    crate::search::browser_tab_to_row(
+                                        r,
+                                        &plan.highlight_terms,
+                                        is_zh,
+                                    )
+                                })
+                                .collect()
+                        };
+                        if !is_stale(job.generation) {
+                            let _ = tx.send(SearchWorkerEvent::ResultsReady {
+                                generation: job.generation,
+                                rows,
+                                diagnostic: None,
+                            });
+                            post_wakeup(hwnd_raw, WM_APP_SEARCH_EVENT);
+                        }
+                        continue;
+                    }
 
                     if let Some(ref img_query) = plan.is_image_query {
                         if !engine.image_search_ready() {
@@ -544,6 +582,42 @@ impl ShellRuntime {
                         .collect();
                     let mut seen_ids: HashSet<String> =
                         merged_rows.iter().map(|r| r.id.clone()).collect();
+
+                    // Asynchronously refresh & blend up to 2 high-confidence open browser tabs
+                    // AFTER lexical file hits have already been emitted (zero file-search delay).
+                    if plan.allow_tab_blend
+                        && job.settings.browser_tabs_blend_enabled
+                        && !is_stale(job.generation)
+                    {
+                        let blended = browser_tabs.search_or_refresh(
+                            &*browser_tab_provider,
+                            &job.state.query,
+                            lumen_domain::browser_tabs::MAIN_SEARCH_MAX_TAB_HITS,
+                            true,
+                            job.now_ms,
+                        );
+                        if !blended.is_empty()
+                            && !is_stale(job.generation)
+                            && crate::search::merge_blended_tabs_into_rows(
+                                blended,
+                                &mut merged_rows,
+                                &mut weak_path_keys,
+                                &plan.highlight_terms,
+                                is_zh,
+                                24,
+                            )
+                        {
+                            for row in &merged_rows {
+                                seen_ids.insert(row.id.clone());
+                            }
+                            let _ = tx.send(SearchWorkerEvent::ResultsReady {
+                                generation: job.generation,
+                                rows: merged_rows.clone(),
+                                diagnostic: None,
+                            });
+                            post_wakeup(hwnd_raw, WM_APP_SEARCH_EVENT);
+                        }
+                    }
 
                     // Try cached/warm semantic search first, then 120ms total debounce (95ms remaining)
                     // before cold/remote semantic search (supporting both Gemma and local_openai).
@@ -1632,6 +1706,76 @@ impl ShellRuntime {
                     .map_err(|e| e.to_string());
                 let _ = tx.send(AuxHostEvent::UpdateDownloadCompleted(res));
                 post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
+            });
+    }
+
+    pub(super) fn spawn_clipboard_ocr(&self, clip_id: String, image_path: PathBuf) {
+        let hwnd_raw = self.hwnd.get();
+        let tx = self.aux_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("lumen-win-clip-ocr".to_string())
+            .spawn(move || {
+                let result = std::fs::read(&image_path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|bytes| lumen::ocr_image_bytes(&bytes).map_err(|e| e.to_string()));
+                let _ = tx.send(AuxHostEvent::ClipboardOcrFinished { clip_id, result });
+                post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
+            });
+    }
+
+    pub(super) fn spawn_browser_tab_action(&self, action: String, target: BrowserTabTarget) {
+        let hwnd_raw = self.hwnd.get();
+        let tx = self.aux_tx.clone();
+        let provider = self.core.borrow().browser_tab_provider_handle();
+        let tab_cache = self.core.borrow().browser_tabs_handle();
+        let is_zh = self.core.borrow().is_zh();
+        let _ = std::thread::Builder::new()
+            .name("lumen-win-browser-tab".to_string())
+            .spawn(move || match action.as_str() {
+                "activate" => {
+                    if let Err(err) = provider.activate_tab(&target) {
+                        let _ = tx.send(AuxHostEvent::ActionError(err.to_string()));
+                        post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
+                    }
+                }
+                "close" => {
+                    tab_cache.invalidate();
+                    if let Err(err) = provider.close_tab(&target) {
+                        let _ = tx.send(AuxHostEvent::ActionError(err.to_string()));
+                        post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
+                    }
+                }
+                "copy_url" => {
+                    if let Some(url) = provider.resolve_tab_url(&target) {
+                        let toast = format_copied_toast(&url, is_zh);
+                        let _ = tx.send(AuxHostEvent::BrowserTabCopyResolved { text: url, toast });
+                    } else {
+                        let msg = if is_zh {
+                            "当前浏览器未公开后台标签页链接，请先切换到该标签页".to_string()
+                        } else {
+                            "Browser hides background tab URLs until the tab is active".to_string()
+                        };
+                        let _ = tx.send(AuxHostEvent::ActionError(msg));
+                    }
+                    post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
+                }
+                "copy_markdown" => {
+                    let url = provider.resolve_tab_url(&target).unwrap_or_default();
+                    let md = format_tab_markdown_or_title(&target.title, &url);
+                    if md.is_empty() {
+                        let msg = if is_zh {
+                            "没有可复制的标签页标题或链接".to_string()
+                        } else {
+                            "No tab title or URL available to copy".to_string()
+                        };
+                        let _ = tx.send(AuxHostEvent::ActionError(msg));
+                    } else {
+                        let toast = format_copied_toast(&md, is_zh);
+                        let _ = tx.send(AuxHostEvent::BrowserTabCopyResolved { text: md, toast });
+                    }
+                    post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
+                }
+                _ => {}
             });
     }
 }

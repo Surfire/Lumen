@@ -545,6 +545,15 @@ impl HostCore {
                     HostEffect::EmptyRecycleBin,
                 ]
             }
+            Ok(ActionOutcome::RunClipboardOcr { id }) => {
+                self.handle_clipboard_action("ocr", Some(id))
+            }
+            Ok(ActionOutcome::RunBrowserTabAction {
+                action,
+                row_id,
+                title,
+                url,
+            }) => self.handle_browser_tab_action(&action, &row_id, &title, url.as_deref()),
             Err(err) => vec![toast_error(err.to_string())],
         }
     }
@@ -828,6 +837,7 @@ impl HostCore {
                 fast_lane_only,
                 include_semantic: false,
                 frecency: Some(&self.frecency),
+                browser_tabs: Some(&self.browser_tabs),
                 now_ms: current_unix_ms(),
                 image_limit: self.image_search_limit,
             },
@@ -1529,11 +1539,99 @@ impl HostCore {
         }
     }
 
+    fn clipboard_item_drag_paths(&self, raw_id: &str) -> Vec<PathBuf> {
+        let trimmed = raw_id.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        let stripped = trimmed
+            .strip_prefix("clipboard:")
+            .or_else(|| trimmed.strip_prefix("clip:"))
+            .unwrap_or(trimmed);
+        let Some(item) = self
+            .clipboard
+            .get_item(trimmed)
+            .or_else(|| self.clipboard.get_item(stripped))
+        else {
+            return Vec::new();
+        };
+        match item.kind.as_str() {
+            "files" => {
+                let mut out: Vec<PathBuf> = item
+                    .paths
+                    .iter()
+                    .map(|p| p.trim())
+                    .filter(|p| !p.is_empty())
+                    .map(PathBuf::from)
+                    .collect();
+                if out.is_empty()
+                    && let Some(fp) = item.file_path.as_deref().map(str::trim)
+                    && !fp.is_empty()
+                {
+                    out.push(PathBuf::from(fp));
+                }
+                out
+            }
+            "image" => item
+                .file_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(|p| vec![PathBuf::from(p)])
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn clipboard_row_drag_paths(&self, row: &ResultRow) -> Vec<PathBuf> {
+        let from_store = self.clipboard_item_drag_paths(&row.id);
+        if !from_store.is_empty() {
+            return from_store;
+        }
+        // If the item exists in the store as plain text, do not treat its text snippet in `row.path`
+        // as a filesystem path.
+        let stripped = row
+            .id
+            .strip_prefix("clipboard:")
+            .or_else(|| row.id.strip_prefix("clip:"))
+            .unwrap_or(&row.id);
+        if self
+            .clipboard
+            .get_item(&row.id)
+            .or_else(|| self.clipboard.get_item(stripped))
+            .is_some()
+        {
+            return Vec::new();
+        }
+        if matches!(row.symbol.as_deref(), Some("file" | "image"))
+            && let Some(raw_target) = row.path.as_deref()
+        {
+            return raw_target
+                .lines()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from)
+                .collect();
+        }
+        Vec::new()
+    }
+
+    fn emit_validated_drag_effects(candidates: &[PathBuf]) -> Vec<HostEffect> {
+        match crate::drag_drop::validate_draggable_local_files(candidates) {
+            Ok(mut valid) if valid.len() == 1 => vec![HostEffect::StartFileDrag {
+                path: valid.remove(0),
+            }],
+            Ok(valid) => vec![HostEffect::StartFilesDrag { paths: valid }],
+            Err(err) => vec![toast_error(err.to_string())],
+        }
+    }
+
     pub(super) fn handle_start_file_drag(
         &self,
         index: usize,
         expected_id: Option<String>,
         results_gen: Option<u64>,
+        paths: Vec<String>,
     ) -> Vec<HostEffect> {
         let Some(resolved_index) =
             self.resolve_target_row_index(index, expected_id.as_deref(), results_gen)
@@ -1543,20 +1641,102 @@ impl HostCore {
         let Some(row) = self.results.get(resolved_index) else {
             return Vec::new();
         };
-        if row.kind != ResultKind::File {
+        if !matches!(row.kind, ResultKind::File | ResultKind::ClipboardItem) {
             return Vec::new();
         }
-        if row.availability.as_deref() == Some("placeholder") {
-            return vec![toast_error(
-                crate::i18n::t(self.locale(), "quicklinks.drag_cannot_cloud").to_string(),
-            )];
+
+        let placeholder_paths: HashSet<String> = self
+            .results
+            .iter()
+            .filter(|r| r.availability.as_deref() == Some("placeholder"))
+            .filter_map(|r| r.path.as_deref())
+            .map(normalize_cmp_path)
+            .collect();
+
+        if !paths.is_empty() {
+            let mut candidates = Vec::new();
+            let mut saw_placeholder = false;
+            for raw in &paths {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if row.kind == ResultKind::ClipboardItem {
+                    let clip_paths = self.clipboard_item_drag_paths(trimmed);
+                    if !clip_paths.is_empty() {
+                        for cp in clip_paths {
+                            if placeholder_paths
+                                .contains(&normalize_cmp_path(&cp.to_string_lossy()))
+                            {
+                                saw_placeholder = true;
+                            } else {
+                                candidates.push(cp);
+                            }
+                        }
+                        continue;
+                    }
+                }
+                if placeholder_paths.contains(&normalize_cmp_path(trimmed)) {
+                    saw_placeholder = true;
+                    continue;
+                }
+                candidates.push(PathBuf::from(trimmed));
+            }
+            if candidates.is_empty() {
+                return if saw_placeholder {
+                    vec![toast_error(
+                        crate::i18n::t(self.locale(), "quicklinks.drag_cannot_cloud").to_string(),
+                    )]
+                } else {
+                    Vec::new()
+                };
+            }
+            return Self::emit_validated_drag_effects(&candidates);
         }
-        let Some(raw_path) = row.path.as_deref().map(str::trim).filter(|p| !p.is_empty()) else {
-            return Vec::new();
-        };
-        match crate::drag_drop::validate_draggable_local_file(Path::new(raw_path)) {
-            Ok(clean_path) => vec![HostEffect::StartFileDrag { path: clean_path }],
-            Err(err) => vec![toast_error(err.to_string())],
+
+        match row.kind {
+            ResultKind::File => {
+                if row.availability.as_deref() == Some("placeholder") {
+                    return vec![toast_error(
+                        crate::i18n::t(self.locale(), "quicklinks.drag_cannot_cloud").to_string(),
+                    )];
+                }
+                let Some(raw_path) = row.path.as_deref().map(str::trim).filter(|p| !p.is_empty())
+                else {
+                    return Vec::new();
+                };
+                match crate::drag_drop::validate_draggable_local_file(Path::new(raw_path)) {
+                    Ok(clean_path) => vec![HostEffect::StartFileDrag { path: clean_path }],
+                    Err(err) => vec![toast_error(err.to_string())],
+                }
+            }
+            ResultKind::ClipboardItem => {
+                let raw_candidates = self.clipboard_row_drag_paths(row);
+                if raw_candidates.is_empty() {
+                    return Vec::new();
+                }
+                let mut candidates = Vec::with_capacity(raw_candidates.len());
+                let mut saw_placeholder = false;
+                for cp in raw_candidates {
+                    if placeholder_paths.contains(&normalize_cmp_path(&cp.to_string_lossy())) {
+                        saw_placeholder = true;
+                    } else {
+                        candidates.push(cp);
+                    }
+                }
+                if candidates.is_empty() {
+                    return if saw_placeholder {
+                        vec![toast_error(
+                            crate::i18n::t(self.locale(), "quicklinks.drag_cannot_cloud")
+                                .to_string(),
+                        )]
+                    } else {
+                        Vec::new()
+                    };
+                }
+                Self::emit_validated_drag_effects(&candidates)
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -1678,6 +1858,7 @@ impl HostCore {
         self.context_stripped_in_show = false;
         self.dialog_dismissed_in_show = false;
         self.cold_selection_retried_in_show = false;
+        self.quick_tour_open = false;
     }
 
     pub(super) fn activate_snippet_by_id(&mut self, id: &str) -> Vec<HostEffect> {
@@ -1917,6 +2098,9 @@ impl HostCore {
                     if let Some(item) = self.clipboard.items.iter_mut().find(|i| i.id == target_id)
                     {
                         item.pinned = desired;
+                        if desired {
+                            item.expires_at_ms = None;
+                        }
                         true
                     } else {
                         false
@@ -1935,7 +2119,51 @@ impl HostCore {
                     })];
                 }
                 self.refresh_results();
-                vec![self.state_update_effect(), self.settings_snapshot_effect()]
+                vec![
+                    HostEffect::ArmClipboardExpiryTimer(self.next_clipboard_expiry_ms()),
+                    self.state_update_effect(),
+                    self.settings_snapshot_effect(),
+                ]
+            }
+            "ocr" => {
+                let Some(target_id) = id.filter(|s| !s.trim().is_empty()) else {
+                    return vec![toast_error(
+                        crate::i18n::t(self.locale(), "clipboard.ocr.failed").to_string(),
+                    )];
+                };
+                let Some(item) = self.clipboard.get_item(&target_id) else {
+                    return vec![toast_error(
+                        self.t("未找到该剪贴板条目", "Clipboard entry not found"),
+                    )];
+                };
+                let Some(image_path) = item.resolve_ocr_image_path() else {
+                    return vec![toast_error(
+                        crate::i18n::t(self.locale(), "clipboard.ocr.failed").to_string(),
+                    )];
+                };
+                if is_path_cloud_placeholder_or_disallowed(&image_path) {
+                    return vec![toast_error(
+                        crate::i18n::t(self.locale(), "clipboard.ocr.failed").to_string(),
+                    )];
+                }
+                let Ok(meta) = fs::symlink_metadata(&image_path) else {
+                    return vec![toast_error(
+                        crate::i18n::t(self.locale(), "clipboard.ocr.failed").to_string(),
+                    )];
+                };
+                if meta.file_type().is_symlink()
+                    || !meta.is_file()
+                    || meta.len() == 0
+                    || meta.len() > MAX_IMAGE_PNG_BYTES as u64
+                {
+                    return vec![toast_error(
+                        crate::i18n::t(self.locale(), "clipboard.ocr.failed").to_string(),
+                    )];
+                }
+                vec![HostEffect::RunClipboardOcr {
+                    clip_id: item.id.clone(),
+                    image_path,
+                }]
             }
             "delete" => {
                 let Some(target_id) = id else {
@@ -2090,6 +2318,7 @@ impl HostCore {
         }
         self.refresh_results();
         vec![
+            HostEffect::ArmClipboardExpiryTimer(self.next_clipboard_expiry_ms()),
             self.state_update_effect(),
             self.settings_snapshot_effect(),
             toast_info(if self.is_zh() {
@@ -2098,6 +2327,109 @@ impl HostCore {
                 format!("Deleted {removed} clipboard entries")
             }),
         ]
+    }
+
+    pub(super) fn handle_browser_tab_action(
+        &mut self,
+        action: &str,
+        row_id: &str,
+        fallback_title: &str,
+        fallback_url: Option<&str>,
+    ) -> Vec<HostEffect> {
+        if matches!(row_id, "" | "tab:empty" | "tab:loading") {
+            return Vec::new();
+        }
+        let target = if let Some(pt) = self.browser_tabs.find_by_row_id(row_id) {
+            BrowserTabTarget::from_platform_tab(&pt)
+        } else if let Some(mut parsed) =
+            BrowserTabTarget::from_row_fields(row_id, fallback_title, fallback_url)
+        {
+            if parsed.title.is_empty()
+                && let Some(row) = self.results.iter().find(|r| r.id == row_id)
+            {
+                parsed.title = row.title.clone();
+                if parsed.url.is_empty()
+                    && let Some(u) = row.path.as_deref()
+                {
+                    parsed.url = u.to_string();
+                }
+            }
+            parsed
+        } else {
+            return vec![toast_error(
+                self.t("未找到目标浏览器标签页", "Browser tab not found"),
+            )];
+        };
+
+        match action {
+            "activate" => {
+                self.dismiss_transient_state();
+                vec![
+                    HostEffect::HideFloatingPreview,
+                    HostEffect::HidePanel,
+                    self.state_update_effect(),
+                    HostEffect::ExecuteBrowserTabAction {
+                        action: "activate".to_string(),
+                        target,
+                    },
+                ]
+            }
+            "close" => {
+                self.browser_tabs.invalidate();
+                self.results.retain(|r| r.id != row_id);
+                self.bump_results_gen();
+                if self.results.is_empty() {
+                    self.selected_index = 0;
+                } else if self.selected_index >= self.results.len() {
+                    self.selected_index = self.results.len() - 1;
+                }
+                vec![
+                    HostEffect::ExecuteBrowserTabAction {
+                        action: "close".to_string(),
+                        target,
+                    },
+                    self.state_update_effect(),
+                    HostEffect::ResizePanel,
+                ]
+            }
+            "copy_url" => {
+                if !target.url.trim().is_empty() {
+                    let url = target.url.trim().to_string();
+                    let toast = format_copied_toast(&url, self.is_zh());
+                    self.mark_clipboard_consumed_or_stripped();
+                    return vec![
+                        HostEffect::CopyText {
+                            text: url,
+                            toast_message: Some(toast),
+                        },
+                        self.state_update_effect(),
+                    ];
+                }
+                vec![HostEffect::ExecuteBrowserTabAction {
+                    action: "copy_url".to_string(),
+                    target,
+                }]
+            }
+            "copy_markdown" => {
+                if !target.url.trim().is_empty() {
+                    let md = format_tab_markdown_or_title(&target.title, &target.url);
+                    let toast = format_copied_toast(&md, self.is_zh());
+                    self.mark_clipboard_consumed_or_stripped();
+                    return vec![
+                        HostEffect::CopyText {
+                            text: md,
+                            toast_message: Some(toast),
+                        },
+                        self.state_update_effect(),
+                    ];
+                }
+                vec![HostEffect::ExecuteBrowserTabAction {
+                    action: "copy_markdown".to_string(),
+                    target,
+                }]
+            }
+            other => vec![toast_error(format!("Unsupported tab action: {other}"))],
+        }
     }
 
     pub(super) fn handle_volume_action(&mut self, action: &str, path: &str) -> Vec<HostEffect> {
@@ -3130,6 +3462,34 @@ impl HostCore {
                     }),
                 ]
             }
+        }
+    }
+
+    /// Resolves pure `HostEffect`s when an on-demand offline clipboard OCR task finishes.
+    pub fn handle_clipboard_ocr_completed(
+        &self,
+        result: Result<String, String>,
+    ) -> Vec<HostEffect> {
+        let locale = self.locale();
+        match result {
+            Ok(raw_text) => {
+                let trimmed = raw_text.trim();
+                if trimmed.is_empty() {
+                    vec![toast_info(
+                        crate::i18n::t(locale, "clipboard.ocr.empty").to_string(),
+                    )]
+                } else {
+                    vec![HostEffect::CopyText {
+                        text: trimmed.to_string(),
+                        toast_message: Some(
+                            crate::i18n::t(locale, "clipboard.ocr.success").to_string(),
+                        ),
+                    }]
+                }
+            }
+            Err(_) => vec![toast_error(
+                crate::i18n::t(locale, "clipboard.ocr.failed").to_string(),
+            )],
         }
     }
 }

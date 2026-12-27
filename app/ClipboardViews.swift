@@ -18,6 +18,9 @@ struct ClipboardHistoryView: View {
     var onOpenPreview: ((ClipboardItem) -> Void)? = nil
     /// Opens Snippet settings (optionally prefilled with a clip's text).
     var onOpenSnippets: ((String?) -> Void)? = nil
+    /// On-demand offline OCR action for image clips (`#168`).
+    var onExtractImageOCR: ((ClipboardItem) async -> ClipboardImageOCR.Outcome)? = nil
+    var onDragDropSucceeded: () -> Void = {}
     @State private var mergeTask: Task<Void, Never>?
 
     var body: some View {
@@ -103,7 +106,9 @@ struct ClipboardHistoryView: View {
                         ClipboardItemPreview(item: item, commands: commands, clipboard: clipboard, chinese: chinese,
                                              select: select, copy: copy,
                                              onOpenPreview: onOpenPreview,
-                                             onSaveAsSnippet: { onOpenSnippets?($0) })
+                                             onSaveAsSnippet: { onOpenSnippets?($0) },
+                                             onExtractImageOCR: onExtractImageOCR,
+                                             onDragDropSucceeded: onDragDropSucceeded)
                             .id(item.id)
                             .frame(width: 330)
                     }
@@ -167,6 +172,10 @@ struct ClipboardHistoryView: View {
                                     .lineLimit(1)
                             }
                             Spacer(minLength: 0)
+                            if item.isExpiringSensitive {
+                                ClipboardExpiringBadge(chinese: chinese)
+                                    .layoutPriority(1)
+                            }
                             if let alias = item.alias, !alias.isEmpty {
                                 ClipboardAliasBadge(alias: alias)
                                     .layoutPriority(1)
@@ -181,6 +190,18 @@ struct ClipboardHistoryView: View {
                             in: RoundedRectangle(cornerRadius: LumenTheme.cornerSM, style: .continuous)
                         )
                         .contentShape(Rectangle())
+                        .fileDragSource(
+                            isEnabled: item.isFile || item.isImage,
+                            resolveURLs: { [weak commands = self.commands, weak clipboard = self.clipboard] in
+                                guard let commands, let clipboard else { return [] }
+                                return FileDragSession.resolveClipboardDragURLs(
+                                    primaryItem: item,
+                                    selectedClips: commands.selectedClips,
+                                    imageLoader: { try? clipboard.store.image(id: $0) }
+                                )
+                            },
+                            onDropSucceeded: onDragDropSucceeded
+                        )
                         .overlay {
                             ClipboardRowClickView { clickCount, modifiers in
                                 clickRow(item.id, clickCount: clickCount, modifiers: modifiers)
@@ -353,6 +374,26 @@ private struct ClipboardAliasBadge: View {
     }
 }
 
+private struct ClipboardExpiringBadge: View {
+    let chinese: Bool
+
+    var body: some View {
+        HStack(spacing: 3) {
+            Image(systemName: "timer")
+                .font(.system(size: 9, weight: .semibold))
+                .accessibilityHidden(true)
+            Text(L10n.t("clipboard.badge.expiring", locale: chinese ? .zhHans : L10n.current))
+                .font(.system(size: 10, weight: .medium))
+                .lineLimit(1)
+        }
+        .foregroundStyle(LumenTheme.amber)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(LumenTheme.amber.opacity(0.12), in: Capsule())
+        .accessibilityIdentifier("clipboard-expiring-badge")
+    }
+}
+
 @MainActor
 private struct ClipboardItemPreview: View {
     let item: ClipboardItem
@@ -363,11 +404,17 @@ private struct ClipboardItemPreview: View {
     let copy: () -> Void
     var onOpenPreview: ((ClipboardItem) -> Void)? = nil
     var onSaveAsSnippet: ((String) -> Void)? = nil
+    var onExtractImageOCR: ((ClipboardItem) async -> ClipboardImageOCR.Outcome)? = nil
+    var onDragDropSucceeded: () -> Void = {}
     @State private var thumbnail: NSImage?
     @State private var loadingThumbnail = true
     @State private var imageCaption: String?
     @State private var filePreview: ClipboardFilePreviewResult?
     @State private var saveEditTask: Task<Void, Never>?
+    @State private var ocrTask: Task<Void, Never>?
+    @State private var ocrRunning = false
+    @State private var ocrFeedbackText: String?
+    @State private var ocrFeedbackIsError = false
     @FocusState private var isEditorFocused: Bool
 
     private var isEditableText: Bool { item.text != nil && item.filePath == nil }
@@ -377,6 +424,9 @@ private struct ClipboardItemPreview: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Text(item.isFile ? t("文件", "File") : (item.isImage ? t("图片", "Image") : t("文本", "Text"))).font(.headline)
+                if item.isExpiringSensitive {
+                    ClipboardExpiringBadge(chinese: chinese)
+                }
                 if let alias = item.alias, !alias.isEmpty {
                     ClipboardAliasBadge(alias: alias)
                 }
@@ -415,6 +465,18 @@ private struct ClipboardItemPreview: View {
                     .frame(maxHeight: .infinity)
             } else if let path = item.filePath {
                 filePreviewBody(path)
+                    .fileDragSource(
+                        isEnabled: true,
+                        resolveURLs: { [weak commands = self.commands, weak clipboard = self.clipboard] in
+                            guard let commands, let clipboard else { return [] }
+                            return FileDragSession.resolveClipboardDragURLs(
+                                primaryItem: item,
+                                selectedClips: commands.selectedClips,
+                                imageLoader: { try? clipboard.store.image(id: $0) }
+                            )
+                        },
+                        onDropSucceeded: onDragDropSucceeded
+                    )
             } else {
                 VStack(spacing: 4) {
                     Group {
@@ -432,7 +494,27 @@ private struct ClipboardItemPreview: View {
                     if let imageCaption {
                         Text(verbatim: imageCaption).font(.caption).foregroundStyle(.secondary)
                     }
+                    if let ocrFeedbackText {
+                        Text(verbatim: ocrFeedbackText)
+                            .font(.caption)
+                            .foregroundStyle(ocrFeedbackIsError ? LumenTheme.amber : LumenTheme.green)
+                            .lineLimit(1)
+                            .accessibilityIdentifier("clipboard-ocr-status")
+                    }
                 }
+                .contentShape(Rectangle())
+                .fileDragSource(
+                    isEnabled: true,
+                    resolveURLs: { [weak commands = self.commands, weak clipboard = self.clipboard] in
+                        guard let commands, let clipboard else { return [] }
+                        return FileDragSession.resolveClipboardDragURLs(
+                            primaryItem: item,
+                            selectedClips: commands.selectedClips,
+                            imageLoader: { try? clipboard.store.image(id: $0) }
+                        )
+                    },
+                    onDropSucceeded: onDragDropSucceeded
+                )
                 .task {
                     thumbnail = await clipboard.loadThumbnail(id: item.id)
                     loadingThumbnail = false
@@ -474,6 +556,9 @@ private struct ClipboardItemPreview: View {
                                 Button(t("编辑", "Edit")) { commands.beginClipboardEdit(item) }
                                     .accessibilityIdentifier("clipboard-edit-button")
                             }
+                            if item.isImage, onExtractImageOCR != nil {
+                                ocrButton
+                            }
                             if item.text == nil, let onOpenPreview {
                                 Button(t("预览", "Preview")) { onOpenPreview(item) }
                             }
@@ -502,6 +587,9 @@ private struct ClipboardItemPreview: View {
         .onDisappear {
             saveEditTask?.cancel()
             saveEditTask = nil
+            ocrTask?.cancel()
+            ocrTask = nil
+            ocrRunning = false
             commands.setSavingClipboardEdit(false)
         }
     }
@@ -518,11 +606,51 @@ private struct ClipboardItemPreview: View {
             }
             .accessibilityIdentifier("clipboard-save-as-snippet")
         }
+        if item.isImage, onExtractImageOCR != nil {
+            ocrButton
+        }
         if item.text == nil, let onOpenPreview {
             Button(t("预览", "Preview")) { onOpenPreview(item) }
         }
         Button(item.pinned ? t("取消固定", "Unpin") : t("固定", "Pin")) { clipboard.togglePin(id: item.id) }
         Button(t("删除", "Delete"), role: .destructive) { clipboard.requestDeletion([item.id]) }
+    }
+
+    private var ocrButton: some View {
+        Button {
+            guard !ocrRunning, let onExtractImageOCR else { return }
+            ocrRunning = true
+            ocrFeedbackText = nil
+            let targetItem = item
+            ocrTask = Task { @MainActor in
+                defer {
+                    ocrRunning = false
+                    ocrTask = nil
+                }
+                let outcome = await onExtractImageOCR(targetItem)
+                guard !Task.isCancelled else { return }
+                let loc: LumenLocale = chinese ? .zhHans : L10n.current
+                switch outcome {
+                case .text:
+                    ocrFeedbackIsError = false
+                    ocrFeedbackText = L10n.t("clipboard.ocr.success", locale: loc)
+                case .empty:
+                    ocrFeedbackIsError = true
+                    ocrFeedbackText = L10n.t("clipboard.ocr.empty", locale: loc)
+                case .failed:
+                    ocrFeedbackIsError = true
+                    ocrFeedbackText = L10n.t("clipboard.ocr.failed", locale: loc)
+                }
+            }
+        } label: {
+            if ocrRunning {
+                ProgressView().controlSize(.mini)
+            } else {
+                Text(L10n.t("clipboard.action.ocr", locale: chinese ? .zhHans : L10n.current))
+            }
+        }
+        .disabled(ocrRunning)
+        .accessibilityIdentifier("clipboard-ocr-button")
     }
 
     private func saveEdit() {
@@ -722,6 +850,37 @@ struct ClipboardSettingsView: View {
                         }
                         .labelsHidden()
                         .fixedSize()
+                    }
+
+                    LumenSettingsHairline()
+
+                    HStack(spacing: 12) {
+                        let ttlLocale: LumenLocale = chinese ? .zhHans : L10n.current
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(L10n.t("settings.clipboard_sensitive_ttl_label", locale: ttlLocale))
+                                .font(.system(size: 13))
+                                .foregroundStyle(LumenTheme.textPrimary)
+                            Text(L10n.t("settings.clipboard_sensitive_ttl_desc", locale: ttlLocale))
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(LumenTheme.textTertiary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 8)
+                        Picker(
+                            L10n.t("settings.clipboard_sensitive_ttl_label", locale: ttlLocale),
+                            selection: Binding(
+                                get: { clipboard.sensitiveAutoExpirySeconds },
+                                set: { clipboard.setSensitiveAutoExpirySeconds($0) }
+                            )
+                        ) {
+                            Text(L10n.t("settings.clipboard_sensitive_ttl_off", locale: ttlLocale)).tag(0)
+                            Text(L10n.t("settings.clipboard_sensitive_ttl_60s", locale: ttlLocale)).tag(60)
+                            Text(L10n.t("settings.clipboard_sensitive_ttl_90s", locale: ttlLocale)).tag(90)
+                            Text(L10n.t("settings.clipboard_sensitive_ttl_120s", locale: ttlLocale)).tag(120)
+                        }
+                        .labelsHidden()
+                        .fixedSize()
+                        .accessibilityIdentifier("settings.clipboard-sensitive-ttl")
                     }
 
                     LumenSettingsHairline()

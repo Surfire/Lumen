@@ -79,8 +79,8 @@ struct WindowLayoutPlanner {
             default: band = (visible.minY, split2)
             }
             frame = CGRect(x: visible.minX, y: band.0, width: visible.width, height: band.1 - band.0)
-        case .autoTile, .autoTileRatio:
-            // Multi-window layout: see autoTilePlan(windowCount:on:ratio:).
+        case .autoTile, .autoTileRatio, .swap, .rotate, .rotateCcw:
+            // Multi-window layout: see autoTilePlan / swapFrames / rotateFrames.
             return nil
         case .maximize: frame = visible
         case .center: frame = centered(size: fit(current.size, in: visible), in: visible)
@@ -458,6 +458,121 @@ struct WindowLayoutPlanner {
     private func fraction(_ offset: CGFloat, over travel: CGFloat) -> CGFloat {
         travel > 0 ? min(max(offset / travel, 0), 1) : 0.5
     }
+
+    // MARK: - Shared Domain Swap & Rotate FFI Bridge (#166)
+
+    private struct DomainRectPayload: Codable {
+        let x: Double
+        let y: Double
+        let width: Double
+        let height: Double
+
+        init(_ rect: CGRect) {
+            self.x = Double(rect.origin.x)
+            self.y = Double(rect.origin.y)
+            self.width = Double(rect.size.width)
+            self.height = Double(rect.size.height)
+        }
+
+        var cgRect: CGRect {
+            CGRect(x: x, y: y, width: width, height: height)
+        }
+    }
+
+    private struct DomainSwapRotateRequest: Encodable {
+        let op: String
+        let frames: [DomainRectPayload]
+        let clockwise: Bool?
+    }
+
+    private struct DomainSwapRotateResult: Decodable {
+        let frames: [DomainRectPayload]?
+    }
+
+    private struct DomainSwapRotateEnvelope: Decodable {
+        let result: DomainSwapRotateResult?
+    }
+
+    static func swapFrames(_ frames: [CGRect]) -> [CGRect]? {
+        guard frames.count >= 2 else { return nil }
+        let req = DomainSwapRotateRequest(
+            op: "swap",
+            frames: frames.map(DomainRectPayload.init),
+            clockwise: nil
+        )
+        if let viaFFI = callSwapRotateFFI(req) {
+            return viaFFI
+        }
+        var copy = frames
+        copy.swapAt(0, 1)
+        return copy
+    }
+
+    static func rotateFrames(_ frames: [CGRect], clockwise: Bool = true) -> [CGRect]? {
+        let n = frames.count
+        guard n >= 2 else { return nil }
+        let req = DomainSwapRotateRequest(
+            op: "rotate",
+            frames: frames.map(DomainRectPayload.init),
+            clockwise: clockwise
+        )
+        if let viaFFI = callSwapRotateFFI(req) {
+            return viaFFI
+        }
+        return (0..<n).map { i in
+            clockwise ? frames[(i + 1) % n] : frames[(i + n - 1) % n]
+        }
+    }
+
+    /// Orders 2–4 window frames in AX coordinates (`x` right, `y` down) into deterministic
+    /// visual cycle slots: left-to-right for a single row, top-to-bottom for a single column,
+    /// or clockwise around their centroid starting from Top-Left/Left for 2D grids & master+stack.
+    static func orderedIndicesForRotation(_ frames: [CGRect]) -> [Int] {
+        guard frames.count > 1 else { return Array(frames.indices) }
+        if frames.count == 2 {
+            return frames.indices.sorted { lhs, rhs in
+                let a = frames[lhs]
+                let b = frames[rhs]
+                if abs(a.midX - b.midX) > 24 { return a.midX < b.midX }
+                return a.midY < b.midY
+            }
+        }
+        let firstMidY = frames[0].midY
+        if frames.allSatisfy({ abs($0.midY - firstMidY) <= 24 }) {
+            return frames.indices.sorted { (frames[$0].midX, frames[$0].midY) < (frames[$1].midX, frames[$1].midY) }
+        }
+        let firstMidX = frames[0].midX
+        if frames.allSatisfy({ abs($0.midX - firstMidX) <= 24 }) {
+            return frames.indices.sorted { (frames[$0].midY, frames[$0].midX) < (frames[$1].midY, frames[$1].midX) }
+        }
+        let cx = frames.reduce(CGFloat(0)) { $0 + $1.midX } / CGFloat(frames.count)
+        let cy = frames.reduce(CGFloat(0)) { $0 + $1.midY } / CGFloat(frames.count)
+        func clockwiseAngle(_ rect: CGRect) -> Double {
+            let dx = Double(rect.midX - cx)
+            let dy = Double(rect.midY - cy)
+            let raw = atan2(dy, dx)
+            // Keep West / Master (`dx < 0, abs(dy) < 1e-4` -> `+pi`) at `-pi` so Left/Top-Left leads.
+            if dx < 0 && abs(dy) < 1e-4 { return -.pi }
+            return raw
+        }
+        return frames.indices.sorted { clockwiseAngle(frames[$0]) < clockwiseAngle(frames[$1]) }
+    }
+
+    private static func callSwapRotateFFI(_ request: DomainSwapRotateRequest) -> [CGRect]? {
+        guard var bytes = try? JSONEncoder().encode(request) else { return nil }
+        bytes.append(0)
+        let replyPtr: UnsafeMutablePointer<CChar>? = bytes.withUnsafeBytes { buf in
+            lumen_domain_window_layout_json(buf.bindMemory(to: CChar.self).baseAddress)
+        }
+        guard let replyPtr else { return nil }
+        defer { lumen_string_free(replyPtr) }
+        let data = Data(bytesNoCopy: replyPtr, count: strlen(replyPtr), deallocator: .none)
+        guard let decoded = try? JSONDecoder().decode(DomainSwapRotateEnvelope.self, from: data),
+              let rects = decoded.result?.frames else {
+            return nil
+        }
+        return rects.map(\.cgRect)
+    }
 }
 
 struct WindowSplitRatio: Equatable, Hashable, Sendable {
@@ -539,6 +654,7 @@ enum WindowCommand: Equatable, Hashable, Sendable {
     case autoTileRatio(WindowSplitRatio)
     case topThird, middleThird, bottomThird
     case topTwoThirds, bottomTwoThirds
+    case swap, rotate, rotateCcw
 
     var rawValue: String {
         switch self {
@@ -560,6 +676,9 @@ enum WindowCommand: Equatable, Hashable, Sendable {
         case .bottomThird: return "bottom-third"
         case .topTwoThirds: return "top-two-thirds"
         case .bottomTwoThirds: return "bottom-two-thirds"
+        case .swap: return "swap"
+        case .rotate: return "rotate"
+        case .rotateCcw: return "rotate-ccw"
         }
     }
 }

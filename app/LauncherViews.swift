@@ -47,6 +47,8 @@ struct SearchWindow: View {
     var toggleFileSelection: (String) -> Void = { _ in }
     var askAIWithSelectedFiles: () -> Void = {}
     var clearSelectedFiles: () -> Void = {}
+    var onExtractClipboardOCR: ((ClipboardItem) async -> ClipboardImageOCR.Outcome)? = nil
+    var onDragDropSucceeded: () -> Void = {}
 
     static let headerHeight: CGFloat = PanelGeometry.headerHeight
     static let footerHeight: CGFloat = PanelGeometry.footerHeight
@@ -139,9 +141,15 @@ struct SearchWindow: View {
                 ClipboardHistoryView(commands: commands, clipboard: clipboard, chinese: model.zh,
                                      select: selectClipboard, onRowClick: onClipboardRowClick,
                                      copy: activateCommand, openSettings: showSettings,
-                                     onOpenPreview: previewClipboard, onOpenSnippets: openSnippets)
+                                     onOpenPreview: previewClipboard, onOpenSnippets: openSnippets,
+                                     onExtractImageOCR: onExtractClipboardOCR,
+                                     onDragDropSucceeded: onDragDropSucceeded)
             case (.window, _):
                 windowRowsView
+            case (.browserTabs, .contextMenu):
+                contextRows
+            case (.browserTabs, _):
+                browserTabsRowsView
             case (.commandCard, .inlinePreview):
                 HStack(spacing: 0) {
                     LauncherCommandCard(
@@ -326,7 +334,7 @@ struct SearchWindow: View {
                     if commands.definitionCopied { Text(model.t("已复制", "Copied")) }
                 }
                 Spacer(minLength: 8)
-            case .imageSetup, .clipboard, .window, .commandCard:
+            case .imageSetup, .clipboard, .window, .browserTabs, .commandCard:
                 commandFooter(overlay: state.overlay)
             case .search:
                 searchFooter(overlay: state.overlay)
@@ -381,6 +389,18 @@ struct SearchWindow: View {
         case .window:
             keyHint("↑↓", model.t("选择", "Select"))
             keyHint("↵", model.t("应用布局", "Apply"))
+        case .browserTabs:
+            if case .contextMenu = overlay {
+                keyHint("↑↓", model.t("选择操作", "Select Action"))
+                keyHint("↵", model.t("执行", "Run"))
+            } else if !commands.browserTabRows.isEmpty {
+                keyHint("↑↓", model.t("选择", "Select"))
+                keyHint("↵", model.tr("tab.action.activate"))
+                Button(action: toggleContextActions) {
+                    keyHint(model.keybindings.label(for: .toggleContextMenu) ?? "", model.t("操作", "Actions"))
+                }
+                .buttonStyle(.borderless)
+            }
         case .question:
             switch commands.answer {
             case .loading: keyHint("esc", model.t("取消", "Cancel"))
@@ -432,6 +452,8 @@ struct SearchWindow: View {
                     keyHint("↵", model.t("查看释义", "Define"))
                 case .bookmark:
                     keyHint("↵", model.t("打开链接", "Open"))
+                case .browserTab:
+                    keyHint("↵", model.tr("tab.action.activate"))
                 case .calendarEvent(let event):
                     keyHint("↵", event.meetingURL != nil ? model.t("入会", "Join") : model.t("打开", "Open"))
                 case .reminder:
@@ -473,6 +495,8 @@ struct SearchWindow: View {
                     keyHint("↵", model.t("查看释义", "Define"))
                 case .bookmark:
                     keyHint("↵", model.t("打开链接", "Open"))
+                case .browserTab:
+                    keyHint("↵", model.tr("tab.action.activate"))
                 case .calendarEvent(let event):
                     keyHint("↵", event.meetingURL != nil ? model.t("入会", "Join") : model.t("打开", "Open"))
                 case .reminder:
@@ -596,6 +620,12 @@ struct SearchWindow: View {
                                        detail: bookmark.domain.isEmpty ? bookmark.browser : "\(bookmark.domain) · \(bookmark.browser)",
                                        symbol: "safari", highlight: highlight, selected: selected,
                                        badge: (model.t("书签", "Bookmark"), "bookmark", false)).id(result.id)
+                        case .browserTab(let tab):
+                            utilityRow(result, title: tab.displayTitle,
+                                       detail: tab.domain.isEmpty ? tab.browser : "\(tab.domain) · \(tab.browser)",
+                                       symbol: tab.active ? "globe.badge.chevron.backward" : "globe",
+                                       highlight: highlight, selected: selected,
+                                       badge: (model.t("标签页", "Tab"), "macwindow.on.rectangle", tab.active)).id(result.id)
                         case .contact(let contact):
                             utilityRow(result, title: contact.fullName, detail: contact.subtitle,
                                        symbol: "person.crop.circle", highlight: highlight, selected: selected,
@@ -700,6 +730,80 @@ struct SearchWindow: View {
             .onChange(of: selection) { _, index in
                 if commands.windowRows.indices.contains(index) {
                     proxy.scrollTo(commands.windowRows[index].id)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var browserTabsRowsView: some View {
+        let filterQuery: String = {
+            if case .browserTabs(let payload) = commands.resolution { return payload }
+            return ""
+        }()
+        let highlight = LauncherHighlight(filterQuery)
+        let selection = commands.browserTabSelection
+        if commands.browserTabRows.isEmpty {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    if model.browserTabService.isRefreshing {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text(model.tr("tab.section_title"))
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else if model.browserTabService.permissionDenied {
+                        Text(model.tr("tab.permission_hint"))
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    } else {
+                        Text(model.tr("tab.empty"))
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                }
+                Spacer(minLength: 8)
+                if model.browserTabService.permissionDenied {
+                    Button(model.t("打开自动化设置…", "Automation Settings…")) {
+                        _ = LaunchDispatcher.openSettings(BrowserTabService.automationPrivacyURL)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .accessibilityIdentifier("browser-tabs-open-automation-settings")
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        } else {
+            let showScrollIndicators = commands.browserTabRows.count > Self.maximumVisibleRows
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(Array(commands.browserTabRows.enumerated()), id: \.element.id) { index, tab in
+                            let rowResult = LauncherResult.browserTab(tab)
+                            utilityRow(
+                                rowResult,
+                                title: tab.displayTitle,
+                                detail: tab.domain.isEmpty ? tab.browser : "\(tab.domain) · \(tab.browser)",
+                                symbol: tab.active ? "globe.badge.chevron.backward" : "globe",
+                                highlight: highlight,
+                                selected: selection == index,
+                                badge: (tab.browser, "macwindow.on.rectangle", tab.active)
+                            )
+                            .id(tab.id)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                }
+                .scrollIndicators(showScrollIndicators ? .automatic : .hidden)
+                .onChange(of: selection) { _, index in
+                    if commands.browserTabRows.indices.contains(index) {
+                        proxy.scrollTo(commands.browserTabRows[index].id)
+                    }
                 }
             }
         }
@@ -967,12 +1071,45 @@ struct SearchWindow: View {
     }
 
     private func resultRow(_ hit: SearchHit, parentLabel: String? = nil, highlight: LauncherHighlight, selected: Bool, installedAITools: [LauncherAITool] = []) -> some View {
-        fileRow(hit, parentLabel: parentLabel, highlight: highlight, selected: selected, installedAITools: installedAITools).onDrag {
-            guard hit.isResident, model.containsCurrentFile(hit), let url = LocalFile.dragURL(for: hit) else {
-                return NSItemProvider()
-            }
-            return NSItemProvider(object: url as NSURL)
-        }
+        let canDrag = hit.isResident && !hit.isPlaceholder
+        let launcherModel = self.model
+        return fileRow(hit, parentLabel: parentLabel, highlight: highlight, selected: selected, installedAITools: installedAITools)
+            .fileDragSource(
+                isEnabled: canDrag,
+                resolveURLs: { [weak launcherModel] in
+                    guard let model = launcherModel,
+                          hit.isResident,
+                          !hit.isPlaceholder,
+                          model.containsCurrentFile(hit),
+                          let primaryURL = LocalFile.dragURL(for: hit) else {
+                        return []
+                    }
+                    let selectedPaths = model.selectedFilePaths
+                    guard selectedPaths.count > 1, selectedPaths.contains(hit.path) else {
+                        return [primaryURL]
+                    }
+                    var knownHitsByPath: [String: SearchHit] = [hit.path: hit]
+                    for row in model.visibleResults {
+                        if case .file(let candidate) = row {
+                            knownHitsByPath[candidate.path] = candidate
+                        }
+                    }
+                    for candidate in model.hits where knownHitsByPath[candidate.path] == nil {
+                        knownHitsByPath[candidate.path] = candidate
+                    }
+                    return FileDragSession.resolveDragURLs(
+                        primaryPath: hit.path,
+                        selectedPaths: selectedPaths
+                    ) { path in
+                        if path == hit.path { return primaryURL }
+                        if let known = knownHitsByPath[path] {
+                            return LocalFile.dragURL(for: known)
+                        }
+                        return FileDragSession.residentDragURL(forPath: path)
+                    }
+                },
+                onDropSucceeded: onDragDropSucceeded
+            )
     }
 
     private func fileRow(_ hit: SearchHit, parentLabel: String? = nil, highlight: LauncherHighlight, selected: Bool, installedAITools: [LauncherAITool] = []) -> some View {

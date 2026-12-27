@@ -224,6 +224,7 @@ struct LauncherSettings: View {
     @ObservedObject var images: LauncherImageSearch
     let clipboard: ClipboardManager
     @ObservedObject var windowManagement: WindowManagement
+    @ObservedObject var tilingHotKeys: TilingHotKeyManager
     @ObservedObject var scriptCatalog: LauncherScriptCatalog
     @ObservedObject var gemmaAssets: GemmaAssetManager = .shared
     let updates: UpdateSettings?
@@ -236,7 +237,10 @@ struct LauncherSettings: View {
     let disableShortcut: () -> Void
     var recordClipboardShortcut: (NSEvent) -> Void = { _ in }
     var clearClipboardShortcut: () -> Void = {}
+    var recordTilingShortcut: (TilingHotKeyAction, NSEvent) -> Void = { _, _ in }
+    var clearTilingShortcut: (TilingHotKeyAction) -> Void = { _ in }
     var onShortcutRecordingChanged: (Bool) -> Void = { _ in }
+    var openQuickTour: () -> Void = {}
     let chooseDirectories: (ScopeFolders) -> Void
     let chooseDiagnosticFile: () -> Void
     var exportDiagnostics: () -> String? = { nil }
@@ -245,6 +249,7 @@ struct LauncherSettings: View {
     @State private var diagnosticsExportIsError = false
     @State private var advancedMaintenanceExpanded = false
     @State private var panelKeybindingsExpanded = false
+    @State private var tilingHotkeysExpanded = false
     @State private var permissionsExpanded = false
     @State private var localEmbeddingAdvancedExpanded = false
     @State private var searchQuery = ""
@@ -721,7 +726,17 @@ struct LauncherSettings: View {
             .settingsSearchAnchor("settings-sec-permissions", highlighted: highlightedAnchorID)
         }
 
-        LumenSettingsCard(title: model.t("启动与快捷键", "Startup & Shortcut"), icon: "command", helpID: "help.shortcuts") {
+        LumenSettingsCard(
+            title: model.t("启动与快捷键", "Startup & Shortcut"),
+            icon: "command",
+            helpID: "help.shortcuts",
+            trailing: {
+                Button(model.tr("onboarding.tour_reopen_btn"), action: openQuickTour)
+                    .buttonStyle(LumenSecondaryButtonStyle())
+                    .controlSize(.small)
+                    .accessibilityIdentifier("settings.open-quick-tour")
+            }
+        ) {
             ViewThatFits(in: .horizontal) {
                 HStack(alignment: .top, spacing: 12) {
                     startupWell
@@ -754,6 +769,16 @@ struct LauncherSettings: View {
                 onRecordingChanged: onShortcutRecordingChanged
             )
             .settingsSearchAnchor("settings-sec-keybindings", highlighted: highlightedAnchorID, cornerRadius: LumenTheme.cornerMD)
+            LumenSettingsHairline()
+            TilingHotKeysSettingsSection(
+                model: model,
+                manager: tilingHotKeys,
+                expanded: $tilingHotkeysExpanded,
+                onRecord: recordTilingShortcut,
+                onClear: clearTilingShortcut,
+                onRecordingChanged: onShortcutRecordingChanged
+            )
+            .settingsSearchAnchor("settings-sec-tiling-hotkeys", highlighted: highlightedAnchorID, cornerRadius: LumenTheme.cornerMD)
         }
         .settingsSearchAnchor("settings-sec-startup", highlighted: highlightedAnchorID)
 
@@ -1980,6 +2005,9 @@ struct LauncherSettings: View {
                     LumenStatusPill(text: model.activityTitle, color: aboutStatusColor)
                 }
                 Spacer(minLength: 0)
+                Button(model.tr("onboarding.tour_reopen_btn"), action: openQuickTour)
+                    .buttonStyle(LumenSecondaryButtonStyle())
+                    .accessibilityIdentifier("settings.about.open-quick-tour")
             }
             .padding(.vertical, 2)
 
@@ -2791,6 +2819,27 @@ private struct SearchSourcesSettingsCard: View {
                         ))
                         .labelsHidden()
                         .accessibilityIdentifier("settings.bookmarks.enabled")
+                    }
+
+                    LumenSettingsHairline()
+
+                    HStack(alignment: .center, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(model.tr("settings.browser_tabs_blend_label"))
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(SettingsTheme.textPrimary)
+                            Text(model.tr("settings.browser_tabs_blend_desc"))
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(SettingsTheme.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 8)
+                        Toggle(model.tr("settings.browser_tabs_blend_label"), isOn: Binding(
+                            get: { model.browserTabsBlendEnabled },
+                            set: { model.setBrowserTabsBlendEnabled($0) }
+                        ))
+                        .labelsHidden()
+                        .accessibilityIdentifier("settings.browser-tabs-blend.enabled")
                     }
 
                     LumenSettingsHairline()

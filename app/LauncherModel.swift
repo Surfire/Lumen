@@ -181,6 +181,7 @@ final class Launcher: ObservableObject {
     @Published private(set) var dictionaryQuickResult: DictionaryQuickResult?
     let currencyStore: CurrencyRateStore
     let bookmarkLibrary: BookmarkLibrary
+    let browserTabService: BrowserTabService
     let personalDataStore: PersonalDataStore
     let definitionLookup: @Sendable (String) -> String?
     let shortcuts: ShortcutLibrary
@@ -249,7 +250,24 @@ final class Launcher: ObservableObject {
             }
         }
     }
+    @Published var browserTabsBlendEnabled: Bool {
+        didSet {
+            guard browserTabsBlendEnabled != oldValue else { return }
+            defaults?.set(browserTabsBlendEnabled, forKey: BrowserTabService.blendEnabledDefaultsKey)
+            if browserTabsBlendEnabled && isSearchPresented {
+                browserTabService.refreshAmbientIfNeeded()
+            }
+            rebuildVisibleResults()
+            reconcileSelection()
+        }
+    }
     private var recentFiles: [SearchHit] = []
+
+    func setBrowserTabsBlendEnabled(_ enabled: Bool) {
+        if browserTabsBlendEnabled != enabled {
+            browserTabsBlendEnabled = enabled
+        }
+    }
 
     func setAppearanceMode(_ mode: AppearanceMode) {
         guard appearanceMode != mode else { return }
@@ -570,13 +588,21 @@ final class Launcher: ObservableObject {
         let bookmarks: [(LauncherResult, Double)] = filteredQuery
             ? []
             : bookmarkLibrary.matches(query, limit: 8).map { (.bookmark($0.hit), $0.score) }
+        let blendedTabs: [(LauncherResult, Double)] = (filteredQuery || !browserTabsBlendEnabled)
+            ? []
+            : browserTabService.blendedMainSearchTabs(query: query).map { scored in
+                // Low-weight main-search cap (60..74): strictly below direct local files (79+)
+                // and primary apps (82+) so open tabs never drown out local files.
+                let weight = min(74.0, 60.0 + Double(max(0, scored.score - 70)) * 0.4)
+                return (.browserTab(scored.tab), weight)
+            }
         let personal: [(LauncherResult, Double)] = filteredQuery
             ? []
             : personalDataStore.matches(query, limitPerSource: 5).map { ($0.result, $0.score) }
         let dictionary: [(LauncherResult, Double)] = (!filteredQuery ? dictionaryQuickResult : nil).map {
             [(.dictionary($0), 68.0)]
         } ?? []
-        let extras = snippetResults + bookmarks + personal + dictionary
+        let extras = snippetResults + bookmarks + blendedTabs + personal + dictionary
         let askAISuggestion: [LauncherResult] = (!filteredQuery
             && calculation == nil
             && hits.count <= 2
@@ -706,6 +732,7 @@ final class Launcher: ObservableObject {
         locale: String? = nil,
         currencyStore: CurrencyRateStore? = nil,
         bookmarkLibrary: BookmarkLibrary? = nil,
+        browserTabService: BrowserTabService? = nil,
         personalDataStore: PersonalDataStore? = nil,
         definitionLookup: (@Sendable (String) -> String?)? = nil,
         snippetsDirectory: URL? = nil
@@ -720,6 +747,11 @@ final class Launcher: ObservableObject {
             : nil
         self.currencyStore = currencyStore ?? CurrencyRateStore(defaults: storeDefaults, cacheURL: ephemeralCacheURL)
         self.bookmarkLibrary = bookmarkLibrary ?? BookmarkLibrary(defaults: storeDefaults, sources: defaults == nil ? [] : nil)
+        self.browserTabService = browserTabService ?? (
+            defaults == nil
+                ? BrowserTabService(permissionChecker: { _, _ in .unavailable }, runningBrowsersProvider: { [] }, tabsFetcher: { _ in [] })
+                : BrowserTabService()
+        )
         self.personalDataStore = personalDataStore ?? PersonalDataStore(defaults: storeDefaults)
         self.definitionLookup = definitionLookup ?? { LauncherSystemActions.dictionaryDefinition($0) }
         let loadedBackend = TextEmbeddingBackendConfig.load(from: defaults)
@@ -758,6 +790,7 @@ final class Launcher: ObservableObject {
         appearanceMode = defaults?.string(forKey: "appearance").flatMap(AppearanceMode.init(rawValue:)) ?? .system
         fileDefaultAction = defaults?.string(forKey: "fileDefaultAction").flatMap(FileDefaultAction.init(rawValue:)) ?? .open
         showRecentFiles = defaults?.bool(forKey: "showRecentFiles") ?? false
+        browserTabsBlendEnabled = BrowserTabService.defaultBlendEnabled(in: defaults)
         if let storedFileIndexing = defaults?.object(forKey: "fileIndexingEnabled") as? Bool {
             fileIndexingEnabled = storedFileIndexing
         } else {
@@ -799,6 +832,14 @@ final class Launcher: ObservableObject {
         self.bookmarkLibrary.$enabled.combineLatest(self.bookmarkLibrary.$count).dropFirst().sink { [weak self] _, _ in
             DispatchQueue.main.async { [weak self] in
                 guard let self, !self.closed, self.hasQuery, !self.isImageSearch,
+                      self.activeScopedDirectory == nil, self.activeAliasFolder == nil else { return }
+                self.rebuildVisibleResults()
+                self.reconcileSelection()
+            }
+        }.store(in: &storeChanges)
+        self.browserTabService.$cachedTabs.dropFirst().sink { [weak self] _ in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.closed, self.browserTabsBlendEnabled, self.hasQuery, !self.isImageSearch,
                       self.activeScopedDirectory == nil, self.activeAliasFolder == nil else { return }
                 self.rebuildVisibleResults()
                 self.reconcileSelection()
@@ -958,6 +999,9 @@ final class Launcher: ObservableObject {
     func refreshSourcesOnOpen() {
         guard !closed else { return }
         bookmarkLibrary.refreshIfNeeded()
+        if browserTabsBlendEnabled {
+            browserTabService.refreshAmbientIfNeeded()
+        }
         Task { @MainActor [weak self] in
             guard let self, !self.closed else { return }
             await self.personalDataStore.refreshIfNeeded()

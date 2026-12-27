@@ -1,5 +1,26 @@
 # 更新记录
 
+## 0.16.0-rc.2（build 96）
+
+> Pre-release 候选版本：双端无插件浏览器标签页搜索（`tab`）、窗口平铺互换/轮换与 6 组可选全局分屏热键、剪贴板离线截图 OCR 与敏感条目自动过期、双端多选文件/AI 搜图/剪贴板原生拖出到外部软件、5 大分类 `?` 命令面板与 30 秒速览卡片，以及 README 星标趋势与 Wiki 同步。
+
+- **双端搜索结果、AI 搜图与剪贴板原生多文件拖出（macOS / Windows）**：
+  - **多选批量拖出（上限 32 个）**：搜索列表与 AI 搜图（`img`）多选后可直接拖入微信、飞书、钉钉、Slack、浏览器上传框、邮件或 Finder/资源管理器；严格过滤 `SF_DATALESS` / `FILE_ATTRIBUTE_RECALL_*` 云占位符，绝不隐式下载。
+  - **剪贴板（`cb`）图片与文件直拖**：剪贴板历史中的本地文件与截图（macOS 按需 `0600` 临时 PNG 落盘、Windows 复用私有 `clipboard-media/<id>.png`）均支持单选与多选直接拖出到外部应用。
+  - **macOS 拖拽防遮挡与自动收起**：新增原生 AppKit `FileDragSession.swift`（`NSDraggingSession` + 多项图标计数角标），拖出面板边缘自动淡化避让目标聊天框，放手成功自动收起面板；Windows 升级为 `SHCreateShellItemArrayFromIDLists` 多项 Shell `IDataObject` 原生 `DoDragDrop`。
+- **窗口平铺互换/轮换与 6 组可选全局平铺热键（#166，macOS / Windows / 共享核心）**：
+  - 共享 `lumen-domain` 新增 `win swap`（互换双窗保持比例）、`win rotate` / `win rotate-ccw`（2–4 窗顺/逆时针轮换），保留 `win restore` 批次撤销与 Windows 严格 UIPI 提权窗口跳过。
+  - 新增 6 组默认关闭、绝不抢占系统快捷键的可选全局分屏热键（左半屏 / 右半屏 / 最大化 / 居中 / 互换 / 轮换），收纳在设置页可折叠区域内并内置冲突检测。
+- **跨平台零插件浏览器标签页搜索与切换（#167，macOS / Windows / 共享核心）**：
+  - 新增 `tab <关键词>` / `标签页 <关键词>` 跨浏览器标签页搜索（支持 Safari / Chrome / Edge / Arc / Brave / Vivaldi / Firefox），回车直切目标窗口与标签页，`⌘K` / `Ctrl+K` 支持切换、关闭、复制链接与复制 Markdown 链接。
+  - 默认开启主搜索低权重混排（高置信度最多 2 条，可在设置中关闭），后台异步 + 5s 短缓存、绝不持久化无痕/隐私窗口；macOS 主搜索混排采用 `AEDeterminePermissionToAutomateTarget(..., false)` 静默检测，绝不在普通搜文件时突兀弹自动化权限窗，Windows 使用原生 `IUIAutomation` 零调试端口。
+- **剪贴板离线截图 OCR 与敏感条目自动过期（#168，macOS / Windows / 共享核心）**：
+  - 为 `cb` 图片条目新增纯按需**离线 OCR 识图**（macOS 原生 `Vision.framework`、Windows 复用 `Windows.Media.Ocr`，零额外模型体积，绝不后台静默跑图），在 `⌘K` / `Ctrl+K` 与预览工具栏一键识别并复制提取文本。
+  - 共享 `lumen-domain` 精准识别强特征密钥（`sk-`/`ghp_`/`AKIA`/JWT/PEM/Bearer）与带验证码上下文的短码（不误伤普通 6 位数字），**默认开启 90s 自动过期**（设置可选 关闭 / 60s / 90s / 120s），已置顶条目永不自动过期。
+- **可发现性升级与文档同步（#169、#170，macOS / Windows / Docs）**：
+  - `?` 命令面板重构为 5 大工作流分类，附带单行实时示例与回车预填；双端升级可跳过 3 卡「30 秒功能速览」并支持在设置页随时重新打开。
+  - `README.md` / `README.zh-CN.md` 新增朱红 Stars 徽章与双主题 Star History 图表；`wiki/Home.md` 同步 `v0.15.0` 演示视频 `BV1KMS7zvEh6`。
+
 ## 0.16.0-rc.1（build 95）
 
 > Pre-release 候选版本：Mira 一键自动发现与双端无限模型切换器、opt-in 联网搜索/网页正文提取与无头 JSON CLI、双端剪贴板复制/粘贴提示音与右下角非抢焦轻提示 HUD、macOS 多根 FSEvents 降噪与 Windows 热路径/更新器零闪框优化。

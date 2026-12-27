@@ -219,6 +219,22 @@ impl HostCore {
                     effects.push(self.settings_snapshot_effect());
                     return effects;
                 }
+                if let Some(tiling_act) = self.settings.tiling_hotkeys.find_action_for(candidate) {
+                    let act_label = Self::localized_tiling_hotkey_label(tiling_act, self.locale());
+                    let msg = if self.is_zh() {
+                        format!(
+                            "此快捷键已用于全局窗口平铺「{act_label}」，请更换组合键或先清除该平铺快捷键"
+                        )
+                    } else {
+                        format!(
+                            "This shortcut is already assigned to global tiling “{act_label}”. Choose another or clear that tiling hotkey first."
+                        )
+                    };
+                    let mut effects = self.finish_hotkey_recording_effects();
+                    effects.push(toast_error(msg));
+                    effects.push(self.settings_snapshot_effect());
+                    return effects;
+                }
                 if let Some(chord) = lumen_domain::keybindings::parse_global_hotkey_for_conflict(
                     Some(&candidate.format_shortcut()),
                 ) && let Some(conflict_action) =
@@ -307,6 +323,20 @@ impl HostCore {
                     effects.push(self.settings_snapshot_effect());
                     return effects;
                 }
+                if let Some(tiling_act) = self.settings.tiling_hotkeys.find_action_for(candidate) {
+                    let act_label = Self::localized_tiling_hotkey_label(tiling_act, self.locale());
+                    let msg = if self.is_zh() {
+                        format!("此快捷键已用于全局窗口平铺「{act_label}」，请更换其他组合键")
+                    } else {
+                        format!(
+                            "This shortcut is already assigned to global tiling “{act_label}”. Choose a different combination."
+                        )
+                    };
+                    let mut effects = self.finish_hotkey_recording_effects();
+                    effects.push(toast_error(msg));
+                    effects.push(self.settings_snapshot_effect());
+                    return effects;
+                }
                 if let Some(chord) = lumen_domain::keybindings::parse_global_hotkey_for_conflict(
                     Some(&candidate.format_shortcut()),
                 ) && let Some(conflict_action) =
@@ -345,6 +375,9 @@ impl HostCore {
                 effects.push(self.settings_snapshot_effect());
                 effects.push(HostEffect::RebindClipboardHotKey(Some(candidate)));
                 effects
+            }
+            UiToHost::SetTilingHotKey { action, shortcut } => {
+                self.handle_set_tiling_hotkey(&action, shortcut.as_deref())
             }
             UiToHost::SetHotKeyRecording { active } => {
                 if !active && self.panel_keybinding_recording {
@@ -399,6 +432,36 @@ impl HostCore {
                         )
                     };
                     return vec![toast_error(msg), self.settings_snapshot_effect()];
+                }
+                for (tiling_act, tiling_hk) in self.settings.tiling_hotkeys.configured_entries() {
+                    if let Some(tiling_chord) =
+                        lumen_domain::keybindings::parse_global_hotkey_for_conflict(Some(
+                            &tiling_hk.format_shortcut(),
+                        ))
+                        && let Some(conflict_action) =
+                            lumen_domain::keybindings::find_panel_conflict_for_global(
+                                lumen_domain::keybindings::Platform::Windows,
+                                &std::collections::BTreeMap::new(),
+                                tiling_chord,
+                            )
+                    {
+                        let tiling_name =
+                            Self::localized_tiling_hotkey_label(tiling_act, self.locale());
+                        let action_name =
+                            Self::localized_keybinding_action_name(conflict_action, self.is_zh());
+                        let msg = if self.is_zh() {
+                            format!(
+                                "恢复默认将与全局平铺快捷键「{tiling_name}」（{}）和面板「{action_name}」冲突，请先修改或清除该平铺快捷键",
+                                tiling_hk.format_shortcut()
+                            )
+                        } else {
+                            format!(
+                                "Resetting defaults conflicts with global tiling hotkey “{tiling_name}” ({}) on “{action_name}”. Change or clear it first.",
+                                tiling_hk.format_shortcut()
+                            )
+                        };
+                        return vec![toast_error(msg), self.settings_snapshot_effect()];
+                    }
                 }
                 self.pending_keybinding_conflict = None;
                 self.settings_mut().keybindings.clear();
@@ -460,6 +523,7 @@ impl HostCore {
                 ]
             }
             UiToHost::RequestSettingsSnapshot => {
+                let _ = self.sweep_expired_clipboard_items(current_unix_ms());
                 vec![
                     self.settings_snapshot_effect(),
                     HostEffect::RefreshSettingsProbes,
@@ -656,6 +720,19 @@ impl HostCore {
                 reopen,
             } => self.paste_clips(ids, results_gen, reopen),
             UiToHost::ClipboardDeleteMany { ids } => self.handle_clipboard_delete_many(&ids),
+            UiToHost::SetClipboardSensitiveTtl { ttl_secs } => {
+                let normalized =
+                    lumen_domain::clipboard_policy::normalize_sensitive_ttl_secs(ttl_secs);
+                self.settings_mut().clipboard_sensitive_ttl_secs = normalized;
+                let _ = self.sweep_expired_clipboard_items(current_unix_ms());
+                let mut effects = self.persist_settings();
+                effects.push(HostEffect::ArmClipboardExpiryTimer(
+                    self.next_clipboard_expiry_ms(),
+                ));
+                effects.push(self.state_update_effect());
+                effects.push(self.settings_snapshot_effect());
+                effects
+            }
             UiToHost::SetSelectionEnabled { enabled } => {
                 self.settings_mut().selection_enabled = enabled;
                 if !enabled
@@ -681,6 +758,14 @@ impl HostCore {
                 if enabled {
                     effects.push(HostEffect::RefreshBookmarks);
                 }
+                self.refresh_results();
+                effects.push(self.state_update_effect());
+                effects.push(self.settings_snapshot_effect());
+                effects
+            }
+            UiToHost::SetBrowserTabsBlendEnabled { enabled } => {
+                self.settings_mut().browser_tabs_blend_enabled = enabled;
+                let mut effects = self.persist_settings();
                 self.refresh_results();
                 effects.push(self.state_update_effect());
                 effects.push(self.settings_snapshot_effect());
@@ -1311,7 +1396,8 @@ impl HostCore {
                 index,
                 expected_id,
                 results_gen,
-            } => self.handle_start_file_drag(index, expected_id, results_gen),
+                paths,
+            } => self.handle_start_file_drag(index, expected_id, results_gen, paths),
             UiToHost::SaveCustomQuicklink {
                 id,
                 name,
@@ -1408,6 +1494,7 @@ impl HostCore {
                 content_folders,
                 ai_preset,
             } => {
+                self.quick_tour_open = false;
                 self.settings_mut().onboarding_completed = true;
                 let mut scope = self.engine.cached_scope_view();
                 let mut scope_changed = false;
@@ -1473,6 +1560,17 @@ impl HostCore {
                 effects.push(HostEffect::ResizePanel);
                 self.push_settings_snapshot_into(&mut effects);
                 effects
+            }
+            UiToHost::OpenQuickTour => {
+                self.dismiss_transient_state();
+                self.quick_tour_open = true;
+                self.refresh_results();
+                vec![
+                    HostEffect::ShowPanel,
+                    self.state_update_effect(),
+                    HostEffect::SendToUi(HostToUi::ShowQuickTour),
+                    HostEffect::ResizePanel,
+                ]
             }
             UiToHost::PromoteQaToAgent => {
                 let mut select_sid = None;
@@ -2533,7 +2631,7 @@ impl HostCore {
         }
         if matches!(
             action_id.as_str(),
-            "clipboard_toggle_pin" | "clipboard_delete" | "clipboard_clear"
+            "clipboard_toggle_pin" | "clipboard_delete" | "clipboard_clear" | "clipboard_ocr"
         ) {
             let selected_clip_id = self
                 .results
@@ -2546,10 +2644,39 @@ impl HostCore {
                     self.handle_clipboard_action("toggle_pin", selected_clip_id)
                 }
                 "clipboard_delete" => self.handle_clipboard_action("delete", selected_clip_id),
+                "clipboard_ocr" => self.handle_clipboard_action("ocr", selected_clip_id),
                 _ => self.handle_clipboard_action("clear_unpinned", None),
             };
             effects.extend(mapped);
             effects.push(HostEffect::ResizePanel);
+            return effects;
+        }
+        if let Some(tab_sub) = action_id.strip_prefix("tab_")
+            && matches!(tab_sub, "activate" | "close" | "copy_url" | "copy_markdown")
+        {
+            let selected_tab = self
+                .results
+                .get(self.selected_index)
+                .filter(|r| r.kind == ResultKind::BrowserTab)
+                .cloned();
+            let row_id = selected_tab
+                .as_ref()
+                .map(|r| r.id.clone())
+                .unwrap_or_else(|| path.clone());
+            let title = selected_tab
+                .as_ref()
+                .map(|r| r.title.clone())
+                .unwrap_or_default();
+            let url = selected_tab
+                .as_ref()
+                .and_then(|r| r.path.clone())
+                .or_else(|| (!path.starts_with("tab:") && !path.is_empty()).then(|| path.clone()));
+            effects.extend(self.handle_browser_tab_action(
+                tab_sub,
+                &row_id,
+                &title,
+                url.as_deref(),
+            ));
             return effects;
         }
         if action_id == "run_as_admin"
@@ -2984,6 +3111,161 @@ impl HostCore {
         effects
     }
 
+    pub(super) fn localized_tiling_hotkey_label<'a>(
+        action: lumen_domain::window_layout::TilingHotkeyAction,
+        locale: &str,
+    ) -> &'a str {
+        use lumen_domain::window_layout::TilingHotkeyAction as A;
+        let key = match action {
+            A::LeftHalf => "settings.tiling_hotkey.left_half",
+            A::RightHalf => "settings.tiling_hotkey.right_half",
+            A::Maximize => "settings.tiling_hotkey.maximize",
+            A::Center => "settings.tiling_hotkey.center",
+            A::Swap => "settings.tiling_hotkey.swap",
+            A::Rotate => "settings.tiling_hotkey.rotate",
+        };
+        crate::i18n::t(locale, key)
+    }
+
+    fn handle_set_tiling_hotkey(
+        &mut self,
+        raw_action: &str,
+        shortcut: Option<&str>,
+    ) -> Vec<HostEffect> {
+        let Some(action) = parse_tiling_hotkey_action(raw_action) else {
+            let msg = if self.is_zh() {
+                format!("未知的窗口平铺快捷键动作：{raw_action}")
+            } else {
+                format!("Unknown window tiling hotkey action: {raw_action}")
+            };
+            let mut effects = self.finish_hotkey_recording_effects();
+            effects.push(toast_error(msg));
+            effects.push(self.settings_snapshot_effect());
+            return effects;
+        };
+
+        let trimmed = shortcut.map(str::trim).filter(|s| !s.is_empty());
+        let Some(spec) = trimmed else {
+            self.hotkey_recording = false;
+            self.panel_keybinding_recording = false;
+            self.settings_mut().tiling_hotkeys.set(action, None);
+            self.set_tiling_hotkey_status(action, None);
+            let mut effects = self.persist_settings();
+            effects.push(self.settings_snapshot_effect());
+            effects.push(HostEffect::RebindTilingHotKey {
+                action,
+                config: None,
+            });
+            return effects;
+        };
+
+        let Some(candidate) = HotKeyConfig::parse(spec) else {
+            let msg = if self.is_zh() {
+                "窗口平铺快捷键无效，请使用组合键或功能键"
+            } else {
+                "Invalid tiling shortcut: use a modifier combo or F-key"
+            };
+            let mut effects = self.finish_hotkey_recording_effects();
+            effects.push(toast_error(msg));
+            effects.push(self.settings_snapshot_effect());
+            return effects;
+        };
+
+        if candidate.is_standalone_win_key() || candidate.is_double_tap() {
+            let msg = if self.is_zh() {
+                "单按 Win / RWin 键及双击修饰键仅支持主启动器，请为窗口平铺使用组合键或功能键"
+            } else {
+                "Standalone Win / RWin tap and double-tap modifiers are reserved for the main launcher hotkey. Use a modifier combo or F-key."
+            };
+            let mut effects = self.finish_hotkey_recording_effects();
+            effects.push(toast_error(msg));
+            effects.push(self.settings_snapshot_effect());
+            return effects;
+        }
+
+        if candidate == self.settings.hotkey {
+            let msg = if self.is_zh() {
+                "此快捷键已用于主启动器全局呼出，请更换其他组合键"
+            } else {
+                "This shortcut is already assigned to the main launcher hotkey."
+            };
+            let mut effects = self.finish_hotkey_recording_effects();
+            effects.push(toast_error(msg));
+            effects.push(self.settings_snapshot_effect());
+            return effects;
+        }
+
+        if self.settings.clipboard_hotkey == Some(candidate) {
+            let msg = if self.is_zh() {
+                "此快捷键已用于全局剪贴板历史，请更换其他组合键"
+            } else {
+                "This shortcut is already assigned to Global Clipboard History."
+            };
+            let mut effects = self.finish_hotkey_recording_effects();
+            effects.push(toast_error(msg));
+            effects.push(self.settings_snapshot_effect());
+            return effects;
+        }
+
+        if let Some(other_action) = self.settings.tiling_hotkeys.find_action_for(candidate)
+            && other_action != action
+        {
+            let other_label = Self::localized_tiling_hotkey_label(other_action, self.locale());
+            let msg = if self.is_zh() {
+                format!("此快捷键已用于「{other_label}」，请更换其他组合键")
+            } else {
+                format!("This shortcut is already assigned to “{other_label}”.")
+            };
+            let mut effects = self.finish_hotkey_recording_effects();
+            effects.push(toast_error(msg));
+            effects.push(self.settings_snapshot_effect());
+            return effects;
+        }
+
+        if let Some(chord) = lumen_domain::keybindings::parse_global_hotkey_for_conflict(Some(
+            &candidate.format_shortcut(),
+        )) && let Some(conflict_action) =
+            lumen_domain::keybindings::find_panel_conflict_for_global(
+                lumen_domain::keybindings::Platform::Windows,
+                &self.settings.keybindings,
+                chord,
+            )
+        {
+            let action_name = Self::localized_keybinding_action_name(conflict_action, self.is_zh());
+            let msg = if self.is_zh() {
+                format!("此快捷键已用于面板内「{action_name}」，请更换组合键或先修改该面板快捷键")
+            } else {
+                format!("This shortcut is already assigned to in-panel action “{action_name}”.")
+            };
+            let mut effects = self.finish_hotkey_recording_effects();
+            effects.push(toast_error(msg));
+            effects.push(self.settings_snapshot_effect());
+            return effects;
+        }
+
+        self.hotkey_recording = false;
+        self.panel_keybinding_recording = false;
+        self.pending_keybinding_conflict = None;
+        self.settings_mut()
+            .tiling_hotkeys
+            .set(action, Some(candidate));
+        self.set_tiling_hotkey_status(
+            action,
+            Some(HotKeyStatus {
+                active: false,
+                shortcut: candidate.format_shortcut(),
+                conflict: None,
+            }),
+        );
+        let mut effects = self.persist_settings();
+        effects.push(self.settings_snapshot_effect());
+        effects.push(HostEffect::RebindTilingHotKey {
+            action,
+            config: Some(candidate),
+        });
+        effects
+    }
+
     fn handle_set_keybinding(
         &mut self,
         action_id: &str,
@@ -3013,6 +3295,23 @@ impl HostCore {
                 "This shortcut conflicts with the global Clipboard History hotkey."
             };
             return vec![toast_error(msg), self.settings_snapshot_effect()];
+        }
+        let parsed_candidate_chord = parse_global_hotkey_for_conflict(chord);
+        if let Some(cand_chord) = parsed_candidate_chord {
+            for (tiling_act, tiling_hk) in self.settings.tiling_hotkeys.configured_entries() {
+                if parse_global_hotkey_for_conflict(Some(&tiling_hk.format_shortcut()))
+                    == Some(cand_chord)
+                {
+                    self.pending_keybinding_conflict = None;
+                    let act_label = Self::localized_tiling_hotkey_label(tiling_act, self.locale());
+                    let msg = if self.is_zh() {
+                        format!("此快捷键与全局窗口平铺「{act_label}」冲突，请更换其他组合键")
+                    } else {
+                        format!("This shortcut conflicts with global tiling hotkey “{act_label}”.")
+                    };
+                    return vec![toast_error(msg), self.settings_snapshot_effect()];
+                }
+            }
         }
         let current_resolved = self.settings.resolved_keybindings();
         let target_has_binding = current_resolved

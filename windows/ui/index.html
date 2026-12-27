@@ -303,6 +303,7 @@
           <div class="clipboard-detail-meta">
             <span id="clipboard-detail-source" class="clipboard-detail-source"></span>
             <span id="clipboard-detail-pinned" class="panel-mode-badge" hidden>已置顶</span>
+            <span id="clipboard-detail-expiring" class="panel-meta-pill clipboard-expiring-badge" hidden>敏感 · 自动过期</span>
             <span id="clipboard-detail-alias" class="panel-meta-pill" hidden></span>
           </div>
           <span id="clipboard-detail-time" class="clipboard-detail-time"></span>
@@ -333,6 +334,7 @@
         </div>
         <div id="clipboard-detail-actions" class="clipboard-detail-actions">
           <button id="clipboard-copy-btn" class="panel-btn panel-btn--primary" type="button">复制 (Shift+Enter)</button>
+          <button id="clipboard-ocr-btn" class="panel-btn" type="button" hidden>识别图片文字（离线 OCR）</button>
           <button id="clipboard-edit-btn" class="panel-btn" type="button" hidden>编辑</button>
           <button id="clipboard-select-mode-btn" class="panel-btn" type="button">多选</button>
           <button id="clipboard-preview-btn" class="panel-btn" type="button" hidden>放大预览 (Ctrl+Y)</button>

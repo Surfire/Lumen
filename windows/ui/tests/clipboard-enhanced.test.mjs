@@ -806,3 +806,171 @@ test("Clipboard check-badge updates detail pane in click order, empty multi-sele
   assert.equal(app.state.clipboardMultiSelect, false);
   assert.deepEqual(Array.from(app.state.clipboardSelectedIds), []);
 });
+
+test("clipboard detail pane exposes offline OCR button on image clips and expiring badge on unpinned sensitive clips", () => {
+  const { sandbox, postedMessages, runScript } = createAppSandbox();
+  runScript("i18n.js");
+  runScript("keybindings.js");
+  runScript("app.js");
+  const app = sandbox.window.__LUMEN_TEST__.app;
+  const items = [
+    {
+      id: "clip-img",
+      kind: "image",
+      preview: "Screenshot 1280×720",
+      image_data_uri: "data:image/png;base64,iVBORw0KGgo=",
+      pinned: false,
+      captured_at: 4000,
+    },
+    {
+      id: "clip-otp",
+      kind: "text",
+      preview: "Code 849201",
+      text: "849201",
+      pinned: false,
+      expires_at_ms: 1700090000000,
+      captured_at: 3000,
+    },
+    {
+      id: "clip-pinned-key",
+      kind: "text",
+      preview: "sk-proj-pinned",
+      text: "sk-proj-pinned",
+      pinned: true,
+      expires_at_ms: 1700090000000,
+      captured_at: 2000,
+    },
+  ];
+
+  // 1. Image clip selected: OCR button visible, expiring badge hidden, click posts clipboard_action ocr.
+  app.handleHostMessage(makeClipboardStateUpdate(items, 0));
+  assert.equal(app.dom.clipboardOcrBtn.hidden, false);
+  assert.equal(app.dom.clipboardDetailExpiring.hidden, true);
+  postedMessages.length = 0;
+  app.dom.clipboardOcrBtn.click();
+  assert.deepEqual(postedMessages.at(-1), {
+    type: "clipboard_action",
+    action: "ocr",
+    id: "clip-img",
+  });
+
+  // 2. Unpinned sensitive text clip selected: OCR button hidden, expiring badge visible in both row & detail pane.
+  app.handleHostMessage(makeClipboardStateUpdate(items, 1));
+  assert.equal(app.dom.clipboardOcrBtn.hidden, true);
+  assert.equal(app.dom.clipboardDetailExpiring.hidden, false);
+  assert.equal(app.dom.clipboardDetailExpiring.textContent, "Auto-expires");
+  const expiringRowBadges = app.dom.resultsList.querySelectorAll(".row-badge--expiring");
+  assert.equal(expiringRowBadges.length, 1);
+
+  // Switch locale to zh-CN -> expiring badge localizes cleanly.
+  app.handleHostMessage(Object.assign(makeClipboardStateUpdate(items, 1), { locale: "zh-CN" }));
+  assert.equal(app.dom.clipboardDetailExpiring.textContent, "敏感 · 自动过期");
+
+  // 3. Pinned clip selected: expiring badge is strictly suppressed.
+  app.handleHostMessage(makeClipboardStateUpdate(items, 2));
+  assert.equal(app.dom.clipboardDetailExpiring.hidden, true);
+});
+
+test("clipboard image and files rows emit start_file_drag (single & multi-select) while text clips do not drag", () => {
+  const { sandbox, document, postedMessages, runScript } = createAppSandbox();
+  runScript("i18n.js");
+  runScript("keybindings.js");
+  runScript("app.js");
+  const app = sandbox.window.__LUMEN_TEST__.app;
+
+  const items = [
+    {
+      id: "clip-text",
+      kind: "text",
+      preview: "Meeting notes",
+      text: "Meeting notes",
+      pinned: false,
+      captured_at: 4000,
+    },
+    {
+      id: "clip-img",
+      kind: "image",
+      preview: "Screenshot 1920×1080",
+      file_path: "C:\\Users\\alice\\AppData\\Local\\Lumen\\clipboard-media\\clip-img.png",
+      image_data_uri: "data:image/png;base64,iVBORw0KGgo=",
+      pinned: false,
+      captured_at: 3000,
+    },
+    {
+      id: "clip-files",
+      kind: "files",
+      preview: "2 files",
+      paths: ["C:\\Docs\\deck.pptx", "C:\\Docs\\chart.png"],
+      file_path: "C:\\Docs\\deck.pptx",
+      pinned: false,
+      captured_at: 2000,
+    },
+  ];
+
+  app.handleHostMessage(makeClipboardStateUpdate(items, 0, { results_gen: 12 }));
+  postedMessages.length = 0;
+
+  const rowNodes = () => app.dom.resultsList.querySelectorAll(".result-row");
+  assert.equal(rowNodes().length, 3);
+
+  // 1. Plain text clip row must NOT start a file drag.
+  rowNodes()[0].dispatchEvent({ type: "pointerdown", button: 0, clientX: 10, clientY: 10 });
+  document.dispatchDocEvent("pointermove", { buttons: 1, clientX: 25, clientY: 10 });
+  document.dispatchDocEvent("pointerup", {});
+  assert.equal(postedMessages.some((m) => m.type === "start_file_drag"), false);
+
+  // 2. Single clipboard image row drag >= 6px emits start_file_drag with persisted PNG path.
+  rowNodes()[1].dispatchEvent({ type: "pointerdown", button: 0, clientX: 10, clientY: 10 });
+  document.dispatchDocEvent("pointermove", { buttons: 1, clientX: 22, clientY: 10 });
+  document.dispatchDocEvent("pointerup", {});
+  assert.deepEqual(postedMessages.at(-1), {
+    type: "start_file_drag",
+    index: 1,
+    expected_id: "clip-img",
+    results_gen: 12,
+    paths: ["C:\\Users\\alice\\AppData\\Local\\Lumen\\clipboard-media\\clip-img.png"],
+  });
+
+  // 3. Single clipboard files row drag >= 6px emits start_file_drag with all copied file paths.
+  postedMessages.length = 0;
+  rowNodes()[2].dispatchEvent({ type: "pointerdown", button: 0, clientX: 10, clientY: 10 });
+  document.dispatchDocEvent("pointermove", { buttons: 1, clientX: 10, clientY: 20 });
+  document.dispatchDocEvent("pointerup", {});
+  assert.deepEqual(postedMessages.at(-1), {
+    type: "start_file_drag",
+    index: 2,
+    expected_id: "clip-files",
+    results_gen: 12,
+    paths: ["C:\\Docs\\deck.pptx", "C:\\Docs\\chart.png"],
+  });
+
+  // 4. Clipboard multi-select mode: normal checkbox clicks (< 6px) toggle selection, while drag >= 6px
+  // on a selected row drags all selected image + file clip paths together (skipping text clips).
+  app.dom.clipboardSelectModeBtn.click();
+  assert.equal(app.state.clipboardMultiSelect, true);
+  const checkBadges = () => app.dom.resultsList.querySelectorAll(".clip-check-badge");
+  checkBadges()[0].click(); // text clip
+  checkBadges()[1].click(); // image clip
+  checkBadges()[2].click(); // files clip
+  assert.deepEqual(Array.from(app.state.clipboardSelectedIds), [
+    "clip-text",
+    "clip-img",
+    "clip-files",
+  ]);
+
+  postedMessages.length = 0;
+  rowNodes()[1].dispatchEvent({ type: "pointerdown", button: 0, clientX: 30, clientY: 30 });
+  document.dispatchDocEvent("pointermove", { buttons: 1, clientX: 42, clientY: 30 });
+  document.dispatchDocEvent("pointerup", {});
+  assert.deepEqual(postedMessages.at(-1), {
+    type: "start_file_drag",
+    index: 1,
+    expected_id: "clip-img",
+    results_gen: 12,
+    paths: [
+      "C:\\Users\\alice\\AppData\\Local\\Lumen\\clipboard-media\\clip-img.png",
+      "C:\\Docs\\deck.pptx",
+      "C:\\Docs\\chart.png",
+    ],
+  });
+});

@@ -284,6 +284,8 @@ pub struct ClipboardHistoryItem {
     pub captured_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_pasted_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
 }
 
 fn default_text_kind() -> String {
@@ -377,7 +379,32 @@ impl ClipboardHistoryItem {
             pinned: self.pinned,
             alias: self.alias.clone(),
             captured_at: self.captured_at_ms,
+            expires_at_ms: if self.pinned {
+                None
+            } else {
+                self.expires_at_ms
+            },
         }
+    }
+
+    /// Resolves a local resident image path eligible for on-demand offline OCR (`#168`),
+    /// supporting captured screenshot PNGs (`kind == "image"`) and single copied raster image files.
+    pub fn resolve_ocr_image_path(&self) -> Option<PathBuf> {
+        if self.kind == "image" {
+            let p = PathBuf::from(self.file_path.as_deref()?);
+            return (!p.as_os_str().is_empty()).then_some(p);
+        }
+        if self.kind == "files" && self.paths.len() == 1 {
+            let p = PathBuf::from(&self.paths[0]);
+            let ext = p.extension()?.to_str()?.to_ascii_lowercase();
+            if matches!(
+                ext.as_str(),
+                "png" | "jpg" | "jpeg" | "bmp" | "webp" | "gif"
+            ) {
+                return Some(p);
+            }
+        }
+        None
     }
 }
 
@@ -517,9 +544,28 @@ impl ClipboardHistoryStore {
         now_ms: u64,
         source_app: Option<String>,
     ) -> ClipboardRecordOutcome {
+        self.record_text_with_ttl(text, now_ms, source_app, 0)
+    }
+
+    /// Records copied plain text and assigns `expires_at_ms = Some(now_ms + ttl_secs * 1000)` when
+    /// `ttl_secs > 0` and [`lumen_domain::clipboard_policy::is_sensitive_expiring_text`] classifies
+    /// the bounded text as a high-confidence secret token or contextual OTP (`#168`).
+    /// Pinned items never receive an expiry timestamp.
+    pub fn record_text_with_ttl(
+        &mut self,
+        text: &str,
+        now_ms: u64,
+        source_app: Option<String>,
+        sensitive_ttl_secs: u64,
+    ) -> ClipboardRecordOutcome {
         let Some(bounded) = bounded_non_empty_text(text, MAX_ITEM_TEXT_BYTES) else {
             return ClipboardRecordOutcome::Skipped;
         };
+        let normalized_ttl =
+            lumen_domain::clipboard_policy::normalize_sensitive_ttl_secs(sensitive_ttl_secs);
+        let computed_expiry = (normalized_ttl > 0
+            && lumen_domain::clipboard_policy::is_sensitive_expiring_text(&bounded))
+        .then(|| now_ms.saturating_add(normalized_ttl.saturating_mul(1_000)));
 
         if let Some(existing_idx) = self
             .items
@@ -527,6 +573,15 @@ impl ClipboardHistoryStore {
             .position(|item| item.kind == "text" && item.text.as_deref() == Some(bounded.as_str()))
         {
             if existing_idx == 0 {
+                let desired_expiry = if self.items[0].pinned {
+                    None
+                } else {
+                    computed_expiry
+                };
+                if self.items[0].expires_at_ms != desired_expiry {
+                    self.items[0].expires_at_ms = desired_expiry;
+                    return ClipboardRecordOutcome::Recorded(self.items[0].clone());
+                }
                 return ClipboardRecordOutcome::AlreadyTop(self.items[0].clone());
             }
             let mut item = self.items.remove(existing_idx);
@@ -534,6 +589,7 @@ impl ClipboardHistoryStore {
             if source_app.is_some() {
                 item.source_app = source_app;
             }
+            item.expires_at_ms = if item.pinned { None } else { computed_expiry };
             self.items.insert(0, item.clone());
             return ClipboardRecordOutcome::Recorded(item);
         }
@@ -558,6 +614,7 @@ impl ClipboardHistoryStore {
             alias: None,
             captured_at_ms: now_ms,
             last_pasted_ms: None,
+            expires_at_ms: computed_expiry,
         };
         self.items.insert(0, item.clone());
         self.prune_unpinned_to_limit();
@@ -656,6 +713,7 @@ impl ClipboardHistoryStore {
             alias: None,
             captured_at_ms: now_ms,
             last_pasted_ms: None,
+            expires_at_ms: None,
         };
         self.items.insert(0, item.clone());
         self.prune_unpinned_to_limit();
@@ -736,6 +794,7 @@ impl ClipboardHistoryStore {
             alias: None,
             captured_at_ms: now_ms,
             last_pasted_ms: None,
+            expires_at_ms: None,
         };
         self.items.insert(0, item.clone());
         self.prune_unpinned_to_limit();
@@ -743,10 +802,31 @@ impl ClipboardHistoryStore {
     }
 
     /// Toggles `pinned` on the entry matching `id`, returning the new state if found.
+    /// Pinning an item clears any auto-expiry deadline (`expires_at_ms = None`) so pinned items never expire.
     pub fn toggle_pin(&mut self, id: &str) -> Option<bool> {
         let item = self.items.iter_mut().find(|item| item.id == id)?;
         item.pinned = !item.pinned;
+        if item.pinned {
+            item.expires_at_ms = None;
+        }
         Some(item.pinned)
+    }
+
+    /// Removes unpinned sensitive entries whose `expires_at_ms <= now_ms` (`#168`),
+    /// returning the number of expired items evicted. Pinned entries are strictly immune.
+    pub fn purge_expired(&mut self, now_ms: u64) -> usize {
+        self.remove_matching(|item| {
+            !item.pinned && item.expires_at_ms.is_some_and(|exp| exp <= now_ms)
+        })
+    }
+
+    /// Returns the earliest pending `expires_at_ms` across unpinned items, if any.
+    pub fn next_expiry_ms(&self) -> Option<u64> {
+        self.items
+            .iter()
+            .filter(|item| !item.pinned)
+            .filter_map(|item| item.expires_at_ms)
+            .min()
     }
 
     /// Deletes the entry matching `id`, returning `true` when an entry was removed.
@@ -811,6 +891,9 @@ impl ClipboardHistoryStore {
         let item = &mut self.items[idx];
         item.text = Some(bounded);
         item.pinned = merged_pinned;
+        if merged_pinned {
+            item.expires_at_ms = None;
+        }
         item.alias = merged_alias;
         item.captured_at_ms = current_unix_ms();
         Ok(Some(item.clone()))
@@ -3799,6 +3882,117 @@ mod tests {
         }
         assert_eq!(files_store.items.len(), 2);
         assert_eq!(files_store.items[0].id, first_files.id);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sensitive_ttl_auto_expiry_pinned_immunity_and_ocr_image_path_resolution() {
+        let dir = std::env::temp_dir().join(format!(
+            "lumen-win-clip-ttl-ocr-{}",
+            ITEM_ID_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let store_path = dir.join("history.json");
+        let mut store = ClipboardHistoryStore::load(&store_path, 50).unwrap();
+
+        // 1. OTP & API keys get expires_at_ms = now + 90_000 when ttl_secs = 90; ordinary text stays None.
+        let normal = match store.record_text_with_ttl(
+            "Quarterly planning agenda for Friday",
+            10_000,
+            Some("Notepad".into()),
+            90,
+        ) {
+            ClipboardRecordOutcome::Recorded(it) => it,
+            other => panic!("expected Recorded normal text, got {other:?}"),
+        };
+        assert_eq!(normal.expires_at_ms, None);
+
+        let otp = match store.record_text_with_ttl(
+            "Your verification code is 482910",
+            10_000,
+            Some("Chrome".into()),
+            90,
+        ) {
+            ClipboardRecordOutcome::Recorded(it) => it,
+            other => panic!("expected Recorded OTP, got {other:?}"),
+        };
+        assert_eq!(otp.expires_at_ms, Some(100_000));
+
+        let api_key = match store.record_text_with_ttl(
+            "sk-proj-abcdefghijklmnopqrstuvwxyz123456",
+            10_000,
+            Some("Code".into()),
+            90,
+        ) {
+            ClipboardRecordOutcome::Recorded(it) => it,
+            other => panic!("expected Recorded API key, got {other:?}"),
+        };
+        assert_eq!(api_key.expires_at_ms, Some(100_000));
+
+        // ttl_secs = 0 disables auto-expiry even for sensitive text.
+        let disabled_ttl = match store.record_text_with_ttl(
+            "Your OTP is 918273",
+            12_000,
+            Some("Edge".into()),
+            0,
+        ) {
+            ClipboardRecordOutcome::Recorded(it) => it,
+            other => panic!("expected Recorded with ttl=0, got {other:?}"),
+        };
+        assert_eq!(disabled_ttl.expires_at_ms, None);
+
+        // 2. Pinning an expiring item clears expires_at_ms so pinned items NEVER expire.
+        assert_eq!(store.toggle_pin(&api_key.id), Some(true));
+        let pinned_key = store.items.iter().find(|it| it.id == api_key.id).unwrap();
+        assert!(pinned_key.pinned);
+        assert_eq!(pinned_key.expires_at_ms, None);
+        assert_eq!(store.next_expiry_ms(), Some(100_000));
+
+        // 3. purge_expired before deadline evicts nothing; at/after deadline evicts ONLY unpinned expired items.
+        assert_eq!(store.purge_expired(99_999), 0);
+        assert_eq!(store.items.len(), 4);
+
+        assert_eq!(store.purge_expired(100_000), 1);
+        assert_eq!(store.items.len(), 3);
+        assert!(!store.items.iter().any(|it| it.id == otp.id));
+        assert!(store.items.iter().any(|it| it.id == api_key.id));
+        assert!(store.items.iter().any(|it| it.id == normal.id));
+        assert!(store.items.iter().any(|it| it.id == disabled_ttl.id));
+        assert_eq!(store.next_expiry_ms(), None);
+
+        // 4. resolve_ocr_image_path resolves captured images and single raster image file clips only.
+        let png = encode_png_rgba(2, 2, &[99; 16]).unwrap();
+        let captured_img = store.record_image(&png, None, None, 20_000).unwrap();
+        assert!(
+            captured_img
+                .resolve_ocr_image_path()
+                .is_some_and(|p| p.exists())
+        );
+
+        let local_shot = dir.join("screenshot.png");
+        fs::write(&local_shot, &png).unwrap();
+        let single_img_file = store
+            .record_files(
+                vec![local_shot.to_string_lossy().into_owned()],
+                None,
+                21_000,
+            )
+            .unwrap();
+        assert_eq!(
+            single_img_file.resolve_ocr_image_path().as_deref(),
+            Some(local_shot.as_path())
+        );
+
+        let local_pdf = dir.join("spec.pdf");
+        fs::write(&local_pdf, b"%PDF-1.7").unwrap();
+        let pdf_file_clip = store
+            .record_files(vec![local_pdf.to_string_lossy().into_owned()], None, 22_000)
+            .unwrap();
+        assert_eq!(pdf_file_clip.resolve_ocr_image_path(), None);
+        assert_eq!(normal.resolve_ocr_image_path(), None);
 
         let _ = fs::remove_dir_all(&dir);
     }

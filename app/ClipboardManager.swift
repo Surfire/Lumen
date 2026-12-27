@@ -66,6 +66,7 @@ final class ClipboardManager: ObservableObject {
     }
     private static let enabledKey = "clipboard.enabled"
     private static let limitKey = "clipboard.retentionCount"
+    static let sensitiveAutoExpiryKey = "clipboard.sensitiveAutoExpirySeconds"
     static let ignoredBundleIDsKey = "clipboard.ignoredBundleIDs"
     static let feedbackSoundEnabledKey = "clipboard.feedbackSoundEnabled"
     static let feedbackHUDEnabledKey = "clipboard.feedbackHUDEnabled"
@@ -128,10 +129,14 @@ final class ClipboardManager: ObservableObject {
     @Published private(set) var pendingDeletion: Set<Int64> = []
     @Published var skipNextConfirmation = false
     @Published private(set) var limit: Int
+    @Published private(set) var sensitiveAutoExpirySeconds: Int
     @Published private(set) var ignoredBundleIDs: [String]
     let cleanupChanged = PassthroughSubject<Void, Never>()
     @Published private(set) var items: [ClipboardItem] = [] {
-        didSet { cleanupChanged.send() }
+        didSet {
+            cleanupChanged.send()
+            scheduleExpirySweepIfNeeded()
+        }
     }
     @Published private(set) var failed = false
     let store: ClipboardStore
@@ -145,6 +150,7 @@ final class ClipboardManager: ObservableObject {
     private var sessionObservers: [AnyCancellable] = []
     private var sessionActive = false
     private var timer: Timer?
+    private var expiryTimer: Timer?
     private var pollInterval: TimeInterval = 0.75
     private var pollTolerance: TimeInterval = 0.25
     private var lastChangeCount: Int?
@@ -177,6 +183,8 @@ final class ClipboardManager: ObservableObject {
         enabled = defaults.bool(forKey: Self.enabledKey)
         let limit = defaults.object(forKey: Self.limitKey) as? Int ?? ClipboardStore.defaultLimit
         self.limit = ClipboardStore.boundedLimit(limit)
+        let rawTTL = defaults.object(forKey: Self.sensitiveAutoExpiryKey) as? Int ?? ClipboardStore.defaultSensitiveTTL
+        self.sensitiveAutoExpirySeconds = ClipboardStore.normalizeSensitiveTTL(rawTTL)
         self.ignoredBundleIDs = Self.normalizeBundleIDs(defaults.stringArray(forKey: Self.ignoredBundleIDsKey) ?? [])
         store = ClipboardStore(directory: directory, limit: limit)
     }
@@ -207,6 +215,7 @@ final class ClipboardManager: ObservableObject {
 
     deinit {
         timer?.invalidate()
+        expiryTimer?.invalidate()
         imageWork?.cancel()
     }
 
@@ -223,7 +232,81 @@ final class ClipboardManager: ObservableObject {
 
     func stop() {
         sessionObservers.removeAll()
+        expiryTimer?.invalidate()
+        expiryTimer = nil
         pausePolling()
+    }
+
+    func setSensitiveAutoExpirySeconds(_ value: Int) {
+        let normalized = ClipboardStore.normalizeSensitiveTTL(value)
+        defaults.set(normalized, forKey: Self.sensitiveAutoExpiryKey)
+        guard sensitiveAutoExpirySeconds != normalized else { return }
+        sensitiveAutoExpirySeconds = normalized
+    }
+
+    /// Lazily sweeps expired unpinned sensitive items (`pinned == 0 && expires_at <= now`).
+    func sweepExpiredItems(now: Date = .now) {
+        let store = self.store
+        let expectedGeneration = self.clearGeneration
+        let needsFullLoad = !self.loaded || self.failed
+        performStoreWork({ () throws -> (removed: Set<Int64>, reloaded: [ClipboardItem]?) in
+            let removed = try store.purgeExpired(now: now)
+            let records = needsFullLoad ? try store.items() : nil
+            return (removed, records)
+        }) { manager, result in
+            guard manager.clearGeneration == expectedGeneration else { return }
+            switch result {
+            case .success(let payload):
+                if let records = payload.reloaded {
+                    if manager.items != records { manager.items = records }
+                } else if !payload.removed.isEmpty {
+                    manager.items.removeAll { payload.removed.contains($0.id) }
+                }
+                manager.evictThumbnails(ids: payload.removed)
+                if manager.failed { manager.failed = false }
+                manager.loaded = true
+                manager.scheduleExpirySweepIfNeeded()
+            case .failure:
+                manager.failed = true
+            }
+        }
+    }
+
+    private func scheduleExpirySweepIfNeeded() {
+        expiryTimer?.invalidate()
+        expiryTimer = nil
+        guard automaticPolling, enabled else { return }
+        let pendingDeadlines = items.compactMap { item -> Date? in
+            guard !item.pinned else { return nil }
+            return item.expiresAt
+        }
+        guard let nextDeadline = pendingDeadlines.min() else { return }
+        let delay = max(0.25, nextDeadline.timeIntervalSinceNow + 0.05)
+        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.sweepExpiredItems()
+            }
+        }
+        timer.tolerance = 0.25
+        RunLoop.main.add(timer, forMode: .common)
+        expiryTimer = timer
+    }
+
+    /// Strictly on-demand offline image OCR (`#168`). Never invoked during background clipboard capture.
+    func extractTextFromImage(id: Int64) async -> ClipboardImageOCR.Outcome {
+        let store = self.store
+        let expectedGeneration = self.clearGeneration
+        let outcome = await runOnStoreQueue { () throws -> Data? in
+            guard !Task.isCancelled else { return nil }
+            return try store.image(id: id)
+        }
+        guard self.clearGeneration == expectedGeneration, !Task.isCancelled else {
+            return .failed
+        }
+        guard case .success(let pngData?) = outcome else {
+            return .failed
+        }
+        return await ClipboardImageOCR.recognizeText(fromPNGData: pngData)
     }
 
     func setEnabled(_ value: Bool) {
@@ -280,11 +363,21 @@ final class ClipboardManager: ObservableObject {
     }
 
     func loadHistory() {
-        guard (!loaded || failed), !loadingHistory else { return }
+        if loaded && !failed {
+            if items.contains(where: { !$0.pinned && ($0.expiresAt?.timeIntervalSinceNow ?? 1) <= 0 }) {
+                sweepExpiredItems()
+            }
+            return
+        }
+        guard !loadingHistory else { return }
         loadingHistory = true
         let store = self.store
         let expectedGeneration = self.clearGeneration
-        performStoreWork({ try store.items() }) { manager, result in
+        let now = Date.now
+        performStoreWork({
+            _ = try store.purgeExpired(now: now)
+            return try store.items()
+        }) { manager, result in
             manager.loadingHistory = false
             guard manager.clearGeneration == expectedGeneration else { return }
             switch result {
@@ -901,10 +994,17 @@ final class ClipboardManager: ObservableObject {
             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
             onUserCopyCaptured?(Self.feedbackKey(forText: text))
             let store = self.store
+            let ttl = self.sensitiveAutoExpirySeconds
             let expectedGeneration = self.clearGeneration
             let needsFullLoad = !self.loaded || self.failed
             performStoreWork({ () throws -> CaptureOutcome in
-                guard let upserted = try store.upsertText(text, capturedAt: capturedAt, bundleID: bundleID, appName: appName) else {
+                guard let upserted = try store.upsertText(
+                    text,
+                    capturedAt: capturedAt,
+                    bundleID: bundleID,
+                    appName: appName,
+                    sensitiveTTLSeconds: ttl
+                ) else {
                     return .unchanged
                 }
                 return needsFullLoad ? .reloaded(try store.items()) : .upserted(upserted)

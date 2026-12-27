@@ -4859,6 +4859,21 @@ struct SwiftPropertyRunner {
         try await runAsyncSuite("Issue #163 Clipboard Feedback Debounce, Privacy HUD, Settings Persistence & Duplicate-Copy Dedup") {
             try await testIssue163ClipboardFeedbackDebounceAndDedup()
         }
+        try runSuite("Issue #166 Window Swap/Rotate Frame Math, Restore Undo & 6 Optional Tiling HotKeys") {
+            try testIssue166WindowSwapRotateAndTilingHotKeys()
+        }
+        try await runAsyncSuite("Issue #167 Zero-Extension Browser Tab FFI, Blend Cap, Markdown Link & Zero-Popup Guard") {
+            try await testIssue167BrowserTabSearchBlendAndZeroPopupGuard()
+        }
+        try await runAsyncSuite("Issue #168 Sensitive Clipboard FFI, 90s Auto-Expiry, Pinned Immunity & On-Demand Vision OCR") {
+            try await testIssue168ClipboardSensitiveAutoExpiryAndOfflineOCR()
+        }
+        try runSuite("Issue #169 5-Category ? Command Palette Prefill & Skippable 30s Quick Tour State") {
+            try testIssue169CategorizedCommandPaletteAndQuickTour()
+        }
+        try runSuite("FileDragSession Multi-File Drag, Zero-Hydration Guard, On-Demand 0600 PNG Cache & Panel Fade/Dismiss") {
+            try testFileDragSessionMultiFileCloudGuardAndClipboardStaging(rng: &rng)
+        }
 
         print("ALL SWIFT PROPERTY SUITES PASSED: suites=\(gSuitesPassed) assertions=\(gChecksPassed)")
     }
@@ -7176,4 +7191,967 @@ private func testIssue163ClipboardFeedbackDebounceAndDedup() async throws {
                   "Ignored-app and RDP copies must fire ZERO onUserCopyCaptured callbacks, got \(capturedKeys)")
 
     manager.stop()
+}
+
+// MARK: - Issue #166..#169 Property & Regression Suites
+
+@MainActor
+private func testIssue166WindowSwapRotateAndTilingHotKeys() throws {
+    // 1. Shared Rust FFI swapFrames & rotateFrames invariants.
+    let fLeft21 = CGRect(x: 0, y: 25, width: 960, height: 875)
+    let fRight21 = CGRect(x: 960, y: 25, width: 480, height: 875)
+    try propCheck(WindowLayoutPlanner.swapFrames([]) == nil &&
+                  WindowLayoutPlanner.swapFrames([fLeft21]) == nil,
+                  "swapFrames must return nil for < 2 windows")
+    let swapped21 = try propUnwrap(WindowLayoutPlanner.swapFrames([fLeft21, fRight21]), "swapFrames(2) returned nil")
+    try propCheck(swapped21 == [fRight21, fLeft21],
+                  "swapFrames must swap first two slots while preserving exact 2:1 split geometry: \(swapped21)")
+    try propCheck(WindowLayoutPlanner.swapFrames(swapped21) == [fLeft21, fRight21],
+                  "swapFrames must be an involution")
+
+    let tl = CGRect(x: 0, y: 0, width: 720, height: 450)
+    let tr = CGRect(x: 720, y: 0, width: 720, height: 450)
+    let br = CGRect(x: 720, y: 450, width: 720, height: 450)
+    let bl = CGRect(x: 0, y: 450, width: 720, height: 450)
+    let grid4 = [tl, tr, br, bl]
+    let cw4 = try propUnwrap(WindowLayoutPlanner.rotateFrames(grid4, clockwise: true), "rotateFrames(4, cw) nil")
+    let ccw4 = try propUnwrap(WindowLayoutPlanner.rotateFrames(grid4, clockwise: false), "rotateFrames(4, ccw) nil")
+    try propCheck(cw4 == [tr, br, bl, tl], "4-window clockwise rotation mismatch: \(cw4)")
+    try propCheck(ccw4 == [bl, tl, tr, br], "4-window counter-clockwise rotation mismatch: \(ccw4)")
+    try propCheck(WindowLayoutPlanner.rotateFrames(cw4, clockwise: false) == grid4 &&
+                  WindowLayoutPlanner.rotateFrames(ccw4, clockwise: true) == grid4,
+                  "cw and ccw rotations must be exact inverses")
+
+    // 2. AXWindowAccess swap & rotate execution + `win restore` undo semantics.
+    let disp = WindowLayoutPlanner.Display(
+        frame: CGRect(x: 0, y: 0, width: 1440, height: 900),
+        visibleFrame: CGRect(x: 0, y: 0, width: 1440, height: 875)
+    )
+    let planner = WindowLayoutPlanner(displays: [disp])
+    let bounds = planner.axFrame(disp.visibleFrame)
+    let adapter = MockWindowAccessAdapter()
+    adapter.trusted = true
+    let r21 = try propUnwrap(WindowSplitRatio(weights: [2, 1]), "2:1 ratio")
+    adapter.states = [
+        1: .init(frame: CGRect(x: 50, y: 60, width: 600, height: 500), minSize: .zero, clampBounds: bounds, enhancedUI: false),
+        2: .init(frame: CGRect(x: 700, y: 80, width: 600, height: 500), minSize: .zero, clampBounds: bounds, enhancedUI: false),
+    ]
+    adapter.onScreen = [1, 2]
+    adapter.focused = 1
+    let access = AXWindowAccess(adapter: adapter)
+
+    try propCheck(access.perform(.autoTileRatio(r21), targetPID: 123, planner: planner) == nil,
+                  "win 21 autoTileRatio failed")
+    let preSwap1 = try propUnwrap(adapter.states[1]?.frame, "w1 frame")
+    let preSwap2 = try propUnwrap(adapter.states[2]?.frame, "w2 frame")
+    try propCheck(preSwap1.width == 960 && preSwap2.width == 480,
+                  "expected 960/480 2:1 split before swap, got \(preSwap1.width)/\(preSwap2.width)")
+
+    try propCheck(access.perform(.swap, targetPID: 123, planner: planner) == nil, "win swap failed")
+    try propCheck(adapter.states[1]?.frame == preSwap2 && adapter.states[2]?.frame == preSwap1,
+                  "win swap must exchange frames while preserving exact 2:1 split ratio")
+    try propCheck(access.perform(.restore, targetPID: 123, planner: planner) == nil, "win restore after swap failed")
+    try propCheck(adapter.states[1]?.frame == preSwap1 && adapter.states[2]?.frame == preSwap2,
+                  "win restore after swap must restore pre-swap 2:1 frames")
+
+    // 4-window 2x2 grid rotate -> rotateCcw -> restore
+    adapter.states = [
+        1: .init(frame: CGRect(x: bounds.minX, y: bounds.minY, width: 720, height: 437), minSize: .zero, clampBounds: bounds, enhancedUI: false),
+        2: .init(frame: CGRect(x: bounds.minX + 720, y: bounds.minY, width: 720, height: 437), minSize: .zero, clampBounds: bounds, enhancedUI: false),
+        3: .init(frame: CGRect(x: bounds.minX + 720, y: bounds.minY + 437, width: 720, height: 438), minSize: .zero, clampBounds: bounds, enhancedUI: false),
+        4: .init(frame: CGRect(x: bounds.minX, y: bounds.minY + 437, width: 720, height: 438), minSize: .zero, clampBounds: bounds, enhancedUI: false),
+    ]
+    adapter.onScreen = [1, 2, 3, 4]
+    adapter.focused = 1
+    let orig1 = adapter.states[1]!.frame
+    let orig2 = adapter.states[2]!.frame
+    let orig3 = adapter.states[3]!.frame
+    let orig4 = adapter.states[4]!.frame
+
+    try propCheck(access.perform(.rotate, targetPID: 123, planner: planner) == nil, "win rotate failed")
+    try propCheck(adapter.states[1]?.frame == orig2 &&
+                  adapter.states[2]?.frame == orig3 &&
+                  adapter.states[3]?.frame == orig4 &&
+                  adapter.states[4]?.frame == orig1,
+                  "win rotate must move TL->TR, TR->BR, BR->BL, BL->TL")
+
+    try propCheck(access.perform(.restore, targetPID: 123, planner: planner) == nil, "win restore after rotate failed")
+    try propCheck(adapter.states[1]?.frame == orig1 &&
+                  adapter.states[2]?.frame == orig2 &&
+                  adapter.states[3]?.frame == orig3 &&
+                  adapter.states[4]?.frame == orig4,
+                  "win restore must restore all 4 pre-rotate window frames")
+
+    try propCheck(access.perform(.rotateCcw, targetPID: 123, planner: planner) == nil, "win rotate-ccw failed")
+    try propCheck(adapter.states[1]?.frame == orig4 &&
+                  adapter.states[2]?.frame == orig1 &&
+                  adapter.states[3]?.frame == orig2 &&
+                  adapter.states[4]?.frame == orig3,
+                  "win rotate-ccw must move TL->BL, TR->TL, BR->TR, BL->BR")
+
+    // 3. LaunchCatalog aliases for swap / rotate / rotate-ccw.
+    for query in ["swap", "flip", "switch", "互换"] {
+        let first = LaunchCatalog.windowActions(isPortrait: false, query: query).first
+        try propCheck(first?.destination == .window(.swap), "query '\(query)' did not match .swap")
+    }
+    for query in ["rotate", "cycle", "顺时针轮换"] {
+        let first = LaunchCatalog.windowActions(isPortrait: false, query: query).first
+        try propCheck(first?.destination == .window(.rotate), "query '\(query)' did not match .rotate")
+    }
+    for query in ["rotate-ccw", "ccw", "逆时针轮换"] {
+        let first = LaunchCatalog.windowActions(isPortrait: false, query: query).first
+        try propCheck(first?.destination == .window(.rotateCcw), "query '\(query)' did not match .rotateCcw")
+    }
+
+    // 4. 6 Optional Global Tiling HotKeys default to nil (zero registrations) & enforce conflict checks.
+    let suiteName = "io.github.surfire.lumen.tilinghk.166.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    let tmpDir = try makeTempDirectory("tiling-hk-166")
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let engine = LauncherEngine(
+        executable: URL(fileURLWithPath: "/usr/bin/false"),
+        database: tmpDir.appendingPathComponent("index.sqlite")
+    )
+    let model = Launcher(engine: engine, defaults: nil)
+    defer { model.close() }
+
+    var triggered: [TilingHotKeyAction] = []
+    let tiling = TilingHotKeyManager(defaults: defaults, enableCarbonRegistration: false) { action in
+        triggered.append(action)
+    }
+    tiling.loadSavedBindings(model: model, mainHotKey: .standard, clipboardHotKey: nil)
+    try propCheck(TilingHotKeyAction.allCases.count == 6 &&
+                  tiling.configuredCount == 0 &&
+                  tiling.carbonRegistrationAttempts == 0 &&
+                  TilingHotKeyAction.allCases.allSatisfy { tiling.hotKey(for: $0) == nil },
+                  "All 6 global tiling hotkeys must default to nil with zero Carbon registrations")
+
+    let allSigs = Set(TilingHotKeyAction.allCases.map(\.carbonSignature))
+    try propCheck(allSigs.count == 6 &&
+                  !allSigs.contains(GlobalHotKey.defaultSignature) &&
+                  !allSigs.contains(GlobalHotKey.clipboardSignature),
+                  "TilingHotKeyAction signatures (LWT1..LWT6) must be distinct from main & clipboard signatures")
+
+    let clipKey = HotKey(code: UInt32(kVK_ANSI_V), modifiers: UInt32(cmdKey | shiftKey), key: "V")
+    let ctrlOptLeft = HotKey(code: UInt32(kVK_ANSI_H), modifiers: UInt32(controlKey | optionKey), key: "H")
+    try tiling.set(ctrlOptLeft, for: .leftHalf, model: model, mainHotKey: .standard, clipboardHotKey: clipKey)
+    try propCheck(tiling.hotKey(for: .leftHalf) == ctrlOptLeft && tiling.configuredCount == 1,
+                  "Binding leftHalf should succeed and update configuredCount")
+
+    // Conflict against mainHotKey (.standard = Opt+Space)
+    var rejectedMain = false
+    do {
+        try tiling.set(.standard, for: .swap, model: model, mainHotKey: .standard, clipboardHotKey: clipKey)
+    } catch is HotKeyIssue {
+        rejectedMain = true
+    }
+    try propCheck(rejectedMain && tiling.hotKey(for: .swap) == nil,
+                  "Tiling hotkey must reject conflict with main global hotkey")
+
+    // Conflict against clipboardHotKey
+    var rejectedClip = false
+    do {
+        try tiling.set(clipKey, for: .swap, model: model, mainHotKey: .standard, clipboardHotKey: clipKey)
+    } catch is HotKeyIssue {
+        rejectedClip = true
+    }
+    try propCheck(rejectedClip && tiling.hotKey(for: .swap) == nil,
+                  "Tiling hotkey must reject conflict with clipboard global hotkey")
+
+    // Conflict against sibling tiling hotkey (leftHalf)
+    var rejectedSibling = false
+    do {
+        try tiling.set(ctrlOptLeft, for: .rightHalf, model: model, mainHotKey: .standard, clipboardHotKey: clipKey)
+    } catch is HotKeyIssue {
+        rejectedSibling = true
+    }
+    try propCheck(rejectedSibling && tiling.hotKey(for: .rightHalf) == nil,
+                  "Tiling hotkey must reject duplicate binding used by a sibling tiling action")
+
+    // Persistence roundtrip & clear
+    let reloaded = TilingHotKeyManager(defaults: defaults, enableCarbonRegistration: false) { _ in }
+    reloaded.loadSavedBindings(model: model, mainHotKey: .standard, clipboardHotKey: clipKey)
+    try propCheck(reloaded.hotKey(for: .leftHalf) == ctrlOptLeft && reloaded.configuredCount == 1,
+                  "Reloaded TilingHotKeyManager must restore persisted leftHalf binding")
+    reloaded.clear(.leftHalf)
+    try propCheck(reloaded.hotKey(for: .leftHalf) == nil && reloaded.configuredCount == 0,
+                  "clear(.leftHalf) must remove binding and clear persisted state")
+    _ = triggered
+}
+
+@MainActor
+private func testIssue167BrowserTabSearchBlendAndZeroPopupGuard() async throws {
+    // 1. FFI ranking, incognito exclusion, main-search blend cap <= 2, and score >= 70 threshold.
+    var sampleTabs: [BrowserTabItem] = (1...12).map { idx in
+        BrowserTabItem(
+            browser: "Chrome",
+            window_index: 1,
+            tab_index: UInt32(idx),
+            title: "Lumen Pull Request #\(idx)",
+            url: "https://github.com/Surfire/Lumen/pull/\(idx)",
+            active: idx == 5
+        )
+    }
+    sampleTabs.append(BrowserTabItem(
+        browser: "Chrome",
+        window_index: 2,
+        tab_index: 1,
+        title: "Lumen Secret - Google Chrome (Incognito)",
+        url: "https://github.com/Surfire/Lumen/security",
+        active: true
+    ))
+    sampleTabs.append(BrowserTabItem(
+        browser: "Safari",
+        window_index: 1,
+        tab_index: 1,
+        title: "Rust Standard Library Docs",
+        url: "https://doc.rust-lang.org/std/",
+        active: false
+    ))
+
+    let explicitAll = BrowserTabService.rankTabs(sampleTabs, query: "", maxResults: 20, mainSearchBlend: false)
+    try propCheck(explicitAll.count == 13 &&
+                  explicitAll.first?.tab.tab_index == 5 &&
+                  !explicitAll.contains(where: { $0.tab.title.contains("Incognito") }),
+                  "Explicit empty-query tab ranking must order active tab first and exclude Incognito")
+
+    let blendedLumen = BrowserTabService.rankTabs(sampleTabs, query: "lumen", maxResults: 10, mainSearchBlend: true)
+    try propCheck(blendedLumen.count == 2 &&
+                  blendedLumen.allSatisfy({ $0.score >= 70 }) &&
+                  blendedLumen.first?.tab.tab_index == 5,
+                  "Main-search tab blending must cap at <= 2 hits with score >= 70: \(blendedLumen)")
+    try propCheck(BrowserTabService.rankTabs(sampleTabs, query: "l", maxResults: 10, mainSearchBlend: true).isEmpty &&
+                  BrowserTabService.rankTabs(sampleTabs, query: "chrome", maxResults: 10, mainSearchBlend: true).isEmpty,
+                  "Main-search tab blending must return empty for 1-char or browser-only queries")
+
+    // 2. Markdown link formatting escaping invariants.
+    let md = BrowserTabService.formatMarkdownLink(
+        title: "  [PR #167]\nBrowser Tabs (Draft) ",
+        url: "https://en.wikipedia.org/wiki/Rust_(programming_language)\n"
+    )
+    try propCheck(md == "[\\[PR #167\\] Browser Tabs (Draft)](https://en.wikipedia.org/wiki/Rust_%28programming_language%29)",
+                  "Markdown link formatting mismatch: \(md)")
+
+    // 3. Zero-Popup ambient TCC permission gating vs explicit `tab` permission prompt/hint.
+    final class PermissionLog: @unchecked Sendable {
+        let lock = NSLock()
+        var promptsRequested: [(String, Bool)] = []
+        var fetchedBrowsers: [SupportedMacBrowser] = []
+    }
+    let log = PermissionLog()
+    let service = BrowserTabService(
+        permissionChecker: { bundleID, askUser in
+            log.lock.withLock { log.promptsRequested.append((bundleID, askUser)) }
+            switch bundleID {
+            case SupportedMacBrowser.chrome.bundleIdentifier:
+                return .granted
+            case SupportedMacBrowser.safari.bundleIdentifier:
+                return askUser ? .granted : .requiresConsent
+            case SupportedMacBrowser.arc.bundleIdentifier:
+                return .denied
+            default:
+                return .unavailable
+            }
+        },
+        runningBrowsersProvider: { [.chrome, .safari, .arc] },
+        tabsFetcher: { browser in
+            log.lock.withLock { log.fetchedBrowsers.append(browser) }
+            return [
+                BrowserTabItem(
+                    browser: browser.shortName,
+                    window_index: 1,
+                    tab_index: 1,
+                    title: "\(browser.shortName) Open Docs",
+                    url: "https://docs.example.com/\(browser.shortName.lowercased())",
+                    active: true
+                ),
+            ]
+        }
+    )
+
+    var ambientDone = false
+    service.refreshAmbientIfNeeded { ambientDone = true }
+    for _ in 0..<50 where !ambientDone {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    try propCheck(ambientDone, "Ambient tab refresh did not complete")
+    try propCheck(log.promptsRequested.allSatisfy { !$0.1 } &&
+                  log.fetchedBrowsers == [.chrome] &&
+                  !service.permissionDenied &&
+                  service.cachedTabs.map(\.browser) == ["Chrome"],
+                  "Ambient main-search refresh MUST NEVER askUserIfNeeded=true or query .requiresConsent/.denied browsers")
+
+    log.lock.withLock {
+        log.promptsRequested.removeAll()
+        log.fetchedBrowsers.removeAll()
+    }
+    var explicitDone = false
+    service.refreshExplicitIfNeeded(force: true) { explicitDone = true }
+    for _ in 0..<50 where !explicitDone {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    try propCheck(explicitDone &&
+                  log.promptsRequested.allSatisfy { $0.1 } &&
+                  log.fetchedBrowsers == [.chrome, .safari] &&
+                  service.permissionDenied == true &&
+                  service.cachedTabs.count == 2,
+                  "Explicit tab prefix refresh must query consented browsers and flag permissionDenied for denied ones")
+
+    // 4. Launcher main-search blend default ON (`true`), UserDefaults persistence, and `tab` / `标签页` catalog routing.
+    let catalog = LumenCommandCatalog()
+    try propCheck(catalog.resolve("tab") == .browserTabs("") &&
+                  catalog.resolve("tab github") == .browserTabs("github") &&
+                  catalog.resolve("标签页") == .browserTabs("") &&
+                  catalog.resolve("标签页 github") == .browserTabs("github"),
+                  "Catalog failed to resolve tab / 标签页 prefixes")
+
+    let suiteName = "io.github.surfire.lumen.tabs.167.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+    let tmpDir = try makeTempDirectory("tabs-blend-167")
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let engine = LauncherEngine(
+        executable: URL(fileURLWithPath: "/usr/bin/false"),
+        database: tmpDir.appendingPathComponent("index.sqlite")
+    )
+    let frozenSampleTabs = sampleTabs
+    let blendService = BrowserTabService(
+        permissionChecker: { _, _ in .granted },
+        runningBrowsersProvider: { [.chrome] },
+        tabsFetcher: { _ in frozenSampleTabs }
+    )
+    var seeded = false
+    blendService.refreshAmbientIfNeeded { seeded = true }
+    for _ in 0..<50 where !seeded {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+
+    let model = Launcher(
+        engine: engine,
+        defaults: defaults,
+        bookmarkLibrary: BookmarkLibrary(defaults: defaults, sources: []),
+        browserTabService: blendService
+    )
+    defer { model.close() }
+    try propCheck(model.browserTabsBlendEnabled == true, "browserTabsBlendEnabled must default to true")
+    model.applyImageOrSearchCommand(.search, rawText: "lumen", previousCommand: .search, imageSearch: LauncherImageSearch(engine: engine, defaults: nil), preserveDirectoryScope: false)
+    let blendedRows = model.visibleResults.filter {
+        if case .browserTab = $0 { return true }
+        return false
+    }
+    try propCheck(blendedRows.count == 2, "Expected 2 blended browserTab rows in main search, got \(blendedRows.count)")
+
+    model.setBrowserTabsBlendEnabled(false)
+    try propCheck(defaults.bool(forKey: BrowserTabService.blendEnabledDefaultsKey) == false &&
+                  !model.visibleResults.contains(where: { if case .browserTab = $0 { return true }; return false }),
+                  "Disabling browserTabsBlendEnabled must persist false and remove blended tabs from main search")
+}
+
+@MainActor
+private func testIssue168ClipboardSensitiveAutoExpiryAndOfflineOCR() async throws {
+    // 1. FFI `lumen_is_sensitive_clipboard_text` parity: secrets & contextual OTP = true; `600519` = false.
+    try propCheck(ClipboardStore.isSensitiveText("OPENAI_API_KEY=sk-proj-AbCdEfGhIjKlMnOpQr12") &&
+                  ClipboardStore.isSensitiveText("ghp_1234567890abcdefghij12345") &&
+                  ClipboardStore.isSensitiveText("【阿里云】您的验证码为 482910，5分钟内有效。") &&
+                  ClipboardStore.isSensitiveText("Your verification code is 839201."),
+                  "Sensitive secrets and contextual OTPs must classify as sensitive")
+    try propCheck(!ClipboardStore.isSensitiveText("") &&
+                  !ClipboardStore.isSensitiveText("600519") &&
+                  !ClipboardStore.isSensitiveText("123456") &&
+                  !ClipboardStore.isSensitiveText("Order #123456") &&
+                  !ClipboardStore.isSensitiveText("2026-12-27"),
+                  "Bare 6-digit stock tickers (600519), dates, and order numbers must NEVER auto-expire")
+
+    // 2. 90s default TTL persistence, normalization, unpinned expiry sweep, and pinned immunity.
+    try propCheck(ClipboardStore.defaultSensitiveTTL == 90 &&
+                  ClipboardStore.normalizeSensitiveTTL(0) == 0 &&
+                  ClipboardStore.normalizeSensitiveTTL(55) == 60 &&
+                  ClipboardStore.normalizeSensitiveTTL(90) == 90 &&
+                  ClipboardStore.normalizeSensitiveTTL(140) == 120,
+                  "Sensitive TTL normalization mismatch")
+
+    let suiteName = "io.github.surfire.lumen.clip168.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+    let pasteboard = NSPasteboard.withUniqueName()
+    defer { pasteboard.releaseGlobally() }
+    let tmpDir = try makeTempDirectory("clip-168")
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let center = NotificationCenter()
+
+    let manager = ClipboardManager(
+        defaults: defaults,
+        pasteboard: pasteboard,
+        directory: tmpDir,
+        automaticPolling: false,
+        sessionCenter: center,
+        isConsoleSessionActive: { true }
+    )
+    try propCheck(manager.sensitiveAutoExpirySeconds == 90,
+                  "ClipboardManager.sensitiveAutoExpirySeconds must default to 90s")
+    manager.setSensitiveAutoExpirySeconds(60)
+    let reloaded = ClipboardManager(
+        defaults: defaults,
+        pasteboard: pasteboard,
+        directory: tmpDir,
+        automaticPolling: false,
+        sessionCenter: center,
+        isConsoleSessionActive: { true }
+    )
+    try propCheck(reloaded.sensitiveAutoExpirySeconds == 60,
+                  "Reloaded ClipboardManager failed to restore sensitiveAutoExpirySeconds=60")
+    manager.setSensitiveAutoExpirySeconds(90)
+
+    let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+    let unpinnedOTP = try propUnwrap(
+        try manager.store.upsertText("您的验证码为 482910", capturedAt: t0, bundleID: nil, appName: nil, sensitiveTTLSeconds: 90),
+        "Failed inserting unpinned OTP"
+    ).item
+    let pinnedKey = try propUnwrap(
+        try manager.store.upsertText("sk-proj-AbCdEfGhIjKlMnOpQr12345", capturedAt: t0, bundleID: nil, appName: nil, sensitiveTTLSeconds: 90),
+        "Failed inserting API key to pin"
+    ).item
+    let stockCode = try propUnwrap(
+        try manager.store.upsertText("600519", capturedAt: t0, bundleID: nil, appName: nil, sensitiveTTLSeconds: 90),
+        "Failed inserting 600519"
+    ).item
+
+    try propCheck(unpinnedOTP.expiresAt == t0.addingTimeInterval(90) && unpinnedOTP.isExpiringSensitive,
+                  "Unpinned OTP must carry 90s expiresAt")
+    try propCheck(stockCode.expiresAt == nil && !stockCode.isExpiringSensitive,
+                  "600519 must have nil expiresAt")
+
+    try manager.store.togglePin(id: pinnedKey.id)
+    let beforeExpiry = try manager.store.purgeExpired(now: t0.addingTimeInterval(89))
+    try propCheck(beforeExpiry.isEmpty && (try manager.store.items().count) == 3,
+                  "No item should expire at t0 + 89s")
+
+    let afterExpiry = try manager.store.purgeExpired(now: t0.addingTimeInterval(91))
+    let remaining = try manager.store.items()
+    try propCheck(afterExpiry == [unpinnedOTP.id] &&
+                  remaining.count == 2 &&
+                  remaining.contains(where: { $0.id == pinnedKey.id && $0.pinned && !$0.isExpiringSensitive }) &&
+                  remaining.contains(where: { $0.id == stockCode.id && $0.text == "600519" }),
+                  "At t0 + 91s, unpinned OTP must expire while pinned secret and 600519 remain untouched: \(remaining)")
+
+    // 3. On-Demand Offline Vision OCR on a synthetic rendered text CGImage.
+    let width = 440
+    let height = 110
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    guard let ctx = CGContext(
+        data: nil,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: width * 4,
+        space: colorSpace,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ) else {
+        throw TestFailure(message: "Could not create synthetic CGContext for OCR test")
+    }
+    ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+
+    let nsGraphics = NSGraphicsContext(cgContext: ctx, flipped: false)
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = nsGraphics
+    let attrs: [NSAttributedString.Key: Any] = [
+        .font: NSFont.boldSystemFont(ofSize: 38),
+        .foregroundColor: NSColor.black,
+    ]
+    NSString(string: "LUMEN OCR 2026").draw(at: NSPoint(x: 24, y: 34), withAttributes: attrs)
+    NSGraphicsContext.restoreGraphicsState()
+
+    let syntheticCG = try propUnwrap(ctx.makeImage(), "Failed making synthetic text CGImage")
+    let directOCR = ClipboardImageOCR.recognizeText(from: syntheticCG)
+    guard case .text(let recognizedDirect) = directOCR else {
+        throw TestFailure(message: "Expected Vision OCR to recognize synthetic text CGImage, got \(directOCR)")
+    }
+    let upperDirect = recognizedDirect.uppercased()
+    try propCheck(upperDirect.contains("LUMEN") && upperDirect.contains("2026"),
+                  "Vision OCR output missing expected tokens: '\(recognizedDirect)'")
+
+    // Encode syntheticCG as PNG, capture via ClipboardManager.poll(), verify OCR does NOT run automatically on capture,
+    // and then verify on-demand manager.extractTextFromImage(id:) succeeds.
+    let pngData = NSMutableData()
+    let dest = try propUnwrap(
+        CGImageDestinationCreateWithData(pngData, UTType.png.identifier as CFString, 1, nil),
+        "CGImageDestinationCreateWithData failed"
+    )
+    CGImageDestinationAddImage(dest, syntheticCG, nil)
+    try propCheck(CGImageDestinationFinalize(dest), "CGImageDestinationFinalize failed")
+
+    manager.setEnabled(true)
+    manager.start()
+    pasteboard.clearContents()
+    pasteboard.setData(pngData as Data, forType: .png)
+    if let task = manager.poll() {
+        await task.value
+    }
+    try propCheck(pasteboard.string(forType: .string) == nil,
+                  "Background image capture MUST NEVER auto-run OCR or write text to pasteboard")
+    let capturedImage = try propUnwrap(manager.items.first(where: \.isImage), "Captured image clip missing")
+    let asyncOCR = await manager.extractTextFromImage(id: capturedImage.id)
+    guard case .text(let asyncExtracted) = asyncOCR else {
+        throw TestFailure(message: "On-demand manager.extractTextFromImage failed: \(asyncOCR)")
+    }
+    try propCheck(asyncExtracted.uppercased().contains("LUMEN"),
+                  "On-demand manager OCR did not extract expected text: '\(asyncExtracted)'")
+
+    // Blank white image returns .empty cleanly.
+    ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    if let blankCG = ctx.makeImage() {
+        try propCheck(ClipboardImageOCR.recognizeText(from: blankCG) == .empty,
+                      "Blank synthetic image must return .empty from ClipboardImageOCR")
+    }
+    manager.stop()
+}
+
+@MainActor
+private func testIssue169CategorizedCommandPaletteAndQuickTour() throws {
+    // 1. 5 categorized `?` palette groups + 1-line live examples + Enter-to-prefill contracts.
+    let catalog = LumenCommandCatalog(includeOptionalLinks: true, chinese: true)
+    let palette = catalog.paletteEntries
+    let presentCategories = Set(palette.map(\.category))
+    try propCheck(LumenCommandCatalog.PaletteCategory.allCases.count == 5 &&
+                  presentCategories == Set(LumenCommandCatalog.PaletteCategory.allCases),
+                  "Categorized ? palette must populate all 5 workflow categories: \(presentCategories)")
+
+    for cat in LumenCommandCatalog.PaletteCategory.allCases {
+        let zhTitle = L10n.t(cat.titleKey, locale: .zhHans)
+        let enTitle = L10n.t(cat.titleKey, locale: .en)
+        try propCheck(!zhTitle.isEmpty && zhTitle != cat.titleKey &&
+                      !enTitle.isEmpty && enTitle != cat.titleKey,
+                      "Palette category \(cat) missing localized title")
+    }
+
+    let expectedPrefills: [(commandID: String, fillText: String)] = [
+        ("filter:size", "s:"),
+        ("window", "win "),
+        ("window:ratio21", "win 21"),
+        ("window:swap", "win swap"),
+        ("window:rotate", "win rotate"),
+        ("clipboard", "cb "),
+        ("qa", "ai "),
+        ("img", "img "),
+        ("translate", "tr "),
+        ("tab", "tab "),
+    ]
+    for (cmdID, expectedFill) in expectedPrefills {
+        let entry = try propUnwrap(palette.first(where: { $0.commandID == cmdID }),
+                                   "Missing \(cmdID) in categorized paletteEntries")
+        try propCheck(entry.fillText == expectedFill,
+                      "Prefill mismatch for \(cmdID): got '\(entry.fillText)', expected '\(expectedFill)'")
+        try propCheck((entry.localizedExample(chinese: true)?.isEmpty == false) &&
+                      (entry.localizedExample(chinese: false)?.isEmpty == false),
+                      "Palette entry \(cmdID) must provide 1-line live examples in both zh and en")
+    }
+
+    let commands = LauncherCommands()
+    commands.update(.discovery, raw: "?", catalog: catalog)
+    try propCheck(commands.entries == palette && commands.selectedEntry == palette.first,
+                  "LauncherCommands(.discovery) must bind categorized paletteEntries")
+    commands.move(1)
+    try propCheck(commands.selectedEntry == palette[1], "LauncherCommands.move(1) failed")
+    commands.move(-1)
+    commands.move(-1)
+    try propCheck(commands.selectedEntry == palette.last, "LauncherCommands.move(-1) wrap-around failed")
+
+    // 2. Skippable 3-card 30-Second Quick Tour state machine & 5 key shortcut highlights.
+    var tour = QuickTourState()
+    try propCheck(QuickTourState.totalCards == 3 &&
+                  QuickTourState.highlightedShortcuts == ["Hotkey", "⌘Y", "Tab", "win 21", "?"] &&
+                  tour.cardIndex == 0 && tour.isFirstCard && !tour.isLastCard && !tour.completed && !tour.skipped,
+                  "QuickTourState initial invariants failed")
+    tour.next()
+    try propCheck(tour.cardIndex == 1 && !tour.completed, "QuickTourState card 1 transition failed")
+    tour.next()
+    try propCheck(tour.cardIndex == 2 && tour.isLastCard && !tour.completed, "QuickTourState card 2 transition failed")
+    tour.previous()
+    try propCheck(tour.cardIndex == 1, "QuickTourState previous() failed")
+    tour.skip()
+    try propCheck(tour.skipped && tour.completed, "QuickTourState skip() must mark skipped and completed")
+}
+
+@MainActor
+private func testFileDragSessionMultiFileCloudGuardAndClipboardStaging(rng: inout SplitMix64) throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent("lumen-file-drag-\(UUID().uuidString)", isDirectory: true)
+    try fm.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: root) }
+
+    // 1. resolveDragURLs: single vs multi-select, deduplication, 32-file cap, and cloud-placeholder exclusion.
+    let residentSet: Set<String> = ["/docs/a.pdf", "/docs/b.png", "/docs/c.txt", "/docs/d.md"]
+    let mockValidator: (String) -> URL? = { raw in
+        let clean = URL(fileURLWithPath: raw).standardizedFileURL.path
+        return residentSet.contains(clean) ? URL(fileURLWithPath: clean) : nil
+    }
+
+    // Single drag when selectedPaths is empty or does not contain primaryPath.
+    let singleUnselected = FileDragSession.resolveDragURLs(
+        primaryPath: "/docs/c.txt",
+        selectedPaths: ["/docs/a.pdf", "/docs/b.png"],
+        validator: mockValidator
+    )
+    try propCheck(singleUnselected.map(\.path) == ["/docs/c.txt"],
+                  "Dragging an unselected row must drag only primaryPath, got \(singleUnselected)")
+
+    // Single drag on a cloud-placeholder / non-resident path must return [].
+    let singleCloud = FileDragSession.resolveDragURLs(
+        primaryPath: "/icloud/dataless.pdf",
+        selectedPaths: [],
+        validator: mockValidator
+    )
+    try propCheck(singleCloud.isEmpty, "Cloud-placeholder primary drag must return []")
+
+    // Multi-select drag deduplicates raw & canonical paths, puts primaryPath first, and filters out cloud placeholders.
+    let multiResolved = FileDragSession.resolveDragURLs(
+        primaryPath: "/docs/b.png",
+        selectedPaths: [
+            "/docs/a.pdf",
+            "/icloud/online-only.zip",
+            "/docs/b.png",
+            "/docs/./a.pdf",
+            "/docs/b.png",
+            "/docs/d.md",
+            "/icloud/not-downloaded.mov",
+        ],
+        validator: mockValidator
+    )
+    try propCheck(multiResolved.map(\.path) == ["/docs/b.png", "/docs/a.pdf", "/docs/d.md"],
+                  "Multi-select resolveDragURLs mismatch: \(multiResolved.map(\.path))")
+
+    // 32-file cap (maxDraggedFiles == 32) preserves primaryPath even when selected past index 32.
+    try propCheck(FileDragSession.maxDraggedFiles == 32, "Expected maxDraggedFiles == 32")
+    let fortyFivePaths = (1...45).map { "/bulk/file-\($0).txt" }
+    let capped32 = FileDragSession.resolveDragURLs(
+        primaryPath: "/bulk/file-40.txt",
+        selectedPaths: fortyFivePaths,
+        validator: { URL(fileURLWithPath: $0) }
+    )
+    try propCheck(capped32.count == 32 && capped32.first?.path == "/bulk/file-40.txt",
+                  "32-file cap must bound result to 32 and keep primaryPath first, got count=\(capped32.count)")
+
+    // Randomized property fuzzing across gCases iterations.
+    for _ in 0..<gCases {
+        let poolSize = rng.nextInt(in: 1...50)
+        var localAllowed = Set<String>()
+        var selected: [String] = []
+        for idx in 0..<poolSize {
+            let p = "/fuzz/item-\(idx).dat"
+            if rng.nextBool() { localAllowed.insert(p) }
+            if rng.nextBool() {
+                selected.append(p)
+                if rng.nextInt(in: 0...4) == 0 { selected.append(p) } // inject duplicates
+            }
+        }
+        let primary = "/fuzz/item-\(rng.nextInt(upperBound: poolSize)).dat"
+        let out = FileDragSession.resolveDragURLs(
+            primaryPath: primary,
+            selectedPaths: selected,
+            validator: { localAllowed.contains($0) ? URL(fileURLWithPath: $0) : nil }
+        )
+        try propCheck(out.count <= FileDragSession.maxDraggedFiles, "Exceeded 32-file drag cap")
+        let outPaths = out.map(\.path)
+        try propCheck(Set(outPaths).count == outPaths.count, "Duplicate paths leaked into drag URLs: \(outPaths)")
+        try propCheck(outPaths.allSatisfy { localAllowed.contains($0) },
+                      "Non-resident/cloud path leaked into drag URLs: \(outPaths)")
+        if !selected.contains(primary) {
+            let expected = localAllowed.contains(primary) ? [primary] : []
+            try propCheck(outPaths == expected, "Single-item fuzz mismatch: got \(outPaths), expected \(expected)")
+        } else if localAllowed.contains(primary) {
+            try propCheck(outPaths.first == primary, "Resident primaryPath must lead multi-drag output")
+        }
+    }
+
+    // Real filesystem residentDragURL checks.
+    let realFileA = root.appendingPathComponent("report.pdf")
+    let realFileB = root.appendingPathComponent("diagram.png")
+    let realFolder = root.appendingPathComponent("DeckFolder", isDirectory: true)
+    try Data("pdf-bytes".utf8).write(to: realFileA)
+    try Data("png-bytes".utf8).write(to: realFileB)
+    try fm.createDirectory(at: realFolder, withIntermediateDirectories: true)
+    try propCheck(FileDragSession.residentDragURL(forPath: realFileA.path)?.standardizedFileURL == realFileA.standardizedFileURL,
+                  "residentDragURL rejected real resident file")
+    try propCheck(FileDragSession.residentDragURL(forPath: realFolder.path)?.standardizedFileURL == realFolder.standardizedFileURL,
+                  "residentDragURL rejected real resident directory")
+    try propCheck(FileDragSession.residentDragURL(forPath: root.appendingPathComponent("missing.pdf").path) == nil,
+                  "residentDragURL accepted missing file")
+
+    // 2. stageClipboardImageForDrag: on-demand 0700 dir, 0600 PNG file, PNG magic check, symlink guard & 8-file LRU pruning.
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    let ctx = try propUnwrap(
+        CGContext(
+            data: nil,
+            width: 16,
+            height: 16,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ),
+        "CGContext allocation failed"
+    )
+    ctx.setFillColor(CGColor(red: 0.2, green: 0.5, blue: 0.9, alpha: 1.0))
+    ctx.fill(CGRect(x: 0, y: 0, width: 16, height: 16))
+    let cgImg = try propUnwrap(ctx.makeImage(), "makeImage failed")
+    let encodedPNG = NSMutableData()
+    let pngDest = try propUnwrap(
+        CGImageDestinationCreateWithData(encodedPNG, UTType.png.identifier as CFString, 1, nil),
+        "CGImageDestinationCreateWithData failed"
+    )
+    CGImageDestinationAddImage(pngDest, cgImg, nil)
+    try propCheck(CGImageDestinationFinalize(pngDest), "PNG encode finalize failed")
+    let validPNG = encodedPNG as Data
+
+    let dragCacheDir = root.appendingPathComponent("on-demand-cache", isDirectory: true)
+    try propCheck(!fm.fileExists(atPath: dragCacheDir.path), "Drag cache directory must not exist before drag")
+
+    // Reject non-PNG bytes before touching files.
+    let invalidPayloads: [Data] = [
+        Data(),
+        Data([0x89, 0x50, 0x4E, 0x47]), // truncated magic
+        Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46]), // JPEG
+        Data("GIF89a-not-a-png".utf8),
+        Data("plain clipboard text".utf8),
+    ]
+    for bad in invalidPayloads {
+        try propCheck(FileDragSession.stageClipboardImageForDrag(id: 999, pngData: bad, directory: dragCacheDir) == nil,
+                      "stageClipboardImageForDrag must reject non-PNG payload of \(bad.count) bytes")
+    }
+    try propCheck(!fm.fileExists(atPath: dragCacheDir.path),
+                  "Rejected non-PNG payloads must not create cache directory or files")
+
+    // Valid on-demand staging creates 0700 directory and 0600 lumen-clip-<id>.png.
+    let staged101 = try propUnwrap(
+        FileDragSession.stageClipboardImageForDrag(id: 101, pngData: validPNG, directory: dragCacheDir),
+        "stageClipboardImageForDrag failed for valid PNG"
+    )
+    try propCheck(staged101.lastPathComponent == "lumen-clip-101.png",
+                  "Unexpected staged filename: \(staged101.lastPathComponent)")
+    try propCheck(try Data(contentsOf: staged101) == validPNG, "Staged PNG bytes mismatch")
+
+    var dirStat = Darwin.stat()
+    try propCheck(Darwin.lstat(dragCacheDir.path, &dirStat) == 0 &&
+                  (dirStat.st_mode & S_IFMT) == S_IFDIR &&
+                  (dirStat.st_mode & 0o777) == 0o700,
+                  String(format: "Drag cache directory must be 0700 dir, got mode 0%o", dirStat.st_mode & 0o777))
+
+    var fileStat = Darwin.stat()
+    try propCheck(Darwin.lstat(staged101.path, &fileStat) == 0 &&
+                  (fileStat.st_mode & S_IFMT) == S_IFREG &&
+                  (fileStat.st_mode & 0o777) == 0o600,
+                  String(format: "Staged drag PNG must be 0600 regular file, got mode 0%o", fileStat.st_mode & 0o777))
+
+    // Reject symlinked cache directory.
+    let symlinkDir = root.appendingPathComponent("symlink-cache")
+    try fm.createSymbolicLink(at: symlinkDir, withDestinationURL: dragCacheDir)
+    try propCheck(FileDragSession.stageClipboardImageForDrag(id: 102, pngData: validPNG, directory: symlinkDir) == nil,
+                  "stageClipboardImageForDrag must reject symlinked cache directory")
+
+    // Bounded 8-file cache pruning across 14 sequential stagings.
+    let pruneDir = root.appendingPathComponent("prune-cache", isDirectory: true)
+    for clipID: Int64 in 1...14 {
+        let url = try propUnwrap(
+            FileDragSession.stageClipboardImageForDrag(id: clipID, pngData: validPNG, directory: pruneDir),
+            "Failed staging clip \(clipID)"
+        )
+        try propCheck(fm.fileExists(atPath: url.path), "Newly staged clip \(clipID) missing")
+        let files = try fm.contentsOfDirectory(atPath: pruneDir.path).filter { $0.hasSuffix(".png") }
+        try propCheck(files.count <= FileDragSession.maxCachedDragImages,
+                      "Drag PNG cache exceeded 8 files after clip \(clipID): \(files.count)")
+    }
+    let remainingAfter14 = Set(try fm.contentsOfDirectory(atPath: pruneDir.path))
+    let expectedAfter14 = Set((7...14).map { "lumen-clip-\($0).png" })
+    try propCheck(remainingAfter14 == expectedAfter14,
+                  "Expected newest 8 drag PNGs \(expectedAfter14.sorted()), got \(remainingAfter14.sorted())")
+
+    // Re-staging id=7 refreshes its recency so staging id=15 evicts id=8 instead of id=7.
+    _ = try propUnwrap(FileDragSession.stageClipboardImageForDrag(id: 7, pngData: validPNG, directory: pruneDir),
+                       "Re-staging clip 7 failed")
+    _ = try propUnwrap(FileDragSession.stageClipboardImageForDrag(id: 15, pngData: validPNG, directory: pruneDir),
+                       "Staging clip 15 failed")
+    let remainingAfterRefresh = Set(try fm.contentsOfDirectory(atPath: pruneDir.path))
+    try propCheck(remainingAfterRefresh.contains("lumen-clip-7.png") &&
+                  remainingAfterRefresh.contains("lumen-clip-15.png") &&
+                  !remainingAfterRefresh.contains("lumen-clip-8.png") &&
+                  remainingAfterRefresh.count == 8,
+                  "Recency refresh pruning mismatch: \(remainingAfterRefresh.sorted())")
+
+    // 3. Clipboard (cb) single & multi-select resolution with real ClipboardStore (on-demand only).
+    let cbDir = root.appendingPathComponent("cb-store", isDirectory: true)
+    let cbStore = ClipboardStore(directory: cbDir, limit: 20)
+    let cbStageDir = root.appendingPathComponent("cb-drag-stage", isDirectory: true)
+    let baseTime = Date(timeIntervalSince1970: 1_700_000_000)
+    _ = try cbStore.addImage(validPNG, thumbnail: validPNG, capturedAt: baseTime, bundleID: nil, appName: nil)
+    _ = try cbStore.addFile(realFileA.path, capturedAt: baseTime.addingTimeInterval(1), bundleID: nil, appName: nil)
+    _ = try cbStore.addFile("/icloud/cloud-only.sketch", capturedAt: baseTime.addingTimeInterval(2), bundleID: nil, appName: nil)
+    _ = try cbStore.addText("plain text note", capturedAt: baseTime.addingTimeInterval(3), bundleID: nil, appName: nil)
+    let clips = try cbStore.items()
+    let imgClip = try propUnwrap(clips.first(where: { $0.isImage }), "Missing recorded image clip")
+    let residentFileClip = try propUnwrap(clips.first(where: { $0.filePath == realFileA.path }), "Missing resident file clip")
+    let cloudFileClip = try propUnwrap(clips.first(where: { $0.filePath == "/icloud/cloud-only.sketch" }), "Missing cloud file clip")
+    let textClip = try propUnwrap(clips.first(where: { $0.text == "plain text note" }), "Missing text clip")
+
+    try propCheck(!fm.fileExists(atPath: cbStageDir.path),
+                  "Recording/loading clipboard items MUST NOT pre-stage drag PNGs")
+
+    let singleImgDrag = FileDragSession.resolveClipboardDragURLs(
+        primaryItem: imgClip,
+        selectedClips: [residentFileClip],
+        imageLoader: { try? cbStore.image(id: $0) },
+        cacheDirectory: cbStageDir
+    )
+    try propCheck(singleImgDrag.count == 1 && singleImgDrag[0].lastPathComponent == "lumen-clip-\(imgClip.id).png",
+                  "Single clipboard image drag failed: \(singleImgDrag)")
+
+    let multiCbDrag = FileDragSession.resolveClipboardDragURLs(
+        primaryItem: residentFileClip,
+        selectedClips: [textClip, cloudFileClip, residentFileClip, imgClip],
+        imageLoader: { try? cbStore.image(id: $0) },
+        cacheDirectory: cbStageDir
+    )
+    try propCheck(multiCbDrag.count == 2 &&
+                  multiCbDrag[0].standardizedFileURL == realFileA.standardizedFileURL &&
+                  multiCbDrag[1].lastPathComponent == "lumen-clip-\(imgClip.id).png",
+                  "Multi-select clipboard drag must include resident file + staged PNG and drop text/cloud items: \(multiCbDrag)")
+
+    try propCheck(
+        FileDragSession.resolveClipboardDragURLs(
+            primaryItem: cloudFileClip,
+            selectedClips: [cloudFileClip, residentFileClip],
+            imageLoader: { try? cbStore.image(id: $0) },
+            cacheDirectory: cbStageDir
+        ).isEmpty,
+        "Dragging a cloud-placeholder clipboard file row directly must return []"
+    )
+
+    // 4. shouldFadePanel & shouldDismissAfterDrag contracts.
+    let panelFrame = NSRect(x: 200, y: 300, width: 680, height: 420)
+    try propCheck(!FileDragSession.shouldFadePanel(screenPoint: NSPoint(x: 540, y: 510), panelFrame: panelFrame),
+                  "Point inside panelFrame must not fade panel")
+    try propCheck(!FileDragSession.shouldFadePanel(screenPoint: NSPoint(x: 193, y: 293), panelFrame: panelFrame),
+                  "Point within 8pt inset tolerance must not fade panel")
+    try propCheck(FileDragSession.shouldFadePanel(screenPoint: NSPoint(x: 191, y: 510), panelFrame: panelFrame),
+                  "Point left of panelFrame.insetBy(-8,-8) must fade panel")
+    try propCheck(FileDragSession.shouldFadePanel(screenPoint: NSPoint(x: 889, y: 510), panelFrame: panelFrame),
+                  "Point right of panelFrame.insetBy(-8,-8) must fade panel")
+    try propCheck(FileDragSession.shouldFadePanel(screenPoint: NSPoint(x: 540, y: 290), panelFrame: panelFrame),
+                  "Point below panelFrame.insetBy(-8,-8) must fade panel")
+    try propCheck(FileDragSession.shouldFadePanel(screenPoint: NSPoint(x: 540, y: 730), panelFrame: panelFrame),
+                  "Point above panelFrame.insetBy(-8,-8) must fade panel")
+
+    try propCheck(!FileDragSession.shouldDismissAfterDrag(operation: []),
+                  "Cancelled/rejected drag ([]) must NOT dismiss panel")
+    try propCheck(FileDragSession.shouldDismissAfterDrag(operation: .copy),
+                  ".copy drop must dismiss panel")
+    try propCheck(FileDragSession.shouldDismissAfterDrag(operation: .generic),
+                  ".generic drop must dismiss panel")
+    try propCheck(FileDragSession.shouldDismissAfterDrag(operation: .link),
+                  ".link drop must dismiss panel")
+
+    // 5. makeDraggingItems multi-file NSDraggingItem construction & non-swallowing click pass-through.
+    let singleItems = FileDragSession.makeDraggingItems(for: [realFileA], anchor: NSPoint(x: 60, y: 20))
+    try propCheck(singleItems.count == 1 &&
+                  (singleItems[0].item as? NSURL) == (realFileA as NSURL) &&
+                  (singleItems[0].imageComponents?.count == 1),
+                  "Single NSDraggingItem must carry NSURL and 1 icon component without count pill")
+
+    let multiItems = FileDragSession.makeDraggingItems(
+        for: [realFileA, realFileB, realFolder],
+        anchor: NSPoint(x: 60, y: 20)
+    )
+    try propCheck(multiItems.count == 3 &&
+                  (multiItems[0].item as? NSURL) == (realFileA as NSURL) &&
+                  (multiItems[1].item as? NSURL) == (realFileB as NSURL) &&
+                  (multiItems[2].item as? NSURL) == (realFolder as NSURL) &&
+                  (multiItems[0].imageComponents?.count == 2) &&
+                  multiItems[0].draggingFrame.origin != multiItems[1].draggingFrame.origin,
+                  "Multi-item NSDraggingItems must carry all NSURLs, stack offsets, and primary count badge pill")
+
+    // Verify FileDragSourceNSView never intercepts hitTest or swallows single/double/Cmd/Shift clicks (< 5pt).
+    struct RowClickProbe: NSViewRepresentable {
+        let onClick: (Int, NSEvent.ModifierFlags) -> Void
+        func makeNSView(context: Context) -> ClipboardRowClickTarget {
+            let v = ClipboardRowClickTarget()
+            v.onClick = onClick
+            return v
+        }
+        func updateNSView(_ nsView: ClipboardRowClickTarget, context: Context) {
+            nsView.onClick = onClick
+        }
+    }
+    var resolveCallCount = 0
+    var recordedClicks: [(Int, NSEvent.ModifierFlags)] = []
+    let testRow = Color.clear
+        .frame(width: 240, height: 36)
+        .fileDragSource(
+            isEnabled: true,
+            resolveURLs: {
+                resolveCallCount += 1
+                return [realFileA]
+            }
+        )
+        .overlay {
+            RowClickProbe { count, flags in
+                recordedClicks.append((count, flags.intersection([.command, .shift, .control])))
+            }
+        }
+    let host = NSHostingView(rootView: testRow)
+    let win = NSWindow(
+        contentRect: NSRect(x: -3000, y: -3000, width: 240, height: 36),
+        styleMask: [.borderless],
+        backing: .buffered,
+        defer: false
+    )
+    win.contentView = host
+    host.frame = NSRect(x: 0, y: 0, width: 240, height: 36)
+    host.layoutSubtreeIfNeeded()
+    defer { win.orderOut(nil) }
+
+    let center = NSPoint(x: 120, y: 18)
+    let hitTarget = try propUnwrap(win.contentView?.hitTest(center) as? ClipboardRowClickTarget,
+                                   "FileDragGestureOverlay must return nil from hitTest so underlying row target stays hit-testable")
+    let clickCases: [(count: Int, flags: NSEvent.ModifierFlags)] = [
+        (1, []),
+        (2, []),
+        (1, [.command]),
+        (1, [.shift]),
+    ]
+    for (idx, tc) in clickCases.enumerated() {
+        let evNum = idx + 1
+        let down = try propUnwrap(
+            NSEvent.mouseEvent(with: .leftMouseDown, location: center, modifierFlags: tc.flags,
+                               timestamp: 1, windowNumber: win.windowNumber, context: nil,
+                               eventNumber: evNum, clickCount: tc.count, pressure: 1),
+            "Failed creating synthetic mouseDown"
+        )
+        let microMove = try propUnwrap(
+            NSEvent.mouseEvent(with: .leftMouseDragged, location: NSPoint(x: center.x + 2, y: center.y + 1), modifierFlags: tc.flags,
+                               timestamp: 1.01, windowNumber: win.windowNumber, context: nil,
+                               eventNumber: evNum, clickCount: tc.count, pressure: 1),
+            "Failed creating synthetic <5pt mouseDragged"
+        )
+        let up = try propUnwrap(
+            NSEvent.mouseEvent(with: .leftMouseUp, location: NSPoint(x: center.x + 2, y: center.y + 1), modifierFlags: tc.flags,
+                               timestamp: 1.02, windowNumber: win.windowNumber, context: nil,
+                               eventNumber: evNum, clickCount: tc.count, pressure: 0),
+            "Failed creating synthetic mouseUp"
+        )
+        try propCheck(!FileDragEventTracker.shared.handleWindowEvent(down, in: win), "mouseDown must pass through")
+        hitTarget.mouseDown(with: down)
+        try propCheck(!FileDragEventTracker.shared.handleWindowEvent(microMove, in: win), "<5pt drag must pass through")
+        try propCheck(!FileDragEventTracker.shared.handleWindowEvent(up, in: win), "mouseUp must pass through")
+        hitTarget.mouseUp(with: up)
+    }
+    try propCheck(resolveCallCount == 0 &&
+                  recordedClicks.count == 4 &&
+                  recordedClicks[0] == (1, []) &&
+                  recordedClicks[1] == (2, []) &&
+                  recordedClicks[2] == (1, [.command]) &&
+                  recordedClicks[3] == (1, [.shift]),
+                  "Non-drag single/double/Cmd/Shift clicks must pass through without resolving drag URLs: clicks=\(recordedClicks), resolves=\(resolveCallCount)")
 }

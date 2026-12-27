@@ -1935,3 +1935,212 @@ test("dirty-gated hot path re-renders every banner, toolbar, card, and footer wh
   assert.equal(app.dom.clipboardDetailPane.hidden, false);
   assert.equal(app.dom.clipboardDetailText.textContent, "Clipboard body");
 });
+
+test("categorized ? command palette renders 5 section headers and Enter/Tab prefills search input", () => {
+  const { app, document, postedMessages, sendHost, typeText } = bootApp();
+
+  typeText("?");
+  const paletteRows = [
+    {
+      id: "hint:filter:ext",
+      title: "ext: · 按扩展名筛选",
+      subtitle: "例：ext:pdf 报告 → 精准定位文档",
+      path: "ext:pdf ",
+      kind: "command_hint",
+      category_badge: "ext:",
+      symbol: "command",
+      snippet: "搜索与预览",
+      has_preview: false,
+      highlight_ranges: [],
+    },
+    {
+      id: "hint:win",
+      title: "win · 窗口分屏与跨屏管理",
+      subtitle: "win 21 → 2:1 分屏 · win swap → 互换双窗 · win rotate → 轮换",
+      path: "win 21",
+      kind: "command_hint",
+      category_badge: "win",
+      symbol: "command",
+      snippet: "窗口平铺（win）",
+      has_preview: false,
+      highlight_ranges: [],
+    },
+    {
+      id: "hint:tab",
+      title: "tab · 切换已打开的浏览器标签页",
+      subtitle: "例：tab github → 免扩展切标签页、复制 Markdown 链接或关闭",
+      path: "tab ",
+      kind: "command_hint",
+      category_badge: "tab",
+      symbol: "browser_tab",
+      snippet: "浏览器标签页、脚本与快捷链接",
+      has_preview: false,
+      highlight_ranges: [],
+    },
+  ];
+  sendHost({
+    type: "results_update",
+    query: "?",
+    scope_stack: [],
+    results: paletteRows,
+    selected_index: 1,
+    panel_mode: "search",
+    query_gen: 1,
+    results_gen: 20,
+    force_query_sync: false,
+  });
+
+  const headers = app.dom.resultsList.querySelectorAll(".palette-section-header");
+  assert.deepEqual(
+    headers.map((h) => h.textContent),
+    ["搜索与预览", "窗口平铺（win）", "浏览器标签页、脚本与快捷链接"]
+  );
+
+  // Pressing Enter on selected `win` command hint prefills #search-input immediately and posts activate.
+  postedMessages.length = 0;
+  document.dispatchEvent({ type: "keydown", key: "Enter", code: "Enter", bubbles: true });
+  assert.equal(app.dom.searchInput.value, "win 21");
+  assert.deepEqual(postedMessages.at(-1), {
+    type: "activate",
+    index: 1,
+    alternate: false,
+    expected_id: "hint:win",
+    results_gen: 20,
+  });
+});
+
+test("show_quick_tour opens skippable 3-card 30s Quick Tour and interactive chips prefill search without mutating onboarding", () => {
+  const { app, postedMessages, sendHost } = bootApp();
+
+  sendHost({ type: "show_quick_tour" });
+  assert.equal(app.dom.onboardingCard.hidden, false);
+  assert.equal(app.state.quickTourOnly, true);
+  assert.ok(app.dom.onboardingStepBadge.textContent.includes("1/3"));
+
+  // Advance to card 2 and click `win 21` live chip -> closes tour and prefills #search-input without complete_onboarding.
+  postedMessages.length = 0;
+  app.dom.onboardingNextBtn.click();
+  assert.ok(app.dom.onboardingStepBadge.textContent.includes("2/3"));
+  const chips = app.dom.onboardingBody.querySelectorAll("button");
+  const win21Chip = chips.find((b) => b.dataset && b.dataset.tourPrefill === "win 21");
+  assert.ok(win21Chip, "expected clickable win 21 chip on card 2");
+  win21Chip.click();
+
+  assert.equal(app.dom.onboardingCard.hidden, true);
+  assert.equal(app.state.quickTourOnly, false);
+  assert.equal(app.dom.searchInput.value, "win 21");
+  assert.equal(
+    postedMessages.some((m) => m.type === "complete_onboarding"),
+    false,
+    "reopened Quick Tour must never overwrite saved onboarding settings"
+  );
+  assert.equal(postedMessages.at(-1).type, "query_changed");
+  assert.equal(postedMessages.at(-1).query, "win 21");
+
+  // Reopen and Skip -> closes cleanly with zero complete_onboarding IPC.
+  postedMessages.length = 0;
+  sendHost({ type: "show_quick_tour" });
+  assert.equal(app.dom.onboardingCard.hidden, false);
+  app.dom.onboardingSkipBtn.click();
+  assert.equal(app.dom.onboardingCard.hidden, true);
+  assert.equal(postedMessages.length, 0);
+});
+
+test("multi-select file drag includes paths while single unselected file drag and img search row drag emit start_file_drag", () => {
+  const { app, document, postedMessages, typeText, sendHost } = bootApp();
+
+  typeText("design");
+  const f0 = makeFileRow("file:d0", "spec.pdf", "C:\\work\\spec.pdf");
+  const f1 = makeFileRow("file:d1", "wireframe.fig", "C:\\work\\wireframe.fig");
+  const f2 = makeFileRow("file:d2", "notes.md", "C:\\work\\notes.md");
+  sendHost({
+    type: "results_update",
+    query: "design",
+    scope_stack: [],
+    results: [f0, f1, f2],
+    selected_index: 0,
+    panel_mode: "search",
+    query_gen: 1,
+    results_gen: 77,
+    force_query_sync: false,
+  });
+
+  const rows = app.dom.resultsList.querySelectorAll(".result-row");
+  assert.equal(rows.length, 3);
+
+  // Ctrl+Click row 0 and row 1 to multi-select both files (normal multi-select unaffected).
+  rows[0].dispatchEvent({ type: "click", button: 0, ctrlKey: true });
+  rows[1].dispatchEvent({ type: "click", button: 0, ctrlKey: true });
+  assert.deepEqual(Array.from(app.state.selectedFilePaths), [
+    "C:\\work\\spec.pdf",
+    "C:\\work\\wireframe.fig",
+  ]);
+
+  // Dragging selected row 1 >= 6px sends start_file_drag with paths for the multi-selection.
+  postedMessages.length = 0;
+  rows[1].dispatchEvent({ type: "pointerdown", button: 0, clientX: 20, clientY: 20 });
+  document.dispatchEvent({ type: "pointermove", buttons: 1, clientX: 30, clientY: 20 });
+  document.dispatchEvent({ type: "pointerup" });
+  assert.deepEqual(postedMessages.at(-1), {
+    type: "start_file_drag",
+    index: 1,
+    expected_id: "file:d1",
+    results_gen: 77,
+    paths: ["C:\\work\\spec.pdf", "C:\\work\\wireframe.fig"],
+  });
+
+  // Dragging unselected row 2 >= 6px drags only row 2 (omits multi-select paths).
+  postedMessages.length = 0;
+  rows[2].dispatchEvent({ type: "pointerdown", button: 0, clientX: 12, clientY: 12 });
+  document.dispatchEvent({ type: "pointermove", buttons: 1, clientX: 24, clientY: 12 });
+  document.dispatchEvent({ type: "pointerup" });
+  assert.deepEqual(postedMessages.at(-1), {
+    type: "start_file_drag",
+    index: 2,
+    expected_id: "file:d2",
+    results_gen: 77,
+  });
+
+  // AI image search (`img`) rows attach pendingRowDrag and disable HTML5 <img> URL drag hijack.
+  typeText("img sunset");
+  const img0 = Object.assign(makeFileRow("img:101", "sunset_beach.jpg", "C:\\photos\\sunset_beach.jpg"), {
+    category_badge: "IMG",
+    symbol: "image",
+    icon_data_uri: "data:image/png;base64,iVBORw0KGgo=",
+    has_preview: true,
+  });
+  const img1 = Object.assign(makeFileRow("img:102", "sunset_mountain.png", "C:\\photos\\sunset_mountain.png"), {
+    category_badge: "IMG",
+    symbol: "image",
+    icon_data_uri: "data:image/png;base64,iVBORw0KGgo=",
+    has_preview: true,
+  });
+  sendHost({
+    type: "results_update",
+    query: "img sunset",
+    scope_stack: [],
+    results: [img0, img1],
+    selected_index: 0,
+    panel_mode: "search",
+    query_gen: 2,
+    results_gen: 88,
+    force_query_sync: false,
+  });
+
+  const imgRows = app.dom.resultsList.querySelectorAll(".result-row");
+  assert.equal(imgRows.length, 2);
+  const thumb = imgRows[0].querySelector(".row-icon-img");
+  assert.ok(thumb);
+  assert.equal(thumb.draggable, false);
+
+  postedMessages.length = 0;
+  imgRows[0].dispatchEvent({ type: "pointerdown", button: 0, clientX: 15, clientY: 15 });
+  document.dispatchEvent({ type: "pointermove", buttons: 1, clientX: 15, clientY: 25 });
+  document.dispatchEvent({ type: "pointerup" });
+  assert.deepEqual(postedMessages.at(-1), {
+    type: "start_file_drag",
+    index: 0,
+    expected_id: "img:101",
+    results_gen: 88,
+  });
+});

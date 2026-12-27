@@ -137,11 +137,13 @@ export interface ClipboardItemView {
   kind: string;
   preview: string;
   text?: string | null;
+  file_path?: string | null;
   paths?: string[];
   image_data_uri?: string | null;
   pinned: boolean;
   source_app?: string | null;
   created_at_ms?: number;
+  expires_at_ms?: number | null;
 }
 
 export interface TranslationProviderView {
@@ -224,6 +226,7 @@ export type UiToHost =
   | { type: "remove_folder_alias"; alias: string }
   | { type: "set_hotkey"; modifiers?: number; vk?: number; double_tap?: string | null }
   | { type: "set_clipboard_hotkey"; shortcut?: string | null }
+  | { type: "set_tiling_hotkey"; action: string; shortcut?: string | null }
   | { type: "set_hotkey_recording"; active: boolean }
   | { type: "set_panel_keybinding_recording"; active: boolean }
   | { type: "set_keybinding"; action_id: string; chord?: string | null; conflict_mode?: "reject" | "replace" | "swap" | null }
@@ -249,6 +252,7 @@ export type UiToHost =
   | { type: "set_clipboard_config"; enabled: boolean; limit: number }
   | { type: "set_clipboard_feedback"; sound: boolean; hud: boolean }
   | { type: "set_clipboard_ignored_apps"; apps: string[] }
+  | { type: "set_clipboard_sensitive_ttl"; ttl_secs: number }
   | { type: "resolve_clipboard_migration"; keep_enabled: boolean; clear_history?: boolean }
   | { type: "clipboard_action"; action: string; id?: string | null }
   | { type: "clipboard_edit_text"; id: string; text: string }
@@ -260,6 +264,7 @@ export type UiToHost =
   | { type: "clipboard_delete_many"; ids: string[] }
   | { type: "set_selection_enabled"; enabled: boolean }
   | { type: "set_bookmarks_enabled"; enabled: boolean }
+  | { type: "set_browser_tabs_blend_enabled"; enabled: boolean }
   | { type: "set_currency_auto_refresh"; enabled: boolean }
   | { type: "refresh_currency_rates" }
   | { type: "save_snippet"; id?: string | null; title: string; alias: string; content: string; pinned_to_home?: boolean }
@@ -342,7 +347,13 @@ export type UiToHost =
   | { type: "floating_preview_ready" }
   | { type: "start_panel_drag" }
   | { type: "reset_panel_position" }
-  | { type: "start_file_drag"; index: number; expected_id?: string | null; results_gen?: number | null }
+  | {
+      type: "start_file_drag";
+      index: number;
+      expected_id?: string | null;
+      results_gen?: number | null;
+      paths?: string[];
+    }
   | {
       type: "save_custom_quicklink";
       id?: string | null;
@@ -378,6 +389,7 @@ export type UiToHost =
   | { type: "agent_open_terminal"; command: string; cwd?: string | null }
   | { type: "ask_agent_with_files"; paths: string[]; prompt?: string | null }
   | { type: "complete_onboarding"; content_folders?: string[]; ai_preset?: string | null }
+  | { type: "open_quick_tour" }
   | { type: "load_more_images"; query?: string | null };
 
 /** Messages pushed from Native Rust host -> WebView2 UI (`HostToUi`). */
@@ -487,4 +499,5 @@ export type HostToUi =
   | { type: "agent_dropped_files"; draft_id: number; accepted: string[]; rejected?: AgentRejectedFile[] }
   | { type: "agent_rpc_reply"; request_id: string; result_json?: string | null; error?: string | null }
   | { type: "agent_event"; request_id: number | null; event_json: string }
-  | { type: "focus_search_input" };
+  | { type: "focus_search_input" }
+  | { type: "show_quick_tour" };

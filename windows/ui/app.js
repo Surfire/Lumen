@@ -6842,10 +6842,14 @@
       const dragRow = pendingRowDrag.row || state.results[dragIndex] || null;
       const dragExpectedId = pendingRowDrag.expectedId;
       const dragResultsGen = pendingRowDrag.resultsGen;
+      const explicitPaths = pendingRowDrag.explicitPaths || null;
       pendingRowDrag = null;
       if (hasPendingQueryAck()) return;
       suppressRowClickUntil = Date.now() + 450;
-      const dragPaths = resolveDragPathsForRow(dragRow, dragIndex);
+      const dragPaths =
+        Array.isArray(explicitPaths) && explicitPaths.length > 0
+          ? explicitPaths
+          : resolveDragPathsForRow(dragRow, dragIndex);
       const msg = {
         type: "start_file_drag",
         index: dragIndex,
@@ -6975,6 +6979,31 @@
   if (dom.browserTabCloseBtn) {
     dom.browserTabCloseBtn.addEventListener("click", () => {
       runSelectedBrowserTabContextAction("tab_close");
+    });
+  }
+
+  if (dom.multiSelectBar) {
+    dom.multiSelectBar.addEventListener("pointerdown", (ev) => {
+      if (
+        ev.button !== 0 ||
+        state.selectedFilePaths.length === 0 ||
+        (ev.target &&
+          typeof ev.target.closest === "function" &&
+          ev.target.closest("button"))
+      ) {
+        return;
+      }
+      const dragPaths = dedupeDragPaths(state.selectedFilePaths);
+      if (dragPaths.length === 0) return;
+      pendingRowDrag = {
+        index: 0,
+        row: null,
+        expectedId: "multi-select-bar",
+        resultsGen: state.resultsGen,
+        explicitPaths: dragPaths,
+        startX: ev.clientX,
+        startY: ev.clientY,
+      };
     });
   }
 

@@ -438,43 +438,139 @@ fn run_ole_drag_drop(data_object: &windows::Win32::System::Com::IDataObject) -> 
     }
 }
 
-/// Starts a synchronous native OLE drag-and-drop operation (`DROPEFFECT_COPY | DROPEFFECT_LINK`)
-/// for a validated resident local file or folder.
-///
-/// Returns `Ok(true)` if dropped onto a target (`DRAGDROP_S_DROP`), `Ok(false)` if cancelled.
-/// Must be called on an OLE-initialized STA UI thread (`OleInitialize`).
-#[cfg(windows)]
-pub fn start_native_file_drag(path: &Path) -> Result<bool> {
-    use windows::Win32::System::Com::IDataObject;
-    use windows::Win32::UI::Shell::{BHID_DataObject, IShellItem, SHCreateItemFromParsingName};
-    use windows_core::HSTRING;
+/// Encodes one or more Windows file paths into a standard Unicode `CF_HDROP` (`DROPFILES`) byte payload:
+/// 20-byte `DROPFILES` header (`pFiles = 20`, `fWide = 1`) + NUL-terminated UTF-16LE paths + final NUL.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn encode_dropfiles_utf16(paths: &[PathBuf]) -> Vec<u8> {
+    let mut wide_units: Vec<u16> = Vec::new();
+    for path in paths {
+        let normalized = path.to_string_lossy().replace('/', "\\");
+        if normalized.is_empty() {
+            continue;
+        }
+        wide_units.extend(normalized.encode_utf16());
+        wide_units.push(0);
+    }
+    wide_units.push(0);
 
-    let clean_path = validate_draggable_local_file(path)?;
-    let wide = HSTRING::from(clean_path.as_os_str());
-    let shell_item: IShellItem = unsafe { SHCreateItemFromParsingName(&wide, None) }?;
-    let data_object: IDataObject = unsafe { shell_item.BindToHandler(None, &BHID_DataObject) }?;
-    run_ole_drag_drop(&data_object)
+    let header_len: u32 = 20;
+    let mut out = Vec::with_capacity(header_len as usize + wide_units.len() * 2);
+    out.extend_from_slice(&header_len.to_le_bytes()); // pFiles
+    out.extend_from_slice(&0i32.to_le_bytes()); // pt.x
+    out.extend_from_slice(&0i32.to_le_bytes()); // pt.y
+    out.extend_from_slice(&0i32.to_le_bytes()); // fNC
+    out.extend_from_slice(&1i32.to_le_bytes()); // fWide = TRUE
+    for unit in wide_units {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out
 }
 
-#[cfg(not(windows))]
-pub fn start_native_file_drag(path: &Path) -> Result<bool> {
-    let _ = validate_draggable_local_file(path)?;
-    anyhow::bail!("native OLE drag-out is only supported on Windows")
+#[cfg(windows)]
+fn hdrop_formatetc() -> windows::Win32::System::Com::FORMATETC {
+    use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
+    use windows::Win32::System::Ole::CF_HDROP;
+
+    FORMATETC {
+        cfFormat: CF_HDROP.0,
+        ptd: core::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+    }
 }
 
-/// Starts a synchronous native OLE drag-and-drop operation (`DROPEFFECT_COPY | DROPEFFECT_LINK`)
-/// for one or more validated resident local files or folders (capped at [`MAX_DRAGGED_FILES`]).
-///
-/// Single-file inputs delegate directly to [`start_native_file_drag`]; multi-file inputs build a
-/// Shell [`IShellItemArray`] `IDataObject` via `SHParseDisplayName` + `SHCreateShellItemArrayFromIDLists`.
 #[cfg(windows)]
-pub fn start_native_files_drag(paths: &[PathBuf]) -> Result<bool> {
+fn read_hdrop_paths(data_object: &windows::Win32::System::Com::IDataObject) -> Vec<PathBuf> {
+    use windows::Win32::System::Com::TYMED_HGLOBAL;
+    use windows::Win32::System::Ole::ReleaseStgMedium;
+    use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+
+    let format = hdrop_formatetc();
+    let Ok(mut medium) = (unsafe { data_object.GetData(&format) }) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if (medium.tymed & (TYMED_HGLOBAL.0 as u32)) != 0 {
+        let hglobal = unsafe { medium.u.hGlobal };
+        if !hglobal.is_invalid() {
+            let hdrop = HDROP(hglobal.0);
+            let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
+            for idx in 0..count {
+                let len = unsafe { DragQueryFileW(hdrop, idx, None) };
+                if len == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u16; len as usize + 1];
+                let copied = unsafe { DragQueryFileW(hdrop, idx, Some(&mut buf)) };
+                if copied > 0 {
+                    out.push(PathBuf::from(String::from_utf16_lossy(
+                        &buf[..copied as usize],
+                    )));
+                }
+            }
+        }
+    }
+    unsafe { ReleaseStgMedium(&mut medium) };
+    out
+}
+
+#[cfg(windows)]
+fn set_hdrop_data(
+    data_object: &windows::Win32::System::Com::IDataObject,
+    clean_paths: &[PathBuf],
+) -> Result<()> {
+    use core::mem::ManuallyDrop;
+    use windows::Win32::Foundation::GlobalFree;
+    use windows::Win32::System::Com::{STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL};
+    use windows::Win32::System::Memory::{
+        GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock,
+    };
+
+    let payload = encode_dropfiles_utf16(clean_paths);
+    let hglobal = unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, payload.len()) }?;
+    let locked = unsafe { GlobalLock(hglobal) };
+    if locked.is_null() {
+        let _ = unsafe { GlobalFree(Some(hglobal)) };
+        anyhow::bail!("GlobalLock failed while building CF_HDROP payload");
+    }
+    unsafe {
+        core::ptr::copy_nonoverlapping(payload.as_ptr(), locked.cast::<u8>(), payload.len());
+        let _ = GlobalUnlock(hglobal);
+    }
+
+    let format = hdrop_formatetc();
+    let medium = STGMEDIUM {
+        tymed: TYMED_HGLOBAL.0 as u32,
+        u: STGMEDIUM_0 { hGlobal: hglobal },
+        pUnkForRelease: ManuallyDrop::new(None),
+    };
+    let set_res = unsafe { data_object.SetData(&format, &medium, true) };
+    if let Err(err) = set_res {
+        let _ = unsafe { GlobalFree(Some(hglobal)) };
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn build_files_data_object(
+    clean_paths: &[PathBuf],
+) -> Result<windows::Win32::System::Com::IDataObject> {
     use windows::Win32::System::Com::{CoTaskMemFree, IBindCtx, IDataObject};
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows::Win32::UI::Shell::{
-        BHID_DataObject, IShellItemArray, SHCreateShellItemArrayFromIDLists, SHParseDisplayName,
+        BHID_DataObject, IShellItem, IShellItemArray, SHCreateDataObject,
+        SHCreateItemFromParsingName, SHCreateShellItemArrayFromIDLists, SHParseDisplayName,
     };
     use windows_core::HSTRING;
+
+    if clean_paths.len() == 1 {
+        let wide = HSTRING::from(clean_paths[0].as_os_str());
+        let shell_item: IShellItem = unsafe { SHCreateItemFromParsingName(&wide, None) }?;
+        let data_object: IDataObject = unsafe { shell_item.BindToHandler(None, &BHID_DataObject) }?;
+        return Ok(data_object);
+    }
 
     struct PidlListGuard(Vec<*mut ITEMIDLIST>);
 
@@ -488,32 +584,78 @@ pub fn start_native_files_drag(paths: &[PathBuf]) -> Result<bool> {
         }
     }
 
-    let clean_paths = validate_draggable_local_files(paths)?;
-    if clean_paths.len() == 1 {
-        return start_native_file_drag(&clean_paths[0]);
-    }
-
+    // Try Shell IShellItemArray first (rich metadata & native drag badges when files share a parent folder).
+    let mut shell_obj: Option<IDataObject> = None;
     let mut pidls = PidlListGuard(Vec::with_capacity(clean_paths.len()));
-    for clean_path in &clean_paths {
+    let mut all_parsed = true;
+    for clean_path in clean_paths {
         let wide = HSTRING::from(clean_path.as_os_str());
         let mut pidl: *mut ITEMIDLIST = core::ptr::null_mut();
-        unsafe {
-            SHParseDisplayName(&wide, None::<&IBindCtx>, &mut pidl, 0, None)?;
-        }
-        if pidl.is_null() {
-            anyhow::bail!(
-                "SHParseDisplayName returned null PIDL for {}",
-                clean_path.display()
-            );
+        if unsafe { SHParseDisplayName(&wide, None::<&IBindCtx>, &mut pidl, 0, None) }.is_err()
+            || pidl.is_null()
+        {
+            all_parsed = false;
+            break;
         }
         pidls.0.push(pidl);
     }
+    if all_parsed && !pidls.0.is_empty() {
+        let pidl_ptrs: Vec<*const ITEMIDLIST> =
+            pidls.0.iter().map(|&p| p as *const ITEMIDLIST).collect();
+        let shell_array_res: windows_core::Result<IShellItemArray> =
+            unsafe { SHCreateShellItemArrayFromIDLists(&pidl_ptrs) };
+        if let Ok(shell_array) = shell_array_res {
+            let bound_res: windows_core::Result<IDataObject> =
+                unsafe { shell_array.BindToHandler(None::<&IBindCtx>, &BHID_DataObject) };
+            if let Ok(bound) = bound_res {
+                if read_hdrop_paths(&bound).len() >= clean_paths.len() {
+                    return Ok(bound);
+                }
+                shell_obj = Some(bound);
+            }
+        }
+    }
 
-    let pidl_ptrs: Vec<*const ITEMIDLIST> =
-        pidls.0.iter().map(|&p| p as *const ITEMIDLIST).collect();
-    let shell_array: IShellItemArray = unsafe { SHCreateShellItemArrayFromIDLists(&pidl_ptrs) }?;
-    let data_object: IDataObject =
-        unsafe { shell_array.BindToHandler(None::<&IBindCtx>, &BHID_DataObject) }?;
+    // Cross-folder / cross-drive selections: `IShellItemArray::BindToHandler(BHID_DataObject)` can fail
+    // with `E_FAIL` or only expose items from the first folder in `CF_HDROP`. Attach a full Unicode
+    // `CF_HDROP` payload containing all selected paths onto a Shell-backed `IDataObject`.
+    if let Some(existing) = shell_obj
+        && set_hdrop_data(&existing, clean_paths).is_ok()
+        && read_hdrop_paths(&existing).len() >= clean_paths.len()
+    {
+        return Ok(existing);
+    }
+
+    let fallback: IDataObject = unsafe { SHCreateDataObject(None, None, None::<&IDataObject>) }?;
+    set_hdrop_data(&fallback, clean_paths)?;
+    Ok(fallback)
+}
+
+/// Starts a synchronous native OLE drag-and-drop operation (`DROPEFFECT_COPY | DROPEFFECT_LINK`)
+/// for a validated resident local file or folder.
+///
+/// Returns `Ok(true)` if dropped onto a target (`DRAGDROP_S_DROP`), `Ok(false)` if cancelled.
+/// Must be called on an OLE-initialized STA UI thread (`OleInitialize`).
+#[cfg(windows)]
+pub fn start_native_file_drag(path: &Path) -> Result<bool> {
+    let clean_path = validate_draggable_local_file(path)?;
+    let data_object = build_files_data_object(&[clean_path])?;
+    run_ole_drag_drop(&data_object)
+}
+
+#[cfg(not(windows))]
+pub fn start_native_file_drag(path: &Path) -> Result<bool> {
+    let _ = validate_draggable_local_file(path)?;
+    anyhow::bail!("native OLE drag-out is only supported on Windows")
+}
+
+/// Starts a synchronous native OLE drag-and-drop operation (`DROPEFFECT_COPY | DROPEFFECT_LINK`)
+/// for one or more validated resident local files or folders (capped at [`MAX_DRAGGED_FILES`]),
+/// including selections spanning multiple different folders or drives.
+#[cfg(windows)]
+pub fn start_native_files_drag(paths: &[PathBuf]) -> Result<bool> {
+    let clean_paths = validate_draggable_local_files(paths)?;
+    let data_object = build_files_data_object(&clean_paths)?;
     run_ole_drag_drop(&data_object)
 }
 
@@ -537,6 +679,69 @@ mod tests {
             "lumen-drag-drop-{tag}-{}-{nanos}",
             std::process::id()
         ))
+    }
+
+    #[test]
+    fn encode_dropfiles_utf16_produces_valid_wide_double_nul_hdrop_payload() {
+        let paths = vec![
+            PathBuf::from(r"C:\DirA\alpha.pdf"),
+            PathBuf::from("D:/DirB/文档 2.pdf"),
+        ];
+        let bytes = encode_dropfiles_utf16(&paths);
+        assert!(bytes.len() > 20);
+        assert_eq!(u32::from_le_bytes(bytes[0..4].try_into().unwrap()), 20);
+        assert_eq!(i32::from_le_bytes(bytes[16..20].try_into().unwrap()), 1);
+
+        let u16s: Vec<u16> = bytes[20..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let decoded = String::from_utf16(&u16s).expect("valid UTF-16LE");
+        assert_eq!(decoded, "C:\\DirA\\alpha.pdf\0D:\\DirB\\文档 2.pdf\0\0");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn build_files_data_object_exposes_all_paths_across_different_folders() {
+        use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+
+        let init_hr = unsafe { OleInitialize(None) };
+        let root = unique_temp_dir("cross-folder-hdrop");
+        let dir_a = root.join("folder_a");
+        let dir_b = root.join("folder_b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        let f1 = dir_a.join("one.pdf");
+        let f2 = dir_b.join("two.pdf");
+        let f3 = dir_b.join("three.pdf");
+        fs::write(&f1, b"1").unwrap();
+        fs::write(&f2, b"2").unwrap();
+        fs::write(&f3, b"3").unwrap();
+
+        let expected = validate_draggable_local_files(&[f1, f2, f3]).unwrap();
+        let data_object =
+            build_files_data_object(&expected).expect("cross-folder IDataObject must succeed");
+        let extracted = read_hdrop_paths(&data_object);
+        assert_eq!(
+            extracted.len(),
+            expected.len(),
+            "CF_HDROP must contain all 3 cross-folder files, got: {extracted:?}"
+        );
+        for path in &expected {
+            assert!(
+                extracted.iter().any(|got| got
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&path.to_string_lossy())),
+                "missing dragged file {} in CF_HDROP {:?}",
+                path.display(),
+                extracted
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+        if init_hr.is_ok() {
+            unsafe { OleUninitialize() };
+        }
     }
 
     #[test]

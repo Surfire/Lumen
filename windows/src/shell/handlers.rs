@@ -1633,6 +1633,40 @@ impl HostCore {
         results_gen: Option<u64>,
         paths: Vec<String>,
     ) -> Vec<HostEffect> {
+        let placeholder_paths: HashSet<String> = self
+            .results
+            .iter()
+            .filter(|r| r.availability.as_deref() == Some("placeholder"))
+            .filter_map(|r| r.path.as_deref())
+            .map(normalize_cmp_path)
+            .collect();
+
+        if expected_id.as_deref() == Some("multi-select-bar") && !paths.is_empty() {
+            let mut candidates = Vec::new();
+            let mut saw_placeholder = false;
+            for raw in &paths {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if placeholder_paths.contains(&normalize_cmp_path(trimmed)) {
+                    saw_placeholder = true;
+                    continue;
+                }
+                candidates.push(PathBuf::from(trimmed));
+            }
+            if candidates.is_empty() {
+                return if saw_placeholder {
+                    vec![toast_error(
+                        crate::i18n::t(self.locale(), "quicklinks.drag_cannot_cloud").to_string(),
+                    )]
+                } else {
+                    Vec::new()
+                };
+            }
+            return Self::emit_validated_drag_effects(&candidates);
+        }
+
         let Some(resolved_index) =
             self.resolve_target_row_index(index, expected_id.as_deref(), results_gen)
         else {
@@ -1644,14 +1678,6 @@ impl HostCore {
         if !matches!(row.kind, ResultKind::File | ResultKind::ClipboardItem) {
             return Vec::new();
         }
-
-        let placeholder_paths: HashSet<String> = self
-            .results
-            .iter()
-            .filter(|r| r.availability.as_deref() == Some("placeholder"))
-            .filter_map(|r| r.path.as_deref())
-            .map(normalize_cmp_path)
-            .collect();
 
         if !paths.is_empty() {
             let mut candidates = Vec::new();

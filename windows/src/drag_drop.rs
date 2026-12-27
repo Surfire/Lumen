@@ -729,14 +729,20 @@ mod tests {
             expected.len(),
             "CF_HDROP must contain all 3 cross-folder files, got: {extracted:?}"
         );
+        let extracted_canon: Vec<PathBuf> = extracted
+            .iter()
+            .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+            .collect();
         for path in &expected {
+            let expected_canon = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
             assert!(
-                extracted.iter().any(|got| got
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(&path.to_string_lossy())),
+                extracted_canon.iter().any(|got| {
+                    got.to_string_lossy()
+                        .eq_ignore_ascii_case(&expected_canon.to_string_lossy())
+                }),
                 "missing dragged file {} in CF_HDROP {:?}",
-                path.display(),
-                extracted
+                expected_canon.display(),
+                extracted_canon
             );
         }
 

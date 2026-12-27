@@ -7,6 +7,7 @@
 #   app/ExtractImageOcr.swift (standalone helper binary)
 app/PanelGeometryController.swift
 app/CommandRouter.swift
+app/QuickTourShowcase.swift
 app/OnboardingView.swift
 app/LumenI18n.swift
 app/PowerStateMonitor.swift

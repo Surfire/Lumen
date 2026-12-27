@@ -7434,28 +7434,83 @@ private func testIssue167BrowserTabSearchBlendAndZeroPopupGuard() async throws {
     try propCheck(md == "[\\[PR #167\\] Browser Tabs (Draft)](https://en.wikipedia.org/wiki/Rust_%28programming_language%29)",
                   "Markdown link formatting mismatch: \(md)")
 
-    // 3. Zero-Popup ambient TCC permission gating vs explicit `tab` permission prompt/hint.
+    // 3. Expanded 11-browser roster, AppleScript dictionary families, zero-popup ambient check,
+    //    explicit `browsersRequiringConsent` tracking, and foreground `requestAuthorization`.
+    let expectedRoster: [(SupportedMacBrowser, String, BrowserAppleScriptFamily)] = [
+        (.safari, "com.apple.Safari", .safari),
+        (.chrome, "com.google.Chrome", .chromium),
+        (.chromeCanary, "com.google.Chrome.canary", .chromium),
+        (.edge, "com.microsoft.edgemac", .chromium),
+        (.arc, "company.thebrowser.Browser", .arc),
+        (.brave, "com.brave.Browser", .chromium),
+        (.vivaldi, "com.vivaldi.Vivaldi", .chromium),
+        (.opera, "com.operasoftware.Opera", .chromium),
+        (.orion, "com.kagi.kagimacOS", .safari),
+        (.chromium, "org.chromium.Chromium", .chromium),
+        (.egoLite, "com.citrolabs.ego.lite", .chromium),
+    ]
+    try propCheck(SupportedMacBrowser.allCases.count == expectedRoster.count,
+                  "SupportedMacBrowser roster count mismatch: \(SupportedMacBrowser.allCases.count)")
+    for (browser, expectedBundleID, expectedFamily) in expectedRoster {
+        try propCheck(browser.bundleIdentifier == expectedBundleID &&
+                      browser.scriptFamily == expectedFamily &&
+                      SupportedMacBrowser.fromDisplayName(browser.rawValue) == browser &&
+                      SupportedMacBrowser.fromDisplayName(browser.shortName) == browser,
+                      "SupportedMacBrowser metadata mismatch for \(browser)")
+        let listSrc = BrowserTabService.listTabsScript(for: browser)
+        let actSrc = BrowserTabService.activateScript(for: browser, windowIndex: 2, tabIndex: 4)
+        let closeSrc = BrowserTabService.closeScript(for: browser, windowIndex: 2, tabIndex: 4)
+        let probeSrc = BrowserTabService.authorizationProbeScript(for: browser)
+        try propCheck(listSrc.contains(expectedBundleID) && listSrc.contains("with timeout of 2 seconds") &&
+                      actSrc.contains(expectedBundleID) && closeSrc.contains(expectedBundleID) &&
+                      probeSrc.contains("tell application id \"\(expectedBundleID)\" to count of windows"),
+                      "AppleScript generation failed for \(browser)")
+        switch expectedFamily {
+        case .safari:
+            try propCheck(listSrc.contains("index of current tab of w") &&
+                          actSrc.contains("set current tab of window 2 to tab 4 of window 2"),
+                          "Safari/Orion AppleScript family mismatch for \(browser)")
+        case .arc:
+            try propCheck(listSrc.contains("id of active tab of w") &&
+                          actSrc.contains("tell window 2 to tell tab 4 to select") &&
+                          closeSrc.contains("tell window 2 to tell tab 4 to close"),
+                          "Arc AppleScript family mismatch for \(browser)")
+        case .chromium:
+            try propCheck(listSrc.contains("active tab index of w") &&
+                          !listSrc.contains("is not \"normal\"") &&
+                          actSrc.contains("set active tab index of window 2 to 4") &&
+                          closeSrc.contains("close tab 4 of window 2"),
+                          "Chromium AppleScript family mismatch for \(browser)")
+        }
+    }
+
     final class PermissionLog: @unchecked Sendable {
         let lock = NSLock()
         var promptsRequested: [(String, Bool)] = []
         var fetchedBrowsers: [SupportedMacBrowser] = []
+        var consentGrantedBrowsers: Set<String> = []
+        var probedBrowsers: [SupportedMacBrowser] = []
     }
     let log = PermissionLog()
+    var appActivateCount = 0
     let service = BrowserTabService(
         permissionChecker: { bundleID, askUser in
             log.lock.withLock { log.promptsRequested.append((bundleID, askUser)) }
+            let alreadyConsented = log.lock.withLock { log.consentGrantedBrowsers.contains(bundleID) }
+            if alreadyConsented { return .granted }
             switch bundleID {
             case SupportedMacBrowser.chrome.bundleIdentifier:
                 return .granted
-            case SupportedMacBrowser.safari.bundleIdentifier:
-                return askUser ? .granted : .requiresConsent
+            case SupportedMacBrowser.edge.bundleIdentifier,
+                 SupportedMacBrowser.egoLite.bundleIdentifier:
+                return .requiresConsent
             case SupportedMacBrowser.arc.bundleIdentifier:
                 return .denied
             default:
                 return .unavailable
             }
         },
-        runningBrowsersProvider: { [.chrome, .safari, .arc] },
+        runningBrowsersProvider: { [.chrome, .edge, .egoLite, .arc] },
         tabsFetcher: { browser in
             log.lock.withLock { log.fetchedBrowsers.append(browser) }
             return [
@@ -7464,10 +7519,30 @@ private func testIssue167BrowserTabSearchBlendAndZeroPopupGuard() async throws {
                     window_index: 1,
                     tab_index: 1,
                     title: "\(browser.shortName) Open Docs",
-                    url: "https://docs.example.com/\(browser.shortName.lowercased())",
+                    url: "https://docs.example.com/\(browser.bundleIdentifier)",
                     active: true
                 ),
             ]
+        },
+        installedBrowserURLProvider: { bundleID in
+            if bundleID == SupportedMacBrowser.safari.bundleIdentifier ||
+               bundleID == SupportedMacBrowser.chrome.bundleIdentifier ||
+               bundleID == SupportedMacBrowser.edge.bundleIdentifier ||
+               bundleID == SupportedMacBrowser.egoLite.bundleIdentifier ||
+               bundleID == SupportedMacBrowser.arc.bundleIdentifier {
+                return URL(fileURLWithPath: "/Applications/Mock-\(bundleID).app")
+            }
+            return nil
+        },
+        authorizationProbe: { browser in
+            log.lock.withLock {
+                log.probedBrowsers.append(browser)
+                log.consentGrantedBrowsers.insert(browser.bundleIdentifier)
+            }
+            return AppleScriptExecutionResult(output: "2", errorNumber: nil, errorMessage: nil)
+        },
+        activateAppForPrompt: {
+            appActivateCount += 1
         }
     )
 
@@ -7478,10 +7553,21 @@ private func testIssue167BrowserTabSearchBlendAndZeroPopupGuard() async throws {
     }
     try propCheck(ambientDone, "Ambient tab refresh did not complete")
     try propCheck(log.promptsRequested.allSatisfy { !$0.1 } &&
+                  appActivateCount == 0 &&
                   log.fetchedBrowsers == [.chrome] &&
                   !service.permissionDenied &&
+                  service.browsersRequiringConsent == [.edge, .egoLite] &&
+                  service.browsersDenied == [.arc] &&
                   service.cachedTabs.map(\.browser) == ["Chrome"],
                   "Ambient main-search refresh MUST NEVER askUserIfNeeded=true or query .requiresConsent/.denied browsers")
+
+    let statuses = await service.refreshBrowserStatuses()
+    let safariEntry = try propUnwrap(statuses.first(where: { $0.browser == .safari }), "Missing Safari status entry")
+    try propCheck(safariEntry.isInstalled && !safariEntry.isRunning && safariEntry.status == .unavailable,
+                  "Installed non-running Safari must report isInstalled=true, isRunning=false, status=.unavailable")
+    try propCheck(service.installedOrRunningBrowsers.count == 5 &&
+                  service.installedOrRunningBrowsers.prefix(4).allSatisfy(\.isRunning),
+                  "installedOrRunningBrowsers must list running browsers first, then installed non-running browsers")
 
     log.lock.withLock {
         log.promptsRequested.removeAll()
@@ -7493,11 +7579,22 @@ private func testIssue167BrowserTabSearchBlendAndZeroPopupGuard() async throws {
         try await Task.sleep(for: .milliseconds(10))
     }
     try propCheck(explicitDone &&
-                  log.promptsRequested.allSatisfy { $0.1 } &&
-                  log.fetchedBrowsers == [.chrome, .safari] &&
-                  service.permissionDenied == true &&
-                  service.cachedTabs.count == 2,
-                  "Explicit tab prefix refresh must query consented browsers and flag permissionDenied for denied ones")
+                  log.promptsRequested.allSatisfy { !$0.1 } &&
+                  appActivateCount == 0 &&
+                  service.browsersRequiringConsent == [.edge, .egoLite] &&
+                  service.permissionDenied == true,
+                  "Explicit tab prefix refresh must surface browsersRequiringConsent & permissionDenied without background popup misfires")
+
+    // Foreground 1-click `requestAuthorization(for: .edge)` activates app first, runs askUserIfNeeded=true + NSAppleScript probe,
+    // removes Edge from `browsersRequiringConsent`, and populates Edge tabs immediately!
+    let edgeAuthStatus = await service.requestAuthorization(for: .edge)
+    try propCheck(edgeAuthStatus == .granted &&
+                  appActivateCount == 1 &&
+                  log.probedBrowsers == [.edge] &&
+                  log.promptsRequested.contains(where: { $0.0 == SupportedMacBrowser.edge.bundleIdentifier && $0.1 == true }) &&
+                  service.browsersRequiringConsent == [.egoLite] &&
+                  service.cachedTabs.map(\.browser).contains("Edge"),
+                  "requestAuthorization(for: .edge) must activate app, grant Edge via probe, and refresh cachedTabs")
 
     // 4. Launcher main-search blend default ON (`true`), UserDefaults persistence, and `tab` / `标签页` catalog routing.
     let catalog = LumenCommandCatalog()
@@ -7760,10 +7857,12 @@ private func testIssue169CategorizedCommandPaletteAndQuickTour() throws {
     commands.move(-1)
     try propCheck(commands.selectedEntry == palette.last, "LauncherCommands.move(-1) wrap-around failed")
 
-    // 2. Skippable 3-card 30-Second Quick Tour state machine & 5 key shortcut highlights.
+    // 2. Skippable 3-card 30-Second Quick Tour state machine, window sizing, & deterministic visual phases.
     var tour = QuickTourState()
     try propCheck(QuickTourState.totalCards == 3 &&
                   QuickTourState.highlightedShortcuts == ["Hotkey", "⌘Y", "Tab", "win 21", "?"] &&
+                  OnboardingWindowController.quickTourWindowSize == NSSize(width: 860, height: 580) &&
+                  OnboardingWindowController.onboardingWindowSize == NSSize(width: 760, height: 560) &&
                   tour.cardIndex == 0 && tour.isFirstCard && !tour.isLastCard && !tour.completed && !tour.skipped,
                   "QuickTourState initial invariants failed")
     tour.next()
@@ -7774,6 +7873,60 @@ private func testIssue169CategorizedCommandPaletteAndQuickTour() throws {
     try propCheck(tour.cardIndex == 1, "QuickTourState previous() failed")
     tour.skip()
     try propCheck(tour.skipped && tour.completed, "QuickTourState skip() must mark skipped and completed")
+
+    // Deterministic showcase phase progression invariants.
+    let refDate = Date(timeIntervalSinceReferenceDate: 15.0)
+    try propCheck(QuickTourShowcaseMetrics.normalizedPhase(at: refDate, staticPhase: 0.74, reduceMotion: false) == 0.74 &&
+                  QuickTourShowcaseMetrics.normalizedPhase(at: refDate, staticPhase: nil, reduceMotion: true) == QuickTourShowcaseMetrics.defaultSnapshotPhase,
+                  "QuickTourShowcaseMetrics staticPhase / reduceMotion invariants failed")
+    try propCheck(QuickTourShowcaseMetrics.typedQuery(fullQuery: "Q4 报告 pdf", phase: 0.05) == "Q4 " &&
+                  QuickTourShowcaseMetrics.typedQuery(fullQuery: "Q4 报告 pdf", phase: 0.50) == "Q4 报告 pdf",
+                  "QuickTourShowcaseMetrics.typedQuery progression failed")
+    try propCheck(QuickTourShowcaseMetrics.dragTravelProgress(phase: 0.10) < 0.25 &&
+                  QuickTourShowcaseMetrics.dragTravelProgress(phase: 0.85) == 1.0 &&
+                  !QuickTourShowcaseMetrics.isWindowSplitSwapped(phase: 0.20) &&
+                  QuickTourShowcaseMetrics.isWindowSplitSwapped(phase: 0.65) &&
+                  QuickTourShowcaseMetrics.activePaletteCategoryIndex(phase: 0.05) == 0 &&
+                  QuickTourShowcaseMetrics.activePaletteCategoryIndex(phase: 0.90) == 4,
+                  "QuickTourShowcaseMetrics animation beat progression failed")
+
+    // 3. Optional automated visual QA PNG export (`LUMEN_RENDER_TOUR_PREVIEW_DIR`).
+    if let rawPreviewDir = ProcessInfo.processInfo.environment["LUMEN_RENDER_TOUR_PREVIEW_DIR"]?
+        .trimmingCharacters(in: .whitespacesAndNewlines),
+       !rawPreviewDir.isEmpty {
+        let previewSuite = "io.github.surfire.lumen.tour.preview.\(UUID().uuidString)"
+        let previewDefaults = UserDefaults(suiteName: previewSuite)!
+        defer { previewDefaults.removePersistentDomain(forName: previewSuite) }
+        previewDefaults.set("zh-Hans", forKey: "language")
+        let tmpDir = try makeTempDirectory("tour-preview-169")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let engine = LauncherEngine(
+            executable: URL(fileURLWithPath: "/usr/bin/false"),
+            database: tmpDir.appendingPathComponent("index.sqlite")
+        )
+        let previewModel = Launcher(
+            engine: engine,
+            defaults: previewDefaults,
+            bookmarkLibrary: BookmarkLibrary(defaults: previewDefaults, sources: []),
+            browserTabService: BrowserTabService(
+                permissionChecker: { _, _ in .unavailable },
+                runningBrowsersProvider: { [] },
+                tabsFetcher: { _ in [] }
+            )
+        )
+        defer { previewModel.close() }
+
+        let outDir = URL(fileURLWithPath: rawPreviewDir, isDirectory: true)
+        let exported = try QuickTourPreviewRenderer.exportAllCards(to: outDir, model: previewModel)
+        try propCheck(exported.count == 6 &&
+                      exported.map(\.lastPathComponent) == QuickTourPreviewRenderer.expectedFileNames,
+                      "Expected 6 Quick Tour PNGs, got \(exported.map(\.lastPathComponent))")
+        for url in exported {
+            let bytes = try Data(contentsOf: url)
+            try propCheck(bytes.count > 4096 && bytes.prefix(4) == Data([0x89, 0x50, 0x4E, 0x47]),
+                          "Rendered Quick Tour preview \(url.lastPathComponent) is not a valid non-empty PNG (\(bytes.count) bytes)")
+        }
+    }
 }
 
 @MainActor

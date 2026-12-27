@@ -44,13 +44,23 @@ struct QuickTourState: Equatable, Sendable {
 @MainActor
 final class OnboardingWindowController: NSObject, NSWindowDelegate {
     static let completedDefaultsKey = "onboarding.completed.v1"
+    static let onboardingWindowSize = NSSize(width: 760, height: 560)
+    static let quickTourWindowSize = NSSize(width: 860, height: 580)
 
     private var window: NSWindow?
     private var quickTourWindow: NSWindow?
+    private var quickTourKeyMonitor: Any?
+    private var quickTourKeyHandler: ((UInt16) -> Bool)?
     private let defaults: UserDefaults?
 
     init(defaults: UserDefaults?) {
         self.defaults = defaults
+    }
+
+    deinit {
+        if let monitor = quickTourKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+        }
     }
 
     static func shouldPresentOnLaunch(
@@ -81,7 +91,7 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
     ) {
         if window == nil {
             let win = NSPanel(
-                contentRect: NSRect(x: 0, y: 0, width: 600, height: 500),
+                contentRect: NSRect(origin: .zero, size: Self.onboardingWindowSize),
                 styleMask: [.titled, .closable, .fullSizeContentView],
                 backing: .buffered,
                 defer: false
@@ -115,14 +125,16 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
         window?.makeKeyAndOrderFront(nil)
     }
 
-    /// Opens the standalone skippable 3-card 30-Second Quick Tour anytime from Settings (`#169`).
+    /// Opens the standalone skippable 3-card 30-Second Quick Tour (`860x580`) anytime from Settings (`#169`).
     func showQuickTour(model: Launcher, onTryCommand: ((String) -> Void)? = nil) {
         let win: NSPanel
+        let isFirstCreation: Bool
         if let existing = quickTourWindow as? NSPanel {
             win = existing
+            isFirstCreation = false
         } else {
             let created = NSPanel(
-                contentRect: NSRect(x: 0, y: 0, width: 580, height: 440),
+                contentRect: NSRect(origin: .zero, size: Self.quickTourWindowSize),
                 styleMask: [.titled, .closable, .fullSizeContentView],
                 backing: .buffered,
                 defer: false
@@ -131,13 +143,21 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
             created.titleVisibility = .hidden
             created.isReleasedWhenClosed = false
             created.hidesOnDeactivate = false
-            created.center()
+            created.delegate = self
             quickTourWindow = created
             win = created
+            isFirstCreation = true
+        }
+        win.setContentSize(Self.quickTourWindowSize)
+        if isFirstCreation {
+            win.center()
         }
         win.title = model.tr("onboarding.tour_title")
         let root = QuickTourStandaloneSheet(
             model: model,
+            registerKeyHandler: { [weak self] handler in
+                self?.quickTourKeyHandler = handler
+            },
             onTryCommand: { [weak self] prefix in
                 self?.quickTourWindow?.close()
                 onTryCommand?(prefix)
@@ -147,13 +167,43 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
             }
         )
         win.contentView = NSHostingView(rootView: root)
+        installQuickTourKeyMonitorIfNeeded()
         NSApp.activate(ignoringOtherApps: true)
         win.makeKeyAndOrderFront(nil)
+    }
+
+    private func installQuickTourKeyMonitorIfNeeded() {
+        guard quickTourKeyMonitor == nil else { return }
+        quickTourKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self,
+                  let tourWin = self.quickTourWindow,
+                  tourWin.isVisible,
+                  tourWin.isKeyWindow else {
+                return event
+            }
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                .subtracting([.numericPad, .function])
+            guard flags.isEmpty else { return event }
+            if self.quickTourKeyHandler?(event.keyCode) == true {
+                return nil
+            }
+            return event
+        }
+    }
+
+    private func removeQuickTourKeyMonitor() {
+        if let monitor = quickTourKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+            quickTourKeyMonitor = nil
+        }
+        quickTourKeyHandler = nil
     }
 
     func windowWillClose(_ notification: Notification) {
         if (notification.object as? NSWindow) === window {
             markCompleted()
+        } else if (notification.object as? NSWindow) === quickTourWindow {
+            removeQuickTourKeyMonitor()
         }
     }
 }
@@ -165,269 +215,64 @@ struct QuickTourCardsView: View {
     @ObservedObject var model: Launcher
     @Binding var tourState: QuickTourState
     var onTryCommand: ((String) -> Void)? = nil
-
-    private var hotKeyLabel: String { model.hotKey?.label ?? "⌥␣" }
-    private var previewLabel: String { model.keybindings.label(for: .toggleInlinePreview) ?? "⌘Y" }
+    var staticPhase: Double? = nil
+    var compactMode: Bool = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                Label(model.tr("onboarding.tour_title"), systemImage: "bolt.sparkles.fill")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(LumenTheme.textPrimary)
-                Spacer()
-                HStack(spacing: 6) {
-                    ForEach(0..<QuickTourState.totalCards, id: \.self) { idx in
-                        Button {
-                            tourState.selectCard(idx)
-                        } label: {
-                            Text("\(idx + 1)/\(QuickTourState.totalCards)")
-                                .font(.system(size: 11, weight: tourState.cardIndex == idx ? .bold : .medium, design: .monospaced))
-                                .foregroundStyle(tourState.cardIndex == idx ? LumenTheme.amber : LumenTheme.textTertiary)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
-                                .background(
-                                    Capsule()
-                                        .fill(tourState.cardIndex == idx ? LumenTheme.amber.opacity(0.14) : LumenTheme.wellBackground)
-                                )
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("quick-tour-tab-\(idx)")
-                    }
-                }
-            }
-
-            switch tourState.cardIndex {
-            case 0:
-                card1View
-            case 1:
-                card2View
-            default:
-                card3View
-            }
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("quick-tour-cards")
-    }
-
-    private var card1View: some View {
-        LumenSettingsWell(padding: 14) {
-            VStack(alignment: .leading, spacing: 11) {
-                Text(model.tr("onboarding.tour_card1_title"))
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(LumenTheme.textPrimary)
-
-                tourShortcutRow(
-                    badge: hotKeyLabel,
-                    title: model.t("随时唤出全盘检索", "Summon Instant Search Anywhere"),
-                    detail: model.t("毫秒检索文件名、拼音首字母、应用、计算汇率与文档正文。",
-                                    "Find files, apps, calculations, FX rates, and document contents in milliseconds.")
-                )
-                LumenSettingsHairline()
-                tourShortcutRow(
-                    badge: previewLabel,
-                    title: model.t("即时内嵌预览（零云端误下载）", "Rich Inline Preview (Zero Cloud Auto-Download)"),
-                    detail: model.t("直接预览 PDF、Office、Markdown、代码与图片，绝不后台偷拉未下载云盘文件。",
-                                    "Preview PDF, Office, Markdown, code, and images inline without triggering cloud downloads.")
-                )
-                LumenSettingsHairline()
-                tourShortcutRow(
-                    badge: "Tab ⇥",
-                    title: model.t("目录内穿透检索与筛选补全", "Folder Scoping & Filter Autocomplete"),
-                    detail: model.t("选中文件夹按 Tab 进入该目录搜索；输入 s:>10mb 或 ext:pdf 按 Tab 秒级补全。",
-                                    "Press Tab on any folder to search inside it, or autocomplete filters like s:>10mb and ext:pdf.")
-                )
-            }
-        }
-    }
-
-    private var card2View: some View {
-        LumenSettingsWell(padding: 14) {
-            VStack(alignment: .leading, spacing: 11) {
-                Text(model.tr("onboarding.tour_card2_title"))
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(LumenTheme.textPrimary)
-
-                tourShortcutRow(
-                    badge: "win 21",
-                    title: model.t("比例分屏、互换与轮换窗口", "Ratio Split, Swap & Rotate Windows"),
-                    detail: model.t("输入 win 21 一键 2:1 分屏，win swap 互换双窗，win rotate 轮换多窗，win restore 撤销。",
-                                    "Type win 21 for 2:1 split, win swap to swap slots, win rotate to cycle, win restore to undo."),
-                    tryPrefix: "win 21"
-                )
-                LumenSettingsHairline()
-                tourShortcutRow(
-                    badge: "tab",
-                    title: model.t("免插件切换浏览器标签页", "Zero-Extension Browser Tab Switcher"),
-                    detail: model.t("输入 tab github 秒切 Safari / Chrome / Arc / Edge 标签页，自动跳过无痕窗口。",
-                                    "Type tab github to switch open Safari / Chrome / Arc / Edge tabs — incognito is never read."),
-                    tryPrefix: "tab "
-                )
-                LumenSettingsHairline()
-                tourShortcutRow(
-                    badge: "cb",
-                    title: model.t("剪贴板离线图片 OCR 与敏感自动过期", "Clipboard Offline OCR & 90s Secret Auto-Expiry"),
-                    detail: model.t("输入 cb 搜索剪贴板、一键离线提取截图文字；验证码与 API 密钥默认 90 秒自动清除。",
-                                    "Type cb for clipboard history & offline screenshot OCR; OTPs and API keys auto-expire in 90s."),
-                    tryPrefix: "cb "
-                )
-            }
-        }
-    }
-
-    private var card3View: some View {
-        LumenSettingsWell(padding: 14) {
-            VStack(alignment: .leading, spacing: 11) {
-                Text(model.tr("onboarding.tour_card3_title"))
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(LumenTheme.textPrimary)
-
-                tourShortcutRow(
-                    badge: "?",
-                    title: model.t("五大分类命令速查面板（回车即填）", "5-Category Command Palette (Enter to Prefill)"),
-                    detail: model.t("随时输入 ? 浏览全部命令与实时示例，按回车直接填入前缀开箱即用。",
-                                    "Type ? anytime to browse all 5 workflow categories with live examples and Enter-to-prefill."),
-                    tryPrefix: "?"
-                )
-                LumenSettingsHairline()
-                tourShortcutRow(
-                    badge: "img / ai",
-                    title: model.t("离线以文搜图与本地目录 AI 问答", "Offline Visual Image Search & Scoped AI Q&A"),
-                    detail: model.t("输入 img 鹿 离线按画面搜照片；按 Tab 进目录后输入 ai 总结本地文档并附带页码引用。",
-                                    "Type img deer for offline visual search, or Tab into a folder + ai for cited local Q&A."),
-                    tryPrefix: "ai "
-                )
-            }
-        }
-    }
-
-    private func tourShortcutRow(
-        badge: String,
-        title: String,
-        detail: String,
-        tryPrefix: String? = nil
-    ) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            Text(verbatim: badge)
-                .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                .foregroundStyle(LumenTheme.amber)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .frame(minWidth: 66)
-                .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(LumenTheme.amber.opacity(0.12))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .strokeBorder(LumenTheme.amber.opacity(0.28), lineWidth: 0.75)
-                )
-
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(title)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(LumenTheme.textPrimary)
-                    Spacer(minLength: 4)
-                    if let tryPrefix, let onTryCommand {
-                        Button(model.t("试一试", "Try")) {
-                            onTryCommand(tryPrefix)
-                        }
-                        .buttonStyle(LumenSecondaryButtonStyle())
-                        .controlSize(.mini)
-                    }
-                }
-                Text(detail)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(LumenTheme.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
+        QuickTourShowcaseView(
+            model: model,
+            tourState: $tourState,
+            onTryCommand: onTryCommand,
+            staticPhase: staticPhase,
+            compactMode: compactMode
+        )
     }
 }
 
 @MainActor
 private struct QuickTourStandaloneSheet: View {
     @ObservedObject var model: Launcher
+    let registerKeyHandler: (@escaping (UInt16) -> Bool) -> Void
     let onTryCommand: (String) -> Void
     let onClose: () -> Void
     @State private var tourState = QuickTourState()
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                Image(nsImage: NSApp.applicationIconImage)
-                    .resizable()
-                    .interpolation(.high)
-                    .frame(width: 36, height: 36)
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(model.tr("onboarding.tour_title"))
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(LumenTheme.textPrimary)
-                    Text(model.t("记住 5 个高频按键与前缀：\(model.hotKey?.label ?? "⌥␣") · ⌘Y · Tab · win 21 · ?",
-                                 "5 highest-impact keys & prefixes: \(model.hotKey?.label ?? "⌥␣") · ⌘Y · Tab · win 21 · ?"))
-                        .font(.system(size: 12))
-                        .foregroundStyle(LumenTheme.textSecondary)
-                }
-                Spacer()
-            }
-            .padding(.horizontal, 24)
-            .padding(.top, 28)
-            .padding(.bottom, 14)
-
-            LumenSettingsHairline()
-
-            QuickTourCardsView(
-                model: model,
-                tourState: $tourState,
-                onTryCommand: onTryCommand
-            )
-            .padding(22)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-
-            LumenSettingsHairline()
-
-            HStack(spacing: 10) {
-                Button(model.t("跳过", "Skip")) {
+        QuickTourStandaloneContainerView(
+            model: model,
+            tourState: $tourState,
+            onTryCommand: onTryCommand,
+            onClose: onClose
+        )
+        .onAppear {
+            registerKeyHandler { keyCode in
+                switch keyCode {
+                case 53: // Escape
                     tourState.skip()
                     onClose()
-                }
-                .buttonStyle(LumenSecondaryButtonStyle())
-                .accessibilityIdentifier("quick-tour-skip")
-
-                Spacer()
-
-                if !tourState.isFirstCard {
-                    Button(model.t("上一张", "Previous")) {
-                        tourState.previous()
+                    return true
+                case 123: // Left Arrow
+                    if !tourState.isFirstCard {
+                        withAnimation(LumenMotion.selectionSpring()) {
+                            tourState.previous()
+                        }
                     }
-                    .buttonStyle(LumenSecondaryButtonStyle())
-                }
-
-                if !tourState.isLastCard {
-                    Button(model.t("下一张", "Next")) {
-                        tourState.next()
-                    }
-                    .buttonStyle(LumenPrimaryButtonStyle())
-                    .accessibilityIdentifier("quick-tour-next")
-                } else {
-                    Button(model.t("完成", "Done")) {
+                    return true
+                case 124: // Right Arrow
+                    if !tourState.isLastCard {
+                        withAnimation(LumenMotion.selectionSpring()) {
+                            tourState.next()
+                        }
+                    } else {
                         tourState.next()
                         onClose()
                     }
-                    .buttonStyle(LumenPrimaryButtonStyle())
-                    .accessibilityIdentifier("quick-tour-done")
+                    return true
+                default:
+                    return false
                 }
             }
-            .padding(.horizontal, 24)
-            .padding(.vertical, 13)
         }
-        .background(LumenTheme.canvasBackground)
-        .frame(width: 580, height: 440)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("quick-tour-window")
     }
 }
 
@@ -497,10 +342,11 @@ struct OnboardingView: View {
                 case 2:
                     aiAndPermissionsStep
                 default:
-                    QuickTourCardsView(model: model, tourState: $tourState)
+                    QuickTourCardsView(model: model, tourState: $tourState, compactMode: true)
                 }
             }
-            .padding(24)
+            .padding(.horizontal, step == 3 ? 20 : 24)
+            .padding(.vertical, step == 3 ? 14 : 22)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
 
             LumenSettingsHairline()
@@ -551,7 +397,8 @@ struct OnboardingView: View {
             .padding(.vertical, 14)
         }
         .background(LumenTheme.canvasBackground)
-        .frame(width: 600, height: 500)
+        .frame(width: OnboardingWindowController.onboardingWindowSize.width,
+               height: OnboardingWindowController.onboardingWindowSize.height)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("onboarding-window")
     }

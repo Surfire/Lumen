@@ -737,75 +737,21 @@ struct SearchWindow: View {
 
     @ViewBuilder
     private var browserTabsRowsView: some View {
-        let filterQuery: String = {
-            if case .browserTabs(let payload) = commands.resolution { return payload }
-            return ""
-        }()
-        let highlight = LauncherHighlight(filterQuery)
-        let selection = commands.browserTabSelection
-        if commands.browserTabRows.isEmpty {
-            HStack(alignment: .center, spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    if model.browserTabService.isRefreshing {
-                        HStack(spacing: 8) {
-                            ProgressView().controlSize(.small)
-                            Text(model.tr("tab.section_title"))
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
-                        }
-                    } else if model.browserTabService.permissionDenied {
-                        Text(model.tr("tab.permission_hint"))
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                    } else {
-                        Text(model.tr("tab.empty"))
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                    }
-                }
-                Spacer(minLength: 8)
-                if model.browserTabService.permissionDenied {
-                    Button(model.t("打开自动化设置…", "Automation Settings…")) {
-                        _ = LaunchDispatcher.openSettings(BrowserTabService.automationPrivacyURL)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .accessibilityIdentifier("browser-tabs-open-automation-settings")
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        } else {
-            let showScrollIndicators = commands.browserTabRows.count > Self.maximumVisibleRows
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(Array(commands.browserTabRows.enumerated()), id: \.element.id) { index, tab in
-                            let rowResult = LauncherResult.browserTab(tab)
-                            utilityRow(
-                                rowResult,
-                                title: tab.displayTitle,
-                                detail: tab.domain.isEmpty ? tab.browser : "\(tab.domain) · \(tab.browser)",
-                                symbol: tab.active ? "globe.badge.chevron.backward" : "globe",
-                                highlight: highlight,
-                                selected: selection == index,
-                                badge: (tab.browser, "macwindow.on.rectangle", tab.active)
-                            )
-                            .id(tab.id)
-                        }
-                    }
-                    .padding(.horizontal, 10)
-                }
-                .scrollIndicators(showScrollIndicators ? .automatic : .hidden)
-                .onChange(of: selection) { _, index in
-                    if commands.browserTabRows.indices.contains(index) {
-                        proxy.scrollTo(commands.browserTabRows[index].id)
-                    }
-                }
-            }
+        BrowserTabsResultsListView(
+            model: model,
+            commands: commands,
+            service: model.browserTabService,
+            showSettings: showSettings
+        ) { tab, highlight, isSelected in
+            utilityRow(
+                .browserTab(tab),
+                title: tab.displayTitle,
+                detail: tab.domain.isEmpty ? tab.browser : "\(tab.domain) · \(tab.browser)",
+                symbol: tab.active ? "globe.badge.chevron.backward" : "globe",
+                highlight: highlight,
+                selected: isSelected,
+                badge: (tab.browser, "macwindow.on.rectangle", tab.active)
+            )
         }
     }
 
@@ -2066,4 +2012,176 @@ struct MultiSelectActionBar: View {
     }
 
     private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en, chinese: chinese) }
+}
+
+// MARK: - Reactive Browser Tabs Results & TCC Consent Prompt (#167)
+
+@MainActor
+private struct BrowserTabsResultsListView<RowContent: View>: View {
+    @ObservedObject var model: Launcher
+    @ObservedObject var commands: LauncherCommands
+    @ObservedObject var service: BrowserTabService
+    let showSettings: () -> Void
+    @ViewBuilder let rowContent: (BrowserTabItem, LauncherHighlight, Bool) -> RowContent
+
+    private var filterQuery: String {
+        if case .browserTabs(let payload) = commands.resolution { return payload }
+        return ""
+    }
+
+    private var consentBrowserNames: String {
+        service.browsersRequiringConsent
+            .map(\.rawValue)
+            .joined(separator: model.zh ? "、" : ", ")
+    }
+
+    var body: some View {
+        let highlight = LauncherHighlight(filterQuery)
+        let selection = commands.browserTabSelection
+        if commands.browserTabRows.isEmpty {
+            emptyOrAuthorizationView
+        } else {
+            let showScrollIndicators = commands.browserTabRows.count > SearchWindow.maximumVisibleRows
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(Array(commands.browserTabRows.enumerated()), id: \.element.id) { index, tab in
+                            rowContent(tab, highlight, selection == index)
+                                .id(tab.id)
+                        }
+
+                        if !service.browsersRequiringConsent.isEmpty {
+                            HStack(spacing: 8) {
+                                Image(systemName: "lock.shield")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(LumenTheme.amber)
+                                    .accessibilityHidden(true)
+                                Text(model.t(
+                                    "未授权运行中浏览器：\(consentBrowserNames)",
+                                    "Running browser needs access: \(consentBrowserNames)"
+                                ))
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(LumenTheme.textSecondary)
+                                .lineLimit(1)
+                                Spacer(minLength: 6)
+                                Button(model.t("一键授权…", "Grant Access…")) {
+                                    Task {
+                                        await service.requestAuthorizationForPendingBrowsers()
+                                    }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(LumenTheme.amber)
+                                .controlSize(.mini)
+                                .disabled(service.isAuthorizing)
+                                .accessibilityIdentifier("browser-tabs-inline-grant-access")
+
+                                Button(model.t("设置…", "Settings…"), action: showSettings)
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                }
+                .scrollIndicators(showScrollIndicators ? .automatic : .hidden)
+                .onChange(of: selection) { _, index in
+                    if commands.browserTabRows.indices.contains(index) {
+                        proxy.scrollTo(commands.browserTabRows[index].id)
+                    }
+                }
+            }
+        }
+    }
+
+    private var emptyOrAuthorizationView: some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                if service.isAuthorizing {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(model.t("请在弹出的系统对话框中点击「好 / 允许」以授权读取标签页…",
+                                     "Click Allow in the macOS system dialog to grant browser tab access…"))
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                } else if service.isRefreshing {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(model.tr("tab.section_title"))
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                } else if !service.browsersRequiringConsent.isEmpty {
+                    Text(model.t(
+                        "需要授权读取 \(consentBrowserNames) 标签页",
+                        "Grant access to read \(consentBrowserNames) tabs"
+                    ))
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(LumenTheme.textPrimary)
+                    .lineLimit(1)
+
+                    Text(model.t(
+                        "免装插件，仅按需在内存读取普通窗口（自动跳过无痕窗口）",
+                        "Zero browser extensions — reads normal windows in memory, skipping private tabs"
+                    ))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(LumenTheme.textSecondary)
+                    .lineLimit(1)
+                } else if service.permissionDenied || !service.browsersDenied.isEmpty {
+                    Text(model.tr("tab.permission_hint"))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                } else {
+                    Text(model.tr("tab.empty"))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            if !service.isAuthorizing && !service.isRefreshing {
+                if !service.browsersRequiringConsent.isEmpty {
+                    HStack(spacing: 8) {
+                        Button(model.t("一键授权…", "Grant Access…")) {
+                            Task {
+                                await service.requestAuthorizationForPendingBrowsers()
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(LumenTheme.amber)
+                        .controlSize(.small)
+                        .accessibilityIdentifier("browser-tabs-grant-access")
+
+                        Button(model.t("设置…", "Settings…"), action: showSettings)
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .accessibilityIdentifier("browser-tabs-open-settings")
+                    }
+                } else if service.permissionDenied || !service.browsersDenied.isEmpty {
+                    HStack(spacing: 8) {
+                        Button(model.t("打开自动化设置…", "Automation Settings…")) {
+                            _ = LaunchDispatcher.openSettings(BrowserTabService.automationPrivacyURL)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .accessibilityIdentifier("browser-tabs-open-automation-settings")
+
+                        Button(model.t("设置…", "Settings…"), action: showSettings)
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .accessibilityIdentifier("browser-tabs-open-settings")
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+    }
 }

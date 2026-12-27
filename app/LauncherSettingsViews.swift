@@ -74,6 +74,7 @@ final class SettingsSession: ObservableObject {
         didSet { if page != oldValue { pageChanged(oldValue, page) } }
     }
     @Published var pendingSnippetContent: String?
+    @Published var pendingAnchorID: String?
     @Published private(set) var draft: IndexScope?
     @Published private(set) var launchAtLogin = false
     @Published private(set) var loginItemNeedsApproval = false
@@ -306,6 +307,11 @@ struct LauncherSettings: View {
                         .frame(maxWidth: .infinity)
                     }
                     .onAppear {
+                        consumeSessionPendingAnchor()
+                        executePendingScroll(proxy: proxy)
+                    }
+                    .onChange(of: session.pendingAnchorID) { _, _ in
+                        consumeSessionPendingAnchor()
                         executePendingScroll(proxy: proxy)
                     }
                     .onChange(of: scrollRequestToken) { _, _ in
@@ -639,6 +645,13 @@ struct LauncherSettings: View {
         triggerHighlightFlash(anchorID: entry.anchor_id)
     }
 
+    private func consumeSessionPendingAnchor() {
+        guard let anchorID = session.pendingAnchorID else { return }
+        session.pendingAnchorID = nil
+        pendingScrollAnchorID = anchorID
+        triggerHighlightFlash(anchorID: anchorID)
+    }
+
     private func executePendingScroll(proxy: ScrollViewProxy) {
         guard let anchorID = pendingScrollAnchorID else { return }
         pendingScrollAnchorID = nil
@@ -878,6 +891,12 @@ struct LauncherSettings: View {
         }
         .settingsSearchAnchor("settings-sec-clipboard", highlighted: highlightedAnchorID)
         .onAppear { clipboard.loadHistory() }
+
+        BrowserTabsSettingsCard(
+            model: model,
+            browserTabService: model.browserTabService
+        )
+        .settingsSearchAnchor("settings-sec-browser-tabs", highlighted: highlightedAnchorID)
 
         if !prioritizePermissions {
             SystemPermissionsSettingsCard(
@@ -2792,6 +2811,232 @@ private struct SystemPermissionsSettingsCard: View {
 }
 
 @MainActor
+private struct BrowserTabsSettingsCard: View {
+    @ObservedObject var model: Launcher
+    @ObservedObject var browserTabService: BrowserTabService
+
+    private var entries: [BrowserAutomationEntry] {
+        browserTabService.installedOrRunningBrowsers
+    }
+
+    private var statusSummary: (text: String, color: Color) {
+        if !browserTabService.browsersRequiringConsent.isEmpty {
+            let count = browserTabService.browsersRequiringConsent.count
+            return (
+                model.t("\(count) 个浏览器待授权", "\(count) Need Access"),
+                SettingsTheme.amber
+            )
+        }
+        if !browserTabService.browsersDenied.isEmpty {
+            return (
+                model.t("部分权限已拒绝", "Access Denied"),
+                SettingsTheme.red
+            )
+        }
+        if entries.contains(where: { $0.isRunning && $0.status == .granted }) {
+            return (
+                model.t("运行中已就绪", "Ready"),
+                SettingsTheme.green
+            )
+        }
+        return (
+            model.t("免插件 · 按需读取", "Zero-Extension"),
+            SettingsTheme.textSecondary
+        )
+    }
+
+    var body: some View {
+        LumenSettingsCard(
+            title: model.t("浏览器标签页与自动化权限", "Browser Tabs & Automation"),
+            icon: "globe",
+            trailing: {
+                HStack(spacing: 8) {
+                    LumenStatusPill(text: statusSummary.text, color: statusSummary.color)
+                    Button {
+                        browserTabService.scheduleBrowserStatusRefresh()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text(model.t("刷新状态", "Refresh"))
+                        }
+                    }
+                    .buttonStyle(LumenSecondaryButtonStyle())
+                    .help(model.t("重新检测已安装与运行中浏览器的自动化权限", "Refresh installed & running browser Automation permissions"))
+                    .accessibilityIdentifier("settings.browser-tabs.refresh")
+                }
+            }
+        ) {
+            LumenSettingsWell(padding: 12) {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(model.tr("settings.browser_tabs_blend_label"))
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(SettingsTheme.textPrimary)
+                        Text(model.tr("settings.browser_tabs_blend_desc"))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(SettingsTheme.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 8)
+                    Toggle(model.tr("settings.browser_tabs_blend_label"), isOn: Binding(
+                        get: { model.browserTabsBlendEnabled },
+                        set: { model.setBrowserTabsBlendEnabled($0) }
+                    ))
+                    .labelsHidden()
+                    .accessibilityIdentifier("settings.browser-tabs-blend.enabled")
+                }
+            }
+
+            LumenSettingsWell(padding: 12) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(model.t("已安装与运行中的浏览器（输入 tab 搜索已打开标签页）",
+                                 "INSTALLED & RUNNING BROWSERS (TYPE tab TO SEARCH OPEN TABS)"))
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .tracking(0.6)
+                        .foregroundStyle(SettingsTheme.textTertiary)
+
+                    if entries.isEmpty {
+                        Text(model.t("未检测到受支持的本地浏览器（支持 Safari、Chrome、Edge、Arc、Brave、Vivaldi、Opera、Orion、Chromium、Ego Lite）。",
+                                     "No supported local browsers detected (Safari, Chrome, Edge, Arc, Brave, Vivaldi, Opera, Orion, Chromium, Ego Lite)."))
+                            .font(.system(size: 12))
+                            .foregroundStyle(SettingsTheme.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        ForEach(Array(entries.enumerated()), id: \.element.id) { idx, entry in
+                            if idx > 0 {
+                                LumenSettingsHairline()
+                            }
+                            browserRow(entry)
+                        }
+                    }
+
+                    LumenSettingsHairline()
+
+                    Text(model.t(
+                        "零浏览器插件：仅在输入 tab 或开启主搜索混排时于内存中按需查询已授权浏览器，绝不落盘，且自动跳过无痕 / InPrivate 窗口。",
+                        "Zero browser extensions: queries authorized running browsers in memory on demand, never writes tabs to disk, and skips Incognito / InPrivate windows."
+                    ))
+                    .font(.system(size: 11))
+                    .foregroundStyle(SettingsTheme.textTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .onAppear {
+            browserTabService.scheduleBrowserStatusRefresh()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            browserTabService.scheduleBrowserStatusRefresh()
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)) { _ in
+            browserTabService.scheduleBrowserStatusRefresh()
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)) { _ in
+            browserTabService.scheduleBrowserStatusRefresh()
+        }
+    }
+
+    @ViewBuilder
+    private func browserRow(_ entry: BrowserAutomationEntry) -> some View {
+        let isAuthorizing = browserTabService.authorizingBrowsers.contains(entry.browser)
+        HStack(alignment: .center, spacing: 10) {
+            Image(nsImage: browserTabService.appIcon(for: entry.browser))
+                .resizable()
+                .interpolation(.high)
+                .frame(width: 24, height: 24)
+                .accessibilityHidden(true)
+
+            HStack(spacing: 6) {
+                Text(entry.browser.rawValue)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(SettingsTheme.textPrimary)
+                    .lineLimit(1)
+
+                if entry.isRunning {
+                    Text(model.t("运行中", "Running"))
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(SettingsTheme.infoBlue)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(SettingsTheme.infoBlue.opacity(0.13)))
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            if entry.isRunning {
+                switch entry.status {
+                case .granted:
+                    HStack(spacing: 5) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 13))
+                            .foregroundStyle(SettingsTheme.green)
+                        Text(model.t("已授权", "Granted"))
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(SettingsTheme.green)
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3.5)
+                    .background(Capsule().fill(SettingsTheme.green.opacity(0.12)))
+
+                case .requiresConsent:
+                    HStack(spacing: 8) {
+                        LumenStatusPill(
+                            text: model.t("未授权", "Not Authorized"),
+                            color: SettingsTheme.amber
+                        )
+                        Button {
+                            Task {
+                                _ = await browserTabService.requestAuthorization(for: entry.browser)
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                if isAuthorizing {
+                                    ProgressView().controlSize(.small)
+                                }
+                                Text(model.t("授权…", "Grant Access…"))
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(SettingsTheme.amber)
+                        .controlSize(.small)
+                        .disabled(isAuthorizing)
+                        .accessibilityIdentifier("settings.browser-tabs.grant.\(entry.browser.bundleIdentifier)")
+                    }
+
+                case .denied:
+                    HStack(spacing: 8) {
+                        LumenStatusPill(
+                            text: model.t("已拒绝", "Denied"),
+                            color: SettingsTheme.red
+                        )
+                        Button(model.t("系统设置…", "System Settings…")) {
+                            _ = LaunchDispatcher.openSettings(BrowserTabService.automationPrivacyURL)
+                        }
+                        .buttonStyle(LumenSecondaryButtonStyle())
+                        .controlSize(.small)
+                        .accessibilityIdentifier("settings.browser-tabs.open-privacy.\(entry.browser.bundleIdentifier)")
+                    }
+
+                case .unavailable:
+                    Text(model.t("启动浏览器后可授权", "Launch browser to authorize"))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(SettingsTheme.textTertiary)
+                }
+            } else {
+                Text(model.t("启动浏览器后可授权", "Launch browser to authorize"))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(SettingsTheme.textTertiary)
+            }
+        }
+        .padding(.vertical, 2)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("settings.browser-tabs.row.\(entry.browser.bundleIdentifier)")
+    }
+}
+
+@MainActor
 private struct SearchSourcesSettingsCard: View {
     @ObservedObject var model: Launcher
     @ObservedObject var bookmarkLibrary: BookmarkLibrary
@@ -2819,27 +3064,6 @@ private struct SearchSourcesSettingsCard: View {
                         ))
                         .labelsHidden()
                         .accessibilityIdentifier("settings.bookmarks.enabled")
-                    }
-
-                    LumenSettingsHairline()
-
-                    HStack(alignment: .center, spacing: 12) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(model.tr("settings.browser_tabs_blend_label"))
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(SettingsTheme.textPrimary)
-                            Text(model.tr("settings.browser_tabs_blend_desc"))
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(SettingsTheme.textSecondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        Spacer(minLength: 8)
-                        Toggle(model.tr("settings.browser_tabs_blend_label"), isOn: Binding(
-                            get: { model.browserTabsBlendEnabled },
-                            set: { model.setBrowserTabsBlendEnabled($0) }
-                        ))
-                        .labelsHidden()
-                        .accessibilityIdentifier("settings.browser-tabs-blend.enabled")
                     }
 
                     LumenSettingsHairline()

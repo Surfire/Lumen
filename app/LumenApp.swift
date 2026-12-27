@@ -711,13 +711,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             }
         }.store(in: &cancellables)
         model.browserTabService.$cachedTabs
-            .combineLatest(model.browserTabService.$permissionDenied, model.browserTabService.$isRefreshing)
+            .combineLatest(
+                model.browserTabService.$permissionDenied,
+                model.browserTabService.$isRefreshing,
+                model.browserTabService.$browsersRequiringConsent
+            )
             .dropFirst()
-            .sink { [weak self] _, _, _ in
+            .sink { [weak self] _, _, _, _ in
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.commands.isBrowserTabCommand else { return }
                     self.commands.updateBrowserTabs(from: self.model.browserTabService)
                     self.updateSearchPresentation()
+                }
+            }.store(in: &cancellables)
+        model.browserTabService.$authorizingBrowsers
+            .map { !$0.isEmpty }
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] authorizing in
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, !authorizing, self.searchPresented else { return }
+                    self.panel.makeKeyAndOrderFront(nil)
+                    self.focusSearch()
                 }
             }.store(in: &cancellables)
         clipboard.$items.dropFirst().sink { [weak self] _ in
@@ -1346,10 +1361,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
 
     private func dismissSearchIfFocusLeft() {
         guard searchPresented else { return }
+        if model.browserTabService.isAuthorizing { return }
         let generation = searchPresentationGeneration
         // AppKit can report resignation or closure before the next key window is set.
         DispatchQueue.main.async { [weak self] in
             guard let self, self.searchPresented, self.searchPresentationGeneration == generation,
+                  !self.model.browserTabService.isAuthorizing,
                   !self.panel.isKeyWindow, self.localPreview?.isKeyWindow != true else { return }
             self.dismissSearch()
         }
@@ -3849,7 +3866,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
 
     private func showSearchSettings() {
         switch panelState.mode {
-        case .clipboard, .window, .browserTabs: presentSettings(page: .general)
+        case .browserTabs:
+            settingsSession.pendingAnchorID = "settings-sec-browser-tabs"
+            presentSettings(page: .general)
+        case .clipboard, .window:
+            presentSettings(page: .general)
         case .imageSetup: presentSettings(page: .index)
         case .translation: presentSettings(page: .translation)
         case .commandCard: presentSettings(page: isQuestion ? .translation : nil)

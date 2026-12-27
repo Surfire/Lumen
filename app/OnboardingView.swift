@@ -158,8 +158,7 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
             registerKeyHandler: { [weak self] handler in
                 self?.quickTourKeyHandler = handler
             },
-            onTryCommand: { [weak self] prefix in
-                self?.quickTourWindow?.close()
+            onTryCommand: { prefix in
                 onTryCommand?(prefix)
             },
             onClose: { [weak self] in

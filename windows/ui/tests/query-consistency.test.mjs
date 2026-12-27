@@ -2038,7 +2038,7 @@ test("show_quick_tour opens spacious 3-card animated showcase with ArrowLeft/Arr
   document.dispatchEvent({ type: "keydown", key: "ArrowLeft", code: "ArrowLeft", bubbles: true });
   assert.ok(app.dom.onboardingStepBadge.textContent.includes("2/3"));
 
-  // Click `win 21` Try button on Card 2 -> closes tour and prefills #search-input without complete_onboarding.
+  // Click `win 21` Try button on Card 2 -> hides tour, prefills #search-input, and keeps one-click return bar without complete_onboarding.
   postedMessages.length = 0;
   const chips = app.dom.onboardingBody.querySelectorAll("button");
   const win21Chip = chips.find((b) => b.dataset && b.dataset.tourPrefill === "win 21");
@@ -2048,6 +2048,8 @@ test("show_quick_tour opens spacious 3-card animated showcase with ArrowLeft/Arr
   assert.equal(app.dom.onboardingCard.hidden, true);
   assert.equal(app.dom.onboardingCard.classList.contains("is-quick-tour"), false);
   assert.equal(app.state.quickTourOnly, false);
+  assert.equal(app.state.quickTourReturnStep, 1);
+  assert.equal(app.dom.quickTourReturnBar.hidden, false);
   assert.equal(app.dom.searchInput.value, "win 21");
   assert.equal(
     postedMessages.some((m) => m.type === "complete_onboarding"),
@@ -2057,14 +2059,89 @@ test("show_quick_tour opens spacious 3-card animated showcase with ArrowLeft/Arr
   assert.equal(postedMessages.at(-1).type, "query_changed");
   assert.equal(postedMessages.at(-1).query, "win 21");
 
-  // Reopen and press Escape (or Close button) -> closes cleanly, restores window via dismiss_card, and sends zero complete_onboarding IPC.
-  postedMessages.length = 0;
-  sendHost({ type: "show_quick_tour" });
+  // Clicking the return button brings the user straight back to Card 2 (2/3) without re-opening Settings.
+  app.dom.quickTourReturnBtn.click();
   assert.equal(app.dom.onboardingCard.hidden, false);
+  assert.equal(app.dom.onboardingCard.classList.contains("is-quick-tour"), true);
+  assert.equal(app.state.quickTourOnly, true);
+  assert.ok(app.dom.onboardingStepBadge.textContent.includes("2/3"));
+  assert.equal(app.dom.quickTourReturnBar.hidden, true);
+
+  // Press Escape -> closes cleanly, restores window via dismiss_card, and sends zero complete_onboarding IPC.
+  postedMessages.length = 0;
   document.dispatchEvent({ type: "keydown", key: "Escape", code: "Escape", bubbles: true });
   assert.equal(app.dom.onboardingCard.hidden, true);
   assert.equal(app.dom.onboardingCard.classList.contains("is-quick-tour"), false);
   assert.deepEqual(postedMessages, [{ type: "dismiss_card" }]);
+});
+
+test("explicit tab query auto-opens browser tab preview split pane and dispatches direct jump & actions", () => {
+  const { app, postedMessages, sendHost } = bootApp();
+
+  const tabRows = [
+    {
+      id: "tab:edge:1:1",
+      title: "Surfire/Lumen Repository",
+      subtitle: "Microsoft Edge · github.com",
+      path: "https://github.com/Surfire/Lumen",
+      kind: "browser_tab",
+      category_badge: "当前标签页",
+      symbol: "browser_tab",
+      has_preview: false,
+      highlight_ranges: [],
+    },
+    {
+      id: "tab:edge:1:2",
+      title: "Bilibili Home",
+      subtitle: "Microsoft Edge · bilibili.com",
+      path: "https://www.bilibili.com/",
+      kind: "browser_tab",
+      category_badge: "标签页",
+      symbol: "browser_tab",
+      has_preview: false,
+      highlight_ranges: [],
+    },
+  ];
+  sendHost({
+    type: "results_update",
+    query: "tab ",
+    scope_stack: [],
+    results: tabRows,
+    selected_index: 0,
+    panel_mode: "search",
+    query_gen: 1,
+    results_gen: 31,
+    force_query_sync: false,
+  });
+
+  assert.equal(app.dom.browserTabDetailPane.hidden, false);
+  assert.equal(app.dom.resultsPane.classList.contains("is-tab-split"), true);
+  assert.equal(app.dom.browserTabDetailTitle.textContent, "Surfire/Lumen Repository");
+  assert.equal(app.dom.browserTabDetailDomain.textContent, "github.com");
+  assert.equal(app.dom.browserTabDetailUrl.textContent, "https://github.com/Surfire/Lumen");
+  assert.equal(app.dom.browserTabDetailActive.hidden, false);
+
+  // Clicking the primary preview CTA jumps straight to the selected browser tab.
+  postedMessages.length = 0;
+  app.dom.browserTabActivateBtn.click();
+  assert.deepEqual(postedMessages.at(-1), {
+    type: "activate",
+    index: 0,
+    alternate: false,
+    expected_id: "tab:edge:1:1",
+    results_gen: 31,
+  });
+
+  // Secondary buttons copy Markdown link and close tab via existing host context actions.
+  postedMessages.length = 0;
+  app.dom.browserTabCopyMdBtn.click();
+  assert.equal(postedMessages.at(-1).type, "run_context_action");
+  assert.equal(postedMessages.at(-1).action_id, "tab_copy_markdown");
+
+  postedMessages.length = 0;
+  app.dom.browserTabCloseBtn.click();
+  assert.equal(postedMessages.at(-1).type, "run_context_action");
+  assert.equal(postedMessages.at(-1).action_id, "tab_close");
 });
 
 test("multi-select file drag includes paths while single unselected file drag and img search row drag emit start_file_drag", () => {

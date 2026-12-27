@@ -109,6 +109,22 @@
     scriptStderr: document.getElementById("script-stderr"),
     scriptEmptyNote: document.getElementById("script-empty-note"),
     clipboardDetailPane: document.getElementById("clipboard-detail-pane"),
+    quickTourReturnBar: document.getElementById("quick-tour-return-bar"),
+    quickTourReturnLabel: document.getElementById("quick-tour-return-label"),
+    quickTourReturnBtn: document.getElementById("quick-tour-return-btn"),
+    quickTourReturnDismissBtn: document.getElementById("quick-tour-return-dismiss-btn"),
+    browserTabDetailPane: document.getElementById("browser-tab-detail-pane"),
+    browserTabDetailBrowser: document.getElementById("browser-tab-detail-browser"),
+    browserTabDetailActive: document.getElementById("browser-tab-detail-active"),
+    browserTabDetailMeta: document.getElementById("browser-tab-detail-meta"),
+    browserTabDetailTitle: document.getElementById("browser-tab-detail-title"),
+    browserTabDetailUrlCard: document.getElementById("browser-tab-detail-url-card"),
+    browserTabDetailDomain: document.getElementById("browser-tab-detail-domain"),
+    browserTabDetailUrl: document.getElementById("browser-tab-detail-url"),
+    browserTabActivateBtn: document.getElementById("browser-tab-activate-btn"),
+    browserTabCopyUrlBtn: document.getElementById("browser-tab-copy-url-btn"),
+    browserTabCopyMdBtn: document.getElementById("browser-tab-copy-md-btn"),
+    browserTabCloseBtn: document.getElementById("browser-tab-close-btn"),
     clipboardDetailSource: document.getElementById("clipboard-detail-source"),
     clipboardDetailPinned: document.getElementById("clipboard-detail-pinned"),
     clipboardDetailExpiring: document.getElementById("clipboard-detail-expiring"),
@@ -240,6 +256,7 @@
     selectedRowId: null,
     showOnboarding: false,
     quickTourOnly: false,
+    quickTourReturnStep: null,
     onboardingStep: 0,
     onboardingDocs: true,
     onboardingDesktop: true,
@@ -786,6 +803,39 @@
       !isScriptArgPromptOpen() &&
       !isInlinePreviewOpen() &&
       Boolean(findSelectedClipboardItem())
+    );
+  }
+
+  function findSelectedBrowserTabRow() {
+    if (!Array.isArray(state.results) || state.results.length === 0) return null;
+    const row = state.results[state.selectedIndex];
+    if (!row || row.kind !== "browser_tab") return null;
+    if (row.id === "tab:empty" || row.id === "tab:loading") return null;
+    return row;
+  }
+
+  function isExplicitBrowserTabQuery() {
+    const trimmed = String(state.query || "").trim().toLowerCase();
+    return (
+      trimmed === "tab" ||
+      trimmed.startsWith("tab ") ||
+      trimmed === "tabs" ||
+      trimmed.startsWith("tabs ") ||
+      trimmed === "标签页" ||
+      trimmed.startsWith("标签页 ")
+    );
+  }
+
+  function isBrowserTabSplitOpen() {
+    return (
+      !isAiStreamOpen() &&
+      !isScriptOutputOpen() &&
+      !isScriptArgPromptOpen() &&
+      !isOnboardingVisible() &&
+      !isInlinePreviewOpen() &&
+      !isClipboardSplitOpen() &&
+      isExplicitBrowserTabQuery() &&
+      Boolean(findSelectedBrowserTabRow())
     );
   }
 
@@ -2305,12 +2355,51 @@
     });
   }
 
+  function renderQuickTourReturnBar() {
+    if (!dom.quickTourReturnBar) return;
+    const show =
+      typeof state.quickTourReturnStep === "number" &&
+      !isOnboardingVisible();
+    dom.quickTourReturnBar.hidden = !show;
+    if (!show) return;
+    const stepNum = state.quickTourReturnStep + 1;
+    if (dom.quickTourReturnLabel) {
+      dom.quickTourReturnLabel.textContent = t(
+        `正在体验 30 秒速览（第 ${stepNum}/3 页）`,
+        `Trying command from 30s Quick Tour (${stepNum}/3)`
+      );
+    }
+    if (dom.quickTourReturnBtn) {
+      dom.quickTourReturnBtn.textContent = t("← 返回 30 秒速览", "← Back to Quick Tour");
+    }
+  }
+
+  function returnToQuickTour() {
+    if (typeof state.quickTourReturnStep !== "number") return;
+    const targetStep = Math.max(0, Math.min(2, state.quickTourReturnStep));
+    state.quickTourReturnStep = null;
+    state.quickTourOnly = true;
+    state.showOnboarding = true;
+    state.onboardingStep = targetStep;
+    if (dom.searchInput) {
+      dom.searchInput.value = "";
+    }
+    state.query = "";
+    renderQuickTourReturnBar();
+    renderOnboardingCard();
+    renderResults();
+    renderBrowserTabDetailPane();
+  }
+
   function prefillFromTour(prefixText) {
     const wasQuickTourOnly = Boolean(state.quickTourOnly);
+    const savedStep = Math.max(0, Math.min(2, Number(state.onboardingStep || 0)));
     state.showOnboarding = false;
     state.quickTourOnly = false;
     state.onboardingStep = 0;
+    state.quickTourReturnStep = wasQuickTourOnly ? savedStep : null;
     renderOnboardingCard();
+    renderQuickTourReturnBar();
     if (!wasQuickTourOnly) {
       postToHost({
         type: "complete_onboarding",
@@ -3452,6 +3541,7 @@
         updateSelectedRowHighlight();
         renderHeaderControls();
         renderClipboardDetailPane();
+        renderBrowserTabDetailPane();
         postToHost({ type: "move_selection", delta });
       }
     });
@@ -3681,6 +3771,7 @@
   function updateSelectedRowHighlight() {
     scrollSelectedRowIntoView();
     syncMountedRowSelectionClasses();
+    renderBrowserTabDetailPane();
   }
 
   function serializeHighlightRanges(ranges) {
@@ -3743,14 +3834,16 @@
         return;
       }
       lastResultsModeSig = "cardActive";
-      dom.resultsPane.classList.remove("is-empty", "is-split", "is-clipboard-split");
+      dom.resultsPane.classList.remove("is-empty", "is-split", "is-clipboard-split", "is-tab-split");
       if (dom.launcherShell) dom.launcherShell.classList.remove("is-empty");
       return;
     }
     const splitOpen = isInlinePreviewOpen();
     const clipSplitOpen = isClipboardSplitOpen();
+    const tabSplitOpen = isBrowserTabSplitOpen();
     dom.resultsPane.classList.toggle("is-split", splitOpen);
     dom.resultsPane.classList.toggle("is-clipboard-split", clipSplitOpen);
+    dom.resultsPane.classList.toggle("is-tab-split", tabSplitOpen);
 
     const localQuickSwitch = isLocalQuickSwitchMode();
     if (localQuickSwitch) {
@@ -5223,6 +5316,82 @@
     });
   }
 
+  function renderBrowserTabDetailPane() {
+    if (!dom.browserTabDetailPane) return;
+    const open = isBrowserTabSplitOpen();
+    const row = open ? findSelectedBrowserTabRow() : null;
+    dom.browserTabDetailPane.hidden = !row;
+    if (dom.resultsPane) {
+      dom.resultsPane.classList.toggle("is-tab-split", Boolean(row));
+    }
+    if (!row) return;
+    const subtitleParts = String(row.subtitle || "")
+      .split("·")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const browserName = subtitleParts[0] || t("浏览器", "Browser");
+    const isActiveTab =
+      String(row.category_badge || "").includes("当前") ||
+      String(row.category_badge || "").toLowerCase().includes("active");
+    if (dom.browserTabDetailBrowser) {
+      dom.browserTabDetailBrowser.textContent = browserName;
+    }
+    if (dom.browserTabDetailActive) {
+      dom.browserTabDetailActive.hidden = !isActiveTab;
+      dom.browserTabDetailActive.textContent = t("当前活跃", "Active Tab");
+    }
+    if (dom.browserTabDetailMeta) {
+      dom.browserTabDetailMeta.textContent = subtitleParts.slice(1).join(" · ");
+    }
+    if (dom.browserTabDetailTitle) {
+      dom.browserTabDetailTitle.textContent = row.title || "";
+    }
+    const urlText = String(row.path || "").trim();
+    if (dom.browserTabDetailUrlCard) {
+      dom.browserTabDetailUrlCard.hidden = false;
+    }
+    if (dom.browserTabDetailDomain) {
+      let hostLabel = browserName;
+      if (urlText) {
+        try {
+          hostLabel = new URL(urlText).hostname.replace(/^www\./i, "") || urlText;
+        } catch (_) {
+          hostLabel = urlText;
+        }
+      }
+      dom.browserTabDetailDomain.textContent = hostLabel;
+    }
+    if (dom.browserTabDetailUrl) {
+      dom.browserTabDetailUrl.textContent =
+        urlText ||
+        t(
+          "选中后按 Enter 或点击下方按钮直接切换到该浏览器标签页。",
+          "Press Enter or click below to switch straight to this browser tab."
+        );
+    }
+    if (dom.browserTabActivateBtn) {
+      dom.browserTabActivateBtn.textContent = t("跳转到此标签页 (Enter)", "Switch to This Tab (Enter)");
+    }
+    if (dom.browserTabCopyUrlBtn) {
+      dom.browserTabCopyUrlBtn.textContent = t("复制链接", "Copy URL");
+    }
+    if (dom.browserTabCloseBtn) {
+      dom.browserTabCloseBtn.textContent = t("关闭标签页", "Close");
+    }
+  }
+
+  function runSelectedBrowserTabContextAction(actionId) {
+    const row = findSelectedBrowserTabRow();
+    if (!row) return;
+    postToHost({
+      type: "run_context_action",
+      action_id: actionId,
+      index: state.selectedIndex,
+      expected_id: row.id != null ? String(row.id) : null,
+      results_gen: state.resultsGen,
+    });
+  }
+
   function currentContextTargetPath() {
     const selected = state.results[state.selectedIndex];
     if (selected && selected.path) return selected.path;
@@ -6019,6 +6188,8 @@
     renderIfDirty("onboardingCard", computeOnboardingCardSig, renderOnboardingCard);
     renderResults();
     renderIfDirty("clipboardDetailPane", computeClipboardDetailPaneSig, renderClipboardDetailPane);
+    renderBrowserTabDetailPane();
+    renderQuickTourReturnBar();
     renderIfDirty("aiStreamCard", computeAiStreamCardSig, renderAiStreamCard);
     renderIfDirty("scriptArgPromptCard", computeScriptArgPromptCardSig, renderScriptArgPromptCard);
     renderIfDirty("scriptOutputCard", computeScriptOutputCardSig, renderScriptOutputCard);
@@ -6042,6 +6213,8 @@
     renderOnboardingCard();
     renderResults();
     renderClipboardDetailPane();
+    renderBrowserTabDetailPane();
+    renderQuickTourReturnBar();
     renderAiStreamCard();
     renderScriptArgPromptCard();
     renderScriptOutputCard();
@@ -6766,6 +6939,44 @@
     postToHost({ type: "strip_captured_context" });
     dom.searchInput.focus();
   });
+
+  if (dom.quickTourReturnBtn) {
+    dom.quickTourReturnBtn.addEventListener("click", () => {
+      returnToQuickTour();
+    });
+  }
+
+  if (dom.quickTourReturnDismissBtn) {
+    dom.quickTourReturnDismissBtn.addEventListener("click", () => {
+      state.quickTourReturnStep = null;
+      renderQuickTourReturnBar();
+      if (dom.searchInput) dom.searchInput.focus();
+    });
+  }
+
+  if (dom.browserTabActivateBtn) {
+    dom.browserTabActivateBtn.addEventListener("click", () => {
+      postActivateRow(state.selectedIndex, false);
+    });
+  }
+
+  if (dom.browserTabCopyUrlBtn) {
+    dom.browserTabCopyUrlBtn.addEventListener("click", () => {
+      runSelectedBrowserTabContextAction("tab_copy_url");
+    });
+  }
+
+  if (dom.browserTabCopyMdBtn) {
+    dom.browserTabCopyMdBtn.addEventListener("click", () => {
+      runSelectedBrowserTabContextAction("tab_copy_markdown");
+    });
+  }
+
+  if (dom.browserTabCloseBtn) {
+    dom.browserTabCloseBtn.addEventListener("click", () => {
+      runSelectedBrowserTabContextAction("tab_close");
+    });
+  }
 
   if (dom.multiSelectAskBtn) {
     dom.multiSelectAskBtn.addEventListener("click", () => {
@@ -8082,6 +8293,10 @@
       toggleClipboardSelectedId,
       renderClipboardDetailPane,
       renderClipboardMultiBar,
+      renderBrowserTabDetailPane,
+      renderQuickTourReturnBar,
+      returnToQuickTour,
+      prefillFromTour,
       handleEscape,
       emitQueryChanged,
       handleHostMessage,

@@ -119,6 +119,17 @@
     <!-- Context Quick Action Pills (Ctrl+1..4 when query empty & context captured) -->
     <div id="context-quick-actions" class="context-quick-actions" role="toolbar" aria-label="快捷动作" data-aria-zh="快捷动作" data-aria-en="Quick Actions" hidden></div>
 
+    <!-- Quick Tour Return Bar (shown after clicking Try in 30s Quick Tour) -->
+    <div id="quick-tour-return-bar" class="quick-tour-return-bar" hidden>
+      <div class="quick-tour-return-lead">
+        <span id="quick-tour-return-label" class="quick-tour-return-label"></span>
+      </div>
+      <div class="quick-tour-return-actions">
+        <button id="quick-tour-return-btn" class="panel-btn panel-btn--primary" type="button"></button>
+        <button id="quick-tour-return-dismiss-btn" class="panel-btn" type="button" aria-label="关闭提示">×</button>
+      </div>
+    </div>
+
     <!-- Multi-File Selection Bar (Shift+Arrow / Checkbox -> Ctrl+Shift+A) -->
     <div id="multi-select-bar" class="multi-select-bar" hidden>
       <div class="multi-select-lead">
@@ -342,6 +353,32 @@
           <button id="clipboard-pin-btn" class="panel-btn" type="button">置顶</button>
           <button id="clipboard-delete-btn" class="panel-btn panel-btn--danger" type="button">删除</button>
           <button id="clipboard-clear-unpinned-btn" class="panel-btn" type="button">清空未置顶</button>
+        </div>
+      </aside>
+
+      <!-- Browser Tab Default Split Preview Pane (#167) -->
+      <aside id="browser-tab-detail-pane" class="browser-tab-detail-pane" aria-label="标签页预览" data-aria-zh="标签页预览" data-aria-en="Browser Tab Preview" hidden>
+        <div class="clipboard-detail-header">
+          <div class="clipboard-detail-meta">
+            <span id="browser-tab-detail-browser" class="clipboard-detail-source"></span>
+            <span id="browser-tab-detail-active" class="panel-mode-badge" hidden>当前活跃</span>
+          </div>
+          <span id="browser-tab-detail-meta" class="clipboard-detail-time"></span>
+        </div>
+        <div class="browser-tab-detail-body">
+          <div id="browser-tab-detail-title" class="browser-tab-detail-title"></div>
+          <div id="browser-tab-detail-url-card" class="browser-tab-detail-url-card">
+            <div id="browser-tab-detail-domain" class="browser-tab-detail-domain"></div>
+            <div id="browser-tab-detail-url" class="browser-tab-detail-url"></div>
+          </div>
+        </div>
+        <div class="browser-tab-detail-actions">
+          <button id="browser-tab-activate-btn" class="panel-btn panel-btn--primary browser-tab-activate-btn" type="button"></button>
+          <div class="browser-tab-secondary-actions">
+            <button id="browser-tab-copy-url-btn" class="panel-btn" type="button"></button>
+            <button id="browser-tab-copy-md-btn" class="panel-btn" type="button">Markdown</button>
+            <button id="browser-tab-close-btn" class="panel-btn panel-btn--danger" type="button"></button>
+          </div>
         </div>
       </aside>
 

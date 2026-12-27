@@ -623,7 +623,7 @@ final class FileDragEventTracker {
             removeActiveTrackingMonitor()
 
             guard event.clickCount == 1,
-                  !event.modifierFlags.contains(.control),
+                  event.modifierFlags.intersection([.control, .command, .shift]).isEmpty,
                   let window = explicitWindow ?? event.window else {
                 return false
             }

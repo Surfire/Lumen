@@ -740,6 +740,7 @@ final class BrowserTabService: ObservableObject {
         switch browser.scriptFamily {
         case .safari:
             return """
+            set fieldSep to character id 9
             set outLines to {}
             with timeout of 2 seconds
                 tell application id "\(bundleID)"
@@ -772,7 +773,7 @@ final class BrowserTabService: ObservableObject {
                                     end try
                                     set actFlag to "0"
                                     if tIdx is activeIdx then set actFlag to "1"
-                                    set end of outLines to (wIdx as text) & tab & (tIdx as text) & tab & actFlag & tab & tURL & tab & my cleanSingleLine(tTitle)
+                                    set end of outLines to (wIdx as text) & fieldSep & (tIdx as text) & fieldSep & actFlag & fieldSep & tURL & fieldSep & my cleanSingleLine(tTitle)
                                 end repeat
                             end if
                         end try
@@ -794,6 +795,7 @@ final class BrowserTabService: ObservableObject {
             """
         case .arc:
             return """
+            set fieldSep to character id 9
             set outLines to {}
             with timeout of 2 seconds
                 tell application id "\(bundleID)"
@@ -828,7 +830,7 @@ final class BrowserTabService: ObservableObject {
                                     end try
                                     set actFlag to "0"
                                     if ((item tIdx of tabIDs) as text) is activeID then set actFlag to "1"
-                                    set end of outLines to (wIdx as text) & tab & (tIdx as text) & tab & actFlag & tab & tURL & tab & my cleanSingleLine(tTitle)
+                                    set end of outLines to (wIdx as text) & fieldSep & (tIdx as text) & fieldSep & actFlag & fieldSep & tURL & fieldSep & my cleanSingleLine(tTitle)
                                 end repeat
                             end if
                         end try
@@ -850,6 +852,7 @@ final class BrowserTabService: ObservableObject {
             """
         case .chromium:
             return """
+            set fieldSep to character id 9
             set outLines to {}
             with timeout of 2 seconds
                 tell application id "\(bundleID)"
@@ -883,7 +886,7 @@ final class BrowserTabService: ObservableObject {
                                     end try
                                     set actFlag to "0"
                                     if tIdx is activeIdx then set actFlag to "1"
-                                    set end of outLines to (wIdx as text) & tab & (tIdx as text) & tab & actFlag & tab & tURL & tab & my cleanSingleLine(tTitle)
+                                    set end of outLines to (wIdx as text) & fieldSep & (tIdx as text) & fieldSep & actFlag & fieldSep & tURL & fieldSep & my cleanSingleLine(tTitle)
                                 end repeat
                             end if
                         end try
@@ -918,7 +921,9 @@ final class BrowserTabService: ObservableObject {
             with timeout of 2 seconds
                 tell application id "\(bundleID)"
                     set current tab of window \(windowIndex) to tab \(tabIndex) of window \(windowIndex)
-                    set index of window \(windowIndex) to 1
+                    try
+                        set index of window \(windowIndex) to 1
+                    end try
                     activate
                 end tell
             end timeout
@@ -936,8 +941,13 @@ final class BrowserTabService: ObservableObject {
             return """
             with timeout of 2 seconds
                 tell application id "\(bundleID)"
+                    try
+                        set minimized of window \(windowIndex) to false
+                    end try
                     set active tab index of window \(windowIndex) to \(tabIndex)
-                    set index of window \(windowIndex) to 1
+                    try
+                        set index of window \(windowIndex) to 1
+                    end try
                     activate
                 end tell
             end timeout

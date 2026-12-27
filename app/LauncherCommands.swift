@@ -123,6 +123,8 @@ struct PanelState: Equatable {
 
 enum PanelGeometry {
     static let defaultWidth: CGFloat = 680
+    static let browserTabsSplitWidth: CGFloat = 820
+    static let browserTabsSplitHeight: CGFloat = 336
     static let previewWidth: CGFloat = 960
     static let headerHeight: CGFloat = 56
     static let footerHeight: CGFloat = 28
@@ -151,8 +153,13 @@ enum PanelGeometry {
         hasExpandedCommandCard: Bool = false
     ) -> CGSize {
         let width: CGFloat
-        if state.overlay.isInlinePreview { width = previewWidth }
-        else { width = defaultWidth }
+        if state.overlay.isInlinePreview {
+            width = previewWidth
+        } else if state.mode == .browserTabs, case .none = state.overlay, !rows.isEmpty {
+            width = browserTabsSplitWidth
+        } else {
+            width = defaultWidth
+        }
 
         let showsContextQuickActions = hasContextQuickActions
             ?? (hasContextBanner && state.mode == .search && state.overlay == .none)
@@ -193,7 +200,7 @@ enum PanelGeometry {
             } else if rows.isEmpty {
                 bodyHeight = emptyResultsHeight
             } else {
-                bodyHeight = CGFloat(min(rows.count, maximumVisibleRows)) * standardRowHeight
+                bodyHeight = browserTabsSplitHeight
             }
         case .search:
             if case .contextMenu(let count) = state.overlay {

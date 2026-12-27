@@ -471,6 +471,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 self?.model.toggleFileSelection(path)
                 self?.updatePresentation()
             },
+            selectFileRowWithModifiers: { [weak self] hit, flags in
+                self?.selectFileRow(hit, modifiers: flags)
+            },
+            onBrowserTabAction: { [weak self] action, tab in
+                self?.performBrowserTabAction(action, on: tab)
+            },
             askAIWithSelectedFiles: { [weak self] in _ = self?.askAIWithSelectedFiles() },
             clearSelectedFiles: { [weak self] in
                 self?.model.clearFileSelection()
@@ -1858,10 +1864,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             if doubleClick { open(result) }
             return
         }
+        if case .file(let hit) = result {
+            model.setFileSelectionAnchor(hit.path)
+        }
         panel.browsing = true
         model.selectRowByUser(result.id)
         updateSearchPresentation()
         if doubleClick { open(result) }
+    }
+
+    func selectFileRow(_ hit: SearchHit, modifiers: NSEvent.ModifierFlags) {
+        guard panelState.mode == .search else { return }
+        panel.browsing = true
+        if modifiers.contains(.command) {
+            model.toggleFileSelection(hit.path, updateAnchor: true)
+        } else if modifiers.contains(.shift) {
+            model.selectFileRange(to: hit.path)
+        } else {
+            model.setFileSelectionAnchor(hit.path)
+        }
+        model.selectRowByUser(LauncherResult.file(hit).id)
+        updateSearchPresentation()
+    }
+
+    private func performBrowserTabAction(_ action: BrowserTabQuickAction, on tab: BrowserTabItem) {
+        switch action {
+        case .activate:
+            activateBrowserTab(tab)
+        case .copyURL:
+            guard !tab.url.isEmpty else { return }
+            copyTextAndDismiss(tab.url)
+        case .copyMarkdown:
+            guard !tab.url.isEmpty else { return }
+            let md = BrowserTabService.formatMarkdownLink(title: tab.title, url: tab.url)
+            copyTextAndDismiss(md)
+        case .close:
+            closeBrowserTab(tab)
+        }
     }
 
     private static let listPageStep = 8
@@ -2659,7 +2698,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         guard searchPresented, panelState.mode == .search, panelState.overlay == .none else { return false }
         guard case .file(let hit) = model.selectedResult else { return false }
         panel.browsing = true
-        model.toggleFileSelection(hit.path)
+        if model.selectionAnchorPath == nil {
+            model.setFileSelectionAnchor(hit.path)
+        }
+        model.toggleFileSelection(hit.path, updateAnchor: false)
         model.moveSelection(delta)
         updatePresentation()
         return true
@@ -4233,8 +4275,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     func presentQuickTour() {
         onboardingController.showQuickTour(model: model) { [weak self] prefix in
             guard let self else { return }
-            self.showSearch()
-            self.setSearchFieldAndRoute(prefix)
+            DispatchQueue.main.async {
+                self.showSearch()
+                self.setSearchFieldAndRoute(prefix)
+                self.panel.makeKeyAndOrderFront(nil)
+                self.focusSearch()
+            }
         }
     }
 

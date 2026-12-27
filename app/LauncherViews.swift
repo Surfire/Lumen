@@ -45,6 +45,8 @@ struct SearchWindow: View {
     var openAgentWindow: () -> Void = {}
     var runContextQuickAction: (ContextQuickAction) -> Void = { _ in }
     var toggleFileSelection: (String) -> Void = { _ in }
+    var selectFileRowWithModifiers: ((SearchHit, NSEvent.ModifierFlags) -> Void)? = nil
+    var onBrowserTabAction: ((BrowserTabQuickAction, BrowserTabItem) -> Void)? = nil
     var askAIWithSelectedFiles: () -> Void = {}
     var clearSelectedFiles: () -> Void = {}
     var onExtractClipboardOCR: ((ClipboardItem) async -> ClipboardImageOCR.Outcome)? = nil
@@ -286,6 +288,13 @@ struct SearchWindow: View {
                     onWebContainerReady: { [weak inlinePreview] container in
                         inlinePreview?.activeWebContainer = container
                     }
+                )
+            } else if case .browserTab(let tab) = model.selectedResult {
+                BrowserTabPreviewPane(
+                    model: model,
+                    service: model.browserTabService,
+                    tab: tab,
+                    onAction: { action in onBrowserTabAction?(action, tab) }
                 )
             } else {
                 Spacer(minLength: 0)
@@ -741,18 +750,75 @@ struct SearchWindow: View {
             model: model,
             commands: commands,
             service: model.browserTabService,
-            showSettings: showSettings
+            showSettings: showSettings,
+            onBrowserTabAction: { action, tab in
+                onBrowserTabAction?(action, tab)
+            }
         ) { tab, highlight, isSelected in
-            utilityRow(
-                .browserTab(tab),
-                title: tab.displayTitle,
-                detail: tab.domain.isEmpty ? tab.browser : "\(tab.domain) · \(tab.browser)",
-                symbol: tab.active ? "globe.badge.chevron.backward" : "globe",
-                highlight: highlight,
-                selected: isSelected,
-                badge: (tab.browser, "macwindow.on.rectangle", tab.active)
-            )
+            browserTabRow(tab, highlight: highlight, selected: isSelected)
         }
+    }
+
+    private func browserTabRow(_ tab: BrowserTabItem, highlight: LauncherHighlight, selected: Bool) -> some View {
+        let matchedBrowser = SupportedMacBrowser.fromDisplayName(tab.browser)
+        return HStack(spacing: 10) {
+            ZStack(alignment: .bottomTrailing) {
+                if let matchedBrowser {
+                    Image(nsImage: model.browserTabService.appIcon(for: matchedBrowser))
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 24, height: 24)
+                } else {
+                    Image(systemName: "globe")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                        .frame(width: 24, height: 24)
+                }
+                if tab.active {
+                    Circle()
+                        .fill(Color.green)
+                        .frame(width: 7, height: 7)
+                        .overlay(Circle().stroke(Color(nsColor: .windowBackgroundColor), lineWidth: 1.2))
+                        .offset(x: 1, y: 1)
+                }
+            }
+            .frame(width: 26, height: 26)
+            .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(highlight.text(tab.displayTitle, size: 13, colorScheme: colorScheme, mode: .name, selected: selected))
+                    .font(.system(size: 13, weight: .medium))
+                    .lineLimit(1)
+                Text(highlight.text(
+                    tab.domain.isEmpty ? tab.browser : "\(tab.domain) · \(tab.browser)",
+                    size: 11,
+                    colorScheme: colorScheme,
+                    selected: selected
+                ))
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if tab.active {
+                Text(model.t("当前", "Active"))
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Color.green)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.green.opacity(0.12), in: Capsule())
+                    .fixedSize()
+            }
+        }
+        .padding(.horizontal, 8)
+        .frame(height: 44)
+        .modifier(ResultRowChrome(selected: selected))
+        .overlay { ActionRowClickView { selectRow(.browserTab(tab), $0 == 2) }.accessibilityHidden(true) }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityAction { open(.browserTab(tab)) }
     }
 
     private var contextRows: some View {
@@ -1064,7 +1130,12 @@ struct SearchWindow: View {
         return HStack(spacing: 10) {
             if isMultiSelected || !model.selectedFilePaths.isEmpty {
                 Button {
-                    toggleFileSelection(hit.path)
+                    let flags = (NSApp.currentEvent?.modifierFlags ?? NSEvent.modifierFlags)
+                    if flags.contains(.shift), let selectFileRowWithModifiers {
+                        selectFileRowWithModifiers(hit, [.shift])
+                    } else {
+                        toggleFileSelection(hit.path)
+                    }
                 } label: {
                     Image(systemName: isMultiSelected ? "checkmark.circle.fill" : "circle")
                         .font(.system(size: 14))
@@ -1108,8 +1179,21 @@ struct SearchWindow: View {
         .padding(.horizontal, 8)
         .frame(height: Self.rowHeight(hit))
         .modifier(ResultRowChrome(selected: selected))
-        .onTapGesture { selectRow(.file(hit), false) }
-        .simultaneousGesture(TapGesture(count: 2).onEnded { selectRow(.file(hit), true) })
+        .onTapGesture {
+            let flags = (NSApp.currentEvent?.modifierFlags ?? NSEvent.modifierFlags)
+                .intersection([.command, .shift])
+            if !flags.isEmpty, let selectFileRowWithModifiers {
+                selectFileRowWithModifiers(hit, flags)
+            } else {
+                selectRow(.file(hit), false)
+            }
+        }
+        .simultaneousGesture(TapGesture(count: 2).onEnded {
+            let flags = (NSApp.currentEvent?.modifierFlags ?? NSEvent.modifierFlags)
+                .intersection([.command, .shift])
+            guard flags.isEmpty else { return }
+            selectRow(.file(hit), true)
+        })
         .accessibilityElement(children: .contain)
         .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityAction(named: Text(fileActionTitle(.open))) { fileAction(.open, hit) }
@@ -1143,7 +1227,7 @@ struct SearchWindow: View {
             Divider()
             Button(isMultiSelected
                    ? model.t("取消勾选（多选）", "Deselect File")
-                   : model.t("勾选用于 AI 问答 · ⇧↓", "Select for AI · ⇧↓")) {
+                   : model.t("勾选多选 · ⌘点击 / ⇧↓", "Select · ⌘Click / ⇧↓")) {
                 toggleFileSelection(hit.path)
             }
             Button(model.t("复制名称 · ⇧⌘C", "Copy Name · ⇧⌘C")) { fileAction(.copyName, hit) }
@@ -1973,6 +2057,10 @@ struct MultiSelectActionBar: View {
             Text(t("已选择 \(count) 个文件", "\(count) \(count == 1 ? "file" : "files") selected"))
                 .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(LumenTheme.textPrimary)
+            Text(t("⌘/⇧+点击 · ⇧↑↓ · 可拖拽", "⌘/⇧+Click · ⇧↑↓ · Drag out"))
+                .font(.system(size: 10.5))
+                .foregroundStyle(LumenTheme.textSecondary)
+                .lineLimit(1)
             Spacer(minLength: 8)
             Button(action: onAskAI) {
                 HStack(spacing: 4) {
@@ -2014,7 +2102,14 @@ struct MultiSelectActionBar: View {
     private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en, chinese: chinese) }
 }
 
-// MARK: - Reactive Browser Tabs Results & TCC Consent Prompt (#167)
+// MARK: - Reactive Browser Tabs Split View, Default Preview & TCC Consent Prompt (#167)
+
+enum BrowserTabQuickAction {
+    case activate
+    case copyURL
+    case copyMarkdown
+    case close
+}
 
 @MainActor
 private struct BrowserTabsResultsListView<RowContent: View>: View {
@@ -2022,6 +2117,7 @@ private struct BrowserTabsResultsListView<RowContent: View>: View {
     @ObservedObject var commands: LauncherCommands
     @ObservedObject var service: BrowserTabService
     let showSettings: () -> Void
+    let onBrowserTabAction: (BrowserTabQuickAction, BrowserTabItem) -> Void
     @ViewBuilder let rowContent: (BrowserTabItem, LauncherHighlight, Bool) -> RowContent
 
     private var filterQuery: String {
@@ -2042,56 +2138,74 @@ private struct BrowserTabsResultsListView<RowContent: View>: View {
             emptyOrAuthorizationView
         } else {
             let showScrollIndicators = commands.browserTabRows.count > SearchWindow.maximumVisibleRows
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(Array(commands.browserTabRows.enumerated()), id: \.element.id) { index, tab in
-                            rowContent(tab, highlight, selection == index)
-                                .id(tab.id)
-                        }
-
-                        if !service.browsersRequiringConsent.isEmpty {
-                            HStack(spacing: 8) {
-                                Image(systemName: "lock.shield")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(LumenTheme.amber)
-                                    .accessibilityHidden(true)
-                                Text(model.t(
-                                    "未授权运行中浏览器：\(consentBrowserNames)",
-                                    "Running browser needs access: \(consentBrowserNames)"
-                                ))
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(LumenTheme.textSecondary)
-                                .lineLimit(1)
-                                Spacer(minLength: 6)
-                                Button(model.t("一键授权…", "Grant Access…")) {
-                                    Task {
-                                        await service.requestAuthorizationForPendingBrowsers()
-                                    }
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .tint(LumenTheme.amber)
-                                .controlSize(.mini)
-                                .disabled(service.isAuthorizing)
-                                .accessibilityIdentifier("browser-tabs-inline-grant-access")
-
-                                Button(model.t("设置…", "Settings…"), action: showSettings)
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.mini)
+            HStack(spacing: 0) {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(spacing: 0) {
+                            ForEach(Array(commands.browserTabRows.enumerated()), id: \.element.id) { index, tab in
+                                rowContent(tab, highlight, selection == index)
+                                    .id(tab.id)
                             }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
+
+                            if !service.browsersRequiringConsent.isEmpty {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "lock.shield")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(LumenTheme.amber)
+                                        .accessibilityHidden(true)
+                                    Text(model.t(
+                                        "未授权：\(consentBrowserNames)",
+                                        "Needs access: \(consentBrowserNames)"
+                                    ))
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(LumenTheme.textSecondary)
+                                    .lineLimit(1)
+                                    Spacer(minLength: 4)
+                                    Button(model.t("一键授权…", "Grant…")) {
+                                        Task {
+                                            await service.requestAuthorizationForPendingBrowsers()
+                                        }
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(LumenTheme.amber)
+                                    .controlSize(.mini)
+                                    .disabled(service.isAuthorizing)
+                                    .accessibilityIdentifier("browser-tabs-inline-grant-access")
+
+                                    Button(model.t("设置…", "Settings…"), action: showSettings)
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                    }
+                    .scrollIndicators(showScrollIndicators ? .automatic : .hidden)
+                    .onChange(of: selection) { _, index in
+                        if commands.browserTabRows.indices.contains(index) {
+                            proxy.scrollTo(commands.browserTabRows[index].id)
                         }
                     }
-                    .padding(.horizontal, 10)
                 }
-                .scrollIndicators(showScrollIndicators ? .automatic : .hidden)
-                .onChange(of: selection) { _, index in
-                    if commands.browserTabRows.indices.contains(index) {
-                        proxy.scrollTo(commands.browserTabRows[index].id)
-                    }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                Divider()
+
+                if let activeTab = commands.selectedBrowserTab ?? commands.browserTabRows.first {
+                    BrowserTabPreviewPane(
+                        model: model,
+                        service: service,
+                        tab: activeTab,
+                        onAction: { action in onBrowserTabAction(action, activeTab) }
+                    )
+                    .frame(width: 360)
+                    .frame(maxHeight: .infinity)
                 }
             }
+            .accessibilityIdentifier("browser-tabs-split-view")
         }
     }
 
@@ -2183,5 +2297,160 @@ private struct BrowserTabsResultsListView<RowContent: View>: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+    }
+}
+
+@MainActor
+private struct BrowserTabPreviewPane: View {
+    @ObservedObject var model: Launcher
+    @ObservedObject var service: BrowserTabService
+    let tab: BrowserTabItem
+    let onAction: (BrowserTabQuickAction) -> Void
+
+    private var matchedBrowser: SupportedMacBrowser? {
+        SupportedMacBrowser.fromDisplayName(tab.browser)
+    }
+
+    private var isSecureURL: Bool {
+        tab.url.lowercased().hasPrefix("https://")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                if let matchedBrowser {
+                    Image(nsImage: service.appIcon(for: matchedBrowser))
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 28, height: 28)
+                } else {
+                    Image(systemName: "globe")
+                        .font(.system(size: 18, weight: .medium))
+                        .foregroundStyle(Color.accentColor)
+                        .frame(width: 28, height: 28)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(tab.browser)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(LumenTheme.textPrimary)
+                        if tab.active {
+                            Text(model.t("当前活跃", "Active Tab"))
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(Color.green)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(Color.green.opacity(0.14), in: Capsule())
+                        }
+                    }
+                    Text(model.t(
+                        "窗口 \(tab.window_index) · 标签页 \(tab.tab_index)",
+                        "Window \(tab.window_index) · Tab \(tab.tab_index)"
+                    ))
+                    .font(.system(size: 11))
+                    .foregroundStyle(LumenTheme.textSecondary)
+                }
+                Spacer(minLength: 4)
+            }
+
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(verbatim: tab.displayTitle)
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .foregroundStyle(LumenTheme.textPrimary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if !tab.url.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 5) {
+                                Image(systemName: isSecureURL ? "lock.fill" : "globe")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(isSecureURL ? Color.green : LumenTheme.textSecondary)
+                                Text(verbatim: tab.domain.isEmpty ? tab.browser : tab.domain)
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(LumenTheme.textPrimary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            Text(verbatim: tab.url)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(LumenTheme.textSecondary)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(Color.primary.opacity(0.045))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+                                )
+                        )
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: .infinity)
+
+            Divider()
+
+            VStack(spacing: 7) {
+                Button {
+                    onAction(.activate)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.up.right.square")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text(model.t("跳转到此标签页", "Switch to This Tab"))
+                            .font(.system(size: 12.5, weight: .semibold))
+                        Spacer(minLength: 4)
+                        Text("↵")
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .opacity(0.85)
+                    }
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .frame(maxWidth: .infinity)
+                    .background(LumenTheme.primaryCtaFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("browser-tab-preview-activate")
+
+                HStack(spacing: 6) {
+                    if !tab.url.isEmpty {
+                        Button(model.t("复制链接", "Copy URL")) {
+                            onAction(.copyURL)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .accessibilityIdentifier("browser-tab-preview-copy-url")
+
+                        Button("Markdown") {
+                            onAction(.copyMarkdown)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .accessibilityIdentifier("browser-tab-preview-copy-md")
+                    }
+                    Spacer(minLength: 4)
+                    Button(model.t("关闭标签页", "Close")) {
+                        onAction(.close)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .accessibilityIdentifier("browser-tab-preview-close")
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .accessibilityIdentifier("browser-tab-preview-pane")
     }
 }

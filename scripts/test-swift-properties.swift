@@ -7462,9 +7462,12 @@ private func testIssue167BrowserTabSearchBlendAndZeroPopupGuard() async throws {
         let closeSrc = BrowserTabService.closeScript(for: browser, windowIndex: 2, tabIndex: 4)
         let probeSrc = BrowserTabService.authorizationProbeScript(for: browser)
         try propCheck(listSrc.contains(expectedBundleID) && listSrc.contains("with timeout of 2 seconds") &&
+                      listSrc.contains("set fieldSep to character id 9") &&
+                      listSrc.contains("& fieldSep &") &&
+                      !listSrc.contains("& tab &") &&
                       actSrc.contains(expectedBundleID) && closeSrc.contains(expectedBundleID) &&
                       probeSrc.contains("tell application id \"\(expectedBundleID)\" to count of windows"),
-                      "AppleScript generation failed for \(browser)")
+                      "AppleScript generation failed or regressed tab delimiter for \(browser)")
         switch expectedFamily {
         case .safari:
             try propCheck(listSrc.contains("index of current tab of w") &&
@@ -7644,6 +7647,37 @@ private func testIssue167BrowserTabSearchBlendAndZeroPopupGuard() async throws {
     try propCheck(defaults.bool(forKey: BrowserTabService.blendEnabledDefaultsKey) == false &&
                   !model.visibleResults.contains(where: { if case .browserTab = $0 { return true }; return false }),
                   "Disabling browserTabsBlendEnabled must persist false and remove blended tabs from main search")
+
+    // Default-ON split preview geometry for `tab` mode when open tabs are present.
+    let splitTabSize = PanelGeometry.size(
+        for: PanelState(mode: .browserTabs, overlay: .none),
+        rows: [.browserTab(sampleTabs[0])],
+        showsResults: true
+    )
+    try propCheck(splitTabSize.width == PanelGeometry.browserTabsSplitWidth &&
+                  splitTabSize.height == PanelGeometry.headerHeight + PanelGeometry.footerHeight + PanelGeometry.browserTabsSplitHeight,
+                  "browserTabs split preview geometry mismatch: \(splitTabSize)")
+
+    // Cmd/Shift mouse multi-select model contract: toggle + bidirectional range selection + anchor preservation + 32-file cap.
+    let multiPaths: [String] = (0..<40).map { "/tmp/lumen-multi-\($0).txt" }
+    model.setFileSelectionAnchor(multiPaths[1])
+    model.selectFileRange(to: multiPaths[3], in: multiPaths)
+    try propCheck(model.selectedFilePaths == [multiPaths[1], multiPaths[2], multiPaths[3]],
+                  "Shift range multi-select forward failed: \(model.selectedFilePaths)")
+    try propCheck(model.selectionAnchorPath == multiPaths[1],
+                  "Shift range multi-select should preserve anchor")
+    model.selectFileRange(to: multiPaths[0], in: multiPaths)
+    try propCheck(model.selectedFilePaths.contains(multiPaths[0]) && model.selectedFilePaths.count == 4,
+                  "Shift range multi-select backward failed: \(model.selectedFilePaths)")
+    model.toggleFileSelection(multiPaths[2], updateAnchor: true)
+    try propCheck(!model.isFileSelected(multiPaths[2]) && model.selectionAnchorPath == multiPaths[2],
+                  "Cmd toggle deselect failed")
+    model.selectFileRange(to: multiPaths[39], in: multiPaths)
+    try propCheck(model.selectedFilePaths.count == Launcher.maxSelectedFiles,
+                  "Multi-select must cap at \(Launcher.maxSelectedFiles) files, got \(model.selectedFilePaths.count)")
+    model.clearFileSelection()
+    try propCheck(model.selectedFilePaths.isEmpty && model.selectionAnchorPath == nil,
+                  "clearFileSelection should reset paths and anchor")
 }
 
 @MainActor

@@ -164,6 +164,7 @@ final class Launcher: ObservableObject {
     @Published private(set) var openFinderFolders: [OpenFinderFolder] = []
     @Published private(set) var activeContext: CapturedContext? = nil
     @Published private(set) var selectedFilePaths: [String] = []
+    private(set) var selectionAnchorPath: String?
     private var imageProjector: URL?
     private var imageProjectorIsCustom = false
     @Published private(set) var isImageSearch = false
@@ -515,23 +516,64 @@ final class Launcher: ObservableObject {
         set(\.activeContext, to: context)
     }
 
+    static let maxSelectedFiles = 32
+
     func isFileSelected(_ path: String) -> Bool {
         selectedFilePaths.contains(path)
     }
 
-    func toggleFileSelection(_ path: String) {
+    func setFileSelectionAnchor(_ path: String?) {
+        selectionAnchorPath = path
+    }
+
+    func toggleFileSelection(_ path: String, updateAnchor: Bool = true) {
         guard !closed, !path.isEmpty else { return }
         if let idx = selectedFilePaths.firstIndex(of: path) {
             selectedFilePaths.remove(at: idx)
-        } else {
+        } else if selectedFilePaths.count < Self.maxSelectedFiles {
             selectedFilePaths.append(path)
         }
+        if updateAnchor {
+            selectionAnchorPath = path
+        }
+    }
+
+    /// Selects a contiguous range of visible file rows between the current anchor (or focused file) and `targetPath`.
+    func selectFileRange(to targetPath: String, in candidatePaths: [String]? = nil) {
+        guard !closed, !targetPath.isEmpty else { return }
+        let filePaths: [String] = candidatePaths ?? visibleResults.compactMap { row in
+            if case .file(let hit) = row { return hit.path }
+            return nil
+        }
+        guard let targetIdx = filePaths.firstIndex(of: targetPath) else {
+            toggleFileSelection(targetPath, updateAnchor: true)
+            return
+        }
+        let anchorPath: String
+        if let existingAnchor = selectionAnchorPath, filePaths.contains(existingAnchor) {
+            anchorPath = existingAnchor
+        } else if case .file(let current) = selectedResult, filePaths.contains(current.path) {
+            anchorPath = current.path
+        } else {
+            anchorPath = targetPath
+        }
+        let anchorIdx = filePaths.firstIndex(of: anchorPath) ?? targetIdx
+        let lower = min(anchorIdx, targetIdx)
+        let upper = max(anchorIdx, targetIdx)
+        for path in filePaths[lower...upper] {
+            guard selectedFilePaths.count < Self.maxSelectedFiles else { break }
+            if !selectedFilePaths.contains(path) {
+                selectedFilePaths.append(path)
+            }
+        }
+        selectionAnchorPath = anchorPath
     }
 
     func clearFileSelection() {
         if !selectedFilePaths.isEmpty {
             selectedFilePaths = []
         }
+        selectionAnchorPath = nil
     }
 
     private func computeVisibleResults() -> [LauncherResult] {

@@ -437,7 +437,8 @@ kbd {
   max-width: 430px;
 }
 
-.results-pane.is-clipboard-split {
+.results-pane.is-clipboard-split,
+.results-pane.is-tab-split {
   flex: 0 0 48%;
   max-width: 360px;
 }
@@ -3385,6 +3386,118 @@ button.onboarding-dot {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+/* Quick Tour Return Bar */
+.quick-tour-return-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 14px;
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+  border-bottom: 1px solid color-mix(in srgb, var(--accent) 24%, var(--border));
+  font-size: 12px;
+}
+
+.quick-tour-return-bar[hidden] {
+  display: none;
+}
+
+.quick-tour-return-lead {
+  min-width: 0;
+  color: var(--text);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.quick-tour-return-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+/* Browser Tab Split Preview Pane (#167) */
+.browser-tab-detail-pane {
+  flex: 1 1 52%;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  border-left: 1px solid var(--border);
+}
+
+.browser-tab-detail-pane[hidden] {
+  display: none;
+}
+
+.browser-tab-detail-body {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.browser-tab-detail-title {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.45;
+  color: var(--text);
+  user-select: text;
+  word-break: break-word;
+}
+
+.browser-tab-detail-url-card {
+  padding: 10px;
+  border-radius: 8px;
+  background: var(--surface-elevated);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.browser-tab-detail-domain {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text);
+  word-break: break-all;
+}
+
+.browser-tab-detail-url {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--muted);
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  user-select: text;
+  word-break: break-all;
+}
+
+.browser-tab-detail-actions {
+  flex: 0 0 auto;
+  padding: 10px 14px 12px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.browser-tab-activate-btn {
+  width: 100%;
+  justify-content: center;
+}
+
+.browser-tab-secondary-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 
 /* Clipboard History Split Detail Pane */

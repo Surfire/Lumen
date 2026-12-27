@@ -90,6 +90,7 @@ impl HostCore {
                 self.cancel_ai_prompt();
                 self.ai_card_open = false;
                 self.script_card_open = false;
+                self.quick_tour_open = false;
                 let mut effects = Vec::new();
                 if was_ai {
                     effects.push(HostEffect::SendToUi(HostToUi::AiStreamUpdate(
@@ -1874,6 +1875,9 @@ impl HostCore {
         self.reset_image_search_pagination();
         self.ai_card_open = false;
         self.script_card_open = false;
+        if !self.query.trim().is_empty() || !self.scope_stack.is_empty() {
+            self.quick_tour_open = false;
+        }
         let mut effects = Vec::new();
         if matches!(self.overlay, OverlayState::ContextMenu { .. }) {
             self.overlay = OverlayState::None;

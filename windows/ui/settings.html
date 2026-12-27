@@ -396,6 +396,25 @@
               </div>
               <div class="well">
                 <div class="row-between">
+                  <div class="status-inline">
+                    <span class="status-dot" aria-hidden="true"></span>
+                    <span id="browser-tabs-native-title" class="row-label" data-i18n-zh="已打开浏览器标签页检索（tab）" data-i18n-en="Open Browser Tab Search (tab)">已打开浏览器标签页检索（tab）</span>
+                  </div>
+                  <span id="browser-tabs-native-badge" class="badge badge-ok" data-i18n-zh="原生 Win32 UIA · 免扩展 · 免授权弹窗" data-i18n-en="Native Win32 UIA · Zero-Extension · No Permission Popup">原生 Win32 UIA · 免扩展 · 免授权弹窗</span>
+                </div>
+                <div id="browser-tabs-native-desc" class="row-sub" data-i18n-zh="通过 Windows 原生 UI Automation 按需读取已打开标签页，无需安装浏览器扩展、无需额外系统授权弹窗，也绝不需要开启 --remote-debugging-port；自动跳过无痕 / InPrivate 隐私窗口。输入 tab 关键词即可秒切、复制链接或关闭标签页。" data-i18n-en="Reads open tabs on demand via native Win32 UI Automation — zero browser extensions, no extra permission popup needed on Windows, and zero --remote-debugging-port required. Automatically skips Incognito / InPrivate windows; type tab github to switch, copy URL, or close tabs.">通过 Windows 原生 UI Automation 按需读取已打开标签页，无需安装浏览器扩展、无需额外系统授权弹窗，也绝不需要开启 --remote-debugging-port；自动跳过无痕 / InPrivate 隐私窗口。输入 tab 关键词即可秒切、复制链接或关闭标签页。</div>
+                <div id="browser-tabs-supported-row" class="btn-row">
+                  <kbd>tab</kbd>
+                  <span class="badge">Chrome</span>
+                  <span class="badge">Edge</span>
+                  <span class="badge">Brave</span>
+                  <span class="badge">Vivaldi</span>
+                  <span class="badge">Arc</span>
+                  <span class="badge">Firefox</span>
+                  <span id="browser-tabs-privacy-pill" class="badge badge-accent" data-i18n-zh="零调试端口 · 自动过滤无痕窗" data-i18n-en="Zero Debug Port · Skips Incognito">零调试端口 · 自动过滤无痕窗</span>
+                </div>
+                <div class="hairline"></div>
+                <div class="row-between">
                   <div>
                     <label for="browser-tabs-blend-toggle" class="row-label" data-i18n-key="settings.browser_tabs_blend_label" data-i18n-zh="主搜索中低权重混排匹配的浏览器标签页" data-i18n-en="Show matching browser tabs in main search">主搜索中低权重混排匹配的浏览器标签页</label>
                     <div class="row-sub" data-i18n-key="settings.browser_tabs_blend_desc" data-i18n-zh="高置信度命中时在主搜索展示最多 2 条已打开标签页（后台异步按需读取，不淹没本地文件，不读取无痕窗口）。" data-i18n-en="Blend up to 2 high-confidence open tabs into main search without drowning out local files (on-demand async, never reads incognito).">高置信度命中时在主搜索展示最多 2 条已打开标签页（后台异步按需读取，不淹没本地文件，不读取无痕窗口）。</div>

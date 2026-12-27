@@ -2334,6 +2334,359 @@
     renderResults();
   }
 
+  function mkTourEl(tag, className, text) {
+    const el = document.createElement(tag);
+    if (className) el.className = className;
+    if (text !== undefined && text !== null) el.textContent = String(text);
+    return el;
+  }
+
+  function mkTourSvg(viewBox, className, pathSpecs) {
+    const ns = "http://www.w3.org/2000/svg";
+    const createSvgNode = (tag) =>
+      typeof document.createElementNS === "function"
+        ? document.createElementNS(ns, tag)
+        : document.createElement(tag);
+    const svg = createSvgNode("svg");
+    svg.setAttribute("viewBox", viewBox);
+    svg.setAttribute("aria-hidden", "true");
+    if (className) svg.setAttribute("class", className);
+    for (const spec of pathSpecs) {
+      const node = createSvgNode(spec.tag || "path");
+      for (const [k, v] of Object.entries(spec)) {
+        if (k !== "tag") node.setAttribute(k, String(v));
+      }
+      svg.appendChild(node);
+    }
+    return svg;
+  }
+
+  function buildQuickTourVisualStage(step, globalKey, previewKey) {
+    const stage = mkTourEl("div", `tour-visual-stage tour-stage--card${step + 1}`);
+    stage.setAttribute("aria-hidden", "true");
+
+    if (step === 0) {
+      // Column 1: Mini Launcher Search + Multi-Select
+      const launcherCol = mkTourEl("div", "tour-panel tour-panel--launcher");
+      const searchBar = mkTourEl("div", "tour-mini-searchbar");
+      searchBar.appendChild(
+        mkTourSvg("0 0 16 16", "tour-mini-icon", [
+          { tag: "circle", cx: "7", cy: "7", r: "4.4", fill: "none", stroke: "currentColor", "stroke-width": "1.5" },
+          { d: "M10.4 10.4L13.8 13.8", fill: "none", stroke: "currentColor", "stroke-width": "1.5", "stroke-linecap": "round" },
+        ])
+      );
+      const queryWrap = mkTourEl("div", "tour-typewriter-wrap");
+      queryWrap.appendChild(
+        mkTourEl("span", "tour-typewriter-text", t("Q4 报告 pdf", "Q4 report pdf"))
+      );
+      queryWrap.appendChild(mkTourEl("span", "tour-typewriter-caret", ""));
+      searchBar.appendChild(queryWrap);
+      searchBar.appendChild(mkTourEl("span", "tour-pill tour-pill--ok", "0.8 ms"));
+      launcherCol.appendChild(searchBar);
+
+      const rowsWrap = mkTourEl("div", "tour-mini-rows");
+      const rowSpecs = [
+        {
+          checked: true,
+          active: true,
+          ext: "PDF",
+          extCls: "is-pdf",
+          name: t("Q4_营收分析报告.pdf", "Q4_Revenue_Report.pdf"),
+          badge: previewKey,
+        },
+        {
+          checked: true,
+          active: false,
+          ext: "XLS",
+          extCls: "is-xls",
+          name: t("Q4_指标明细表.xlsx", "Q4_Metrics_Sheet.xlsx"),
+          badge: t("已选", "Sel"),
+        },
+        {
+          checked: false,
+          active: false,
+          ext: "DOC",
+          extCls: "is-doc",
+          name: t("Q4_战略纪要.docx", "Q4_Strategy_Doc.docx"),
+          badge: globalKey,
+        },
+      ];
+      for (const r of rowSpecs) {
+        const row = mkTourEl(
+          "div",
+          "tour-mini-row" + (r.active ? " is-active" : "") + (r.checked ? " is-checked" : "")
+        );
+        row.appendChild(mkTourEl("span", "tour-mini-check", r.checked ? "✓" : ""));
+        row.appendChild(mkTourEl("span", `tour-ext-tag ${r.extCls}`, r.ext));
+        row.appendChild(mkTourEl("span", "tour-mini-filename", r.name));
+        row.appendChild(mkTourEl("kbd", "tour-mini-kbd", r.badge));
+        rowsWrap.appendChild(row);
+      }
+      launcherCol.appendChild(rowsWrap);
+      stage.appendChild(launcherCol);
+
+      // Column 2: Inline PDF Highlight Preview (Ctrl+Y)
+      const previewCol = mkTourEl("div", "tour-panel tour-panel--preview");
+      const pvHead = mkTourEl("div", "tour-panel-head");
+      pvHead.appendChild(mkTourEl("kbd", "tour-mini-kbd is-accent", previewKey));
+      pvHead.appendChild(mkTourEl("span", "tour-panel-title", t("内嵌预览 · P.12", "Preview · P.12")));
+      pvHead.appendChild(mkTourEl("span", "tour-pill tour-pill--amber", t("3 处命中", "3 hits")));
+      previewCol.appendChild(pvHead);
+
+      const sheet = mkTourEl("div", "tour-doc-sheet");
+      sheet.appendChild(mkTourEl("div", "tour-doc-line is-heading", ""));
+      sheet.appendChild(mkTourEl("div", "tour-doc-line is-w85", ""));
+      const hiRow = mkTourEl("div", "tour-doc-highlight");
+      hiRow.appendChild(
+        mkTourEl("span", "tour-doc-highlight-text", t("Q4 营收同比增长 +38.4%", "Q4 Revenue YoY +38.4%"))
+      );
+      sheet.appendChild(hiRow);
+      sheet.appendChild(mkTourEl("div", "tour-doc-line is-w70", ""));
+      const chart = mkTourEl("div", "tour-doc-chart");
+      chart.appendChild(mkTourEl("span", "tour-chart-bar is-b1", ""));
+      chart.appendChild(mkTourEl("span", "tour-chart-bar is-b2", ""));
+      chart.appendChild(mkTourEl("span", "tour-chart-bar is-b3", ""));
+      chart.appendChild(mkTourEl("span", "tour-chart-bar is-b4", ""));
+      sheet.appendChild(chart);
+      previewCol.appendChild(sheet);
+      stage.appendChild(previewCol);
+
+      // Column 3: Multi-File Drag-Out Drop Target (+2)
+      const dropCol = mkTourEl("div", "tour-panel tour-panel--drop");
+      const dropHead = mkTourEl("div", "tour-panel-head");
+      dropHead.appendChild(mkTourEl("span", "tour-panel-title", t("多选直拖发送", "Multi-File Drag")));
+      dropHead.appendChild(mkTourEl("span", "tour-pill tour-pill--amber", "+2"));
+      dropCol.appendChild(dropHead);
+
+      const dropZone = mkTourEl("div", "tour-dropzone-target");
+      const floater = mkTourEl("div", "tour-drag-floater");
+      floater.appendChild(mkTourEl("span", "tour-ext-tag is-pdf", "PDF"));
+      floater.appendChild(
+        mkTourEl("span", "tour-floater-name", t("Q4_营收报告 等", "Q4_Report +1"))
+      );
+      floater.appendChild(mkTourEl("span", "tour-drag-count", "+2"));
+      dropZone.appendChild(floater);
+      dropZone.appendChild(
+        mkTourEl("div", "tour-dropzone-label", t("拖入微信 / 飞书 / 网页上传", "Drop into Chat or Browser"))
+      );
+      dropZone.appendChild(
+        mkTourEl("div", "tour-dropzone-done", t("✓ 已直拖发送 2 份文件", "✓ Dropped 2 local files"))
+      );
+      dropCol.appendChild(dropZone);
+      stage.appendChild(dropCol);
+      return stage;
+    }
+
+    if (step === 1) {
+      // Panel 1: win 21 / win swap smart tiling
+      const winCol = mkTourEl("div", "tour-panel tour-panel--tiling");
+      const winHead = mkTourEl("div", "tour-panel-head");
+      winHead.appendChild(mkTourEl("kbd", "tour-mini-kbd is-accent", "win 21"));
+      winHead.appendChild(mkTourEl("kbd", "tour-mini-kbd", "win swap"));
+      winHead.appendChild(mkTourEl("span", "tour-panel-title", t("比例分屏", "2:1 Split")));
+      winCol.appendChild(winHead);
+
+      const monitor = mkTourEl("div", "tour-monitor-stage");
+      const tileA = mkTourEl("div", "tour-win-tile tour-win-tile--a");
+      tileA.appendChild(mkTourEl("div", "tour-win-bar", "VS Code · 67%"));
+      tileA.appendChild(mkTourEl("div", "tour-doc-line is-w85", ""));
+      tileA.appendChild(mkTourEl("div", "tour-doc-line is-w70", ""));
+      tileA.appendChild(mkTourEl("div", "tour-doc-line is-w90", ""));
+      const swapDivider = mkTourEl("div", "tour-win-swap-col");
+      swapDivider.appendChild(mkTourEl("span", "tour-win-swap-badge", "⇄"));
+      const tileB = mkTourEl("div", "tour-win-tile tour-win-tile--b");
+      tileB.appendChild(mkTourEl("div", "tour-win-bar", t("文档 · 33%", "Docs · 33%")));
+      tileB.appendChild(mkTourEl("div", "tour-doc-line is-w85", ""));
+      tileB.appendChild(mkTourEl("div", "tour-doc-line is-w60", ""));
+      monitor.appendChild(tileA);
+      monitor.appendChild(swapDivider);
+      monitor.appendChild(tileB);
+      winCol.appendChild(monitor);
+      stage.appendChild(winCol);
+
+      // Panel 2: tab github zero-extension browser tabs
+      const tabCol = mkTourEl("div", "tour-panel tour-panel--tabs");
+      const tabHead = mkTourEl("div", "tour-panel-head");
+      tabHead.appendChild(mkTourEl("kbd", "tour-mini-kbd is-accent", "tab github"));
+      tabHead.appendChild(mkTourEl("span", "tour-pill tour-pill--ok", t("免扩展", "0-Ext")));
+      tabCol.appendChild(tabHead);
+
+      const tabList = mkTourEl("div", "tour-tab-list");
+      const tabItems = [
+        { browser: "Edge", title: "PR #169 · Quick Tour", active: true },
+        { browser: "Chrome", title: "Win32 UIA Reference", active: false },
+        { browser: "Firefox", title: "v0.16 Release Notes", active: false },
+      ];
+      for (const item of tabItems) {
+        const row = mkTourEl("div", "tour-tab-row" + (item.active ? " is-active" : ""));
+        row.appendChild(mkTourEl("span", "tour-browser-tag", item.browser));
+        row.appendChild(mkTourEl("span", "tour-tab-title", item.title));
+        if (item.active) {
+          row.appendChild(mkTourEl("span", "tour-tab-enter", "↵"));
+        }
+        tabList.appendChild(row);
+      }
+      tabCol.appendChild(tabList);
+      tabCol.appendChild(
+        mkTourEl(
+          "div",
+          "tour-panel-foot",
+          t("原生 Win32 UIA · 自动跳过无痕窗", "Native Win32 UIA · Skips Incognito")
+        )
+      );
+      stage.appendChild(tabCol);
+
+      // Panel 3: cb screenshot offline OCR + 90s expiry shield
+      const cbCol = mkTourEl("div", "tour-panel tour-panel--ocr");
+      const cbHead = mkTourEl("div", "tour-panel-head");
+      cbHead.appendChild(mkTourEl("kbd", "tour-mini-kbd is-accent", "cb"));
+      cbHead.appendChild(mkTourEl("span", "tour-panel-title", t("截图离线 OCR", "Offline Image OCR")));
+      cbCol.appendChild(cbHead);
+
+      const ocrBox = mkTourEl("div", "tour-ocr-box");
+      ocrBox.appendChild(mkTourEl("div", "tour-ocr-caption", t("截图 · 登录验证码", "Screenshot · Login OTP")));
+      ocrBox.appendChild(mkTourEl("div", "tour-ocr-code", "839 201"));
+      ocrBox.appendChild(mkTourEl("div", "tour-ocr-beam", ""));
+      cbCol.appendChild(ocrBox);
+
+      const cbFoot = mkTourEl("div", "tour-ocr-badges");
+      cbFoot.appendChild(mkTourEl("span", "tour-pill tour-pill--amber", t("✓ 提取复制", "✓ OCR Copied")));
+      cbFoot.appendChild(mkTourEl("span", "tour-pill tour-pill--ok", t("🛡 90s 自动过期", "🛡 90s Expiry")));
+      cbCol.appendChild(cbFoot);
+      stage.appendChild(cbCol);
+      return stage;
+    }
+
+    // Step 2 (Card 3): img 鹿 2x3 offline photo grid + Tab/qa cited AI + ? 5-category palette
+    const imgCol = mkTourEl("div", "tour-panel tour-panel--photos");
+    const imgHead = mkTourEl("div", "tour-panel-head");
+    imgHead.appendChild(mkTourEl("kbd", "tour-mini-kbd is-accent", t("img 鹿", "img deer")));
+    imgHead.appendChild(mkTourEl("span", "tour-pill tour-pill--ok", t("离线 · 15ms", "Offline · 15ms")));
+    imgCol.appendChild(imgHead);
+
+    const photoGrid = mkTourEl("div", "tour-photo-grid");
+    const tiles = [
+      { cls: "is-hit is-scene-deer", score: "98%", deer: true },
+      { cls: "is-scene-forest", score: "93%", deer: false },
+      { cls: "is-scene-ridge", score: "88%", deer: false },
+      { cls: "is-scene-meadow", score: "", deer: false },
+      { cls: "is-scene-lake", score: "", deer: false },
+      { cls: "is-scene-snow", score: "", deer: false },
+    ];
+    for (const tile of tiles) {
+      const cell = mkTourEl("div", `tour-photo-cell ${tile.cls}`);
+      if (tile.deer) {
+        cell.appendChild(
+          mkTourSvg("0 0 32 24", "tour-deer-svg", [
+            { tag: "circle", cx: "24", cy: "6", r: "2.4", fill: "currentColor", opacity: "0.45" },
+            {
+              d: "M9 19l2-5 5-2 3-4 2-3m-2 3l3-1m-5-2l-1-3m-2 10l-1 7m5-6l2 6",
+              fill: "none",
+              stroke: "currentColor",
+              "stroke-width": "1.7",
+              "stroke-linecap": "round",
+              "stroke-linejoin": "round",
+            },
+          ])
+        );
+      } else {
+        cell.appendChild(
+          mkTourSvg("0 0 32 24", "tour-scene-svg", [
+            { d: "M2 20L11 10l6 6 5-4 8 8H2Z", fill: "currentColor", opacity: "0.34" },
+          ])
+        );
+      }
+      if (tile.score) {
+        cell.appendChild(mkTourEl("span", "tour-photo-score", tile.score));
+      }
+      photoGrid.appendChild(cell);
+    }
+    imgCol.appendChild(photoGrid);
+    stage.appendChild(imgCol);
+
+    // Panel 2: Tab + qa cited folder AI Q&A
+    const qaCol = mkTourEl("div", "tour-panel tour-panel--qa");
+    const qaHead = mkTourEl("div", "tour-panel-head");
+    qaHead.appendChild(mkTourEl("span", "tour-scope-chip", "📁 Finance"));
+    qaHead.appendChild(mkTourEl("kbd", "tour-mini-kbd", "Tab"));
+    qaHead.appendChild(mkTourEl("kbd", "tour-mini-kbd is-accent", "qa"));
+    qaCol.appendChild(qaHead);
+
+    const qaCard = mkTourEl("div", "tour-qa-box");
+    qaCard.appendChild(
+      mkTourEl("div", "tour-qa-question", t("问：Q4 毛利率变化原因？", "Q: What drove Q4 margin?"))
+    );
+    const qaAns = mkTourEl("div", "tour-qa-answer");
+    qaAns.appendChild(
+      mkTourEl(
+        "span",
+        "tour-qa-text",
+        t("规模效应带动毛利率提升 +4.2% ", "Cloud scale lifted gross margin +4.2% ")
+      )
+    );
+    qaAns.appendChild(mkTourEl("span", "tour-cite-pill", "[1] P.12"));
+    qaAns.appendChild(mkTourEl("span", "tour-cite-pill is-secondary", "[2] P.19"));
+    qaCard.appendChild(qaAns);
+    qaCard.appendChild(
+      mkTourEl("div", "tour-qa-foot", t("点击引用直达本地 PDF 原文页", "Click citation to open cited page"))
+    );
+    qaCol.appendChild(qaCard);
+    stage.appendChild(qaCol);
+
+    // Panel 3: ? 5-category command palette
+    const palCol = mkTourEl("div", "tour-panel tour-panel--palette");
+    const palHead = mkTourEl("div", "tour-panel-head");
+    palHead.appendChild(mkTourEl("kbd", "tour-mini-kbd is-accent", "?"));
+    palHead.appendChild(mkTourEl("span", "tour-panel-title", t("5 大分类速查", "5 Categories")));
+    palCol.appendChild(palHead);
+
+    const catList = mkTourEl("div", "tour-cat-list");
+    const cats = [
+      { name: t("搜索与筛选", "Search & Filter"), hint: "ext:pdf" },
+      { name: t("窗口比例分屏", "Window Tiling"), hint: "win 21" },
+      { name: t("浏览器标签页", "Browser Tabs"), hint: "tab" },
+      { name: t("剪贴板与短语", "Clipboard & OCR"), hint: "cb" },
+      { name: t("离线搜图与 AI", "Image & Cited AI"), hint: "img / qa" },
+    ];
+    cats.forEach((cat, idx) => {
+      const row = mkTourEl("div", `tour-cat-row is-cat-${idx + 1}`);
+      row.appendChild(mkTourEl("span", "tour-cat-dot", ""));
+      row.appendChild(mkTourEl("span", "tour-cat-name", cat.name));
+      row.appendChild(mkTourEl("kbd", "tour-cat-kbd", cat.hint));
+      catList.appendChild(row);
+    });
+    palCol.appendChild(catList);
+    stage.appendChild(palCol);
+    return stage;
+  }
+
+  function buildQuickTourTakeawaysNode(tiles) {
+    const grid = mkTourEl("div", "tour-takeaway-grid");
+    for (const item of tiles) {
+      const card = mkTourEl("div", "tour-takeaway-tile");
+      const top = mkTourEl("div", "tour-takeaway-top");
+      const keysWrap = mkTourEl("div", "tour-takeaway-keys");
+      for (const k of item.keys) {
+        keysWrap.appendChild(mkTourEl("kbd", "onboarding-tour-kbd", k));
+      }
+      top.appendChild(keysWrap);
+      if (item.prefill) {
+        const tryBtn = mkTourEl("button", "tour-try-btn", t("试一试 →", "Try →"));
+        tryBtn.type = "button";
+        tryBtn.dataset.tourPrefill = item.prefill;
+        tryBtn.addEventListener("click", () => {
+          prefillFromTour(item.prefill);
+        });
+        top.appendChild(tryBtn);
+      }
+      card.appendChild(top);
+      card.appendChild(mkTourEl("div", "tour-takeaway-title", item.title));
+      card.appendChild(mkTourEl("div", "tour-takeaway-desc", item.desc));
+      grid.appendChild(card);
+    }
+    return grid;
+  }
+
   function buildQuickTourChipsNode(items) {
     const wrap = document.createElement("div");
     wrap.className = "onboarding-tour-grid";
@@ -2369,6 +2722,7 @@
       state.onboardingStep = 0;
       renderOnboardingCard();
       renderResults();
+      postToHost({ type: "dismiss_card" });
       focusSearchInputIfEligible();
       return;
     }
@@ -2402,6 +2756,7 @@
       if (!dom.onboardingCard) return;
       const visible = isOnboardingVisible();
       dom.onboardingCard.hidden = !visible;
+      dom.onboardingCard.classList.toggle("is-quick-tour", Boolean(visible && state.quickTourOnly));
       if (!visible) return;
 
       const step = Math.max(0, Math.min(2, state.onboardingStep || 0));
@@ -2418,71 +2773,142 @@
       dom.onboardingStepBadge.textContent = state.quickTourOnly
         ? `${tourTitle} ${step + 1}/3`
         : t(`快速上手 ${step + 1}/3`, `Setup ${step + 1}/3`);
-      dom.onboardingSkipBtn.textContent = t("跳过", "Skip");
+      dom.onboardingSkipBtn.textContent = state.quickTourOnly
+        ? t("关闭 Esc", "Close Esc")
+        : t("跳过", "Skip");
       dom.onboardingBackBtn.hidden = step === 0;
-      dom.onboardingBackBtn.textContent = t("上一步", "Back");
+      dom.onboardingBackBtn.textContent = state.quickTourOnly
+        ? t("← 上一页", "← Back")
+        : t("上一步", "Back");
       dom.onboardingNextBtn.textContent =
         step < 2
-          ? t("下一步", "Next")
+          ? state.quickTourOnly
+            ? t("下一页 →", "Next →")
+            : t("下一步", "Next")
           : state.quickTourOnly
-            ? t("立即体验", "Done")
+            ? t("立即体验", "Start Using")
             : t("开始使用", "Get Started");
 
       dom.onboardingBody.textContent = "";
 
       if (state.quickTourOnly) {
+        const curLocale =
+          window.LumenI18n && typeof window.LumenI18n.getLocale === "function"
+            ? window.LumenI18n.getLocale()
+            : "";
+        const useRichBilingualTitle = !curLocale || curLocale === "zh-Hans" || curLocale === "en";
         if (step === 0) {
-          dom.onboardingTitle.textContent = tKeyWithFallback(
-            "onboarding.tour_card1_title",
-            "毫秒全盘检索与即时预览",
-            "Find & Preview Anything in Milliseconds"
-          );
+          dom.onboardingTitle.textContent = useRichBilingualTitle
+            ? t(
+                "毫秒全盘检索 · 即时预览 · 多选直拖",
+                "Millisecond Search · Instant Preview · Multi-File Drag"
+              )
+            : tKeyWithFallback(
+                "onboarding.tour_card1_title",
+                "毫秒全盘检索 · 即时预览 · 多选直拖",
+                "Millisecond Search · Instant Preview · Multi-File Drag"
+              );
           dom.onboardingSubtitle.textContent = t(
-            "全局秒呼出，无需打开沉重软件即可预览 PDF、Office、代码与图片，按 Tab 秒进子目录。",
-            "Summon from any app, preview PDF/Office/code instantly without opening heavy editors, and press Tab to drill into folders."
+            "任意窗口秒呼出检索文件名与正文，免打开大型软件直接高亮预览 PDF / Office，勾选多份文件一把拖进聊天或浏览器。",
+            "Summon anywhere for instant filename & full-text hits, preview PDF/Office inline without heavy apps, and drag multiple files straight into chat or browser."
           );
+          dom.onboardingBody.appendChild(buildQuickTourVisualStage(0, globalKey, previewKey));
           dom.onboardingBody.appendChild(
-            buildQuickTourChipsNode([
-              { key: globalKey, desc: t("任意窗口秒呼出", "Summon anywhere") },
-              { key: previewKey, desc: t("内嵌预览文档/图片", "Inline preview") },
-              { key: "Tab", desc: t("进入文件夹 / 补全前缀", "Scope folder / complete") },
-              { key: "?", desc: t("5 大分类命令面板", "Categorized commands"), prefill: "?" },
+            buildQuickTourTakeawaysNode([
+              {
+                keys: [globalKey, "Tab"],
+                title: t("毫秒全盘检索", "Millisecond Search"),
+                desc: t("文件名与正文同搜，Tab 秒进子目录", "Filename + full-text hits, Tab to scope folder"),
+                prefill: "kind:doc ",
+              },
+              {
+                keys: [previewKey, "Space"],
+                title: t("免打开高亮预览", "Zero-Wait Preview"),
+                desc: t("内嵌直达 PDF / Office / 代码命中页", "Jump straight to matched PDF, Office & code pages"),
+                prefill: "ext:pdf ",
+              },
+              {
+                keys: ["Ctrl+Click"],
+                title: t("多选直拖发送", "Multi-File Drag-Out"),
+                desc: t("勾选多份文件或图片直接拖入外部窗口", "Multi-select files or images & drag into any app"),
+                prefill: "modified:7d ",
+              },
             ])
           );
         } else if (step === 1) {
-          dom.onboardingTitle.textContent = tKeyWithFallback(
-            "onboarding.tour_card2_title",
-            "智能分屏、切标签页与高效剪贴板",
-            "Split Windows, Switch Tabs & Paste Smartly"
-          );
+          dom.onboardingTitle.textContent = useRichBilingualTitle
+            ? t(
+                "智能比例分屏 · 浏览器标签页 · 离线 OCR 剪贴板",
+                "Smart Window Tiling · Browser Tabs · Offline OCR Clipboard"
+              )
+            : tKeyWithFallback(
+                "onboarding.tour_card2_title",
+                "智能比例分屏 · 浏览器标签页 · 离线 OCR 剪贴板",
+                "Smart Window Tiling · Browser Tabs · Offline OCR Clipboard"
+              );
           dom.onboardingSubtitle.textContent = t(
-            "点击任意指令即可直接体验：一键 2:1 分屏与双窗互换、免扩展切浏览器标签页、离线截图 OCR。",
-            "Click any command chip below to try it live: 2:1 tiling & swap, zero-extension browser tab search, and offline screenshot OCR."
+            "一行指令完成 2:1 比例分屏与双窗互换，零扩展原生直连浏览器秒切标签页，截图离线 OCR 提取文字且验证码 90 秒自动过期。",
+            "Snap windows into a 2:1 split & swap sides, switch open browser tabs with zero extensions, and run offline screenshot OCR with 90s OTP auto-expiry."
           );
+          dom.onboardingBody.appendChild(buildQuickTourVisualStage(1, globalKey, previewKey));
           dom.onboardingBody.appendChild(
-            buildQuickTourChipsNode([
-              { key: "win 21", desc: t("2:1 黄金比例分屏", "2:1 window split"), prefill: "win 21" },
-              { key: "win swap", desc: t("互换两个分屏窗口", "Swap two windows"), prefill: "win swap" },
-              { key: "tab ", desc: t("切换已打开浏览器标签页", "Switch open browser tabs"), prefill: "tab " },
-              { key: "cb ", desc: t("剪贴板历史 + 截图离线 OCR", "Clipboard + image OCR"), prefill: "cb " },
+            buildQuickTourTakeawaysNode([
+              {
+                keys: ["win 21", "win swap"],
+                title: t("智能比例分屏与互换", "2:1 Tiling & Swap"),
+                desc: t("黄金 2:1 / 左右半屏 / 双窗位置互换", "Snap 2:1 ratio, halves, or swap two windows"),
+                prefill: "win 21",
+              },
+              {
+                keys: ["tab "],
+                title: t("免扩展浏览器标签页", "Zero-Extension Tabs"),
+                desc: t("原生直连 Edge / Chrome / Firefox，跳过无痕窗", "Native Edge/Chrome/Firefox tabs, skips incognito"),
+                prefill: "tab ",
+              },
+              {
+                keys: ["cb "],
+                title: t("离线 OCR 剪贴板 + 90s 盾", "Offline OCR & 90s Shield"),
+                desc: t("截图提取文字，敏感验证码 90 秒自动清除", "Extract screenshot text; OTPs auto-expire in 90s"),
+                prefill: "cb ",
+              },
             ])
           );
         } else {
-          dom.onboardingTitle.textContent = tKeyWithFallback(
-            "onboarding.tour_card3_title",
-            "离线搜图、目录问答与命令面板",
-            "Offline AI Search, Q&A & Command Palette"
-          );
+          dom.onboardingTitle.textContent = useRichBilingualTitle
+            ? t(
+                "离线以文搜图 · 目录 AI 问答 · 分类命令面板",
+                "Offline Photo Search · Cited Folder AI · Command Palette"
+              )
+            : tKeyWithFallback(
+                "onboarding.tour_card3_title",
+                "离线以文搜图 · 目录 AI 问答 · 分类命令面板",
+                "Offline Photo Search · Cited Folder AI · Command Palette"
+              );
           dom.onboardingSubtitle.textContent = t(
-            "支持纯离线以文搜图、带引用页码的本地文档问答、划词翻译，输入 ? 随时查看完整指令速查表。",
-            "Search local photos offline by description, ask cited questions across local docs, or type ? anytime for all commands."
+            "用自然语言本机离线找照片（全程不出本机），锁定目录做带页码引用的文档 AI 问答，随时输入 ? 浏览 5 大分类指令。",
+            "Search local photos completely offline by scene description, scope folders for page-cited AI Q&A, or type ? anytime for all 5 command categories."
           );
+          dom.onboardingBody.appendChild(buildQuickTourVisualStage(2, globalKey, previewKey));
           dom.onboardingBody.appendChild(
-            buildQuickTourChipsNode([
-              { key: "?", desc: t("打开完整命令速查面板", "Open command palette"), prefill: "?" },
-              { key: "img ", desc: t("本机离线自然语言搜图", "Offline semantic image search"), prefill: "img " },
-              { key: "qa ", desc: t("基于本地文档带引用问答", "Cited local document Q&A"), prefill: "qa " },
-              { key: "tr ", desc: t("即时多语种划词翻译", "Instant translation"), prefill: "tr " },
+            buildQuickTourTakeawaysNode([
+              {
+                keys: ["img "],
+                title: t("本机离线以文搜图", "Offline Photo Search"),
+                desc: t("输入画面描述毫秒搜图，照片不出本机", "Find local photos by description 100% offline"),
+                prefill: "img ",
+              },
+              {
+                keys: ["Tab", "qa "],
+                title: t("带引用目录 AI 问答", "Cited Folder AI Q&A"),
+                desc: t("基于本地文档回答并附可点击页码 [1] P.12", "Cited answers across local docs with [1] P.12 links"),
+                prefill: "qa ",
+              },
+              {
+                keys: ["?"],
+                title: t("5 大分类命令面板", "5-Category Palette"),
+                desc: t("搜索、分屏、标签页、剪贴板、AI 一屏速查", "Browse all search, tiling, tab, clipboard & AI commands"),
+                prefill: "?",
+              },
             ])
           );
         }
@@ -2647,7 +3073,15 @@
 
       dom.onboardingDots.textContent = "";
       for (let i = 0; i < 3; i++) {
-        const dot = document.createElement("span");
+        const dot = document.createElement(state.quickTourOnly ? "button" : "span");
+        if (state.quickTourOnly) {
+          dot.type = "button";
+          dot.dataset.tourStep = String(i);
+          dot.addEventListener("click", () => {
+            state.onboardingStep = i;
+            renderOnboardingCard();
+          });
+        }
         dot.className = "onboarding-dot" + (i === step ? " is-active" : "");
         dom.onboardingDots.appendChild(dot);
       }
@@ -7133,6 +7567,24 @@
     ) {
       e.preventDefault();
       postToHost({ type: "open_floating_preview" });
+      return;
+    }
+
+    // 30-Second Quick Tour keyboard navigation (ArrowLeft / ArrowRight when search input is empty)
+    if (
+      state.quickTourOnly &&
+      isOnboardingVisible() &&
+      noModifiers &&
+      (!dom.searchInput || dom.searchInput.value.length === 0) &&
+      (key === "ArrowRight" || key === "ArrowLeft")
+    ) {
+      e.preventDefault();
+      const curStep = Math.max(0, Math.min(2, state.onboardingStep || 0));
+      const nextStep = key === "ArrowRight" ? Math.min(2, curStep + 1) : Math.max(0, curStep - 1);
+      if (nextStep !== curStep) {
+        state.onboardingStep = nextStep;
+        renderOnboardingCard();
+      }
       return;
     }
 

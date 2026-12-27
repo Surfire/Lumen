@@ -1616,7 +1616,12 @@ impl HostCore {
             h += 38;
         }
         if self.should_show_onboarding() {
-            h = h.max(shell_chrome + 268);
+            if self.quick_tour_open {
+                w = w.max(840);
+                h = h.max(shell_chrome + 476);
+            } else {
+                h = h.max(shell_chrome + 268);
+            }
         }
         let showing_filter_hints = !empty_query
             && !self.ai_card_open

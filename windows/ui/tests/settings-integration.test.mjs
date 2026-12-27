@@ -2436,7 +2436,15 @@ test("v0.16-rc2 settings controls: collapsed tiling hotkeys, browser tab blend d
     shortcut: null,
   });
 
-  // 2. Browser tabs main-search blending defaults to ON and dispatches toggle updates.
+  // 2. Browser tabs section clearly explains zero-extension Win32 UIA across all 6 browsers + blend toggle default ON.
+  assert.ok(settings.dom.browserTabsNativeBadge.textContent.includes("Win32 UIA"));
+  assert.ok(settings.dom.browserTabsNativeDesc.textContent.includes("--remote-debugging-port"));
+  for (const browserName of ["Chrome", "Edge", "Brave", "Vivaldi", "Arc", "Firefox"]) {
+    assert.ok(
+      settings.dom.browserTabsSupportedRow.textContent.includes(browserName),
+      `expected ${browserName} badge in Browser Tabs settings row`
+    );
+  }
   assert.equal(settings.dom.browserTabsBlendToggle.checked, true);
   postedMessages.length = 0;
   settings.dom.browserTabsBlendToggle.checked = false;

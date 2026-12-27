@@ -2009,24 +2009,44 @@ test("categorized ? command palette renders 5 section headers and Enter/Tab pref
   });
 });
 
-test("show_quick_tour opens skippable 3-card 30s Quick Tour and interactive chips prefill search without mutating onboarding", () => {
-  const { app, postedMessages, sendHost } = bootApp();
+test("show_quick_tour opens spacious 3-card animated showcase with ArrowLeft/ArrowRight/Escape and Try buttons without mutating onboarding", () => {
+  const { app, document, postedMessages, sendHost } = bootApp();
 
   sendHost({ type: "show_quick_tour" });
   assert.equal(app.dom.onboardingCard.hidden, false);
+  assert.equal(app.dom.onboardingCard.classList.contains("is-quick-tour"), true);
   assert.equal(app.state.quickTourOnly, true);
   assert.ok(app.dom.onboardingStepBadge.textContent.includes("1/3"));
+  assert.ok(app.dom.onboardingBody.querySelector(".tour-stage--card1"));
+  assert.equal(app.dom.onboardingBody.querySelectorAll(".tour-takeaway-tile").length, 3);
+  assert.ok(app.dom.onboardingBody.textContent.includes("0.8 ms"));
+  assert.ok(app.dom.onboardingBody.textContent.includes("+2"));
 
-  // Advance to card 2 and click `win 21` live chip -> closes tour and prefills #search-input without complete_onboarding.
-  postedMessages.length = 0;
-  app.dom.onboardingNextBtn.click();
+  // ArrowRight advances to Card 2 (tiling + tabs + OCR + 90s shield), ArrowRight again to Card 3, ArrowLeft back to Card 2.
+  document.dispatchEvent({ type: "keydown", key: "ArrowRight", code: "ArrowRight", bubbles: true });
   assert.ok(app.dom.onboardingStepBadge.textContent.includes("2/3"));
+  assert.ok(app.dom.onboardingBody.querySelector(".tour-stage--card2"));
+  assert.ok(app.dom.onboardingBody.querySelector(".tour-ocr-beam"));
+  assert.ok(app.dom.onboardingBody.textContent.includes("90s"));
+
+  document.dispatchEvent({ type: "keydown", key: "ArrowRight", code: "ArrowRight", bubbles: true });
+  assert.ok(app.dom.onboardingStepBadge.textContent.includes("3/3"));
+  assert.ok(app.dom.onboardingBody.querySelector(".tour-stage--card3"));
+  assert.equal(app.dom.onboardingBody.querySelectorAll(".tour-photo-cell").length, 6);
+  assert.ok(app.dom.onboardingBody.textContent.includes("[1] P.12"));
+
+  document.dispatchEvent({ type: "keydown", key: "ArrowLeft", code: "ArrowLeft", bubbles: true });
+  assert.ok(app.dom.onboardingStepBadge.textContent.includes("2/3"));
+
+  // Click `win 21` Try button on Card 2 -> closes tour and prefills #search-input without complete_onboarding.
+  postedMessages.length = 0;
   const chips = app.dom.onboardingBody.querySelectorAll("button");
   const win21Chip = chips.find((b) => b.dataset && b.dataset.tourPrefill === "win 21");
-  assert.ok(win21Chip, "expected clickable win 21 chip on card 2");
+  assert.ok(win21Chip, "expected clickable win 21 Try button on card 2");
   win21Chip.click();
 
   assert.equal(app.dom.onboardingCard.hidden, true);
+  assert.equal(app.dom.onboardingCard.classList.contains("is-quick-tour"), false);
   assert.equal(app.state.quickTourOnly, false);
   assert.equal(app.dom.searchInput.value, "win 21");
   assert.equal(
@@ -2037,13 +2057,14 @@ test("show_quick_tour opens skippable 3-card 30s Quick Tour and interactive chip
   assert.equal(postedMessages.at(-1).type, "query_changed");
   assert.equal(postedMessages.at(-1).query, "win 21");
 
-  // Reopen and Skip -> closes cleanly with zero complete_onboarding IPC.
+  // Reopen and press Escape (or Close button) -> closes cleanly, restores window via dismiss_card, and sends zero complete_onboarding IPC.
   postedMessages.length = 0;
   sendHost({ type: "show_quick_tour" });
   assert.equal(app.dom.onboardingCard.hidden, false);
-  app.dom.onboardingSkipBtn.click();
+  document.dispatchEvent({ type: "keydown", key: "Escape", code: "Escape", bubbles: true });
   assert.equal(app.dom.onboardingCard.hidden, true);
-  assert.equal(postedMessages.length, 0);
+  assert.equal(app.dom.onboardingCard.classList.contains("is-quick-tour"), false);
+  assert.deepEqual(postedMessages, [{ type: "dismiss_card" }]);
 });
 
 test("multi-select file drag includes paths while single unselected file drag and img search row drag emit start_file_drag", () => {

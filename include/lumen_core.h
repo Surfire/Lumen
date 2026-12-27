@@ -234,6 +234,15 @@ char *lumen_preview_markdown_html_json(const char *request_json);
  * request_json: {"html":str,"mode"?:"fragment"|"standalone_csp","allow_classes"?:bool,"csp"?:str}. */
 char *lumen_preview_sanitize_html_json(const char *request_json);
 
+/* Probe a local or private-LAN Mira instance (`GET /.well-known/mira.json`) with bounded
+ * timeout, redirect refusal, and host-parity anti-phishing validation via lumen-net::mira.
+ * base_url may be NULL or "" (defaults to "http://127.0.0.1:8003").
+ * When allow_lan_http is false, strictly enforces loopback-only policy; when true, permits
+ * private LAN (RFC 1918), Tailscale CGNAT/ULA, .local mDNS, and *.ts.net MagicDNS.
+ * Reply carries {"ok":true,"discovery":{...}} or {"ok":false,"error":str}.
+ * Free every reply with lumen_string_free. */
+char *lumen_discover_mira_json(const char *base_url, bool allow_lan_http);
+
 /* Stateless read-only JSON RPC. database_path must be nonempty NUL-terminated UTF-8 for
  * "content_preview", "diagnose", "volumes", and "image_status", and may be NULL for
  * "openai_models" and "validate_local_http".
@@ -285,8 +294,8 @@ typedef void (*LumenAgentEventCallback)(const char *event_json, void *ctx);
 typedef bool (*LumenHttpChunkSink)(const uint8_t *bytes, size_t len, void *sink_ctx);
 typedef bool (*LumenCancelCheck)(void *cancel_ctx);
 
-/* Host HTTPS POST streaming callback (e.g. macOS URLSession honoring system proxies & root CAs).
- * request_json: {"url":str,"headers":[[k,v],...],"body":str,"timeout_secs":u64}
+/* Host HTTPS streaming callback (e.g. macOS URLSession honoring system proxies & root CAs).
+ * request_json: {"method":"POST"|"GET","url":str,"headers":[[k,v],...],"body":str,"timeout_secs":u64}
  * Return HTTP status code (e.g. 200), 0 if cancelled, or negative on transport error. */
 typedef int32_t (*LumenHttpPostStreamCallback)(
     const char *request_json,

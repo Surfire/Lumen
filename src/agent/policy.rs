@@ -5,7 +5,9 @@
 //! until the UI submits a matching `(run_id, approval_id)` decision or cancellation fires.
 //! Untrusted model text or file contents can never bypass this barrier.
 
-use crate::agent::types::{AgentRunMode, ApprovalDecisionKind, ApprovalPolicy, RiskLevel};
+use crate::agent::types::{
+    AgentRunMode, ApprovalDecisionKind, ApprovalPolicy, RiskLevel, WebSearchConfig,
+};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use std::{
@@ -20,10 +22,28 @@ use std::{
 
 pub fn classify_tool_risk(tool_name: &str) -> RiskLevel {
     match tool_name {
-        "lumen_search" | "read_file" | "list_dir" | "system_inspect" => RiskLevel::L0,
+        "lumen_search" | "read_file" | "list_dir" | "system_inspect" | "web_search"
+        | "web_fetch" => RiskLevel::L0,
         "write_file" | "edit_file" | "update_memory" | "save_workflow" => RiskLevel::L1,
         "run_shell" => RiskLevel::L2,
         _ => RiskLevel::L2,
+    }
+}
+
+/// Hard allowlist of built-in read-only tools permitted in [`AgentRunMode::HeadlessReadonly`].
+///
+/// Security invariant: `HeadlessReadonly` never relies on `RiskLevel::L0` alone — MCP tools,
+/// `run_shell` (even read-only shell commands like `ls` or `git status`), and all L1/L2 tools
+/// are rejected at both schema construction and tool dispatch.
+pub fn is_allowed_headless_readonly_tool(
+    tool_name: &str,
+    web_cfg: Option<&WebSearchConfig>,
+) -> bool {
+    match tool_name {
+        "lumen_search" | "read_file" | "list_dir" | "system_inspect" => true,
+        "web_search" => web_cfg.is_some_and(WebSearchConfig::search_enabled),
+        "web_fetch" => web_cfg.is_some_and(WebSearchConfig::fetch_enabled),
+        _ => false,
     }
 }
 
@@ -62,7 +82,9 @@ pub fn requires_human_approval(policy: ApprovalPolicy, risk: RiskLevel, handoff:
 /// Runs initiated directly inside `WorkspaceAgent` preserve the requested policy verbatim.
 pub fn effective_policy_for_run(mode: AgentRunMode, policy: ApprovalPolicy) -> ApprovalPolicy {
     match mode {
-        AgentRunMode::LauncherQuick => ApprovalPolicy::Ask,
+        AgentRunMode::LauncherQuick
+        | AgentRunMode::HeadlessReadonly
+        | AgentRunMode::HeadlessApprove => ApprovalPolicy::Ask,
         AgentRunMode::WorkspaceAgent => policy,
     }
 }

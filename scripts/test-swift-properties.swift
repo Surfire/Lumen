@@ -4850,6 +4850,15 @@ struct SwiftPropertyRunner {
         try runSuite("Issue #158 Empty Search Results Geometry (72pt) & Non-Collapsed Unindexed Query Visibility") {
             try testEmptySearchResultsGeometryAndVisibility()
         }
+        try await runAsyncSuite("Issue #153 Mira One-Click Auto-Discovery (FFI + Upsert/Auth Transitions) & Unbounded Agent Model Menu") {
+            try await testIssue153MiraDiscoveryAndUnboundedAgentModelMenu()
+        }
+        try runSuite("Issue #155 Agent Web Search & Fetch Privacy Opt-In, Secret Isolation & Host HTTPS GET/POST Bridge") {
+            try testIssue155AgentWebSearchSettingsAndHttpsMethodBridge()
+        }
+        try await runAsyncSuite("Issue #163 Clipboard Feedback Debounce, Privacy HUD, Settings Persistence & Duplicate-Copy Dedup") {
+            try await testIssue163ClipboardFeedbackDebounceAndDedup()
+        }
 
         print("ALL SWIFT PROPERTY SUITES PASSED: suites=\(gSuitesPassed) assertions=\(gChecksPassed)")
     }
@@ -6431,4 +6440,740 @@ private func testEmptySearchResultsGeometryAndVisibility() throws {
     model.setQuery("ext:pdf zzzxq_filtered_when_indexing_off_158")
     try propCheck(model.visibleResults.isEmpty && !model.showsResults,
                   "Filtered query with fileIndexingEnabled == false and no notice must keep showsResults == false")
+}
+
+// MARK: - Issue #153: Mira Auto-Discovery & Unbounded Agent Model Menu
+
+private final class LoopbackMiraTestServer: @unchecked Sendable {
+    let port: UInt16
+    private let listenFD: Int32
+    private let lock = NSLock()
+    private var closed = false
+    var authRequired: Bool
+    var expectedBearerToken: String?
+    var models: [String]
+    private(set) var wellKnownHits = 0
+    private(set) var modelsHits = 0
+
+    init(authRequired: Bool, expectedBearerToken: String? = nil, models: [String]) throws {
+        self.authRequired = authRequired
+        self.expectedBearerToken = expectedBearerToken
+        self.models = models
+
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw TestFailure(message: "socket() failed for LoopbackMiraTestServer") }
+        var yes: Int32 = 1
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+
+        let bound = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0, Darwin.listen(fd, 16) == 0 else {
+            _ = Darwin.close(fd)
+            throw TestFailure(message: "bind/listen failed for LoopbackMiraTestServer")
+        }
+
+        var actual = sockaddr_in()
+        var actualLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let named = withUnsafeMutablePointer(to: &actual) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.getsockname(fd, sa, &actualLen)
+            }
+        }
+        guard named == 0 else {
+            _ = Darwin.close(fd)
+            throw TestFailure(message: "getsockname failed for LoopbackMiraTestServer")
+        }
+
+        self.listenFD = fd
+        self.port = UInt16(bigEndian: actual.sin_port)
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            self?.acceptLoop()
+        }
+    }
+
+    func close() {
+        lock.lock()
+        let wasClosed = closed
+        closed = true
+        lock.unlock()
+        if !wasClosed {
+            _ = Darwin.shutdown(listenFD, SHUT_RDWR)
+            _ = Darwin.close(listenFD)
+        }
+    }
+
+    private func acceptLoop() {
+        while true {
+            let clientFD = Darwin.accept(listenFD, nil, nil)
+            if clientFD < 0 {
+                lock.lock()
+                let done = closed
+                lock.unlock()
+                if done { break }
+                continue
+            }
+            handleClient(clientFD)
+        }
+    }
+
+    private func handleClient(_ fd: Int32) {
+        defer { _ = Darwin.close(fd) }
+        var noSigPipe: Int32 = 1
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+        var buf = [UInt8](repeating: 0, count: 4096)
+        let n = Darwin.read(fd, &buf, buf.count)
+        guard n > 0 else { return }
+        let req = String(decoding: buf[..<n], as: UTF8.self)
+        let lines = req.components(separatedBy: "\r\n")
+        let requestLine = lines.first ?? ""
+
+        lock.lock()
+        let curAuth = authRequired
+        let curToken = expectedBearerToken
+        let curModels = models
+        lock.unlock()
+
+        let statusLine: String
+        let bodyJSON: String
+        if requestLine.hasPrefix("GET /.well-known/mira.json ") {
+            lock.lock(); wellKnownHits += 1; lock.unlock()
+            statusLine = "HTTP/1.1 200 OK"
+            bodyJSON = """
+            {"service":"mira","version":"0.5.0","openai_base_url":"http://127.0.0.1:\(port)/v1","auth_required":\(curAuth),"capabilities":["chat","embeddings"],"local_models":2,"cloud_providers":1,"bonjour_service":"_mira._tcp.local."}
+            """
+        } else if requestLine.hasPrefix("GET /v1/models ") {
+            lock.lock(); modelsHits += 1; lock.unlock()
+            let authHeader = lines.first { $0.lowercased().hasPrefix("authorization:") } ?? ""
+            if let expected = curToken, !authHeader.hasSuffix("Bearer \(expected)") {
+                statusLine = "HTTP/1.1 401 Unauthorized"
+                bodyJSON = #"{"error":{"message":"missing bearer token"}}"#
+            } else {
+                statusLine = "HTTP/1.1 200 OK"
+                let items = curModels.map { #"{"id":"\#($0)"}"# }.joined(separator: ",")
+                bodyJSON = #"{"data":[\#(items)]}"#
+            }
+        } else {
+            statusLine = "HTTP/1.1 404 Not Found"
+            bodyJSON = "{}"
+        }
+
+        let bodyBytes = Array(bodyJSON.utf8)
+        let header = "\(statusLine)\r\nContent-Type: application/json\r\nContent-Length: \(bodyBytes.count)\r\nConnection: close\r\n\r\n"
+        var responseBytes = Array(header.utf8)
+        responseBytes.append(contentsOf: bodyBytes)
+        responseBytes.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var sent = 0
+            while sent < raw.count {
+                let w = Darwin.write(fd, base.advanced(by: sent), raw.count - sent)
+                if w <= 0 { break }
+                sent += w
+            }
+        }
+    }
+}
+
+private func findClosedLoopbackPort() throws -> UInt16 {
+    let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+    guard fd >= 0 else { throw TestFailure(message: "socket() failed") }
+    defer { _ = Darwin.close(fd) }
+    var addr = sockaddr_in()
+    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_port = 0
+    addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+    let bound = withUnsafePointer(to: &addr) { ptr in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+            Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+    }
+    guard bound == 0 else { throw TestFailure(message: "bind() failed") }
+    var actual = sockaddr_in()
+    var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+    let named = withUnsafeMutablePointer(to: &actual) { ptr in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+            Darwin.getsockname(fd, sa, &len)
+        }
+    }
+    guard named == 0 else { throw TestFailure(message: "getsockname() failed") }
+    return UInt16(bigEndian: actual.sin_port)
+}
+
+@MainActor
+private func waitTranslationModelIdle(_ model: TranslationPanelModel) async throws {
+    for _ in 0..<400 {
+        if model.activity == nil { return }
+        try await Task.sleep(nanoseconds: 10_000_000)
+    }
+    throw TestFailure(message: "TranslationPanelModel did not return to idle within 4s")
+}
+
+@MainActor
+private func testIssue153MiraDiscoveryAndUnboundedAgentModelMenu() async throws {
+    // 1. MiraDiscoveryResult JSON decoding & validation contract
+    let validJSON = """
+    {"ok":true,"discovery":{"service":"mira","version":"0.5.0","openai_base_url":"http://127.0.0.1:8003/v1","auth_required":true,"capabilities":["chat","embeddings"],"local_models":2,"cloud_providers":1,"bonjour_service":"_mira._tcp.local."}}
+    """
+    let parsedValid = MiraDiscoveryResult.decode(jsonString: validJSON)
+    try propCheck(parsedValid.ok && parsedValid.discovery?.version == "0.5.0" &&
+                  parsedValid.discovery?.openai_base_url == "http://127.0.0.1:8003/v1" &&
+                  parsedValid.discovery?.auth_required == true &&
+                  parsedValid.discovery?.local_models == 2 &&
+                  parsedValid.discovery?.cloud_providers == 1 &&
+                  parsedValid.discovery?.bonjour_service == "_mira._tcp.local.",
+                  "Failed decoding valid MiraDiscoveryResult: \(parsedValid)")
+
+    let nonMiraJSON = """
+    {"ok":true,"discovery":{"service":"ollama","version":"0.5.0","openai_base_url":"http://127.0.0.1:11434/v1","auth_required":false,"capabilities":[]}}
+    """
+    let parsedNonMira = MiraDiscoveryResult.decode(jsonString: nonMiraJSON)
+    try propCheck(!parsedNonMira.ok && parsedNonMira.error != nil,
+                  "Non-mira discovery service must be rejected: \(parsedNonMira)")
+    try propCheck(!MiraDiscoveryResult.decode(jsonString: "not-json").ok,
+                  "Malformed JSON must decode to ok == false")
+
+    // 2. Real `lumen_discover_mira_json` FFI & `TranslationClient.discoverMira` against unreachable loopback port
+    let closedPort = try findClosedLoopbackPort()
+    let closedURL = "http://127.0.0.1:\(closedPort)"
+    let startedAt = ContinuousClock.now
+    let unreachableResult = await TranslationClient().discoverMira(baseURL: closedURL, allowLanHttp: false)
+    let elapsed = ContinuousClock.now - startedAt
+    try propCheck(!unreachableResult.ok && !(unreachableResult.error ?? "").isEmpty,
+                  "Unreachable loopback port must return clean ok == false error, got \(unreachableResult)")
+    try propCheck(elapsed < .seconds(2),
+                  "Unreachable loopback port FFI probe should fail fast (<2s), took \(elapsed)")
+
+    // 3. Preferred probe URL policy: default oMLX (port 8000) probes nil (127.0.0.1:8003);
+    //    custom LAN/Tailscale HTTP URL is honored ONLY when allowLanHttp == true.
+    try propCheck(
+        TranslationPanelModel.preferredMiraProbeBaseURL(draft: .localOMLX, allowLanHttp: false) == nil,
+        "Default oMLX draft must not divert Mira probe away from default 127.0.0.1:8003"
+    )
+    let tailscaleDraft = TranslationProvider(name: "Custom", endpoint: "http://100.64.0.42:8003/v1", model: "")
+    try propCheck(
+        TranslationPanelModel.preferredMiraProbeBaseURL(draft: tailscaleDraft, allowLanHttp: false) == nil,
+        "Tailscale HTTP draft must not be probed when allowLanHttp == false"
+    )
+    try propCheck(
+        TranslationPanelModel.preferredMiraProbeBaseURL(draft: tailscaleDraft, allowLanHttp: true) == "http://100.64.0.42:8003/v1",
+        "Tailscale HTTP draft must be probed when allowLanHttp == true"
+    )
+
+    // 4. End-to-end `TranslationPanelModel.discoverLocalMira()` state transitions:
+    //    zero startup network probe -> not-found graceful degradation -> auth_required hint & focus
+    //    -> saved Bearer token auto-fetches /v1/models and auto-picks first model without duplicating provider.
+    let suite = "io.github.surfire.lumen.prop.mira153.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+
+    let tmpDir = try makeTempDirectory("mira153")
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let secrets = LocalTranslationSecrets(
+        fileURL: tmpDir.appendingPathComponent("provider-keys.json"),
+        legacy: nil
+    )
+
+    let miraServer = try LoopbackMiraTestServer(
+        authRequired: true,
+        expectedBearerToken: "mira-token-153",
+        models: ["mlx-community/Qwen3-8B-4bit", "deepseek/deepseek-chat"]
+    )
+    defer { miraServer.close() }
+
+    final class MiraProbeBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _calls = 0
+        private var _simulateDown = true
+
+        var calls: Int {
+            lock.withLock { _calls }
+        }
+
+        func setSimulateDown(_ down: Bool) {
+            lock.withLock { _simulateDown = down }
+        }
+
+        func nextTarget(closedURL: String, livePort: UInt16) -> String {
+            lock.withLock {
+                _calls += 1
+                return _simulateDown ? closedURL : "http://127.0.0.1:\(livePort)"
+            }
+        }
+    }
+
+    let probeBox = MiraProbeBox()
+    let serverPort = miraServer.port
+    let client = TranslationClient(
+        secrets: secrets,
+        timeout: 3,
+        miraProbe: { _, allowLan in
+            let target = probeBox.nextTarget(closedURL: closedURL, livePort: serverPort)
+            guard let raw = LumenMiraDiscoveryFFIBridge.discoverJSON(target as NSString, allowLanHttp: allowLan) as String? else {
+                return .failure("null FFI reply")
+            }
+            return MiraDiscoveryResult.decode(jsonString: raw)
+        }
+    )
+
+    let panelModel = TranslationPanelModel(defaults: defaults, client: client)
+    _ = TranslationSettingsView(model: panelModel, chinese: false)
+    try propCheck(probeBox.calls == 0 && miraServer.wellKnownHits == 0,
+                  "Zero startup network probing violated: probeCalls=\(probeBox.calls)")
+
+    // 4a. Failure path: existing oMLX provider remains untouched and selected.
+    let initialProviders = panelModel.providers
+    let initialSelected = panelModel.selected
+    panelModel.discoverLocalMira()
+    try await waitTranslationModelIdle(panelModel)
+    try propCheck(probeBox.calls == 1 && panelModel.providers == initialProviders && panelModel.selected == initialSelected,
+                  "Failed Mira discovery must not alter existing providers")
+    if case .miraNotFound(let detail) = panelModel.status {
+        try propCheck(!detail.isEmpty, "miraNotFound detail must not be empty")
+    } else {
+        throw TestFailure(message: "Expected .miraNotFound status, got \(String(describing: panelModel.status))")
+    }
+
+    // 4b. Success with auth_required == true and no saved key -> creates Mira provider, prompts for key, focuses key field.
+    probeBox.setSimulateDown(false)
+    panelModel.discoverLocalMira()
+    try await waitTranslationModelIdle(panelModel)
+    try propCheck(panelModel.providers.count == 2 && panelModel.provider?.name == "Mira" &&
+                  panelModel.provider?.endpoint == "http://127.0.0.1:\(serverPort)/v1" &&
+                  panelModel.provider?.resolvedApiFormat == "openai_chat",
+                  "Expected Mira provider upserted and selected, got \(String(describing: panelModel.provider))")
+    try propCheck(panelModel.shouldFocusKeyField && panelModel.needsMiraAuthKeyHighlight,
+                  "Expected key field focus & highlight when auth_required == true and no key saved")
+    try propCheck(miraServer.modelsHits == 0,
+                  "Must not fetch /v1/models without saved key when auth_required == true")
+    try propCheck(
+        panelModel.status == .miraDiscovered(version: "0.5.0", localModels: 2, cloudProviders: 1, authRequiredNeedsKey: true),
+        "Unexpected status for auth-required Mira without key: \(String(describing: panelModel.status))"
+    )
+
+    // 4c. User pastes Bearer key and re-triggers discovery (or saves key first):
+    //     key is saved in secrets, /v1/models is auto-fetched, first model is auto-selected, no duplicate Mira entry!
+    panelModel.keyInput = "mira-token-153"
+    panelModel.discoverLocalMira()
+    try await waitTranslationModelIdle(panelModel)
+    try propCheck(panelModel.providers.count == 2,
+                  "Re-discovering Mira must upsert in place rather than duplicating providers (count=\(panelModel.providers.count))")
+    try propCheck(panelModel.keyInput.isEmpty && !panelModel.shouldFocusKeyField && !panelModel.needsMiraAuthKeyHighlight,
+                  "Saved key discovery must clear keyInput and auth highlight")
+    try propCheck(miraServer.modelsHits == 1,
+                  "Expected automatic GET /v1/models once key is present, got modelsHits=\(miraServer.modelsHits)")
+    try propCheck(panelModel.availableModels == ["deepseek/deepseek-chat", "mlx-community/Qwen3-8B-4bit"],
+                  "Expected sorted discovered models, got \(panelModel.availableModels)")
+    try propCheck(panelModel.provider?.model == "deepseek/deepseek-chat",
+                  "Expected empty draft model to auto-pick first discovered model, got \(String(describing: panelModel.provider?.model))")
+    try propCheck(
+        panelModel.status == .miraDiscovered(version: "0.5.0", localModels: 2, cloudProviders: 1, authRequiredNeedsKey: false),
+        "Expected authRequiredNeedsKey == false once key is saved, got \(String(describing: panelModel.status))"
+    )
+
+    // 5. Issue #153 AgentWindow model menu plan: >20 models (22 flat & 35 grouped & 240 safety-bounded)
+    //    MUST NOT truncate at 20 and MUST preserve the active model.
+    let models22 = (1...22).map { String(format: "local-model-%02d", $0) }
+    let plan22 = AgentModelMenuPlan.build(discoveredModels: models22, activeModel: "local-model-22")
+    try propCheck(!plan22.isGrouped && plan22.totalCount == 22 && plan22.allSelectableModels.count == 22 &&
+                  plan22.pinnedActiveModel == "local-model-22" &&
+                  plan22.allSelectableModels.contains("local-model-21") &&
+                  plan22.allSelectableModels.contains("local-model-22"),
+                  "22 models must not be truncated to 20: \(plan22)")
+
+    var models35: [String] = []
+    for i in 1...15 { models35.append(String(format: "mlx-community/qwen3-%02db", i)) }
+    for i in 1...10 { models35.append(String(format: "deepseek/model-%02d", i)) }
+    for i in 1...8  { models35.append(String(format: "openai:gpt-4.1-variant-%02d", i)) }
+    models35.append("bare-local-alpha")
+    models35.append("bare-local-beta")
+    let active35 = "openai:gpt-4.1-variant-07"
+    let plan35 = AgentModelMenuPlan.build(discoveredModels: models35, activeModel: active35)
+    try propCheck(plan35.totalCount == 35 && plan35.isGrouped,
+                  "35 multi-namespace models must be grouped with totalCount == 35, got \(plan35)")
+    try propCheck(plan35.pinnedActiveModel == active35,
+                  "Active model must be pinned at top, got \(String(describing: plan35.pinnedActiveModel))")
+    try propCheck(plan35.allSelectableModels.count == 35 && Set(plan35.allSelectableModels) == Set(models35),
+                  "All 35 models must remain selectable (zero prefix(20) truncation!), got count=\(plan35.allSelectableModels.count)")
+    try propCheck(plan35.groups.map(\.title) == ["deepseek", "mlx-community", "openai", "other"],
+                  "Unexpected namespace groups for 35 models: \(plan35.groups.map(\.title))")
+
+    let models240 = (1...240).map { String(format: "provider-%02d/model-%03d", $0 % 5, $0) }
+    let active235 = "provider-00/model-235"
+    let plan240 = AgentModelMenuPlan.build(discoveredModels: models240, activeModel: active235)
+    try propCheck(plan240.totalCount == 240 && plan240.allSelectableModels.count == AgentModelMenuPlan.safetyCap &&
+                  plan240.allSelectableModels.contains(active235),
+                  "Safety-capped menu must preserve active model beyond index 200")
+}
+
+// MARK: - Issue #155: Agent Web Search & Fetch Settings & Host HTTPS GET/POST Bridge
+
+@MainActor
+private func testIssue155AgentWebSearchSettingsAndHttpsMethodBridge() throws {
+    let suite = "io.github.surfire.lumen.prop.websearch155.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+
+    let tmpDir = try makeTempDirectory("websearch155")
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let secretsFile = tmpDir.appendingPathComponent("provider-keys.json")
+    let secrets = LocalTranslationSecrets(fileURL: secretsFile, legacy: nil)
+
+    // 1. Default-off privacy opt-in (`enabled == false`, `allowWebFetch == false`, nil RunRequest payload)
+    let fresh = AgentWebSearchSettings.load(from: defaults)
+    try propCheck(!fresh.enabled && !fresh.allowWebFetch && fresh.resolvedProvider == .deepseek && fresh.baseUrl.isEmpty,
+                  "Fresh AgentWebSearchSettings must default to disabled opt-in, got \(fresh)")
+    try propCheck(fresh.toPayload(secrets: secrets, allowLanHttp: false) == nil,
+                  "Disabled AgentWebSearchSettings must produce nil payload")
+
+    let dummyProvider = AgentProviderPayload(
+        id: UUID().uuidString,
+        name: "Mira",
+        base_url: "http://127.0.0.1:8003/v1",
+        model: "mlx-community/Qwen3-8B-4bit",
+        api_key: nil,
+        api_format: "openai_chat",
+        allow_lan_http: false
+    )
+    let disabledRunReq = AgentRunRequestPayload(
+        session_id: nil,
+        prompt: "hello",
+        mode: "workspace_agent",
+        approval_policy: "auto_safe",
+        thinking_level: "auto",
+        workspace_dir: tmpDir.path,
+        provider: dummyProvider,
+        context: .init(),
+        web_search: fresh.toPayload(secrets: secrets, allowLanHttp: false),
+        max_steps: nil,
+        locale: "en"
+    )
+    let disabledJSON = try JSONSerialization.jsonObject(with: try JSONEncoder().encode(disabledRunReq)) as? [String: Any]
+    try propCheck(disabledJSON?["web_search"] == nil,
+                  "Disabled web search must omit 'web_search' from AgentRunRequestPayload JSON")
+
+    // 2. Enabling via TranslationPanelModel, saving API key strictly in TranslationSecrets (NEVER UserDefaults!),
+    //    and verifying RunRequest JSON serialization contract.
+    let model = TranslationPanelModel(defaults: defaults, client: TranslationClient(secrets: secrets))
+    try propCheck(!model.webSearchSettings.enabled && !model.hasWebSearchApiKey,
+                  "Initial TranslationPanelModel webSearchSettings must be disabled with no key")
+
+    model.setWebToolsEnabled(true)
+    try propCheck(model.webSearchSettings.enabled && model.webSearchSettings.allowWebFetch,
+                  "Enabling web tools must set enabled == true and allowWebFetch == true")
+
+    model.setWebSearchProvider(.tavily)
+    model.webSearchKeyInput = "tvly-super-secret-155"
+    model.saveWebSearchSettings()
+    try propCheck(model.webSearchKeyInput.isEmpty && model.hasWebSearchApiKey && model.webSearchStatus == .webSearchSaved,
+                  "Saving web search key must clear input, report saved status, and mark hasWebSearchApiKey")
+
+    // Verify UserDefaults NEVER contains the raw API key!
+    let rawDefaultsBytes = try propUnwrap(defaults.data(forKey: AgentWebSearchSettings.defaultsKey),
+                                          "Expected persisted AgentWebSearchSettings in UserDefaults")
+    let rawDefaultsText = String(decoding: rawDefaultsBytes, as: UTF8.self)
+    try propCheck(!rawDefaultsText.contains("tvly-super-secret-155") && !rawDefaultsText.contains("api_key"),
+                  "SECURITY VIOLATION: API key leaked into plaintext UserDefaults: \(rawDefaultsText)")
+
+    // Reload in a fresh TranslationPanelModel to confirm persistence across restarts.
+    let reloadedModel = TranslationPanelModel(defaults: defaults, client: TranslationClient(secrets: secrets))
+    try propCheck(reloadedModel.webSearchSettings.enabled &&
+                  reloadedModel.webSearchSettings.allowWebFetch &&
+                  reloadedModel.webSearchSettings.resolvedProvider == .tavily &&
+                  reloadedModel.hasWebSearchApiKey,
+                  "Reloaded TranslationPanelModel lost webSearchSettings or secret key")
+
+    let enabledPayload = try propUnwrap(reloadedModel.resolvedAgentWebSearchPayload(),
+                                        "Enabled webSearchSettings must resolve non-nil AgentWebSearchPayload")
+    let enabledRunReq = AgentRunRequestPayload(
+        session_id: "sess-1",
+        prompt: "search latest rust release",
+        mode: "workspace_agent",
+        approval_policy: "auto_safe",
+        thinking_level: "auto",
+        workspace_dir: tmpDir.path,
+        provider: dummyProvider,
+        context: .init(),
+        web_search: enabledPayload,
+        max_steps: nil,
+        locale: "en"
+    )
+    let enabledObj = try propUnwrap(
+        try JSONSerialization.jsonObject(with: try JSONEncoder().encode(enabledRunReq)) as? [String: Any],
+        "Failed serializing enabled AgentRunRequestPayload"
+    )
+    let wsObj = try propUnwrap(enabledObj["web_search"] as? [String: Any],
+                               "Missing 'web_search' object in serialized AgentRunRequestPayload")
+    try propCheck(
+        wsObj["enabled"] as? Bool == true &&
+        wsObj["provider"] as? String == "tavily" &&
+        wsObj["api_key"] as? String == "tvly-super-secret-155" &&
+        wsObj["base_url"] == nil &&
+        wsObj["allow_lan_http"] as? Bool == false &&
+        wsObj["allow_web_fetch"] as? Bool == true,
+        "Unexpected serialized 'web_search' JSON contract: \(wsObj)"
+    )
+
+    // 3. SearXNG loopback & LAN LocalHttpEndpointPolicy validation (preserving exact path without appending /v1).
+    reloadedModel.setWebSearchProvider(.searxng)
+    reloadedModel.editWebSearchBaseURL("http://127.0.0.1:8080/")
+    reloadedModel.saveWebSearchSettings()
+    try propCheck(reloadedModel.webSearchSettings.baseUrl == "http://127.0.0.1:8080",
+                  "SearXNG loopback baseUrl must strip trailing slash without appending /v1, got '\(reloadedModel.webSearchSettings.baseUrl)'")
+    try propCheck(reloadedModel.resolvedAgentWebSearchPayload()?.base_url == "http://127.0.0.1:8080",
+                  "SearXNG payload base_url mismatch")
+
+    reloadedModel.editWebSearchBaseURL("http://192.168.1.50:8080")
+    reloadedModel.saveWebSearchSettings()
+    try propCheck(reloadedModel.webSearchStatus == .failure(.invalidEndpoint),
+                  "LAN HTTP SearXNG URL must be rejected when allowLanHttp == false")
+
+    reloadedModel.syncAllowLanHttp(true)
+    reloadedModel.editWebSearchBaseURL("http://192.168.1.50:8080/")
+    reloadedModel.saveWebSearchSettings()
+    try propCheck(reloadedModel.webSearchStatus == .webSearchSaved &&
+                  reloadedModel.resolvedAgentWebSearchPayload()?.base_url == "http://192.168.1.50:8080" &&
+                  reloadedModel.resolvedAgentWebSearchPayload()?.allow_lan_http == true,
+                  "LAN HTTP SearXNG URL must succeed when allowLanHttp == true")
+
+    // 4. HostHttpRequest / makeHostHttpsURLRequest GET & POST method handling in AgentBridge.
+    let getReqData = Data(#"{"method":"GET","url":"https://api.exa.ai/search?q=rust","headers":[["Accept","application/json"]],"body":"","timeout_secs":20}"#.utf8)
+    let getURLReq = try propUnwrap(makeHostHttpsURLRequest(from: getReqData), "GET HTTPS request should parse")
+    try propCheck(getURLReq.httpMethod == "GET" && getURLReq.httpBody == nil &&
+                  getURLReq.value(forHTTPHeaderField: "Accept") == "application/json",
+                  "GET HostHttpRequest must set httpMethod == GET and nil httpBody")
+
+    let postReqData = Data(#"{"method":"POST","url":"https://api.tavily.com/search","headers":[["Content-Type","application/json"]],"body":"{\"query\":\"lumen\"}","timeout_secs":25}"#.utf8)
+    let postURLReq = try propUnwrap(makeHostHttpsURLRequest(from: postReqData), "POST HTTPS request should parse")
+    try propCheck(postURLReq.httpMethod == "POST" &&
+                  postURLReq.httpBody == Data(#"{"query":"lumen"}"#.utf8),
+                  "POST HostHttpRequest must preserve body")
+
+    let legacyPostData = Data(#"{"url":"https://api.openai.com/v1/chat/completions","headers":[],"body":"{}","timeout_secs":30}"#.utf8)
+    let legacyURLReq = try propUnwrap(makeHostHttpsURLRequest(from: legacyPostData), "Legacy method-less request must default to POST")
+    try propCheck(legacyURLReq.httpMethod == "POST" && legacyURLReq.httpBody == Data("{}".utf8),
+                  "Legacy HostHttpRequest without method must default to POST")
+
+    let httpPlainData = Data(#"{"method":"GET","url":"http://127.0.0.1:8080/search","headers":[],"body":"","timeout_secs":15}"#.utf8)
+    try propCheck(makeHostHttpsURLRequest(from: httpPlainData) == nil,
+                  "Host HTTPS bridge must continue rejecting non-https URLs")
+}
+
+@MainActor
+private func testIssue163ClipboardFeedbackDebounceAndDedup() async throws {
+    let tmpDir = try makeTempDirectory("clip-fb-163")
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let suiteName = "io.github.surfire.lumen.test.163.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    // 1. Both feedbackSoundEnabled & feedbackHUDEnabled default to true, persist independently, and never start polling when disabled.
+    let pasteboard = NSPasteboard.withUniqueName()
+    let center = NotificationCenter()
+    var simulatedBundleID: String? = "com.apple.TextEdit"
+    let manager = ClipboardManager(
+        defaults: defaults,
+        pasteboard: pasteboard,
+        directory: tmpDir,
+        automaticPolling: false,
+        sessionCenter: center,
+        isConsoleSessionActive: { true },
+        frontmostApplicationProvider: { (simulatedBundleID, "TestSource") }
+    )
+    try propCheck(manager.feedbackSoundEnabled == true && manager.feedbackHUDEnabled == true,
+                  "feedbackSoundEnabled and feedbackHUDEnabled must both default to true")
+    try propCheck(!manager.enabled && !manager.isPollingActive,
+                  "Clipboard history must remain disabled with zero polling by default")
+
+    manager.feedbackSoundEnabled = false
+    try propCheck(defaults.object(forKey: ClipboardManager.feedbackSoundEnabledKey) as? Bool == false &&
+                  manager.feedbackHUDEnabled == true,
+                  "Disabling feedbackSoundEnabled must persist false without altering feedbackHUDEnabled")
+
+    let reloaded1 = ClipboardManager(
+        defaults: defaults,
+        pasteboard: pasteboard,
+        directory: tmpDir,
+        automaticPolling: false,
+        sessionCenter: center,
+        isConsoleSessionActive: { true }
+    )
+    try propCheck(reloaded1.feedbackSoundEnabled == false && reloaded1.feedbackHUDEnabled == true,
+                  "Reloaded ClipboardManager failed to restore independent feedbackSoundEnabled=false / feedbackHUDEnabled=true")
+
+    reloaded1.feedbackSoundEnabled = true
+    reloaded1.feedbackHUDEnabled = false
+    let reloaded2 = ClipboardManager(
+        defaults: defaults,
+        pasteboard: pasteboard,
+        directory: tmpDir,
+        automaticPolling: false,
+        sessionCenter: center,
+        isConsoleSessionActive: { true }
+    )
+    try propCheck(reloaded2.feedbackSoundEnabled == true && reloaded2.feedbackHUDEnabled == false,
+                  "Reloaded ClipboardManager failed to restore independent feedbackSoundEnabled=true / feedbackHUDEnabled=false")
+
+    // With enabled == false, start() + pasteboard write + poll() must do zero capture and fire zero callbacks.
+    var disabledCallbacks = 0
+    manager.onUserCopyCaptured = { _ in disabledCallbacks += 1 }
+    manager.start()
+    try propCheck(!manager.isPollingActive, "start() must not activate polling when enabled == false")
+    pasteboard.clearContents()
+    pasteboard.setString("while-history-disabled", forType: .string)
+    try propCheck(manager.poll() == nil && disabledCallbacks == 0 && (try manager.store.items().isEmpty),
+                  "poll() must not capture or emit feedback when enabled == false")
+
+    // 2. Pure 400ms ClipboardFeedbackDebounce coalescing invariants.
+    var debouncer = ClipboardFeedbackDebounce()
+    try propCheck(debouncer.window == 0.4, "Default debounce window must be 0.4s")
+    try propCheck(debouncer.shouldEmit(action: .copied, key: "text:same", now: 100.0) == true,
+                  "Initial copy event must emit")
+    try propCheck(debouncer.shouldEmit(action: .copied, key: "text:same", now: 100.05) == false &&
+                  debouncer.shouldEmit(action: .copied, key: "text:same", now: 100.20) == false &&
+                  debouncer.shouldEmit(action: .copied, key: "text:same", now: 100.399) == false,
+                  "Identical (action, key) multi-write ticks within 400ms must coalesce")
+    try propCheck(debouncer.shouldEmit(action: .copied, key: "text:same", now: 100.45) == true,
+                  "Deliberate repeat copy >400ms after initial emission must fire")
+    try propCheck(debouncer.shouldEmit(action: .pasted, key: "text:same", now: 100.50) == true,
+                  "Different action (.pasted vs .copied) within 400ms must fire")
+    try propCheck(debouncer.shouldEmit(action: .pasted, key: "text:same", now: 100.75) == false,
+                  "Duplicate .pasted within 400ms must coalesce")
+    try propCheck(debouncer.shouldEmit(action: .pasted, key: "text:other", now: 100.80) == true,
+                  "Different key within 400ms must fire")
+
+    // 3. ClipboardFeedbackController(suppressSystemEffects: true) telemetry, privacy, and bottom-right geometry.
+    let controller = ClipboardFeedbackController(suppressSystemEffects: true)
+    try propCheck(!controller.trigger(.copied, key: "k", soundEnabled: false, hudEnabled: false, chinese: false, now: 10.0) &&
+                  controller.emittedCount == 0 && controller.lastAction == nil,
+                  "Controller must no-op when both sound and HUD are disabled")
+    try propCheck(controller.trigger(.copied, key: "top-secret-password-value", soundEnabled: true, hudEnabled: true, chinese: false, now: 10.0),
+                  "Controller must emit when sound or HUD is enabled")
+    try propCheck(controller.emittedCount == 1 &&
+                  controller.lastAction == .copied &&
+                  controller.lastStatusText == "Copied" &&
+                  !controller.hasCreatedPanel,
+                  "Suppressed controller must record telemetry without creating desktop NSPanel or leaking raw text")
+    try propCheck(!controller.trigger(.copied, key: "top-secret-password-value", soundEnabled: true, hudEnabled: true, chinese: true, now: 10.2) &&
+                  controller.emittedCount == 1,
+                  "Controller must coalesce duplicate trigger within 400ms")
+    try propCheck(controller.trigger(.pasted, key: "paste:1", soundEnabled: false, hudEnabled: true, chinese: true, now: 10.3) &&
+                  controller.emittedCount == 2 &&
+                  controller.lastAction == .pasted &&
+                  controller.lastStatusText == "已粘贴" &&
+                  !controller.hasCreatedPanel,
+                  "Controller must emit localized Chinese paste status without leaking payload")
+    try propCheck(ClipboardFeedbackAction.copied.symbolName == "checkmark.circle.fill" &&
+                  ClipboardFeedbackAction.pasted.symbolName == "doc.on.clipboard.fill",
+                  "Unexpected SF Symbols for ClipboardFeedbackAction")
+
+    let primaryVis = CGRect(x: 0, y: 40, width: 1440, height: 835)
+    let secondaryFrame = CGRect(x: 1440, y: 0, width: 1920, height: 1080)
+    let secondaryVis = CGRect(x: 1440, y: 48, width: 1920, height: 1007)
+    let pickedVis = ClipboardFeedbackController.resolvedVisibleFrame(
+        mouseLocation: CGPoint(x: 2000, y: 500),
+        screenFrames: [(CGRect(x: 0, y: 0, width: 1440, height: 900), primaryVis), (secondaryFrame, secondaryVis)],
+        fallbackVisibleFrame: primaryVis
+    )
+    try propCheck(pickedVis == secondaryVis, "HUD must target the screen containing NSEvent.mouseLocation")
+    let hudRect = ClipboardFeedbackController.bottomRightFrame(
+        for: CGSize(width: 104, height: 34),
+        in: secondaryVis
+    )
+    try propCheck(hudRect == CGRect(x: secondaryVis.maxX - 104 - 20, y: secondaryVis.minY + 20, width: 104, height: 34),
+                  "HUD bottom-right frame must inset 20pt from visibleFrame maxX and minY, got \(hudRect)")
+
+    // 4. Repeated identical copies keep items.count == 1 (zero duplicate rows) while firing onUserCopyCaptured;
+    //    concealed, sensitive, internal, remote, RDP, and ignored-app copies fire ZERO callbacks.
+    var capturedKeys: [String] = []
+    manager.onUserCopyCaptured = { key in capturedKeys.append(key) }
+    manager.setEnabled(true)
+
+    // Consecutive identical text copies -> 1 stored item, 3 capture callbacks with identical key.
+    for _ in 0..<3 {
+        pasteboard.clearContents()
+        pasteboard.setString("dedup-text-163", forType: .string)
+        _ = manager.poll()
+    }
+    try propCheck(try manager.store.items().count == 1 &&
+                  manager.items.count == 1 &&
+                  manager.items.first?.text == "dedup-text-163",
+                  "Repeated identical text copies must keep items.count == 1 (zero duplicates), got \(manager.items.count)")
+    try propCheck(capturedKeys.count == 3 && Set(capturedKeys).count == 1 &&
+                  !capturedKeys[0].contains("dedup-text-163"),
+                  "Repeated identical text copies must emit stable hashed key without raw text: \(capturedKeys)")
+
+    // Consecutive identical file URL copies -> +1 stored item total (2 items: file + text), 2 file callbacks.
+    let outsideDir = try makeTempDirectory("clip-fb-ext-163")
+    defer { try? FileManager.default.removeItem(at: outsideDir) }
+    let externalFile = outsideDir.appendingPathComponent("note.txt")
+    try Data("hello".utf8).write(to: externalFile)
+    capturedKeys.removeAll()
+    for _ in 0..<2 {
+        pasteboard.clearContents()
+        try propCheck(pasteboard.writeObjects([externalFile as NSURL]), "Failed writing fileURL to pasteboard")
+        _ = manager.poll()
+    }
+    try propCheck(try manager.store.items().count == 2 &&
+                  manager.items.count == 2 &&
+                  manager.items.first?.filePath == externalFile.path &&
+                  capturedKeys.count == 2 &&
+                  capturedKeys[0] == capturedKeys[1],
+                  "Repeated identical file copies must not create duplicate rows while firing onUserCopyCaptured")
+
+    // Consecutive identical image copies -> +1 stored item total (3 items), 2 image callbacks.
+    let validPNG = try makeValidPNG(width: 4, height: 4)
+    capturedKeys.removeAll()
+    for _ in 0..<2 {
+        pasteboard.clearContents()
+        pasteboard.setData(validPNG, forType: .png)
+        if let task = manager.poll() {
+            await task.value
+        }
+    }
+    try propCheck(try manager.store.items().count == 3 &&
+                  manager.items.count == 3 &&
+                  manager.items.first?.isImage == true &&
+                  capturedKeys.count == 2 &&
+                  capturedKeys[0] == capturedKeys[1],
+                  "Repeated identical image copies must not create duplicate rows while firing onUserCopyCaptured")
+
+    // Sensitive / concealed / transient / auto-generated / 1Password / remote / internal copies -> ZERO callbacks & ZERO items added.
+    capturedKeys.removeAll()
+    let blockedMarkers: [NSPasteboard.PasteboardType] = Array(ClipboardManager.sensitiveClipboardTypes)
+        + Array(ClipboardManager.remoteClipboardTypes)
+        + [ClipboardManager.internalType]
+    for marker in blockedMarkers {
+        let item = NSPasteboardItem()
+        item.setString("secret-\(marker.rawValue)", forType: .string)
+        item.setData(Data(), forType: marker)
+        pasteboard.clearContents()
+        try propCheck(pasteboard.writeObjects([item]), "Failed writing marker \(marker.rawValue)")
+        _ = manager.poll()
+    }
+    try propCheck(capturedKeys.isEmpty && manager.items.count == 3,
+                  "Sensitive/concealed/remote/internal pasteboard markers must fire ZERO onUserCopyCaptured callbacks, got \(capturedKeys)")
+
+    // Ignored application & RDP client copies -> ZERO callbacks & ZERO items added.
+    manager.addIgnoredBundleID("com.example.IgnoredVault")
+    for blockedBundle in ["com.example.ignoredvault", "com.microsoft.rdc.macos"] {
+        simulatedBundleID = blockedBundle
+        pasteboard.clearContents()
+        pasteboard.setString("blocked-from-\(blockedBundle)", forType: .string)
+        _ = manager.poll()
+    }
+    try propCheck(capturedKeys.isEmpty && manager.items.count == 3,
+                  "Ignored-app and RDP copies must fire ZERO onUserCopyCaptured callbacks, got \(capturedKeys)")
+
+    manager.stop()
 }

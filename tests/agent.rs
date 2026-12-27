@@ -222,6 +222,7 @@ fn launcher_quick_readonly_tools_no_db_junk_and_promote_to_session() {
         context: ContextAttachment::default(),
         max_steps: Some(6),
         locale: Some("en".to_owned()),
+        web_search: None,
     };
 
     let _run_id = rt
@@ -339,6 +340,7 @@ fn launcher_auto_escalates_on_l1_edit_with_approval_diff_backup_and_restore() {
         context: ContextAttachment::default(),
         max_steps: None,
         locale: Some("en".to_owned()),
+        web_search: None,
     };
 
     let run_id = rt
@@ -462,6 +464,7 @@ fn run_shell_supports_streaming_deny_terminal_handoff_and_cancel_cleanup() {
                 context: ContextAttachment::default(),
                 max_steps: None,
                 locale: None,
+                web_search: None,
             },
             move |ev| {
                 let _ = tx.send(ev);
@@ -528,6 +531,7 @@ fn run_shell_supports_streaming_deny_terminal_handoff_and_cancel_cleanup() {
                 context: ContextAttachment::default(),
                 max_steps: None,
                 locale: None,
+                web_search: None,
             },
             move |ev| {
                 let _ = tx2.send(ev);
@@ -655,6 +659,7 @@ fn anthropic_protocol_personal_memory_workflow_and_security_blocks() {
                 context: ContextAttachment::default(),
                 max_steps: None,
                 locale: None,
+                web_search: None,
             },
             move |ev| {
                 let _ = tx.send(ev);
@@ -716,6 +721,7 @@ fn anthropic_protocol_personal_memory_workflow_and_security_blocks() {
                 context: ContextAttachment::default(),
                 max_steps: None,
                 locale: None,
+                web_search: None,
             },
             move |ev| {
                 let _ = tx2.send(ev);
@@ -841,6 +847,7 @@ fn escalated_quick_run_gets_full_step_budget_and_max_steps_synthesizes_persisted
                 context: ContextAttachment::default(),
                 max_steps: Some(2),
                 locale: Some("zh-Hans".to_owned()),
+                web_search: None,
             },
             move |ev| {
                 let _ = tx.send(ev);
@@ -944,6 +951,7 @@ fn escalated_quick_run_gets_full_step_budget_and_max_steps_synthesizes_persisted
                 context: ContextAttachment::default(),
                 max_steps: Some(2),
                 locale: Some("en".to_owned()),
+                web_search: None,
             },
             move |ev| {
                 let _ = tx2.send(ev);
@@ -1073,6 +1081,7 @@ fn approval_policies_readonly_shell_auto_safe_auto_all_and_allow_session() {
                 context: ContextAttachment::default(),
                 max_steps: None,
                 locale: Some("en".to_owned()),
+                web_search: None,
             },
             move |ev| {
                 let _ = tx.send(ev);
@@ -1165,6 +1174,7 @@ fn approval_policies_readonly_shell_auto_safe_auto_all_and_allow_session() {
                 context: ContextAttachment::default(),
                 max_steps: None,
                 locale: Some("en".to_owned()),
+                web_search: None,
             },
             move |ev| {
                 let _ = tx2.send(ev);
@@ -1244,6 +1254,7 @@ fn thinking_level_and_think_tag_splitter_keep_final_answer_clean() {
                 context: ContextAttachment::default(),
                 max_steps: Some(6),
                 locale: Some("en".to_owned()),
+                web_search: None,
             },
             move |ev| {
                 let _ = tx.send(ev);
@@ -1393,6 +1404,7 @@ fn launcher_quick_auto_safe_denies_write_and_edit_without_touching_filesystem() 
                 context: ContextAttachment::default(),
                 max_steps: None,
                 locale: Some("en".to_owned()),
+                web_search: None,
             },
             move |ev| {
                 let _ = tx.send(ev);
@@ -1479,6 +1491,7 @@ fn launcher_quick_auto_all_still_requires_approval_before_write() {
                 context: ContextAttachment::default(),
                 max_steps: None,
                 locale: Some("en".to_owned()),
+                web_search: None,
             },
             move |ev| {
                 let _ = tx.send(ev);
@@ -1557,6 +1570,7 @@ fn workspace_agent_auto_safe_still_auto_approves_l1_write_with_backup() {
                 context: ContextAttachment::default(),
                 max_steps: None,
                 locale: Some("en".to_owned()),
+                web_search: None,
             },
             move |ev| {
                 let _ = tx.send(ev);
@@ -1652,6 +1666,7 @@ fn launcher_quick_allow_once_reprompts_and_allow_session_scopes_l1_without_disab
                 context: ContextAttachment::default(),
                 max_steps: None,
                 locale: Some("en".to_owned()),
+                web_search: None,
             },
             move |ev| {
                 let _ = tx1.send(ev);
@@ -1741,6 +1756,7 @@ fn launcher_quick_allow_once_reprompts_and_allow_session_scopes_l1_without_disab
                 context: ContextAttachment::default(),
                 max_steps: None,
                 locale: Some("en".to_owned()),
+                web_search: None,
             },
             move |ev| {
                 let _ = tx2.send(ev);

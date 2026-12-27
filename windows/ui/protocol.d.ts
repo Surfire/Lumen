@@ -247,6 +247,7 @@ export type UiToHost =
   | { type: "export_diagnostics_report"; path?: string | null }
   | { type: "set_launch_at_login"; enabled: boolean }
   | { type: "set_clipboard_config"; enabled: boolean; limit: number }
+  | { type: "set_clipboard_feedback"; sound: boolean; hud: boolean }
   | { type: "set_clipboard_ignored_apps"; apps: string[] }
   | { type: "resolve_clipboard_migration"; keep_enabled: boolean; clear_history?: boolean }
   | { type: "clipboard_action"; action: string; id?: string | null }
@@ -286,6 +287,18 @@ export type UiToHost =
   | { type: "set_translation_target_lang"; lang: string }
   | { type: "test_ai_provider"; id: string }
   | { type: "fetch_ai_models"; base_url: string; api_key?: string | null }
+  | { type: "discover_mira"; base_url?: string | null }
+  | { type: "fetch_provider_models"; provider_id: string }
+  | {
+      type: "set_web_search_config";
+      enabled: boolean;
+      provider: string;
+      base_url?: string;
+      allow_fetch?: boolean;
+      api_key?: string | null;
+      clear_api_key?: boolean;
+    }
+  | { type: "poll_async_results" }
   | { type: "run_ai_prompt"; mode: string; text: string; target_lang?: string | null }
   | { type: "cancel_ai_prompt" }
   | { type: "apply_ai_result"; action: string; text: string }
@@ -436,6 +449,22 @@ export type HostToUi =
     }
   | ({ type: "settings_snapshot" } & SettingsSnapshot)
   | { type: "ai_models_result"; models: string[]; error: string | null }
+  | {
+      type: "mira_discovery_result";
+      ok: boolean;
+      version?: string | null;
+      openai_base_url?: string | null;
+      auth_required?: boolean;
+      local_models?: number;
+      cloud_providers?: number;
+      error?: string | null;
+    }
+  | {
+      type: "provider_models_result";
+      provider_id: string;
+      models: string[];
+      error?: string | null;
+    }
   | ({ type: "ai_stream_update" } & TranslationStateView)
   | ({ type: "script_output" } & ScriptOutputView)
   | { type: "picked_folder"; target: string; path: string }

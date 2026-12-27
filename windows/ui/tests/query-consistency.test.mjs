@@ -1666,3 +1666,272 @@ test("renderIndexStatus shows calm neutral status when file_indexing_enabled is 
     `expected neutral file-indexing-off status, got: ${app.dom.statusText.textContent}`
   );
 });
+
+test("dirty-gated hot path skips redundant passes on routine typing and preserves virtual DOM on identical rows", () => {
+  const { app, postedMessages, typeText, pressKey, sendHost } = bootApp();
+
+  // Seed initial active search inside a folder scope with 2 file rows.
+  const scope = [{ path: "C:\\Docs", name: "Docs" }];
+  sendHost(
+    baseStateUpdate({
+      query: "r",
+      scope_stack: scope,
+      results: [
+        makeFileRow("f1", "report-q1.md", "C:\\Docs\\report-q1.md"),
+        makeFileRow("f2", "report-q2.md", "C:\\Docs\\report-q2.md"),
+      ],
+      selected_index: 0,
+      query_gen: 0,
+      results_gen: 10,
+      force_query_sync: true,
+    })
+  );
+  const chipBefore = app.dom.scopeChips.querySelector(".scope-chip");
+  assert.ok(chipBefore, "initial scope chip must render");
+
+  // 1. Typing "re" keeps non-empty non-filter mode -> emitQueryChanged does zero redundant pre-IPC DOM renders.
+  app.resetHotPathRenderCounts();
+  typeText("re");
+  const afterInputCounts = app.getHotPathRenderCounts();
+  assert.equal(afterInputCounts.headerControls, 0, "headerControls must skip when input mode has not toggled");
+  assert.equal(afterInputCounts.pinnedSnippets, 0, "pinnedSnippets must skip when still hidden");
+  assert.equal(afterInputCounts.filterHints, 0, "filterHints must skip when query has no filter prefix");
+
+  // 2. Routine results_update for "re" with new file rows only rebuilds results, skipping all 14 unchanged passes.
+  app.resetHotPathRenderCounts();
+  const rowA = makeFileRow("f2", "report-q2.md", "C:\\Docs\\report-q2.md");
+  const rowB = makeFileRow("f3", "review-notes.md", "C:\\Docs\\review-notes.md");
+  sendHost({
+    type: "results_update",
+    query: "re",
+    scope_stack: scope,
+    results: [rowA, rowB],
+    selected_index: 0,
+    panel_mode: "search",
+    query_gen: 1,
+    results_gen: 11,
+    force_query_sync: false,
+  });
+  const hotCounts = app.getHotPathRenderCounts();
+  assert.equal(hotCounts.results, 1);
+  assert.equal(hotCounts.resultsVirtualRebuild, 1);
+  for (const skippedKey of [
+    "scopeChips",
+    "headerControls",
+    "contextQuickActions",
+    "multiSelectBar",
+    "clipboardMultiBar",
+    "pinnedSnippets",
+    "filterHints",
+    "onboardingCard",
+    "clipboardDetailPane",
+    "aiStreamCard",
+    "scriptArgPromptCard",
+    "scriptOutputCard",
+    "inlinePreview",
+    "footer",
+  ]) {
+    assert.equal(hotCounts[skippedKey], 0, `${skippedKey} must be skipped on unchanged results_update`);
+  }
+  assert.equal(
+    app.dom.scopeChips.querySelector(".scope-chip"),
+    chipBefore,
+    "unchanged scope chip DOM node must not be torn down on results_update"
+  );
+
+  // 3. Subsequent Lane 2 results_update with identical rows skips virtual DOM teardown while updating selection & results_gen.
+  const mountedRow0Before = app.dom.resultsList.querySelectorAll(".result-row")[0];
+  const mountedRow1Before = app.dom.resultsList.querySelectorAll(".result-row")[1];
+  assert.ok(mountedRow0Before && mountedRow1Before);
+
+  app.resetHotPathRenderCounts();
+  sendHost({
+    type: "results_update",
+    query: "re",
+    scope_stack: scope,
+    results: [
+      makeFileRow("f2", "report-q2.md", "C:\\Docs\\report-q2.md"),
+      makeFileRow("f3", "review-notes.md", "C:\\Docs\\review-notes.md"),
+    ],
+    selected_index: 1,
+    panel_mode: "search",
+    query_gen: 1,
+    results_gen: 12,
+    force_query_sync: false,
+  });
+  const lane2Counts = app.getHotPathRenderCounts();
+  assert.equal(lane2Counts.resultsVirtualRebuild, 0, "identical rows must not rebuild virtual DOM");
+  const mountedAfter = app.dom.resultsList.querySelectorAll(".result-row");
+  assert.equal(mountedAfter[0], mountedRow0Before, "row 0 DOM node preserved");
+  assert.equal(mountedAfter[1], mountedRow1Before, "row 1 DOM node preserved");
+  assert.equal(mountedAfter[0].classList.contains("is-selected"), false);
+  assert.equal(mountedAfter[1].classList.contains("is-selected"), true);
+
+  pressKey("Enter");
+  assert.deepEqual(postedMessages.at(-1), {
+    type: "activate",
+    index: 1,
+    alternate: false,
+    expected_id: "f3",
+    results_gen: 12,
+  });
+});
+
+test("dirty-gated hot path re-renders every banner, toolbar, card, and footer when its state changes", () => {
+  const { app, typeText, sendHost } = bootApp();
+
+  // Seed baseline with captured context and pinned snippets in ambient state, while query is active.
+  sendHost(
+    baseStateUpdate({
+      query: "alpha",
+      results: [makeFileRow("fa", "alpha.txt", "C:\\alpha.txt")],
+      captured_context: { kind: "selection", text: "Hello world", app_name: "Notepad", char_count: 11 },
+      pinned_snippets: [{ id: "sn1", alias: "!sig", title: "Signature", content: "Best regards" }],
+      query_gen: 0,
+      results_gen: 1,
+      force_query_sync: true,
+    })
+  );
+  assert.equal(app.dom.contextQuickActions.hidden, true);
+  assert.equal(app.dom.pinnedSnippets.hidden, true);
+  assert.equal(app.dom.filterHintsStrip.hidden, true);
+
+  // 1. Typing filter token "alpha ext" invalidates filterHints in emitQueryChanged.
+  app.resetHotPathRenderCounts();
+  typeText("alpha ext");
+  assert.equal(app.getHotPathRenderCounts().filterHints, 1);
+  assert.equal(app.dom.filterHintsStrip.hidden, false);
+  assert.ok(app.dom.filterHintsList.querySelectorAll(".filter-chip").length >= 2);
+
+  // 2. Selecting a file for multi-select shows multiSelectBar, and resetting to empty query + empty results via results_update
+  //    clears multiSelectBar while revealing contextQuickActions and pinnedSnippets!
+  app.selectFileRange(0, 0);
+  assert.equal(app.dom.multiSelectBar.hidden, false);
+
+  sendHost(
+    baseStateUpdate({
+      query: "alpha",
+      results: [makeFileRow("fa", "alpha.txt", "C:\\alpha.txt")],
+      captured_context: null,
+      pinned_snippets: [{ id: "sn1", alias: "!sig", title: "Signature", content: "Best regards" }],
+      query_gen: 1,
+      results_gen: 2,
+      force_query_sync: true,
+    })
+  );
+  app.selectFileRange(0, 0);
+  assert.equal(app.dom.multiSelectBar.hidden, false);
+
+  app.resetHotPathRenderCounts();
+  sendHost({
+    type: "results_update",
+    query: "",
+    scope_stack: [],
+    results: [],
+    selected_index: 0,
+    panel_mode: "search",
+    query_gen: 2,
+    results_gen: 3,
+    force_query_sync: true,
+  });
+  const emptyResetCounts = app.getHotPathRenderCounts();
+  assert.equal(emptyResetCounts.headerControls, 1, "clear button & preview button hide on empty reset");
+  assert.equal(emptyResetCounts.multiSelectBar, 1, "multiSelectBar hides when selection auto-clears");
+  assert.equal(emptyResetCounts.pinnedSnippets, 1, "pinnedSnippets appears on empty query/results");
+  assert.equal(emptyResetCounts.footer, 1, "footer legend switches to empty discover mode");
+  assert.equal(app.dom.clearQueryBtn.hidden, true);
+  assert.equal(app.dom.multiSelectBar.hidden, true);
+  assert.equal(app.dom.pinnedSnippets.hidden, false);
+
+  // 3. Restoring capturedContext via state_update and toggling query via results_update updates contextQuickActions & scopeChips.
+  sendHost(
+    baseStateUpdate({
+      query: "doc",
+      results: [makeFileRow("fd", "doc.txt", "C:\\doc.txt")],
+      captured_context: { kind: "selection", text: "Translate me", app_name: "Edge", char_count: 12 },
+      query_gen: 2,
+      results_gen: 4,
+      force_query_sync: true,
+    })
+  );
+  assert.equal(app.dom.contextQuickActions.hidden, true);
+
+  app.resetHotPathRenderCounts();
+  sendHost({
+    type: "results_update",
+    query: "",
+    scope_stack: [],
+    results: [],
+    selected_index: 0,
+    panel_mode: "search",
+    query_gen: 3,
+    results_gen: 5,
+    force_query_sync: true,
+  });
+  assert.equal(app.getHotPathRenderCounts().contextQuickActions, 1);
+  assert.equal(app.dom.contextQuickActions.hidden, false);
+
+  // 4. Folder scope + search_diagnostic + show_onboarding + clipboard mode changes on results_update all re-render cleanly.
+  app.resetHotPathRenderCounts();
+  sendHost({
+    type: "results_update",
+    query: "budget",
+    scope_stack: [{ path: "C:\\Finance", name: "Finance" }],
+    results: [makeFileRow("fb", "budget.xlsx", "C:\\Finance\\budget.xlsx")],
+    selected_index: 0,
+    panel_mode: "search",
+    search_diagnostic: {
+      kind: "scope_restricted",
+      title: "部分目录受限",
+      detail: "1 处受限",
+      action_tab: "index",
+    },
+    query_gen: 4,
+    results_gen: 6,
+    force_query_sync: true,
+  });
+  const scopedCounts = app.getHotPathRenderCounts();
+  assert.equal(scopedCounts.scopeChips, 1);
+  assert.equal(scopedCounts.headerControls, 1);
+  assert.equal(scopedCounts.footer, 1);
+  assert.equal(app.dom.scopeChips.hidden, false);
+  assert.ok(app.dom.statusText.textContent.includes("部分目录受限"));
+
+  app.resetHotPathRenderCounts();
+  sendHost({
+    type: "results_update",
+    query: "",
+    scope_stack: [],
+    results: [],
+    selected_index: 0,
+    panel_mode: "search",
+    show_onboarding: true,
+    query_gen: 5,
+    results_gen: 7,
+    force_query_sync: true,
+  });
+  assert.equal(app.getHotPathRenderCounts().onboardingCard, 1);
+  assert.equal(app.dom.onboardingCard.hidden, false);
+
+  app.resetHotPathRenderCounts();
+  sendHost({
+    type: "results_update",
+    query: "",
+    scope_stack: [],
+    results: [{ ...makeFileRow("c1", "Clip 1", "c1"), kind: "clipboard_item" }],
+    clipboard_items: [{ id: "c1", kind: "text", text: "Clipboard body", source_app: "Code" }],
+    selected_index: 0,
+    panel_mode: "clipboard",
+    show_onboarding: false,
+    query_gen: 6,
+    results_gen: 8,
+    force_query_sync: true,
+  });
+  const clipCounts = app.getHotPathRenderCounts();
+  assert.equal(clipCounts.onboardingCard, 1);
+  assert.equal(clipCounts.clipboardDetailPane, 1);
+  assert.equal(clipCounts.footer, 1);
+  assert.equal(app.dom.onboardingCard.hidden, true);
+  assert.equal(app.dom.clipboardDetailPane.hidden, false);
+  assert.equal(app.dom.clipboardDetailText.textContent, "Clipboard body");
+});

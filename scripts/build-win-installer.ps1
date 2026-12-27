@@ -17,9 +17,11 @@ if ([string]::IsNullOrWhiteSpace($Version) -or $Version -notmatch '^\d+\.\d+\.\d
 }
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$RootCargoToml = Join-Path $RepoRoot "Cargo.toml"
 $WindowsDir = Join-Path $RepoRoot "windows"
 $CargoToml = Join-Path $WindowsDir "Cargo.toml"
 $SourceExe = Join-Path $WindowsDir "target\release\lumen-win.exe"
+$CliExe = Join-Path $RepoRoot "target\release\lumen.exe"
 $GemmaAssetsManifest = Join-Path $RepoRoot "scripts\gemma-assets.json"
 $LicenseFile = Join-Path $RepoRoot "LICENSE"
 $ThirdPartyFile = Join-Path $RepoRoot "THIRD_PARTY.md"
@@ -107,10 +109,21 @@ if (-not $SkipBuild) {
         "--locked",
         "--release"
     )
+    Write-Host "Building lumen CLI release binary..."
+    Invoke-ExternalCommand -Executable "cargo" -Arguments @(
+        "build",
+        "--manifest-path", $RootCargoToml,
+        "--bin", "lumen",
+        "--locked",
+        "--release"
+    )
 }
 
 if (-not (Test-Path -LiteralPath $SourceExe -PathType Leaf)) {
     throw "Expected release executable not found at '$SourceExe'."
+}
+if (-not (Test-Path -LiteralPath $CliExe -PathType Leaf)) {
+    throw "Expected CLI release executable not found at '$CliExe'."
 }
 
 $IsccPath = $null
@@ -156,12 +169,14 @@ $PortableStageDir = Join-Path ([System.IO.Path]::GetTempPath()) ("lumen-portable
 $null = New-Item -ItemType Directory -Force -Path $PortableStageDir
 try {
     $StagedExePath = Join-Path $PortableStageDir "lumen-win.exe"
+    $StagedCliExePath = Join-Path $PortableStageDir "lumen.exe"
     $StagedGemmaPath = Join-Path $PortableStageDir "gemma-assets.json"
     $StagedLicensePath = Join-Path $PortableStageDir "LICENSE"
     $StagedThirdPartyPath = Join-Path $PortableStageDir "THIRD_PARTY.md"
     $StagedPortableFlagPath = Join-Path $PortableStageDir "portable.flag"
 
     Copy-Item -LiteralPath $SourceExe -Destination $StagedExePath -Force
+    Copy-Item -LiteralPath $CliExe -Destination $StagedCliExePath -Force
     Copy-Item -LiteralPath $GemmaAssetsManifest -Destination $StagedGemmaPath -Force
     Copy-Item -LiteralPath $LicenseFile -Destination $StagedLicensePath -Force
     Copy-Item -LiteralPath $ThirdPartyFile -Destination $StagedThirdPartyPath -Force
@@ -169,6 +184,7 @@ try {
 
     Compress-Archive -LiteralPath @(
         $StagedExePath,
+        $StagedCliExePath,
         $StagedGemmaPath,
         $StagedLicensePath,
         $StagedThirdPartyPath,
@@ -196,6 +212,7 @@ if (-not $SkipInstaller) {
     Invoke-ExternalCommand -Executable $IsccPath -Arguments @(
         "/DMyAppVersion=$Version",
         "/DMySourceExe=$SourceExe",
+        "/DMyCliExe=$CliExe",
         "/DMyOutputDir=$DistDir",
         $InstallerScript
     )
@@ -238,6 +255,7 @@ function Test-AuthenticodeArtifact {
 }
 
 $null = Test-AuthenticodeArtifact -ArtifactPath $SourceExe -Required ([bool]$RequireAuthenticode)
+$null = Test-AuthenticodeArtifact -ArtifactPath $CliExe -Required ([bool]$RequireAuthenticode)
 if ($InstallerBuilt) {
     $null = Test-AuthenticodeArtifact -ArtifactPath $SetupExePath -Required ([bool]$RequireAuthenticode)
 }

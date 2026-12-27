@@ -831,7 +831,7 @@ impl ShellRuntime {
                         matched_by: "rag".to_string(),
                     })
                     .collect();
-                let (approval_policy, thinking_level) = {
+                let (approval_policy, thinking_level, web_search) = {
                     let core = self.core.borrow();
                     (
                         crate::settings::parse_agent_approval_policy(
@@ -840,6 +840,7 @@ impl ShellRuntime {
                         crate::settings::parse_agent_thinking_level(
                             &core.settings.agent_thinking_level,
                         ),
+                        core.resolved_web_search_config().into_agent_config(),
                     )
                 };
                 let req = lumen::agent::types::RunRequest {
@@ -868,6 +869,7 @@ impl ShellRuntime {
                     },
                     max_steps: None,
                     locale: Some(locale),
+                    web_search,
                 };
                 let quick_tx = tx.clone();
                 let agent_tx = self.agent_tx.clone();

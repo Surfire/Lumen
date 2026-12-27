@@ -88,11 +88,36 @@ PY
 fi
 
 # Package clean drag-and-drop DMG before ZIP archive generation.
+# Retry boundedly (up to 3 attempts with 2s / 5s backoff) against transient
+# GitHub macos-15 Spotlight / diskimagesd "Resource busy" failures.
 dmg_stage="$work/dmg-root"
+dmg_out="$work/Lumen-macos-universal.dmg"
 mkdir -p "$dmg_stage"
 /usr/bin/ditto "$app" "$dmg_stage/Lumen.app"
 ln -s /Applications "$dmg_stage/Applications"
-/usr/bin/hdiutil create -volname "Lumen" -srcfolder "$dmg_stage" -ov -format UDZO "$work/Lumen-macos-universal.dmg" >/dev/null
+dmg_ok=0
+for attempt in 1 2 3; do
+    rm -f "$dmg_out"
+    if /usr/bin/hdiutil create -volname "Lumen" -srcfolder "$dmg_stage" -ov -format UDZO "$dmg_out" >/dev/null; then
+        dmg_ok=1
+        break
+    fi
+    case "$attempt" in
+        1)
+            echo "warning: hdiutil create failed on attempt 1/3; retrying in 2s..." >&2
+            sleep 2
+            ;;
+        2)
+            echo "warning: hdiutil create failed on attempt 2/3; retrying in 5s..." >&2
+            sleep 5
+            ;;
+    esac
+done
+if [ "$dmg_ok" -ne 1 ] || [ ! -s "$dmg_out" ]; then
+    rm -f "$dmg_out"
+    echo "error: hdiutil create failed after 3 attempts for $dmg_out" >&2
+    exit 1
+fi
 
 /usr/bin/python3 - "$work" "$notes" <<'PY'
 import hashlib

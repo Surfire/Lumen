@@ -1115,6 +1115,7 @@ pub(super) struct ShellRuntime {
     pub(super) last_inactive_hide_at: Cell<Option<Instant>>,
     pub(super) acquiring_foreground: Cell<bool>,
     pub(super) clipboard_coalescer: RefCell<ClipboardUpdateCoalescer>,
+    pub(super) feedback_hud: RefCell<crate::feedback_hud::FeedbackHud>,
     pub(super) last_active_hotkey: Cell<Option<HotKeyConfig>>,
     pub(super) last_active_clipboard_hotkey: Cell<Option<HotKeyConfig>>,
     pub(super) user_data_dir: PathBuf,
@@ -1862,7 +1863,7 @@ impl ShellRuntime {
         active_skill: Option<String>,
         attached_files: Vec<String>,
     ) {
-        let (rt_res, provider_opt, locale, approval_policy, thinking_level) = {
+        let (rt_res, provider_opt, locale, approval_policy, thinking_level, web_search) = {
             let mut core = self.core.borrow_mut();
             (
                 core.ensure_agent_runtime(),
@@ -1870,6 +1871,7 @@ impl ShellRuntime {
                 core.locale().to_string(),
                 crate::settings::parse_agent_approval_policy(&core.settings.agent_approval_policy),
                 crate::settings::parse_agent_thinking_level(&core.settings.agent_thinking_level),
+                core.resolved_web_search_config().into_agent_config(),
             )
         };
         let Some(provider) = provider_opt else {
@@ -1903,6 +1905,7 @@ impl ShellRuntime {
             },
             max_steps: None,
             locale: Some(locale),
+            web_search,
         };
         let tx = self.agent_tx.clone();
         let hwnd_raw = self.hwnd.get();
@@ -2047,12 +2050,21 @@ impl ShellRuntime {
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
         let work = window_monitor_work_area(hwnd);
         let mut cur = RECT::default();
-        let current_rect = unsafe { GetWindowRect(hwnd, &mut cur).is_ok() }.then_some((
+        let current_full_rect = unsafe { GetWindowRect(hwnd, &mut cur).is_ok() }.then_some((
             cur.left,
             cur.top,
-            (cur.right - cur.left).max(1),
+            cur.right - cur.left,
+            cur.bottom - cur.top,
         ));
-        let (x, y, phys_w, phys_h) = compute_resized_window_rect(work, current_rect, logical, dpi);
+        let current_anchor =
+            current_full_rect.map(|(left, top, width, _)| (left, top, width.max(1)));
+        let target = compute_resized_window_rect(work, current_anchor, logical, dpi);
+        if let Some(current) = current_full_rect
+            && !needs_window_resize(current, target)
+        {
+            return;
+        }
+        let (x, y, phys_w, phys_h) = target;
         unsafe {
             let _ = SetWindowPos(
                 hwnd,
@@ -2707,7 +2719,8 @@ impl ShellRuntime {
             selection_enabled,
             &clipboard_ignored_apps,
         );
-        let source_app = if capture.payload.is_some() {
+        let has_payload = capture.payload.is_some();
+        let source_app = if has_payload {
             foreground_app_name()
         } else {
             None
@@ -2715,31 +2728,54 @@ impl ShellRuntime {
         let Ok(mut core) = self.core.try_borrow_mut() else {
             return;
         };
-        match capture.payload {
-            Some(CapturedClipboardPayload::Text(text)) => {
-                core.record_system_clipboard_change(seq, capture.sensitive, Some(text), source_app);
-            }
+        let outcome = match capture.payload {
+            Some(CapturedClipboardPayload::Text(text)) => core
+                .record_system_clipboard_change_with_outcome(
+                    seq,
+                    capture.sensitive,
+                    Some(text),
+                    source_app,
+                ),
             Some(CapturedClipboardPayload::Image {
                 png_bytes,
                 thumbnail_data_uri,
-            }) => {
-                core.record_system_clipboard_image(
+            }) => core.record_system_clipboard_image_with_outcome(
+                seq,
+                capture.sensitive,
+                png_bytes,
+                thumbnail_data_uri,
+                source_app,
+            ),
+            Some(CapturedClipboardPayload::Files(paths)) => core
+                .record_system_clipboard_files_with_outcome(
                     seq,
                     capture.sensitive,
-                    png_bytes,
-                    thumbnail_data_uri,
+                    paths,
                     source_app,
-                );
-            }
-            Some(CapturedClipboardPayload::Files(paths)) => {
-                core.record_system_clipboard_files(seq, capture.sensitive, paths, source_app);
-            }
+                ),
             None => {
-                core.record_system_clipboard_change(seq, capture.sensitive, None, None);
+                core.record_system_clipboard_change_with_outcome(seq, capture.sensitive, None, None)
             }
-        }
+        };
         drop(core);
-        if clipboard_enabled && !capture.skipped_for_remote_bridge {
+        if clipboard_enabled
+            && !capture.sensitive
+            && !capture.skipped_for_remote_bridge
+            && has_payload
+            && let Some(item) = outcome.item()
+        {
+            self.emit_clipboard_feedback(
+                crate::feedback_hud::ClipboardFeedbackAction::Copied,
+                &item.id,
+            );
+        }
+        if clipboard_enabled
+            && !capture.skipped_for_remote_bridge
+            && !matches!(
+                outcome,
+                crate::clipboard::ClipboardRecordOutcome::AlreadyTop(_)
+            )
+        {
             self.push_settings_snapshot();
         }
     }
@@ -3084,6 +3120,52 @@ impl ShellRuntime {
         }
     }
 
+    fn emit_clipboard_feedback(
+        &self,
+        action: crate::feedback_hud::ClipboardFeedbackAction,
+        dedup_key: &str,
+    ) {
+        if self.shutting_down.get() {
+            return;
+        }
+        let Ok((play_sound, show_hud, dark_mode, locale)) = self.core.try_borrow().map(|core| {
+            let s = core.settings();
+            (
+                s.clipboard_feedback_sound,
+                s.clipboard_feedback_hud,
+                core.effective_dark_mode(),
+                core.locale().to_string(),
+            )
+        }) else {
+            return;
+        };
+        if !play_sound && !show_hud {
+            return;
+        }
+        let i18n_key = match action {
+            crate::feedback_hud::ClipboardFeedbackAction::Copied => "clipboard.feedback.copied",
+            crate::feedback_hud::ClipboardFeedbackAction::Pasted => "clipboard.feedback.pasted",
+        };
+        let translated = crate::i18n::t(&locale, i18n_key);
+        let label = if !translated.is_empty() && translated != i18n_key {
+            translated
+        } else {
+            crate::feedback_hud::localized_feedback_label(&locale, action)
+        };
+        if let Ok(mut hud) = self.feedback_hud.try_borrow_mut() {
+            let _ = hud.trigger_with_label(
+                action,
+                dedup_key,
+                label,
+                &locale,
+                dark_mode,
+                play_sound,
+                show_hud,
+                crate::clipboard::current_unix_ms(),
+            );
+        }
+    }
+
     fn finish_clipboard_paste(
         &self,
         result: anyhow::Result<u32>,
@@ -3092,10 +3174,21 @@ impl ShellRuntime {
         clip_ids: &[String],
     ) {
         self.returning_to_history.set(reopen);
-        self.deliver_clipboard_paste(result, target_hwnd, clip_ids);
+        let pasted = self.deliver_clipboard_paste(result, target_hwnd, clip_ids);
         if reopen {
             self.restore_history_focus();
             self.returning_to_history.set(false);
+        }
+        if pasted {
+            let key = if clip_ids.is_empty() {
+                "paste".to_string()
+            } else {
+                clip_ids.join(",")
+            };
+            self.emit_clipboard_feedback(
+                crate::feedback_hud::ClipboardFeedbackAction::Pasted,
+                &key,
+            );
         }
     }
 
@@ -3104,7 +3197,7 @@ impl ShellRuntime {
         result: anyhow::Result<u32>,
         target_hwnd: isize,
         clip_ids: &[String],
-    ) {
+    ) -> bool {
         let is_zh = self.core.borrow().is_zh();
         match result {
             Ok(seq) => {
@@ -3121,8 +3214,9 @@ impl ShellRuntime {
                             self.core
                                 .borrow_mut()
                                 .note_clips_pasted(clip_ids, crate::clipboard::current_unix_ms());
+                            return true;
                         }
-                        return;
+                        return false;
                     }
                 }
                 let msg = if is_zh {
@@ -3131,6 +3225,7 @@ impl ShellRuntime {
                     "Copied to clipboard (press Ctrl+V to paste)"
                 };
                 self.send_toast(msg, false);
+                false
             }
             Err(err) => {
                 let msg = if is_zh {
@@ -3139,6 +3234,7 @@ impl ShellRuntime {
                     format!("Failed to write clipboard: {err}")
                 };
                 self.send_toast(msg, true);
+                false
             }
         }
     }
@@ -3148,6 +3244,11 @@ impl ShellRuntime {
         match write_clipboard_text_with_seq(text) {
             Ok(seq) => {
                 self.core.borrow_mut().mark_clipboard_self_write(seq, true);
+                let key = crate::feedback_hud::feedback_key_for_text(text);
+                self.emit_clipboard_feedback(
+                    crate::feedback_hud::ClipboardFeedbackAction::Copied,
+                    &key,
+                );
                 if let Some(msg) = toast_message {
                     self.send_toast(msg, false);
                 }
@@ -3172,6 +3273,10 @@ impl ShellRuntime {
         match restore_clipboard_item_with_seq(item) {
             Ok(seq) => {
                 self.core.borrow_mut().mark_clipboard_self_write(seq, true);
+                self.emit_clipboard_feedback(
+                    crate::feedback_hud::ClipboardFeedbackAction::Copied,
+                    &item.id,
+                );
                 if let Some(msg) = toast_message {
                     self.send_toast(msg, false);
                 }
@@ -4384,6 +4489,7 @@ impl ShellRuntime {
         }
         self.agent_window.close_and_destroy();
         self.settings_window.close_and_destroy();
+        self.feedback_hud.borrow_mut().close_and_destroy();
         if let Some(mut wv) = self.floating_webview.borrow_mut().take() {
             wv.close();
         }
@@ -4634,6 +4740,7 @@ pub fn run_desktop_shell(start_hidden: bool) -> Result<()> {
         last_inactive_hide_at: Cell::new(None),
         acquiring_foreground: Cell::new(false),
         clipboard_coalescer: RefCell::new(ClipboardUpdateCoalescer::default()),
+        feedback_hud: RefCell::new(crate::feedback_hud::FeedbackHud::new()),
         last_active_hotkey: Cell::new(None),
         last_active_clipboard_hotkey: Cell::new(None),
         user_data_dir: _user_data_dir_init.clone(),
@@ -5560,6 +5667,7 @@ fn handle_main_message(
         }
         WM_DESTROY => {
             let _ = unsafe { RemoveClipboardFormatListener(hwnd) };
+            runtime.feedback_hud.borrow_mut().close_and_destroy();
             runtime.tray.borrow_mut().remove();
             runtime.quicklook_hook.borrow_mut().uninstall();
             if let Some(mut rec) = runtime.hotkey_recorder.borrow_mut().take() {
@@ -5702,5 +5810,48 @@ unsafe extern "system" fn floating_wnd_proc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// Returns `true` when the target window rect `(x, y, width, height)` differs from `current`.
+#[inline]
+fn needs_window_resize(current: (i32, i32, i32, i32), target: (i32, i32, i32, i32)) -> bool {
+    current != target
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn needs_window_resize_skips_identical_rect_and_detects_geometry_changes() {
+        let rect = (620, 180, 680, 420);
+        assert!(
+            !needs_window_resize(rect, rect),
+            "identical (x, y, w, h) must skip SetWindowPos"
+        );
+
+        // Height change (e.g. empty search bar -> populated results list).
+        assert!(needs_window_resize((620, 180, 680, 74), rect));
+        // Symmetric width change (e.g. inline preview 680 -> 860 shifts x and w).
+        assert!(needs_window_resize(rect, (530, 180, 860, 460)));
+        // Position-only changes (x or y clamped inside monitor work area).
+        assert!(needs_window_resize(rect, (621, 180, 680, 420)));
+        assert!(needs_window_resize(rect, (620, 181, 680, 420)));
+        // Width-only or height-only delta of 1 physical pixel.
+        assert!(needs_window_resize(rect, (620, 180, 681, 420)));
+        assert!(needs_window_resize(rect, (620, 180, 680, 421)));
+    }
+
+    #[test]
+    fn needs_window_resize_reaches_steady_state_after_compute_resized_window_rect() {
+        let work = (0, 0, 1920, 1040);
+        let first = compute_resized_window_rect(work, Some((620, 180, 680)), (860, 460), 96);
+        assert!(needs_window_resize((620, 180, 680, 400), first));
+
+        let second =
+            compute_resized_window_rect(work, Some((first.0, first.1, first.2)), (860, 460), 96);
+        assert_eq!(first, second);
+        assert!(!needs_window_resize(first, second));
     }
 }

@@ -5,8 +5,13 @@ pub mod mcp;
 pub mod personal;
 pub mod search;
 pub mod system;
+pub mod web;
 
-use crate::agent::provider::ToolSchema;
+use crate::agent::{
+    policy::is_allowed_headless_readonly_tool,
+    provider::ToolSchema,
+    types::{AgentRunMode, WebSearchConfig},
+};
 use serde_json::json;
 
 pub fn all_tool_schemas() -> Vec<ToolSchema> {
@@ -65,4 +70,35 @@ pub fn all_tool_schemas() -> Vec<ToolSchema> {
             parameters: personal::save_workflow_schema(),
         },
     ]
+}
+
+/// Builds the active tool schema list for `mode` and optional `web_cfg`.
+///
+/// - `web_search` is exposed ONLY when `web_cfg.enabled && !web_cfg.provider.trim().is_empty()`.
+/// - `web_fetch` is exposed ONLY when `web_cfg.enabled || web_cfg.allow_web_fetch`.
+/// - `HeadlessReadonly` hard-filters schemas through [`is_allowed_headless_readonly_tool`],
+///   stripping `run_shell` and all L1/L2 tools.
+pub fn tool_schemas_for_run(
+    mode: AgentRunMode,
+    web_cfg: Option<&WebSearchConfig>,
+) -> Vec<ToolSchema> {
+    let mut schemas = all_tool_schemas();
+    if web_cfg.is_some_and(WebSearchConfig::search_enabled) {
+        schemas.push(ToolSchema {
+            name: "web_search".to_owned(),
+            description: "Search the public web using the user's configured search API (read-only). Use for external documentation, release notes, or current web facts not present in local files.".to_owned(),
+            parameters: web::web_search_schema(),
+        });
+    }
+    if web_cfg.is_some_and(WebSearchConfig::fetch_enabled) {
+        schemas.push(ToolSchema {
+            name: "web_fetch".to_owned(),
+            description: "Fetch a public http:// or https:// web page and extract clean readable Markdown/text (read-only; blocks loopback, private LAN, and cloud metadata IPs).".to_owned(),
+            parameters: web::web_fetch_schema(),
+        });
+    }
+    if mode == AgentRunMode::HeadlessReadonly {
+        schemas.retain(|s| is_allowed_headless_readonly_tool(&s.name, web_cfg));
+    }
+    schemas
 }

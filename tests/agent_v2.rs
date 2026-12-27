@@ -378,6 +378,7 @@ fn allow_session_on_l1_does_not_disable_l2_shell_approval() {
                 context: ContextAttachment::default(),
                 max_steps: None,
                 locale: Some("en".to_owned()),
+                web_search: None,
             },
             move |ev| {
                 let _ = tx.send(ev);
@@ -480,6 +481,7 @@ fn mid_batch_cancel_persists_synthetic_tool_rows_and_followup_turn_succeeds() {
                 context: ContextAttachment::default(),
                 max_steps: None,
                 locale: Some("en".to_owned()),
+                web_search: None,
             },
             move |ev| {
                 let _ = tx.send(ev);
@@ -558,6 +560,7 @@ fn mid_batch_cancel_persists_synthetic_tool_rows_and_followup_turn_succeeds() {
                 context: ContextAttachment::default(),
                 max_steps: None,
                 locale: Some("en".to_owned()),
+                web_search: None,
             },
             move |ev| {
                 let _ = tx2.send(ev);
@@ -791,6 +794,7 @@ fn anthropic_prompt_caching_and_thinking_signature_roundtrip() {
                 context: ContextAttachment::default(),
                 max_steps: None,
                 locale: Some("en".to_owned()),
+                web_search: None,
             },
             move |ev| {
                 let _ = tx.send(ev);
@@ -1089,6 +1093,7 @@ fn parallel_l0_tools_run_concurrently_and_merge_deterministically() {
                 context: ContextAttachment::default(),
                 max_steps: None,
                 locale: Some("en".to_owned()),
+                web_search: None,
             },
             move |ev| {
                 let _ = tx.send(ev);
@@ -1218,6 +1223,7 @@ fn multimodal_read_file_multi_hunk_edit_search_modes_and_rolling_compaction() {
                     context: ContextAttachment::default(),
                     max_steps: None,
                     locale: Some("en".to_owned()),
+                    web_search: None,
                 },
                 move |ev| {
                     let _ = tx.send(ev);
@@ -1440,6 +1446,7 @@ fn multimodal_read_file_multi_hunk_edit_search_modes_and_rolling_compaction() {
                 context: ContextAttachment::default(),
                 max_steps: None,
                 locale: Some("en".to_owned()),
+                web_search: None,
             },
             move |ev| {
                 let _ = tx_c.send(ev);
@@ -1788,6 +1795,7 @@ fn stdio_and_http_mcp_client_discovery_call_timeout_and_approval_gating() {
                 context: ContextAttachment::default(),
                 max_steps: None,
                 locale: Some("en".to_owned()),
+                web_search: None,
             },
             move |ev| {
                 let _ = tx.send(ev);
@@ -2089,6 +2097,7 @@ fn p1_3_restore_backup_rpc_resolves_relative_path_against_session_workspace() {
                 context: ContextAttachment::default(),
                 max_steps: None,
                 locale: Some("en".to_owned()),
+                web_search: None,
             },
             move |ev| {
                 let _ = tx.send(ev);
@@ -2413,6 +2422,7 @@ fn p1_5_mcp_oom_guard_pgid_grandchild_sweep_and_persistent_pool() {
                 context: ContextAttachment::default(),
                 max_steps: None,
                 locale: Some("en".to_owned()),
+                web_search: None,
             },
             move |ev| {
                 let _ = tx.send(ev);
@@ -2500,6 +2510,7 @@ fn p1_6_multiturn_attachments_compaction_invariants_and_session_guard() {
                 },
                 max_steps: None,
                 locale: Some("en".to_owned()),
+                web_search: None,
             },
             move |ev| {
                 let _ = tx1.send(ev);
@@ -2537,6 +2548,7 @@ fn p1_6_multiturn_attachments_compaction_invariants_and_session_guard() {
                 context: ContextAttachment::default(),
                 max_steps: None,
                 locale: Some("en".to_owned()),
+                web_search: None,
             },
             move |ev| {
                 let _ = tx2.send(ev);
@@ -2810,6 +2822,7 @@ fn p1_6_multiturn_attachments_compaction_invariants_and_session_guard() {
                 context: ContextAttachment::default(),
                 max_steps: None,
                 locale: Some("en".to_owned()),
+                web_search: None,
             },
             move |ev| {
                 let _ = tx_a.send(ev);
@@ -2897,6 +2910,7 @@ fn p1_6_multiturn_attachments_compaction_invariants_and_session_guard() {
                 context: ContextAttachment::default(),
                 max_steps: None,
                 locale: Some("en".to_owned()),
+                web_search: None,
             },
             move |ev| {
                 let _ = tx_l1.send(ev);
@@ -2935,6 +2949,7 @@ fn p1_6_multiturn_attachments_compaction_invariants_and_session_guard() {
             context: ContextAttachment::default(),
             max_steps: None,
             locale: Some("en".to_owned()),
+            web_search: None,
         },
         |_| {},
     );
@@ -2965,6 +2980,7 @@ fn p1_6_multiturn_attachments_compaction_invariants_and_session_guard() {
             context: ContextAttachment::default(),
             max_steps: None,
             locale: Some("en".to_owned()),
+            web_search: None,
         },
         move |ev| {
             let _ = tx_o.send(ev);
@@ -3019,6 +3035,7 @@ fn p1_6_multiturn_attachments_compaction_invariants_and_session_guard() {
                 context: ContextAttachment::default(),
                 max_steps: None,
                 locale: Some("en".to_owned()),
+                web_search: None,
             },
             move |ev| {
                 let _ = tx_e.send(ev);
@@ -3270,6 +3287,7 @@ fn p1_7_pdf_page_sql_and_multifile_preassembly_first_turn() {
                 },
                 max_steps: None,
                 locale: Some("en".to_owned()),
+                web_search: None,
             },
             move |ev| {
                 let _ = tx.send(ev);
@@ -3383,6 +3401,7 @@ fn structured_error_events_and_retry_without_duplicate_user_message() {
         context: ContextAttachment::default(),
         max_steps: None,
         locale: Some("en".to_owned()),
+        web_search: None,
     };
 
     // Attempt 1: HTTP 429 -> rate_limited, retryable, wait_and_retry, retry_after_secs=5

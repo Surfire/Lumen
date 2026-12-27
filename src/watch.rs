@@ -216,6 +216,8 @@ mod engine {
     }
 
     pub(super) const MIN_UPDATE_INTERVAL: Duration = Duration::from_millis(300);
+    #[cfg(target_os = "macos")]
+    pub(super) const NOOP_CURSOR_SAVE_INTERVAL: Duration = Duration::from_secs(20);
     pub(super) const QUEUE_CAPACITY: usize = 32_768;
     const BATCH_SIZE: usize = 512;
     pub(super) const REPLAY_LIMIT: Duration = Duration::from_secs(4);
@@ -812,6 +814,7 @@ mod engine {
             start: &impl Fn(&Arc<Sink>, Option<(&backend::Journal, u64)>) -> Result<S>,
         ) -> Result<(Self, bool)> {
             let roots = configured_watches(coverage);
+            let db_path = conn_db_path(conn);
             let journal = persistent
                 .then(|| backend::Journal::open(coverage, &roots))
                 .flatten();
@@ -822,7 +825,8 @@ mod engine {
                     None
                 };
                 if let Some(cursor) = previous.or_else(|| journal.current_id()) {
-                    let (sink, receiver) = Sink::new(coverage, roots.clone(), true);
+                    let (sink, receiver) =
+                        Sink::new(coverage, roots.clone(), db_path.clone(), true);
                     let start_replay = Some((&journal, cursor));
                     match start(&sink, start_replay) {
                         Ok(stream) => {
@@ -844,7 +848,7 @@ mod engine {
                 }
             }
 
-            let (sink, receiver) = Sink::new(coverage, roots, false);
+            let (sink, receiver) = Sink::new(coverage, roots, db_path, false);
             let stream = match start(&sink, None) {
                 Ok(stream) => stream,
                 Err(error) => {
@@ -919,10 +923,11 @@ mod engine {
             start: &impl Fn(&Arc<Sink>, Option<(&backend::Journal, u64)>) -> Result<S>,
         ) -> Result<(Self, bool)> {
             let roots = configured_watches(coverage);
+            let db_path = conn_db_path(conn);
             let journal = persistent
                 .then(|| backend::Journal::open(coverage, &roots))
                 .flatten();
-            let (sink, receiver) = Sink::new(coverage, roots, journal.is_some());
+            let (sink, receiver) = Sink::new(coverage, roots, db_path, journal.is_some());
             // Start live ReadDirectoryChangesW watchers FIRST so every mutation
             // after the USN fence is buffered in `receiver`.
             let stream = match start(&sink, None) {
@@ -2257,8 +2262,25 @@ mod engine {
         let mut batch = Vec::new();
         #[cfg(target_os = "macos")]
         let mut pending_cursor = sub.cursor;
+        #[cfg(target_os = "macos")]
+        let mut verified_cursor = sub.cursor;
+        #[cfg(target_os = "macos")]
+        let mut last_cursor_saved = periodic_at(last_reconciled);
+        #[cfg(target_os = "macos")]
+        let mut unsaved_real_change = false;
         loop {
             if stopped() {
+                #[cfg(target_os = "macos")]
+                flush_shutdown_cursor(
+                    conn,
+                    &mut sub,
+                    None,
+                    verified_cursor,
+                    false,
+                    &coalescer,
+                    pending_recovery,
+                    &unreadable_targets,
+                )?;
                 return Ok(());
             }
             let now = Instant::now();
@@ -2279,6 +2301,16 @@ mod engine {
             if let Some(deadline) = coalescer.next_deadline() {
                 wait = wait.min(deadline.saturating_duration_since(now));
             }
+            #[cfg(target_os = "macos")]
+            if sub.journal.is_some()
+                && verified_cursor > sub.cursor
+                && !coalescer.has_pending()
+                && !pending_recovery
+                && unreadable_targets.is_empty()
+            {
+                let cursor_elapsed = periodic_at(now).saturating_duration_since(last_cursor_saved);
+                wait = wait.min(NOOP_CURSOR_SAVE_INTERVAL.saturating_sub(cursor_elapsed));
+            }
             if stop.is_some_and(|signal| signal.needs_poll()) {
                 wait = wait.min(STOP_POLL_INTERVAL);
             }
@@ -2287,12 +2319,34 @@ mod engine {
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => {
                     if stopped() {
+                        #[cfg(target_os = "macos")]
+                        flush_shutdown_cursor(
+                            conn,
+                            &mut sub,
+                            None,
+                            verified_cursor,
+                            false,
+                            &coalescer,
+                            pending_recovery,
+                            &unreadable_targets,
+                        )?;
                         return Ok(());
                     }
                     anyhow::bail!("filesystem notification queue closed")
                 }
             };
             if stopped() {
+                #[cfg(target_os = "macos")]
+                flush_shutdown_cursor(
+                    conn,
+                    &mut sub,
+                    first,
+                    verified_cursor,
+                    false,
+                    &coalescer,
+                    pending_recovery,
+                    &unreadable_targets,
+                )?;
                 return Ok(());
             }
             let mut targets = BTreeMap::new();
@@ -2316,6 +2370,23 @@ mod engine {
                     Event::Lost => {}
                     Event::Stop => {
                         if stopped() {
+                            #[cfg(target_os = "macos")]
+                            {
+                                let no_unapplied = targets.is_empty() && batch.is_empty();
+                                if no_unapplied {
+                                    verified_cursor = verified_cursor.max(pending_cursor);
+                                }
+                                flush_shutdown_cursor(
+                                    conn,
+                                    &mut sub,
+                                    None,
+                                    verified_cursor,
+                                    !no_unapplied,
+                                    &coalescer,
+                                    pending_recovery,
+                                    &unreadable_targets,
+                                )?;
+                            }
                             return Ok(());
                         }
                     }
@@ -2380,6 +2451,9 @@ mod engine {
                 #[cfg(target_os = "macos")]
                 {
                     pending_cursor = sub.cursor;
+                    verified_cursor = sub.cursor;
+                    last_cursor_saved = periodic_at(Instant::now());
+                    unsaved_real_change = false;
                 }
                 last_reconciled = Instant::now();
                 next_periodic = periodic_at(last_reconciled) + periodic;
@@ -2437,6 +2511,10 @@ mod engine {
                     let outcome = apply_changes_tracked(conn, &coverage, targets)
                         .context("commit filesystem changes to watch index")?;
                     pending_update |= outcome.changed;
+                    #[cfg(target_os = "macos")]
+                    {
+                        unsaved_real_change |= outcome.changed;
+                    }
                     if outcome.unreadable_overflow {
                         report_unreadable(&outcome.stats);
                         unreadable_targets.clear();
@@ -2489,6 +2567,10 @@ mod engine {
                     let outcome = apply_changes_tracked(conn, &coverage, retry_batch)
                         .context("recheck unreadable watch entries")?;
                     pending_update |= outcome.changed;
+                    #[cfg(target_os = "macos")]
+                    {
+                        unsaved_real_change |= outcome.changed;
+                    }
                     if outcome.unreadable_overflow {
                         report_unreadable(&outcome.stats);
                         unreadable_targets.clear();
@@ -2542,13 +2624,28 @@ mod engine {
                     }
                 }
                 #[cfg(target_os = "macos")]
-                if !coalescer.has_pending()
+                if sub.journal.is_some()
+                    && !coalescer.has_pending()
                     && pending_cursor > sub.cursor
                     && !pending_recovery
                     && unreadable_targets.is_empty()
                     && !sub.sink.lost.load(Ordering::Acquire)
                 {
-                    sub.save(conn, pending_cursor)?;
+                    verified_cursor = pending_cursor;
+                    let cursor_now = periodic_at(Instant::now());
+                    if unsaved_real_change
+                        || cursor_now.saturating_duration_since(last_cursor_saved)
+                            >= NOOP_CURSOR_SAVE_INTERVAL
+                    {
+                        sub.save(conn, verified_cursor)?;
+                        last_cursor_saved = cursor_now;
+                        unsaved_real_change = false;
+                    }
+                } else if pending_recovery
+                    || !unreadable_targets.is_empty()
+                    || sub.sink.lost.load(Ordering::Acquire)
+                {
+                    verified_cursor = sub.cursor;
                 }
             }
             if pending_update && last_emitted.elapsed() >= min_update_interval {
@@ -2557,6 +2654,45 @@ mod engine {
                 pending_update = false;
             }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::too_many_arguments)]
+    fn flush_shutdown_cursor<S>(
+        conn: &Connection,
+        sub: &mut Subscription<S>,
+        first: Option<Event>,
+        mut verified_cursor: u64,
+        has_unapplied_batch: bool,
+        coalescer: &BurstCoalescer,
+        pending_recovery: bool,
+        unreadable_targets: &BTreeMap<PathBuf, bool>,
+    ) -> Result<()> {
+        if !has_unapplied_batch {
+            for event in first.into_iter().chain(sub.receiver.try_iter()) {
+                match event {
+                    Event::Checkpoint { id, .. } => verified_cursor = verified_cursor.max(id),
+                    Event::Stop => {}
+                    Event::Change(_) | Event::Lost => break,
+                }
+            }
+        }
+        if verified_cursor > sub.cursor
+            && !coalescer.has_pending()
+            && !pending_recovery
+            && unreadable_targets.is_empty()
+            && !sub.sink.lost.load(Ordering::Acquire)
+        {
+            sub.save(conn, verified_cursor)?;
+        }
+        Ok(())
+    }
+
+    fn conn_db_path(conn: &Connection) -> PathBuf {
+        conn.path()
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_default()
     }
 
     fn add_target(targets: &mut BTreeMap<PathBuf, bool>, change: Change) {
@@ -2639,7 +2775,7 @@ mod engine {
         replay: Option<(&backend::Journal, u64)>,
     ) -> Result<StreamHandle> {
         if let Some((journal, cursor)) = replay {
-            return fsevents::Stream::start(&journal.paths(), sink, Some((journal.device, cursor)))
+            return fsevents::Stream::start(journal.paths(), sink, Some((journal.device, cursor)))
                 .map(Some);
         }
         let roots = sink
@@ -2840,13 +2976,16 @@ mod engine {
         coverage: Arc<Coverage>,
         pub(super) roots: Vec<PathBuf>,
         #[cfg_attr(windows, allow(dead_code))]
+        pub(super) db_path: PathBuf,
+        #[cfg_attr(windows, allow(dead_code))]
         checkpointing: bool,
     }
 
     impl Sink {
-        fn new(
+        pub(super) fn new(
             coverage: &Arc<Coverage>,
             roots: Vec<PathBuf>,
+            db_path: PathBuf,
             checkpointing: bool,
         ) -> (Arc<Self>, Receiver<Event>) {
             let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
@@ -2856,10 +2995,26 @@ mod engine {
                     lost: AtomicBool::new(false),
                     coverage: coverage.clone(),
                     roots,
+                    db_path,
                     checkpointing,
                 }),
                 receiver,
             )
+        }
+
+        #[cfg(target_os = "macos")]
+        pub(super) fn filter_exclusions(&self, exclusions: Vec<PathBuf>) -> Vec<PathBuf> {
+            let scope = &self.coverage.scope;
+            exclusions
+                .into_iter()
+                .filter(|ex| {
+                    !scope
+                        .allow
+                        .iter()
+                        .chain(scope.content_roots.iter().flatten())
+                        .any(|anchor| anchor.starts_with(ex))
+                })
+                .collect()
         }
 
         pub(super) fn lost(&self) {
@@ -3201,7 +3356,7 @@ mod engine {
                 )
                 .unwrap(),
             );
-            let (sink, receiver) = Sink::new(&coverage, vec![root], true);
+            let (sink, receiver) = Sink::new(&coverage, vec![root], PathBuf::new(), true);
             assert!(sink.native_change(
                 Path::new(r"C:\lumencasetest\docs\Sub\File.txt"),
                 42,
@@ -4774,6 +4929,437 @@ mod macos {
                 "post-Ready recovery_cooldown must reconcile missed startup changes"
             );
             assert!(starts.get() >= 2, "expected recovery subscription re-arm");
+        }
+
+        #[test]
+        fn noop_cursor_updates_throttle_until_interval_and_flush_on_change_or_shutdown() {
+            let dir = TestDirectory::new();
+            let root = dir.0.join("root");
+            fs::create_dir_all(&root).unwrap();
+            let seed = root.join("seed.txt");
+            fs::write(&seed, "unchanged").unwrap();
+            let db = absolute(&dir.0.join("index.sqlite")).unwrap();
+            let (mut conn, _lease) = open_write(&db, true).unwrap();
+            let coverage = Arc::new(
+                Coverage::new(
+                    db.clone(),
+                    &Scope {
+                        roots: vec![root.clone()],
+                        ..Scope::default()
+                    },
+                )
+                .unwrap(),
+            );
+            resume::install_invalidation(&conn).unwrap();
+
+            let load_saved_cursor = || -> Option<u64> {
+                let reader = crate::open_read(&db).unwrap();
+                resume::Journal::open(&coverage, &configured_watches(&coverage))
+                    .unwrap()
+                    .load(&reader, &coverage.scope)
+                    .unwrap()
+            };
+
+            let clock = Arc::new(TestClock::default());
+            let stop = crate::WatchStop::new();
+            let sink_slot = Arc::new(std::sync::Mutex::new(None::<Arc<Sink>>));
+            let sink_slot_start = Arc::clone(&sink_slot);
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let (updated_tx, updated_rx) = std::sync::mpsc::channel();
+
+            let real_file = root.join("real_change.txt");
+
+            std::thread::scope(|scope_threads| {
+                let stop_ref = &stop;
+                let sink_ref = &sink_slot;
+                let coverage_ref = &coverage;
+                let load_ref = &load_saved_cursor;
+                let seed_ref = &seed;
+                let real_ref = &real_file;
+                let dir_ref = &dir.0;
+                let clock_bg = Arc::clone(&clock);
+                let driver_handle = scope_threads.spawn(move || {
+                    struct StopGuard<'a>(&'a crate::WatchStop);
+                    impl Drop for StopGuard<'_> {
+                        fn drop(&mut self) {
+                            self.0.stop();
+                        }
+                    }
+                    let _stop_guard = StopGuard(stop_ref);
+
+                    ready_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("expected WatchEvent::Ready");
+                    let sink = sink_ref.lock().unwrap().clone().unwrap();
+                    let c0 = load_ref().expect("initial cursor must be saved at Ready");
+                    // Advance the volume FSEvents watermark by >= 5 so `Journal::load`'s
+                    // `id <= current_id()` sanity bound accepts `c0 + 1 ..= c0 + 5`.
+                    let journal_probe =
+                        resume::Journal::open(coverage_ref, &configured_watches(coverage_ref))
+                            .unwrap();
+                    let bump_deadline = Instant::now() + Duration::from_secs(3);
+                    let mut seq = 0usize;
+                    while journal_probe.current_id().unwrap() < c0 + 5
+                        && Instant::now() < bump_deadline
+                    {
+                        for _ in 0..8 {
+                            seq += 1;
+                            let p = dir_ref.join(format!("bump_{seq}.tmp"));
+                            fs::write(&p, "x").unwrap();
+                            let _ = fs::remove_file(&p);
+                        }
+                        if journal_probe.current_id().unwrap() < c0 + 5 {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                    let head = journal_probe.current_id().unwrap();
+                    assert!(
+                        head >= c0 + 5,
+                        "expected FSEvents ID headroom ({head} vs {c0})"
+                    );
+
+                    // 1. Consecutive no-op cursor advances before NOOP_CURSOR_SAVE_INTERVAL (19s < 20s)
+                    // must NOT write to SQLite.
+                    clock_bg.advance(Duration::from_secs(10));
+                    sink.change(seed_ref, c0 + 1, false, false, false);
+                    sink.checkpoint(c0 + 1, false);
+                    std::thread::sleep(Duration::from_millis(40));
+                    assert_eq!(
+                        load_ref(),
+                        Some(c0),
+                        "no-op cursor at 10s must be throttled"
+                    );
+
+                    clock_bg.advance(Duration::from_secs(9));
+                    sink.change(seed_ref, c0 + 2, false, false, false);
+                    sink.checkpoint(c0 + 2, false);
+                    std::thread::sleep(Duration::from_millis(40));
+                    assert_eq!(
+                        load_ref(),
+                        Some(c0),
+                        "consecutive no-op cursor at 19s (< 20s) must still be throttled"
+                    );
+
+                    // 2. Once NOOP_CURSOR_SAVE_INTERVAL (20s) elapses, no-op cursor persists.
+                    clock_bg.advance(Duration::from_secs(1));
+                    sink.change(seed_ref, c0 + 3, false, false, false);
+                    sink.checkpoint(c0 + 3, false);
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while load_ref() != Some(c0 + 3) && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                    assert_eq!(
+                        load_ref(),
+                        Some(c0 + 3),
+                        "no-op cursor must persist once 20s interval elapses"
+                    );
+
+                    // 3. Immediate real change (`outcome.changed == true`) flushes cursor immediately
+                    // even when 0s has elapsed since the previous save.
+                    fs::write(real_ref, "new indexed file").unwrap();
+                    sink.change(real_ref, c0 + 4, false, false, false);
+                    sink.checkpoint(c0 + 4, false);
+                    updated_rx
+                        .recv_timeout(Duration::from_secs(2))
+                        .expect("expected WatchEvent::Updated for real change");
+                    assert_eq!(
+                        load_ref(),
+                        Some(c0 + 4),
+                        "real index mutation must flush cursor immediately without 20s throttle"
+                    );
+
+                    // 4. Subsequent no-op cursor is throttled in memory, then flushed immediately on
+                    // clean watch shutdown (`stop.stop()`).
+                    sink.change(seed_ref, c0 + 5, false, false, false);
+                    sink.checkpoint(c0 + 5, false);
+                    std::thread::sleep(Duration::from_millis(40));
+                    assert_eq!(
+                        load_ref(),
+                        Some(c0 + 4),
+                        "post-change no-op cursor must be throttled before shutdown"
+                    );
+                    stop_ref.stop();
+                    c0 + 5
+                });
+
+                maintain_with_stop(
+                    &mut conn,
+                    Arc::clone(&coverage),
+                    MaintenancePolicy {
+                        periodic: Duration::from_secs(3600),
+                        recovery_cooldown: Duration::from_secs(30),
+                        persistent: true,
+                        guarded_cache: false,
+                        min_update_interval: Duration::from_millis(10),
+                        burst_quiet: BURST_QUIET,
+                        burst_max_hold: BURST_MAX_HOLD,
+                        periodic_clock: Some(clock),
+                    },
+                    &crate::WindowsInitialIndexPolicy::default(),
+                    None,
+                    Some(StopSignal::Control(&stop)),
+                    |s, _| {
+                        *sink_slot_start.lock().unwrap() = Some(Arc::clone(s));
+                        Ok(())
+                    },
+                    |event| {
+                        match event {
+                            WatchEvent::Ready => {
+                                let _ = ready_tx.send(());
+                            }
+                            WatchEvent::Updated => {
+                                let _ = updated_tx.send(());
+                            }
+                            WatchEvent::Cached => {}
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap();
+
+                let expected_final = driver_handle.join().unwrap();
+                assert_eq!(
+                    load_saved_cursor(),
+                    Some(expected_final),
+                    "clean watch shutdown must flush throttled pending cursor"
+                );
+            });
+        }
+
+        #[test]
+        fn multi_root_live_fsevents_and_replay_exclude_caches_and_siblings() {
+            let dir = TestDirectory::new();
+            let root_a = dir.0.join("apps");
+            let root_b = dir.0.join("user_home");
+            let docs_a = root_a.join("docs");
+            let docs_b = root_b.join("docs");
+            let sibling_c = dir.0.join("unwatched_var");
+            let caches_b = root_b.join("Library/Caches");
+            let db_dir = root_b.join("Library/Application Support/Lumen");
+            for d in [&docs_a, &docs_b, &sibling_c, &caches_b, &db_dir] {
+                fs::create_dir_all(d).unwrap();
+            }
+            let db = db_dir.join("index.sqlite");
+            let scope = Scope {
+                roots: vec![root_a.clone(), root_b.clone()],
+                ..Scope::default()
+            };
+            let coverage = Arc::new(Coverage::new(db.clone(), &scope).unwrap());
+            let roots = configured_watches(&coverage);
+            let journal = resume::Journal::open(&coverage, &roots)
+                .expect("multi-root Data-volume scope must open Journal");
+            assert_eq!(journal.paths().len(), 2);
+
+            // Part 1: Direct kernel FSEvents stream verification on multi-root `RelativeToDevice`.
+            // Even when userspace `Coverage::allows` would allow `/private/tmp/.../Library/Caches/*`,
+            // `FSEventStreamSetExclusionPaths` must suppress file events inside `caches_b` and `db_dir`,
+            // and multi-root scoping must suppress `sibling_c`.
+            let fence = journal.current_id().unwrap();
+            let (raw_sink, raw_rx) = Sink::new(&coverage, roots.clone(), db.clone(), true);
+            let stream = super::super::fsevents::Stream::start(
+                journal.paths(),
+                &raw_sink,
+                Some((journal.device, fence)),
+            )
+            .expect("multi-root device-relative FSEvents stream must start");
+
+            let mut saw_history_done = false;
+            let hist_deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < hist_deadline {
+                if let Ok(Event::Checkpoint {
+                    history_done: true, ..
+                }) = raw_rx.recv_timeout(Duration::from_millis(100))
+                {
+                    saw_history_done = true;
+                    break;
+                }
+            }
+            assert!(
+                saw_history_done,
+                "multi-root device-relative stream must emit aggregated history_done"
+            );
+
+            // Causally flush asynchronous `fseventsd` ingestion of the setup `create_dir_all`
+            // calls before measuring kernel exclusion behavior: `FSEventStreamSetExclusionPaths`
+            // filters descendants beneath excluded directories, whereas the initial `mkdir` event
+            // on `Library/Caches` itself can arrive after `fence` if `fseventsd` lags behind VFS.
+            let flush_a = docs_a.join("setup_flush_a.txt");
+            let flush_b = docs_b.join("setup_flush_b.txt");
+            fs::write(&flush_a, "flush").unwrap();
+            fs::write(&flush_b, "flush").unwrap();
+            let mut flushed_a = false;
+            let mut flushed_b = false;
+            let flush_deadline = Instant::now() + Duration::from_secs(5);
+            while (!flushed_a || !flushed_b) && Instant::now() < flush_deadline {
+                if let Ok(Event::Change(change)) = raw_rx.recv_timeout(Duration::from_millis(100)) {
+                    if change.path == flush_a {
+                        flushed_a = true;
+                    }
+                    if change.path == flush_b {
+                        flushed_b = true;
+                    }
+                }
+            }
+            assert!(
+                flushed_a && flushed_b,
+                "expected causal setup flush markers on both roots (flushed_a={flushed_a}, flushed_b={flushed_b})"
+            );
+            while raw_rx.try_recv().is_ok() {}
+
+            let cache_noise = caches_b.join("safari_cache_noise.txt");
+            let cache_nested = caches_b.join("nested_cache/deep_noise.txt");
+            let db_noise = db_dir.join("wal_churn.tmp");
+            let sibling_noise = sibling_c.join("unwatched_noise.txt");
+            let live_a = docs_a.join("kernel_alpha.txt");
+            let live_b = docs_b.join("kernel_beta.txt");
+            fs::write(&sibling_noise, "ignore").unwrap();
+            fs::create_dir_all(cache_nested.parent().unwrap()).unwrap();
+            fs::write(&cache_noise, "ignore").unwrap();
+            fs::write(&cache_nested, "ignore").unwrap();
+            fs::write(&db_noise, "ignore").unwrap();
+            fs::write(&live_a, "a").unwrap();
+            fs::write(&live_b, "b").unwrap();
+
+            let mut got_a = false;
+            let mut got_b = false;
+            let mut observed_paths = Vec::new();
+            let live_deadline = Instant::now() + Duration::from_secs(5);
+            while (!got_a || !got_b) && Instant::now() < live_deadline {
+                if let Ok(Event::Change(change)) = raw_rx.recv_timeout(Duration::from_millis(100)) {
+                    if change.path == live_a {
+                        got_a = true;
+                    }
+                    if change.path == live_b {
+                        got_b = true;
+                    }
+                    observed_paths.push(change.path);
+                }
+            }
+            drop(stream);
+            assert!(
+                got_a && got_b,
+                "expected live kernel FSEvents for both roots (got_a={got_a}, got_b={got_b}, observed={observed_paths:?})"
+            );
+            for p in &observed_paths {
+                assert!(
+                    !p.starts_with(&sibling_c),
+                    "unwatched sibling leaked into multi-root stream: {p:?}"
+                );
+                assert!(
+                    !p.starts_with(&caches_b),
+                    "kernel FSEventStreamSetExclusionPaths failed to suppress Library/Caches event: {p:?}"
+                );
+                assert!(
+                    !p.starts_with(&db_dir),
+                    "kernel FSEventStreamSetExclusionPaths failed to suppress DB dir event: {p:?}"
+                );
+            }
+            let _ = fs::remove_file(&flush_a);
+            let _ = fs::remove_file(&flush_b);
+            let _ = fs::remove_file(&cache_noise);
+            let _ = fs::remove_dir_all(caches_b.join("nested_cache"));
+            let _ = fs::remove_file(&db_noise);
+
+            // Part 2: End-to-end `watch_with_control` multi-root live indexing + offline journal replay.
+            let stop1 = Arc::new(crate::WatchStop::new());
+            let (ev_tx1, ev_rx1) = std::sync::mpsc::channel();
+            let db_bg1 = db.clone();
+            let scope_bg1 = scope.clone();
+            let stop1_bg = Arc::clone(&stop1);
+            let h1 = std::thread::spawn(move || {
+                crate::watch_with_control(
+                    &db_bg1,
+                    &scope_bg1,
+                    None,
+                    false,
+                    Some(stop1_bg),
+                    move |ev| {
+                        let _ = ev_tx1.send(ev);
+                        Ok(())
+                    },
+                )
+            });
+
+            assert_eq!(
+                ev_rx1.recv_timeout(Duration::from_secs(5)).unwrap(),
+                WatchEvent::Ready
+            );
+
+            fs::write(docs_a.join("live_alpha.txt"), "a").unwrap();
+            fs::write(docs_b.join("live_beta.txt"), "b").unwrap();
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let reader = crate::open_read(&db).unwrap();
+                let has_a = !crate::search(&reader, "live_alpha", crate::Mode::Name, 10, None)
+                    .unwrap()
+                    .is_empty();
+                let has_b = !crate::search(&reader, "live_beta", crate::Mode::Name, 10, None)
+                    .unwrap()
+                    .is_empty();
+                if has_a && has_b {
+                    assert!(
+                        crate::search(&reader, "unwatched_noise", crate::Mode::Name, 10, None)
+                            .unwrap()
+                            .is_empty()
+                    );
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for multi-root live FSEvents updates (has_a={has_a}, has_b={has_b})"
+                );
+                let _ = ev_rx1.recv_timeout(Duration::from_millis(100));
+            }
+
+            stop1.stop();
+            h1.join().unwrap().unwrap();
+
+            // Mutate both roots while offline and verify multi-root journal replay.
+            fs::write(docs_a.join("offline_alpha.txt"), "oa").unwrap();
+            fs::write(docs_b.join("offline_beta.txt"), "ob").unwrap();
+
+            let stop2 = Arc::new(crate::WatchStop::new());
+            let (ev_tx2, ev_rx2) = std::sync::mpsc::channel();
+            let db_bg2 = db.clone();
+            let stop2_bg = Arc::clone(&stop2);
+            let h2 = std::thread::spawn(move || {
+                crate::watch_with_control(
+                    &db_bg2,
+                    &Scope::default(),
+                    None,
+                    true,
+                    Some(stop2_bg),
+                    move |ev| {
+                        let _ = ev_tx2.send(ev);
+                        Ok(())
+                    },
+                )
+            });
+
+            let mut saw_ready2 = false;
+            for _ in 0..4 {
+                if ev_rx2.recv_timeout(Duration::from_secs(5)).unwrap() == WatchEvent::Ready {
+                    saw_ready2 = true;
+                    break;
+                }
+            }
+            assert!(saw_ready2, "restarted multi-root watcher must emit Ready");
+            let reader2 = crate::open_read(&db).unwrap();
+            assert_eq!(
+                crate::search(&reader2, "offline_alpha", crate::Mode::Name, 10, None)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert_eq!(
+                crate::search(&reader2, "offline_beta", crate::Mode::Name, 10, None)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            stop2.stop();
+            h2.join().unwrap().unwrap();
         }
     }
 }

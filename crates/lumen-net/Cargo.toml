@@ -3,9 +3,12 @@ name = "lumen-net"
 version = "0.15.0"
 edition = "2024"
 license = "MIT"
-description = "Pure-std HTTP/1.1 loopback keep-alive transport, endpoint normalization, and SSE streaming parser for Lumen"
+description = "Pure-std HTTP/1.1 loopback keep-alive transport, rustls public HTTPS client, Mira discovery, endpoint normalization, and SSE streaming parser for Lumen"
 
 [dependencies]
 anyhow = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+webpki-roots = "1"

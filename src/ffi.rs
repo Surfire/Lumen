@@ -1655,6 +1655,47 @@ pub unsafe extern "C" fn lumen_preview_sanitize_html_json(
     })
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_discover_mira_json(
+    base_url: *const c_char,
+    allow_lan_http: bool,
+) -> *mut c_char {
+    let encode = |payload: serde_json::Value| -> CString {
+        CString::new(payload.to_string()).unwrap_or_else(|_| {
+            CString::new(r#"{"ok":false,"error":"failed encoding Mira discovery reply"}"#).unwrap()
+        })
+    };
+    catch_unwind(AssertUnwindSafe(|| {
+        let step = (|| -> Result<lumen_net::MiraDiscovery> {
+            let opt_url = if base_url.is_null() {
+                None
+            } else {
+                let raw = unsafe { input(base_url)? }.trim();
+                (!raw.is_empty()).then_some(raw)
+            };
+            let policy = lumen_net::LocalHttpPolicy::from_allow_lan(allow_lan_http);
+            lumen_net::discover_mira(opt_url, policy, lumen_net::DEFAULT_MIRA_DISCOVERY_TIMEOUT)
+        })();
+        match step {
+            Ok(discovery) => encode(serde_json::json!({
+                "ok": true,
+                "discovery": discovery,
+            })),
+            Err(err) => encode(serde_json::json!({
+                "ok": false,
+                "error": err.to_string(),
+            })),
+        }
+    }))
+    .unwrap_or_else(|_| {
+        encode(serde_json::json!({
+            "ok": false,
+            "error": "lumen Mira discovery panicked",
+        }))
+    })
+    .into_raw()
+}
+
 // ---------------------------------------------------------------------------
 // Embedded Rust Pi-style Personal Agent C FFI
 // ---------------------------------------------------------------------------
@@ -1722,19 +1763,25 @@ unsafe extern "C" fn ffi_cancel_check_trampoline(cancel_ctx: *mut c_void) -> boo
     flag.load(Ordering::Acquire)
 }
 
-impl crate::agent::provider::HttpTransport for FfiHttpTransport {
-    fn post_stream(
+impl FfiHttpTransport {
+    #[allow(clippy::too_many_arguments)]
+    fn invoke_stream(
         &self,
-        req: &crate::agent::provider::HttpStreamRequest,
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+        timeout_secs: u64,
         cancel: &AtomicBool,
         on_chunk: &mut dyn FnMut(&[u8]) -> Result<bool>,
-    ) -> Result<crate::agent::provider::HttpStreamOutcome> {
-        let body_utf8 = String::from_utf8_lossy(&req.body);
+    ) -> Result<u16> {
+        let body_utf8 = String::from_utf8_lossy(body);
         let req_json = serde_json::json!({
-            "url": req.url,
-            "headers": req.headers,
+            "method": method,
+            "url": url,
+            "headers": headers,
             "body": body_utf8,
-            "timeout_secs": req.timeout_secs,
+            "timeout_secs": timeout_secs,
         })
         .to_string();
         let c_req = CString::new(req_json).context("FFI HTTP request JSON contains NUL")?;
@@ -1775,8 +1822,52 @@ impl crate::agent::provider::HttpTransport for FfiHttpTransport {
                 }
             );
         }
+        Ok(status as u16)
+    }
+}
+
+impl lumen_net::HttpTransport for FfiHttpTransport {
+    fn post_stream(
+        &self,
+        req: &lumen_net::HttpStreamRequest,
+        cancel: &AtomicBool,
+        on_chunk: &mut dyn FnMut(&[u8]) -> Result<bool>,
+    ) -> Result<lumen_net::HttpStreamOutcome> {
+        let status = self.invoke_stream(
+            req.method.as_str(),
+            &req.url,
+            &req.headers,
+            &req.body,
+            req.timeout_secs,
+            cancel,
+            on_chunk,
+        )?;
+        Ok(lumen_net::HttpStreamOutcome {
+            status,
+            content_type: None,
+            error_body: None,
+        })
+    }
+}
+
+impl crate::agent::provider::HttpTransport for FfiHttpTransport {
+    fn post_stream(
+        &self,
+        req: &crate::agent::provider::HttpStreamRequest,
+        cancel: &AtomicBool,
+        on_chunk: &mut dyn FnMut(&[u8]) -> Result<bool>,
+    ) -> Result<crate::agent::provider::HttpStreamOutcome> {
+        let status = self.invoke_stream(
+            lumen_net::HttpMethod::Post.as_str(),
+            &req.url,
+            &req.headers,
+            &req.body,
+            req.timeout_secs,
+            cancel,
+            on_chunk,
+        )?;
         Ok(crate::agent::provider::HttpStreamOutcome {
-            status: status as u16,
+            status,
             content_type: None,
         })
     }
@@ -3050,6 +3141,7 @@ mod tests {
         ) -> i32 {
             let raw = unsafe { CStr::from_ptr(req_json) }.to_str().unwrap();
             let req: Value = serde_json::from_str(raw).unwrap();
+            assert_eq!(req["method"].as_str(), Some("POST"));
             assert!(
                 req["url"]
                     .as_str()
@@ -4059,5 +4151,96 @@ mod tests {
         unsafe {
             lumen_semantic_close(handle);
         }
+    }
+
+    #[test]
+    fn lumen_discover_mira_json_and_ffi_http_method_forwarding() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        // 1. Valid Mira server over C FFI -> `{"ok":true,"discovery":{...}}`.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf);
+            let body = serde_json::json!({
+                "service": "mira",
+                "version": "0.5.0",
+                "openai_base_url": format!("http://127.0.0.1:{port}/v1"),
+                "auth_required": false,
+                "capabilities": ["chat", "embeddings"],
+                "local_models": 2,
+                "cloud_providers": 1
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let url_c = cstr(&format!("http://127.0.0.1:{port}"));
+        let ok_reply = unsafe { reply(lumen_discover_mira_json(url_c.as_ptr(), false)) };
+        assert_eq!(ok_reply["ok"], json!(true));
+        assert_eq!(ok_reply["discovery"]["service"], json!("mira"));
+        assert_eq!(ok_reply["discovery"]["version"], json!("0.5.0"));
+        assert_eq!(ok_reply["discovery"]["local_models"], json!(2));
+        srv.join().unwrap();
+
+        // 2. LAN URL rejected when `allow_lan_http == false` -> `{"ok":false,"error":...}`.
+        let lan_c = cstr("http://192.168.1.42:8003");
+        let lan_reply = unsafe { reply(lumen_discover_mira_json(lan_c.as_ptr(), false)) };
+        assert_eq!(lan_reply["ok"], json!(false));
+        assert!(
+            lan_reply["error"]
+                .as_str()
+                .unwrap()
+                .contains("invalid Mira base URL")
+        );
+
+        // 3. `lumen_net::HttpTransport` impl on `FfiHttpTransport` forwards `"method"` (`GET` / `POST`).
+        unsafe extern "C" fn inspect_method_cb(
+            req_json: *const c_char,
+            sink: LumenHttpChunkSink,
+            sink_ctx: *mut c_void,
+            _is_cancelled: LumenCancelCheck,
+            _cancel_ctx: *mut c_void,
+            _err_buf: *mut c_char,
+            _err_buf_len: usize,
+            ctx: *mut c_void,
+        ) -> i32 {
+            let raw = unsafe { CStr::from_ptr(req_json) }.to_str().unwrap();
+            let val: Value = serde_json::from_str(raw).unwrap();
+            let seen = unsafe { &mut *ctx.cast::<Vec<String>>() };
+            seen.push(val["method"].as_str().unwrap().to_owned());
+            let body = b"ok";
+            let _ = unsafe { sink(body.as_ptr(), body.len(), sink_ctx) };
+            200
+        }
+
+        let mut seen_methods = Vec::<String>::new();
+        let transport = FfiHttpTransport {
+            cb: inspect_method_cb,
+            ctx: SendVoidPtr((&mut seen_methods as *mut Vec<String>).cast()),
+        };
+        let cancel = AtomicBool::new(false);
+        let get_req = lumen_net::HttpStreamRequest::get("https://mock.test/models", vec![]);
+        let post_req =
+            lumen_net::HttpStreamRequest::post("https://mock.test/chat", vec![], b"{}".to_vec());
+        let out_get =
+            lumen_net::HttpTransport::post_stream(&transport, &get_req, &cancel, &mut |_| Ok(true))
+                .unwrap();
+        let out_post =
+            lumen_net::HttpTransport::post_stream(&transport, &post_req, &cancel, &mut |_| {
+                Ok(true)
+            })
+            .unwrap();
+        assert_eq!(out_get.status, 200);
+        assert_eq!(out_post.status, 200);
+        assert_eq!(seen_methods, vec!["GET".to_owned(), "POST".to_owned()]);
     }
 }

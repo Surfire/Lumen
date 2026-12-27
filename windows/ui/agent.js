@@ -27,6 +27,10 @@
     providers: [],
     selectedProviderId: null,
     selectedModelOverride: null,
+    discoveredModelsByProvider: Object.create(null),
+    loadingModelsByProvider: Object.create(null),
+    attemptedModelsByProvider: Object.create(null),
+    manualRefreshProviders: Object.create(null),
     attachedFiles: [],
     mentionSuggestions: [],
     mentionQuery: "",
@@ -276,6 +280,8 @@
     attachmentStrip: document.getElementById("attachment-strip"),
     composerInput: document.getElementById("composer-input"),
     providerSelect: document.getElementById("provider-select"),
+    modelSelect: document.getElementById("agent-model-select"),
+    btnRefreshModels: document.getElementById("btn-refresh-models"),
     thinkingLevelSelect: document.getElementById("thinking-level-select"),
     btnSend: document.getElementById("btn-send"),
     btnStop: document.getElementById("btn-stop"),
@@ -292,6 +298,31 @@
       return window.LumenI18n.tKey(key, vars);
     }
     return key;
+  }
+
+  function isZhLocale() {
+    const loc =
+      (window.LumenI18n && typeof window.LumenI18n.getLocale === "function"
+        ? window.LumenI18n.getLocale()
+        : "") ||
+      (document.documentElement && document.documentElement.lang) ||
+      state.locale ||
+      "en";
+    return /^zh/i.test(loc);
+  }
+
+  function tKeyFallback(key, vars, zhFallback, enFallback) {
+    if (window.LumenI18n && typeof window.LumenI18n.tKey === "function") {
+      const val = window.LumenI18n.tKey(key, vars);
+      if (val && val !== key) return val;
+    }
+    let text = isZhLocale() ? zhFallback : enFallback;
+    if (vars && typeof vars === "object") {
+      for (const [k, v] of Object.entries(vars)) {
+        text = text.split(`{${k}}`).join(String(v));
+      }
+    }
+    return text;
   }
 
   function callRpc(payload) {
@@ -973,6 +1004,133 @@
     }
   }
 
+  function currentActiveProvider() {
+    if (!Array.isArray(state.providers) || !state.providers.length) return null;
+    if (state.selectedProviderId) {
+      const found = state.providers.find((p) => p && p.id === state.selectedProviderId);
+      if (found) return found;
+    }
+    return state.providers.find((p) => p && p.active) || state.providers[0] || null;
+  }
+
+  function renderModelSelect() {
+    const refreshLabel = tKeyFallback(
+      "agent.refresh_models",
+      null,
+      "刷新模型",
+      "Refresh Models"
+    );
+    const cur = currentActiveProvider();
+    const isLoading = Boolean(cur && state.loadingModelsByProvider[cur.id]);
+    if (dom.btnRefreshModels) {
+      dom.btnRefreshModels.title = refreshLabel;
+      dom.btnRefreshModels.setAttribute("aria-label", refreshLabel);
+      dom.btnRefreshModels.disabled = !cur || isLoading;
+      const icon = dom.btnRefreshModels.querySelector(".ui-icon");
+      if (icon && icon.classList) {
+        icon.classList.toggle("ui-icon--spin", isLoading);
+      }
+    }
+    if (!dom.modelSelect) return;
+    dom.modelSelect.textContent = "";
+    if (!cur) {
+      dom.modelSelect.disabled = true;
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = tKey("agent.select_model");
+      dom.modelSelect.appendChild(opt);
+      dom.modelSelect.value = "";
+      return;
+    }
+
+    dom.modelSelect.disabled = false;
+    const discovered = Array.isArray(state.discoveredModelsByProvider[cur.id])
+      ? state.discoveredModelsByProvider[cur.id]
+      : [];
+    const activeModel =
+      (state.selectedModelOverride && String(state.selectedModelOverride).trim()) ||
+      (cur.model && String(cur.model).trim()) ||
+      "";
+    const configuredDefault = (cur.model && String(cur.model).trim()) || "";
+
+    const seen = new Set();
+    const allModels = [];
+    const pushModel = (m) => {
+      const trimmed = String(m || "").trim();
+      if (!trimmed || seen.has(trimmed)) return;
+      seen.add(trimmed);
+      allModels.push(trimmed);
+    };
+
+    // Pin active model (even before discovery completes or if custom-typed) + provider default,
+    // then include every discovered model with zero 20-model truncation.
+    if (activeModel) pushModel(activeModel);
+    if (configuredDefault) pushModel(configuredDefault);
+    for (const m of discovered) {
+      pushModel(m);
+    }
+
+    if (!allModels.length) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = isLoading
+        ? tKeyFallback("agent.models_loading", null, "正在拉取模型…", "Loading models…")
+        : tKey("agent.select_model");
+      opt.selected = true;
+      dom.modelSelect.appendChild(opt);
+      dom.modelSelect.value = "";
+    } else {
+      const selectedTarget = activeModel || allModels[0];
+      for (const m of allModels) {
+        const opt = document.createElement("option");
+        opt.value = m;
+        opt.textContent = m;
+        if (m === selectedTarget) {
+          opt.selected = true;
+        }
+        dom.modelSelect.appendChild(opt);
+      }
+      dom.modelSelect.value = selectedTarget;
+    }
+
+    if (isLoading) {
+      dom.modelSelect.title = tKeyFallback(
+        "agent.models_loading",
+        null,
+        "正在拉取模型…",
+        "Loading models…"
+      );
+    } else if (discovered.length > 0) {
+      dom.modelSelect.title = tKeyFallback(
+        "agent.models_count",
+        { count: String(allModels.length) },
+        "{count} 个可用模型",
+        "{count} models available"
+      );
+    } else {
+      dom.modelSelect.title = tKey("agent.select_model");
+    }
+  }
+
+  function requestProviderModels(providerId, options) {
+    const pid = String(providerId || "").trim();
+    if (!pid) return;
+    const force = Boolean(options && options.force);
+    const manual = Boolean(options && options.manual);
+    if (state.loadingModelsByProvider[pid]) return;
+    if (!force && state.attemptedModelsByProvider[pid]) return;
+    state.loadingModelsByProvider[pid] = true;
+    state.attemptedModelsByProvider[pid] = true;
+    if (manual) {
+      state.manualRefreshProviders[pid] = true;
+    }
+    renderModelSelect();
+    postToHost({
+      type: "fetch_provider_models",
+      provider_id: pid,
+    });
+  }
+
   function renderProviderSelect() {
     if (!dom.providerSelect) return;
     dom.providerSelect.textContent = "";
@@ -981,22 +1139,29 @@
       opt.value = "";
       opt.textContent = tKey("agent.select_model");
       dom.providerSelect.appendChild(opt);
+      dom.providerSelect.value = "";
+      renderModelSelect();
       return;
     }
-    const currentId =
-      state.selectedProviderId ||
-      (state.providers.find((p) => p.active) || state.providers[0]).id;
+    const cur = currentActiveProvider();
+    const currentId = cur ? cur.id : "";
     for (const p of state.providers) {
       const opt = document.createElement("option");
       opt.value = p.id;
-      const modelLabel =
-        p.id === currentId && state.selectedModelOverride
-          ? state.selectedModelOverride
-          : p.model || p.name;
-      opt.textContent = p.name + " · " + modelLabel;
+      if (dom.modelSelect) {
+        opt.textContent = p.name;
+      } else {
+        const modelLabel =
+          p.id === currentId && state.selectedModelOverride
+            ? state.selectedModelOverride
+            : p.model || p.name;
+        opt.textContent = p.name + " · " + modelLabel;
+      }
       if (p.id === currentId) opt.selected = true;
       dom.providerSelect.appendChild(opt);
     }
+    dom.providerSelect.value = currentId;
+    renderModelSelect();
   }
 
   function extractThinking(msg) {
@@ -2641,11 +2806,30 @@
           dom.thinkingLevelSelect.value = msg.thinking_level;
         }
         if (Array.isArray(msg.providers)) {
+          const prevById = new Map(
+            (Array.isArray(state.providers) ? state.providers : []).map((p) => [p.id, p])
+          );
+          for (const next of msg.providers) {
+            const prev = next && prevById.get(next.id);
+            if (
+              prev &&
+              (prev.base_url !== next.base_url || Boolean(prev.has_api_key) !== Boolean(next.has_api_key))
+            ) {
+              delete state.discoveredModelsByProvider[next.id];
+              delete state.attemptedModelsByProvider[next.id];
+              delete state.loadingModelsByProvider[next.id];
+            }
+          }
           state.providers = msg.providers;
         }
+        state.locale = msg.locale || state.locale;
         state.selectedProviderId = msg.selected_provider_id || null;
         state.selectedModelOverride = msg.selected_model_override || null;
         renderProviderSelect();
+        const activeProv = currentActiveProvider();
+        if (activeProv) {
+          requestProviderModels(activeProv.id, { force: false, manual: false });
+        }
         if (msg.locale && window.LumenI18n && window.LumenI18n.setLocale) {
           const resolved = window.LumenI18n.resolveLocale
             ? window.LumenI18n.resolveLocale(msg.locale)
@@ -2750,6 +2934,51 @@
           updateWorkspaceLabel();
         }
         break;
+      case "provider_models_result": {
+        const pid = String(msg.provider_id || "").trim();
+        if (!pid) break;
+        state.loadingModelsByProvider[pid] = false;
+        const wasManual = Boolean(state.manualRefreshProviders[pid]);
+        state.manualRefreshProviders[pid] = false;
+        if (msg.error) {
+          renderModelSelect();
+          if (wasManual) {
+            showStatus(String(msg.error));
+          }
+          break;
+        }
+        const models = Array.isArray(msg.models)
+          ? msg.models.map((m) => String(m || "").trim()).filter(Boolean)
+          : [];
+        state.discoveredModelsByProvider[pid] = models;
+        const cur = currentActiveProvider();
+        if (
+          cur &&
+          cur.id === pid &&
+          !state.selectedModelOverride &&
+          !(cur.model && String(cur.model).trim()) &&
+          models.length > 0
+        ) {
+          state.selectedModelOverride = models[0];
+          postToHost({
+            type: "agent_select_model",
+            provider_id: pid,
+            model_override: models[0],
+          });
+        }
+        renderModelSelect();
+        if (wasManual) {
+          showStatus(
+            tKeyFallback(
+              "agent.models_count",
+              { count: String(models.length) },
+              "{count} 个可用模型",
+              "{count} models available"
+            )
+          );
+        }
+        break;
+      }
       default:
         break;
     }
@@ -2810,11 +3039,37 @@
     dom.providerSelect.addEventListener("change", () => {
       state.selectedProviderId = dom.providerSelect.value || null;
       state.selectedModelOverride = null;
+      renderProviderSelect();
       postToHost({
         type: "agent_select_model",
         provider_id: state.selectedProviderId,
         model_override: null,
       });
+      if (state.selectedProviderId) {
+        requestProviderModels(state.selectedProviderId, { force: false, manual: false });
+      }
+    });
+  }
+  if (dom.modelSelect) {
+    dom.modelSelect.addEventListener("change", () => {
+      const cur = currentActiveProvider();
+      const pid = cur ? cur.id : state.selectedProviderId;
+      const chosen = (dom.modelSelect.value && String(dom.modelSelect.value).trim()) || null;
+      state.selectedModelOverride = chosen;
+      renderModelSelect();
+      postToHost({
+        type: "agent_select_model",
+        provider_id: pid || null,
+        model_override: state.selectedModelOverride,
+      });
+    });
+  }
+  if (dom.btnRefreshModels) {
+    dom.btnRefreshModels.addEventListener("click", () => {
+      const cur = currentActiveProvider();
+      if (cur) {
+        requestProviderModels(cur.id, { force: true, manual: true });
+      }
     });
   }
   if (dom.thinkingLevelSelect) {
@@ -2999,6 +3254,9 @@
       cancelSessionRename,
       applyMentionSelection,
       dismissMentionPopover,
+      renderProviderSelect,
+      renderModelSelect,
+      requestProviderModels,
       runsById: state.runsById,
       state,
       dom,

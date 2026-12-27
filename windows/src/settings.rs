@@ -228,6 +228,69 @@ pub fn parse_provider_api_format(raw: &str) -> lumen::agent::types::ProviderApiF
     }
 }
 
+/// SecretStore entry key for the Agent Web Search API key (encrypted via Windows DPAPI).
+pub const WEB_SEARCH_SECRET_KEY: &str = "agent-web-search";
+
+/// Normalizes an Agent web search provider identifier (`"deepseek"`, `"tavily"`, `"exa"`, `"searxng"`, or `""`).
+pub fn normalize_web_search_provider(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "deepseek" => "deepseek",
+        "tavily" => "tavily",
+        "exa" => "exa",
+        "searxng" => "searxng",
+        _ => "",
+    }
+}
+
+/// Resolved Agent Web Search & Fetch configuration ready to pass into `RunRequest.web_search`.
+///
+/// The API key is hydrated from DPAPI-backed [`crate::security::SecretStore`] at runtime,
+/// omitted from JSON serialization, and redacted in `Debug` output.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WinWebSearchSettings {
+    pub enabled: bool,
+    pub provider: String,
+    #[serde(skip_serializing)]
+    pub api_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    pub allow_lan_http: bool,
+    pub allow_web_fetch: bool,
+}
+
+impl WinWebSearchSettings {
+    /// Converts resolved Windows web search settings into the shared Rust agent config
+    /// (returning `None` when disabled to keep `RunRequest` compact).
+    pub fn into_agent_config(self) -> Option<lumen::agent::types::WebSearchConfig> {
+        if !self.enabled && !self.allow_web_fetch {
+            return None;
+        }
+        Some(lumen::agent::types::WebSearchConfig {
+            enabled: self.enabled,
+            provider: self.provider,
+            api_key: self.api_key,
+            base_url: self.base_url,
+            allow_lan_http: self.allow_lan_http,
+            allow_web_fetch: self.allow_web_fetch,
+        })
+    }
+}
+
+impl std::fmt::Debug for WinWebSearchSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_key = self.api_key.as_ref().map(|_| "<redacted>");
+        f.debug_struct("WinWebSearchSettings")
+            .field("enabled", &self.enabled)
+            .field("provider", &self.provider)
+            .field("api_key", &redacted_key)
+            .field("base_url", &self.base_url)
+            .field("allow_lan_http", &self.allow_lan_http)
+            .field("allow_web_fetch", &self.allow_web_fetch)
+            .finish()
+    }
+}
+
 /// Configured AI/translation provider metadata (API key lives in `SecretStore`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -364,6 +427,10 @@ pub struct WinSettings {
     pub clipboard_migration_pending: bool,
     #[serde(default)]
     pub skip_clip_delete_confirmation: bool,
+    #[serde(default = "default_true")]
+    pub clipboard_feedback_sound: bool,
+    #[serde(default = "default_true")]
+    pub clipboard_feedback_hud: bool,
     #[serde(default = "default_clipboard_limit")]
     pub clipboard_limit: usize,
     #[serde(default)]
@@ -392,6 +459,14 @@ pub struct WinSettings {
     pub agent_provider_id: Option<String>,
     #[serde(default)]
     pub agent_model_override: Option<String>,
+    #[serde(default)]
+    pub web_search_enabled: bool,
+    #[serde(default)]
+    pub web_search_provider: String,
+    #[serde(default)]
+    pub web_search_base_url: String,
+    #[serde(default)]
+    pub web_search_allow_fetch: bool,
     #[serde(default = "default_true")]
     pub mft_acceleration_enabled: bool,
     #[serde(default = "default_true")]
@@ -442,6 +517,8 @@ impl Default for WinSettings {
             clipboard_default_migrated: true,
             clipboard_migration_pending: false,
             skip_clip_delete_confirmation: false,
+            clipboard_feedback_sound: true,
+            clipboard_feedback_hud: true,
             clipboard_limit: DEFAULT_CLIPBOARD_LIMIT,
             clipboard_ignored_apps: Vec::new(),
             selection_enabled: true,
@@ -456,6 +533,10 @@ impl Default for WinSettings {
             agent_thinking_level: default_agent_thinking_level(),
             agent_provider_id: None,
             agent_model_override: None,
+            web_search_enabled: false,
+            web_search_provider: String::new(),
+            web_search_base_url: String::new(),
+            web_search_allow_fetch: false,
             mft_acceleration_enabled: true,
             file_indexing_enabled: true,
             gemma_semantic_enabled: false,
@@ -552,6 +633,13 @@ impl WinSettings {
         };
         self.local_openai_model = self.local_openai_model.trim().to_string();
         self.gemma_mirror = normalize_gemma_mirror(&self.gemma_mirror).to_string();
+        self.web_search_provider =
+            normalize_web_search_provider(&self.web_search_provider).to_string();
+        self.web_search_base_url = self
+            .web_search_base_url
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
 
         let mut cleaned_links = Vec::with_capacity(self.custom_quicklinks.len());
         let mut seen_link_keys = std::collections::HashSet::new();
@@ -760,6 +848,12 @@ impl WinSettings {
         self.clipboard_migration_pending = false;
     }
 
+    /// Updates independent clipboard copy/paste sound and bottom-right HUD feedback toggles.
+    pub fn set_clipboard_feedback(&mut self, sound: bool, hud: bool) {
+        self.clipboard_feedback_sound = sound;
+        self.clipboard_feedback_hud = hud;
+    }
+
     /// Updates the normalized, deduplicated list of Windows process names excluded from clipboard capture.
     pub fn set_clipboard_ignored_apps(&mut self, apps: Vec<String>) {
         self.clipboard_ignored_apps = crate::clipboard::normalize_clipboard_ignored_apps(apps);
@@ -777,6 +871,64 @@ impl WinSettings {
         let trimmed = lang.trim();
         if !trimmed.is_empty() {
             self.translation_target_lang = trimmed.to_string();
+        }
+    }
+
+    /// Updates persisted Agent Web Search & Fetch settings (non-secret metadata only;
+    /// the search API key is stored separately in `SecretStore` under [`WEB_SEARCH_SECRET_KEY`]).
+    pub fn set_web_search_config(
+        &mut self,
+        enabled: bool,
+        provider: &str,
+        base_url: &str,
+        allow_fetch: bool,
+    ) {
+        self.web_search_enabled = enabled;
+        self.web_search_provider = normalize_web_search_provider(provider).to_string();
+        self.web_search_base_url = base_url.trim().trim_end_matches('/').to_string();
+        self.web_search_allow_fetch = allow_fetch;
+    }
+
+    /// Resolves Agent Web Search & Fetch settings against the given DPAPI [`crate::security::SecretStore`].
+    pub fn resolved_web_search_config_with_secrets(
+        &self,
+        secrets: &crate::security::SecretStore,
+    ) -> WinWebSearchSettings {
+        let provider = normalize_web_search_provider(&self.web_search_provider).to_string();
+        let trimmed_url = self.web_search_base_url.trim().trim_end_matches('/');
+        let base_url = (!trimmed_url.is_empty()).then(|| trimmed_url.to_string());
+        let api_key = secrets
+            .get_secret(WEB_SEARCH_SECRET_KEY)
+            .ok()
+            .flatten()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty());
+        WinWebSearchSettings {
+            enabled: self.web_search_enabled,
+            provider,
+            api_key,
+            base_url,
+            allow_lan_http: self.allow_lan_http,
+            allow_web_fetch: self.web_search_enabled && self.web_search_allow_fetch,
+        }
+    }
+
+    /// Resolves Agent Web Search & Fetch settings using the default per-user/portable `SecretStore`.
+    pub fn resolved_web_search_config(&self) -> WinWebSearchSettings {
+        let secrets_path = crate::security::SecretStore::default_path();
+        match crate::security::SecretStore::load(&secrets_path) {
+            Ok(secrets) => self.resolved_web_search_config_with_secrets(&secrets),
+            Err(_) => WinWebSearchSettings {
+                enabled: self.web_search_enabled,
+                provider: normalize_web_search_provider(&self.web_search_provider).to_string(),
+                api_key: None,
+                base_url: {
+                    let u = self.web_search_base_url.trim().trim_end_matches('/');
+                    (!u.is_empty()).then(|| u.to_string())
+                },
+                allow_lan_http: self.allow_lan_http,
+                allow_web_fetch: self.web_search_enabled && self.web_search_allow_fetch,
+            },
         }
     }
 
@@ -2215,6 +2367,126 @@ mod tests {
             normalized.clipboard_ignored_apps,
             vec!["bitwarden", "secret"]
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn web_search_settings_default_off_persist_and_redact_secrets() {
+        let dir = unique_temp_dir("web-search");
+        let settings_path = dir.join("settings.json");
+        let secrets_path = dir.join("secrets.json");
+
+        // 1. Privacy opt-in default: enabled and allow_fetch are strictly false.
+        let fresh = WinSettings::default();
+        assert!(!fresh.web_search_enabled);
+        assert_eq!(fresh.web_search_provider, "");
+        assert_eq!(fresh.web_search_base_url, "");
+        assert!(!fresh.web_search_allow_fetch);
+
+        let fresh_resolved = WinWebSearchSettings::default();
+        assert!(!fresh_resolved.enabled);
+        assert!(!fresh_resolved.allow_web_fetch);
+        assert_eq!(fresh_resolved.api_key, None);
+
+        // 2. Configure provider + DPAPI secret; verify zero plaintext secret in settings.json,
+        // secrets.json, serialized WinWebSearchSettings JSON, or Debug output.
+        let mut settings = WinSettings {
+            allow_lan_http: true,
+            ..WinSettings::default()
+        };
+        settings.set_web_search_config(true, "  Tavily ", "https://api.tavily.com/search/  ", true);
+        assert!(settings.web_search_enabled);
+        assert_eq!(settings.web_search_provider, "tavily");
+        assert_eq!(
+            settings.web_search_base_url,
+            "https://api.tavily.com/search"
+        );
+        assert!(settings.web_search_allow_fetch);
+
+        let raw_secret = "tvly-super-secret-search-key-98765";
+        let mut secrets = crate::security::SecretStore::load(&secrets_path).expect("load secrets");
+        secrets
+            .set_secret(WEB_SEARCH_SECRET_KEY, raw_secret)
+            .expect("store encrypted search api key");
+
+        settings.save(&settings_path).expect("save settings");
+        let settings_disk = fs::read_to_string(&settings_path).expect("read settings.json");
+        let secrets_disk = fs::read_to_string(&secrets_path).expect("read secrets.json");
+        assert!(
+            !settings_disk.contains(raw_secret),
+            "plaintext search key must never appear in settings.json"
+        );
+        assert!(
+            !secrets_disk.contains(raw_secret),
+            "plaintext search key must never appear in secrets.json"
+        );
+
+        let reloaded = WinSettings::load(&settings_path).expect("reload settings");
+        let resolved = reloaded.resolved_web_search_config_with_secrets(&secrets);
+        assert!(resolved.enabled);
+        assert_eq!(resolved.provider, "tavily");
+        assert_eq!(resolved.api_key.as_deref(), Some(raw_secret));
+        assert_eq!(
+            resolved.base_url.as_deref(),
+            Some("https://api.tavily.com/search")
+        );
+        assert!(resolved.allow_lan_http);
+        assert!(resolved.allow_web_fetch);
+
+        // Debug and JSON serialization of WinWebSearchSettings must redact/omit `api_key`.
+        let debug_str = format!("{resolved:?}");
+        assert!(!debug_str.contains(raw_secret));
+        assert!(debug_str.contains("<redacted>"));
+        let resolved_json = serde_json::to_string(&resolved).expect("serialize resolved");
+        assert!(!resolved_json.contains(raw_secret));
+        assert!(!resolved_json.contains("api_key"));
+
+        // Unknown provider normalizes cleanly to "" and disabled state forces allow_web_fetch = false.
+        let mut invalid = WinSettings {
+            web_search_enabled: false,
+            web_search_provider: "unknown_engine".to_string(),
+            web_search_allow_fetch: true,
+            ..WinSettings::default()
+        };
+        invalid.normalize();
+        assert_eq!(invalid.web_search_provider, "");
+        let disabled_resolved = invalid.resolved_web_search_config_with_secrets(&secrets);
+        assert!(!disabled_resolved.enabled);
+        assert!(!disabled_resolved.allow_web_fetch);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clipboard_feedback_sound_and_hud_default_true_on_fresh_and_legacy_and_persist_independently()
+    {
+        let dir = unique_temp_dir("clipboard-feedback");
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let fresh = WinSettings::default();
+        assert!(fresh.clipboard_feedback_sound);
+        assert!(fresh.clipboard_feedback_hud);
+
+        let legacy_path = dir.join("legacy.json");
+        fs::write(&legacy_path, r#"{"clipboard_enabled":true}"#).expect("write legacy json");
+        let upgraded = WinSettings::load(&legacy_path).expect("load legacy json");
+        assert!(upgraded.clipboard_feedback_sound);
+        assert!(upgraded.clipboard_feedback_hud);
+
+        let roundtrip_path = dir.join("feedback-roundtrip.json");
+        let mut custom = WinSettings::default();
+        custom.set_clipboard_feedback(false, true);
+        custom.save(&roundtrip_path).expect("save sound=false");
+        let loaded_1 = WinSettings::load(&roundtrip_path).expect("load sound=false");
+        assert!(!loaded_1.clipboard_feedback_sound);
+        assert!(loaded_1.clipboard_feedback_hud);
+
+        custom.set_clipboard_feedback(true, false);
+        custom.save(&roundtrip_path).expect("save hud=false");
+        let loaded_2 = WinSettings::load(&roundtrip_path).expect("load hud=false");
+        assert!(loaded_2.clipboard_feedback_sound);
+        assert!(!loaded_2.clipboard_feedback_hud);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -692,6 +692,18 @@ struct ClipboardSettingsView: View {
 
                     LumenSettingsHairline()
 
+                    Toggle(t("复制与粘贴提示音", "Copy & Paste Sound"), isOn: $clipboard.feedbackSoundEnabled)
+                        .toggleStyle(.switch)
+                        .accessibilityIdentifier("settings.clipboard-feedback-sound")
+
+                    LumenSettingsHairline()
+
+                    Toggle(t("右下角轻提示", "Bottom-Right Notification"), isOn: $clipboard.feedbackHUDEnabled)
+                        .toggleStyle(.switch)
+                        .accessibilityIdentifier("settings.clipboard-feedback-hud")
+
+                    LumenSettingsHairline()
+
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(t("保留条数", "Retention Limit"))

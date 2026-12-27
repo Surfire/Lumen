@@ -259,6 +259,28 @@
                   </label>
                 </div>
                 <div class="hairline"></div>
+                <div class="row-between">
+                  <div>
+                    <label for="clipboard-feedback-sound-toggle" class="row-label" data-i18n-key="settings.clipboard_feedback_sound_label" data-i18n-zh="复制与粘贴提示音" data-i18n-en="Copy &amp; Paste Sound">复制与粘贴提示音</label>
+                    <div class="row-sub" data-i18n-key="settings.clipboard_feedback_sound_desc" data-i18n-zh="复制或从 Lumen 粘贴成功后播放轻量系统提示音（遵循系统静音设置，密码与忽略应用绝不触发）。" data-i18n-en="Play a subtle system sound on copy or Lumen paste (respects system mute; never triggers for sensitive or ignored apps).">复制或从 Lumen 粘贴成功后播放轻量系统提示音（遵循系统静音设置，密码与忽略应用绝不触发）。</div>
+                  </div>
+                  <label class="switch">
+                    <input id="clipboard-feedback-sound-toggle" type="checkbox" checked />
+                    <span class="switch-slider"></span>
+                  </label>
+                </div>
+                <div class="hairline"></div>
+                <div class="row-between">
+                  <div>
+                    <label for="clipboard-feedback-hud-toggle" class="row-label" data-i18n-key="settings.clipboard_feedback_hud_label" data-i18n-zh="右下角轻提示" data-i18n-en="Bottom-Right Notification">右下角轻提示</label>
+                    <div class="row-sub" data-i18n-key="settings.clipboard_feedback_hud_desc" data-i18n-zh="在屏幕右下角短暂显示无焦点状态胶囊（仅显示“已复制 / 已粘贴”，绝不展示剪贴板原文）。" data-i18n-en="Briefly show a non-activating status capsule in the bottom-right corner (shows only Copied / Pasted, never clipboard contents).">在屏幕右下角短暂显示无焦点状态胶囊（仅显示“已复制 / 已粘贴”，绝不展示剪贴板原文）。</div>
+                  </div>
+                  <label class="switch">
+                    <input id="clipboard-feedback-hud-toggle" type="checkbox" checked />
+                    <span class="switch-slider"></span>
+                  </label>
+                </div>
+                <div class="hairline"></div>
                 <div class="clipboard-hotkey-block">
                   <div class="row-between">
                     <div>
@@ -906,8 +928,12 @@
             <article class="card">
               <div class="card-header">
                 <h2 class="card-title" data-i18n-zh="已配置的提供商" data-i18n-en="Configured Providers">已配置的提供商</h2>
-                <button id="ai-new-provider-btn" class="btn btn-secondary" type="button" data-i18n-zh="+ 新建提供商" data-i18n-en="+ New Provider">+ 新建提供商</button>
+                <div class="btn-row">
+                  <button id="ai-discover-mira-btn" class="btn btn-secondary" type="button">发现本机 Mira</button>
+                  <button id="ai-new-provider-btn" class="btn btn-secondary" type="button" data-i18n-zh="+ 新建提供商" data-i18n-en="+ New Provider">+ 新建提供商</button>
+                </div>
               </div>
+              <div id="ai-discover-mira-status" class="note" hidden></div>
               <div id="ai-providers-list" class="well list-stack"></div>
             </article>
 
@@ -978,6 +1004,58 @@
                   </div>
                 </div>
               </form>
+            </article>
+
+            <article id="settings-sec-ai-web-tools" class="card">
+              <details id="ai-web-tools-disclosure" class="disclosure">
+                <summary id="ai-web-tools-title">联网搜索与网页抓取（Agent）</summary>
+                <div class="disclosure-body">
+                  <form id="ai-web-search-form" class="well form-stack">
+                    <div class="row-between">
+                      <div>
+                        <label id="ai-web-tools-enable-label" for="ai-web-tools-enable-toggle" class="row-label">启用 Agent 联网工具</label>
+                        <div id="ai-web-tools-desc" class="row-sub">默认关闭。开启后允许 AI 助手调用已配置的搜索 API 或抓取公开网页正文，并严格拦截内网与云元数据地址。</div>
+                      </div>
+                      <label class="switch">
+                        <input id="ai-web-tools-enable-toggle" type="checkbox" />
+                        <span class="switch-slider"></span>
+                      </label>
+                    </div>
+                    <div class="hairline"></div>
+                    <div class="split-grid">
+                      <div class="field-group">
+                        <label id="ai-web-search-provider-label" for="ai-web-search-provider-select" class="field-label">搜索源</label>
+                        <select id="ai-web-search-provider-select" class="field-select">
+                          <option value="" data-i18n-zh="未选择（仅网页抓取）" data-i18n-en="None (Web Fetch only)">未选择（仅网页抓取）</option>
+                          <option value="deepseek">DeepSeek Search</option>
+                          <option value="tavily">Tavily</option>
+                          <option value="exa">Exa</option>
+                          <option value="searxng">SearXNG</option>
+                        </select>
+                      </div>
+                      <div class="field-group">
+                        <div class="row-between">
+                          <label id="ai-web-search-apikey-label" for="ai-web-search-apikey-input" class="field-label">搜索 API 密钥</label>
+                          <span id="ai-web-search-key-badge" class="badge">无密钥</span>
+                        </div>
+                        <input id="ai-web-search-apikey-input" class="field-input" type="password" autocomplete="off" data-placeholder-zh="留空则保留已保存的密钥" data-placeholder-en="Leave blank to keep saved key" placeholder="留空则保留已保存的密钥" />
+                      </div>
+                    </div>
+                    <div class="field-group">
+                      <label id="ai-web-search-baseurl-label" for="ai-web-search-baseurl-input" class="field-label">搜索服务地址（SearXNG / 自定义）</label>
+                      <input id="ai-web-search-baseurl-input" class="field-input" type="url" placeholder="http://127.0.0.1:8080" />
+                    </div>
+                    <label id="ai-web-search-clear-key-wrap" class="check-row" hidden>
+                      <input id="ai-web-search-clear-key-check" type="checkbox" />
+                      <span data-i18n-zh="清除已保存的搜索 API 密钥" data-i18n-en="Clear saved search API key">清除已保存的搜索 API 密钥</span>
+                    </label>
+                    <div id="ai-web-search-status" class="note" hidden></div>
+                    <div class="btn-row">
+                      <button id="ai-web-search-save-btn" class="btn btn-primary" type="submit" data-i18n-zh="保存联网工具设置" data-i18n-en="Save Web Tools Config">保存联网工具设置</button>
+                    </div>
+                  </form>
+                </div>
+              </details>
             </article>
           </section>
 

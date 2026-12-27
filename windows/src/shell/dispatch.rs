@@ -562,6 +562,9 @@ impl HostCore {
                 effects.push(HostEffect::ResizePanel);
                 effects
             }
+            UiToHost::SetClipboardFeedback { sound, hud } => {
+                self.handle_set_clipboard_feedback(sound, hud)
+            }
             UiToHost::SetClipboardIgnoredApps { apps } => {
                 self.settings_mut().set_clipboard_ignored_apps(apps);
                 let mut effects = self.persist_settings();
@@ -826,6 +829,30 @@ impl HostCore {
                     base_url,
                     api_key: resolved_key,
                 }]
+            }
+            UiToHost::DiscoverMira { base_url } => self.handle_discover_mira(base_url),
+            UiToHost::FetchProviderModels { provider_id } => {
+                self.handle_fetch_provider_models(provider_id)
+            }
+            UiToHost::SetWebSearchConfig {
+                enabled,
+                provider,
+                base_url,
+                allow_fetch,
+                api_key,
+                clear_api_key,
+            } => self.handle_set_web_search_config(
+                enabled,
+                provider,
+                base_url,
+                allow_fetch,
+                api_key,
+                clear_api_key,
+            ),
+            UiToHost::PollAsyncResults => {
+                let mut effects = Vec::new();
+                self.drain_pending_async_replies(&mut effects);
+                effects
             }
             UiToHost::RunAiPrompt {
                 mode,

@@ -264,6 +264,82 @@
   let pendingRowDrag = null;
   let suppressRowClickUntil = 0;
 
+  const hotPathSigs = {
+    scopeChips: null,
+    headerControls: null,
+    contextQuickActions: null,
+    multiSelectBar: null,
+    clipboardMultiBar: null,
+    pinnedSnippets: null,
+    filterHints: null,
+    onboardingCard: null,
+    clipboardDetailPane: null,
+    aiStreamCard: null,
+    scriptArgPromptCard: null,
+    scriptOutputCard: null,
+    inlinePreview: null,
+    footer: null,
+  };
+  let lastResultsModeSig = "";
+  let lastRowsRenderSig = "";
+
+  const hotPathRenderCounts = {
+    scopeChips: 0,
+    headerControls: 0,
+    contextQuickActions: 0,
+    multiSelectBar: 0,
+    clipboardMultiBar: 0,
+    pinnedSnippets: 0,
+    filterHints: 0,
+    onboardingCard: 0,
+    results: 0,
+    resultsVirtualRebuild: 0,
+    clipboardDetailPane: 0,
+    aiStreamCard: 0,
+    scriptArgPromptCard: 0,
+    scriptOutputCard: 0,
+    inlinePreview: 0,
+    footer: 0,
+    skipped: 0,
+  };
+
+  function resetHotPathSignatures() {
+    for (const k of Object.keys(hotPathSigs)) {
+      hotPathSigs[k] = null;
+    }
+    lastResultsModeSig = "";
+    lastRowsRenderSig = "";
+  }
+
+  function resetHotPathRenderCounts() {
+    for (const k of Object.keys(hotPathRenderCounts)) {
+      hotPathRenderCounts[k] = 0;
+    }
+  }
+
+  function getHotPathRenderCounts() {
+    return Object.assign({}, hotPathRenderCounts);
+  }
+
+  function trackRender(key, computeSig, impl) {
+    hotPathRenderCounts[key] += 1;
+    try {
+      impl();
+    } finally {
+      hotPathSigs[key] = computeSig();
+    }
+  }
+
+  function renderIfDirty(key, computeSig, renderFn) {
+    const sig = computeSig();
+    if (sig === hotPathSigs[key]) {
+      hotPathRenderCounts.skipped += 1;
+      return false;
+    }
+    renderFn();
+    return true;
+  }
+
   function clearIframeRevealTimer() {
     if (iframeRevealTimer) {
       clearTimeout(iframeRevealTimer);
@@ -492,6 +568,9 @@
         checkBtn.setAttribute("aria-pressed", checked ? "true" : "false");
       }
     });
+    if (lastResultsModeSig === "rows") {
+      lastRowsRenderSig = computeRowsRenderSig();
+    }
   }
 
   function askAgentWithSelectedFiles(prompt) {
@@ -904,55 +983,77 @@
     renderClipboardDetailPane();
   }
 
-  function renderClipboardMultiBar() {
-    if (!dom.clipboardMultiBar) return;
+  function activeLocaleSig() {
+    return window.LumenI18n ? window.LumenI18n.getLocale() : isZh() ? "zh-CN" : "en";
+  }
+
+  function activeKbSig() {
+    return keybindings ? keybindings.signature() : "";
+  }
+
+  function computeClipboardMultiBarSig() {
+    if (!dom.clipboardMultiBar) return "none";
     const active =
       state.panelMode === "clipboard" &&
       (state.clipboardMultiSelect || state.clipboardSelectedIds.length > 1);
-    dom.clipboardMultiBar.hidden = !active;
-    if (!active) return;
+    if (!active) return "inactive";
+    const itemsSig = (state.clipboardItems || [])
+      .map((it) => (it ? `${it.id}:${it.kind || ""}` : ""))
+      .join(",");
+    return `${activeLocaleSig()}|${state.clipboardMultiSelect ? 1 : 0}|${state.clipboardMergeSeparator}|${state.clipboardSelectedIds.join("\0")}|${itemsSig}`;
+  }
 
-    pruneClipboardSelectedIds();
-    const itemsById = new Map(
-      (state.clipboardItems || []).filter(Boolean).map((it) => [String(it.id), it])
-    );
-    const selectedCount = state.clipboardSelectedIds.length;
-    const selectedTextCount = state.clipboardSelectedIds.filter((id) =>
-      isClipboardTextItem(itemsById.get(id))
-    ).length;
+  function renderClipboardMultiBar() {
+    trackRender("clipboardMultiBar", computeClipboardMultiBarSig, () => {
+      if (!dom.clipboardMultiBar) return;
+      const active =
+        state.panelMode === "clipboard" &&
+        (state.clipboardMultiSelect || state.clipboardSelectedIds.length > 1);
+      dom.clipboardMultiBar.hidden = !active;
+      if (!active) return;
 
-    if (dom.clipboardMultiCount) {
-      dom.clipboardMultiCount.textContent = t(
-        `已选 ${selectedCount} 项（${selectedTextCount} 条文本）`,
-        `${selectedCount} selected (${selectedTextCount} text)`
+      pruneClipboardSelectedIds();
+      const itemsById = new Map(
+        (state.clipboardItems || []).filter(Boolean).map((it) => [String(it.id), it])
       );
-    }
-    if (dom.clipboardMergeSep) {
-      const sepLabels = [
-        { val: "\n", zh: "换行 (\\n)", en: "Newline (\\n)" },
-        { val: "\n\n", zh: "空行 (\\n\\n)", en: "Blank line (\\n\\n)" },
-        { val: " ", zh: "空格", en: "Space" },
-        { val: ", ", zh: "逗号 (, )", en: "Comma (, )" },
-      ];
-      const opts = dom.clipboardMergeSep.children || [];
-      for (let i = 0; i < opts.length && i < sepLabels.length; i++) {
-        opts[i].textContent = t(sepLabels[i].zh, sepLabels[i].en);
+      const selectedCount = state.clipboardSelectedIds.length;
+      const selectedTextCount = state.clipboardSelectedIds.filter((id) =>
+        isClipboardTextItem(itemsById.get(id))
+      ).length;
+
+      if (dom.clipboardMultiCount) {
+        dom.clipboardMultiCount.textContent = t(
+          `已选 ${selectedCount} 项（${selectedTextCount} 条文本）`,
+          `${selectedCount} selected (${selectedTextCount} text)`
+        );
       }
-      if (dom.clipboardMergeSep.value !== state.clipboardMergeSeparator) {
-        dom.clipboardMergeSep.value = state.clipboardMergeSeparator;
+      if (dom.clipboardMergeSep) {
+        const sepLabels = [
+          { val: "\n", zh: "换行 (\\n)", en: "Newline (\\n)" },
+          { val: "\n\n", zh: "空行 (\\n\\n)", en: "Blank line (\\n\\n)" },
+          { val: " ", zh: "空格", en: "Space" },
+          { val: ", ", zh: "逗号 (, )", en: "Comma (, )" },
+        ];
+        const opts = dom.clipboardMergeSep.children || [];
+        for (let i = 0; i < opts.length && i < sepLabels.length; i++) {
+          opts[i].textContent = t(sepLabels[i].zh, sepLabels[i].en);
+        }
+        if (dom.clipboardMergeSep.value !== state.clipboardMergeSeparator) {
+          dom.clipboardMergeSep.value = state.clipboardMergeSeparator;
+        }
       }
-    }
-    if (dom.clipboardMergeBtn) {
-      dom.clipboardMergeBtn.textContent = t("合并并复制", "Merge & Copy");
-      dom.clipboardMergeBtn.disabled = selectedTextCount < 2;
-    }
-    if (dom.clipboardDeleteManyBtn) {
-      dom.clipboardDeleteManyBtn.textContent = t("删除所选", "Delete Selected");
-      dom.clipboardDeleteManyBtn.disabled = selectedCount < 1;
-    }
-    if (dom.clipboardMultiDoneBtn) {
-      dom.clipboardMultiDoneBtn.textContent = t("完成", "Done");
-    }
+      if (dom.clipboardMergeBtn) {
+        dom.clipboardMergeBtn.textContent = t("合并并复制", "Merge & Copy");
+        dom.clipboardMergeBtn.disabled = selectedTextCount < 2;
+      }
+      if (dom.clipboardDeleteManyBtn) {
+        dom.clipboardDeleteManyBtn.textContent = t("删除所选", "Delete Selected");
+        dom.clipboardDeleteManyBtn.disabled = selectedCount < 1;
+      }
+      if (dom.clipboardMultiDoneBtn) {
+        dom.clipboardMultiDoneBtn.textContent = t("完成", "Done");
+      }
+    });
   }
 
   function hasSelectedPreviewableRow() {
@@ -1059,6 +1160,7 @@
       if (localeChanged) {
         lastAppliedLocaleTag = resolved;
         window.LumenI18n.setLocale(raw, () => {
+          resetHotPathSignatures();
           renderAll();
         });
         window.LumenI18n.applyToDocument(document);
@@ -1742,85 +1844,114 @@
     }
   }
 
-  function renderScopeChips() {
-    dom.scopeChips.textContent = "";
+  function computeScopeChipsSig() {
     if (!Array.isArray(state.scopeStack) || state.scopeStack.length === 0) {
-      dom.scopeChips.hidden = true;
-      return;
+      return "empty";
     }
-    dom.scopeChips.hidden = false;
+    return state.scopeStack
+      .map((c) => `${(c && c.path) || ""}\t${(c && c.name) || ""}`)
+      .join("\n");
+  }
 
-    state.scopeStack.forEach((crumb, idx) => {
-      if (idx > 0) {
-        const sep = document.createElement("span");
-        sep.className = "scope-sep";
-        sep.textContent = "›";
-        dom.scopeChips.appendChild(sep);
+  function renderScopeChips() {
+    trackRender("scopeChips", computeScopeChipsSig, () => {
+      dom.scopeChips.textContent = "";
+      if (!Array.isArray(state.scopeStack) || state.scopeStack.length === 0) {
+        dom.scopeChips.hidden = true;
+        return;
       }
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "scope-chip";
-      btn.title = crumb.path;
+      dom.scopeChips.hidden = false;
 
-      const nameSpan = document.createElement("span");
-      nameSpan.className = "scope-chip-name";
-      nameSpan.textContent = crumb.name || crumb.path;
-      btn.appendChild(nameSpan);
-
-      if (idx === state.scopeStack.length - 1) {
-        const closeSpan = document.createElement("span");
-        closeSpan.className = "scope-chip-close";
-        closeSpan.textContent = "×";
-        btn.appendChild(closeSpan);
-      }
-
-      btn.addEventListener("click", () => {
-        if (idx === state.scopeStack.length - 1) {
-          postToHost({ type: "pop_folder_scope" });
-        } else {
-          const nextStack = state.scopeStack.slice(0, idx + 1);
-          state.scopeStack = nextStack;
-          emitQueryChanged({ force: true });
+      state.scopeStack.forEach((crumb, idx) => {
+        if (idx > 0) {
+          const sep = document.createElement("span");
+          sep.className = "scope-sep";
+          sep.textContent = "›";
+          dom.scopeChips.appendChild(sep);
         }
-        dom.searchInput.focus();
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "scope-chip";
+        btn.title = crumb.path;
+
+        const nameSpan = document.createElement("span");
+        nameSpan.className = "scope-chip-name";
+        nameSpan.textContent = crumb.name || crumb.path;
+        btn.appendChild(nameSpan);
+
+        if (idx === state.scopeStack.length - 1) {
+          const closeSpan = document.createElement("span");
+          closeSpan.className = "scope-chip-close";
+          closeSpan.textContent = "×";
+          btn.appendChild(closeSpan);
+        }
+
+        btn.addEventListener("click", () => {
+          if (idx === state.scopeStack.length - 1) {
+            postToHost({ type: "pop_folder_scope" });
+          } else {
+            const nextStack = state.scopeStack.slice(0, idx + 1);
+            state.scopeStack = nextStack;
+            emitQueryChanged({ force: true });
+          }
+          dom.searchInput.focus();
+        });
+
+        dom.scopeChips.appendChild(btn);
       });
 
-      dom.scopeChips.appendChild(btn);
+      dom.scopeChips.scrollLeft = dom.scopeChips.scrollWidth;
     });
+  }
 
-    dom.scopeChips.scrollLeft = dom.scopeChips.scrollWidth;
+  function computeHeaderControlsSig() {
+    const hs = state.hotkeyStatus;
+    const conflict = (hs && hs.conflict) || "";
+    const shortcut = conflict ? (hs && hs.shortcut) || "" : "";
+    const hasScope = state.scopeStack.length > 0 ? 1 : 0;
+    const hasInput = dom.searchInput && dom.searchInput.value.length > 0 ? 1 : 0;
+    const hasResults = state.results.length > 0;
+    const selectedRow = hasResults ? state.results[state.selectedIndex] : null;
+    const canPreview = Boolean(
+      selectedRow && (selectedRow.kind === "file" || selectedRow.has_preview)
+    )
+      ? 1
+      : 0;
+    return `${activeLocaleSig()}|${shortcut}|${conflict}|${hasScope}|${hasInput}|${hasResults ? 1 : 0}|${canPreview}|${isInlinePreviewOpen() ? 1 : 0}|${isContextMenuOpen() ? 1 : 0}`;
   }
 
   function renderHeaderControls() {
-    const conflict = state.hotkeyStatus && state.hotkeyStatus.conflict;
-    if (conflict) {
-      dom.hotkeyConflictBadge.hidden = false;
-      dom.hotkeyConflictText.textContent = t("快捷键冲突", "HotKey Conflict");
-      dom.hotkeyConflictBadge.title = `${state.hotkeyStatus.shortcut || ""}: ${conflict}`;
-    } else {
-      dom.hotkeyConflictBadge.hidden = true;
-      dom.hotkeyConflictBadge.title = "";
-    }
+    trackRender("headerControls", computeHeaderControlsSig, () => {
+      const conflict = state.hotkeyStatus && state.hotkeyStatus.conflict;
+      if (conflict) {
+        dom.hotkeyConflictBadge.hidden = false;
+        dom.hotkeyConflictText.textContent = t("快捷键冲突", "HotKey Conflict");
+        dom.hotkeyConflictBadge.title = `${state.hotkeyStatus.shortcut || ""}: ${conflict}`;
+      } else {
+        dom.hotkeyConflictBadge.hidden = true;
+        dom.hotkeyConflictBadge.title = "";
+      }
 
-    dom.searchInput.placeholder = state.scopeStack.length > 0
-      ? t("在当前目录内搜索…", "Search inside folder…")
-      : t("搜索文件、应用、命令、img 搜图或计算式…", "Search files, apps, img <keywords>, or math…");
+      dom.searchInput.placeholder = state.scopeStack.length > 0
+        ? t("在当前目录内搜索…", "Search inside folder…")
+        : t("搜索文件、应用、命令、img 搜图或计算式…", "Search files, apps, img <keywords>, or math…");
 
-    const hasInput = dom.searchInput.value.length > 0;
-    dom.clearQueryBtn.hidden = !hasInput;
-    dom.clearQueryBtn.title = t("清除输入", "Clear Query");
+      const hasInput = dom.searchInput.value.length > 0;
+      dom.clearQueryBtn.hidden = !hasInput;
+      dom.clearQueryBtn.title = t("清除输入", "Clear Query");
 
-    const hasResults = state.results.length > 0;
-    const selectedRow = hasResults ? state.results[state.selectedIndex] : null;
-    const canPreview = Boolean(selectedRow && (selectedRow.kind === "file" || selectedRow.has_preview));
+      const hasResults = state.results.length > 0;
+      const selectedRow = hasResults ? state.results[state.selectedIndex] : null;
+      const canPreview = Boolean(selectedRow && (selectedRow.kind === "file" || selectedRow.has_preview));
 
-    dom.headerPreviewBtn.hidden = !canPreview && !isInlinePreviewOpen();
-    dom.headerPreviewBtn.classList.toggle("is-active", isInlinePreviewOpen());
-    dom.headerPreviewLabel.textContent = t("预览", "Preview");
+      dom.headerPreviewBtn.hidden = !canPreview && !isInlinePreviewOpen();
+      dom.headerPreviewBtn.classList.toggle("is-active", isInlinePreviewOpen());
+      dom.headerPreviewLabel.textContent = t("预览", "Preview");
 
-    dom.headerActionsBtn.hidden = !hasResults && !isContextMenuOpen();
-    dom.headerActionsBtn.classList.toggle("is-active", isContextMenuOpen());
-    dom.headerActionsLabel.textContent = t("动作", "Actions");
+      dom.headerActionsBtn.hidden = !hasResults && !isContextMenuOpen();
+      dom.headerActionsBtn.classList.toggle("is-active", isContextMenuOpen());
+      dom.headerActionsLabel.textContent = t("动作", "Actions");
+    });
   }
 
   function renderContextStrip() {
@@ -1875,69 +2006,98 @@
     dom.contextClearBtn.setAttribute("aria-label", clearTitle);
   }
 
-  function renderContextQuickActions() {
-    if (!dom.contextQuickActions) return;
+  function computeContextQuickActionsSig() {
+    if (!dom.contextQuickActions) return "none";
+    const ctx = state.capturedContext;
+    if (!ctx) return "none";
     const actions = getContextQuickActions();
-    dom.contextQuickActions.hidden = actions.length === 0;
-    if (actions.length === 0) {
-      dom.contextQuickActions.textContent = "";
-      return;
-    }
+    if (actions.length === 0) return "hidden";
+    const actSig = actions
+      .map((a) => `${a.id}:${a.label}:${a.shortcut || ""}:${a.primary ? 1 : 0}`)
+      .join("|");
+    const pathsSig = Array.isArray(ctx.paths) ? ctx.paths.join("\0") : "";
+    return `${activeLocaleSig()}|${activeKbSig()}|${actSig}|${pathsSig}|${ctx.text || ""}`;
+  }
 
-    dom.contextQuickActions.textContent = "";
-    actions.forEach((act) => {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "context-quick-pill" + (act.primary ? " is-primary" : "");
-      btn.title = act.shortcut ? `${act.label} (${act.shortcut})` : act.label;
-
-      const labelEl = document.createElement("span");
-      labelEl.className = "context-quick-pill-label";
-      labelEl.textContent = act.label;
-      btn.appendChild(labelEl);
-
-      if (act.shortcut) {
-        const kbd = document.createElement("kbd");
-        kbd.textContent = act.shortcut;
-        btn.appendChild(kbd);
+  function renderContextQuickActions() {
+    trackRender("contextQuickActions", computeContextQuickActionsSig, () => {
+      if (!dom.contextQuickActions) return;
+      const actions = getContextQuickActions();
+      dom.contextQuickActions.hidden = actions.length === 0;
+      if (actions.length === 0) {
+        dom.contextQuickActions.textContent = "";
+        return;
       }
 
-      btn.addEventListener("mousedown", (ev) => ev.preventDefault());
-      btn.addEventListener("click", () => act.run());
-      dom.contextQuickActions.appendChild(btn);
+      dom.contextQuickActions.textContent = "";
+      actions.forEach((act) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "context-quick-pill" + (act.primary ? " is-primary" : "");
+        btn.title = act.shortcut ? `${act.label} (${act.shortcut})` : act.label;
+
+        const labelEl = document.createElement("span");
+        labelEl.className = "context-quick-pill-label";
+        labelEl.textContent = act.label;
+        btn.appendChild(labelEl);
+
+        if (act.shortcut) {
+          const kbd = document.createElement("kbd");
+          kbd.textContent = act.shortcut;
+          btn.appendChild(kbd);
+        }
+
+        btn.addEventListener("mousedown", (ev) => ev.preventDefault());
+        btn.addEventListener("click", () => act.run());
+        dom.contextQuickActions.appendChild(btn);
+      });
     });
   }
 
-  function renderMultiSelectBar() {
-    if (!dom.multiSelectBar) return;
+  function computeMultiSelectBarSig() {
+    if (!dom.multiSelectBar) return "none";
     const count = state.selectedFilePaths.length;
-    if (dom.resultsList) {
-      dom.resultsList.classList.toggle("has-multi-select", count > 0);
-    }
+    if (count === 0) return "0";
     const visible =
-      count > 0 &&
       !isAiStreamOpen() &&
       !isScriptOutputOpen() &&
       !isScriptArgPromptOpen() &&
       !isOnboardingVisible();
-    dom.multiSelectBar.hidden = !visible;
-    if (!visible) return;
+    return `${visible ? 1 : 0}|${count}|${activeLocaleSig()}|${activeKbSig()}`;
+  }
 
-    dom.multiSelectCount.textContent = t(
-      `已选 ${count} 项`,
-      `${count} ${count === 1 ? "item" : "items"} selected`
-    );
-    const askAiKey = kbLabel("panel.ask_ai_selected", "Ctrl+Shift+A");
-    dom.multiSelectHint.textContent = askAiKey
-      ? t(
-          `Ctrl/Shift+点击 或 Shift+↑↓ 多选 · ${askAiKey} 问 AI`,
-          `Ctrl/Shift+Click or Shift+↑↓ · ${askAiKey} ask AI`
-        )
-      : t("Ctrl/Shift+点击 或 Shift+↑↓ 多选", "Ctrl/Shift+Click or Shift+↑↓");
-    dom.multiSelectAskBtn.textContent = askAiKey
-      ? t(`问 AI (${askAiKey})`, `Ask AI (${askAiKey})`)
-      : t("问 AI", "Ask AI");
-    dom.multiSelectClearBtn.textContent = t("清空", "Clear");
+  function renderMultiSelectBar() {
+    trackRender("multiSelectBar", computeMultiSelectBarSig, () => {
+      if (!dom.multiSelectBar) return;
+      const count = state.selectedFilePaths.length;
+      if (dom.resultsList) {
+        dom.resultsList.classList.toggle("has-multi-select", count > 0);
+      }
+      const visible =
+        count > 0 &&
+        !isAiStreamOpen() &&
+        !isScriptOutputOpen() &&
+        !isScriptArgPromptOpen() &&
+        !isOnboardingVisible();
+      dom.multiSelectBar.hidden = !visible;
+      if (!visible) return;
+
+      dom.multiSelectCount.textContent = t(
+        `已选 ${count} 项`,
+        `${count} ${count === 1 ? "item" : "items"} selected`
+      );
+      const askAiKey = kbLabel("panel.ask_ai_selected", "Ctrl+Shift+A");
+      dom.multiSelectHint.textContent = askAiKey
+        ? t(
+            `Ctrl/Shift+点击 或 Shift+↑↓ 多选 · ${askAiKey} 问 AI`,
+            `Ctrl/Shift+Click or Shift+↑↓ · ${askAiKey} ask AI`
+          )
+        : t("Ctrl/Shift+点击 或 Shift+↑↓ 多选", "Ctrl/Shift+Click or Shift+↑↓");
+      dom.multiSelectAskBtn.textContent = askAiKey
+        ? t(`问 AI (${askAiKey})`, `Ask AI (${askAiKey})`)
+        : t("问 AI", "Ask AI");
+      dom.multiSelectClearBtn.textContent = t("清空", "Clear");
+    });
   }
 
   function finishOnboarding(skipped) {
@@ -1958,183 +2118,192 @@
     });
   }
 
-  function renderOnboardingCard() {
-    if (!dom.onboardingCard) return;
-    const visible = isOnboardingVisible();
-    dom.onboardingCard.hidden = !visible;
-    if (!visible) return;
-
-    const step = Math.max(0, Math.min(2, state.onboardingStep || 0));
-    state.onboardingStep = step;
-    dom.onboardingStepBadge.textContent = t(`快速上手 ${step + 1}/3`, `Setup ${step + 1}/3`);
-    dom.onboardingSkipBtn.textContent = t("跳过", "Skip");
-    dom.onboardingBackBtn.hidden = step === 0;
-    dom.onboardingBackBtn.textContent = t("上一步", "Back");
-    dom.onboardingNextBtn.textContent =
-      step < 2 ? t("下一步", "Next") : t("开始使用", "Get Started");
-
-    dom.onboardingBody.textContent = "";
-
-    if (step === 0) {
-      const hs = state.hotkeyStatus || {};
-      const hasConflict = Boolean(hs.conflict);
-      const isActive = Boolean(hs.active && !hasConflict);
-      if (hasConflict) {
-        dom.onboardingTitle.textContent = t("快捷键冲突，需调整", "Hotkey Conflict Detected");
-        dom.onboardingSubtitle.textContent = t(
-          `当前快捷键与系统或其他应用冲突（${hs.conflict}），请修改为未占用的组合键。`,
-          `Your hotkey conflicts with another app (${hs.conflict}). Choose an available shortcut in Settings.`
-        );
-      } else if (!isActive) {
-        dom.onboardingTitle.textContent = t("全局快捷键未激活", "Global Hotkey Inactive");
-        dom.onboardingSubtitle.textContent = t(
-          "当前未注册全局呼出快捷键，请在设置中录制一个快捷键以便随时唤醒 Lumen。",
-          "No global hotkey is currently registered. Record a shortcut in Settings to summon Lumen anytime."
-        );
-      } else {
-        dom.onboardingTitle.textContent = t("全局快捷键已就绪", "Global Hotkey Ready");
-        dom.onboardingSubtitle.textContent = t(
-          "在任意窗口按下快捷键，随时搜文件、看预览、划词翻译或直接提问 AI。",
-          "Press your hotkey from any app to search files, preview docs, translate selection, or ask AI."
-        );
-      }
-
-      const row = document.createElement("div");
-      row.className = "onboarding-hotkey-row";
-
-      const keyPill = document.createElement("kbd");
-      keyPill.className = "onboarding-hotkey-kbd";
-      keyPill.textContent = hs.shortcut || "Alt+Space";
-      row.appendChild(keyPill);
-
-      const status = document.createElement("span");
-      status.className = "onboarding-status-pill" + (isActive ? " is-ok" : " is-warn");
-      status.textContent = hasConflict
-        ? t("已被占用，建议修改", "Conflict — change recommended")
-        : isActive
-          ? t("已激活并可随时呼出", "Active and ready")
-          : t("未激活，点击下方修改", "Inactive — configure shortcut");
-      row.appendChild(status);
-
-      const editBtn = document.createElement("button");
-      editBtn.type = "button";
-      editBtn.className = "panel-btn" + (isActive ? "" : " panel-btn-primary");
-      editBtn.textContent = t("修改快捷键", "Change Hotkey");
-      editBtn.addEventListener("click", () => {
-        postToHost({ type: "open_settings", tab: "general-hotkey" });
-      });
-      row.appendChild(editBtn);
-
-      dom.onboardingBody.appendChild(row);
-    } else if (step === 1) {
-      dom.onboardingTitle.textContent = t("选择文档全文索引目录", "Choose Content Index Folders");
-      dom.onboardingSubtitle.textContent = t(
-        "开启后可直接按正文关键词检索 PDF、Office 和 Markdown 文档内容。",
-        "Enable full-text search inside PDF, Office, and Markdown files in these folders."
-      );
-
-      const grid = document.createElement("div");
-      grid.className = "onboarding-choice-grid";
-
-      const folderOptions = [
-        {
-          key: "onboardingDocs",
-          title: t("文档 (Documents)", "Documents"),
-          desc: t("合同、方案、笔记与学习资料", "Docs, notes, reports & PDFs"),
-        },
-        {
-          key: "onboardingDesktop",
-          title: t("桌面 (Desktop)", "Desktop"),
-          desc: t("日常临时文件与高频参考文档", "Active working files on Desktop"),
-        },
-      ];
-
-      folderOptions.forEach((opt) => {
-        const card = document.createElement("label");
-        card.className = "onboarding-option-card" + (state[opt.key] ? " is-selected" : "");
-        const input = document.createElement("input");
-        input.type = "checkbox";
-        input.checked = Boolean(state[opt.key]);
-        input.addEventListener("change", () => {
-          state[opt.key] = input.checked;
-          renderOnboardingCard();
-        });
-        const textWrap = document.createElement("div");
-        textWrap.className = "onboarding-option-text";
-        const title = document.createElement("div");
-        title.className = "onboarding-option-title";
-        title.textContent = opt.title;
-        const desc = document.createElement("div");
-        desc.className = "onboarding-option-desc";
-        desc.textContent = opt.desc;
-        textWrap.appendChild(title);
-        textWrap.appendChild(desc);
-        card.appendChild(input);
-        card.appendChild(textWrap);
-        grid.appendChild(card);
-      });
-
-      dom.onboardingBody.appendChild(grid);
-    } else {
-      dom.onboardingTitle.textContent = t("AI 助手快速预设（可选）", "AI Assistant Preset (Optional)");
-      dom.onboardingSubtitle.textContent = t(
-        "可直接按自然语言提问，也可稍后在设置中接入云端 API 或本地大模型。",
-        "Ask natural questions directly, or pick a local model preset now and customize later in Settings."
-      );
-
-      const grid = document.createElement("div");
-      grid.className = "onboarding-preset-row";
-
-      const presets = [
-        {
-          id: "later",
-          title: t("稍后在设置中配置", "Configure Later"),
-          desc: t("仅启用本地极速检索与预览", "Fast local search & preview first"),
-        },
-        {
-          id: "ollama",
-          title: "Ollama",
-          desc: "127.0.0.1:11434 · qwen2.5:7b",
-        },
-        {
-          id: "omlx",
-          title: "oMLX",
-          desc: "127.0.0.1:8000 · default",
-        },
-      ];
-
-      presets.forEach((p) => {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className =
-          "onboarding-preset-btn" + (state.onboardingAiPreset === p.id ? " is-selected" : "");
-        const title = document.createElement("span");
-        title.className = "onboarding-option-title";
-        title.textContent = p.title;
-        const desc = document.createElement("span");
-        desc.className = "onboarding-option-desc";
-        desc.textContent = p.desc;
-        btn.appendChild(title);
-        btn.appendChild(desc);
-        btn.addEventListener("click", () => {
-          state.onboardingAiPreset = p.id;
-          renderOnboardingCard();
-        });
-        grid.appendChild(btn);
-      });
-
-      dom.onboardingBody.appendChild(grid);
-    }
-
-    dom.onboardingDots.textContent = "";
-    for (let i = 0; i < 3; i++) {
-      const dot = document.createElement("span");
-      dot.className = "onboarding-dot" + (i === step ? " is-active" : "");
-      dom.onboardingDots.appendChild(dot);
-    }
+  function computeOnboardingCardSig() {
+    if (!dom.onboardingCard) return "none";
+    if (!isOnboardingVisible()) return "hidden";
+    const hs = state.hotkeyStatus || {};
+    return `${activeLocaleSig()}|${state.onboardingStep || 0}|${hs.active ? 1 : 0}|${hs.shortcut || ""}|${hs.conflict || ""}|${state.onboardingDocs ? 1 : 0}|${state.onboardingDesktop ? 1 : 0}|${state.onboardingAiPreset || ""}`;
   }
 
-  function renderPinnedSnippets() {
+  function renderOnboardingCard() {
+    trackRender("onboardingCard", computeOnboardingCardSig, () => {
+      if (!dom.onboardingCard) return;
+      const visible = isOnboardingVisible();
+      dom.onboardingCard.hidden = !visible;
+      if (!visible) return;
+
+      const step = Math.max(0, Math.min(2, state.onboardingStep || 0));
+      state.onboardingStep = step;
+      dom.onboardingStepBadge.textContent = t(`快速上手 ${step + 1}/3`, `Setup ${step + 1}/3`);
+      dom.onboardingSkipBtn.textContent = t("跳过", "Skip");
+      dom.onboardingBackBtn.hidden = step === 0;
+      dom.onboardingBackBtn.textContent = t("上一步", "Back");
+      dom.onboardingNextBtn.textContent =
+        step < 2 ? t("下一步", "Next") : t("开始使用", "Get Started");
+
+      dom.onboardingBody.textContent = "";
+
+      if (step === 0) {
+        const hs = state.hotkeyStatus || {};
+        const hasConflict = Boolean(hs.conflict);
+        const isActive = Boolean(hs.active && !hasConflict);
+        if (hasConflict) {
+          dom.onboardingTitle.textContent = t("快捷键冲突，需调整", "Hotkey Conflict Detected");
+          dom.onboardingSubtitle.textContent = t(
+            `当前快捷键与系统或其他应用冲突（${hs.conflict}），请修改为未占用的组合键。`,
+            `Your hotkey conflicts with another app (${hs.conflict}). Choose an available shortcut in Settings.`
+          );
+        } else if (!isActive) {
+          dom.onboardingTitle.textContent = t("全局快捷键未激活", "Global Hotkey Inactive");
+          dom.onboardingSubtitle.textContent = t(
+            "当前未注册全局呼出快捷键，请在设置中录制一个快捷键以便随时唤醒 Lumen。",
+            "No global hotkey is currently registered. Record a shortcut in Settings to summon Lumen anytime."
+          );
+        } else {
+          dom.onboardingTitle.textContent = t("全局快捷键已就绪", "Global Hotkey Ready");
+          dom.onboardingSubtitle.textContent = t(
+            "在任意窗口按下快捷键，随时搜文件、看预览、划词翻译或直接提问 AI。",
+            "Press your hotkey from any app to search files, preview docs, translate selection, or ask AI."
+          );
+        }
+
+        const row = document.createElement("div");
+        row.className = "onboarding-hotkey-row";
+
+        const keyPill = document.createElement("kbd");
+        keyPill.className = "onboarding-hotkey-kbd";
+        keyPill.textContent = hs.shortcut || "Alt+Space";
+        row.appendChild(keyPill);
+
+        const status = document.createElement("span");
+        status.className = "onboarding-status-pill" + (isActive ? " is-ok" : " is-warn");
+        status.textContent = hasConflict
+          ? t("已被占用，建议修改", "Conflict — change recommended")
+          : isActive
+            ? t("已激活并可随时呼出", "Active and ready")
+            : t("未激活，点击下方修改", "Inactive — configure shortcut");
+        row.appendChild(status);
+
+        const editBtn = document.createElement("button");
+        editBtn.type = "button";
+        editBtn.className = "panel-btn" + (isActive ? "" : " panel-btn-primary");
+        editBtn.textContent = t("修改快捷键", "Change Hotkey");
+        editBtn.addEventListener("click", () => {
+          postToHost({ type: "open_settings", tab: "general-hotkey" });
+        });
+        row.appendChild(editBtn);
+
+        dom.onboardingBody.appendChild(row);
+      } else if (step === 1) {
+        dom.onboardingTitle.textContent = t("选择文档全文索引目录", "Choose Content Index Folders");
+        dom.onboardingSubtitle.textContent = t(
+          "开启后可直接按正文关键词检索 PDF、Office 和 Markdown 文档内容。",
+          "Enable full-text search inside PDF, Office, and Markdown files in these folders."
+        );
+
+        const grid = document.createElement("div");
+        grid.className = "onboarding-choice-grid";
+
+        const folderOptions = [
+          {
+            key: "onboardingDocs",
+            title: t("文档 (Documents)", "Documents"),
+            desc: t("合同、方案、笔记与学习资料", "Docs, notes, reports & PDFs"),
+          },
+          {
+            key: "onboardingDesktop",
+            title: t("桌面 (Desktop)", "Desktop"),
+            desc: t("日常临时文件与高频参考文档", "Active working files on Desktop"),
+          },
+        ];
+
+        folderOptions.forEach((opt) => {
+          const card = document.createElement("label");
+          card.className = "onboarding-option-card" + (state[opt.key] ? " is-selected" : "");
+          const input = document.createElement("input");
+          input.type = "checkbox";
+          input.checked = Boolean(state[opt.key]);
+          input.addEventListener("change", () => {
+            state[opt.key] = input.checked;
+            renderOnboardingCard();
+          });
+          const textWrap = document.createElement("div");
+          textWrap.className = "onboarding-option-text";
+          const title = document.createElement("div");
+          title.className = "onboarding-option-title";
+          title.textContent = opt.title;
+          const desc = document.createElement("div");
+          desc.className = "onboarding-option-desc";
+          desc.textContent = opt.desc;
+          textWrap.appendChild(title);
+          textWrap.appendChild(desc);
+          card.appendChild(input);
+          card.appendChild(textWrap);
+          grid.appendChild(card);
+        });
+
+        dom.onboardingBody.appendChild(grid);
+      } else {
+        dom.onboardingTitle.textContent = t("AI 助手快速预设（可选）", "AI Assistant Preset (Optional)");
+        dom.onboardingSubtitle.textContent = t(
+          "可直接按自然语言提问，也可稍后在设置中接入云端 API 或本地大模型。",
+          "Ask natural questions directly, or pick a local model preset now and customize later in Settings."
+        );
+
+        const grid = document.createElement("div");
+        grid.className = "onboarding-preset-row";
+
+        const presets = [
+          {
+            id: "later",
+            title: t("稍后在设置中配置", "Configure Later"),
+            desc: t("仅启用本地极速检索与预览", "Fast local search & preview first"),
+          },
+          {
+            id: "ollama",
+            title: "Ollama",
+            desc: "127.0.0.1:11434 · qwen2.5:7b",
+          },
+          {
+            id: "omlx",
+            title: "oMLX",
+            desc: "127.0.0.1:8000 · default",
+          },
+        ];
+
+        presets.forEach((p) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className =
+            "onboarding-preset-btn" + (state.onboardingAiPreset === p.id ? " is-selected" : "");
+          const title = document.createElement("span");
+          title.className = "onboarding-option-title";
+          title.textContent = p.title;
+          const desc = document.createElement("span");
+          desc.className = "onboarding-option-desc";
+          desc.textContent = p.desc;
+          btn.appendChild(title);
+          btn.appendChild(desc);
+          btn.addEventListener("click", () => {
+            state.onboardingAiPreset = p.id;
+            renderOnboardingCard();
+          });
+          grid.appendChild(btn);
+        });
+
+        dom.onboardingBody.appendChild(grid);
+      }
+
+      dom.onboardingDots.textContent = "";
+      for (let i = 0; i < 3; i++) {
+        const dot = document.createElement("span");
+        dot.className = "onboarding-dot" + (i === step ? " is-active" : "");
+        dom.onboardingDots.appendChild(dot);
+      }
+    });
+  }
+
+  function computePinnedSnippetsSig() {
     const emptyQuery = dom.searchInput.value.trim() === "" && state.scopeStack.length === 0;
     const visible =
       emptyQuery &&
@@ -2146,43 +2315,63 @@
       !isScriptArgPromptOpen() &&
       Array.isArray(state.pinnedSnippets) &&
       state.pinnedSnippets.length > 0;
+    if (!visible) return "hidden";
+    return `${activeLocaleSig()}|${state.pinnedSnippets
+      .map((s) => `${s.id || ""}\t${s.alias || ""}\t${s.title || ""}\t${s.content || ""}`)
+      .join("\n")}`;
+  }
 
-    dom.pinnedSnippets.hidden = !visible;
-    if (!visible) return;
+  function renderPinnedSnippets() {
+    trackRender("pinnedSnippets", computePinnedSnippetsSig, () => {
+      const emptyQuery = dom.searchInput.value.trim() === "" && state.scopeStack.length === 0;
+      const visible =
+        emptyQuery &&
+        state.results.length === 0 &&
+        !isOnboardingVisible() &&
+        !isLocalQuickSwitchMode() &&
+        !isAiStreamOpen() &&
+        !isScriptOutputOpen() &&
+        !isScriptArgPromptOpen() &&
+        Array.isArray(state.pinnedSnippets) &&
+        state.pinnedSnippets.length > 0;
 
-    dom.pinnedSnippetsLabel.textContent = t("常用短语", "Snippets");
-    dom.pinnedSnippetsList.textContent = "";
+      dom.pinnedSnippets.hidden = !visible;
+      if (!visible) return;
 
-    for (const snip of state.pinnedSnippets) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "snippet-chip";
-      btn.setAttribute("role", "listitem");
-      btn.title = snip.content || snip.title || snip.alias || "";
+      dom.pinnedSnippetsLabel.textContent = t("常用短语", "Snippets");
+      dom.pinnedSnippetsList.textContent = "";
 
-      if (snip.alias) {
-        const aliasEl = document.createElement("span");
-        aliasEl.className = "snippet-chip-alias";
-        aliasEl.textContent = snip.alias;
-        btn.appendChild(aliasEl);
-      }
+      for (const snip of state.pinnedSnippets) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "snippet-chip";
+        btn.setAttribute("role", "listitem");
+        btn.title = snip.content || snip.title || snip.alias || "";
 
-      const titleEl = document.createElement("span");
-      titleEl.className = "snippet-chip-title";
-      const fallbackTitle = String(snip.content || "").split(/\r?\n/)[0] || snip.alias || "";
-      titleEl.textContent = snip.title || fallbackTitle;
-      btn.appendChild(titleEl);
+        if (snip.alias) {
+          const aliasEl = document.createElement("span");
+          aliasEl.className = "snippet-chip-alias";
+          aliasEl.textContent = snip.alias;
+          btn.appendChild(aliasEl);
+        }
 
-      btn.addEventListener("click", () => {
-        postToHost({
-          type: "run_context_action",
-          action_id: "activate_snippet",
-          path: snip.id,
+        const titleEl = document.createElement("span");
+        titleEl.className = "snippet-chip-title";
+        const fallbackTitle = String(snip.content || "").split(/\r?\n/)[0] || snip.alias || "";
+        titleEl.textContent = snip.title || fallbackTitle;
+        btn.appendChild(titleEl);
+
+        btn.addEventListener("click", () => {
+          postToHost({
+            type: "run_context_action",
+            action_id: "activate_snippet",
+            path: snip.id,
+          });
         });
-      });
 
-      dom.pinnedSnippetsList.appendChild(btn);
-    }
+        dom.pinnedSnippetsList.appendChild(btn);
+      }
+    });
   }
 
   function createResultRowNode(row, index, selected, isQuickSwitchSynth) {
@@ -2656,12 +2845,9 @@
     }
   }
 
-  function updateSelectedRowHighlight() {
+  function syncMountedRowSelectionClasses() {
     const localQuickSwitch = isLocalQuickSwitchMode();
     const targetIndex = localQuickSwitch ? state.localQuickSwitchIndex : state.selectedIndex;
-
-    scrollSelectedRowIntoView();
-
     const rows = dom.resultsList.querySelectorAll(".result-row");
     const clipMultiSet =
       !localQuickSwitch &&
@@ -2680,7 +2866,51 @@
     });
   }
 
+  function updateSelectedRowHighlight() {
+    scrollSelectedRowIntoView();
+    syncMountedRowSelectionClasses();
+  }
+
+  function serializeHighlightRanges(ranges) {
+    if (!Array.isArray(ranges) || ranges.length === 0) return "";
+    let out = "";
+    for (let i = 0; i < ranges.length; i++) {
+      const pair = ranges[i];
+      if (Array.isArray(pair) && pair.length >= 2) {
+        if (out) out += ",";
+        out += `${pair[0]}:${pair[1]}`;
+      }
+    }
+    return out;
+  }
+
+  function computeRowsRenderSig() {
+    const rows = state.results;
+    const count = rows.length;
+    if (count === 0) return "";
+    const clipMultiSig =
+      state.panelMode === "clipboard" && state.clipboardMultiSelect
+        ? state.clipboardSelectedIds.join("\0")
+        : "";
+    const fileMultiSig =
+      state.selectedFilePaths.length > 0
+        ? state.selectedFilePaths.map((p) => String(p).toLowerCase()).join("\0")
+        : "";
+    const parts = new Array(count + 1);
+    parts[0] = `${activeLocaleSig()}|${activeKbSig()}|${state.panelMode}|${state.clipboardMultiSelect ? 1 : 0}|${clipMultiSig}|${fileMultiSig}`;
+    for (let i = 0; i < count; i++) {
+      const r = rows[i];
+      if (!r) {
+        parts[i + 1] = "";
+        continue;
+      }
+      parts[i + 1] = `${r.id ?? ""}\x1f${r.kind ?? ""}\x1f${r.title ?? ""}\x1f${r.subtitle ?? ""}\x1f${r.path ?? ""}\x1f${r.availability ?? ""}\x1f${r.category_badge ?? ""}\x1f${r.icon_data_uri ?? ""}\x1f${r.symbol ?? ""}\x1f${r.has_preview ? 1 : 0}\x1f${r.snippet ?? ""}\x1f${r.pdf_page ?? ""}\x1f${serializeHighlightRanges(r.highlight_ranges)}`;
+    }
+    return parts.join("\x1e");
+  }
+
   function renderResults() {
+    hotPathRenderCounts.results += 1;
     const cardActive =
       isAiStreamOpen() ||
       isScriptOutputOpen() ||
@@ -2688,25 +2918,44 @@
       isOnboardingVisible();
     dom.resultsPane.hidden = cardActive;
     if (cardActive) {
+      lastRowsRenderSig = "";
+      if (lastResultsModeSig === "cardActive") {
+        hotPathRenderCounts.skipped += 1;
+        return;
+      }
+      lastResultsModeSig = "cardActive";
       dom.resultsPane.classList.remove("is-empty", "is-split", "is-clipboard-split");
       if (dom.launcherShell) dom.launcherShell.classList.remove("is-empty");
       return;
     }
-    dom.resultsPane.classList.toggle("is-split", isInlinePreviewOpen());
-    dom.resultsPane.classList.toggle("is-clipboard-split", isClipboardSplitOpen());
+    const splitOpen = isInlinePreviewOpen();
+    const clipSplitOpen = isClipboardSplitOpen();
+    dom.resultsPane.classList.toggle("is-split", splitOpen);
+    dom.resultsPane.classList.toggle("is-clipboard-split", clipSplitOpen);
 
     const localQuickSwitch = isLocalQuickSwitchMode();
     if (localQuickSwitch) {
+      lastRowsRenderSig = "";
+      const maxIndex = state.quickSwitchFolders.length - 1;
+      if (state.localQuickSwitchIndex > maxIndex) state.localQuickSwitchIndex = 0;
+      const qsSlice = state.quickSwitchFolders.slice(0, INITIAL_RENDER_LIMIT);
+      const qsSig = `qs|${activeLocaleSig()}|${activeKbSig()}|${qsSlice
+        .map((f) => `${f.path}\t${f.name}\t${f.pinned ? 1 : 0}`)
+        .join("\n")}`;
+      if (lastResultsModeSig === qsSig) {
+        hotPathRenderCounts.skipped += 1;
+        updateSelectedRowHighlight();
+        return;
+      }
+      lastResultsModeSig = qsSig;
       virtualWindowStart = -1;
       virtualWindowEnd = -1;
       dom.resultsList.textContent = "";
       dom.resultsPane.classList.remove("is-empty");
       if (dom.launcherShell) dom.launcherShell.classList.remove("is-empty");
       dom.emptyState.hidden = true;
-      const maxIndex = state.quickSwitchFolders.length - 1;
-      if (state.localQuickSwitchIndex > maxIndex) state.localQuickSwitchIndex = 0;
 
-      state.quickSwitchFolders.slice(0, INITIAL_RENDER_LIMIT).forEach((folder, idx) => {
+      qsSlice.forEach((folder, idx) => {
         const synthRow = {
           id: `qs:${folder.path}`,
           title: folder.name,
@@ -2730,13 +2979,21 @@
     }
 
     if (state.results.length === 0) {
+      lastRowsRenderSig = "";
+      const hasQuery = dom.searchInput.value.trim().length > 0 || state.scopeStack.length > 0;
+      const diag = state.searchDiagnostic;
+      const emptySig = `empty|${activeLocaleSig()}|${hasQuery ? 1 : 0}|${hasQuery && diag ? JSON.stringify(diag) : ""}`;
+      if (lastResultsModeSig === emptySig) {
+        hotPathRenderCounts.skipped += 1;
+        return;
+      }
+      lastResultsModeSig = emptySig;
       virtualOffsets = [0];
       virtualWindowStart = -1;
       virtualWindowEnd = -1;
       dom.resultsList.textContent = "";
       dom.resultsPane.classList.add("is-empty");
       if (dom.launcherShell) dom.launcherShell.classList.add("is-empty");
-      const hasQuery = dom.searchInput.value.trim().length > 0 || state.scopeStack.length > 0;
       const existingAction = dom.emptyState.querySelector(".empty-state-action");
       if (existingAction) existingAction.remove();
       let copyEl = dom.emptyState.querySelector(".empty-state-copy");
@@ -2753,7 +3010,6 @@
       }
       if (hasQuery) {
         dom.emptyState.hidden = false;
-        const diag = state.searchDiagnostic;
         if (diag && diag.title) {
           dom.emptyStateTitle.textContent = diag.title;
           dom.emptyStateHint.textContent = diag.detail || "";
@@ -2789,6 +3045,21 @@
 
     const skipScrollIntoView = preserveNextResultsScroll;
     preserveNextResultsScroll = false;
+    const rowsSig = computeRowsRenderSig();
+    if (lastResultsModeSig === "rows" && rowsSig === lastRowsRenderSig && virtualWindowStart >= 0) {
+      hotPathRenderCounts.skipped += 1;
+      if (skipScrollIntoView) {
+        renderVirtualWindow(false);
+        syncMountedRowSelectionClasses();
+      } else {
+        updateSelectedRowHighlight();
+      }
+      return;
+    }
+
+    lastResultsModeSig = "rows";
+    lastRowsRenderSig = rowsSig;
+    hotPathRenderCounts.resultsVirtualRebuild += 1;
     const savedScrollTop = dom.resultsPane.scrollTop;
 
     rebuildVirtualMetrics(state.results);
@@ -2859,9 +3130,13 @@
         iconWrap.appendChild(img);
       }
     }
+    if (lastResultsModeSig === "rows") {
+      rebuildVirtualMetrics(state.results);
+      lastRowsRenderSig = computeRowsRenderSig();
+    }
   }
 
-  function renderInlinePreview() {
+  function computeInlinePreviewSig() {
     const aiHasCitations = Boolean(
       state.aiStream && Array.isArray(state.aiStream.citations) && state.aiStream.citations.length > 0
     );
@@ -2870,185 +3145,200 @@
       (!isAiStreamOpen() || aiHasCitations) &&
       !isScriptOutputOpen() &&
       !isScriptArgPromptOpen();
-    dom.previewPane.hidden = !open;
-    if (!open) {
-      if (currentIframeUrl) {
-        currentIframeUrl = "";
-        dom.previewFrame.removeAttribute("src");
-      }
-      return;
-    }
+    if (!open) return "closed";
+    return `${activeLocaleSig()}|${activeKbSig()}|${(state.overlay && state.overlay.path) || ""}|${JSON.stringify(state.inlinePreview || null)}`;
+  }
 
-    const pState = state.inlinePreview || { type: "hidden" };
-    dom.previewPopoutLabel.textContent = t("独立预览", "Pop Out");
-    const floatPreviewKey = kbLabel("panel.toggle_floating_preview", "F4");
-    dom.previewPopoutBtn.title = floatPreviewKey
-      ? t(`独立窗口预览 (Space / ${floatPreviewKey})`, `Open Floating Preview (Space / ${floatPreviewKey})`)
-      : t("独立窗口预览 (Space)", "Open Floating Preview (Space)");
-    dom.previewCloseBtn.title = t("关闭内嵌预览 (Esc)", "Close Inline Preview (Esc)");
-
-    dom.previewLoading.hidden = true;
-    dom.previewLoading.classList.remove("is-overlay");
-    dom.previewFrame.hidden = true;
-    dom.previewPlaceholder.hidden = true;
-    dom.previewDownloading.hidden = true;
-    dom.previewUnavailable.hidden = true;
-    dom.previewSheets.hidden = true;
-    if (dom.previewPages) {
-      dom.previewPages.hidden = true;
-    }
-    dom.previewMatchBadge.hidden = true;
-    dom.previewFormatBadge.hidden = true;
-
-    if (pState.type === "ready") {
-      dom.previewTitle.textContent = pState.title || pState.path || t("预览", "Preview");
-      if (pState.format) {
-        dom.previewFormatBadge.hidden = false;
-        dom.previewFormatBadge.textContent = String(pState.format).toUpperCase();
-      }
-      if (typeof pState.match_count === "number" && pState.match_count > 0) {
-        dom.previewMatchBadge.hidden = false;
-        dom.previewMatchBadge.textContent = t(
-          `${pState.match_count} 处命中`,
-          `${pState.match_count} matches`
-        );
-      }
-
-      const sheets = Array.isArray(pState.sheet_names) ? pState.sheet_names : [];
-      if (sheets.length > 1) {
-        dom.previewSheets.hidden = false;
-        dom.previewSheets.setAttribute("aria-label", t("工作表", "Sheets"));
-        dom.previewSheets.textContent = "";
-        sheets.forEach((name, idx) => {
-          const tab = document.createElement("button");
-          tab.type = "button";
-          tab.className = "sheet-tab" + (idx === pState.active_sheet ? " is-active" : "");
-          tab.setAttribute("role", "tab");
-          tab.setAttribute("aria-selected", idx === pState.active_sheet ? "true" : "false");
-          tab.textContent = name;
-          tab.addEventListener("click", () => {
-            postToHost({ type: "preview_sheet_select", index: idx });
-          });
-          dom.previewSheets.appendChild(tab);
-        });
-      }
-
-      const totalPages = Number(pState.total_pages) || 0;
-      const isPdf = String(pState.format || "").toLowerCase() === "pdf";
-      if (dom.previewPages && isPdf && totalPages > 0) {
-        const rawCur = Number(pState.current_page);
-        const currentPage = Number.isFinite(rawCur) && rawCur >= 1
-          ? Math.min(totalPages, Math.floor(rawCur))
-          : 1;
-        dom.previewPages.hidden = false;
-        dom.previewPages.setAttribute("aria-label", t("PDF 页码导航", "PDF page navigation"));
-        if (dom.previewPagePrev) {
-          dom.previewPagePrev.disabled = currentPage <= 1;
-          dom.previewPagePrev.title = t("上一页", "Previous page");
-          dom.previewPagePrev.setAttribute("aria-label", t("上一页", "Previous page"));
+  function renderInlinePreview() {
+    trackRender("inlinePreview", computeInlinePreviewSig, () => {
+      const aiHasCitations = Boolean(
+        state.aiStream && Array.isArray(state.aiStream.citations) && state.aiStream.citations.length > 0
+      );
+      const open =
+        isInlinePreviewOpen() &&
+        (!isAiStreamOpen() || aiHasCitations) &&
+        !isScriptOutputOpen() &&
+        !isScriptArgPromptOpen();
+      dom.previewPane.hidden = !open;
+      if (!open) {
+        if (currentIframeUrl) {
+          currentIframeUrl = "";
+          dom.previewFrame.removeAttribute("src");
         }
-        if (dom.previewPageNext) {
-          dom.previewPageNext.disabled = currentPage >= totalPages;
-          dom.previewPageNext.title = t("下一页", "Next page");
-          dom.previewPageNext.setAttribute("aria-label", t("下一页", "Next page"));
+        return;
+      }
+
+      const pState = state.inlinePreview || { type: "hidden" };
+      dom.previewPopoutLabel.textContent = t("独立预览", "Pop Out");
+      const floatPreviewKey = kbLabel("panel.toggle_floating_preview", "F4");
+      dom.previewPopoutBtn.title = floatPreviewKey
+        ? t(`独立窗口预览 (Space / ${floatPreviewKey})`, `Open Floating Preview (Space / ${floatPreviewKey})`)
+        : t("独立窗口预览 (Space)", "Open Floating Preview (Space)");
+      dom.previewCloseBtn.title = t("关闭内嵌预览 (Esc)", "Close Inline Preview (Esc)");
+
+      dom.previewLoading.hidden = true;
+      dom.previewLoading.classList.remove("is-overlay");
+      dom.previewFrame.hidden = true;
+      dom.previewPlaceholder.hidden = true;
+      dom.previewDownloading.hidden = true;
+      dom.previewUnavailable.hidden = true;
+      dom.previewSheets.hidden = true;
+      if (dom.previewPages) {
+        dom.previewPages.hidden = true;
+      }
+      dom.previewMatchBadge.hidden = true;
+      dom.previewFormatBadge.hidden = true;
+
+      if (pState.type === "ready") {
+        dom.previewTitle.textContent = pState.title || pState.path || t("预览", "Preview");
+        if (pState.format) {
+          dom.previewFormatBadge.hidden = false;
+          dom.previewFormatBadge.textContent = String(pState.format).toUpperCase();
         }
-        if (dom.previewPageIndicator) {
-          dom.previewPageIndicator.textContent = t(
-            `第 ${currentPage} / ${totalPages} 页`,
-            `Page ${currentPage} / ${totalPages}`
+        if (typeof pState.match_count === "number" && pState.match_count > 0) {
+          dom.previewMatchBadge.hidden = false;
+          dom.previewMatchBadge.textContent = t(
+            `${pState.match_count} 处命中`,
+            `${pState.match_count} matches`
           );
         }
-      }
 
-      if (isAllowedPreviewUrl(pState.url)) {
-        dom.previewFrame.hidden = false;
-        if (currentIframeUrl !== pState.url) {
-          currentIframeUrl = pState.url;
-          state.inlinePdfContinuousReady = false;
-          iframePendingRevealUrl = pState.url;
-          clearIframeRevealTimer();
-          dom.previewLoading.classList.add("is-overlay");
-          dom.previewLoading.hidden = false;
-          dom.previewLoadingText.textContent = t("正在渲染预览…", "Rendering preview…");
-          dom.previewLoadingPath.textContent = pState.path || "";
-          dom.previewFrame.src = pState.url;
-          iframeRevealTimer = setTimeout(() => {
-            revealReadyIframe(pState.url);
-          }, 600);
-        } else if (iframePendingRevealUrl === pState.url) {
-          dom.previewLoading.classList.add("is-overlay");
-          dom.previewLoading.hidden = false;
+        const sheets = Array.isArray(pState.sheet_names) ? pState.sheet_names : [];
+        if (sheets.length > 1) {
+          dom.previewSheets.hidden = false;
+          dom.previewSheets.setAttribute("aria-label", t("工作表", "Sheets"));
+          dom.previewSheets.textContent = "";
+          sheets.forEach((name, idx) => {
+            const tab = document.createElement("button");
+            tab.type = "button";
+            tab.className = "sheet-tab" + (idx === pState.active_sheet ? " is-active" : "");
+            tab.setAttribute("role", "tab");
+            tab.setAttribute("aria-selected", idx === pState.active_sheet ? "true" : "false");
+            tab.textContent = name;
+            tab.addEventListener("click", () => {
+              postToHost({ type: "preview_sheet_select", index: idx });
+            });
+            dom.previewSheets.appendChild(tab);
+          });
         }
-      } else {
+
+        const totalPages = Number(pState.total_pages) || 0;
+        const isPdf = String(pState.format || "").toLowerCase() === "pdf";
+        if (dom.previewPages && isPdf && totalPages > 0) {
+          const rawCur = Number(pState.current_page);
+          const currentPage = Number.isFinite(rawCur) && rawCur >= 1
+            ? Math.min(totalPages, Math.floor(rawCur))
+            : 1;
+          dom.previewPages.hidden = false;
+          dom.previewPages.setAttribute("aria-label", t("PDF 页码导航", "PDF page navigation"));
+          if (dom.previewPagePrev) {
+            dom.previewPagePrev.disabled = currentPage <= 1;
+            dom.previewPagePrev.title = t("上一页", "Previous page");
+            dom.previewPagePrev.setAttribute("aria-label", t("上一页", "Previous page"));
+          }
+          if (dom.previewPageNext) {
+            dom.previewPageNext.disabled = currentPage >= totalPages;
+            dom.previewPageNext.title = t("下一页", "Next page");
+            dom.previewPageNext.setAttribute("aria-label", t("下一页", "Next page"));
+          }
+          if (dom.previewPageIndicator) {
+            dom.previewPageIndicator.textContent = t(
+              `第 ${currentPage} / ${totalPages} 页`,
+              `Page ${currentPage} / ${totalPages}`
+            );
+          }
+        }
+
+        if (isAllowedPreviewUrl(pState.url)) {
+          dom.previewFrame.hidden = false;
+          if (currentIframeUrl !== pState.url) {
+            currentIframeUrl = pState.url;
+            state.inlinePdfContinuousReady = false;
+            iframePendingRevealUrl = pState.url;
+            clearIframeRevealTimer();
+            dom.previewLoading.classList.add("is-overlay");
+            dom.previewLoading.hidden = false;
+            dom.previewLoadingText.textContent = t("正在渲染预览…", "Rendering preview…");
+            dom.previewLoadingPath.textContent = pState.path || "";
+            dom.previewFrame.src = pState.url;
+            iframeRevealTimer = setTimeout(() => {
+              revealReadyIframe(pState.url);
+            }, 600);
+          } else if (iframePendingRevealUrl === pState.url) {
+            dom.previewLoading.classList.add("is-overlay");
+            dom.previewLoading.hidden = false;
+          }
+        } else {
+          dom.previewUnavailable.hidden = false;
+          dom.previewUnavailableTitle.textContent = t("无法加载预览", "Preview blocked");
+          dom.previewUnavailableReason.textContent = t("预览来源未通过本地隔离校验。", "Preview origin failed isolation check.");
+          dom.previewUnavailablePath.textContent = pState.path || "";
+        }
+        return;
+      }
+
+      if (currentIframeUrl) {
+        currentIframeUrl = "";
+        iframePendingRevealUrl = "";
+        clearIframeRevealTimer();
+        state.inlinePdfContinuousReady = false;
+        dom.previewFrame.removeAttribute("src");
+      }
+
+      if (pState.type === "placeholder") {
+        state.currentPlaceholderPath = pState.path || "";
+        dom.previewTitle.textContent = pState.name || t("云端占位文件", "Cloud Placeholder");
+        dom.previewPlaceholder.hidden = false;
+        dom.previewPlaceholderBadge.textContent = t("仅云端占位 · 零下载", "Cloud Only · Zero Download");
+        dom.previewPlaceholderName.textContent = pState.name || "";
+        dom.previewPlaceholderProvider.textContent = pState.provider || "OneDrive";
+        dom.previewPlaceholderPath.textContent = pState.path || "";
+        dom.previewPlaceholderNote.textContent = t(
+          "该文件当前仅保存在云端。Lumen 不会自动触发下载，避免占用本地空间或流量。",
+          "This file is stored online-only. Lumen will not hydrate or download it automatically."
+        );
+        dom.previewHydrateBtn.textContent = t("同步并预览", "Download & Preview");
+        const inlineKey = kbLabel("panel.toggle_inline_preview", "Ctrl+Y");
+        dom.previewPlaceholderHint.textContent = inlineKey
+          ? t(`${inlineKey} / 空格 将同步云端副本`, `${inlineKey} / Space will sync a cloud copy`)
+          : t("空格 将同步云端副本", "Space will sync a cloud copy");
+        return;
+      }
+
+      if (pState.type === "downloading") {
+        dom.previewTitle.textContent = pState.name || t("正在下载云端副本", "Downloading Cloud Copy");
+        dom.previewDownloading.hidden = false;
+        dom.previewDownloadingProvider.textContent = pState.provider || "OneDrive";
+        dom.previewDownloadingName.textContent = pState.name || "";
+        dom.previewDownloadingPath.textContent = pState.path || "";
+        if (typeof pState.progress === "number" && Number.isFinite(pState.progress)) {
+          const clamped = Math.max(0, Math.min(100, Math.round(pState.progress)));
+          dom.previewDownloadingProgress.value = clamped;
+          dom.previewDownloadingPct.textContent = `${clamped}%`;
+        } else {
+          dom.previewDownloadingProgress.removeAttribute("value");
+          dom.previewDownloadingPct.textContent = t("同步中…", "Syncing…");
+        }
+        dom.previewCancelDownloadBtn.textContent = t("取消", "Cancel");
+        return;
+      }
+
+      if (pState.type === "unavailable") {
+        dom.previewTitle.textContent = t("暂不支持预览", "Preview Unavailable");
         dom.previewUnavailable.hidden = false;
-        dom.previewUnavailableTitle.textContent = t("无法加载预览", "Preview blocked");
-        dom.previewUnavailableReason.textContent = t("预览来源未通过本地隔离校验。", "Preview origin failed isolation check.");
+        dom.previewUnavailableTitle.textContent = t("无法内嵌预览", "Cannot preview inline");
+        dom.previewUnavailableReason.textContent = pState.reason || "";
         dom.previewUnavailablePath.textContent = pState.path || "";
+        return;
       }
-      return;
-    }
 
-    if (currentIframeUrl) {
-      currentIframeUrl = "";
-      iframePendingRevealUrl = "";
-      clearIframeRevealTimer();
-      state.inlinePdfContinuousReady = false;
-      dom.previewFrame.removeAttribute("src");
-    }
-
-    if (pState.type === "placeholder") {
-      state.currentPlaceholderPath = pState.path || "";
-      dom.previewTitle.textContent = pState.name || t("云端占位文件", "Cloud Placeholder");
-      dom.previewPlaceholder.hidden = false;
-      dom.previewPlaceholderBadge.textContent = t("仅云端占位 · 零下载", "Cloud Only · Zero Download");
-      dom.previewPlaceholderName.textContent = pState.name || "";
-      dom.previewPlaceholderProvider.textContent = pState.provider || "OneDrive";
-      dom.previewPlaceholderPath.textContent = pState.path || "";
-      dom.previewPlaceholderNote.textContent = t(
-        "该文件当前仅保存在云端。Lumen 不会自动触发下载，避免占用本地空间或流量。",
-        "This file is stored online-only. Lumen will not hydrate or download it automatically."
-      );
-      dom.previewHydrateBtn.textContent = t("同步并预览", "Download & Preview");
-      const inlineKey = kbLabel("panel.toggle_inline_preview", "Ctrl+Y");
-      dom.previewPlaceholderHint.textContent = inlineKey
-        ? t(`${inlineKey} / 空格 将同步云端副本`, `${inlineKey} / Space will sync a cloud copy`)
-        : t("空格 将同步云端副本", "Space will sync a cloud copy");
-      return;
-    }
-
-    if (pState.type === "downloading") {
-      dom.previewTitle.textContent = pState.name || t("正在下载云端副本", "Downloading Cloud Copy");
-      dom.previewDownloading.hidden = false;
-      dom.previewDownloadingProvider.textContent = pState.provider || "OneDrive";
-      dom.previewDownloadingName.textContent = pState.name || "";
-      dom.previewDownloadingPath.textContent = pState.path || "";
-      if (typeof pState.progress === "number" && Number.isFinite(pState.progress)) {
-        const clamped = Math.max(0, Math.min(100, Math.round(pState.progress)));
-        dom.previewDownloadingProgress.value = clamped;
-        dom.previewDownloadingPct.textContent = `${clamped}%`;
-      } else {
-        dom.previewDownloadingProgress.removeAttribute("value");
-        dom.previewDownloadingPct.textContent = t("同步中…", "Syncing…");
-      }
-      dom.previewCancelDownloadBtn.textContent = t("取消", "Cancel");
-      return;
-    }
-
-    if (pState.type === "unavailable") {
-      dom.previewTitle.textContent = t("暂不支持预览", "Preview Unavailable");
-      dom.previewUnavailable.hidden = false;
-      dom.previewUnavailableTitle.textContent = t("无法内嵌预览", "Cannot preview inline");
-      dom.previewUnavailableReason.textContent = pState.reason || "";
-      dom.previewUnavailablePath.textContent = pState.path || "";
-      return;
-    }
-
-    const loadingPath = (pState.path || (state.overlay && state.overlay.path) || "");
-    const parts = loadingPath.split(/[\\/]/);
-    dom.previewTitle.textContent = parts[parts.length - 1] || t("预览", "Preview");
-    dom.previewLoading.hidden = false;
-    dom.previewLoadingText.textContent = t("正在准备本地预览…", "Preparing local preview…");
-    dom.previewLoadingPath.textContent = loadingPath;
+      const loadingPath = (pState.path || (state.overlay && state.overlay.path) || "");
+      const parts = loadingPath.split(/[\\/]/);
+      dom.previewTitle.textContent = parts[parts.length - 1] || t("预览", "Preview");
+      dom.previewLoading.hidden = false;
+      dom.previewLoadingText.textContent = t("正在准备本地预览…", "Preparing local preview…");
+      dom.previewLoadingPath.textContent = loadingPath;
+    });
   }
 
   function appendMarkdownInline(parent, text) {
@@ -3621,193 +3911,218 @@
     });
   }
 
-  function renderAiStreamCard() {
+  function computeAiStreamCardSig() {
     const ai = state.aiStream;
-    dom.aiStreamCard.hidden = !ai;
-    if (!ai) return;
+    if (!ai) return "closed";
+    return `${activeLocaleSig()}|${JSON.stringify(ai)}`;
+  }
 
-    const modeLower = String(ai.mode || "translate").toLowerCase();
-    const isTranslate = modeLower.startsWith("tr");
-    dom.aiModeBadge.textContent = isTranslate ? t("AI 翻译", "AI Translate") : t("AI 问答", "AI Q&A");
+  function renderAiStreamCard() {
+    trackRender("aiStreamCard", computeAiStreamCardSig, () => {
+      const ai = state.aiStream;
+      dom.aiStreamCard.hidden = !ai;
+      if (!ai) return;
 
-    if (ai.provider_name || ai.model) {
-      dom.aiProviderBadge.hidden = false;
-      dom.aiProviderBadge.textContent = [ai.provider_name, ai.model].filter(Boolean).join(" · ");
-    } else {
-      dom.aiProviderBadge.hidden = true;
-      dom.aiProviderBadge.textContent = "";
-    }
+      const modeLower = String(ai.mode || "translate").toLowerCase();
+      const isTranslate = modeLower.startsWith("tr");
+      dom.aiModeBadge.textContent = isTranslate ? t("AI 翻译", "AI Translate") : t("AI 问答", "AI Q&A");
 
-    const statusLower = String(ai.status || "").toLowerCase();
-    const isBusy = statusLower === "streaming" || statusLower === "loading";
-    const isCanceled = statusLower === "canceled" || statusLower === "cancelled";
-    const isErr = statusLower === "error" || Boolean(ai.error);
-    const isDone = statusLower === "done" || statusLower === "completed";
-
-    dom.aiStatusPill.className = "panel-status-pill";
-    if (isBusy) {
-      dom.aiStatusPill.classList.add("is-busy");
-      dom.aiStatusPill.textContent = t("生成中…", "Streaming…");
-    } else if (isErr) {
-      dom.aiStatusPill.classList.add("is-err");
-      dom.aiStatusPill.textContent = t("失败", "Error");
-    } else if (isCanceled) {
-      dom.aiStatusPill.textContent = t("已取消", "Canceled");
-    } else if (isDone || ai.output) {
-      dom.aiStatusPill.classList.add("is-ok");
-      dom.aiStatusPill.textContent = t("已完成", "Done");
-    } else {
-      dom.aiStatusPill.textContent = t("就绪", "Ready");
-    }
-
-    dom.aiTargetLang.hidden = !isTranslate;
-    if (isTranslate && ai.target_lang) {
-      dom.aiTargetLang.value = normalizeTargetLang(ai.target_lang);
-    }
-
-    const hasOutput = Boolean(ai.output && ai.output.length > 0);
-    const hasSource = Boolean(ai.source_text && ai.source_text.trim().length > 0);
-    dom.aiCancelBtn.hidden = !isBusy;
-    dom.aiCancelBtn.textContent = t("取消", "Cancel");
-
-    dom.aiRetryBtn.hidden = isBusy || !hasSource || (!isErr && !isCanceled);
-    dom.aiRetryBtn.textContent = t("重试", "Retry");
-
-    dom.aiReplaceBtn.hidden = isBusy || !hasOutput || !ai.can_replace;
-    dom.aiReplaceBtn.textContent = t("替换原文本", "Replace");
-
-    if (dom.aiOpenWindowBtn) {
-      dom.aiOpenWindowBtn.hidden = isTranslate;
-      dom.aiOpenWindowBtn.textContent = tKey("agent.open_window_short");
-    }
-
-    dom.aiCopyBtn.hidden = !hasOutput;
-    dom.aiCopyBtn.textContent = t("复制", "Copy");
-
-    if (hasSource) {
-      dom.aiSourceLine.hidden = false;
-      dom.aiSourceLine.textContent = `${t("输入：", "Source: ")}${String(ai.source_text).replace(/\s+/g, " ").trim()}`;
-    } else {
-      dom.aiSourceLine.hidden = true;
-      dom.aiSourceLine.textContent = "";
-    }
-
-    if (ai.error) {
-      dom.aiErrorBanner.hidden = false;
-      dom.aiErrorBanner.textContent = ai.error;
-    } else {
-      dom.aiErrorBanner.hidden = true;
-      dom.aiErrorBanner.textContent = "";
-    }
-
-    if (!isTranslate && hasOutput) {
-      dom.aiOutputText.classList.add("is-markdown");
-      if (dom.aiOutputText.dataset.mdSource !== ai.output || !isBusy) {
-        dom.aiOutputText.dataset.mdSource = ai.output;
-        scheduleQaMarkdownRender(dom.aiOutputText, ai.output, isBusy);
+      if (ai.provider_name || ai.model) {
+        dom.aiProviderBadge.hidden = false;
+        dom.aiProviderBadge.textContent = [ai.provider_name, ai.model].filter(Boolean).join(" · ");
+      } else {
+        dom.aiProviderBadge.hidden = true;
+        dom.aiProviderBadge.textContent = "";
       }
-    } else {
-      resetQaMarkdownStreamState();
-      dom.aiOutputText.classList.remove("is-markdown");
-      delete dom.aiOutputText.dataset.mdSource;
-      dom.aiOutputText.textContent = ai.output || (isBusy ? t("正在等待模型响应…", "Waiting for model response…") : "");
-    }
-    if (dom.aiCitationsBar && dom.aiCitationsHeader && dom.aiCitationsList) {
-      const citations = Array.isArray(ai.citations) ? ai.citations : [];
-      const hasNotice = typeof ai.rag_notice === "string" && ai.rag_notice.trim().length > 0;
-      if (citations.length > 0 || hasNotice) {
-        dom.aiCitationsBar.hidden = false;
-        dom.aiCitationsHeader.textContent =
-          ai.rag_notice ||
-          (window.LumenI18n
-            ? window.LumenI18n.tKey("rag.sources_header", { count: String(citations.length) })
-            : `Local sources (${citations.length})`);
-        dom.aiCitationsList.textContent = "";
-        dom.aiCitationsList.hidden = citations.length === 0;
-        const hint = window.LumenI18n
-          ? window.LumenI18n.tKey("rag.citation_open_hint")
-          : "Click to open inline preview";
-        for (const c of citations) {
-          const btn = document.createElement("button");
-          btn.type = "button";
-          btn.className = "ai-citation-pill";
-          btn.title = `${hint}\n${c.path || ""}`;
-          const pageSuffix =
-            typeof c.pdf_page === "number" && c.pdf_page > 0
-              ? ` · ${window.LumenI18n ? window.LumenI18n.tKey("rag.page_label", { page: String(c.pdf_page) }) : `P.${c.pdf_page}`}`
-              : "";
-          btn.textContent = `[${c.index}] ${c.name || ""}${pageSuffix}`;
-          btn.addEventListener("click", () => {
-            postToHost({
-              type: "open_citation_preview",
-              path: c.path,
-              query: ai.source_text || "",
-              pdf_page: typeof c.pdf_page === "number" ? c.pdf_page : null,
-            });
-          });
-          dom.aiCitationsList.appendChild(btn);
+
+      const statusLower = String(ai.status || "").toLowerCase();
+      const isBusy = statusLower === "streaming" || statusLower === "loading";
+      const isCanceled = statusLower === "canceled" || statusLower === "cancelled";
+      const isErr = statusLower === "error" || Boolean(ai.error);
+      const isDone = statusLower === "done" || statusLower === "completed";
+
+      dom.aiStatusPill.className = "panel-status-pill";
+      if (isBusy) {
+        dom.aiStatusPill.classList.add("is-busy");
+        dom.aiStatusPill.textContent = t("生成中…", "Streaming…");
+      } else if (isErr) {
+        dom.aiStatusPill.classList.add("is-err");
+        dom.aiStatusPill.textContent = t("失败", "Error");
+      } else if (isCanceled) {
+        dom.aiStatusPill.textContent = t("已取消", "Canceled");
+      } else if (isDone || ai.output) {
+        dom.aiStatusPill.classList.add("is-ok");
+        dom.aiStatusPill.textContent = t("已完成", "Done");
+      } else {
+        dom.aiStatusPill.textContent = t("就绪", "Ready");
+      }
+
+      dom.aiTargetLang.hidden = !isTranslate;
+      if (isTranslate && ai.target_lang) {
+        dom.aiTargetLang.value = normalizeTargetLang(ai.target_lang);
+      }
+
+      const hasOutput = Boolean(ai.output && ai.output.length > 0);
+      const hasSource = Boolean(ai.source_text && ai.source_text.trim().length > 0);
+      dom.aiCancelBtn.hidden = !isBusy;
+      dom.aiCancelBtn.textContent = t("取消", "Cancel");
+
+      dom.aiRetryBtn.hidden = isBusy || !hasSource || (!isErr && !isCanceled);
+      dom.aiRetryBtn.textContent = t("重试", "Retry");
+
+      dom.aiReplaceBtn.hidden = isBusy || !hasOutput || !ai.can_replace;
+      dom.aiReplaceBtn.textContent = t("替换原文本", "Replace");
+
+      if (dom.aiOpenWindowBtn) {
+        dom.aiOpenWindowBtn.hidden = isTranslate;
+        dom.aiOpenWindowBtn.textContent = tKey("agent.open_window_short");
+      }
+
+      dom.aiCopyBtn.hidden = !hasOutput;
+      dom.aiCopyBtn.textContent = t("复制", "Copy");
+
+      if (hasSource) {
+        dom.aiSourceLine.hidden = false;
+        dom.aiSourceLine.textContent = `${t("输入：", "Source: ")}${String(ai.source_text).replace(/\s+/g, " ").trim()}`;
+      } else {
+        dom.aiSourceLine.hidden = true;
+        dom.aiSourceLine.textContent = "";
+      }
+
+      if (ai.error) {
+        dom.aiErrorBanner.hidden = false;
+        dom.aiErrorBanner.textContent = ai.error;
+      } else {
+        dom.aiErrorBanner.hidden = true;
+        dom.aiErrorBanner.textContent = "";
+      }
+
+      if (!isTranslate && hasOutput) {
+        dom.aiOutputText.classList.add("is-markdown");
+        if (dom.aiOutputText.dataset.mdSource !== ai.output || !isBusy) {
+          dom.aiOutputText.dataset.mdSource = ai.output;
+          scheduleQaMarkdownRender(dom.aiOutputText, ai.output, isBusy);
         }
       } else {
-        dom.aiCitationsBar.hidden = true;
-        dom.aiCitationsList.textContent = "";
+        resetQaMarkdownStreamState();
+        dom.aiOutputText.classList.remove("is-markdown");
+        delete dom.aiOutputText.dataset.mdSource;
+        dom.aiOutputText.textContent = ai.output || (isBusy ? t("正在等待模型响应…", "Waiting for model response…") : "");
       }
-    }
-    dom.aiCloseBtn.title = t("关闭 (Esc)", "Close (Esc)");
+      if (dom.aiCitationsBar && dom.aiCitationsHeader && dom.aiCitationsList) {
+        const citations = Array.isArray(ai.citations) ? ai.citations : [];
+        const hasNotice = typeof ai.rag_notice === "string" && ai.rag_notice.trim().length > 0;
+        if (citations.length > 0 || hasNotice) {
+          dom.aiCitationsBar.hidden = false;
+          dom.aiCitationsHeader.textContent =
+            ai.rag_notice ||
+            (window.LumenI18n
+              ? window.LumenI18n.tKey("rag.sources_header", { count: String(citations.length) })
+              : `Local sources (${citations.length})`);
+          dom.aiCitationsList.textContent = "";
+          dom.aiCitationsList.hidden = citations.length === 0;
+          const hint = window.LumenI18n
+            ? window.LumenI18n.tKey("rag.citation_open_hint")
+            : "Click to open inline preview";
+          for (const c of citations) {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "ai-citation-pill";
+            btn.title = `${hint}\n${c.path || ""}`;
+            const pageSuffix =
+              typeof c.pdf_page === "number" && c.pdf_page > 0
+                ? ` · ${window.LumenI18n ? window.LumenI18n.tKey("rag.page_label", { page: String(c.pdf_page) }) : `P.${c.pdf_page}`}`
+                : "";
+            btn.textContent = `[${c.index}] ${c.name || ""}${pageSuffix}`;
+            btn.addEventListener("click", () => {
+              postToHost({
+                type: "open_citation_preview",
+                path: c.path,
+                query: ai.source_text || "",
+                pdf_page: typeof c.pdf_page === "number" ? c.pdf_page : null,
+              });
+            });
+            dom.aiCitationsList.appendChild(btn);
+          }
+        } else {
+          dom.aiCitationsBar.hidden = true;
+          dom.aiCitationsList.textContent = "";
+        }
+      }
+      dom.aiCloseBtn.title = t("关闭 (Esc)", "Close (Esc)");
+    });
+  }
+
+  function computeScriptOutputCardSig() {
+    const script = state.scriptOutput;
+    if (!script) return "closed";
+    return `${activeLocaleSig()}|${script.script_id || ""}|${script.title || ""}|${script.exit_code}|${script.truncated ? 1 : 0}|${script.stdout || ""}|${script.stderr || ""}`;
   }
 
   function renderScriptOutputCard() {
-    const script = state.scriptOutput;
-    dom.scriptOutputCard.hidden = !script;
-    if (!script) return;
+    trackRender("scriptOutputCard", computeScriptOutputCardSig, () => {
+      const script = state.scriptOutput;
+      dom.scriptOutputCard.hidden = !script;
+      if (!script) return;
 
-    dom.scriptTitle.textContent = script.title || script.script_id || t("脚本输出", "Script Output");
-    const exitOk = Number(script.exit_code) === 0;
-    dom.scriptExitBadge.className = "panel-status-pill " + (exitOk ? "is-ok" : "is-err");
-    dom.scriptExitBadge.textContent = `exit ${script.exit_code}`;
+      dom.scriptTitle.textContent = script.title || script.script_id || t("脚本输出", "Script Output");
+      const exitOk = Number(script.exit_code) === 0;
+      dom.scriptExitBadge.className = "panel-status-pill " + (exitOk ? "is-ok" : "is-err");
+      dom.scriptExitBadge.textContent = `exit ${script.exit_code}`;
 
-    if (script.truncated) {
-      dom.scriptTruncatedBadge.hidden = false;
-      dom.scriptTruncatedBadge.textContent = t("输出已截断", "Truncated");
-    } else {
-      dom.scriptTruncatedBadge.hidden = true;
-      dom.scriptTruncatedBadge.textContent = "";
-    }
+      if (script.truncated) {
+        dom.scriptTruncatedBadge.hidden = false;
+        dom.scriptTruncatedBadge.textContent = t("输出已截断", "Truncated");
+      } else {
+        dom.scriptTruncatedBadge.hidden = true;
+        dom.scriptTruncatedBadge.textContent = "";
+      }
 
-    const stdoutText = String(script.stdout || "");
-    const stderrText = String(script.stderr || "");
-    dom.scriptStdout.hidden = stdoutText.length === 0;
-    dom.scriptStdout.textContent = stdoutText;
-    dom.scriptStderr.hidden = stderrText.length === 0;
-    dom.scriptStderr.textContent = stderrText;
-    dom.scriptEmptyNote.hidden = stdoutText.length > 0 || stderrText.length > 0;
-    dom.scriptEmptyNote.textContent = t("脚本执行完成，无输出内容。", "Script finished with no output.");
+      const stdoutText = String(script.stdout || "");
+      const stderrText = String(script.stderr || "");
+      dom.scriptStdout.hidden = stdoutText.length === 0;
+      dom.scriptStdout.textContent = stdoutText;
+      dom.scriptStderr.hidden = stderrText.length === 0;
+      dom.scriptStderr.textContent = stderrText;
+      dom.scriptEmptyNote.hidden = stdoutText.length > 0 || stderrText.length > 0;
+      dom.scriptEmptyNote.textContent = t("脚本执行完成，无输出内容。", "Script finished with no output.");
 
-    dom.scriptCopyBtn.textContent = t("复制输出", "Copy Output");
-    dom.scriptCopyBtn.hidden = stdoutText.length === 0 && stderrText.length === 0;
-    dom.scriptCloseBtn.title = t("关闭 (Esc)", "Close (Esc)");
+      dom.scriptCopyBtn.textContent = t("复制输出", "Copy Output");
+      dom.scriptCopyBtn.hidden = stdoutText.length === 0 && stderrText.length === 0;
+      dom.scriptCloseBtn.title = t("关闭 (Esc)", "Close (Esc)");
+    });
+  }
+
+  function computeScriptArgPromptCardSig() {
+    if (!dom.scriptArgCard) return "none";
+    const prompt = state.scriptArgPrompt;
+    if (!prompt) return "closed";
+    return `${activeLocaleSig()}|${prompt.script_id || ""}|${prompt.title || ""}|${prompt.alias || ""}|${prompt.placeholder || ""}`;
   }
 
   function renderScriptArgPromptCard() {
-    if (!dom.scriptArgCard) return;
-    const prompt = state.scriptArgPrompt;
-    dom.scriptArgCard.hidden = !prompt;
-    if (!prompt) return;
+    trackRender("scriptArgPromptCard", computeScriptArgPromptCardSig, () => {
+      if (!dom.scriptArgCard) return;
+      const prompt = state.scriptArgPrompt;
+      dom.scriptArgCard.hidden = !prompt;
+      if (!prompt) return;
 
-    dom.scriptArgBadge.textContent = t("脚本参数", "Script Argument");
-    dom.scriptArgTitle.textContent = prompt.title || prompt.script_id || t("运行脚本", "Run Script");
-    if (prompt.alias) {
-      dom.scriptArgAlias.hidden = false;
-      dom.scriptArgAlias.textContent = prompt.alias;
-    } else {
-      dom.scriptArgAlias.hidden = true;
-      dom.scriptArgAlias.textContent = "";
-    }
-    dom.scriptArgInput.placeholder =
-      prompt.placeholder || t("输入参数后按 Enter 运行…", "Enter argument and press Enter…");
-    dom.scriptArgHint.textContent = t("Enter 运行 · Esc 取消", "Enter to run · Esc to cancel");
-    dom.scriptArgCancelBtn.textContent = t("取消", "Cancel");
-    dom.scriptArgSubmitBtn.textContent = t("运行", "Run");
-    dom.scriptArgCloseBtn.title = t("取消 (Esc)", "Cancel (Esc)");
+      dom.scriptArgBadge.textContent = t("脚本参数", "Script Argument");
+      dom.scriptArgTitle.textContent = prompt.title || prompt.script_id || t("运行脚本", "Run Script");
+      if (prompt.alias) {
+        dom.scriptArgAlias.hidden = false;
+        dom.scriptArgAlias.textContent = prompt.alias;
+      } else {
+        dom.scriptArgAlias.hidden = true;
+        dom.scriptArgAlias.textContent = "";
+      }
+      dom.scriptArgInput.placeholder =
+        prompt.placeholder || t("输入参数后按 Enter 运行…", "Enter argument and press Enter…");
+      dom.scriptArgHint.textContent = t("Enter 运行 · Esc 取消", "Enter to run · Esc to cancel");
+      dom.scriptArgCancelBtn.textContent = t("取消", "Cancel");
+      dom.scriptArgSubmitBtn.textContent = t("运行", "Run");
+      dom.scriptArgCloseBtn.title = t("取消 (Esc)", "Cancel (Esc)");
+    });
   }
 
   function formatClipboardTime(rawTs) {
@@ -3837,199 +4152,227 @@
     }
   }
 
-  function renderClipboardDetailPane() {
-    if (!dom.clipboardDetailPane) return;
+  function resolveClipboardDetailSelection() {
+    if (!isClipboardSplitOpen()) return [];
     const selectedSet =
       state.clipboardSelectedIds.length > 1
         ? new Set(state.clipboardSelectedIds.map(String))
         : null;
-    const selection = isClipboardSplitOpen()
-      ? selectedSet
-        ? state.clipboardMultiSelect
-          ? (() => {
-              const byClipId = new Map();
-              for (let index = 0; index < state.results.length; index++) {
-                const row = state.results[index];
-                if (row && row.kind === "clipboard_item") {
-                  const found = findSelectedClipboardItem(index);
-                  if (found) byClipId.set(String(getClipboardIdForRow(row)), found);
-                }
-              }
-              return state.clipboardSelectedIds
-                .map((id) => byClipId.get(String(id)))
-                .filter(Boolean);
-            })()
-          : state.results
-              .flatMap((row, index) =>
-                row && row.kind === "clipboard_item" && selectedSet.has(String(getClipboardIdForRow(row)))
-                  ? [findSelectedClipboardItem(index)]
-                  : []
-              )
-              .filter(Boolean)
-        : [findSelectedClipboardItem()].filter(Boolean)
-      : [];
-    const item = selection[0] || null;
-    dom.clipboardDetailPane.hidden = !item;
-    if (dom.resultsPane) {
-      dom.resultsPane.classList.toggle("is-clipboard-split", Boolean(item));
+    if (!selectedSet) {
+      return [findSelectedClipboardItem()].filter(Boolean);
     }
-    if (!item) return;
-
-    const actionsEl =
-      dom.clipboardDetailActions ||
-      (dom.clipboardDetailPane.querySelector
-        ? dom.clipboardDetailPane.querySelector(".clipboard-detail-actions")
-        : null);
-    if (actionsEl) {
-      actionsEl.hidden = selection.length > 1;
-    }
-
-    dom.clipboardDetailText.hidden = true;
-    if (dom.clipboardEditWrap) {
-      dom.clipboardEditWrap.hidden = true;
-    }
-    dom.clipboardDetailImageWrap.hidden = true;
-    dom.clipboardDetailFiles.hidden = true;
-    dom.clipboardDetailFiles.textContent = "";
-
-    if (selection.length > 1) {
-      dom.clipboardDetailSource.textContent = t(
-        `已选 ${selection.length} 项`,
-        `${selection.length} selected`
-      );
-      dom.clipboardDetailTime.textContent = "";
-      dom.clipboardDetailAlias.hidden = true;
-      dom.clipboardDetailPinned.hidden = true;
-      dom.clipboardDetailText.hidden = false;
-      dom.clipboardDetailText.replaceChildren();
-      for (const clip of selection) {
-        const uri = sanitizeIconUri(clip.image_data_uri);
-        const node = document.createElement(uri ? "img" : "div");
-        if (uri) {
-          node.className = "clipboard-detail-image";
-          node.src = uri;
-          node.alt = clip.preview || t("图片", "Image");
-        } else {
-          node.textContent =
-            clip.text ||
-            (Array.isArray(clip.paths) ? clip.paths.join("\n") : "") ||
-            clip.preview ||
-            "";
+    if (state.clipboardMultiSelect) {
+      const byClipId = new Map();
+      for (let index = 0; index < state.results.length; index++) {
+        const row = state.results[index];
+        if (row && row.kind === "clipboard_item") {
+          const found = findSelectedClipboardItem(index);
+          if (found) byClipId.set(String(getClipboardIdForRow(row)), found);
         }
-        dom.clipboardDetailText.appendChild(node);
       }
-      return;
+      return state.clipboardSelectedIds
+        .map((id) => byClipId.get(String(id)))
+        .filter(Boolean);
     }
+    return state.results
+      .flatMap((row, index) =>
+        row && row.kind === "clipboard_item" && selectedSet.has(String(getClipboardIdForRow(row)))
+          ? [findSelectedClipboardItem(index)]
+          : []
+      )
+      .filter(Boolean);
+  }
 
-    const kindLower = String(item.kind || "").toLowerCase();
-    const fallbackSource = kindLower.includes("img") || kindLower.includes("image")
-      ? t("剪贴板图片", "Clipboard Image")
-      : kindLower.includes("file")
-      ? t("剪贴板文件", "Clipboard Files")
-      : t("剪贴板文本", "Clipboard Text");
-    dom.clipboardDetailSource.textContent = item.source_app || fallbackSource;
-    dom.clipboardDetailPinned.hidden = !item.pinned;
-    dom.clipboardDetailPinned.textContent = t("已置顶", "Pinned");
+  function computeClipboardDetailPaneSig() {
+    if (!dom.clipboardDetailPane) return "none";
+    const selection = resolveClipboardDetailSelection();
+    if (selection.length === 0) return "closed";
+    const clipsSig = selection
+      .map((c) =>
+        [
+          c.id || "",
+          c.kind || "",
+          c.source_app || "",
+          c.pinned ? 1 : 0,
+          c.alias || "",
+          c.captured_at || "",
+          c.text || "",
+          c.preview || "",
+          c.image_data_uri || "",
+          Array.isArray(c.paths) ? c.paths.join("\0") : "",
+        ].join("\t")
+      )
+      .join("\n");
+    return `${activeLocaleSig()}|${activeKbSig()}|${state.clipboardMultiSelect ? 1 : 0}|${state.clipboardEditingId || ""}|${clipsSig}`;
+  }
 
-    if (item.alias) {
-      dom.clipboardDetailAlias.hidden = false;
-      dom.clipboardDetailAlias.textContent = item.alias;
-    } else {
-      dom.clipboardDetailAlias.hidden = true;
-      dom.clipboardDetailAlias.textContent = "";
-    }
+  function renderClipboardDetailPane() {
+    trackRender("clipboardDetailPane", computeClipboardDetailPaneSig, () => {
+      if (!dom.clipboardDetailPane) return;
+      const selection = resolveClipboardDetailSelection();
+      const item = selection[0] || null;
+      dom.clipboardDetailPane.hidden = !item;
+      if (dom.resultsPane) {
+        dom.resultsPane.classList.toggle("is-clipboard-split", Boolean(item));
+      }
+      if (!item) return;
 
-    dom.clipboardDetailTime.textContent = formatClipboardTime(item.captured_at);
+      const actionsEl =
+        dom.clipboardDetailActions ||
+        (dom.clipboardDetailPane.querySelector
+          ? dom.clipboardDetailPane.querySelector(".clipboard-detail-actions")
+          : null);
+      if (actionsEl) {
+        actionsEl.hidden = selection.length > 1;
+      }
 
-    const imgUri = sanitizeIconUri(item.image_data_uri);
-    const paths = Array.isArray(item.paths) ? item.paths.filter(Boolean) : [];
-    const isImageKind = kindLower.includes("img") || kindLower.includes("image");
-    const isFilesKind = paths.length > 0 || kindLower.includes("file");
-    const isTextKind = isClipboardTextItem(item);
-    if (state.clipboardEditingId && (state.clipboardEditingId !== item.id || !isTextKind)) {
-      state.clipboardEditingId = null;
-    }
-    const editingThis = isClipboardEditing() && state.clipboardEditingId === item.id && isTextKind;
+      dom.clipboardDetailText.hidden = true;
+      if (dom.clipboardEditWrap) {
+        dom.clipboardEditWrap.hidden = true;
+      }
+      dom.clipboardDetailImageWrap.hidden = true;
+      dom.clipboardDetailFiles.hidden = true;
+      dom.clipboardDetailFiles.textContent = "";
 
-    if (editingThis && dom.clipboardEditWrap) {
-      dom.clipboardEditWrap.hidden = false;
-      if (dom.clipboardEditHint) {
-        dom.clipboardEditHint.textContent = t(
-          "Ctrl+Enter 保存 · Esc 取消",
-          "Ctrl+Enter Save · Esc Cancel"
+      if (selection.length > 1) {
+        dom.clipboardDetailSource.textContent = t(
+          `已选 ${selection.length} 项`,
+          `${selection.length} selected`
         );
+        dom.clipboardDetailTime.textContent = "";
+        dom.clipboardDetailAlias.hidden = true;
+        dom.clipboardDetailPinned.hidden = true;
+        dom.clipboardDetailText.hidden = false;
+        dom.clipboardDetailText.replaceChildren();
+        for (const clip of selection) {
+          const uri = sanitizeIconUri(clip.image_data_uri);
+          const node = document.createElement(uri ? "img" : "div");
+          if (uri) {
+            node.className = "clipboard-detail-image";
+            node.src = uri;
+            node.alt = clip.preview || t("图片", "Image");
+          } else {
+            node.textContent =
+              clip.text ||
+              (Array.isArray(clip.paths) ? clip.paths.join("\n") : "") ||
+              clip.preview ||
+              "";
+          }
+          dom.clipboardDetailText.appendChild(node);
+        }
+        return;
       }
-      if (dom.clipboardEditSaveBtn) {
-        dom.clipboardEditSaveBtn.textContent = t("保存", "Save");
-      }
-      if (dom.clipboardEditCancelBtn) {
-        dom.clipboardEditCancelBtn.textContent = t("取消", "Cancel");
-      }
-    } else if (imgUri) {
-      dom.clipboardDetailImageWrap.hidden = false;
-      dom.clipboardDetailImage.src = imgUri;
-      dom.clipboardDetailImage.alt = item.preview || t("剪贴板图片预览", "Clipboard image preview");
-    }
-    if (!editingThis && paths.length > 0) {
-      dom.clipboardDetailFiles.hidden = false;
-      for (const filePath of paths) {
-        const li = document.createElement("li");
-        li.className = "clipboard-detail-file-item";
-        const parts = String(filePath).split(/[\\/]/);
-        const nameEl = document.createElement("span");
-        nameEl.className = "clipboard-detail-file-name";
-        nameEl.textContent = parts[parts.length - 1] || String(filePath);
-        const pathEl = document.createElement("span");
-        pathEl.className = "clipboard-detail-file-path";
-        pathEl.textContent = String(filePath);
-        pathEl.title = String(filePath);
-        li.appendChild(nameEl);
-        li.appendChild(pathEl);
-        dom.clipboardDetailFiles.appendChild(li);
-      }
-    } else if (!editingThis && !imgUri) {
-      dom.clipboardDetailText.hidden = false;
-      const inlineClipKey = kbLabel("panel.toggle_inline_preview", "Ctrl+Y");
-      dom.clipboardDetailText.textContent = isImageKind
-        ? (inlineClipKey
-            ? t(`剪贴板图片已保存，按 ${inlineClipKey} 或点击下方「放大预览」查看完整图像。`, `Clipboard image captured. Press ${inlineClipKey} or click Preview below for full view.`)
-            : t("剪贴板图片已保存，点击下方「放大预览」查看完整图像。", "Clipboard image captured. Click Preview below for full view."))
-        : (item.text || item.preview || "");
-    }
 
-    const snippetContent =
-      item.text ||
-      (paths.length > 0 ? paths.join("\n") : "") ||
-      item.preview ||
-      "";
-    const clipCopyKey = kbLabel("panel.clipboard_quick_action", "Shift+↵");
-    const clipPreviewKey = kbLabel("panel.toggle_inline_preview", "Ctrl+Y");
-    dom.clipboardCopyBtn.textContent = clipCopyKey
-      ? t(`复制 (${clipCopyKey})`, `Copy (${clipCopyKey})`)
-      : t("复制", "Copy");
-    if (dom.clipboardEditBtn) {
-      dom.clipboardEditBtn.hidden = !isTextKind || editingThis;
-      dom.clipboardEditBtn.textContent = t("编辑", "Edit");
-    }
-    if (dom.clipboardSelectModeBtn) {
-      dom.clipboardSelectModeBtn.textContent = state.clipboardMultiSelect
-        ? t("完成多选", "Done")
-        : t("多选", "Select");
-      dom.clipboardSelectModeBtn.classList.toggle("is-active", state.clipboardMultiSelect);
-    }
-    if (dom.clipboardPreviewBtn) {
-      dom.clipboardPreviewBtn.hidden = !(Boolean(imgUri) || isImageKind || isFilesKind);
-      dom.clipboardPreviewBtn.textContent = clipPreviewKey
-        ? t(`放大预览 (${clipPreviewKey})`, `Preview (${clipPreviewKey})`)
-        : t("放大预览", "Preview");
-    }
-    dom.clipboardSaveSnippetBtn.textContent = t("存为短语…", "Save as Snippet…");
-    dom.clipboardSaveSnippetBtn.disabled = !snippetContent.trim();
-    dom.clipboardPinBtn.textContent = item.pinned
-      ? t("取消置顶", "Unpin")
-      : t("置顶", "Pin");
-    dom.clipboardDeleteBtn.textContent = t("删除", "Delete");
-    dom.clipboardClearUnpinnedBtn.textContent = t("清空未置顶", "Clear Unpinned");
+      const kindLower = String(item.kind || "").toLowerCase();
+      const fallbackSource = kindLower.includes("img") || kindLower.includes("image")
+        ? t("剪贴板图片", "Clipboard Image")
+        : kindLower.includes("file")
+        ? t("剪贴板文件", "Clipboard Files")
+        : t("剪贴板文本", "Clipboard Text");
+      dom.clipboardDetailSource.textContent = item.source_app || fallbackSource;
+      dom.clipboardDetailPinned.hidden = !item.pinned;
+      dom.clipboardDetailPinned.textContent = t("已置顶", "Pinned");
+
+      if (item.alias) {
+        dom.clipboardDetailAlias.hidden = false;
+        dom.clipboardDetailAlias.textContent = item.alias;
+      } else {
+        dom.clipboardDetailAlias.hidden = true;
+        dom.clipboardDetailAlias.textContent = "";
+      }
+
+      dom.clipboardDetailTime.textContent = formatClipboardTime(item.captured_at);
+
+      const imgUri = sanitizeIconUri(item.image_data_uri);
+      const paths = Array.isArray(item.paths) ? item.paths.filter(Boolean) : [];
+      const isImageKind = kindLower.includes("img") || kindLower.includes("image");
+      const isFilesKind = paths.length > 0 || kindLower.includes("file");
+      const isTextKind = isClipboardTextItem(item);
+      if (state.clipboardEditingId && (state.clipboardEditingId !== item.id || !isTextKind)) {
+        state.clipboardEditingId = null;
+      }
+      const editingThis = isClipboardEditing() && state.clipboardEditingId === item.id && isTextKind;
+
+      if (editingThis && dom.clipboardEditWrap) {
+        dom.clipboardEditWrap.hidden = false;
+        if (dom.clipboardEditHint) {
+          dom.clipboardEditHint.textContent = t(
+            "Ctrl+Enter 保存 · Esc 取消",
+            "Ctrl+Enter Save · Esc Cancel"
+          );
+        }
+        if (dom.clipboardEditSaveBtn) {
+          dom.clipboardEditSaveBtn.textContent = t("保存", "Save");
+        }
+        if (dom.clipboardEditCancelBtn) {
+          dom.clipboardEditCancelBtn.textContent = t("取消", "Cancel");
+        }
+      } else if (imgUri) {
+        dom.clipboardDetailImageWrap.hidden = false;
+        dom.clipboardDetailImage.src = imgUri;
+        dom.clipboardDetailImage.alt = item.preview || t("剪贴板图片预览", "Clipboard image preview");
+      }
+      if (!editingThis && paths.length > 0) {
+        dom.clipboardDetailFiles.hidden = false;
+        for (const filePath of paths) {
+          const li = document.createElement("li");
+          li.className = "clipboard-detail-file-item";
+          const parts = String(filePath).split(/[\\/]/);
+          const nameEl = document.createElement("span");
+          nameEl.className = "clipboard-detail-file-name";
+          nameEl.textContent = parts[parts.length - 1] || String(filePath);
+          const pathEl = document.createElement("span");
+          pathEl.className = "clipboard-detail-file-path";
+          pathEl.textContent = String(filePath);
+          pathEl.title = String(filePath);
+          li.appendChild(nameEl);
+          li.appendChild(pathEl);
+          dom.clipboardDetailFiles.appendChild(li);
+        }
+      } else if (!editingThis && !imgUri) {
+        dom.clipboardDetailText.hidden = false;
+        const inlineClipKey = kbLabel("panel.toggle_inline_preview", "Ctrl+Y");
+        dom.clipboardDetailText.textContent = isImageKind
+          ? (inlineClipKey
+              ? t(`剪贴板图片已保存，按 ${inlineClipKey} 或点击下方「放大预览」查看完整图像。`, `Clipboard image captured. Press ${inlineClipKey} or click Preview below for full view.`)
+              : t("剪贴板图片已保存，点击下方「放大预览」查看完整图像。", "Clipboard image captured. Click Preview below for full view."))
+          : (item.text || item.preview || "");
+      }
+
+      const snippetContent =
+        item.text ||
+        (paths.length > 0 ? paths.join("\n") : "") ||
+        item.preview ||
+        "";
+      const clipCopyKey = kbLabel("panel.clipboard_quick_action", "Shift+↵");
+      const clipPreviewKey = kbLabel("panel.toggle_inline_preview", "Ctrl+Y");
+      dom.clipboardCopyBtn.textContent = clipCopyKey
+        ? t(`复制 (${clipCopyKey})`, `Copy (${clipCopyKey})`)
+        : t("复制", "Copy");
+      if (dom.clipboardEditBtn) {
+        dom.clipboardEditBtn.hidden = !isTextKind || editingThis;
+        dom.clipboardEditBtn.textContent = t("编辑", "Edit");
+      }
+      if (dom.clipboardSelectModeBtn) {
+        dom.clipboardSelectModeBtn.textContent = state.clipboardMultiSelect
+          ? t("完成多选", "Done")
+          : t("多选", "Select");
+        dom.clipboardSelectModeBtn.classList.toggle("is-active", state.clipboardMultiSelect);
+      }
+      if (dom.clipboardPreviewBtn) {
+        dom.clipboardPreviewBtn.hidden = !(Boolean(imgUri) || isImageKind || isFilesKind);
+        dom.clipboardPreviewBtn.textContent = clipPreviewKey
+          ? t(`放大预览 (${clipPreviewKey})`, `Preview (${clipPreviewKey})`)
+          : t("放大预览", "Preview");
+      }
+      dom.clipboardSaveSnippetBtn.textContent = t("存为短语…", "Save as Snippet…");
+      dom.clipboardSaveSnippetBtn.disabled = !snippetContent.trim();
+      dom.clipboardPinBtn.textContent = item.pinned
+        ? t("取消置顶", "Unpin")
+        : t("置顶", "Pin");
+      dom.clipboardDeleteBtn.textContent = t("删除", "Delete");
+      dom.clipboardClearUnpinnedBtn.textContent = t("清空未置顶", "Clear Unpinned");
+    });
   }
 
   function currentContextTargetPath() {
@@ -4116,6 +4459,7 @@
   }
 
   function renderIndexStatus() {
+    hotPathSigs.footer = null;
     const idxStatus = state.indexStatus || {};
     dom.statusDot.classList.remove("is-indexing", "is-pending");
     dom.statusText.title = "";
@@ -4268,9 +4612,7 @@
 
   let lastFooterLegendKey = "";
 
-  function renderFooter() {
-    renderIndexStatus();
-
+  function computeFooterSig() {
     const hasQueryText = Boolean(dom.searchInput && dom.searchInput.value.trim());
     const noResultsPanel =
       state.results.length === 0 &&
@@ -4278,148 +4620,174 @@
       !isScriptOutputOpen() &&
       !isScriptArgPromptOpen();
     const emptyPanel = noResultsPanel && !hasQueryText;
-
-    const discoverLabel = window.LumenI18n
-      ? window.LumenI18n.tKey("footer.commands_filters")
-      : t("命令与筛选", "Commands & Filters");
-    const discoverHelp = window.LumenI18n
-      ? window.LumenI18n.tKey("footer.commands_filters_help")
-      : t(
-          "输入 ? 查看全部命令与筛选语法（s: 大小、m: 时间、kind: 类型、ext: 扩展名）",
-          "Type ? to browse commands & filters (s: size, m: modified, kind:, ext:)"
-        );
-    const scopeLabel = window.LumenI18n ? window.LumenI18n.tKey("footer.scope") : t("进目录", "Scope");
-    const floatLabel = window.LumenI18n ? window.LumenI18n.tKey("footer.float") : t("弹窗", "Float");
-    const escActionLabel = emptyPanel ? t("关闭", "Close") : t("清空", "Clear");
-    const kbSig = keybindings ? keybindings.signature() : "";
     const history = state.panelMode === "clipboard";
-    const isOpenFileDialog = Boolean(
-      !history &&
-        state.fileDialogBanner &&
-        String(state.fileDialogBanner.kind || "").toLowerCase() === "open"
+    const clipFooterDelVisible = Boolean(
+      history && state.results.length > 0 && !isContextMenuOpen()
     );
-    const openDialogHint = isOpenFileDialog
-      ? window.LumenI18n
-        ? window.LumenI18n.tKey("quick_switch.open_hint")
-        : t("回车或右键填入文件", "Enter or right-click to fill file")
-      : "";
-    if (dom.clipboardFooterDeleteBtn) {
-      dom.clipboardFooterDeleteBtn.hidden = !history || !state.results.length || isContextMenuOpen();
-      dom.clipboardFooterDeleteBtn.textContent = t("删除 Del", "Delete Del");
-    }
-    const footerKey = history
-      ? `history|${state.locale || ""}`
-      : noResultsPanel
-      ? `nores|${emptyPanel ? "empty" : "zero"}|${discoverLabel}|${escActionLabel}|${kbSig}|${openDialogHint}`
-      : `active|${state.locale || ""}|${scopeLabel}|${floatLabel}|${kbSig}|${openDialogHint}`;
+    const fileDialogKind =
+      !history && state.fileDialogBanner
+        ? String(state.fileDialogBanner.kind || "").toLowerCase()
+        : "";
+    const hasResultsDiag =
+      state.results.length > 0 && Boolean(state.searchDiagnostic && state.searchDiagnostic.title);
+    const diagSig = hasResultsDiag ? JSON.stringify(state.searchDiagnostic) : "";
+    return `${activeLocaleSig()}|${activeKbSig()}|${noResultsPanel ? 1 : 0}|${emptyPanel ? 1 : 0}|${history ? 1 : 0}|${clipFooterDelVisible ? 1 : 0}|${fileDialogKind}|${diagSig}|${JSON.stringify(state.indexStatus || null)}`;
+  }
 
-    if (footerKey !== lastFooterLegendKey) {
-      lastFooterLegendKey = footerKey;
-      dom.footerLegend.textContent = "";
-      if (history) {
-        dom.footerLegend.textContent = t(
-          "Ctrl 点选多项 · Shift 连选 · ↵ 粘贴/复制 · Ctrl+↵ 粘贴并返回",
-          "Ctrl+click multi-select · Shift range · ↵ Paste/Copy · Ctrl+↵ Paste & return"
-        );
-      } else if (noResultsPanel) {
-        const discoverBtn = document.createElement("button");
-        discoverBtn.type = "button";
-        discoverBtn.id = "footer-discover-btn";
-        discoverBtn.className = "legend-btn";
-        discoverBtn.title = discoverHelp;
-        discoverBtn.setAttribute("aria-label", discoverLabel);
-        discoverBtn.addEventListener("mousedown", (ev) => ev.preventDefault());
-        discoverBtn.addEventListener("click", () => {
-          if (!dom.searchInput) return;
-          dom.searchInput.value = "?";
-          dom.searchInput.focus();
-          if (typeof dom.searchInput.setSelectionRange === "function") {
-            dom.searchInput.setSelectionRange(1, 1);
-          }
-          state.navigatedSelection = false;
-          emitQueryChanged();
-        });
-        const qKbd = document.createElement("kbd");
-        qKbd.textContent = "?";
-        const qSpan = document.createElement("span");
-        qSpan.textContent = discoverLabel;
-        discoverBtn.appendChild(qKbd);
-        discoverBtn.appendChild(qSpan);
-        dom.footerLegend.appendChild(discoverBtn);
+  function renderFooter() {
+    trackRender("footer", computeFooterSig, () => {
+      renderIndexStatus();
 
-        const sep = document.createElement("span");
-        sep.className = "legend-sep";
-        sep.textContent = "·";
-        dom.footerLegend.appendChild(sep);
+      const hasQueryText = Boolean(dom.searchInput && dom.searchInput.value.trim());
+      const noResultsPanel =
+        state.results.length === 0 &&
+        !isAiStreamOpen() &&
+        !isScriptOutputOpen() &&
+        !isScriptArgPromptOpen();
+      const emptyPanel = noResultsPanel && !hasQueryText;
 
-        if (openDialogHint) {
-          const hintItem = document.createElement("span");
-          hintItem.className = "legend-item";
-          hintItem.textContent = openDialogHint;
-          dom.footerLegend.appendChild(hintItem);
-
-          const hintSep = document.createElement("span");
-          hintSep.className = "legend-sep";
-          hintSep.textContent = "·";
-          dom.footerLegend.appendChild(hintSep);
-        }
-
-        const escItem = document.createElement("span");
-        escItem.className = "legend-item";
-        const escKbd = document.createElement("kbd");
-        escKbd.textContent = "Esc";
-        const escSpan = document.createElement("span");
-        escSpan.textContent = escActionLabel;
-        escItem.appendChild(escKbd);
-        escItem.appendChild(escSpan);
-        dom.footerLegend.appendChild(escItem);
-      } else {
-        const previewKey = kbLabel("panel.toggle_inline_preview", "Ctrl+Y");
-        const menuKey = kbLabel("panel.toggle_context_menu", "Ctrl+K");
-        const pairs = isOpenFileDialog
-          ? [
-              ["↑↓", t("选择", "Select")],
-              ["↵", openDialogHint],
-            ]
-          : [
-              ["↑↓", t("选择", "Select")],
-              ["↵", isZh() ? "打开/定位" : t("打开", "Open")],
-              ["Tab", scopeLabel],
-            ];
-        if (previewKey) {
-          pairs.push([previewKey, t("预览", "Preview")]);
-        }
-        pairs.push([t("空格", "Space"), floatLabel]);
-        if (menuKey) {
-          pairs.push([menuKey, t("动作", "Actions")]);
-        }
-
-        pairs.forEach(([key, desc], idx) => {
-          if (idx > 0) {
-            const sep = document.createElement("span");
-            sep.className = "legend-sep";
-            sep.textContent = "·";
-            dom.footerLegend.appendChild(sep);
-          }
-          const item = document.createElement("span");
-          item.className = "legend-item";
-          const kbd = document.createElement("kbd");
-          kbd.textContent = key;
-          const span = document.createElement("span");
-          span.textContent = desc;
-          item.appendChild(kbd);
-          item.appendChild(span);
-          dom.footerLegend.appendChild(item);
-        });
+      const discoverLabel = window.LumenI18n
+        ? window.LumenI18n.tKey("footer.commands_filters")
+        : t("命令与筛选", "Commands & Filters");
+      const discoverHelp = window.LumenI18n
+        ? window.LumenI18n.tKey("footer.commands_filters_help")
+        : t(
+            "输入 ? 查看全部命令与筛选语法（s: 大小、m: 时间、kind: 类型、ext: 扩展名）",
+            "Type ? to browse commands & filters (s: size, m: modified, kind:, ext:)"
+          );
+      const scopeLabel = window.LumenI18n ? window.LumenI18n.tKey("footer.scope") : t("进目录", "Scope");
+      const floatLabel = window.LumenI18n ? window.LumenI18n.tKey("footer.float") : t("弹窗", "Float");
+      const escActionLabel = emptyPanel ? t("关闭", "Close") : t("清空", "Clear");
+      const kbSig = keybindings ? keybindings.signature() : "";
+      const history = state.panelMode === "clipboard";
+      const isOpenFileDialog = Boolean(
+        !history &&
+          state.fileDialogBanner &&
+          String(state.fileDialogBanner.kind || "").toLowerCase() === "open"
+      );
+      const openDialogHint = isOpenFileDialog
+        ? window.LumenI18n
+          ? window.LumenI18n.tKey("quick_switch.open_hint")
+          : t("回车或右键填入文件", "Enter or right-click to fill file")
+        : "";
+      if (dom.clipboardFooterDeleteBtn) {
+        dom.clipboardFooterDeleteBtn.hidden = !history || !state.results.length || isContextMenuOpen();
+        dom.clipboardFooterDeleteBtn.textContent = t("删除 Del", "Delete Del");
       }
-    }
+      const footerKey = history
+        ? `history|${state.locale || ""}`
+        : noResultsPanel
+        ? `nores|${emptyPanel ? "empty" : "zero"}|${discoverLabel}|${escActionLabel}|${kbSig}|${openDialogHint}`
+        : `active|${state.locale || ""}|${scopeLabel}|${floatLabel}|${kbSig}|${openDialogHint}`;
 
-    const settingsKey = kbLabel("panel.open_settings", "Ctrl+,");
-    const settingsLabel = settingsKey
-      ? t(`设置 (${settingsKey})`, `Settings (${settingsKey})`)
-      : t("设置", "Settings");
-    dom.openSettingsBtn.title = settingsLabel;
-    dom.openSettingsBtn.setAttribute("aria-label", settingsLabel);
+      if (footerKey !== lastFooterLegendKey) {
+        lastFooterLegendKey = footerKey;
+        dom.footerLegend.textContent = "";
+        if (history) {
+          dom.footerLegend.textContent = t(
+            "Ctrl 点选多项 · Shift 连选 · ↵ 粘贴/复制 · Ctrl+↵ 粘贴并返回",
+            "Ctrl+click multi-select · Shift range · ↵ Paste/Copy · Ctrl+↵ Paste & return"
+          );
+        } else if (noResultsPanel) {
+          const discoverBtn = document.createElement("button");
+          discoverBtn.type = "button";
+          discoverBtn.id = "footer-discover-btn";
+          discoverBtn.className = "legend-btn";
+          discoverBtn.title = discoverHelp;
+          discoverBtn.setAttribute("aria-label", discoverLabel);
+          discoverBtn.addEventListener("mousedown", (ev) => ev.preventDefault());
+          discoverBtn.addEventListener("click", () => {
+            if (!dom.searchInput) return;
+            dom.searchInput.value = "?";
+            dom.searchInput.focus();
+            if (typeof dom.searchInput.setSelectionRange === "function") {
+              dom.searchInput.setSelectionRange(1, 1);
+            }
+            state.navigatedSelection = false;
+            emitQueryChanged();
+          });
+          const qKbd = document.createElement("kbd");
+          qKbd.textContent = "?";
+          const qSpan = document.createElement("span");
+          qSpan.textContent = discoverLabel;
+          discoverBtn.appendChild(qKbd);
+          discoverBtn.appendChild(qSpan);
+          dom.footerLegend.appendChild(discoverBtn);
+
+          const sep = document.createElement("span");
+          sep.className = "legend-sep";
+          sep.textContent = "·";
+          dom.footerLegend.appendChild(sep);
+
+          if (openDialogHint) {
+            const hintItem = document.createElement("span");
+            hintItem.className = "legend-item";
+            hintItem.textContent = openDialogHint;
+            dom.footerLegend.appendChild(hintItem);
+
+            const hintSep = document.createElement("span");
+            hintSep.className = "legend-sep";
+            hintSep.textContent = "·";
+            dom.footerLegend.appendChild(hintSep);
+          }
+
+          const escItem = document.createElement("span");
+          escItem.className = "legend-item";
+          const escKbd = document.createElement("kbd");
+          escKbd.textContent = "Esc";
+          const escSpan = document.createElement("span");
+          escSpan.textContent = escActionLabel;
+          escItem.appendChild(escKbd);
+          escItem.appendChild(escSpan);
+          dom.footerLegend.appendChild(escItem);
+        } else {
+          const previewKey = kbLabel("panel.toggle_inline_preview", "Ctrl+Y");
+          const menuKey = kbLabel("panel.toggle_context_menu", "Ctrl+K");
+          const pairs = isOpenFileDialog
+            ? [
+                ["↑↓", t("选择", "Select")],
+                ["↵", openDialogHint],
+              ]
+            : [
+                ["↑↓", t("选择", "Select")],
+                ["↵", isZh() ? "打开/定位" : t("打开", "Open")],
+                ["Tab", scopeLabel],
+              ];
+          if (previewKey) {
+            pairs.push([previewKey, t("预览", "Preview")]);
+          }
+          pairs.push([t("空格", "Space"), floatLabel]);
+          if (menuKey) {
+            pairs.push([menuKey, t("动作", "Actions")]);
+          }
+
+          pairs.forEach(([key, desc], idx) => {
+            if (idx > 0) {
+              const sep = document.createElement("span");
+              sep.className = "legend-sep";
+              sep.textContent = "·";
+              dom.footerLegend.appendChild(sep);
+            }
+            const item = document.createElement("span");
+            item.className = "legend-item";
+            const kbd = document.createElement("kbd");
+            kbd.textContent = key;
+            const span = document.createElement("span");
+            span.textContent = desc;
+            item.appendChild(kbd);
+            item.appendChild(span);
+            dom.footerLegend.appendChild(item);
+          });
+        }
+      }
+
+      const settingsKey = kbLabel("panel.open_settings", "Ctrl+,");
+      const settingsLabel = settingsKey
+        ? t(`设置 (${settingsKey})`, `Settings (${settingsKey})`)
+        : t("设置", "Settings");
+      dom.openSettingsBtn.title = settingsLabel;
+      dom.openSettingsBtn.setAttribute("aria-label", settingsLabel);
+    });
   }
 
   function showToast(message, isError) {
@@ -4779,21 +5147,21 @@
   }
 
   function renderResultsHotPath() {
-    renderScopeChips();
-    renderHeaderControls();
-    renderContextQuickActions();
-    renderMultiSelectBar();
-    renderClipboardMultiBar();
-    renderPinnedSnippets();
-    renderFilterHints();
-    renderOnboardingCard();
+    renderIfDirty("scopeChips", computeScopeChipsSig, renderScopeChips);
+    renderIfDirty("headerControls", computeHeaderControlsSig, renderHeaderControls);
+    renderIfDirty("contextQuickActions", computeContextQuickActionsSig, renderContextQuickActions);
+    renderIfDirty("multiSelectBar", computeMultiSelectBarSig, renderMultiSelectBar);
+    renderIfDirty("clipboardMultiBar", computeClipboardMultiBarSig, renderClipboardMultiBar);
+    renderIfDirty("pinnedSnippets", computePinnedSnippetsSig, renderPinnedSnippets);
+    renderIfDirty("filterHints", computeFilterHintsSig, renderFilterHints);
+    renderIfDirty("onboardingCard", computeOnboardingCardSig, renderOnboardingCard);
     renderResults();
-    renderClipboardDetailPane();
-    renderAiStreamCard();
-    renderScriptArgPromptCard();
-    renderScriptOutputCard();
-    renderInlinePreview();
-    renderFooter();
+    renderIfDirty("clipboardDetailPane", computeClipboardDetailPaneSig, renderClipboardDetailPane);
+    renderIfDirty("aiStreamCard", computeAiStreamCardSig, renderAiStreamCard);
+    renderIfDirty("scriptArgPromptCard", computeScriptArgPromptCardSig, renderScriptArgPromptCard);
+    renderIfDirty("scriptOutputCard", computeScriptOutputCardSig, renderScriptOutputCard);
+    renderIfDirty("inlinePreview", computeInlinePreviewSig, renderInlinePreview);
+    renderIfDirty("footer", computeFooterSig, renderFooter);
   }
 
   function renderAll() {
@@ -5004,17 +5372,17 @@
     state.navigatedSelection = false;
     state.selectedRowId = null;
     if (!force && query === lastSentQuery) {
-      renderHeaderControls();
-      renderPinnedSnippets();
-      renderFilterHints();
+      renderIfDirty("headerControls", computeHeaderControlsSig, renderHeaderControls);
+      renderIfDirty("pinnedSnippets", computePinnedSnippetsSig, renderPinnedSnippets);
+      renderIfDirty("filterHints", computeFilterHintsSig, renderFilterHints);
       return;
     }
     lastSentQuery = query;
     clientQueryGen += 1;
     resetImagePaginationState();
-    renderHeaderControls();
-    renderPinnedSnippets();
-    renderFilterHints();
+    renderIfDirty("headerControls", computeHeaderControlsSig, renderHeaderControls);
+    renderIfDirty("pinnedSnippets", computePinnedSnippetsSig, renderPinnedSnippets);
+    renderIfDirty("filterHints", computeFilterHintsSig, renderFilterHints);
     postToHost({
       type: "query_changed",
       query,
@@ -5131,49 +5499,60 @@
     emitQueryChanged();
   }
 
-  function renderFilterHints() {
-    if (!dom.filterHintsStrip || !dom.filterHintsList) return;
+  function computeFilterHintsSig() {
+    if (!dom.filterHintsStrip || !dom.filterHintsList) return "none";
     const suggestions = computeFilterSuggestions(dom.searchInput.value);
-    if (suggestions.length === 0) {
-      dom.filterHintsStrip.hidden = true;
+    if (suggestions.length === 0) return "empty";
+    return `${activeLocaleSig()}|${suggestions
+      .map((s) => `${s.code}\t${s.desc}\t${s.insert}\t${s.primary ? 1 : 0}`)
+      .join("\n")}`;
+  }
+
+  function renderFilterHints() {
+    trackRender("filterHints", computeFilterHintsSig, () => {
+      if (!dom.filterHintsStrip || !dom.filterHintsList) return;
+      const suggestions = computeFilterSuggestions(dom.searchInput.value);
+      if (suggestions.length === 0) {
+        dom.filterHintsStrip.hidden = true;
+        dom.filterHintsList.textContent = "";
+        return;
+      }
+      dom.filterHintsStrip.hidden = false;
+      if (dom.filterHintsLabel) {
+        dom.filterHintsLabel.textContent = window.LumenI18n
+          ? window.LumenI18n.tKey("filter.hint_label")
+          : t("筛选", "Filter");
+      }
       dom.filterHintsList.textContent = "";
-      return;
-    }
-    dom.filterHintsStrip.hidden = false;
-    if (dom.filterHintsLabel) {
-      dom.filterHintsLabel.textContent = window.LumenI18n
-        ? window.LumenI18n.tKey("filter.hint_label")
-        : t("筛选", "Filter");
-    }
-    dom.filterHintsList.textContent = "";
-    const frag = document.createDocumentFragment();
-    suggestions.forEach((item, idx) => {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "filter-chip" + (item.primary ? " filter-chip--primary" : "");
-      btn.addEventListener("mousedown", (ev) => ev.preventDefault());
-      btn.addEventListener("click", () => applyFilterSuggestion(item));
+      const frag = document.createDocumentFragment();
+      suggestions.forEach((item, idx) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "filter-chip" + (item.primary ? " filter-chip--primary" : "");
+        btn.addEventListener("mousedown", (ev) => ev.preventDefault());
+        btn.addEventListener("click", () => applyFilterSuggestion(item));
 
-      const code = document.createElement("span");
-      code.className = "filter-chip-code";
-      code.textContent = item.code;
-      btn.appendChild(code);
+        const code = document.createElement("span");
+        code.className = "filter-chip-code";
+        code.textContent = item.code;
+        btn.appendChild(code);
 
-      if (item.desc) {
-        const desc = document.createElement("span");
-        desc.className = "filter-chip-desc";
-        desc.textContent = item.desc;
-        btn.appendChild(desc);
-      }
-      if (idx === 0) {
-        const kbd = document.createElement("span");
-        kbd.className = "filter-chip-kbd";
-        kbd.textContent = "Tab";
-        btn.appendChild(kbd);
-      }
-      frag.appendChild(btn);
+        if (item.desc) {
+          const desc = document.createElement("span");
+          desc.className = "filter-chip-desc";
+          desc.textContent = item.desc;
+          btn.appendChild(desc);
+        }
+        if (idx === 0) {
+          const kbd = document.createElement("span");
+          kbd.className = "filter-chip-kbd";
+          kbd.textContent = "Tab";
+          btn.appendChild(kbd);
+        }
+        frag.appendChild(btn);
+      });
+      dom.filterHintsList.appendChild(frag);
     });
-    dom.filterHintsList.appendChild(frag);
   }
 
   function closeAiCard() {
@@ -5614,6 +5993,7 @@
           `Page ${page} / ${total}`
         );
       }
+      hotPathSigs.inlinePreview = computeInlinePreviewSig();
     } else if (msg.type === "lumen-preview-key") {
       if (msg.key === "Escape") {
         handleEscape();
@@ -6764,6 +7144,8 @@
       cancelActiveWake,
       focusSearchInputIfEligible,
       renderIndexStatus,
+      getHotPathRenderCounts,
+      resetHotPathRenderCounts,
       getActiveWakeId: () => (activeWake ? activeWake.id : 0),
       getQueryGenState: () => ({
         clientQueryGen,

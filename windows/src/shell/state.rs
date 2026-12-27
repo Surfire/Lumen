@@ -2,6 +2,12 @@
 
 use super::*;
 
+#[derive(Clone, Debug)]
+pub(super) enum PendingAsyncUiReply {
+    Settings(HostToUi),
+    Agent(HostToUi),
+}
+
 /// Pure, cross-platform state controller behind the Win32 + WebView2 launcher host.
 pub struct HostCore {
     pub(super) engine: EngineHandle,
@@ -107,6 +113,7 @@ pub struct HostCore {
     pub(super) pending_preserve_scroll: std::cell::Cell<bool>,
     pub(super) search_diagnostic: Option<crate::protocol::SearchDiagnostic>,
     pub(super) diagnostics: lumen_domain::diagnostics::DiagnosticRingBuffer,
+    pub(super) pending_async_replies: Arc<Mutex<Vec<PendingAsyncUiReply>>>,
 }
 
 impl HostCore {
@@ -333,6 +340,7 @@ impl HostCore {
             pending_preserve_scroll: std::cell::Cell::new(false),
             search_diagnostic: None,
             diagnostics: lumen_domain::diagnostics::DiagnosticRingBuffer::new(),
+            pending_async_replies: Arc::new(Mutex::new(Vec::new())),
         };
         core.record_diagnostic(
             "INFO",
@@ -393,6 +401,32 @@ impl HostCore {
 
     pub fn settings(&self) -> &WinSettings {
         &self.settings
+    }
+
+    /// Resolves the current Agent Web Search & Fetch configuration with its DPAPI-stored API key.
+    pub fn resolved_web_search_config(&self) -> crate::settings::WinWebSearchSettings {
+        self.settings
+            .resolved_web_search_config_with_secrets(&self.secrets)
+    }
+
+    pub(super) fn drain_pending_async_replies(&self, effects: &mut Vec<HostEffect>) {
+        let drained = {
+            let mut guard = self
+                .pending_async_replies
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for reply in drained {
+            match reply {
+                PendingAsyncUiReply::Settings(msg) => {
+                    effects.push(HostEffect::SendToSettings(msg));
+                }
+                PendingAsyncUiReply::Agent(msg) => {
+                    effects.push(HostEffect::SendToAgent(msg));
+                }
+            }
+        }
     }
 
     pub(super) fn settings_mut(&mut self) -> &mut WinSettings {
@@ -926,6 +960,16 @@ impl HostCore {
         text: Option<String>,
         source_app: Option<String>,
     ) {
+        let _ = self.record_system_clipboard_change_with_outcome(seq, sensitive, text, source_app);
+    }
+
+    pub fn record_system_clipboard_change_with_outcome(
+        &mut self,
+        seq: u32,
+        sensitive: bool,
+        text: Option<String>,
+        source_app: Option<String>,
+    ) -> crate::clipboard::ClipboardRecordOutcome {
         if let Ok(mut tracker) = self.clipboard_tracker.lock() {
             tracker.record_system_change(seq, sensitive, Instant::now());
         }
@@ -935,14 +979,15 @@ impl HostCore {
             && !raw.trim().is_empty()
         {
             let now_ms = current_unix_ms();
-            if self
+            let outcome = self
                 .clipboard
-                .record_text_with_source(&raw, now_ms, source_app)
-                .is_some()
-            {
+                .record_text_with_outcome(&raw, now_ms, source_app);
+            if outcome.did_mutate() {
                 self.schedule_clipboard_save();
             }
+            return outcome;
         }
+        crate::clipboard::ClipboardRecordOutcome::Skipped
     }
 
     pub fn record_system_clipboard_image(
@@ -953,19 +998,40 @@ impl HostCore {
         thumbnail_data_uri: Option<String>,
         source_app: Option<String>,
     ) {
+        let _ = self.record_system_clipboard_image_with_outcome(
+            seq,
+            sensitive,
+            png_bytes,
+            thumbnail_data_uri,
+            source_app,
+        );
+    }
+
+    pub fn record_system_clipboard_image_with_outcome(
+        &mut self,
+        seq: u32,
+        sensitive: bool,
+        png_bytes: Vec<u8>,
+        thumbnail_data_uri: Option<String>,
+        source_app: Option<String>,
+    ) -> crate::clipboard::ClipboardRecordOutcome {
         if let Ok(mut tracker) = self.clipboard_tracker.lock() {
             tracker.record_system_change(seq, sensitive, Instant::now());
         }
         if self.settings.clipboard_enabled && !sensitive && !png_bytes.is_empty() {
             let now_ms = current_unix_ms();
-            if self
-                .clipboard
-                .record_image(&png_bytes, thumbnail_data_uri, source_app, now_ms)
-                .is_some()
-            {
+            let outcome = self.clipboard.record_image_with_outcome(
+                &png_bytes,
+                thumbnail_data_uri,
+                source_app,
+                now_ms,
+            );
+            if outcome.did_mutate() {
                 self.schedule_clipboard_save();
             }
+            return outcome;
         }
+        crate::clipboard::ClipboardRecordOutcome::Skipped
     }
 
     pub fn record_system_clipboard_files(
@@ -975,19 +1041,30 @@ impl HostCore {
         paths: Vec<String>,
         source_app: Option<String>,
     ) {
+        let _ = self.record_system_clipboard_files_with_outcome(seq, sensitive, paths, source_app);
+    }
+
+    pub fn record_system_clipboard_files_with_outcome(
+        &mut self,
+        seq: u32,
+        sensitive: bool,
+        paths: Vec<String>,
+        source_app: Option<String>,
+    ) -> crate::clipboard::ClipboardRecordOutcome {
         if let Ok(mut tracker) = self.clipboard_tracker.lock() {
             tracker.record_system_change(seq, sensitive, Instant::now());
         }
         if self.settings.clipboard_enabled && !sensitive && !paths.is_empty() {
             let now_ms = current_unix_ms();
-            if self
+            let outcome = self
                 .clipboard
-                .record_files(paths, source_app, now_ms)
-                .is_some()
-            {
+                .record_files_with_outcome(paths, source_app, now_ms);
+            if outcome.did_mutate() {
                 self.schedule_clipboard_save();
             }
+            return outcome;
         }
+        crate::clipboard::ClipboardRecordOutcome::Skipped
     }
 
     pub fn mark_clipboard_self_write(&mut self, seq: u32, consume: bool) {
@@ -1830,6 +1907,8 @@ impl HostCore {
             clipboard_enabled: self.settings.clipboard_enabled,
             clipboard_migration_pending: self.settings.clipboard_migration_pending,
             skip_clip_delete_confirmation: self.settings.skip_clip_delete_confirmation,
+            clipboard_feedback_sound: self.settings.clipboard_feedback_sound,
+            clipboard_feedback_hud: self.settings.clipboard_feedback_hud,
             clipboard_limit: self.settings.clipboard_limit,
             clipboard_ignored_apps: self.settings.clipboard_ignored_apps.clone(),
             clipboard_items: self.clipboard.items.iter().map(|i| i.to_view()).collect(),
@@ -1848,6 +1927,13 @@ impl HostCore {
             external_volumes: self.cached_external_volumes.clone().unwrap_or_default(),
             ai_providers,
             translation_target_lang: self.settings.translation_target_lang.clone(),
+            web_search_enabled: self.settings.web_search_enabled,
+            web_search_provider: self.settings.web_search_provider.clone(),
+            web_search_base_url: self.settings.web_search_base_url.clone(),
+            web_search_allow_fetch: self.settings.web_search_allow_fetch,
+            has_web_search_api_key: self
+                .secrets
+                .has_secret(crate::settings::WEB_SEARCH_SECRET_KEY),
             scripts_enabled: self.settings.scripts_enabled,
             scripts_folder: self
                 .settings
@@ -2002,6 +2088,266 @@ mod tests {
                 PanelGeometry::DEFAULT_WIDTH,
                 shell + PanelGeometry::ROW_HEIGHT
             )
+        );
+    }
+
+    #[test]
+    fn host_core_handles_mira_discovery_provider_models_and_web_search_secrets() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let temp = create_smoke_temp_dir().unwrap();
+        let db = temp.0.join("state-mira-models.sqlite");
+        let engine = EngineHandle::open(&db).unwrap();
+        let settings_path = temp.0.join("settings.json");
+        let mut core = HostCore::new(
+            engine,
+            AppCatalog::default(),
+            WinSettings {
+                onboarding_completed: true,
+                ..WinSettings::default()
+            },
+            settings_path.clone(),
+            Box::new(SmokeMockDialog::default()),
+            true,
+            "en-US".to_string(),
+        );
+
+        // 1. Default snapshot has web_search disabled and zero leaked key.
+        let initial_snap = core.settings_snapshot();
+        assert!(!initial_snap.web_search_enabled);
+        assert_eq!(initial_snap.web_search_provider, "");
+        assert_eq!(initial_snap.web_search_base_url, "");
+        assert!(!initial_snap.web_search_allow_fetch);
+        assert!(!initial_snap.has_web_search_api_key);
+        assert!(!core.resolved_web_search_config().enabled);
+
+        // 2. Mock local Mira server serving `/.well-known/mira.json` and `/v1/models` (30 models).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("GET /.well-known/mira.json ") {
+                    serde_json::json!({
+                        "service": "mira",
+                        "version": "0.5.0",
+                        "openai_base_url": format!("http://127.0.0.1:{port}/v1"),
+                        "auth_required": false,
+                        "capabilities": ["chat", "embeddings"],
+                        "local_models": 20,
+                        "cloud_providers": 10
+                    })
+                    .to_string()
+                } else {
+                    let data: Vec<_> = (1..=30)
+                        .map(|i| serde_json::json!({ "id": format!("mira-model-{i:02}") }))
+                        .collect();
+                    serde_json::json!({ "data": data }).to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let immediate = core.handle_ui_message(UiToHost::DiscoverMira {
+            base_url: Some(format!("http://127.0.0.1:{port}")),
+        });
+        assert!(
+            immediate.is_empty(),
+            "DiscoverMira must run off the UI thread"
+        );
+
+        let mut mira_reply = None;
+        for _ in 0..80 {
+            let drained = core.handle_ui_message(UiToHost::PollAsyncResults);
+            if !drained.is_empty() {
+                mira_reply = Some(drained);
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        let mira_effects = mira_reply.expect("background Mira discovery reply");
+        assert!(matches!(
+            mira_effects.as_slice(),
+            [HostEffect::SendToSettings(HostToUi::MiraDiscoveryResult {
+                ok: true,
+                version: Some(v),
+                openai_base_url: Some(url),
+                auth_required: false,
+                local_models: 20,
+                cloud_providers: 10,
+                error: None,
+            })] if v == "0.5.0" && url == &format!("http://127.0.0.1:{port}/v1")
+        ));
+
+        // 3. Save Mira provider and fetch >20 models via FetchProviderModels off the UI thread.
+        let _ = core.handle_ui_message(UiToHost::SaveAiProvider {
+            id: Some("mira".to_string()),
+            name: "Mira".to_string(),
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+            model: "mira-model-01".to_string(),
+            api_format: Some("openai_chat".to_string()),
+            api_key: None,
+            clear_api_key: false,
+            set_active: true,
+        });
+        let immediate_models = core.handle_ui_message(UiToHost::FetchProviderModels {
+            provider_id: "mira".to_string(),
+        });
+        assert!(
+            immediate_models.is_empty(),
+            "FetchProviderModels must run off the UI thread"
+        );
+
+        let mut models_reply = None;
+        for _ in 0..80 {
+            let drained = core.handle_ui_message(UiToHost::PollAsyncResults);
+            if !drained.is_empty() {
+                models_reply = Some(drained);
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        let model_effects = models_reply.expect("background ProviderModelsResult reply");
+        match model_effects.as_slice() {
+            [
+                HostEffect::SendToAgent(HostToUi::ProviderModelsResult {
+                    provider_id,
+                    models,
+                    error: None,
+                }),
+            ] => {
+                assert_eq!(provider_id, "mira");
+                assert_eq!(models.len(), 30);
+                assert_eq!(models[0], "mira-model-01");
+                assert_eq!(models[29], "mira-model-30");
+            }
+            other => panic!("unexpected FetchProviderModels effects: {other:?}"),
+        }
+        srv.join().unwrap();
+
+        // 4. Web Search config validates SearXNG endpoint & stores API key strictly in DPAPI SecretStore.
+        let missing_searxng = core.handle_ui_message(UiToHost::SetWebSearchConfig {
+            enabled: true,
+            provider: "searxng".to_string(),
+            base_url: String::new(),
+            allow_fetch: true,
+            api_key: None,
+            clear_api_key: false,
+        });
+        assert!(
+            missing_searxng.iter().any(|e| matches!(
+                e,
+                HostEffect::SendToUi(HostToUi::Toast { is_error: true, .. })
+            )),
+            "SearXNG without base_url must fail validation"
+        );
+        assert!(!core.settings().web_search_enabled);
+
+        let secret = "exa-live-secret-token-xyz-123";
+        let _ = core.handle_ui_message(UiToHost::SetWebSearchConfig {
+            enabled: true,
+            provider: "exa".to_string(),
+            base_url: String::new(),
+            allow_fetch: true,
+            api_key: Some(secret.to_string()),
+            clear_api_key: false,
+        });
+        let snap = core.settings_snapshot();
+        assert!(snap.web_search_enabled);
+        assert_eq!(snap.web_search_provider, "exa");
+        assert!(snap.web_search_allow_fetch);
+        assert!(snap.has_web_search_api_key);
+        let snap_json = serde_json::to_string(&snap).unwrap();
+        assert!(!snap_json.contains(secret));
+        let settings_disk = std::fs::read_to_string(&settings_path).unwrap();
+        assert!(!settings_disk.contains(secret));
+        let resolved = core.resolved_web_search_config();
+        assert!(resolved.enabled);
+        assert_eq!(resolved.provider, "exa");
+        assert_eq!(resolved.api_key.as_deref(), Some(secret));
+        assert!(resolved.allow_web_fetch);
+    }
+
+    #[test]
+    fn host_core_persists_clipboard_feedback_toggles_and_skips_already_top_disk_rewrite() {
+        let temp = create_smoke_temp_dir().unwrap();
+        let db = temp.0.join("state-clip-feedback.sqlite");
+        let engine = EngineHandle::open(&db).unwrap();
+        let settings_path = temp.0.join("settings.json");
+        let mut core = HostCore::new(
+            engine,
+            AppCatalog::default(),
+            WinSettings {
+                onboarding_completed: true,
+                clipboard_enabled: true,
+                ..WinSettings::default()
+            },
+            settings_path.clone(),
+            Box::new(SmokeMockDialog::default()),
+            true,
+            "zh-CN".to_string(),
+        );
+
+        let initial_snap = core.settings_snapshot();
+        assert!(initial_snap.clipboard_feedback_sound);
+        assert!(initial_snap.clipboard_feedback_hud);
+
+        let effects = core.handle_ui_message(UiToHost::SetClipboardFeedback {
+            sound: false,
+            hud: true,
+        });
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
+                if !s.clipboard_feedback_sound && s.clipboard_feedback_hud
+        )));
+        let reloaded = WinSettings::load(&settings_path).unwrap();
+        assert!(!reloaded.clipboard_feedback_sound);
+        assert!(reloaded.clipboard_feedback_hud);
+
+        // First system clipboard text capture records and flushes to disk.
+        let first = core.record_system_clipboard_change_with_outcome(
+            501,
+            false,
+            Some("dedup-me".to_string()),
+            Some("Code".to_string()),
+        );
+        assert!(matches!(
+            first,
+            crate::clipboard::ClipboardRecordOutcome::Recorded(_)
+        ));
+        core.flush_clipboard_persistence().unwrap();
+        let clip_path = core.clipboard.path().to_path_buf();
+        assert!(clip_path.is_file());
+        assert_eq!(core.clipboard.items.len(), 1);
+
+        // Remove disk file temporarily to prove consecutive identical copy (AlreadyTop) skips disk rewrite.
+        std::fs::remove_file(&clip_path).unwrap();
+        let second = core.record_system_clipboard_change_with_outcome(
+            502,
+            false,
+            Some("dedup-me".to_string()),
+            Some("Code".to_string()),
+        );
+        assert!(matches!(
+            second,
+            crate::clipboard::ClipboardRecordOutcome::AlreadyTop(_)
+        ));
+        core.flush_clipboard_persistence().unwrap();
+        assert_eq!(core.clipboard.items.len(), 1);
+        assert!(
+            !clip_path.exists(),
+            "AlreadyTop copy must skip redundant clipboard-history.json disk rewrite"
         );
     }
 }

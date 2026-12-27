@@ -62,6 +62,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     private var inlinePreviewFollowTask: Task<Void, Never>?
     let imageSearch: LauncherImageSearch
     let clipboard: ClipboardManager
+    let clipboardFeedback: ClipboardFeedbackController
     let powerMonitor: PowerStateMonitor
     private var literalCommand: String?
     private var catalog = LumenCommandCatalog()
@@ -569,6 +570,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         self.engine = engine
         let clipboardManager = smoke?.makeClipboardManager() ?? ClipboardManager(defaults: .standard, pasteboard: .general)
         clipboard = clipboardManager
+        clipboardFeedback = ClipboardFeedbackController(suppressSystemEffects: smoke != nil)
         powerMonitor = PowerStateMonitor(observeSystem: smoke == nil)
         model = Launcher(engine: engine,
                          defaults: defaults,
@@ -599,6 +601,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         self.engine = engine
         let clipboardManager = ClipboardManager(defaults: .standard, pasteboard: .general)
         clipboard = clipboardManager
+        clipboardFeedback = ClipboardFeedbackController(suppressSystemEffects: false)
         powerMonitor = PowerStateMonitor(observeSystem: true)
         model = Launcher(engine: engine, defaults: defaults)
         externalVolumes = ExternalVolumeCatalog(engine: engine)
@@ -702,6 +705,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             if self?.commands.clipboardMultiSelect == true {
                 self?.commands.exitClipboardMultiSelect()
             }
+        }
+        clipboard.onUserCopyCaptured = { [weak self] key in
+            self?.emitClipboardFeedback(.copied, key: key)
+        }
+        clipboard.onExplicitCopy = { [weak self] key in
+            self?.emitClipboardFeedback(.copied, key: key)
         }
         clipboard.start()
         #if LUMEN_SMOKE
@@ -1015,6 +1024,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         localPreview?.close()
         translation.cancel()
         powerMonitor.stop()
+        clipboardFeedback.dismissHUDImmediately()
         clipboard.stop()
         selectionContextBridge.stopMonitoringClipboard()
         commands.cancelExecution()
@@ -1508,7 +1518,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             agentWindow.show(workspace: scope)
         case .question(let question):
             if case .answer(let output) = commands.answer {
-                if ClipboardManager.writeInternalString(output, to: targetPasteboard) { commands.noteCopied() }
+                if ClipboardManager.writeInternalString(output, to: targetPasteboard) {
+                    commands.noteCopied()
+                    emitClipboardFeedback(.copied, key: ClipboardManager.feedbackKey(forText: output))
+                }
             } else if commands.answer != .loading, translation.resolvedProviderCredentials() != nil {
                 selectionContextBridge.markClipboardContextHandled(for: model.activeContext, pasteboard: selectionContextPasteboard)
                 let scopeDir = model.activeScopedDirectory
@@ -1946,6 +1959,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }
     }
 
+    private func emitClipboardFeedback(_ action: ClipboardFeedbackAction, key: String) {
+        guard clipboard.feedbackSoundEnabled || clipboard.feedbackHUDEnabled else { return }
+        _ = clipboardFeedback.trigger(
+            action,
+            key: key,
+            soundEnabled: clipboard.feedbackSoundEnabled,
+            hudEnabled: clipboard.feedbackHUDEnabled,
+            chinese: model.zh
+        )
+    }
+
     private func dismissAndPaste(historyIDs: Set<Int64> = [], afterPaste: (() -> Void)? = nil) {
         // A replacement build may have lost Accessibility access. Keep the
         // selection and offer a manual paste instead of silently closing.
@@ -1953,6 +1977,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         if !historyIDs.isEmpty && windowManagement.isTrusted != true {
             contextActions.close()
             windowManagement.issue = .permissionRequired
+            emitClipboardFeedback(.copied, key: "clip-copy:\(historyIDs.sorted())")
             return
         }
         let pid = lastFrontmostSnapshot?.pid
@@ -1961,14 +1986,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         let board = targetPasteboard
         let change = board.changeCount
         let target = pid.flatMap { NSRunningApplication(processIdentifier: $0) }
+        let pasteKey = "paste:\(change)"
 
         func paste() {
             guard let afterPaste else {
                 #if LUMEN_SMOKE
-                if let smoke { smoke.pasteIntoPreviousAppCount += 1; clipboard.notePasted(historyIDs); return }
+                if let smoke {
+                    smoke.pasteIntoPreviousAppCount += 1
+                    clipboard.notePasted(historyIDs)
+                    emitClipboardFeedback(.pasted, key: pasteKey)
+                    return
+                }
                 #endif
                 guard let target, target.isActive, board.changeCount == change else { return }
-                if Self.postPaste(to: target.processIdentifier) { clipboard.notePasted(historyIDs) }
+                if Self.postPaste(to: target.processIdentifier) {
+                    clipboard.notePasted(historyIDs)
+                    emitClipboardFeedback(.pasted, key: pasteKey)
+                }
                 return
             }
             // The nonactivating panel still takes keyboard focus when it returns.
@@ -1982,11 +2016,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                     guard smoke.pasteReceiver.readSelection(from: board, type: .string) else { return }
                     smoke.pasteIntoPreviousAppCount += 1
                     self.clipboard.notePasted(historyIDs)
+                    self.emitClipboardFeedback(.pasted, key: pasteKey)
                 }
                 #endif
                 if let target, !self.isSmokeRun {
                     if await self.pasteBeforeReturning(to: target, generation: generation, change: change) {
                         self.clipboard.notePasted(historyIDs)
+                        self.emitClipboardFeedback(.pasted, key: pasteKey)
                     }
                     guard target.isActive else { return }
                 }
@@ -1997,7 +2033,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         #if LUMEN_SMOKE
         if smoke != nil { paste(); return }
         #endif
-        guard let target, windowManagement.isTrusted == true else { return }
+        guard let target, windowManagement.isTrusted == true else {
+            emitClipboardFeedback(.copied, key: "clip-fallback:\(change)")
+            return
+        }
         if target.isActive { paste(); return }
         cancelPendingPasteActivation()
         let targetPID = target.processIdentifier
@@ -2565,6 +2604,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
 
     private func copyTextAndDismiss(_ text: String) {
         if ClipboardManager.writeInternalString(text, to: targetPasteboard) {
+            emitClipboardFeedback(.copied, key: ClipboardManager.feedbackKey(forText: text))
             if searchPresented { dismissSearch() }
         } else {
             model.openingFailed()
@@ -2766,7 +2806,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
 
     private func copyCommandOutput() {
+        let output = commands.visibleExecution?.output ?? ""
         commands.copyOutput(to: targetPasteboard)
+        if commands.outputCopied {
+            emitClipboardFeedback(.copied, key: ClipboardManager.feedbackKey(forText: output))
+        }
     }
 
     private func closeExecutionCard() {
@@ -2776,7 +2820,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
 
     private func copyDefinition() {
+        let text = commands.definition?.text ?? ""
         commands.copyDefinition(to: targetPasteboard)
+        if commands.definitionCopied {
+            emitClipboardFeedback(.copied, key: ClipboardManager.feedbackKey(forText: text))
+        }
     }
 
     private func closeDefinitionCard() {
@@ -2934,6 +2982,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 let value = action == .copyName ? hit.name : hit.path
                 if ClipboardManager.writeInternalString(value, to: self.targetPasteboard) {
                     self.model.copied(action)
+                    self.emitClipboardFeedback(.copied, key: ClipboardManager.feedbackKey(forText: value))
                 } else { self.model.openingFailed() }
             }
         case .copyFile:
@@ -2952,6 +3001,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 if LauncherFileTools.isResidentForFileCopy(url) {
                     if ClipboardManager.writeInternalFileURL(url, to: self.targetPasteboard) {
                         self.model.copied(.copyFile)
+                        self.emitClipboardFeedback(.copied, key: ClipboardManager.feedbackKey(forFilePath: url.path))
                     } else {
                         self.model.openingFailed()
                     }
@@ -3170,6 +3220,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         let expanded = model.snippets.expand(snippet, liveClipboardText: clipboard.currentPasteboardPreviewText())
         if ClipboardManager.writeInternalString(expanded, to: targetPasteboard) {
             model.snippets.noteUsed(snippet.id)
+            emitClipboardFeedback(.copied, key: ClipboardManager.feedbackKey(forText: expanded))
             if searchPresented { dismissSearch() }
         } else {
             model.openingFailed()
@@ -3820,7 +3871,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         if translation.output.isEmpty {
             translation.translate()
         } else {
-            if ClipboardManager.writeInternalString(translation.output, to: targetPasteboard) { translation.noteCopied() }
+            if ClipboardManager.writeInternalString(translation.output, to: targetPasteboard) {
+                translation.noteCopied()
+                emitClipboardFeedback(.copied, key: ClipboardManager.feedbackKey(forText: translation.output))
+            }
         }
     }
 

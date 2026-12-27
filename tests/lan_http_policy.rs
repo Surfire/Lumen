@@ -563,6 +563,7 @@ fn agent_provider_config_serde_and_validate_request_basics_respect_allow_lan_htt
         context: ContextAttachment::default(),
         max_steps: None,
         locale: None,
+        web_search: None,
     };
     assert!(validate_request_basics(&req_blocked).is_err());
 

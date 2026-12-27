@@ -194,6 +194,7 @@ final class AgentStore: ObservableObject {
     private let resolveProvider: (UUID?, String?) -> AgentProviderPayload?
     private let listProviders: () -> [TranslationProvider]
     private let fetchModels: (UUID) async -> [String]
+    private let resolveWebSearch: (Bool) -> AgentWebSearchPayload?
     var onRequestOpenWindow: (() -> Void)?
     var onOpenCitation: ((RagCitationPayload) -> Void)?
     var onReloadScripts: (() -> Void)?
@@ -211,12 +212,20 @@ final class AgentStore: ObservableObject {
         bridge: AgentBridge,
         resolveProvider: @escaping (UUID?, String?) -> AgentProviderPayload?,
         listProviders: @escaping () -> [TranslationProvider] = { [] },
-        fetchModels: @escaping (UUID) async -> [String] = { _ in [] }
+        fetchModels: @escaping (UUID) async -> [String] = { _ in [] },
+        resolveWebSearch: ((Bool) -> AgentWebSearchPayload?)? = nil
     ) {
         self.bridge = bridge
         self.resolveProvider = resolveProvider
         self.listProviders = listProviders
         self.fetchModels = fetchModels
+        self.resolveWebSearch = resolveWebSearch ?? { allowLanHttp in
+            AgentWebSearchSettings.resolvePayload(
+                from: .standard,
+                secrets: LocalTranslationSecrets(),
+                allowLanHttp: allowLanHttp
+            )
+        }
     }
 
     var isRunning: Bool { activeRunID != nil }
@@ -625,6 +634,7 @@ final class AgentStore: ObservableObject {
             workspace_dir: workspaceDir,
             provider: provider,
             context: enrichedCtx,
+            web_search: resolveWebSearch(provider.allow_lan_http),
             max_steps: nil,
             locale: L10n.current.rawValue
         )
@@ -705,6 +715,7 @@ final class AgentStore: ObservableObject {
             workspace_dir: context.scope_dir ?? workspaceDir,
             provider: provider,
             context: context,
+            web_search: resolveWebSearch(provider.allow_lan_http),
             max_steps: nil,
             locale: L10n.current.rawValue
         )

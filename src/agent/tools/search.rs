@@ -7,13 +7,28 @@ use crate::{
     agent::policy::{is_blocked_agent_path, resolve_tool_path},
     rag::RagCitation,
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub struct SearchToolOutput {
     pub text: String,
     pub citations: Vec<RagCitation>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HeadlessSearchReport {
+    pub ok: bool,
+    pub query: String,
+    pub mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    pub count: usize,
+    pub skipped_cloud: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub hits: Vec<Hit>,
 }
 
 fn is_image_extension(path: &Path) -> bool {
@@ -76,6 +91,104 @@ fn lexical_all_hits(session: &mut SearchSession, query: &str, limit: usize) -> R
     Ok(combined)
 }
 
+fn path_within_scope(hit_path: &Path, raw_scope: &Path, canonical_scope: Option<&Path>) -> bool {
+    if hit_path.starts_with(raw_scope) {
+        return true;
+    }
+    if let Some(canon) = canonical_scope
+        && hit_path.starts_with(canon)
+    {
+        return true;
+    }
+    false
+}
+
+/// Read-only, credential-filtered, zero-cloud-hydration local index query shared by
+/// both `lumen_search` (Agent L0 tool) and `lumen search --json` (headless CLI).
+pub fn query_local_index_readonly(
+    db_path: &Path,
+    query: &str,
+    mode_str: &str,
+    limit: usize,
+    scope_dir: Option<&Path>,
+) -> Result<HeadlessSearchReport> {
+    let query = query.trim();
+    ensure!(!query.is_empty(), "search query must not be empty");
+    let normalized_mode = match mode_str.trim().to_ascii_lowercase().as_str() {
+        "name" => "name",
+        "text" => "text",
+        "semantic" => "semantic",
+        "image" => "image",
+        _ => "all",
+    };
+    let clamped_limit = limit.clamp(1, 100);
+    let canonical_scope: Option<PathBuf> = scope_dir.and_then(|s| std::fs::canonicalize(s).ok());
+
+    // Open a lightweight read-only session without allocating the 1M-entry NameSoA pool.
+    let mut session = SearchSession::open_with_names(db_path, false)
+        .with_context(|| format!("no usable local index at '{}'", db_path.display()))?;
+    let fetch_limit = if scope_dir.is_some() || normalized_mode == "image" {
+        (clamped_limit * 4).min(200)
+    } else {
+        clamped_limit
+    };
+
+    let mut fallback_note: Option<&'static str> = None;
+    let mut hits = match normalized_mode {
+        "name" => session.search(query, Mode::Name, fetch_limit)?,
+        "text" => session.search(query, Mode::Text, fetch_limit)?,
+        "semantic" => {
+            if let Some(sem_hits) = try_local_semantic_hits(db_path, query, fetch_limit) {
+                sem_hits
+            } else {
+                fallback_note = Some("semantic index unavailable; degraded to lexical search");
+                lexical_all_hits(&mut session, query, fetch_limit)?
+            }
+        }
+        "image" => {
+            if let Some(img_hits) = try_local_image_hits(db_path, query, fetch_limit) {
+                img_hits
+            } else {
+                fallback_note =
+                    Some("image vector index unavailable; degraded to lexical image search");
+                let mut lex = lexical_all_hits(&mut session, query, fetch_limit)?;
+                lex.retain(|h| is_image_extension(Path::new(&h.path)));
+                lex
+            }
+        }
+        _ => lexical_all_hits(&mut session, query, fetch_limit)?,
+    };
+
+    // Enforce credential deny-list and optional scope_dir filter without touching cloud files.
+    hits.retain(|h| {
+        let p = Path::new(&h.path);
+        if is_blocked_agent_path(p) {
+            return false;
+        }
+        if let Some(scope) = scope_dir {
+            return path_within_scope(p, scope, canonical_scope.as_deref());
+        }
+        true
+    });
+    hits.truncate(clamped_limit);
+
+    let skipped_cloud = hits
+        .iter()
+        .filter(|h| h.availability == "placeholder")
+        .count();
+
+    Ok(HeadlessSearchReport {
+        ok: true,
+        query: query.to_owned(),
+        mode: normalized_mode.to_owned(),
+        scope: scope_dir.map(|p| p.to_string_lossy().into_owned()),
+        count: hits.len(),
+        skipped_cloud,
+        note: fallback_note.map(str::to_owned),
+        hits,
+    })
+}
+
 pub fn execute_lumen_search(
     index_db: Option<&Path>,
     workspace_dir: Option<&Path>,
@@ -121,62 +234,17 @@ pub fn execute_lumen_search(
         });
     };
 
-    // Open a lightweight read-only session without allocating the 1M-entry NameSoA pool.
-    let mut session = SearchSession::open_with_names(db_path, false)?;
-    let fetch_limit = if scope_dir.is_some() || mode_str == "image" {
-        (limit * 4).min(80)
-    } else {
-        limit
-    };
-
-    let mut fallback_note: Option<&'static str> = None;
-    let mut hits = match mode_str.as_str() {
-        "name" => session.search(query, Mode::Name, fetch_limit)?,
-        "text" => session.search(query, Mode::Text, fetch_limit)?,
-        "semantic" => {
-            if let Some(sem_hits) = try_local_semantic_hits(db_path, query, fetch_limit) {
-                sem_hits
-            } else {
-                fallback_note = Some("semantic index unavailable; degraded to lexical search");
-                lexical_all_hits(&mut session, query, fetch_limit)?
-            }
-        }
-        "image" => {
-            if let Some(img_hits) = try_local_image_hits(db_path, query, fetch_limit) {
-                img_hits
-            } else {
-                fallback_note =
-                    Some("image vector index unavailable; degraded to lexical image search");
-                let mut lex = lexical_all_hits(&mut session, query, fetch_limit)?;
-                lex.retain(|h| is_image_extension(Path::new(&h.path)));
-                lex
-            }
-        }
-        _ => lexical_all_hits(&mut session, query, fetch_limit)?,
-    };
-
-    // Enforce credential deny-list and optional scope_dir filter.
-    hits.retain(|h| {
-        let p = Path::new(&h.path);
-        if is_blocked_agent_path(p) {
-            return false;
-        }
-        if let Some(scope) = scope_dir.as_deref() {
-            return p.starts_with(scope);
-        }
-        true
-    });
-    hits.truncate(limit);
+    let report =
+        query_local_index_readonly(db_path, query, &mode_str, limit, scope_dir.as_deref())?;
+    let hits = &report.hits;
+    let skipped_cloud = report.skipped_cloud;
+    let fallback_note = report.note.as_deref();
 
     let mut lines = Vec::new();
     let mut citations = Vec::new();
-    let mut skipped_cloud = 0usize;
 
     for (idx, hit) in hits.iter().enumerate() {
         let is_cloud = hit.availability == "placeholder";
-        if is_cloud {
-            skipped_cloud += 1;
-        }
         let tag = if is_cloud {
             "cloud-placeholder"
         } else {

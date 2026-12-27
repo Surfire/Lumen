@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import CryptoKit
 import ImageIO
 import UniformTypeIdentifiers
 
@@ -66,6 +67,8 @@ final class ClipboardManager: ObservableObject {
     private static let enabledKey = "clipboard.enabled"
     private static let limitKey = "clipboard.retentionCount"
     static let ignoredBundleIDsKey = "clipboard.ignoredBundleIDs"
+    static let feedbackSoundEnabledKey = "clipboard.feedbackSoundEnabled"
+    static let feedbackHUDEnabledKey = "clipboard.feedbackHUDEnabled"
     private static let thumbnailCacheLimit = 32
     private static let imageTypes: [NSPasteboard.PasteboardType] = [
         .png, .tiff,
@@ -110,6 +113,18 @@ final class ClipboardManager: ObservableObject {
     @Published var confirmDeletion: Bool {
         didSet { defaults.set(!confirmDeletion, forKey: Self.skipDeleteKey) }
     }
+    @Published var feedbackSoundEnabled: Bool {
+        didSet {
+            guard feedbackSoundEnabled != oldValue else { return }
+            defaults.set(feedbackSoundEnabled, forKey: Self.feedbackSoundEnabledKey)
+        }
+    }
+    @Published var feedbackHUDEnabled: Bool {
+        didSet {
+            guard feedbackHUDEnabled != oldValue else { return }
+            defaults.set(feedbackHUDEnabled, forKey: Self.feedbackHUDEnabledKey)
+        }
+    }
     @Published private(set) var pendingDeletion: Set<Int64> = []
     @Published var skipNextConfirmation = false
     @Published private(set) var limit: Int
@@ -126,6 +141,7 @@ final class ClipboardManager: ObservableObject {
     private let automaticPolling: Bool
     private let sessionCenter: NotificationCenter
     private let isConsoleSessionActive: () -> Bool
+    private let frontmostApplicationProvider: @MainActor () -> (bundleID: String?, appName: String?)
     private var sessionObservers: [AnyCancellable] = []
     private var sessionActive = false
     private var timer: Timer?
@@ -135,6 +151,8 @@ final class ClipboardManager: ObservableObject {
     var onPasteboardChanged: ((NSPasteboard) -> Void)?
     var onPollingActiveChanged: ((Bool) -> Void)?
     var onDeletionConfirmed: ((Set<Int64>) -> Void)?
+    var onUserCopyCaptured: ((String) -> Void)?
+    var onExplicitCopy: ((String) -> Void)?
     var isPollingActive: Bool { timer != nil }
     private var imageWork: Task<Void, Never>?
     private var loaded = false
@@ -145,10 +163,14 @@ final class ClipboardManager: ObservableObject {
 
     init(defaults: UserDefaults, pasteboard: NSPasteboard, directory: URL = ClipboardStore.defaultDirectory,
          automaticPolling: Bool = true, sessionCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
-         isConsoleSessionActive: @escaping () -> Bool = ClipboardManager.isOnConsole) {
+         isConsoleSessionActive: @escaping () -> Bool = ClipboardManager.isOnConsole,
+         frontmostApplicationProvider: (@MainActor () -> (bundleID: String?, appName: String?))? = nil) {
         self.isConsoleSessionActive = isConsoleSessionActive
+        self.frontmostApplicationProvider = frontmostApplicationProvider ?? Self.currentFrontmostApplication
         self.defaults = defaults
         confirmDeletion = !defaults.bool(forKey: Self.skipDeleteKey)
+        feedbackSoundEnabled = defaults.object(forKey: Self.feedbackSoundEnabledKey) as? Bool ?? true
+        feedbackHUDEnabled = defaults.object(forKey: Self.feedbackHUDEnabledKey) as? Bool ?? true
         self.pasteboard = pasteboard
         self.automaticPolling = automaticPolling
         self.sessionCenter = sessionCenter
@@ -157,6 +179,25 @@ final class ClipboardManager: ObservableObject {
         self.limit = ClipboardStore.boundedLimit(limit)
         self.ignoredBundleIDs = Self.normalizeBundleIDs(defaults.stringArray(forKey: Self.ignoredBundleIDsKey) ?? [])
         store = ClipboardStore(directory: directory, limit: limit)
+    }
+
+    static func currentFrontmostApplication() -> (bundleID: String?, appName: String?) {
+        let source = NSWorkspace.shared.frontmostApplication
+        return (source?.bundleIdentifier, source?.localizedName)
+    }
+
+    nonisolated static func feedbackKey(domain: String, bytes: Data) -> String {
+        let digest = SHA256.hash(data: bytes)
+        let hex = digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+        return "\(domain):\(hex)"
+    }
+
+    nonisolated static func feedbackKey(forText text: String) -> String {
+        feedbackKey(domain: "text", bytes: Data(text.utf8))
+    }
+
+    nonisolated static func feedbackKey(forFilePath path: String) -> String {
+        feedbackKey(domain: "file", bytes: Data(path.utf8))
     }
 
     nonisolated static func isOnConsole() -> Bool {
@@ -349,7 +390,9 @@ final class ClipboardManager: ObservableObject {
         case .success(let value):
             guard let merged = value.result else { return nil }
             if copyMerged, let mergedText = merged.item.text {
-                _ = Self.writeInternalString(mergedText, to: pasteboard)
+                if Self.writeInternalString(mergedText, to: pasteboard) {
+                    onExplicitCopy?(Self.feedbackKey(forText: mergedText))
+                }
             }
             if let records = value.reloaded {
                 if items != records { items = records }
@@ -789,9 +832,7 @@ final class ClipboardManager: ObservableObject {
         onPasteboardChanged?(pasteboard)
         imageWork?.cancel()
         // NSPasteboard.types is the union of the types of all items on the board.
-        let source = NSWorkspace.shared.frontmostApplication
-        let bundleID = source?.bundleIdentifier
-        let appName = source?.localizedName
+        let (bundleID, appName) = frontmostApplicationProvider()
         guard let types = pasteboard.types,
               !Self.shouldSkipBackgroundCapture(types: types, frontmostBundleID: bundleID, ignoredBundleIDs: ignoredBundleIDs),
               pasteboard.changeCount == count else { return nil }
@@ -801,6 +842,8 @@ final class ClipboardManager: ObservableObject {
            let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
            let fileURL = urls.first(where: { !store.contains($0) }), pasteboard.changeCount == count {
             let path = fileURL.path
+            guard !path.isEmpty else { return nil }
+            onUserCopyCaptured?(Self.feedbackKey(forFilePath: path))
             let store = self.store
             let expectedGeneration = self.clearGeneration
             let needsFullLoad = !self.loaded || self.failed
@@ -824,6 +867,7 @@ final class ClipboardManager: ObservableObject {
             let needsFullLoad = !self.loaded || self.failed
             let work = Task.detached(priority: .utility) { [weak self] in
                 guard let image = Self.encodeImage(bytes), !Task.isCancelled else { return }
+                let feedbackKey = Self.feedbackKey(domain: "img", bytes: image.png)
                 let result: Result<CaptureOutcome, Error> = await withCheckedContinuation { continuation in
                     queue.async {
                         guard !Task.isCancelled else {
@@ -843,13 +887,19 @@ final class ClipboardManager: ObservableObject {
                 guard !Task.isCancelled else { return }
                 await MainActor.run { [weak self] in
                     guard let self, self.clearGeneration == expectedGeneration, !Task.isCancelled else { return }
+                    if case .success(.cancelled) = result { return }
                     self.applyCaptureResult(result)
+                    if case .success = result {
+                        self.onUserCopyCaptured?(feedbackKey)
+                    }
                 }
             }
             imageWork = work
             return work
         }
         if types.contains(.string), let text = pasteboard.string(forType: .string), pasteboard.changeCount == count {
+            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            onUserCopyCaptured?(Self.feedbackKey(forText: text))
             let store = self.store
             let expectedGeneration = self.clearGeneration
             let needsFullLoad = !self.loaded || self.failed

@@ -12,6 +12,7 @@
 <p align="center">
   <a href="https://github.com/Surfire/Lumen/releases/latest"><img src="https://img.shields.io/github/v/release/Surfire/Lumen?style=flat-square&color=0284c7&label=Release" alt="Latest Release"></a>
   <a href="https://github.com/Surfire/Lumen/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Surfire/Lumen/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status"></a>
+  <a href="https://github.com/Surfire/Lumen/stargazers"><img src="https://img.shields.io/github/stars/Surfire/Lumen?style=flat-square&color=ef3426&label=Stars" alt="GitHub Stars"></a>
   <img src="https://img.shields.io/badge/Platform-macOS_14%2B_Universal_%7C_Windows_10%2F11_x64-1e293b?style=flat-square" alt="Platform">
   <img src="https://img.shields.io/badge/Engine-Rust_%2B_AppKit%2FSwiftUI_%2B_Win32%2FWebView2-0f172a?style=flat-square" alt="Stack">
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/License-MIT-16a34a?style=flat-square" alt="MIT License"></a>
@@ -246,6 +247,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-win-installer.
 - **文件索引**：[系統架構](../ARCHITECTURE.md) · [基準測試協議](../BENCHMARK.md) · [相容性說明](../COMPATIBILITY.md) · [離線 Gemma 2](../offline-gemma.md) · [多模態搜圖](../offline-image-search.md) · [升級與回滾](../UPGRADING.md) · [更新日誌](../../CHANGELOG.md) · [Wiki 文件](https://github.com/Surfire/Lumen/wiki)
 
 </details>
+
+## Star History
+
+<a href="https://www.star-history.com/#Surfire/Lumen&Date">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=Surfire/Lumen&type=Date&theme=dark" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=Surfire/Lumen&type=Date" />
+   <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=Surfire/Lumen&type=Date" />
+ </picture>
+</a>
 
 ## 授權與商標聲明
 

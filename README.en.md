@@ -1,6 +1,6 @@
-# Lumen Documentation (English-First · Current: `v0.15.0`)
+# Lumen Documentation (English-First · Current: `v0.16.0`)
 
-As of **`v0.12.1`**, the main repository README at [`README.md`](README.md) is **English-first**. The current release is **`v0.15.0` (build 94)**.
+As of **`v0.12.1`**, the main repository README at [`README.md`](README.md) is **English-first**. The current release is **`v0.16.0` (build 97)**.
 
 - **Main README (English)**: [`README.md`](README.md)
 - **Website**: [`https://surfire.github.io/Lumen/`](https://surfire.github.io/Lumen/)

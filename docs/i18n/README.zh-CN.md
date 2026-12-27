@@ -53,7 +53,7 @@
 
 > Spotlight 对刚新建的文件经常搜不到，也不懂中文拼音首字母和文档正文；Raycast 把 AI 锁在按月订阅里；Everything 只能在 Windows 上跑，还不带文件预览和本地问答。
 >
-> **Lumen 把这些高频操作收进一个纯原生 Rust 启动器**（`v0.15.0` · Windows 安装包仅 `6.37 MB`，MIT 开源 `$0`，零遥测）。如果平时已经用惯 Raycast 或 Alfred，不用卸载——把它们留在 `⌘Space` 跑 SaaS 插件，把 Lumen 绑成 `⌥Space`，或使用双击修饰键 / Windows 单按 `Win` 唤醒。
+> **Lumen 把这些高频操作收进一个纯原生 Rust 启动器**（`v0.16.0` · Windows 安装包仅 `6.37 MB`，MIT 开源 `$0`，零遥测）。如果平时已经用惯 Raycast 或 Alfred，不用卸载——把它们留在 `⌘Space` 跑 SaaS 插件，把 Lumen 绑成 `⌥Space`，或使用双击修饰键 / Windows 单按 `Win` 唤醒。
 
 ---
 
@@ -117,7 +117,7 @@ Read https://surfire.github.io/Lumen/SKILL.md and set up Lumen on this machine.
 | `ai 总结这几个文件`（兼容 `qa`） | 内联快答附带可点击的 `[1] P.12` PDF 页码直跳；按 `⌘↵` 或触发改文件/跑命令时自动升窗停在 Diff 审批卡 |
 | 多选结果（`⇧↓` / `Ctrl+Click`）→ `⇧⌘A` / `Ctrl+Shift+A` | 从搜索结果直接多选本地文件或文件夹，作为 `@filename` 上下文送入 AI 助手窗口 |
 | 任意应用划词 → `tr` → `⌘↵` / `Ctrl+↵` | 流式翻译并原位替换可编辑文本（空搜索框还会浮现 `⌘1`–`⌘4` 一键动作） |
-| `ribao` / `sig` / `win 21` / `cb` / `img sailboat` | 永久常用短语（支持 `{{date}}` / `{{clipboard}}`）、横竖屏智能分屏、私密剪贴板历史与离线以文搜图 |
+| `ribao` / `tab 文档` / `win swap` / `cb` / `img sailboat` | 永久常用短语（支持 `{{date}}` / `{{clipboard}}`）、零插件浏览器标签页搜索直跳、窗口互换/轮换分屏、离线 OCR 剪贴板与离线以文搜图 |
 
 </details>
 
@@ -222,12 +222,12 @@ python3 scripts/benchmark.py --entries 500000 --profile 8gb
 <a id="workflows"></a>
 ## 核心工作流
 
-- **01 · 全盘 Rust 秒搜、全格式预览与零死胡同兜底**：共享 `crates/lumen-domain` 将文件名、拼音全拼/首字母、驼峰缩写、1 字符拼写容错、`content_cjk_bigram` 与语义向量通过 RRF 统一融合，本地无命中时自动提供网页搜索兜底。按 `⌘Y` / `Ctrl+Y` 或 `Space` 预览 Markdown、Word/RTF、多表 Excel、代码与高亮页码 PDF。
+- **01 · 全盘 Rust 秒搜、浏览器标签页搜索（`tab`）与多选原生拖出**：共享 `crates/lumen-domain` 将文件名、拼音全拼/首字母、驼峰缩写、1 字符拼写容错、`content_cjk_bigram` 与语义向量通过 RRF 统一融合，本地无命中时自动提供网页搜索兜底。内置零插件跨浏览器标签页搜索（`tab`，默认内嵌预览直跳）、全格式文档预览（`⌘Y`/`Ctrl+Y`/`Space`），并支持多选最多 32 个本地文件、搜图或剪贴板截图直接拖入聊天框与浏览器（严守云占位零下载）。
 - **02 · 文件弹窗 Quick Switch、右键秒填与 Arke 适配**：搜索结果右键一键填入当前「打开/保存」文件对话框（另存为严格保留文件名、后台弹窗不抢回车），Windows 同步支持原生资源管理器与第三方 **Arke** 文件管理器。对目录按 `Tab` 稳定下钻，按 `⌘K` / `Ctrl+K` 直达 AI 工具、终端或管理员启动。
 - **03 · 双击修饰键唤醒、单键 `Win` 与全量自定义快捷键**：共享纯 Rust `DoubleTapState` 状态机，支持 macOS 双击 `Ctrl`/`Option`/`Shift`/`Cmd` 与 Windows 双击 `Ctrl`/`Alt`/`Shift`/`Win`（以及单敲 `Win`/`RWin`），开放全量面板动作快捷键自定义、实时系统冲突检测与一键互换/重置。
-- **04 · 划词直通、永久短语与私密剪贴板历史**：跨原生应用、浏览器及 Electron/VS Code 抓取选区文本或最多 32 个文件（`tr` + `⌘↵` / `Ctrl+↵` 原位替换）；永久短语支持 `{{date}}`/`{{clipboard}}` 模板变量。默认关闭的剪贴板历史提供独立热键直达、忽略应用名单、`Shift`/`⌘`/`Ctrl` 与序号多选、行内编辑合并、图文混贴（RTFD/`CF_HTML`）与 `⌘/Ctrl+↵` 粘贴并返回。
-- **05 · 毫秒离线 AI 搜图（`img`）、Personal Agent 2.0 与 Tailscale 接入（`v0.15.0`）**：显式 `img <关键词>` 收口至 310 MB 纯文本塔（**省 555 MB 内存**）并彻底解耦文本/图片语义通道（27.8 GB / 3 万图实库并发 **`69.6 ms`** 返 48 条，峰值内存直降 **69%**），支持滚底动态扩容 `48 → 240`。Personal Agent 2.0 补齐 Windows `@` 搜文件、拖拽附件、结构化错误恢复卡与并行多会话，支持一键 Gemma 2、oMLX/Ollama 与默认关闭、按需开启的 **局域网与 Tailscale HTTP**（`192.168.x.x`、`100.64.0.0/10`、`fd7a::/48`、`*.ts.net`）。
-- **06 · 电池优先 Schema v6、独立索引总开关与 8 国原生界面**：支持随时关闭「启用文件索引」总开关将 Windows 内存直降 **95%**（应用启动、计算器、剪贴板与 AI 照常可用）；`PowerPolicy` + E-core / EcoQoS 与 Schema v6 / NTFS MFT 并发对账兼顾续航与速度，内置 Alfred/Raycast 导入、`win 21` 分屏、离线汇率与 8 国原生界面。
+- **04 · 划词直通、永久短语与私密剪贴板历史（`v0.16.0`）**：跨原生应用、浏览器及 Electron/VS Code 抓取选区文本或最多 32 个文件（`tr` + `⌘↵` / `Ctrl+↵` 原位替换）；永久短语支持 `{{date}}`/`{{clipboard}}` 模板变量。剪贴板新增按需**离线截图 OCR**、**90s 敏感条目自动过期**（密钥/验证码，置顶豁免）、非抢焦复制/粘贴提示音与轻提示 HUD，以及独立热键、忽略应用名单、多选合并与图文混贴（RTFD/`CF_HTML`）。
+- **05 · 毫秒离线 AI 搜图（`img`）、Personal Agent 2.0、Mira 与无头 CLI（`v0.16.0`）**：显式 `img <关键词>` 收口至 310 MB 纯文本塔（**省 555 MB 内存**）并解耦文本/图片语义通道（27.8 GB / 3 万图实库并发 **`69.6 ms`** 返 48 条，峰值内存降 **69%**），支持滚底动态扩容 `48 → 240`。Agent 2.0 新增 **Mira 一键自动发现**与无限模型切换、默认关闭且严格 SSRF 隔离的 `web_search`/`web_fetch`、无头 JSON CLI（`lumen search --json` / `lumen agent run --json`）、`@` 搜文件与拖拽附件，以及可选 **局域网与 Tailscale HTTP**。
+- **06 · 窗口互换轮换（`win swap`/`rotate`）、电池优先 Schema v6 与 8 国原生界面**：支持随时关闭「启用文件索引」总开关将 Windows 内存直降 **95%**；新增 `win swap`/`rotate` 与 6 组可选全局分屏热键、5 大分类 `?` 命令面板与 30 秒动效速览，集成 `PowerPolicy` + E-core / EcoQoS、Schema v6 / NTFS MFT 加速、Alfred/Raycast 导入与 8 国原生界面。
 
 ---
 

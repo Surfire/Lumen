@@ -331,6 +331,7 @@ mod tests {
             "\"ai_stream_update\"",
             "\"script_output\"",
             "\"context_menu_update\"",
+            "\"show_quick_tour\"",
             "\"toast\"",
         ] {
             assert!(
@@ -347,6 +348,7 @@ mod tests {
         for msg_type in [
             "\"request_settings_snapshot\"",
             "\"set_hotkey\"",
+            "\"set_tiling_hotkey\"",
             "\"set_panel_keybinding_recording\"",
             "\"set_keybinding\"",
             "\"reset_keybinding\"",
@@ -358,8 +360,11 @@ mod tests {
             "\"set_default_file_action\"",
             "\"set_selection_enabled\"",
             "\"set_clipboard_config\"",
+            "\"set_clipboard_sensitive_ttl\"",
             "\"clipboard_action\"",
+            "\"set_browser_tabs_blend_enabled\"",
             "\"set_bookmarks_enabled\"",
+            "\"open_quick_tour\"",
             "\"set_currency_auto_refresh\"",
             "\"refresh_currency_rates\"",
             "\"pick_folder_for\"",

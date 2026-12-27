@@ -2,16 +2,65 @@ import AppKit
 import ApplicationServices
 import SwiftUI
 
-/// Persisted completion flag & window controller for the dismissible 3-step 60-second First-Run Onboarding.
+/// Pure state model for the skippable 3-card 30-Second Quick Tour (`#169`).
+struct QuickTourState: Equatable, Sendable {
+    static let totalCards = 3
+    /// The 5 highest-impact shortcuts & prefixes highlighted across the 3-card cheat sheet.
+    static let highlightedShortcuts = ["Hotkey", "⌘Y", "Tab", "win 21", "?"]
+
+    private(set) var cardIndex: Int = 0
+    private(set) var skipped: Bool = false
+    private(set) var completed: Bool = false
+
+    var isFirstCard: Bool { cardIndex == 0 }
+    var isLastCard: Bool { cardIndex == Self.totalCards - 1 }
+
+    mutating func selectCard(_ index: Int) {
+        guard (0..<Self.totalCards).contains(index) else { return }
+        cardIndex = index
+    }
+
+    mutating func next() {
+        if cardIndex + 1 < Self.totalCards {
+            cardIndex += 1
+        } else {
+            completed = true
+        }
+    }
+
+    mutating func previous() {
+        if cardIndex > 0 {
+            cardIndex -= 1
+        }
+    }
+
+    mutating func skip() {
+        skipped = true
+        completed = true
+    }
+}
+
+/// Persisted completion flag & window controller for First-Run Onboarding and the re-openable 30s Quick Tour.
 @MainActor
 final class OnboardingWindowController: NSObject, NSWindowDelegate {
     static let completedDefaultsKey = "onboarding.completed.v1"
+    static let onboardingWindowSize = NSSize(width: 760, height: 560)
+    static let quickTourWindowSize = NSSize(width: 860, height: 580)
 
     private var window: NSWindow?
+    private var quickTourWindow: NSWindow?
+    private var quickTourKeyMonitor: Any?
+    private var quickTourKeyHandler: ((UInt16) -> Bool)?
     private let defaults: UserDefaults?
 
     init(defaults: UserDefaults?) {
         self.defaults = defaults
+    }
+
+    deinit {
+        if let monitor = quickTourKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+        }
     }
 
     static func shouldPresentOnLaunch(
@@ -42,7 +91,7 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
     ) {
         if window == nil {
             let win = NSPanel(
-                contentRect: NSRect(x: 0, y: 0, width: 580, height: 470),
+                contentRect: NSRect(origin: .zero, size: Self.onboardingWindowSize),
                 styleMask: [.titled, .closable, .fullSizeContentView],
                 backing: .buffered,
                 defer: false
@@ -76,8 +125,153 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
         window?.makeKeyAndOrderFront(nil)
     }
 
+    /// Opens the standalone skippable 3-card 30-Second Quick Tour (`860x580`) anytime from Settings (`#169`).
+    func showQuickTour(model: Launcher, onTryCommand: ((String) -> Void)? = nil) {
+        let win: NSPanel
+        let isFirstCreation: Bool
+        if let existing = quickTourWindow as? NSPanel {
+            win = existing
+            isFirstCreation = false
+        } else {
+            let created = NSPanel(
+                contentRect: NSRect(origin: .zero, size: Self.quickTourWindowSize),
+                styleMask: [.titled, .closable, .fullSizeContentView],
+                backing: .buffered,
+                defer: false
+            )
+            created.titlebarAppearsTransparent = true
+            created.titleVisibility = .hidden
+            created.isReleasedWhenClosed = false
+            created.hidesOnDeactivate = false
+            created.delegate = self
+            quickTourWindow = created
+            win = created
+            isFirstCreation = true
+        }
+        win.setContentSize(Self.quickTourWindowSize)
+        if isFirstCreation {
+            win.center()
+        }
+        win.title = model.tr("onboarding.tour_title")
+        let root = QuickTourStandaloneSheet(
+            model: model,
+            registerKeyHandler: { [weak self] handler in
+                self?.quickTourKeyHandler = handler
+            },
+            onTryCommand: { prefix in
+                onTryCommand?(prefix)
+            },
+            onClose: { [weak self] in
+                self?.quickTourWindow?.close()
+            }
+        )
+        win.contentView = NSHostingView(rootView: root)
+        installQuickTourKeyMonitorIfNeeded()
+        NSApp.activate(ignoringOtherApps: true)
+        win.makeKeyAndOrderFront(nil)
+    }
+
+    private func installQuickTourKeyMonitorIfNeeded() {
+        guard quickTourKeyMonitor == nil else { return }
+        quickTourKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self,
+                  let tourWin = self.quickTourWindow,
+                  tourWin.isVisible,
+                  tourWin.isKeyWindow else {
+                return event
+            }
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                .subtracting([.numericPad, .function])
+            guard flags.isEmpty else { return event }
+            if self.quickTourKeyHandler?(event.keyCode) == true {
+                return nil
+            }
+            return event
+        }
+    }
+
+    private func removeQuickTourKeyMonitor() {
+        if let monitor = quickTourKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+            quickTourKeyMonitor = nil
+        }
+        quickTourKeyHandler = nil
+    }
+
     func windowWillClose(_ notification: Notification) {
-        markCompleted()
+        if (notification.object as? NSWindow) === window {
+            markCompleted()
+        } else if (notification.object as? NSWindow) === quickTourWindow {
+            removeQuickTourKeyMonitor()
+        }
+    }
+}
+
+// MARK: - 3-Card 30-Second Quick Tour View (#169)
+
+@MainActor
+struct QuickTourCardsView: View {
+    @ObservedObject var model: Launcher
+    @Binding var tourState: QuickTourState
+    var onTryCommand: ((String) -> Void)? = nil
+    var staticPhase: Double? = nil
+    var compactMode: Bool = false
+
+    var body: some View {
+        QuickTourShowcaseView(
+            model: model,
+            tourState: $tourState,
+            onTryCommand: onTryCommand,
+            staticPhase: staticPhase,
+            compactMode: compactMode
+        )
+    }
+}
+
+@MainActor
+private struct QuickTourStandaloneSheet: View {
+    @ObservedObject var model: Launcher
+    let registerKeyHandler: (@escaping (UInt16) -> Bool) -> Void
+    let onTryCommand: (String) -> Void
+    let onClose: () -> Void
+    @State private var tourState = QuickTourState()
+
+    var body: some View {
+        QuickTourStandaloneContainerView(
+            model: model,
+            tourState: $tourState,
+            onTryCommand: onTryCommand,
+            onClose: onClose
+        )
+        .onAppear {
+            registerKeyHandler { keyCode in
+                switch keyCode {
+                case 53: // Escape
+                    tourState.skip()
+                    onClose()
+                    return true
+                case 123: // Left Arrow
+                    if !tourState.isFirstCard {
+                        withAnimation(LumenMotion.selectionSpring()) {
+                            tourState.previous()
+                        }
+                    }
+                    return true
+                case 124: // Right Arrow
+                    if !tourState.isLastCard {
+                        withAnimation(LumenMotion.selectionSpring()) {
+                            tourState.next()
+                        }
+                    } else {
+                        tourState.next()
+                        onClose()
+                    }
+                    return true
+                default:
+                    return false
+                }
+            }
+        }
     }
 }
 
@@ -92,12 +286,14 @@ struct OnboardingView: View {
     let onFinish: ([String], String?) -> Void
 
     @State private var step = 0
+    @State private var tourState = QuickTourState()
     @State private var includeDocuments = true
     @State private var includeDesktop = true
     @State private var extraFolders: [String] = []
     @State private var aiChoice: String = "later"
     @State private var accessibilityTrusted = AXIsProcessTrusted()
 
+    private static let totalSteps = 4
     private var chinese: Bool { model.zh }
 
     private var documentsPath: String {
@@ -121,8 +317,8 @@ struct OnboardingView: View {
                     Text(t("欢迎使用 Lumen", "Welcome to Lumen"))
                         .font(.system(size: 18, weight: .bold))
                         .foregroundStyle(LumenTheme.textPrimary)
-                    Text(t("60 秒快速完成快捷键、内容目录与本机 AI 配置",
-                           "60-second setup for your hotkey, content folders, and local AI"))
+                    Text(t("60 秒快速完成快捷键、内容目录配置与 30 秒核心功能速览",
+                           "60-second setup for your hotkey, content folders, and 30-second quick tour"))
                         .font(.system(size: 12))
                         .foregroundStyle(LumenTheme.textSecondary)
                 }
@@ -142,64 +338,89 @@ struct OnboardingView: View {
                     hotkeyStep
                 case 1:
                     foldersStep
-                default:
+                case 2:
                     aiAndPermissionsStep
+                default:
+                    QuickTourCardsView(model: model, tourState: $tourState, compactMode: true)
                 }
             }
-            .padding(24)
+            .padding(.horizontal, step == 3 ? 20 : 24)
+            .padding(.vertical, step == 3 ? 14 : 22)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
 
             LumenSettingsHairline()
 
             // Footer Navigation
             HStack(spacing: 10) {
-                Button(t("稍后配置", "Skip"), action: onDismiss)
-                    .buttonStyle(LumenSecondaryButtonStyle())
-                    .accessibilityIdentifier("onboarding-skip")
+                Button(step == 3 ? t("跳过速览", "Skip Tour") : t("稍后配置", "Skip")) {
+                    if step == 3 {
+                        finishOnboarding()
+                    } else {
+                        onDismiss()
+                    }
+                }
+                .buttonStyle(LumenSecondaryButtonStyle())
+                .accessibilityIdentifier("onboarding-skip")
                 Spacer()
                 if step > 0 {
-                    Button(t("上一步", "Back")) { step -= 1 }
-                        .buttonStyle(LumenSecondaryButtonStyle())
+                    Button(t("上一步", "Back")) {
+                        if step == 3 && !tourState.isFirstCard {
+                            tourState.previous()
+                        } else {
+                            step -= 1
+                        }
+                    }
+                    .buttonStyle(LumenSecondaryButtonStyle())
                 }
-                if step < 2 {
+                if step < 3 {
                     Button(t("下一步", "Continue")) {
                         if step == 1 { accessibilityTrusted = AXIsProcessTrusted() }
+                        if step == 2 { tourState = QuickTourState() }
                         step += 1
                     }
                     .buttonStyle(LumenPrimaryButtonStyle())
                     .accessibilityIdentifier("onboarding-next")
-                } else {
-                    Button(t("开始使用 Lumen", "Start Using Lumen")) {
-                        var folders: [String] = []
-                        if includeDocuments { folders.append(documentsPath) }
-                        if includeDesktop { folders.append(desktopPath) }
-                        for path in extraFolders where !folders.contains(path) {
-                            folders.append(path)
-                        }
-                        onFinish(folders, aiChoice == "later" ? nil : aiChoice)
+                } else if !tourState.isLastCard {
+                    Button(t("下一张", "Next Card")) {
+                        tourState.next()
                     }
                     .buttonStyle(LumenPrimaryButtonStyle())
-                    .accessibilityIdentifier("onboarding-finish")
+                    .accessibilityIdentifier("onboarding-tour-next")
+                } else {
+                    Button(t("开始使用 Lumen", "Start Using Lumen"), action: finishOnboarding)
+                        .buttonStyle(LumenPrimaryButtonStyle())
+                        .accessibilityIdentifier("onboarding-finish")
                 }
             }
             .padding(.horizontal, 24)
             .padding(.vertical, 14)
         }
         .background(LumenTheme.canvasBackground)
-        .frame(width: 580, height: 470)
+        .frame(width: OnboardingWindowController.onboardingWindowSize.width,
+               height: OnboardingWindowController.onboardingWindowSize.height)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("onboarding-window")
     }
 
+    private func finishOnboarding() {
+        var folders: [String] = []
+        if includeDocuments { folders.append(documentsPath) }
+        if includeDesktop { folders.append(desktopPath) }
+        for path in extraFolders where !folders.contains(path) {
+            folders.append(path)
+        }
+        onFinish(folders, aiChoice == "later" ? nil : aiChoice)
+    }
+
     private var stepIndicator: some View {
         HStack(spacing: 6) {
-            ForEach(0..<3, id: \.self) { idx in
+            ForEach(0..<Self.totalSteps, id: \.self) { idx in
                 Capsule()
                     .fill(idx == step ? LumenTheme.amber : LumenTheme.wellBorder(contrast: contrast))
                     .frame(width: idx == step ? 18 : 6, height: 6)
             }
         }
-        .accessibilityLabel(t("第 \(step + 1) 步，共 3 步", "Step \(step + 1) of 3"))
+        .accessibilityLabel(t("第 \(step + 1) 步，共 \(Self.totalSteps) 步", "Step \(step + 1) of \(Self.totalSteps)"))
     }
 
     private var hotkeyStep: some View {

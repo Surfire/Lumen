@@ -115,6 +115,7 @@ const AUTO_UPDATE_DELAY_MS: u32 = 5_000;
 const PREWARM_TIMER_ID: usize = 0x4C5A;
 const FOCUS_RETRY_TIMER_ID: usize = 0x4C5B;
 const FOCUS_RETRY_DELAY_MS: u32 = 30;
+const CLIPBOARD_EXPIRY_TIMER_ID: usize = 0x4C5C;
 const WM_APP_TRAY: u32 = WM_APP + 1;
 const WM_APP_WEB_MESSAGE: u32 = WM_APP + 2;
 const WM_APP_ENGINE_EVENT: u32 = WM_APP + 3;
@@ -432,6 +433,14 @@ pub(super) enum AuxHostEvent {
         gemma_home: GemmaHomeStatus,
         gemma_counts: (u64, u64),
         external_volumes: Vec<ExternalVolumeView>,
+    },
+    ClipboardOcrFinished {
+        clip_id: String,
+        result: std::result::Result<String, String>,
+    },
+    BrowserTabCopyResolved {
+        text: String,
+        toast: String,
     },
     ActionError(String),
 }
@@ -1083,6 +1092,12 @@ pub(super) struct ShellRuntime {
     pub(super) returning_to_history: Cell<bool>,
     pub(super) hotkey: RefCell<Option<HotKeyRegistration>>,
     pub(super) clipboard_hotkey: RefCell<Option<HotKeyRegistration>>,
+    pub(super) tiling_hotkeys: RefCell<
+        std::collections::HashMap<
+            lumen_domain::window_layout::TilingHotkeyAction,
+            HotKeyRegistration,
+        >,
+    >,
     pub(super) hotkey_recorder: RefCell<Option<WinTapRecorderGuard>>,
     pub(super) window_controller: RefCell<WindowController>,
     pub(super) inbound_rx: Receiver<UiToHost>,
@@ -1118,6 +1133,9 @@ pub(super) struct ShellRuntime {
     pub(super) feedback_hud: RefCell<crate::feedback_hud::FeedbackHud>,
     pub(super) last_active_hotkey: Cell<Option<HotKeyConfig>>,
     pub(super) last_active_clipboard_hotkey: Cell<Option<HotKeyConfig>>,
+    pub(super) last_active_tiling_hotkeys: RefCell<
+        std::collections::HashMap<lumen_domain::window_layout::TilingHotkeyAction, HotKeyConfig>,
+    >,
     pub(super) user_data_dir: PathBuf,
     pub(super) dragging_panel: Cell<bool>,
     pub(super) dragging_file: Cell<bool>,
@@ -1440,10 +1458,11 @@ impl ShellRuntime {
             return;
         };
         if active {
-            // Pause BOTH global hotkeys while recording so tapping either current shortcut does
-            // not toggle the launcher mid-recording, and arm low-level capture for standalone Win taps.
+            // Pause ALL global hotkeys while recording so tapping any current shortcut does
+            // not fire mid-recording, and arm low-level capture for standalone Win taps.
             *self.hotkey.borrow_mut() = None;
             *self.clipboard_hotkey.borrow_mut() = None;
+            self.tiling_hotkeys.borrow_mut().clear();
             *self.hotkey_recorder.borrow_mut() = None;
             if let Ok(guard) = WinTapRecorderGuard::install(hwnd, WM_APP_WIN_TAP_RECORDED) {
                 *self.hotkey_recorder.borrow_mut() = Some(guard);
@@ -1456,26 +1475,28 @@ impl ShellRuntime {
 
     fn set_panel_keybinding_recording(self: &Rc<Self>, active: bool) {
         if active {
-            // Pause BOTH global hotkeys while recording an in-panel shortcut (no Win-tap hook needed).
+            // Pause ALL global hotkeys while recording an in-panel shortcut (no Win-tap hook needed).
             *self.hotkey.borrow_mut() = None;
             *self.clipboard_hotkey.borrow_mut() = None;
+            self.tiling_hotkeys.borrow_mut().clear();
             return;
         }
         self.ensure_global_hotkeys_registered();
     }
 
-    /// Restores any paused global hotkeys (main launcher and/or standalone clipboard) once
-    /// shortcut recording is inactive and the shell is not shutting down.
+    /// Restores any paused global hotkeys (main launcher, standalone clipboard, and configured
+    /// optional tiling hotkeys) once shortcut recording is inactive and the shell is not shutting down.
     fn ensure_global_hotkeys_registered(self: &Rc<Self>) {
         if self.shutting_down.get() {
             return;
         }
-        let (recording, main_cfg, clip_cfg) = {
+        let (recording, main_cfg, clip_cfg, tiling_cfgs) = {
             let core = self.core.borrow();
             (
                 core.hotkey_recording || core.panel_keybinding_recording,
                 core.hotkey_config(),
                 core.clipboard_hotkey_config(),
+                core.tiling_hotkeys_config().configured_entries(),
             )
         };
         if recording {
@@ -1489,6 +1510,12 @@ impl ShellRuntime {
             let needs_clip = self.clipboard_hotkey.borrow().is_none();
             if needs_clip {
                 self.register_clipboard_hotkey(Some(clip));
+            }
+        }
+        for (action, cfg) in tiling_cfgs {
+            let needs_tiling = !self.tiling_hotkeys.borrow().contains_key(&action);
+            if needs_tiling {
+                self.register_tiling_hotkey(action, Some(cfg));
             }
         }
     }
@@ -1669,11 +1696,195 @@ impl ShellRuntime {
         self.push_settings_snapshot();
     }
 
+    fn register_tiling_hotkey(
+        self: &Rc<Self>,
+        action: lumen_domain::window_layout::TilingHotkeyAction,
+        config: Option<HotKeyConfig>,
+    ) {
+        let Some(hwnd) = self.main_hwnd() else {
+            return;
+        };
+        let prev_cfg = self
+            .last_active_tiling_hotkeys
+            .borrow()
+            .get(&action)
+            .copied();
+        *self.hotkey_recorder.borrow_mut() = None;
+        self.tiling_hotkeys.borrow_mut().remove(&action);
+        let Some(config) = config else {
+            self.last_active_tiling_hotkeys.borrow_mut().remove(&action);
+            self.core
+                .borrow_mut()
+                .set_tiling_hotkey_status(action, None);
+            self.ensure_global_hotkeys_registered();
+            self.push_settings_snapshot();
+            return;
+        };
+
+        let hk_id = tiling_hotkey_id(action);
+        let reg = HotKeyRegistration::register(Some(hwnd), hk_id, config);
+        let mut status = reg.status().clone();
+        if !status.active {
+            if self.core.borrow().is_zh()
+                && let Some(raw) = status.conflict.as_deref()
+            {
+                let zh_msg = if raw.contains("already registered") {
+                    format!(
+                        "{} 已被系统或其他程序占用，请更换窗口平铺快捷键",
+                        status.shortcut
+                    )
+                } else {
+                    format!("注册窗口平铺快捷键 {} 失败：{raw}", status.shortcut)
+                };
+                status.conflict = Some(zh_msg);
+            }
+
+            if let Some(prev) = prev_cfg
+                && prev != config
+            {
+                drop(reg);
+                let prev_reg = HotKeyRegistration::register(Some(hwnd), hk_id, prev);
+                if prev_reg.status().active {
+                    let prev_status = prev_reg.status().clone();
+                    self.tiling_hotkeys.borrow_mut().insert(action, prev_reg);
+                    self.last_active_tiling_hotkeys
+                        .borrow_mut()
+                        .insert(action, prev);
+                    let conflict = status.conflict.unwrap_or_else(|| {
+                        if self.core.borrow().is_zh() {
+                            format!("注册窗口平铺快捷键 {} 失败", config.format_shortcut())
+                        } else {
+                            format!(
+                                "Failed to register tiling hotkey {}",
+                                config.format_shortcut()
+                            )
+                        }
+                    });
+                    let toast = if self.core.borrow().is_zh() {
+                        format!("{conflict}，已恢复为 {}", prev.format_shortcut())
+                    } else {
+                        format!("{conflict} — reverted to {}", prev.format_shortcut())
+                    };
+                    self.core
+                        .borrow_mut()
+                        .set_settings_window_visible(self.settings_window.is_visible());
+                    let effects = self.core.borrow_mut().handle_tiling_hotkey_rebind_failed(
+                        action,
+                        Some(prev),
+                        Some(prev_status),
+                        toast,
+                    );
+                    self.execute_effects_without_rebind(effects);
+                    self.ensure_global_hotkeys_registered();
+                    return;
+                }
+                self.tiling_hotkeys.borrow_mut().insert(action, prev_reg);
+            } else {
+                self.tiling_hotkeys.borrow_mut().insert(action, reg);
+            }
+        } else {
+            self.tiling_hotkeys.borrow_mut().insert(action, reg);
+            self.last_active_tiling_hotkeys
+                .borrow_mut()
+                .insert(action, config);
+        }
+
+        self.core
+            .borrow_mut()
+            .set_tiling_hotkey_status(action, Some(status.clone()));
+        if let Some(conflict) = status.conflict {
+            self.send_toast(conflict, true);
+        }
+        self.ensure_global_hotkeys_registered();
+        self.push_settings_snapshot();
+    }
+
+    fn execute_tiling_hotkey(&self, action: lumen_domain::window_layout::TilingHotkeyAction) {
+        let is_zh = self.core.borrow().is_zh();
+        let main_visible = self
+            .main_hwnd()
+            .is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() });
+        let target_hwnd = if main_visible {
+            let saved = self.core.borrow().last_foreground_hwnd;
+            self.hide_panel();
+            saved
+        } else {
+            self.resolve_target_foreground_hwnd()
+        };
+        let cmd = match action {
+            lumen_domain::window_layout::TilingHotkeyAction::LeftHalf => WindowCommand::LeftHalf,
+            lumen_domain::window_layout::TilingHotkeyAction::RightHalf => WindowCommand::RightHalf,
+            lumen_domain::window_layout::TilingHotkeyAction::Maximize => WindowCommand::Maximize,
+            lumen_domain::window_layout::TilingHotkeyAction::Center => WindowCommand::Center,
+            lumen_domain::window_layout::TilingHotkeyAction::Swap => WindowCommand::Swap,
+            lumen_domain::window_layout::TilingHotkeyAction::Rotate => WindowCommand::Rotate,
+        };
+        let target_opt = (target_hwnd != 0).then_some(target_hwnd);
+        let launcher_opt = self.main_hwnd().map(|h| h.0 as isize);
+        match self.window_controller.borrow_mut().execute_localized(
+            &cmd,
+            target_opt,
+            launcher_opt,
+            is_zh,
+        ) {
+            Ok(report) => {
+                if let Some(msg) = report.message {
+                    self.send_toast(msg, false);
+                }
+            }
+            Err(err) => {
+                self.send_toast(err.to_string(), true);
+            }
+        }
+    }
+
+    fn arm_clipboard_expiry_timer(&self, next_expiry_ms: Option<u64>) {
+        let Some(hwnd) = self.main_hwnd() else {
+            return;
+        };
+        unsafe {
+            let _ = KillTimer(Some(hwnd), CLIPBOARD_EXPIRY_TIMER_ID);
+        }
+        let Some(target_ms) = next_expiry_ms else {
+            return;
+        };
+        let now_ms = current_unix_ms();
+        let delay_ms = target_ms.saturating_sub(now_ms).clamp(250, 30_000) as u32;
+        unsafe {
+            let _ = SetTimer(Some(hwnd), CLIPBOARD_EXPIRY_TIMER_ID, delay_ms, None);
+        }
+    }
+
+    fn handle_clipboard_expiry_tick(&self) {
+        let now_ms = current_unix_ms();
+        let (removed, next_ms) = {
+            let mut core = self.core.borrow_mut();
+            let removed = core.sweep_expired_clipboard_items(now_ms);
+            if removed > 0 {
+                core.refresh_results();
+            }
+            (removed, core.next_clipboard_expiry_ms())
+        };
+        self.arm_clipboard_expiry_timer(next_ms);
+        if removed > 0 {
+            if self.is_main_visible() {
+                let msg = self.core.borrow().state_update_message();
+                self.send_to_ui(msg);
+                self.resize_main_only();
+            }
+            if self.settings_window.is_visible() {
+                self.push_settings_snapshot();
+            }
+        }
+    }
+
     fn execute_effects_without_rebind(self: &Rc<Self>, effects: Vec<HostEffect>) {
         for effect in effects {
             if !matches!(
                 effect,
-                HostEffect::RebindHotKey(_) | HostEffect::RebindClipboardHotKey(_)
+                HostEffect::RebindHotKey(_)
+                    | HostEffect::RebindClipboardHotKey(_)
+                    | HostEffect::RebindTilingHotKey { .. }
             ) {
                 self.execute_effects(vec![effect]);
             }
@@ -2135,7 +2346,11 @@ impl ShellRuntime {
     }
 
     fn start_file_drag(self: &Rc<Self>, path: &Path) {
-        let clean_path = match crate::drag_drop::validate_draggable_local_file(path) {
+        self.start_files_drag(&[path.to_path_buf()]);
+    }
+
+    fn start_files_drag(self: &Rc<Self>, paths: &[PathBuf]) {
+        let clean_paths = match crate::drag_drop::validate_draggable_local_files(paths) {
             Ok(p) => p,
             Err(err) => {
                 self.send_toast(err.to_string(), true);
@@ -2144,7 +2359,7 @@ impl ShellRuntime {
         };
         let drag_result = {
             let _drag_guard = CellFlagGuard::enter(&self.dragging_file);
-            crate::drag_drop::start_native_file_drag(&clean_path)
+            crate::drag_drop::start_native_files_drag(&clean_paths)
         };
         match drag_result {
             Ok(true) => self.hide_panel(),
@@ -2757,7 +2972,9 @@ impl ShellRuntime {
                 core.record_system_clipboard_change_with_outcome(seq, capture.sensitive, None, None)
             }
         };
+        let next_expiry = core.next_clipboard_expiry_ms();
         drop(core);
+        self.arm_clipboard_expiry_timer(next_expiry);
         if clipboard_enabled
             && !capture.sensitive
             && !capture.skipped_for_remote_bridge
@@ -3743,6 +3960,14 @@ impl ShellRuntime {
                     }
                     self.push_settings_snapshot();
                 }
+                AuxHostEvent::ClipboardOcrFinished { clip_id, result } => {
+                    let _ = clip_id;
+                    let effects = self.core.borrow().handle_clipboard_ocr_completed(result);
+                    self.execute_effects(effects);
+                }
+                AuxHostEvent::BrowserTabCopyResolved { text, toast } => {
+                    self.copy_text_with_toast(&text, Some(toast));
+                }
                 AuxHostEvent::ActionError(err) => {
                     self.send_toast(err, true);
                 }
@@ -3768,6 +3993,7 @@ impl ShellRuntime {
                     self.send_to_ui(HostToUi::SelectionUpdate { selected_index });
                 }
                 HostEffect::ResizePanel => self.resize_main_only(),
+                HostEffect::ShowPanel => self.show_panel(),
                 HostEffect::HidePanel => self.hide_panel(),
                 HostEffect::ShowFloatingPreview(state) => {
                     self.show_floating_preview(state);
@@ -3775,6 +4001,12 @@ impl ShellRuntime {
                 HostEffect::HideFloatingPreview => self.hide_floating_preview(!hiding_panel),
                 HostEffect::RebindHotKey(cfg) => self.register_hotkey(cfg),
                 HostEffect::RebindClipboardHotKey(cfg) => self.register_clipboard_hotkey(cfg),
+                HostEffect::RebindTilingHotKey { action, config } => {
+                    self.register_tiling_hotkey(action, config);
+                }
+                HostEffect::ArmClipboardExpiryTimer(next_ms) => {
+                    self.arm_clipboard_expiry_timer(next_ms);
+                }
                 HostEffect::SetHotKeyRecording(active) => self.set_hotkey_recording(active),
                 HostEffect::SetPanelKeybindingRecording(active) => {
                     self.set_panel_keybinding_recording(active);
@@ -4438,6 +4670,16 @@ impl ShellRuntime {
                 HostEffect::StartPanelDrag => self.start_panel_drag(),
                 HostEffect::ResetPanelPosition => self.reset_panel_position(),
                 HostEffect::StartFileDrag { path } => self.start_file_drag(&path),
+                HostEffect::StartFilesDrag { paths } => self.start_files_drag(&paths),
+                HostEffect::RunClipboardOcr {
+                    clip_id,
+                    image_path,
+                } => {
+                    self.spawn_clipboard_ocr(clip_id, image_path);
+                }
+                HostEffect::ExecuteBrowserTabAction { action, target } => {
+                    self.spawn_browser_tab_action(action, target);
+                }
             }
         }
     }
@@ -4708,6 +4950,7 @@ pub fn run_desktop_shell(start_hidden: bool) -> Result<()> {
         returning_to_history: Cell::new(false),
         hotkey: RefCell::new(None),
         clipboard_hotkey: RefCell::new(None),
+        tiling_hotkeys: RefCell::new(std::collections::HashMap::new()),
         hotkey_recorder: RefCell::new(None),
         window_controller: RefCell::new(WindowController::new()),
         inbound_rx,
@@ -4743,6 +4986,7 @@ pub fn run_desktop_shell(start_hidden: bool) -> Result<()> {
         feedback_hud: RefCell::new(crate::feedback_hud::FeedbackHud::new()),
         last_active_hotkey: Cell::new(None),
         last_active_clipboard_hotkey: Cell::new(None),
+        last_active_tiling_hotkeys: RefCell::new(std::collections::HashMap::new()),
         user_data_dir: _user_data_dir_init.clone(),
         dragging_panel: Cell::new(false),
         dragging_file: Cell::new(false),
@@ -4818,6 +5062,16 @@ pub fn run_desktop_shell(start_hidden: bool) -> Result<()> {
     if let Some(clip_hotkey_cfg) = clip_hotkey_cfg {
         runtime.register_clipboard_hotkey(Some(clip_hotkey_cfg));
     }
+    let startup_tiling_hotkeys = runtime
+        .core
+        .borrow()
+        .tiling_hotkeys_config()
+        .configured_entries();
+    for (action, cfg) in startup_tiling_hotkeys {
+        runtime.register_tiling_hotkey(action, Some(cfg));
+    }
+    let initial_clip_expiry = runtime.core.borrow().next_clipboard_expiry_ms();
+    runtime.arm_clipboard_expiry_timer(initial_clip_expiry);
     if runtime.core.borrow().settings().explorer_quicklook_enabled {
         runtime.sync_quicklook_hook(true);
     }
@@ -5009,6 +5263,8 @@ fn handle_main_message(
                 runtime.toggle_panel_with_t0(t0);
             } else if wparam.0 == CLIPBOARD_HOTKEY_ID as usize {
                 runtime.toggle_clipboard_panel_with_t0(t0);
+            } else if let Some(tiling_action) = tiling_action_from_hotkey_id(wparam.0 as i32) {
+                runtime.execute_tiling_hotkey(tiling_action);
             }
             LRESULT(0)
         }
@@ -5517,6 +5773,13 @@ fn handle_main_message(
                     let _ = KillTimer(Some(hwnd), CLIPBOARD_DEBOUNCE_TIMER_ID);
                 }
                 runtime.handle_clipboard_update();
+                return LRESULT(0);
+            }
+            if wparam.0 == CLIPBOARD_EXPIRY_TIMER_ID {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), CLIPBOARD_EXPIRY_TIMER_ID);
+                }
+                runtime.handle_clipboard_expiry_tick();
                 return LRESULT(0);
             }
             if wparam.0 == AUTO_UPDATE_TIMER_ID {

@@ -76,6 +76,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     private(set) lazy var clipboardHotKey = GlobalHotKey(signature: GlobalHotKey.clipboardSignature) { [weak self] in
         self?.toggleClipboardSearch()
     }
+    private(set) lazy var tilingHotKeys = TilingHotKeyManager(
+        defaults: defaults,
+        enableCarbonRegistration: !isSmokeRun
+    ) { [weak self] action in
+        self?.triggerGlobalTilingHotKey(action)
+    }
     private var browsingHistory = false
     private var pasteActivation: AnyCancellable?
     private var pasteActivationTimeout: DispatchWorkItem?
@@ -352,6 +358,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             return field.bounds.contains(field.convert(point, from: nil))
         }
         panel.onResetPosition = { [weak self] in self?.resetSearchPanelPosition() }
+        panel.onTab = { [weak self] in
+            guard let self else { return false }
+            self.handleTabCompletion(in: self.searchField.currentEditor() as? NSTextView)
+            return true
+        }
         panel.onSpace = { [weak self] in
             guard let self else { return false }
             let state = self.panelState
@@ -465,10 +476,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 self?.model.toggleFileSelection(path)
                 self?.updatePresentation()
             },
+            selectFileRowWithModifiers: { [weak self] hit, flags in
+                self?.selectFileRow(hit, modifiers: flags)
+            },
+            onBrowserTabAction: { [weak self] action, tab in
+                self?.performBrowserTabAction(action, on: tab)
+            },
             askAIWithSelectedFiles: { [weak self] in _ = self?.askAIWithSelectedFiles() },
             clearSelectedFiles: { [weak self] in
                 self?.model.clearFileSelection()
                 self?.updatePresentation()
+            },
+            onExtractClipboardOCR: { [weak self] item in
+                guard let self else { return .failed }
+                return await self.extractAndCopyClipboardImageOCR(item)
+            },
+            onDragDropSucceeded: { [weak self] in
+                self?.dismissSearch()
             }
         ))
         results.translatesAutoresizingMaskIntoConstraints = false
@@ -621,6 +645,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         statusItem?.button?.imagePosition = .imageLeading
         loadShortcut()
         loadClipboardShortcut()
+        tilingHotKeys.loadSavedBindings(
+            model: model,
+            mainHotKey: configuredKey,
+            clipboardHotKey: configuredClipboardKey
+        )
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -685,6 +714,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 self?.scheduleSearchPresentationUpdate()
             }
         }.store(in: &cancellables)
+        commands.$browserTabSelection.removeDuplicates().dropFirst().sink { [weak self] _ in
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if self.contextActions.isOpen, self.panelState.mode == .browserTabs { self.contextActions.close() }
+                self.scheduleSearchPresentationUpdate()
+            }
+        }.store(in: &cancellables)
+        model.browserTabService.$cachedTabs
+            .combineLatest(
+                model.browserTabService.$permissionDenied,
+                model.browserTabService.$isRefreshing,
+                model.browserTabService.$browsersRequiringConsent
+            )
+            .dropFirst()
+            .sink { [weak self] _, _, _, _ in
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.commands.isBrowserTabCommand else { return }
+                    self.commands.updateBrowserTabs(from: self.model.browserTabService)
+                    self.updateSearchPresentation()
+                }
+            }.store(in: &cancellables)
+        model.browserTabService.$authorizingBrowsers
+            .map { !$0.isEmpty }
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] authorizing in
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, !authorizing, self.searchPresented else { return }
+                    self.panel.makeKeyAndOrderFront(nil)
+                    self.focusSearch()
+                }
+            }.store(in: &cancellables)
         clipboard.$items.dropFirst().sink { [weak self] _ in
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.commands.isClipboardCommand else { return }
@@ -997,6 +1058,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 )
             }
         }
+        tilingHotKeys.revalidateAll(
+            model: model,
+            mainHotKey: configuredKey,
+            clipboardHotKey: configuredClipboardKey
+        )
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -1033,6 +1099,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         externalVolumes.stop()
         globalHotKey.close()
         clipboardHotKey.close()
+        tilingHotKeys.closeAll()
         model.close()
     }
 
@@ -1087,6 +1154,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             CATransaction.flush()
         }
         if firstShow && !browsingHistory {
+            if clipboard.enabled {
+                clipboard.sweepExpiredItems()
+            }
             DispatchQueue.main.async { [weak self] in
                 guard let self,
                       self.searchPresented,
@@ -1302,10 +1372,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
 
     private func dismissSearchIfFocusLeft() {
         guard searchPresented else { return }
+        if model.browserTabService.isAuthorizing { return }
         let generation = searchPresentationGeneration
         // AppKit can report resignation or closure before the next key window is set.
         DispatchQueue.main.async { [weak self] in
             guard let self, self.searchPresented, self.searchPresentationGeneration == generation,
+                  !self.model.browserTabService.isAuthorizing,
                   !self.panel.isKeyWindow, self.localPreview?.isKeyWindow != true else { return }
             self.dismissSearch()
         }
@@ -1461,6 +1533,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 commands.updateWindowActions(isPortrait: geometryController.activeDisplayIsPortrait, resetSelection: true)
             } else if case .window = previousCommand {
                 commands.updateWindowActions(isPortrait: geometryController.activeDisplayIsPortrait, resetSelection: true)
+            }
+            if case .browserTabs = next {
+                model.browserTabService.refreshExplicitIfNeeded { [weak self] in
+                    guard let self, self.commands.isBrowserTabCommand else { return }
+                    self.commands.updateBrowserTabs(from: self.model.browserTabService)
+                    self.updateSearchPresentation()
+                }
+                commands.updateBrowserTabs(from: model.browserTabService, resetSelection: true)
             }
         }
         translation.setCommand(translationCommand)
@@ -1692,21 +1772,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }
     }
 
-    private func handleTabCompletion(in textView: NSTextView) {
+    private func handleTabCompletion(in textView: NSTextView?) {
         let state = panelState
         if state.mode == .commandCard, commands.resolution == .discovery,
            let item = commands.selectedEntry, item.keyword != "?" {
-            textView.insertText(item.fillText,
-                                replacementRange: NSRange(location: 0, length: textView.string.utf16.count))
+            applyFilterHintCompletion(item.fillText)
             return
         }
         if case .contextMenu = state.overlay { return }
-        let raw = textView.string
+        let raw = textView?.string ?? searchText
         if case .translation(let command) = state.mode {
             if !raw.isEmpty, command.text.isEmpty,
                !raw.contains(where: { $0.isWhitespace || $0 == "/" || $0 == "\\" }) {
                 let completed = raw.allSatisfy(\.isASCII) ? raw.lowercased() + " " : raw + " "
-                textView.insertText(completed, replacementRange: NSRange(location: 0, length: raw.utf16.count))
+                applyFilterHintCompletion(completed)
             }
             return
         }
@@ -1725,6 +1804,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 return nil
             }
         }()
+        if state.mode == .search,
+           state.overlay == .none,
+           let hints = QueryFilterHints.suggestions(for: raw),
+           let first = hints.first {
+            let trailing = raw.split(whereSeparator: \.isWhitespace).last.map(String.init)?.lowercased() ?? ""
+            let isExplicit = trailing.contains(":") || trailing.contains("：") || raw.contains(where: \.isWhitespace) || trailing.count >= 2 || selectedFolder == nil
+            let isExactCommand = !raw.contains(where: \.isWhitespace) && catalog.entries.contains(where: { $0.keyword != "?" && $0.keyword == trailing })
+            if isExplicit && !isExactCommand {
+                applyFilterHintCompletion(first.replacement)
+                return
+            }
+        }
         if model.activeScopedDirectory != nil {
             if let folder = selectedFolder {
                 enterDirectoryScope(folder, in: textView)
@@ -1735,28 +1826,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             enterDirectoryScope(folder, in: textView)
             return
         }
-        if state.mode == .search,
-           !panel.browsing,
-           let hints = QueryFilterHints.suggestions(for: raw),
-           let first = hints.first {
-            let trailing = raw.split(whereSeparator: \.isWhitespace).last.map(String.init)?.lowercased() ?? ""
-            let isExplicit = trailing.contains(":") || raw.contains(where: \.isWhitespace) || trailing.count >= 2 || selectedFolder == nil
-            let isExactCommand = !raw.contains(where: \.isWhitespace) && catalog.entries.contains(where: { $0.keyword != "?" && $0.keyword == trailing })
-            if isExplicit && !isExactCommand {
-                textView.insertText(first.replacement,
-                                    replacementRange: NSRange(location: 0, length: raw.utf16.count))
-                return
-            }
-        }
         if !raw.isEmpty, !raw.contains(where: { $0.isWhitespace || $0 == "/" || $0 == "\\" }) {
             let lower = raw.lowercased()
             let keywords = catalog.entries.map(\.keyword).filter { $0 != "?" }
             if let exact = keywords.first(where: { $0 == lower }) {
-                textView.insertText(exact + " ", replacementRange: NSRange(location: 0, length: raw.utf16.count))
+                applyFilterHintCompletion(exact + " ")
                 return
             }
             if state.mode == .clipboard && lower == "clip" {
-                textView.insertText("clip ", replacementRange: NSRange(location: 0, length: raw.utf16.count))
+                applyFilterHintCompletion("clip ")
                 return
             }
             if state.mode == .search,
@@ -1767,7 +1845,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             }
             if lower.count >= 2 || selectedFolder == nil,
                let prefix = keywords.first(where: { $0.hasPrefix(lower) }) {
-                textView.insertText(prefix + " ", replacementRange: NSRange(location: 0, length: raw.utf16.count))
+                applyFilterHintCompletion(prefix + " ")
                 return
             }
         }
@@ -1783,10 +1861,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             if doubleClick { open(result) }
             return
         }
+        if panelState.mode == .browserTabs, case .browserTab(let tab) = result {
+            commands.chooseBrowserTab(tab.id)
+            updateSearchPresentation()
+            if doubleClick { open(result) }
+            return
+        }
+        if case .file(let hit) = result {
+            model.setFileSelectionAnchor(hit.path)
+        }
         panel.browsing = true
         model.selectRowByUser(result.id)
         updateSearchPresentation()
         if doubleClick { open(result) }
+    }
+
+    func selectFileRow(_ hit: SearchHit, modifiers: NSEvent.ModifierFlags) {
+        guard panelState.mode == .search else { return }
+        panel.browsing = true
+        if modifiers.contains(.command) {
+            model.toggleFileSelection(hit.path, updateAnchor: true)
+        } else if modifiers.contains(.shift) {
+            model.selectFileRange(to: hit.path)
+        } else {
+            model.setFileSelectionAnchor(hit.path)
+        }
+        model.selectRowByUser(LauncherResult.file(hit).id)
+        updateSearchPresentation()
+    }
+
+    private func performBrowserTabAction(_ action: BrowserTabQuickAction, on tab: BrowserTabItem) {
+        switch action {
+        case .activate:
+            activateBrowserTab(tab)
+        case .copyURL:
+            guard !tab.url.isEmpty else { return }
+            copyTextAndDismiss(tab.url)
+        case .copyMarkdown:
+            guard !tab.url.isEmpty else { return }
+            let md = BrowserTabService.formatMarkdownLink(title: tab.title, url: tab.url)
+            copyTextAndDismiss(md)
+        case .close:
+            closeBrowserTab(tab)
+        }
     }
 
     private static let listPageStep = 8
@@ -1808,7 +1925,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             guard commands.resolution == .discovery, !commands.entries.isEmpty else { return false }
             commands.move(delta)
             return true
-        case (.clipboard, .contextMenu), (.search, .contextMenu):
+        case (.clipboard, .contextMenu), (.browserTabs, .contextMenu), (.search, .contextMenu):
             guard !contextActions.items.isEmpty else { return false }
             contextActions.move(delta)
             return true
@@ -1820,6 +1937,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         case (.window, _):
             guard !commands.windowRows.isEmpty else { return false }
             commands.moveWindowSelection(delta)
+            return true
+        case (.browserTabs, _):
+            guard !commands.browserTabRows.isEmpty else { return false }
+            commands.moveBrowserTabSelection(delta)
             return true
         case (.search, _):
             guard !model.visibleResults.isEmpty else { return false }
@@ -1904,7 +2025,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 commands.exitClipboardMultiSelect()
                 return
             }
-        case .imageSetup, .window, .search:
+        case .imageSetup, .window, .browserTabs, .search:
             break
         }
         if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -2112,8 +2233,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                                symbol: "text.badge.plus") { [weak self] in
                 self?.openSnippetsSettings(prefill: text)
             })
+        } else if clip.isImage {
+            items.append(.init(
+                id: "ocr-clip",
+                title: model.tr("clipboard.action.ocr"),
+                symbol: "text.viewfinder"
+            ) { [weak self] in
+                guard let self else { return }
+                Task { @MainActor [weak self] in
+                    _ = await self?.extractAndCopyClipboardImageOCR(clip)
+                }
+            })
         }
         showContextActions(items)
+    }
+
+    @discardableResult
+    private func extractAndCopyClipboardImageOCR(_ clip: ClipboardItem) async -> ClipboardImageOCR.Outcome {
+        guard clip.isImage else { return .failed }
+        let outcome = await clipboard.extractTextFromImage(id: clip.id)
+        switch outcome {
+        case .text(let extracted):
+            if ClipboardManager.writeInternalString(extracted, to: targetPasteboard) {
+                _ = clipboardFeedback.trigger(
+                    .copied,
+                    key: "ocr:\(clip.id):\(ClipboardManager.feedbackKey(forText: extracted))",
+                    soundEnabled: clipboard.feedbackSoundEnabled,
+                    hudEnabled: clipboard.feedbackHUDEnabled,
+                    chinese: model.zh,
+                    customStatusText: model.tr("clipboard.ocr.success")
+                )
+            }
+        case .empty:
+            _ = clipboardFeedback.trigger(
+                .copied,
+                key: "ocr-empty:\(clip.id)",
+                soundEnabled: false,
+                hudEnabled: clipboard.feedbackHUDEnabled,
+                chinese: model.zh,
+                customStatusText: model.tr("clipboard.ocr.empty"),
+                customSymbolName: "text.viewfinder"
+            )
+        case .failed:
+            _ = clipboardFeedback.trigger(
+                .copied,
+                key: "ocr-failed:\(clip.id)",
+                soundEnabled: false,
+                hudEnabled: clipboard.feedbackHUDEnabled,
+                chinese: model.zh,
+                customStatusText: model.tr("clipboard.ocr.failed"),
+                customSymbolName: "exclamationmark.triangle.fill"
+            )
+        }
+        return outcome
     }
 
     private func showContextActions(_ items: [ContextActions.Item], onBack: (() -> Void)? = nil) {
@@ -2145,10 +2317,75 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         switch state.mode {
         case .clipboard:
             showClipboardActions()
+        case .browserTabs:
+            showBrowserTabContextActions()
         case .search:
             showSearchContextActions()
         case .scriptOutput, .translation, .imageSetup, .window, .commandCard, .definition:
             break
+        }
+    }
+
+    private func showBrowserTabContextActions() {
+        guard let tab = commands.selectedBrowserTab else { return }
+        let items = browserTabContextItems(for: tab, requireSelectedInSearch: false)
+        guard !items.isEmpty else { return }
+        showContextActions(items)
+    }
+
+    private func browserTabContextItems(for tab: BrowserTabItem, requireSelectedInSearch: Bool) -> [ContextActions.Item] {
+        let rowID = LauncherResult.browserTab(tab).id
+        func tabItem(_ id: String, _ titleKey: String, _ symbol: String, _ callback: @escaping () -> Void) -> ContextActions.Item {
+            .init(id: id, title: model.tr(titleKey), symbol: symbol) { [weak self] in
+                guard let self else { return }
+                if requireSelectedInSearch, self.panelState.mode == .search, self.model.selectedResult?.id != rowID {
+                    return
+                }
+                callback()
+            }
+        }
+        var actions: [ContextActions.Item] = [
+            tabItem("activate-tab", "tab.action.activate", "return") { [weak self] in
+                self?.activateBrowserTab(tab)
+            },
+            tabItem("close-tab", "tab.action.close", "xmark.circle") { [weak self] in
+                self?.closeBrowserTab(tab)
+            },
+        ]
+        if !tab.url.isEmpty {
+            actions.append(tabItem("copy-tab-url", "tab.action.copy_url", "link") { [weak self] in
+                self?.copyTextAndDismiss(tab.url)
+            })
+            actions.append(tabItem("copy-tab-markdown", "tab.action.copy_markdown", "doc.on.doc") { [weak self] in
+                let md = BrowserTabService.formatMarkdownLink(title: tab.title, url: tab.url)
+                self?.copyTextAndDismiss(md)
+            })
+        }
+        return actions
+    }
+
+    private func activateBrowserTab(_ tab: BrowserTabItem) {
+        contextActions.close()
+        dismissSearch()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let ok = await self.model.browserTabService.activateTab(tab)
+            if !ok, let url = URL(string: tab.url),
+               let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme) {
+                _ = NSWorkspace.shared.open(url)
+            }
+        }
+    }
+
+    private func closeBrowserTab(_ tab: BrowserTabItem) {
+        contextActions.close()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await self.model.browserTabService.closeTab(tab)
+            if self.commands.isBrowserTabCommand {
+                self.commands.updateBrowserTabs(from: self.model.browserTabService)
+            }
+            self.updateSearchPresentation()
         }
     }
 
@@ -2209,6 +2446,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             item("copy-bookmark-url", "复制链接", "Copy URL", "link") { [weak self] in
                 self?.copyTextAndDismiss(bm.url)
             }
+        case .browserTab(let tab):
+            return browserTabContextItems(for: tab, requireSelectedInSearch: requireSelected)
         case .contact(let contact):
             item("open-contact", "在通讯录中打开", "Open in Contacts", "return") { [weak self] in self?.open(result) }
             if let phone = contact.primaryPhone, !phone.isEmpty {
@@ -2462,7 +2701,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         guard searchPresented, panelState.mode == .search, panelState.overlay == .none else { return false }
         guard case .file(let hit) = model.selectedResult else { return false }
         panel.browsing = true
-        model.toggleFileSelection(hit.path)
+        if model.selectionAnchorPath == nil {
+            model.setFileSelectionAnchor(hit.path)
+        }
+        model.toggleFileSelection(hit.path, updateAnchor: false)
         model.moveSelection(delta)
         updatePresentation()
         return true
@@ -2495,13 +2737,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             if let text, !text.isEmpty { copyDefinition() }
         case (.definition(_, _, true), _), (.imageSetup, _):
             break
-        case (.clipboard, .contextMenu), (.search, .contextMenu):
+        case (.clipboard, .contextMenu), (.browserTabs, .contextMenu), (.search, .contextMenu):
             contextActions.run()
         case (.clipboard, _), (.commandCard, _):
             if state.mode == .clipboard && commands.isEditingClipboard { return }
             activateCommand()
         case (.window, _):
             if let action = commands.selectedWindowAction { runAction(action) }
+        case (.browserTabs, _):
+            if let tab = commands.selectedBrowserTab { activateBrowserTab(tab) }
         case (.translation, _):
             activateTranslation()
         case (.search, _):
@@ -2510,7 +2754,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
 
     private func open(_ result: LauncherResult) {
-        guard panelState.mode == .search || panelState.mode == .window else { return }
+        guard panelState.mode == .search || panelState.mode == .window || panelState.mode == .browserTabs else { return }
         switch result {
         case .file(let hit):
             if let dialog = model.activeFileDialog {
@@ -2576,6 +2820,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 return
             }
             openExternalURLAndDismiss(url)
+        case .browserTab(let tab):
+            guard searchPresented else { return }
+            activateBrowserTab(tab)
         case .contact(let contact):
             guard searchPresented, model.visibleResults.contains(result) else { return }
             openContactInApp(contact)
@@ -3664,7 +3911,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
 
     private func showSearchSettings() {
         switch panelState.mode {
-        case .clipboard, .window: presentSettings(page: .general)
+        case .browserTabs:
+            settingsSession.pendingAnchorID = "settings-sec-browser-tabs"
+            presentSettings(page: .general)
+        case .clipboard, .window:
+            presentSettings(page: .general)
         case .imageSetup: presentSettings(page: .index)
         case .translation: presentSettings(page: .translation)
         case .commandCard: presentSettings(page: isQuestion ? .translation : nil)
@@ -3701,6 +3952,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 images: imageSearch,
                 clipboard: clipboard,
                 windowManagement: windowManagement,
+                tilingHotKeys: tilingHotKeys,
                 scriptCatalog: scriptCatalog,
                 updates: updates,
                 chooseScriptsFolder: { [weak self] in self?.chooseScriptsFolder() },
@@ -3712,7 +3964,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 disableShortcut: { [weak self] in self?.disableShortcut() },
                 recordClipboardShortcut: { [weak self] in self?.recordClipboardShortcut($0) },
                 clearClipboardShortcut: { [weak self] in self?.clearClipboardShortcut() },
+                recordTilingShortcut: { [weak self] action, event in self?.recordTilingShortcut(action, event: event) },
+                clearTilingShortcut: { [weak self] action in self?.tilingHotKeys.clear(action) },
                 onShortcutRecordingChanged: { [weak self] active in self?.setShortcutRecording(active) },
+                openQuickTour: { [weak self] in self?.presentQuickTour() },
                 chooseDirectories: { [weak self] in self?.chooseSettingsDirectories($0) },
                 chooseDiagnosticFile: { [weak self] in self?.chooseDiagnosticFile() },
                 exportDiagnostics: { [weak self] in self?.exportDiagnosticsReport() }
@@ -3849,6 +4104,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             activeShortcutRecorders = 0
             globalHotKey.resume()
             clipboardHotKey.resume()
+            tilingHotKeys.resumeAll()
             settingsSession.pendingSnippetContent = nil
             translation.endSettingsSession()
             model.clearFileDiagnosis()
@@ -3984,11 +4240,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             activeShortcutRecorders += 1
             globalHotKey.suspend()
             clipboardHotKey.suspend()
+            tilingHotKeys.suspendAll()
         } else {
             activeShortcutRecorders = max(0, activeShortcutRecorders - 1)
             if activeShortcutRecorders == 0 {
                 globalHotKey.resume()
                 clipboardHotKey.resume()
+                tilingHotKeys.resumeAll()
+            }
+        }
+    }
+
+    private func triggerGlobalTilingHotKey(_ action: TilingHotKeyAction) {
+        if searchPresented {
+            dismissSearch()
+        }
+        windowManagement.captureTarget()
+        windowManagement.perform(action.windowCommand) { [weak self] issue in
+            guard let self else { return }
+            if issue == .permissionRequired {
+                self.windowManagement.issue = .permissionRequired
+                self.presentSettings(page: .general)
+            }
+        }
+    }
+
+    func recordTilingShortcut(_ action: TilingHotKeyAction, event: NSEvent) {
+        tilingHotKeys.record(
+            event: event,
+            for: action,
+            model: model,
+            mainHotKey: configuredKey,
+            clipboardHotKey: configuredClipboardKey
+        )
+    }
+
+    func presentQuickTour() {
+        onboardingController.showQuickTour(model: model) { [weak self] prefix in
+            guard let self else { return }
+            DispatchQueue.main.async {
+                self.showSearch()
+                self.setSearchFieldAndRoute(prefix)
+                self.panel.makeKeyAndOrderFront(nil)
+                self.focusSearch()
             }
         }
     }
@@ -4012,6 +4306,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     func recordShortcut(_ event: NSEvent) {
         do {
             let key = try HotKey(event: event)
+            if let tilingConflict = tilingHotKeys.conflictingAction(for: key) {
+                throw HotKeyIssue.panelConflict(tilingConflict.title(model))
+            }
             let conflictAction = model.keybindings.checkGlobalHotKeyConflict(key.label)
             try globalHotKey.set(key,
                                  panelConflictAction: conflictAction,
@@ -4091,6 +4388,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     func recordClipboardShortcut(_ event: NSEvent) {
         do {
             let key = try HotKey(event: event)
+            if let tilingConflict = tilingHotKeys.conflictingAction(for: key) {
+                throw HotKeyIssue.panelConflict(tilingConflict.title(model))
+            }
             let conflictAction = model.keybindings.checkGlobalHotKeyConflict(key.label)
             try clipboardHotKey.set(key,
                                     panelConflictAction: conflictAction,
@@ -4386,9 +4686,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         applicationIcons.update(for: model.launchMatches + pinnedApps)
         refreshInlinePreview()
         let state = panelState
-        let geometryRows = state.mode == .window
-            ? commands.windowRows.map(LauncherResult.action)
-            : model.visibleResults
+        let geometryRows: [LauncherResult]
+        switch state.mode {
+        case .window:
+            geometryRows = commands.windowRows.map(LauncherResult.action)
+        case .browserTabs:
+            geometryRows = commands.browserTabRows.map(LauncherResult.browserTab)
+        default:
+            geometryRows = model.visibleResults
+        }
         let hasFilterHintBar = state.mode == .search
             && state.overlay == .none
             && !(QueryFilterHints.suggestions(for: model.query)?.isEmpty ?? true)
@@ -4590,6 +4896,7 @@ final class SearchPanel: NSPanel {
     var isSearchFieldClick: ((NSPoint) -> Bool)?
     var isHeaderResetClick: ((NSPoint) -> Bool)?
     var onResetPosition: (() -> Void)?
+    var onTab: (() -> Bool)?
     var onClipboardDeleteKey: ((NSEvent) -> Bool)?
     var onSpace: (() -> Bool)?
     var onCancel: (() -> Void)?
@@ -4684,12 +4991,16 @@ final class SearchPanel: NSPanel {
             onResetPosition?()
             return
         }
+        if event.type == .leftMouseDown || event.type == .leftMouseDragged || event.type == .leftMouseUp {
+            if FileDragEventTracker.shared.handleWindowEvent(event, in: self) { return }
+        }
         if handleCommand(event) { return }
         let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
         if event.type == .keyDown, modifiers.isEmpty,
            (firstResponder as? NSTextView)?.hasMarkedText() != true {
             if event.keyCode == kVK_Escape { onCancel?(); return }
             if isTextEditingActive?() != true {
+                if event.keyCode == kVK_Tab, onTab?() == true { return }
                 if event.keyCode == kVK_Space, browsing, event.isARepeat || onSpace?() == true { return }
                 if event.keyCode == kVK_DownArrow, onNavigate?(.step(1)) == true { return }
                 if event.keyCode == kVK_UpArrow, onNavigate?(.step(-1)) == true { return }

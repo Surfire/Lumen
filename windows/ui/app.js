@@ -6,6 +6,7 @@
   const VIRTUAL_ROW_HEIGHT = 44;
   const VIRTUAL_CLIPBOARD_IMG_HEIGHT = 48;
   const VIRTUAL_PREVIEW_ROW_HEIGHT = 60;
+  const VIRTUAL_SECTION_HEADER_HEIGHT = 26;
   const VIRTUAL_OVERSCAN = 6;
 
   const dom = {
@@ -108,8 +109,25 @@
     scriptStderr: document.getElementById("script-stderr"),
     scriptEmptyNote: document.getElementById("script-empty-note"),
     clipboardDetailPane: document.getElementById("clipboard-detail-pane"),
+    quickTourReturnBar: document.getElementById("quick-tour-return-bar"),
+    quickTourReturnLabel: document.getElementById("quick-tour-return-label"),
+    quickTourReturnBtn: document.getElementById("quick-tour-return-btn"),
+    quickTourReturnDismissBtn: document.getElementById("quick-tour-return-dismiss-btn"),
+    browserTabDetailPane: document.getElementById("browser-tab-detail-pane"),
+    browserTabDetailBrowser: document.getElementById("browser-tab-detail-browser"),
+    browserTabDetailActive: document.getElementById("browser-tab-detail-active"),
+    browserTabDetailMeta: document.getElementById("browser-tab-detail-meta"),
+    browserTabDetailTitle: document.getElementById("browser-tab-detail-title"),
+    browserTabDetailUrlCard: document.getElementById("browser-tab-detail-url-card"),
+    browserTabDetailDomain: document.getElementById("browser-tab-detail-domain"),
+    browserTabDetailUrl: document.getElementById("browser-tab-detail-url"),
+    browserTabActivateBtn: document.getElementById("browser-tab-activate-btn"),
+    browserTabCopyUrlBtn: document.getElementById("browser-tab-copy-url-btn"),
+    browserTabCopyMdBtn: document.getElementById("browser-tab-copy-md-btn"),
+    browserTabCloseBtn: document.getElementById("browser-tab-close-btn"),
     clipboardDetailSource: document.getElementById("clipboard-detail-source"),
     clipboardDetailPinned: document.getElementById("clipboard-detail-pinned"),
+    clipboardDetailExpiring: document.getElementById("clipboard-detail-expiring"),
     clipboardDetailAlias: document.getElementById("clipboard-detail-alias"),
     clipboardDetailTime: document.getElementById("clipboard-detail-time"),
     clipboardDetailBody: document.getElementById("clipboard-detail-body"),
@@ -124,6 +142,7 @@
     clipboardDetailFiles: document.getElementById("clipboard-detail-files"),
     clipboardDetailActions: document.getElementById("clipboard-detail-actions"),
     clipboardCopyBtn: document.getElementById("clipboard-copy-btn"),
+    clipboardOcrBtn: document.getElementById("clipboard-ocr-btn"),
     clipboardEditBtn: document.getElementById("clipboard-edit-btn"),
     clipboardSelectModeBtn: document.getElementById("clipboard-select-mode-btn"),
     clipboardPreviewBtn: document.getElementById("clipboard-preview-btn"),
@@ -236,6 +255,8 @@
     resultsGen: 0,
     selectedRowId: null,
     showOnboarding: false,
+    quickTourOnly: false,
+    quickTourReturnStep: null,
     onboardingStep: 0,
     onboardingDocs: true,
     onboardingDesktop: true,
@@ -449,6 +470,43 @@
     return window.LumenI18n ? window.LumenI18n.tKey(key, vars) : key;
   }
 
+  function tKeyWithFallback(key, zhFallback, enFallback) {
+    if (window.LumenI18n && typeof window.LumenI18n.tKey === "function") {
+      const val = window.LumenI18n.tKey(key);
+      if (val && val !== key) return val;
+    }
+    return t(zhFallback, enFallback);
+  }
+
+  function getCommandSectionHeader(row) {
+    return row && row.kind === "command_hint" && !row.has_preview && row.snippet
+      ? String(row.snippet)
+      : "";
+  }
+
+  function canRunClipboardOcrOnItem(item) {
+    if (!item) return false;
+    const kindLower = String(item.kind || "").toLowerCase();
+    const imgUri = sanitizeIconUri(item.image_data_uri);
+    if (kindLower.includes("img") || kindLower.includes("image") || Boolean(imgUri)) {
+      return true;
+    }
+    const paths = Array.isArray(item.paths) ? item.paths.filter(Boolean) : [];
+    if ((kindLower.includes("file") || paths.length > 0) && paths.length === 1) {
+      return /\.(png|jpe?g|bmp|webp|gif|tiff?)$/i.test(String(paths[0]));
+    }
+    return false;
+  }
+
+  function isExpiringClipboardItem(item) {
+    return Boolean(
+      item &&
+      !item.pinned &&
+      typeof item.expires_at_ms === "number" &&
+      item.expires_at_ms > 0
+    );
+  }
+
   function isImeActive(e) {
     return (
       isComposing ||
@@ -489,7 +547,7 @@
   function isSelectableFileRow(row) {
     return Boolean(
       row &&
-      row.kind === "file" &&
+      (row.kind === "file" || row.kind === "image") &&
       row.path &&
       row.availability !== "placeholder"
     );
@@ -745,6 +803,39 @@
       !isScriptArgPromptOpen() &&
       !isInlinePreviewOpen() &&
       Boolean(findSelectedClipboardItem())
+    );
+  }
+
+  function findSelectedBrowserTabRow() {
+    if (!Array.isArray(state.results) || state.results.length === 0) return null;
+    const row = state.results[state.selectedIndex];
+    if (!row || row.kind !== "browser_tab") return null;
+    if (row.id === "tab:empty" || row.id === "tab:loading") return null;
+    return row;
+  }
+
+  function isExplicitBrowserTabQuery() {
+    const trimmed = String(state.query || "").trim().toLowerCase();
+    return (
+      trimmed === "tab" ||
+      trimmed.startsWith("tab ") ||
+      trimmed === "tabs" ||
+      trimmed.startsWith("tabs ") ||
+      trimmed === "标签页" ||
+      trimmed.startsWith("标签页 ")
+    );
+  }
+
+  function isBrowserTabSplitOpen() {
+    return (
+      !isAiStreamOpen() &&
+      !isScriptOutputOpen() &&
+      !isScriptArgPromptOpen() &&
+      !isOnboardingVisible() &&
+      !isInlinePreviewOpen() &&
+      !isClipboardSplitOpen() &&
+      isExplicitBrowserTabQuery() &&
+      Boolean(findSelectedBrowserTabRow())
     );
   }
 
@@ -1121,6 +1212,135 @@
     return Boolean(row && row.kind === "clipboard_item" && isClipboardFilesBadge(row.category_badge));
   }
 
+  function isDraggableClipboardEntry(clipItem, row, iconUri) {
+    if (clipItem) {
+      const kind = String(clipItem.kind || "").toLowerCase();
+      if (Array.isArray(clipItem.paths) && clipItem.paths.some((p) => Boolean(String(p || "").trim()))) {
+        return true;
+      }
+      if (kind === "files" || kind === "image") {
+        return true;
+      }
+      return Boolean(kind !== "text" && clipItem.file_path && String(clipItem.file_path).trim());
+    }
+    if (!row || row.kind !== "clipboard_item") return false;
+    const uri = iconUri !== undefined ? iconUri : sanitizeIconUri(row.icon_data_uri);
+    return Boolean(
+      isClipboardImageRow(row, uri) ||
+      isClipboardImageBadge(row.category_badge) ||
+      isClipboardFilesRow(row)
+    );
+  }
+
+  function extractClipboardEntryDragPaths(clipItem, row, iconUri) {
+    const out = [];
+    if (clipItem) {
+      const kind = String(clipItem.kind || "").toLowerCase();
+      if (Array.isArray(clipItem.paths) && clipItem.paths.length > 0) {
+        for (const p of clipItem.paths) {
+          const trimmed = String(p || "").trim();
+          if (trimmed) out.push(trimmed);
+        }
+      } else if (clipItem.file_path && String(clipItem.file_path).trim()) {
+        out.push(String(clipItem.file_path).trim());
+      } else if ((kind === "files" || kind === "image") && row && row.path) {
+        for (const line of String(row.path).split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (trimmed && trimmed !== String(clipItem.id || "") && trimmed !== "Image") {
+            out.push(trimmed);
+          }
+        }
+      }
+      return out;
+    }
+    if (row && row.kind === "clipboard_item" && row.path) {
+      const uri = iconUri !== undefined ? iconUri : sanitizeIconUri(row.icon_data_uri);
+      if (isClipboardFilesRow(row)) {
+        for (const line of String(row.path).split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (trimmed) out.push(trimmed);
+        }
+      } else if (isClipboardImageRow(row, uri) || isClipboardImageBadge(row.category_badge)) {
+        const trimmed = String(row.path).trim();
+        if (trimmed && trimmed !== String(row.id || "") && trimmed !== "Image") {
+          out.push(trimmed);
+        }
+      }
+    }
+    return out;
+  }
+
+  function canDragResultRow(row, iconUri) {
+    if (!row || row.availability === "placeholder") return false;
+    if (isSelectableFileRow(row)) return true;
+    if (row.kind === "clipboard_item" && !isClipboardEditing()) {
+      return isDraggableClipboardEntry(getClipboardItemForRow(row), row, iconUri);
+    }
+    return false;
+  }
+
+  function dedupeDragPaths(paths) {
+    const out = [];
+    const seen = new Set();
+    for (const raw of paths) {
+      const trimmed = String(raw || "").trim();
+      if (!trimmed) continue;
+      const key = trimmed.replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(trimmed);
+        if (out.length >= 32) break;
+      }
+    }
+    return out;
+  }
+
+  function resolveDragPathsForRow(row, index) {
+    const targetRow = row || state.results[index];
+    if (!targetRow) return null;
+    if (isSelectableFileRow(targetRow)) {
+      if (state.selectedFilePaths.length > 1 && hasSelectedFilePath(targetRow.path)) {
+        return dedupeDragPaths(state.selectedFilePaths);
+      }
+      return null;
+    }
+    if (targetRow.kind === "clipboard_item") {
+      const clipId = String(getClipboardIdForRow(targetRow));
+      if (
+        state.clipboardSelectedIds.length > 1 &&
+        state.clipboardSelectedIds.some((id) => String(id) === clipId)
+      ) {
+        const itemsById = new Map(
+          (state.clipboardItems || [])
+            .filter(Boolean)
+            .map((it) => [String(it.id), it])
+        );
+        const rowsByClipId = new Map();
+        for (const r of state.results || []) {
+          if (r && r.kind === "clipboard_item") {
+            rowsByClipId.set(String(getClipboardIdForRow(r)), r);
+          }
+        }
+        const combined = [];
+        for (const selId of state.clipboardSelectedIds) {
+          const key = String(selId);
+          const selItem = itemsById.get(key) || null;
+          const selRow = rowsByClipId.get(key) || null;
+          if (isDraggableClipboardEntry(selItem, selRow)) {
+            combined.push(...extractClipboardEntryDragPaths(selItem, selRow));
+          }
+        }
+        const deduped = dedupeDragPaths(combined);
+        return deduped.length > 0 ? deduped : null;
+      }
+      const singleClipPaths = dedupeDragPaths(
+        extractClipboardEntryDragPaths(getClipboardItemForRow(targetRow), targetRow)
+      );
+      return singleClipPaths.length > 0 ? singleClipPaths : null;
+    }
+    return null;
+  }
+
   function isAllowedPreviewUrl(url) {
     return typeof url === "string" && (url === PREVIEW_ORIGIN || url.startsWith(PREVIEW_ORIGIN + "/"));
   }
@@ -1295,6 +1515,41 @@
             stroke: "currentColor",
             "stroke-width": "1.25",
             "stroke-linecap": "round",
+          },
+        },
+      ]);
+    }
+
+    if (kind === "browser_tab" || sym === "browser_tab") {
+      return createSvgElement("0 0 16 16", [
+        {
+          tag: "rect",
+          attrs: {
+            x: "1.8",
+            y: "2.6",
+            width: "12.4",
+            height: "10.8",
+            rx: "2",
+            fill: "none",
+            stroke: "currentColor",
+            "stroke-width": "1.2",
+          },
+        },
+        {
+          attrs: {
+            d: "M1.8 5.8h12.4M5.4 2.6v3.2",
+            fill: "none",
+            stroke: "currentColor",
+            "stroke-width": "1.2",
+          },
+        },
+        {
+          tag: "circle",
+          attrs: {
+            cx: "3.6",
+            cy: "4.2",
+            r: "0.75",
+            fill: "currentColor",
           },
         },
       ]);
@@ -2100,7 +2355,466 @@
     });
   }
 
+  function renderQuickTourReturnBar() {
+    if (!dom.quickTourReturnBar) return;
+    const show =
+      typeof state.quickTourReturnStep === "number" &&
+      !isOnboardingVisible();
+    dom.quickTourReturnBar.hidden = !show;
+    if (!show) return;
+    const stepNum = state.quickTourReturnStep + 1;
+    if (dom.quickTourReturnLabel) {
+      dom.quickTourReturnLabel.textContent = t(
+        `正在体验 30 秒速览（第 ${stepNum}/3 页）`,
+        `Trying command from 30s Quick Tour (${stepNum}/3)`
+      );
+    }
+    if (dom.quickTourReturnBtn) {
+      dom.quickTourReturnBtn.textContent = t("← 返回 30 秒速览", "← Back to Quick Tour");
+    }
+  }
+
+  function returnToQuickTour() {
+    if (typeof state.quickTourReturnStep !== "number") return;
+    const targetStep = Math.max(0, Math.min(2, state.quickTourReturnStep));
+    state.quickTourReturnStep = null;
+    state.quickTourOnly = true;
+    state.showOnboarding = true;
+    state.onboardingStep = targetStep;
+    if (dom.searchInput) {
+      dom.searchInput.value = "";
+    }
+    state.query = "";
+    renderQuickTourReturnBar();
+    renderOnboardingCard();
+    renderResults();
+    renderBrowserTabDetailPane();
+  }
+
+  function prefillFromTour(prefixText) {
+    const wasQuickTourOnly = Boolean(state.quickTourOnly);
+    const savedStep = Math.max(0, Math.min(2, Number(state.onboardingStep || 0)));
+    state.showOnboarding = false;
+    state.quickTourOnly = false;
+    state.onboardingStep = 0;
+    state.quickTourReturnStep = wasQuickTourOnly ? savedStep : null;
+    renderOnboardingCard();
+    renderQuickTourReturnBar();
+    if (!wasQuickTourOnly) {
+      postToHost({
+        type: "complete_onboarding",
+        content_folders: [
+          ...(state.onboardingDocs ? ["documents"] : []),
+          ...(state.onboardingDesktop ? ["desktop"] : []),
+        ],
+        ai_preset: state.onboardingAiPreset === "later" ? null : state.onboardingAiPreset,
+      });
+    }
+    if (dom.searchInput && typeof prefixText === "string") {
+      dom.searchInput.value = prefixText;
+      dom.searchInput.focus();
+      if (typeof dom.searchInput.setSelectionRange === "function") {
+        try {
+          dom.searchInput.setSelectionRange(prefixText.length, prefixText.length);
+        } catch (_) {}
+      }
+      emitQueryChanged({ force: true });
+    }
+    renderResults();
+  }
+
+  function mkTourEl(tag, className, text) {
+    const el = document.createElement(tag);
+    if (className) el.className = className;
+    if (text !== undefined && text !== null) el.textContent = String(text);
+    return el;
+  }
+
+  function mkTourSvg(viewBox, className, pathSpecs) {
+    const ns = "http://www.w3.org/2000/svg";
+    const createSvgNode = (tag) =>
+      typeof document.createElementNS === "function"
+        ? document.createElementNS(ns, tag)
+        : document.createElement(tag);
+    const svg = createSvgNode("svg");
+    svg.setAttribute("viewBox", viewBox);
+    svg.setAttribute("aria-hidden", "true");
+    if (className) svg.setAttribute("class", className);
+    for (const spec of pathSpecs) {
+      const node = createSvgNode(spec.tag || "path");
+      for (const [k, v] of Object.entries(spec)) {
+        if (k !== "tag") node.setAttribute(k, String(v));
+      }
+      svg.appendChild(node);
+    }
+    return svg;
+  }
+
+  function buildQuickTourVisualStage(step, globalKey, previewKey) {
+    const stage = mkTourEl("div", `tour-visual-stage tour-stage--card${step + 1}`);
+    stage.setAttribute("aria-hidden", "true");
+
+    if (step === 0) {
+      // Column 1: Mini Launcher Search + Multi-Select
+      const launcherCol = mkTourEl("div", "tour-panel tour-panel--launcher");
+      const searchBar = mkTourEl("div", "tour-mini-searchbar");
+      searchBar.appendChild(
+        mkTourSvg("0 0 16 16", "tour-mini-icon", [
+          { tag: "circle", cx: "7", cy: "7", r: "4.4", fill: "none", stroke: "currentColor", "stroke-width": "1.5" },
+          { d: "M10.4 10.4L13.8 13.8", fill: "none", stroke: "currentColor", "stroke-width": "1.5", "stroke-linecap": "round" },
+        ])
+      );
+      const queryWrap = mkTourEl("div", "tour-typewriter-wrap");
+      queryWrap.appendChild(
+        mkTourEl("span", "tour-typewriter-text", t("Q4 报告 pdf", "Q4 report pdf"))
+      );
+      queryWrap.appendChild(mkTourEl("span", "tour-typewriter-caret", ""));
+      searchBar.appendChild(queryWrap);
+      searchBar.appendChild(mkTourEl("span", "tour-pill tour-pill--ok", "0.8 ms"));
+      launcherCol.appendChild(searchBar);
+
+      const rowsWrap = mkTourEl("div", "tour-mini-rows");
+      const rowSpecs = [
+        {
+          checked: true,
+          active: true,
+          ext: "PDF",
+          extCls: "is-pdf",
+          name: t("Q4_营收分析报告.pdf", "Q4_Revenue_Report.pdf"),
+          badge: previewKey,
+        },
+        {
+          checked: true,
+          active: false,
+          ext: "XLS",
+          extCls: "is-xls",
+          name: t("Q4_指标明细表.xlsx", "Q4_Metrics_Sheet.xlsx"),
+          badge: t("已选", "Sel"),
+        },
+        {
+          checked: false,
+          active: false,
+          ext: "DOC",
+          extCls: "is-doc",
+          name: t("Q4_战略纪要.docx", "Q4_Strategy_Doc.docx"),
+          badge: globalKey,
+        },
+      ];
+      for (const r of rowSpecs) {
+        const row = mkTourEl(
+          "div",
+          "tour-mini-row" + (r.active ? " is-active" : "") + (r.checked ? " is-checked" : "")
+        );
+        row.appendChild(mkTourEl("span", "tour-mini-check", r.checked ? "✓" : ""));
+        row.appendChild(mkTourEl("span", `tour-ext-tag ${r.extCls}`, r.ext));
+        row.appendChild(mkTourEl("span", "tour-mini-filename", r.name));
+        row.appendChild(mkTourEl("kbd", "tour-mini-kbd", r.badge));
+        rowsWrap.appendChild(row);
+      }
+      launcherCol.appendChild(rowsWrap);
+      stage.appendChild(launcherCol);
+
+      // Column 2: Inline PDF Highlight Preview (Ctrl+Y)
+      const previewCol = mkTourEl("div", "tour-panel tour-panel--preview");
+      const pvHead = mkTourEl("div", "tour-panel-head");
+      pvHead.appendChild(mkTourEl("kbd", "tour-mini-kbd is-accent", previewKey));
+      pvHead.appendChild(mkTourEl("span", "tour-panel-title", t("内嵌预览 · P.12", "Preview · P.12")));
+      pvHead.appendChild(mkTourEl("span", "tour-pill tour-pill--amber", t("3 处命中", "3 hits")));
+      previewCol.appendChild(pvHead);
+
+      const sheet = mkTourEl("div", "tour-doc-sheet");
+      sheet.appendChild(mkTourEl("div", "tour-doc-line is-heading", ""));
+      sheet.appendChild(mkTourEl("div", "tour-doc-line is-w85", ""));
+      const hiRow = mkTourEl("div", "tour-doc-highlight");
+      hiRow.appendChild(
+        mkTourEl("span", "tour-doc-highlight-text", t("Q4 营收同比增长 +38.4%", "Q4 Revenue YoY +38.4%"))
+      );
+      sheet.appendChild(hiRow);
+      sheet.appendChild(mkTourEl("div", "tour-doc-line is-w70", ""));
+      const chart = mkTourEl("div", "tour-doc-chart");
+      chart.appendChild(mkTourEl("span", "tour-chart-bar is-b1", ""));
+      chart.appendChild(mkTourEl("span", "tour-chart-bar is-b2", ""));
+      chart.appendChild(mkTourEl("span", "tour-chart-bar is-b3", ""));
+      chart.appendChild(mkTourEl("span", "tour-chart-bar is-b4", ""));
+      sheet.appendChild(chart);
+      previewCol.appendChild(sheet);
+      stage.appendChild(previewCol);
+
+      // Column 3: Multi-File Drag-Out Drop Target (+2)
+      const dropCol = mkTourEl("div", "tour-panel tour-panel--drop");
+      const dropHead = mkTourEl("div", "tour-panel-head");
+      dropHead.appendChild(mkTourEl("span", "tour-panel-title", t("多选直拖发送", "Multi-File Drag")));
+      dropHead.appendChild(mkTourEl("span", "tour-pill tour-pill--amber", "+2"));
+      dropCol.appendChild(dropHead);
+
+      const dropZone = mkTourEl("div", "tour-dropzone-target");
+      const floater = mkTourEl("div", "tour-drag-floater");
+      floater.appendChild(mkTourEl("span", "tour-ext-tag is-pdf", "PDF"));
+      floater.appendChild(
+        mkTourEl("span", "tour-floater-name", t("Q4_营收报告 等", "Q4_Report +1"))
+      );
+      floater.appendChild(mkTourEl("span", "tour-drag-count", "+2"));
+      dropZone.appendChild(floater);
+      dropZone.appendChild(
+        mkTourEl("div", "tour-dropzone-label", t("拖入微信 / 飞书 / 网页上传", "Drop into Chat or Browser"))
+      );
+      dropZone.appendChild(
+        mkTourEl("div", "tour-dropzone-done", t("✓ 已直拖发送 2 份文件", "✓ Dropped 2 local files"))
+      );
+      dropCol.appendChild(dropZone);
+      stage.appendChild(dropCol);
+      return stage;
+    }
+
+    if (step === 1) {
+      // Panel 1: win 21 / win swap smart tiling
+      const winCol = mkTourEl("div", "tour-panel tour-panel--tiling");
+      const winHead = mkTourEl("div", "tour-panel-head");
+      winHead.appendChild(mkTourEl("kbd", "tour-mini-kbd is-accent", "win 21"));
+      winHead.appendChild(mkTourEl("kbd", "tour-mini-kbd", "win swap"));
+      winHead.appendChild(mkTourEl("span", "tour-panel-title", t("比例分屏", "2:1 Split")));
+      winCol.appendChild(winHead);
+
+      const monitor = mkTourEl("div", "tour-monitor-stage");
+      const tileA = mkTourEl("div", "tour-win-tile tour-win-tile--a");
+      tileA.appendChild(mkTourEl("div", "tour-win-bar", "VS Code · 67%"));
+      tileA.appendChild(mkTourEl("div", "tour-doc-line is-w85", ""));
+      tileA.appendChild(mkTourEl("div", "tour-doc-line is-w70", ""));
+      tileA.appendChild(mkTourEl("div", "tour-doc-line is-w90", ""));
+      const swapDivider = mkTourEl("div", "tour-win-swap-col");
+      swapDivider.appendChild(mkTourEl("span", "tour-win-swap-badge", "⇄"));
+      const tileB = mkTourEl("div", "tour-win-tile tour-win-tile--b");
+      tileB.appendChild(mkTourEl("div", "tour-win-bar", t("文档 · 33%", "Docs · 33%")));
+      tileB.appendChild(mkTourEl("div", "tour-doc-line is-w85", ""));
+      tileB.appendChild(mkTourEl("div", "tour-doc-line is-w60", ""));
+      monitor.appendChild(tileA);
+      monitor.appendChild(swapDivider);
+      monitor.appendChild(tileB);
+      winCol.appendChild(monitor);
+      stage.appendChild(winCol);
+
+      // Panel 2: tab github zero-extension browser tabs
+      const tabCol = mkTourEl("div", "tour-panel tour-panel--tabs");
+      const tabHead = mkTourEl("div", "tour-panel-head");
+      tabHead.appendChild(mkTourEl("kbd", "tour-mini-kbd is-accent", "tab github"));
+      tabHead.appendChild(mkTourEl("span", "tour-pill tour-pill--ok", t("免扩展", "0-Ext")));
+      tabCol.appendChild(tabHead);
+
+      const tabList = mkTourEl("div", "tour-tab-list");
+      const tabItems = [
+        { browser: "Edge", title: "PR #169 · Quick Tour", active: true },
+        { browser: "Chrome", title: "Win32 UIA Reference", active: false },
+        { browser: "Firefox", title: "v0.16 Release Notes", active: false },
+      ];
+      for (const item of tabItems) {
+        const row = mkTourEl("div", "tour-tab-row" + (item.active ? " is-active" : ""));
+        row.appendChild(mkTourEl("span", "tour-browser-tag", item.browser));
+        row.appendChild(mkTourEl("span", "tour-tab-title", item.title));
+        if (item.active) {
+          row.appendChild(mkTourEl("span", "tour-tab-enter", "↵"));
+        }
+        tabList.appendChild(row);
+      }
+      tabCol.appendChild(tabList);
+      tabCol.appendChild(
+        mkTourEl(
+          "div",
+          "tour-panel-foot",
+          t("原生 Win32 UIA · 自动跳过无痕窗", "Native Win32 UIA · Skips Incognito")
+        )
+      );
+      stage.appendChild(tabCol);
+
+      // Panel 3: cb screenshot offline OCR + 90s expiry shield
+      const cbCol = mkTourEl("div", "tour-panel tour-panel--ocr");
+      const cbHead = mkTourEl("div", "tour-panel-head");
+      cbHead.appendChild(mkTourEl("kbd", "tour-mini-kbd is-accent", "cb"));
+      cbHead.appendChild(mkTourEl("span", "tour-panel-title", t("截图离线 OCR", "Offline Image OCR")));
+      cbCol.appendChild(cbHead);
+
+      const ocrBox = mkTourEl("div", "tour-ocr-box");
+      ocrBox.appendChild(mkTourEl("div", "tour-ocr-caption", t("截图 · 登录验证码", "Screenshot · Login OTP")));
+      ocrBox.appendChild(mkTourEl("div", "tour-ocr-code", "839 201"));
+      ocrBox.appendChild(mkTourEl("div", "tour-ocr-beam", ""));
+      cbCol.appendChild(ocrBox);
+
+      const cbFoot = mkTourEl("div", "tour-ocr-badges");
+      cbFoot.appendChild(mkTourEl("span", "tour-pill tour-pill--amber", t("✓ 提取复制", "✓ OCR Copied")));
+      cbFoot.appendChild(mkTourEl("span", "tour-pill tour-pill--ok", t("🛡 90s 自动过期", "🛡 90s Expiry")));
+      cbCol.appendChild(cbFoot);
+      stage.appendChild(cbCol);
+      return stage;
+    }
+
+    // Step 2 (Card 3): img 鹿 2x3 offline photo grid + Tab/qa cited AI + ? 5-category palette
+    const imgCol = mkTourEl("div", "tour-panel tour-panel--photos");
+    const imgHead = mkTourEl("div", "tour-panel-head");
+    imgHead.appendChild(mkTourEl("kbd", "tour-mini-kbd is-accent", t("img 鹿", "img deer")));
+    imgHead.appendChild(mkTourEl("span", "tour-pill tour-pill--ok", t("离线 · 15ms", "Offline · 15ms")));
+    imgCol.appendChild(imgHead);
+
+    const photoGrid = mkTourEl("div", "tour-photo-grid");
+    const tiles = [
+      { cls: "is-hit is-scene-deer", score: "98%", deer: true },
+      { cls: "is-scene-forest", score: "93%", deer: false },
+      { cls: "is-scene-ridge", score: "88%", deer: false },
+      { cls: "is-scene-meadow", score: "", deer: false },
+      { cls: "is-scene-lake", score: "", deer: false },
+      { cls: "is-scene-snow", score: "", deer: false },
+    ];
+    for (const tile of tiles) {
+      const cell = mkTourEl("div", `tour-photo-cell ${tile.cls}`);
+      if (tile.deer) {
+        cell.appendChild(
+          mkTourSvg("0 0 32 24", "tour-deer-svg", [
+            { tag: "circle", cx: "24", cy: "6", r: "2.4", fill: "currentColor", opacity: "0.45" },
+            {
+              d: "M9 19l2-5 5-2 3-4 2-3m-2 3l3-1m-5-2l-1-3m-2 10l-1 7m5-6l2 6",
+              fill: "none",
+              stroke: "currentColor",
+              "stroke-width": "1.7",
+              "stroke-linecap": "round",
+              "stroke-linejoin": "round",
+            },
+          ])
+        );
+      } else {
+        cell.appendChild(
+          mkTourSvg("0 0 32 24", "tour-scene-svg", [
+            { d: "M2 20L11 10l6 6 5-4 8 8H2Z", fill: "currentColor", opacity: "0.34" },
+          ])
+        );
+      }
+      if (tile.score) {
+        cell.appendChild(mkTourEl("span", "tour-photo-score", tile.score));
+      }
+      photoGrid.appendChild(cell);
+    }
+    imgCol.appendChild(photoGrid);
+    stage.appendChild(imgCol);
+
+    // Panel 2: Tab + qa cited folder AI Q&A
+    const qaCol = mkTourEl("div", "tour-panel tour-panel--qa");
+    const qaHead = mkTourEl("div", "tour-panel-head");
+    qaHead.appendChild(mkTourEl("span", "tour-scope-chip", "📁 Finance"));
+    qaHead.appendChild(mkTourEl("kbd", "tour-mini-kbd", "Tab"));
+    qaHead.appendChild(mkTourEl("kbd", "tour-mini-kbd is-accent", "qa"));
+    qaCol.appendChild(qaHead);
+
+    const qaCard = mkTourEl("div", "tour-qa-box");
+    qaCard.appendChild(
+      mkTourEl("div", "tour-qa-question", t("问：Q4 毛利率变化原因？", "Q: What drove Q4 margin?"))
+    );
+    const qaAns = mkTourEl("div", "tour-qa-answer");
+    qaAns.appendChild(
+      mkTourEl(
+        "span",
+        "tour-qa-text",
+        t("规模效应带动毛利率提升 +4.2% ", "Cloud scale lifted gross margin +4.2% ")
+      )
+    );
+    qaAns.appendChild(mkTourEl("span", "tour-cite-pill", "[1] P.12"));
+    qaAns.appendChild(mkTourEl("span", "tour-cite-pill is-secondary", "[2] P.19"));
+    qaCard.appendChild(qaAns);
+    qaCard.appendChild(
+      mkTourEl("div", "tour-qa-foot", t("点击引用直达本地 PDF 原文页", "Click citation to open cited page"))
+    );
+    qaCol.appendChild(qaCard);
+    stage.appendChild(qaCol);
+
+    // Panel 3: ? 5-category command palette
+    const palCol = mkTourEl("div", "tour-panel tour-panel--palette");
+    const palHead = mkTourEl("div", "tour-panel-head");
+    palHead.appendChild(mkTourEl("kbd", "tour-mini-kbd is-accent", "?"));
+    palHead.appendChild(mkTourEl("span", "tour-panel-title", t("5 大分类速查", "5 Categories")));
+    palCol.appendChild(palHead);
+
+    const catList = mkTourEl("div", "tour-cat-list");
+    const cats = [
+      { name: t("搜索与筛选", "Search & Filter"), hint: "ext:pdf" },
+      { name: t("窗口比例分屏", "Window Tiling"), hint: "win 21" },
+      { name: t("浏览器标签页", "Browser Tabs"), hint: "tab" },
+      { name: t("剪贴板与短语", "Clipboard & OCR"), hint: "cb" },
+      { name: t("离线搜图与 AI", "Image & Cited AI"), hint: "img / qa" },
+    ];
+    cats.forEach((cat, idx) => {
+      const row = mkTourEl("div", `tour-cat-row is-cat-${idx + 1}`);
+      row.appendChild(mkTourEl("span", "tour-cat-dot", ""));
+      row.appendChild(mkTourEl("span", "tour-cat-name", cat.name));
+      row.appendChild(mkTourEl("kbd", "tour-cat-kbd", cat.hint));
+      catList.appendChild(row);
+    });
+    palCol.appendChild(catList);
+    stage.appendChild(palCol);
+    return stage;
+  }
+
+  function buildQuickTourTakeawaysNode(tiles) {
+    const grid = mkTourEl("div", "tour-takeaway-grid");
+    for (const item of tiles) {
+      const card = mkTourEl("div", "tour-takeaway-tile");
+      const top = mkTourEl("div", "tour-takeaway-top");
+      const keysWrap = mkTourEl("div", "tour-takeaway-keys");
+      for (const k of item.keys) {
+        keysWrap.appendChild(mkTourEl("kbd", "onboarding-tour-kbd", k));
+      }
+      top.appendChild(keysWrap);
+      if (item.prefill) {
+        const tryBtn = mkTourEl("button", "tour-try-btn", t("试一试 →", "Try →"));
+        tryBtn.type = "button";
+        tryBtn.dataset.tourPrefill = item.prefill;
+        tryBtn.addEventListener("click", () => {
+          prefillFromTour(item.prefill);
+        });
+        top.appendChild(tryBtn);
+      }
+      card.appendChild(top);
+      card.appendChild(mkTourEl("div", "tour-takeaway-title", item.title));
+      card.appendChild(mkTourEl("div", "tour-takeaway-desc", item.desc));
+      grid.appendChild(card);
+    }
+    return grid;
+  }
+
+  function buildQuickTourChipsNode(items) {
+    const wrap = document.createElement("div");
+    wrap.className = "onboarding-tour-grid";
+    for (const item of items) {
+      const chip = document.createElement(item.prefill ? "button" : "div");
+      if (item.prefill) {
+        chip.type = "button";
+        chip.className = "onboarding-tour-chip is-clickable";
+        chip.dataset.tourPrefill = item.prefill;
+        chip.addEventListener("click", () => {
+          prefillFromTour(item.prefill);
+        });
+      } else {
+        chip.className = "onboarding-tour-chip";
+      }
+      const kbd = document.createElement("kbd");
+      kbd.className = "onboarding-tour-kbd";
+      kbd.textContent = item.key;
+      const label = document.createElement("span");
+      label.className = "onboarding-tour-label";
+      label.textContent = item.desc;
+      chip.appendChild(kbd);
+      chip.appendChild(label);
+      wrap.appendChild(chip);
+    }
+    return wrap;
+  }
+
   function finishOnboarding(skipped) {
+    if (state.quickTourOnly) {
+      state.showOnboarding = false;
+      state.quickTourOnly = false;
+      state.onboardingStep = 0;
+      renderOnboardingCard();
+      renderResults();
+      postToHost({ type: "dismiss_card" });
+      focusSearchInputIfEligible();
+      return;
+    }
     const folders = [];
     if (!skipped) {
       if (state.onboardingDocs) folders.push("documents");
@@ -2108,6 +2822,7 @@
     }
     const aiPreset = skipped || state.onboardingAiPreset === "later" ? null : state.onboardingAiPreset;
     state.showOnboarding = false;
+    state.quickTourOnly = false;
     state.onboardingStep = 0;
     renderOnboardingCard();
     renderResults();
@@ -2122,7 +2837,7 @@
     if (!dom.onboardingCard) return "none";
     if (!isOnboardingVisible()) return "hidden";
     const hs = state.hotkeyStatus || {};
-    return `${activeLocaleSig()}|${state.onboardingStep || 0}|${hs.active ? 1 : 0}|${hs.shortcut || ""}|${hs.conflict || ""}|${state.onboardingDocs ? 1 : 0}|${state.onboardingDesktop ? 1 : 0}|${state.onboardingAiPreset || ""}`;
+    return `${activeLocaleSig()}|${activeKbSig()}|${state.quickTourOnly ? 1 : 0}|${state.onboardingStep || 0}|${hs.active ? 1 : 0}|${hs.shortcut || ""}|${hs.conflict || ""}|${state.onboardingDocs ? 1 : 0}|${state.onboardingDesktop ? 1 : 0}|${state.onboardingAiPreset || ""}`;
   }
 
   function renderOnboardingCard() {
@@ -2130,21 +2845,163 @@
       if (!dom.onboardingCard) return;
       const visible = isOnboardingVisible();
       dom.onboardingCard.hidden = !visible;
+      dom.onboardingCard.classList.toggle("is-quick-tour", Boolean(visible && state.quickTourOnly));
       if (!visible) return;
 
       const step = Math.max(0, Math.min(2, state.onboardingStep || 0));
       state.onboardingStep = step;
-      dom.onboardingStepBadge.textContent = t(`快速上手 ${step + 1}/3`, `Setup ${step + 1}/3`);
-      dom.onboardingSkipBtn.textContent = t("跳过", "Skip");
+      const hs = state.hotkeyStatus || {};
+      const globalKey = hs.shortcut || "Alt+Space";
+      const previewKey = kbLabel("panel.toggle_inline_preview", "Ctrl+Y") || "Ctrl+Y";
+      const tourTitle = tKeyWithFallback(
+        "onboarding.tour_title",
+        "30 秒核心效率速览",
+        "30-Second Quick Tour"
+      );
+
+      dom.onboardingStepBadge.textContent = state.quickTourOnly
+        ? `${tourTitle} ${step + 1}/3`
+        : t(`快速上手 ${step + 1}/3`, `Setup ${step + 1}/3`);
+      dom.onboardingSkipBtn.textContent = state.quickTourOnly
+        ? t("关闭 Esc", "Close Esc")
+        : t("跳过", "Skip");
       dom.onboardingBackBtn.hidden = step === 0;
-      dom.onboardingBackBtn.textContent = t("上一步", "Back");
+      dom.onboardingBackBtn.textContent = state.quickTourOnly
+        ? t("← 上一页", "← Back")
+        : t("上一步", "Back");
       dom.onboardingNextBtn.textContent =
-        step < 2 ? t("下一步", "Next") : t("开始使用", "Get Started");
+        step < 2
+          ? state.quickTourOnly
+            ? t("下一页 →", "Next →")
+            : t("下一步", "Next")
+          : state.quickTourOnly
+            ? t("立即体验", "Start Using")
+            : t("开始使用", "Get Started");
 
       dom.onboardingBody.textContent = "";
 
-      if (step === 0) {
-        const hs = state.hotkeyStatus || {};
+      if (state.quickTourOnly) {
+        const curLocale =
+          window.LumenI18n && typeof window.LumenI18n.getLocale === "function"
+            ? window.LumenI18n.getLocale()
+            : "";
+        const useRichBilingualTitle = !curLocale || curLocale === "zh-Hans" || curLocale === "en";
+        if (step === 0) {
+          dom.onboardingTitle.textContent = useRichBilingualTitle
+            ? t(
+                "毫秒全盘检索 · 即时预览 · 多选直拖",
+                "Millisecond Search · Instant Preview · Multi-File Drag"
+              )
+            : tKeyWithFallback(
+                "onboarding.tour_card1_title",
+                "毫秒全盘检索 · 即时预览 · 多选直拖",
+                "Millisecond Search · Instant Preview · Multi-File Drag"
+              );
+          dom.onboardingSubtitle.textContent = t(
+            "任意窗口秒呼出检索文件名与正文，免打开大型软件直接高亮预览 PDF / Office，勾选多份文件一把拖进聊天或浏览器。",
+            "Summon anywhere for instant filename & full-text hits, preview PDF/Office inline without heavy apps, and drag multiple files straight into chat or browser."
+          );
+          dom.onboardingBody.appendChild(buildQuickTourVisualStage(0, globalKey, previewKey));
+          dom.onboardingBody.appendChild(
+            buildQuickTourTakeawaysNode([
+              {
+                keys: [globalKey, "Tab"],
+                title: t("毫秒全盘检索", "Millisecond Search"),
+                desc: t("文件名与正文同搜，Tab 秒进子目录", "Filename + full-text hits, Tab to scope folder"),
+                prefill: "kind:doc ",
+              },
+              {
+                keys: [previewKey, "Space"],
+                title: t("免打开高亮预览", "Zero-Wait Preview"),
+                desc: t("内嵌直达 PDF / Office / 代码命中页", "Jump straight to matched PDF, Office & code pages"),
+                prefill: "ext:pdf ",
+              },
+              {
+                keys: ["Ctrl+Click"],
+                title: t("多选直拖发送", "Multi-File Drag-Out"),
+                desc: t("勾选多份文件或图片直接拖入外部窗口", "Multi-select files or images & drag into any app"),
+                prefill: "modified:7d ",
+              },
+            ])
+          );
+        } else if (step === 1) {
+          dom.onboardingTitle.textContent = useRichBilingualTitle
+            ? t(
+                "智能比例分屏 · 浏览器标签页 · 离线 OCR 剪贴板",
+                "Smart Window Tiling · Browser Tabs · Offline OCR Clipboard"
+              )
+            : tKeyWithFallback(
+                "onboarding.tour_card2_title",
+                "智能比例分屏 · 浏览器标签页 · 离线 OCR 剪贴板",
+                "Smart Window Tiling · Browser Tabs · Offline OCR Clipboard"
+              );
+          dom.onboardingSubtitle.textContent = t(
+            "一行指令完成 2:1 比例分屏与双窗互换，零扩展原生直连浏览器秒切标签页，截图离线 OCR 提取文字且验证码 90 秒自动过期。",
+            "Snap windows into a 2:1 split & swap sides, switch open browser tabs with zero extensions, and run offline screenshot OCR with 90s OTP auto-expiry."
+          );
+          dom.onboardingBody.appendChild(buildQuickTourVisualStage(1, globalKey, previewKey));
+          dom.onboardingBody.appendChild(
+            buildQuickTourTakeawaysNode([
+              {
+                keys: ["win 21", "win swap"],
+                title: t("智能比例分屏与互换", "2:1 Tiling & Swap"),
+                desc: t("黄金 2:1 / 左右半屏 / 双窗位置互换", "Snap 2:1 ratio, halves, or swap two windows"),
+                prefill: "win 21",
+              },
+              {
+                keys: ["tab "],
+                title: t("免扩展浏览器标签页", "Zero-Extension Tabs"),
+                desc: t("原生直连 Edge / Chrome / Firefox，跳过无痕窗", "Native Edge/Chrome/Firefox tabs, skips incognito"),
+                prefill: "tab ",
+              },
+              {
+                keys: ["cb "],
+                title: t("离线 OCR 剪贴板 + 90s 盾", "Offline OCR & 90s Shield"),
+                desc: t("截图提取文字，敏感验证码 90 秒自动清除", "Extract screenshot text; OTPs auto-expire in 90s"),
+                prefill: "cb ",
+              },
+            ])
+          );
+        } else {
+          dom.onboardingTitle.textContent = useRichBilingualTitle
+            ? t(
+                "离线以文搜图 · 目录 AI 问答 · 分类命令面板",
+                "Offline Photo Search · Cited Folder AI · Command Palette"
+              )
+            : tKeyWithFallback(
+                "onboarding.tour_card3_title",
+                "离线以文搜图 · 目录 AI 问答 · 分类命令面板",
+                "Offline Photo Search · Cited Folder AI · Command Palette"
+              );
+          dom.onboardingSubtitle.textContent = t(
+            "用自然语言本机离线找照片（全程不出本机），锁定目录做带页码引用的文档 AI 问答，随时输入 ? 浏览 5 大分类指令。",
+            "Search local photos completely offline by scene description, scope folders for page-cited AI Q&A, or type ? anytime for all 5 command categories."
+          );
+          dom.onboardingBody.appendChild(buildQuickTourVisualStage(2, globalKey, previewKey));
+          dom.onboardingBody.appendChild(
+            buildQuickTourTakeawaysNode([
+              {
+                keys: ["img "],
+                title: t("本机离线以文搜图", "Offline Photo Search"),
+                desc: t("输入画面描述毫秒搜图，照片不出本机", "Find local photos by description 100% offline"),
+                prefill: "img ",
+              },
+              {
+                keys: ["Tab", "qa "],
+                title: t("带引用目录 AI 问答", "Cited Folder AI Q&A"),
+                desc: t("基于本地文档回答并附可点击页码 [1] P.12", "Cited answers across local docs with [1] P.12 links"),
+                prefill: "qa ",
+              },
+              {
+                keys: ["?"],
+                title: t("5 大分类命令面板", "5-Category Palette"),
+                desc: t("搜索、分屏、标签页、剪贴板、AI 一屏速查", "Browse all search, tiling, tab, clipboard & AI commands"),
+                prefill: "?",
+              },
+            ])
+          );
+        }
+      } else if (step === 0) {
         const hasConflict = Boolean(hs.conflict);
         const isActive = Boolean(hs.active && !hasConflict);
         if (hasConflict) {
@@ -2172,7 +3029,7 @@
 
         const keyPill = document.createElement("kbd");
         keyPill.className = "onboarding-hotkey-kbd";
-        keyPill.textContent = hs.shortcut || "Alt+Space";
+        keyPill.textContent = globalKey;
         row.appendChild(keyPill);
 
         const status = document.createElement("span");
@@ -2194,6 +3051,15 @@
         row.appendChild(editBtn);
 
         dom.onboardingBody.appendChild(row);
+        dom.onboardingBody.appendChild(
+          buildQuickTourChipsNode([
+            { key: globalKey, desc: t("全局呼出", "Summon") },
+            { key: previewKey, desc: t("即时预览", "Preview") },
+            { key: "Tab", desc: t("进目录/补全", "Scope/Complete") },
+            { key: "win 21", desc: t("2:1 分屏", "2:1 Split"), prefill: "win 21" },
+            { key: "?", desc: t("命令面板", "Commands"), prefill: "?" },
+          ])
+        );
       } else if (step === 1) {
         dom.onboardingTitle.textContent = t("选择文档全文索引目录", "Choose Content Index Folders");
         dom.onboardingSubtitle.textContent = t(
@@ -2296,7 +3162,15 @@
 
       dom.onboardingDots.textContent = "";
       for (let i = 0; i < 3; i++) {
-        const dot = document.createElement("span");
+        const dot = document.createElement(state.quickTourOnly ? "button" : "span");
+        if (state.quickTourOnly) {
+          dot.type = "button";
+          dot.dataset.tourStep = String(i);
+          dot.addEventListener("click", () => {
+            state.onboardingStep = i;
+            renderOnboardingCard();
+          });
+        }
         dot.className = "onboarding-dot" + (i === step ? " is-active" : "");
         dom.onboardingDots.appendChild(dot);
       }
@@ -2444,6 +3318,7 @@
       iconWrap.classList.add("has-img");
       const img = document.createElement("img");
       img.className = "row-icon-img" + (isClipImg ? " row-icon-img--thumb" : "");
+      img.draggable = false;
       img.src = iconUri;
       img.alt = "";
       iconWrap.appendChild(img);
@@ -2489,6 +3364,20 @@
 
     const badges = document.createElement("div");
     badges.className = "row-badges";
+
+    if (!isQuickSwitchSynth && row.kind === "clipboard_item") {
+      const clipItem = getClipboardItemForRow(row);
+      if (isExpiringClipboardItem(clipItem)) {
+        const expBadge = document.createElement("span");
+        expBadge.className = "row-badge row-badge--expiring";
+        expBadge.textContent = tKeyWithFallback(
+          "clipboard.badge.expiring",
+          "敏感 · 自动过期",
+          "Auto-expires"
+        );
+        badges.appendChild(expBadge);
+      }
+    }
 
     if (row.availability === "placeholder") {
       const cloudBadge = document.createElement("span");
@@ -2573,16 +3462,18 @@
         ev.shiftKey ||
         ev.metaKey ||
         isQuickSwitchSynth ||
-        row.kind !== "file" ||
-        row.availability === "placeholder" ||
-        !row.path ||
-        ev.target.closest(".row-popout-btn") ||
-        ev.target.closest(".row-check-btn")
+        !canDragResultRow(row, iconUri) ||
+        (ev.target &&
+          typeof ev.target.closest === "function" &&
+          (ev.target.closest(".row-popout-btn") ||
+            ev.target.closest(".row-check-btn") ||
+            ev.target.closest(".clip-check-badge")))
       ) {
         return;
       }
       pendingRowDrag = {
         index,
+        row,
         expectedId: row && row.id != null ? String(row.id) : null,
         resultsGen: state.resultsGen,
         startX: ev.clientX,
@@ -2650,6 +3541,7 @@
         updateSelectedRowHighlight();
         renderHeaderControls();
         renderClipboardDetailPane();
+        renderBrowserTabDetailPane();
         postToHost({ type: "move_selection", delta });
       }
     });
@@ -2740,10 +3632,11 @@
 
   function rowPixelHeight(row) {
     if (!row) return VIRTUAL_ROW_HEIGHT;
-    if (row.has_preview && row.snippet) return VIRTUAL_PREVIEW_ROW_HEIGHT;
+    const sectionExtra = getCommandSectionHeader(row) ? VIRTUAL_SECTION_HEADER_HEIGHT : 0;
+    if (row.has_preview && row.snippet) return VIRTUAL_PREVIEW_ROW_HEIGHT + sectionExtra;
     const iconUri = sanitizeIconUri(row.icon_data_uri);
-    if (isClipboardImageRow(row, iconUri)) return VIRTUAL_CLIPBOARD_IMG_HEIGHT;
-    return VIRTUAL_ROW_HEIGHT;
+    if (isClipboardImageRow(row, iconUri)) return VIRTUAL_CLIPBOARD_IMG_HEIGHT + sectionExtra;
+    return VIRTUAL_ROW_HEIGHT + sectionExtra;
   }
 
   function rebuildVirtualMetrics(rows) {
@@ -2803,8 +3696,17 @@
     }
 
     for (let i = start; i < end; i++) {
+      const row = state.results[i];
+      const sectionHeader = getCommandSectionHeader(row);
+      if (sectionHeader) {
+        const headerEl = document.createElement("div");
+        headerEl.className = "palette-section-header";
+        headerEl.setAttribute("role", "presentation");
+        headerEl.textContent = sectionHeader;
+        frag.appendChild(headerEl);
+      }
       frag.appendChild(
-        createResultRowNode(state.results[i], i, i === state.selectedIndex, false)
+        createResultRowNode(row, i, i === state.selectedIndex, false)
       );
     }
 
@@ -2869,6 +3771,7 @@
   function updateSelectedRowHighlight() {
     scrollSelectedRowIntoView();
     syncMountedRowSelectionClasses();
+    renderBrowserTabDetailPane();
   }
 
   function serializeHighlightRanges(ranges) {
@@ -2896,8 +3799,15 @@
       state.selectedFilePaths.length > 0
         ? state.selectedFilePaths.map((p) => String(p).toLowerCase()).join("\0")
         : "";
+    const clipExpiringSig =
+      state.panelMode === "clipboard" && Array.isArray(state.clipboardItems)
+        ? state.clipboardItems
+            .filter((it) => isExpiringClipboardItem(it))
+            .map((it) => `${it.id}:${it.expires_at_ms}`)
+            .join("\0")
+        : "";
     const parts = new Array(count + 1);
-    parts[0] = `${activeLocaleSig()}|${activeKbSig()}|${state.panelMode}|${state.clipboardMultiSelect ? 1 : 0}|${clipMultiSig}|${fileMultiSig}`;
+    parts[0] = `${activeLocaleSig()}|${activeKbSig()}|${state.panelMode}|${state.clipboardMultiSelect ? 1 : 0}|${clipMultiSig}|${clipExpiringSig}|${fileMultiSig}`;
     for (let i = 0; i < count; i++) {
       const r = rows[i];
       if (!r) {
@@ -2924,14 +3834,16 @@
         return;
       }
       lastResultsModeSig = "cardActive";
-      dom.resultsPane.classList.remove("is-empty", "is-split", "is-clipboard-split");
+      dom.resultsPane.classList.remove("is-empty", "is-split", "is-clipboard-split", "is-tab-split");
       if (dom.launcherShell) dom.launcherShell.classList.remove("is-empty");
       return;
     }
     const splitOpen = isInlinePreviewOpen();
     const clipSplitOpen = isClipboardSplitOpen();
+    const tabSplitOpen = isBrowserTabSplitOpen();
     dom.resultsPane.classList.toggle("is-split", splitOpen);
     dom.resultsPane.classList.toggle("is-clipboard-split", clipSplitOpen);
+    dom.resultsPane.classList.toggle("is-tab-split", tabSplitOpen);
 
     const localQuickSwitch = isLocalQuickSwitchMode();
     if (localQuickSwitch) {
@@ -3125,6 +4037,7 @@
         iconWrap.textContent = "";
         img = document.createElement("img");
         img.className = "row-icon-img" + (isClipImg ? " row-icon-img--thumb" : "");
+        img.draggable = false;
         img.src = uri;
         img.alt = "";
         iconWrap.appendChild(img);
@@ -4194,6 +5107,7 @@
           c.kind || "",
           c.source_app || "",
           c.pinned ? 1 : 0,
+          c.expires_at_ms || 0,
           c.alias || "",
           c.captured_at || "",
           c.text || "",
@@ -4242,6 +5156,9 @@
         dom.clipboardDetailTime.textContent = "";
         dom.clipboardDetailAlias.hidden = true;
         dom.clipboardDetailPinned.hidden = true;
+        if (dom.clipboardDetailExpiring) {
+          dom.clipboardDetailExpiring.hidden = true;
+        }
         dom.clipboardDetailText.hidden = false;
         dom.clipboardDetailText.replaceChildren();
         for (const clip of selection) {
@@ -4249,6 +5166,7 @@
           const node = document.createElement(uri ? "img" : "div");
           if (uri) {
             node.className = "clipboard-detail-image";
+            node.draggable = false;
             node.src = uri;
             node.alt = clip.preview || t("图片", "Image");
           } else {
@@ -4272,6 +5190,17 @@
       dom.clipboardDetailSource.textContent = item.source_app || fallbackSource;
       dom.clipboardDetailPinned.hidden = !item.pinned;
       dom.clipboardDetailPinned.textContent = t("已置顶", "Pinned");
+      if (dom.clipboardDetailExpiring) {
+        const expiring = isExpiringClipboardItem(item);
+        dom.clipboardDetailExpiring.hidden = !expiring;
+        if (expiring) {
+          dom.clipboardDetailExpiring.textContent = tKeyWithFallback(
+            "clipboard.badge.expiring",
+            "敏感 · 自动过期",
+            "Auto-expires"
+          );
+        }
+      }
 
       if (item.alias) {
         dom.clipboardDetailAlias.hidden = false;
@@ -4309,6 +5238,7 @@
         }
       } else if (imgUri) {
         dom.clipboardDetailImageWrap.hidden = false;
+        dom.clipboardDetailImage.draggable = false;
         dom.clipboardDetailImage.src = imgUri;
         dom.clipboardDetailImage.alt = item.preview || t("剪贴板图片预览", "Clipboard image preview");
       }
@@ -4349,6 +5279,17 @@
       dom.clipboardCopyBtn.textContent = clipCopyKey
         ? t(`复制 (${clipCopyKey})`, `Copy (${clipCopyKey})`)
         : t("复制", "Copy");
+      if (dom.clipboardOcrBtn) {
+        const showOcr = canRunClipboardOcrOnItem(item) && !editingThis;
+        dom.clipboardOcrBtn.hidden = !showOcr;
+        if (showOcr) {
+          dom.clipboardOcrBtn.textContent = tKeyWithFallback(
+            "clipboard.action.ocr",
+            "识别图片文字（离线 OCR）",
+            "Copy Text from Image (OCR)"
+          );
+        }
+      }
       if (dom.clipboardEditBtn) {
         dom.clipboardEditBtn.hidden = !isTextKind || editingThis;
         dom.clipboardEditBtn.textContent = t("编辑", "Edit");
@@ -4372,6 +5313,82 @@
         : t("置顶", "Pin");
       dom.clipboardDeleteBtn.textContent = t("删除", "Delete");
       dom.clipboardClearUnpinnedBtn.textContent = t("清空未置顶", "Clear Unpinned");
+    });
+  }
+
+  function renderBrowserTabDetailPane() {
+    if (!dom.browserTabDetailPane) return;
+    const open = isBrowserTabSplitOpen();
+    const row = open ? findSelectedBrowserTabRow() : null;
+    dom.browserTabDetailPane.hidden = !row;
+    if (dom.resultsPane) {
+      dom.resultsPane.classList.toggle("is-tab-split", Boolean(row));
+    }
+    if (!row) return;
+    const subtitleParts = String(row.subtitle || "")
+      .split("·")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const browserName = subtitleParts[0] || t("浏览器", "Browser");
+    const isActiveTab =
+      String(row.category_badge || "").includes("当前") ||
+      String(row.category_badge || "").toLowerCase().includes("active");
+    if (dom.browserTabDetailBrowser) {
+      dom.browserTabDetailBrowser.textContent = browserName;
+    }
+    if (dom.browserTabDetailActive) {
+      dom.browserTabDetailActive.hidden = !isActiveTab;
+      dom.browserTabDetailActive.textContent = t("当前活跃", "Active Tab");
+    }
+    if (dom.browserTabDetailMeta) {
+      dom.browserTabDetailMeta.textContent = subtitleParts.slice(1).join(" · ");
+    }
+    if (dom.browserTabDetailTitle) {
+      dom.browserTabDetailTitle.textContent = row.title || "";
+    }
+    const urlText = String(row.path || "").trim();
+    if (dom.browserTabDetailUrlCard) {
+      dom.browserTabDetailUrlCard.hidden = false;
+    }
+    if (dom.browserTabDetailDomain) {
+      let hostLabel = browserName;
+      if (urlText) {
+        try {
+          hostLabel = new URL(urlText).hostname.replace(/^www\./i, "") || urlText;
+        } catch (_) {
+          hostLabel = urlText;
+        }
+      }
+      dom.browserTabDetailDomain.textContent = hostLabel;
+    }
+    if (dom.browserTabDetailUrl) {
+      dom.browserTabDetailUrl.textContent =
+        urlText ||
+        t(
+          "选中后按 Enter 或点击下方按钮直接切换到该浏览器标签页。",
+          "Press Enter or click below to switch straight to this browser tab."
+        );
+    }
+    if (dom.browserTabActivateBtn) {
+      dom.browserTabActivateBtn.textContent = t("跳转到此标签页 (Enter)", "Switch to This Tab (Enter)");
+    }
+    if (dom.browserTabCopyUrlBtn) {
+      dom.browserTabCopyUrlBtn.textContent = t("复制链接", "Copy URL");
+    }
+    if (dom.browserTabCloseBtn) {
+      dom.browserTabCloseBtn.textContent = t("关闭标签页", "Close");
+    }
+  }
+
+  function runSelectedBrowserTabContextAction(actionId) {
+    const row = findSelectedBrowserTabRow();
+    if (!row) return;
+    postToHost({
+      type: "run_context_action",
+      action_id: actionId,
+      index: state.selectedIndex,
+      expected_id: row.id != null ? String(row.id) : null,
+      results_gen: state.resultsGen,
     });
   }
 
@@ -4821,6 +5838,14 @@
     if (!row) {
       return false;
     }
+    if (
+      !alternate &&
+      row.kind === "command_hint" &&
+      typeof row.path === "string" &&
+      row.path.length > 0
+    ) {
+      syncQueryFromHost(row.path, true);
+    }
     postToHost({
       type: "activate",
       index,
@@ -4864,8 +5889,11 @@
       state.skipClipDeleteConfirmation = msg.skip_clip_delete_confirmation;
     }
     if (typeof msg.show_onboarding === "boolean") {
+      if (msg.show_onboarding) {
+        state.quickTourOnly = false;
+      }
       state.showOnboarding =
-        Boolean(msg.show_onboarding) &&
+        (Boolean(msg.show_onboarding) || state.quickTourOnly) &&
         !dom.searchInput.value.trim() &&
         state.scopeStack.length === 0;
     }
@@ -5050,7 +6078,10 @@
       state.directClipboard = state.panelMode === "clipboard" && q === "";
     }
     state.clipboardItems = Array.isArray(msg.clipboard_items) ? msg.clipboard_items : [];
-    state.showOnboarding = Boolean(msg.show_onboarding);
+    if (q !== "" || msg.show_onboarding) {
+      state.quickTourOnly = false;
+    }
+    state.showOnboarding = Boolean(msg.show_onboarding) || (state.quickTourOnly && q === "");
     state.searchDiagnostic =
       msg.search_diagnostic && typeof msg.search_diagnostic === "object"
         ? msg.search_diagnostic
@@ -5157,6 +6188,8 @@
     renderIfDirty("onboardingCard", computeOnboardingCardSig, renderOnboardingCard);
     renderResults();
     renderIfDirty("clipboardDetailPane", computeClipboardDetailPaneSig, renderClipboardDetailPane);
+    renderBrowserTabDetailPane();
+    renderQuickTourReturnBar();
     renderIfDirty("aiStreamCard", computeAiStreamCardSig, renderAiStreamCard);
     renderIfDirty("scriptArgPromptCard", computeScriptArgPromptCardSig, renderScriptArgPromptCard);
     renderIfDirty("scriptOutputCard", computeScriptOutputCardSig, renderScriptOutputCard);
@@ -5180,6 +6213,8 @@
     renderOnboardingCard();
     renderResults();
     renderClipboardDetailPane();
+    renderBrowserTabDetailPane();
+    renderQuickTourReturnBar();
     renderAiStreamCard();
     renderScriptArgPromptCard();
     renderScriptOutputCard();
@@ -5357,6 +6392,23 @@
         renderContextMenu();
         break;
 
+      case "show_quick_tour":
+        if (dom.searchInput) {
+          dom.searchInput.value = "";
+          lastSentQuery = "";
+        }
+        state.query = "";
+        state.scopeStack = [];
+        state.aiStream = null;
+        state.scriptOutput = null;
+        state.scriptArgPrompt = null;
+        state.quickTourOnly = true;
+        state.showOnboarding = true;
+        state.onboardingStep = 0;
+        renderAll();
+        focusSearchInputIfEligible();
+        break;
+
       case "toast":
         showToast(msg.message, msg.is_error);
         break;
@@ -5377,6 +6429,11 @@
       renderIfDirty("filterHints", computeFilterHintsSig, renderFilterHints);
       return;
     }
+    if (query.trim().length > 0 && state.quickTourOnly) {
+      state.quickTourOnly = false;
+      state.showOnboarding = false;
+      renderIfDirty("onboardingCard", computeOnboardingCardSig, renderOnboardingCard);
+    }
     lastSentQuery = query;
     clientQueryGen += 1;
     resetImagePaginationState();
@@ -5393,7 +6450,7 @@
   }
 
   const FILTER_CMD_PREFIXES = new Set([
-    "ai", "tr", "qa", "?", "cb", "clip", "sn", "win", "img", "bm",
+    "ai", "tr", "qa", "?", "cb", "clip", "sn", "win", "img", "bm", "tab", "tabs", "标签页",
     "g", "bd", "zh", "gh", "wiki", "map", "译", "翻译", "问",
   ]);
 
@@ -5671,6 +6728,10 @@
       closeScriptCard();
       return;
     }
+    if (state.quickTourOnly && state.showOnboarding) {
+      finishOnboarding(true);
+      return;
+    }
     if (dom.searchInput && dom.searchInput.value.length > 0) {
       dom.searchInput.value = "";
       state.navigatedSelection = false;
@@ -5778,17 +6839,27 @@
     );
     if (dist >= 6) {
       const dragIndex = pendingRowDrag.index;
+      const dragRow = pendingRowDrag.row || state.results[dragIndex] || null;
       const dragExpectedId = pendingRowDrag.expectedId;
       const dragResultsGen = pendingRowDrag.resultsGen;
+      const explicitPaths = pendingRowDrag.explicitPaths || null;
       pendingRowDrag = null;
       if (hasPendingQueryAck()) return;
       suppressRowClickUntil = Date.now() + 450;
-      postToHost({
+      const dragPaths =
+        Array.isArray(explicitPaths) && explicitPaths.length > 0
+          ? explicitPaths
+          : resolveDragPathsForRow(dragRow, dragIndex);
+      const msg = {
         type: "start_file_drag",
         index: dragIndex,
         expected_id: dragExpectedId,
         results_gen: dragResultsGen,
-      });
+      };
+      if (Array.isArray(dragPaths) && dragPaths.length > 0) {
+        msg.paths = dragPaths;
+      }
+      postToHost(msg);
     }
   });
 
@@ -5872,6 +6943,69 @@
     postToHost({ type: "strip_captured_context" });
     dom.searchInput.focus();
   });
+
+  if (dom.quickTourReturnBtn) {
+    dom.quickTourReturnBtn.addEventListener("click", () => {
+      returnToQuickTour();
+    });
+  }
+
+  if (dom.quickTourReturnDismissBtn) {
+    dom.quickTourReturnDismissBtn.addEventListener("click", () => {
+      state.quickTourReturnStep = null;
+      renderQuickTourReturnBar();
+      if (dom.searchInput) dom.searchInput.focus();
+    });
+  }
+
+  if (dom.browserTabActivateBtn) {
+    dom.browserTabActivateBtn.addEventListener("click", () => {
+      postActivateRow(state.selectedIndex, false);
+    });
+  }
+
+  if (dom.browserTabCopyUrlBtn) {
+    dom.browserTabCopyUrlBtn.addEventListener("click", () => {
+      runSelectedBrowserTabContextAction("tab_copy_url");
+    });
+  }
+
+  if (dom.browserTabCopyMdBtn) {
+    dom.browserTabCopyMdBtn.addEventListener("click", () => {
+      runSelectedBrowserTabContextAction("tab_copy_markdown");
+    });
+  }
+
+  if (dom.browserTabCloseBtn) {
+    dom.browserTabCloseBtn.addEventListener("click", () => {
+      runSelectedBrowserTabContextAction("tab_close");
+    });
+  }
+
+  if (dom.multiSelectBar) {
+    dom.multiSelectBar.addEventListener("pointerdown", (ev) => {
+      if (
+        ev.button !== 0 ||
+        state.selectedFilePaths.length === 0 ||
+        (ev.target &&
+          typeof ev.target.closest === "function" &&
+          ev.target.closest("button"))
+      ) {
+        return;
+      }
+      const dragPaths = dedupeDragPaths(state.selectedFilePaths);
+      if (dragPaths.length === 0) return;
+      pendingRowDrag = {
+        index: 0,
+        row: null,
+        expectedId: "multi-select-bar",
+        resultsGen: state.resultsGen,
+        explicitPaths: dragPaths,
+        startX: ev.clientX,
+        startY: ev.clientY,
+      };
+    });
+  }
 
   if (dom.multiSelectAskBtn) {
     dom.multiSelectAskBtn.addEventListener("click", () => {
@@ -6124,11 +7258,44 @@
     });
   }
 
+  if (dom.clipboardDetailImageWrap) {
+    dom.clipboardDetailImageWrap.addEventListener("pointerdown", (ev) => {
+      if (
+        ev.button !== 0 ||
+        ev.ctrlKey ||
+        ev.shiftKey ||
+        ev.metaKey ||
+        state.panelMode !== "clipboard"
+      ) {
+        return;
+      }
+      const idx = state.selectedIndex;
+      const row = state.results[idx];
+      if (!canDragResultRow(row)) return;
+      pendingRowDrag = {
+        index: idx,
+        row,
+        expectedId: row && row.id != null ? String(row.id) : null,
+        resultsGen: state.resultsGen,
+        startX: ev.clientX,
+        startY: ev.clientY,
+      };
+    });
+  }
+
   if (dom.clipboardCopyBtn) {
     dom.clipboardCopyBtn.addEventListener("click", () => {
       const item = findSelectedClipboardItem();
       if (!item) return;
       postToHost({ type: "clipboard_action", action: "copy", id: item.id });
+    });
+  }
+
+  if (dom.clipboardOcrBtn) {
+    dom.clipboardOcrBtn.addEventListener("click", () => {
+      const item = findSelectedClipboardItem();
+      if (!item || !canRunClipboardOcrOnItem(item)) return;
+      postToHost({ type: "clipboard_action", action: "ocr", id: item.id });
     });
   }
 
@@ -6643,6 +7810,24 @@
       return;
     }
 
+    // 30-Second Quick Tour keyboard navigation (ArrowLeft / ArrowRight when search input is empty)
+    if (
+      state.quickTourOnly &&
+      isOnboardingVisible() &&
+      noModifiers &&
+      (!dom.searchInput || dom.searchInput.value.length === 0) &&
+      (key === "ArrowRight" || key === "ArrowLeft")
+    ) {
+      e.preventDefault();
+      const curStep = Math.max(0, Math.min(2, state.onboardingStep || 0));
+      const nextStep = key === "ArrowRight" ? Math.min(2, curStep + 1) : Math.max(0, curStep - 1);
+      if (nextStep !== curStep) {
+        state.onboardingStep = nextStep;
+        renderOnboardingCard();
+      }
+      return;
+    }
+
     // Local Quick Switch fallback navigation when query empty and host returned banner folders
     if (isLocalQuickSwitchMode()) {
       if (key === "ArrowDown") {
@@ -7137,6 +8322,10 @@
       toggleClipboardSelectedId,
       renderClipboardDetailPane,
       renderClipboardMultiBar,
+      renderBrowserTabDetailPane,
+      renderQuickTourReturnBar,
+      returnToQuickTour,
+      prefillFromTour,
       handleEscape,
       emitQueryChanged,
       handleHostMessage,

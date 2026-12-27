@@ -5,6 +5,7 @@ pub mod agent_window;
 pub mod ai_tools;
 pub mod apps;
 pub mod bookmarks;
+pub mod browser_tabs;
 pub mod calc;
 pub mod clipboard;
 pub mod currency;

@@ -143,12 +143,15 @@ final class ClipboardFeedbackController {
         soundEnabled: Bool = true,
         hudEnabled: Bool = true,
         chinese: Bool = false,
+        customStatusText: String? = nil,
+        customSymbolName: String? = nil,
         now: TimeInterval = ProcessInfo.processInfo.systemUptime
     ) -> Bool {
         guard soundEnabled || hudEnabled else { return false }
         guard debouncer.shouldEmit(action: action, key: key, now: now) else { return false }
 
-        let statusText = action.statusText(chinese: chinese)
+        let statusText = customStatusText ?? action.statusText(chinese: chinese)
+        let symbolName = customSymbolName ?? action.symbolName
         emittedCount += 1
         lastAction = action
         lastStatusText = statusText
@@ -159,7 +162,7 @@ final class ClipboardFeedbackController {
             playSound(for: action)
         }
         if hudEnabled {
-            showHUD(symbolName: action.symbolName, statusText: statusText)
+            showHUD(symbolName: symbolName, statusText: statusText)
         }
         return true
     }

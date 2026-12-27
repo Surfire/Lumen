@@ -25,6 +25,8 @@ pub struct HostCore {
     pub(super) clipboard_writer: crate::clipboard::ClipboardAsyncWriter,
     pub(super) clipboard_tracker: Arc<Mutex<ClipboardTracker>>,
     pub(super) bookmarks: BookmarkLibrary,
+    pub(super) browser_tabs: Arc<BrowserTabCache>,
+    pub(super) browser_tab_provider: Arc<dyn BrowserTabProvider>,
     pub(super) scripts: ScriptCatalog,
     pub(super) secrets: SecretStore,
     pub(super) captured_context: Option<Arc<CapturedContext>>,
@@ -54,6 +56,8 @@ pub struct HostCore {
     pub(super) ime_composing: bool,
     pub(super) hotkey_status: HotKeyStatus,
     pub(super) clipboard_hotkey_status: Option<HotKeyStatus>,
+    pub(super) tiling_hotkey_statuses:
+        std::collections::HashMap<lumen_domain::window_layout::TilingHotkeyAction, HotKeyStatus>,
     pub(super) hotkey_recording: bool,
     pub(super) panel_keybinding_recording: bool,
     pub(super) pending_keybinding_conflict: Option<crate::protocol::KeybindingConflictView>,
@@ -107,6 +111,7 @@ pub struct HostCore {
     pub(super) dialog_dismissed_in_show: bool,
     pub(super) cold_selection_retried_in_show: bool,
     pub(super) recent_files_pending_in_show: bool,
+    pub(super) quick_tour_open: bool,
     pub(super) image_search_limit: usize,
     pub(super) image_search_loading_more: bool,
     pub(super) has_more_images: bool,
@@ -228,6 +233,21 @@ impl HostCore {
                     shortcut: cfg.format_shortcut(),
                     conflict: None,
                 });
+        let tiling_hotkey_statuses = normalized_settings
+            .tiling_hotkeys
+            .configured_entries()
+            .into_iter()
+            .map(|(action, cfg)| {
+                (
+                    action,
+                    HotKeyStatus {
+                        active: false,
+                        shortcut: cfg.format_shortcut(),
+                        conflict: None,
+                    },
+                )
+            })
+            .collect();
         let resolved_locale = normalized_settings
             .locale
             .clone()
@@ -249,6 +269,8 @@ impl HostCore {
             clipboard_writer: crate::clipboard::ClipboardAsyncWriter::new(),
             clipboard_tracker: Arc::new(Mutex::new(ClipboardTracker::new(initial_clipboard_seq()))),
             bookmarks,
+            browser_tabs: Arc::new(BrowserTabCache::new()),
+            browser_tab_provider: default_browser_tab_provider(),
             scripts,
             secrets,
             captured_context: None,
@@ -278,6 +300,7 @@ impl HostCore {
             ime_composing: false,
             hotkey_status,
             clipboard_hotkey_status,
+            tiling_hotkey_statuses,
             hotkey_recording: false,
             panel_keybinding_recording: false,
             pending_keybinding_conflict: None,
@@ -334,6 +357,7 @@ impl HostCore {
             dialog_dismissed_in_show: false,
             cold_selection_retried_in_show: false,
             recent_files_pending_in_show: false,
+            quick_tour_open: false,
             image_search_limit: crate::search::INITIAL_IMAGE_SEARCH_LIMIT,
             image_search_loading_more: false,
             has_more_images: false,
@@ -371,6 +395,7 @@ impl HostCore {
             core.engine
                 .set_file_indexing_enabled(core.settings.file_indexing_enabled);
         }
+        let _ = core.sweep_expired_clipboard_items(current_unix_ms());
         core.refresh_results();
         core
     }
@@ -484,6 +509,82 @@ impl HostCore {
         self.settings.clipboard_hotkey
     }
 
+    pub fn tiling_hotkeys_config(&self) -> crate::settings::TilingHotkeysConfig {
+        self.settings.tiling_hotkeys
+    }
+
+    pub fn browser_tabs_handle(&self) -> Arc<BrowserTabCache> {
+        Arc::clone(&self.browser_tabs)
+    }
+
+    pub fn browser_tab_provider_handle(&self) -> Arc<dyn BrowserTabProvider> {
+        Arc::clone(&self.browser_tab_provider)
+    }
+
+    pub fn set_browser_tab_provider(&mut self, provider: Arc<dyn BrowserTabProvider>) {
+        self.browser_tab_provider = provider;
+        self.browser_tabs.invalidate();
+    }
+
+    pub fn set_tiling_hotkey_status(
+        &mut self,
+        action: lumen_domain::window_layout::TilingHotkeyAction,
+        status: Option<HotKeyStatus>,
+    ) {
+        if let Some(ref st) = status
+            && !st.active
+            && let Some(conflict) = st.conflict.as_deref()
+        {
+            self.record_diagnostic(
+                "WARN",
+                "tiling_hotkey",
+                format!(
+                    "registration failed for {} ({}): {conflict}",
+                    action.as_str(),
+                    st.shortcut
+                ),
+            );
+        }
+        match status {
+            Some(st) => {
+                self.tiling_hotkey_statuses.insert(action, st);
+            }
+            None => {
+                self.tiling_hotkey_statuses.remove(&action);
+            }
+        }
+    }
+
+    pub fn handle_tiling_hotkey_rebind_failed(
+        &mut self,
+        action: lumen_domain::window_layout::TilingHotkeyAction,
+        prev_cfg: Option<HotKeyConfig>,
+        prev_status: Option<HotKeyStatus>,
+        toast_msg: String,
+    ) -> Vec<HostEffect> {
+        self.settings_mut().tiling_hotkeys.set(action, prev_cfg);
+        self.set_tiling_hotkey_status(action, prev_status);
+        let mut effects = self.persist_settings();
+        effects.push(self.settings_snapshot_effect());
+        effects.push(toast_error(toast_msg));
+        effects
+    }
+
+    /// Sweeps unpinned sensitive clipboard items whose TTL has elapsed (`#168`),
+    /// scheduling an asynchronous disk flush whenever expired entries are evicted.
+    pub fn sweep_expired_clipboard_items(&mut self, now_ms: u64) -> usize {
+        let removed = self.clipboard.purge_expired(now_ms);
+        if removed > 0 {
+            self.schedule_clipboard_save();
+        }
+        removed
+    }
+
+    /// Returns the earliest pending auto-expiry timestamp among unpinned clipboard items.
+    pub fn next_clipboard_expiry_ms(&self) -> Option<u64> {
+        self.clipboard.next_expiry_ms()
+    }
+
     pub fn set_hotkey_status(&mut self, status: HotKeyStatus) {
         if !status.active
             && let Some(conflict) = status.conflict.as_deref()
@@ -512,7 +613,7 @@ impl HostCore {
     }
 
     pub(super) fn app_build_number() -> &'static str {
-        option_env!("LUMEN_BUILD_NUMBER").unwrap_or("95")
+        option_env!("LUMEN_BUILD_NUMBER").unwrap_or("96")
     }
 
     pub fn record_diagnostic(&mut self, level: &str, component: &str, message: impl AsRef<str>) {
@@ -973,19 +1074,24 @@ impl HostCore {
         if let Ok(mut tracker) = self.clipboard_tracker.lock() {
             tracker.record_system_change(seq, sensitive, Instant::now());
         }
+        let now_ms = current_unix_ms();
+        let purged = self.clipboard.purge_expired(now_ms);
         if self.settings.clipboard_enabled
             && !sensitive
             && let Some(raw) = text
             && !raw.trim().is_empty()
         {
-            let now_ms = current_unix_ms();
+            let ttl_secs = self.settings.clipboard_sensitive_ttl_secs;
             let outcome = self
                 .clipboard
-                .record_text_with_outcome(&raw, now_ms, source_app);
-            if outcome.did_mutate() {
+                .record_text_with_ttl(&raw, now_ms, source_app, ttl_secs);
+            if outcome.did_mutate() || purged > 0 {
                 self.schedule_clipboard_save();
             }
             return outcome;
+        }
+        if purged > 0 {
+            self.schedule_clipboard_save();
         }
         crate::clipboard::ClipboardRecordOutcome::Skipped
     }
@@ -1018,18 +1124,22 @@ impl HostCore {
         if let Ok(mut tracker) = self.clipboard_tracker.lock() {
             tracker.record_system_change(seq, sensitive, Instant::now());
         }
+        let now_ms = current_unix_ms();
+        let purged = self.clipboard.purge_expired(now_ms);
         if self.settings.clipboard_enabled && !sensitive && !png_bytes.is_empty() {
-            let now_ms = current_unix_ms();
             let outcome = self.clipboard.record_image_with_outcome(
                 &png_bytes,
                 thumbnail_data_uri,
                 source_app,
                 now_ms,
             );
-            if outcome.did_mutate() {
+            if outcome.did_mutate() || purged > 0 {
                 self.schedule_clipboard_save();
             }
             return outcome;
+        }
+        if purged > 0 {
+            self.schedule_clipboard_save();
         }
         crate::clipboard::ClipboardRecordOutcome::Skipped
     }
@@ -1054,15 +1164,19 @@ impl HostCore {
         if let Ok(mut tracker) = self.clipboard_tracker.lock() {
             tracker.record_system_change(seq, sensitive, Instant::now());
         }
+        let now_ms = current_unix_ms();
+        let purged = self.clipboard.purge_expired(now_ms);
         if self.settings.clipboard_enabled && !sensitive && !paths.is_empty() {
-            let now_ms = current_unix_ms();
             let outcome = self
                 .clipboard
                 .record_files_with_outcome(paths, source_app, now_ms);
-            if outcome.did_mutate() {
+            if outcome.did_mutate() || purged > 0 {
                 self.schedule_clipboard_save();
             }
             return outcome;
+        }
+        if purged > 0 {
+            self.schedule_clipboard_save();
         }
         crate::clipboard::ClipboardRecordOutcome::Skipped
     }
@@ -1231,6 +1345,8 @@ impl HostCore {
         self.dialog_dismissed_in_show = false;
         self.cold_selection_retried_in_show = false;
         self.recent_files_pending_in_show = false;
+        self.quick_tour_open = false;
+        let _ = self.sweep_expired_clipboard_items(current_unix_ms());
         self.last_foreground_hwnd = foreground_hwnd;
         self.captured_context = immediate_context.map(Arc::new);
         self.ai_card_open = false;
@@ -1253,6 +1369,8 @@ impl HostCore {
         self.dialog_dismissed_in_show = false;
         self.cold_selection_retried_in_show = false;
         self.recent_files_pending_in_show = false;
+        self.quick_tour_open = false;
+        let _ = self.sweep_expired_clipboard_items(current_unix_ms());
         self.last_foreground_hwnd = foreground_hwnd;
         self.captured_context = None;
         self.ai_card_open = false;
@@ -1392,6 +1510,8 @@ impl HostCore {
         self.context_stripped_in_show = false;
         self.dialog_dismissed_in_show = false;
         self.cold_selection_retried_in_show = false;
+        self.quick_tour_open = false;
+        let _ = self.sweep_expired_clipboard_items(current_unix_ms());
         self.last_foreground_hwnd = foreground_hwnd;
         self.captured_context = captured_context.map(Arc::new);
         self.ai_card_open = false;
@@ -1429,6 +1549,7 @@ impl HostCore {
 
     pub fn open_clipboard_history(&mut self) -> Vec<HostEffect> {
         self.dismiss_transient_state();
+        let _ = self.sweep_expired_clipboard_items(current_unix_ms());
         self.mode = Some("clipboard".into());
         self.refresh_results();
         self.pending_force_query_sync.store(true, Ordering::Release);
@@ -1442,7 +1563,7 @@ impl HostCore {
     }
 
     pub fn should_show_onboarding(&self) -> bool {
-        !self.settings.onboarding_completed
+        (!self.settings.onboarding_completed || self.quick_tour_open)
             && self.active_dialog.is_none()
             && self.query.trim().is_empty()
             && self.scope_stack.is_empty()
@@ -1495,7 +1616,12 @@ impl HostCore {
             h += 38;
         }
         if self.should_show_onboarding() {
-            h = h.max(shell_chrome + 268);
+            if self.quick_tour_open {
+                w = w.max(840);
+                h = h.max(shell_chrome + 476);
+            } else {
+                h = h.max(shell_chrome + 268);
+            }
         }
         let showing_filter_hints = !empty_query
             && !self.ai_card_open
@@ -1871,11 +1997,27 @@ impl HostCore {
         };
 
         let resolved_keybindings = self.settings.resolved_keybindings();
-        let keybinding_external_conflicts = crate::hotkey::probe_external_keybinding_conflicts(
+        let own_tiling_globals: Vec<HotKeyConfig> = self
+            .settings
+            .tiling_hotkeys
+            .configured_entries()
+            .into_iter()
+            .map(|(_, cfg)| cfg)
+            .collect();
+        let keybinding_external_conflicts = probe_external_keybinding_conflicts_with_extra(
             &resolved_keybindings,
             self.settings.hotkey,
             self.settings.clipboard_hotkey,
+            &own_tiling_globals,
         );
+        let tiling_hotkey_statuses = lumen_domain::window_layout::TilingHotkeyAction::ALL
+            .into_iter()
+            .filter_map(|action| {
+                self.tiling_hotkey_statuses
+                    .get(&action)
+                    .map(|st| (action.as_str().to_string(), HotKeyStatusView::from(st)))
+            })
+            .collect();
         SettingsSnapshot {
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             app_build: Self::app_build_number().to_string(),
@@ -1889,6 +2031,7 @@ impl HostCore {
                 .clipboard_hotkey_status
                 .as_ref()
                 .map(HotKeyStatusView::from),
+            tiling_hotkey_statuses,
             hotkey_modifiers: self.settings.hotkey.modifiers,
             hotkey_vk: self.settings.hotkey.vk,
             hotkey_double_tap: self
@@ -1910,10 +2053,12 @@ impl HostCore {
             clipboard_feedback_sound: self.settings.clipboard_feedback_sound,
             clipboard_feedback_hud: self.settings.clipboard_feedback_hud,
             clipboard_limit: self.settings.clipboard_limit,
+            clipboard_sensitive_ttl_secs: self.settings.clipboard_sensitive_ttl_secs,
             clipboard_ignored_apps: self.settings.clipboard_ignored_apps.clone(),
             clipboard_items: self.clipboard.items.iter().map(|i| i.to_view()).collect(),
             selection_enabled: self.settings.selection_enabled,
             bookmarks_enabled: self.settings.bookmarks_enabled,
+            browser_tabs_blend_enabled: self.settings.browser_tabs_blend_enabled,
             currency_auto_refresh: self.settings.currency_auto_refresh,
             currency_updated_at: self.currency_store.updated_at(),
             explorer_quicklook_enabled: self.settings.explorer_quicklook_enabled,

@@ -11,6 +11,7 @@ public enum LumenCommandResolution: Equatable, Sendable {
     case image(String)
     case clipboard(String)
     case window(String)
+    case browserTabs(String)
     case web(commandID: String, title: String, url: URL)
 }
 
@@ -61,6 +62,35 @@ public struct LumenHTTPSQueryLink: Sendable {
 }
 
 public struct LumenCommandCatalog: Sendable {
+    /// 5 workflow categories displayed in the `?` Command Palette (`#169`).
+    public enum PaletteCategory: String, CaseIterable, Equatable, Sendable {
+        case searchPreview = "search_preview"
+        case windowTiling = "window_tiling"
+        case clipboardSnippets = "clipboard_snippets"
+        case localAI = "local_ai"
+        case tabsScripts = "tabs_scripts"
+
+        public var titleKey: String {
+            switch self {
+            case .searchPreview: return "palette.cat.search_preview"
+            case .windowTiling: return "palette.cat.window_tiling"
+            case .clipboardSnippets: return "palette.cat.clipboard_snippets"
+            case .localAI: return "palette.cat.local_ai"
+            case .tabsScripts: return "palette.cat.tabs_scripts"
+            }
+        }
+
+        public var symbolName: String {
+            switch self {
+            case .searchPreview: return "magnifyingglass"
+            case .windowTiling: return "rectangle.split.2x1"
+            case .clipboardSnippets: return "clipboard"
+            case .localAI: return "sparkles"
+            case .tabsScripts: return "safari"
+            }
+        }
+    }
+
     public struct Entry: Equatable, Sendable {
         public let keyword: String
         public let title: String
@@ -68,6 +98,9 @@ public struct LumenCommandCatalog: Sendable {
         public let destinationHost: String?
         public let isFilter: Bool
         public let exampleHint: String?
+        public let exampleHintZh: String?
+        public let category: PaletteCategory
+        private let customFillText: String?
 
         public init(
             keyword: String,
@@ -75,7 +108,10 @@ public struct LumenCommandCatalog: Sendable {
             commandID: String,
             destinationHost: String?,
             isFilter: Bool = false,
-            exampleHint: String? = nil
+            exampleHint: String? = nil,
+            exampleHintZh: String? = nil,
+            category: PaletteCategory = .tabsScripts,
+            customFillText: String? = nil
         ) {
             self.keyword = keyword
             self.title = title
@@ -83,28 +119,115 @@ public struct LumenCommandCatalog: Sendable {
             self.destinationHost = destinationHost
             self.isFilter = isFilter
             self.exampleHint = exampleHint
+            self.exampleHintZh = exampleHintZh
+            self.category = category
+            self.customFillText = customFillText
         }
 
         /// Commands append a trailing space; filter prefixes stay flush so `QueryFilterHints` opens immediately.
-        public var fillText: String { isFilter ? keyword : keyword + " " }
+        public var fillText: String {
+            if let customFillText { return customFillText }
+            return isFilter ? keyword : keyword + " "
+        }
+
+        public func localizedExample(chinese: Bool) -> String? {
+            if chinese, let exampleHintZh { return exampleHintZh }
+            return exampleHint ?? exampleHintZh
+        }
     }
 
     public static let filterDiscoveryEntries: [Entry] = [
-        .init(keyword: "s:", title: "Filter by Size", commandID: "filter:size",
-              destinationHost: nil, isFilter: true, exampleHint: "s:>10mb · s:<1mb"),
-        .init(keyword: "m:", title: "Filter by Modified Date", commandID: "filter:modified",
-              destinationHost: nil, isFilter: true, exampleHint: "m:today · m:7d"),
-        .init(keyword: "kind:", title: "Filter by File Kind", commandID: "filter:kind",
-              destinationHost: nil, isFilter: true, exampleHint: "folder · doc · image · code"),
-        .init(keyword: "ext:", title: "Filter by Extension", commandID: "filter:ext",
-              destinationHost: nil, isFilter: true, exampleHint: "ext:pdf · ext:md · ext:xlsx")
+        .init(
+            keyword: "s:",
+            title: "Filter by Size",
+            commandID: "filter:size",
+            destinationHost: nil,
+            isFilter: true,
+            exampleHint: "s:>10mb · s:<1mb → Size filter",
+            exampleHintZh: "s:>10mb · s:<1mb → 按大小筛选",
+            category: .searchPreview
+        ),
+        .init(
+            keyword: "m:",
+            title: "Filter by Modified Date",
+            commandID: "filter:modified",
+            destinationHost: nil,
+            isFilter: true,
+            exampleHint: "m:today · m:7d → Modified date",
+            exampleHintZh: "m:today · m:7d → 按修改时间",
+            category: .searchPreview
+        ),
+        .init(
+            keyword: "kind:",
+            title: "Filter by File Kind",
+            commandID: "filter:kind",
+            destinationHost: nil,
+            isFilter: true,
+            exampleHint: "kind:doc · kind:code → File kind",
+            exampleHintZh: "kind:doc · kind:code → 按文件类型",
+            category: .searchPreview
+        ),
+        .init(
+            keyword: "ext:",
+            title: "Filter by Extension",
+            commandID: "filter:ext",
+            destinationHost: nil,
+            isFilter: true,
+            exampleHint: "ext:pdf · ext:xlsx → Extension",
+            exampleHintZh: "ext:pdf · ext:xlsx → 按扩展名",
+            category: .searchPreview
+        ),
+    ]
+
+    public static let windowPaletteEntries: [Entry] = [
+        .init(
+            keyword: "win",
+            title: "Window Management",
+            commandID: "window",
+            destinationHost: nil,
+            exampleHint: "win 21 → 2:1 split · win left → Left half",
+            exampleHintZh: "win 21 → 2:1 分屏 · win left → 左半屏",
+            category: .windowTiling
+        ),
+        .init(
+            keyword: "win 21",
+            title: "2:1 Split Ratio",
+            commandID: "window:ratio21",
+            destinationHost: nil,
+            exampleHint: "win 21 → 2:1 split (67% / 33%)",
+            exampleHintZh: "win 21 → 2:1 比例分屏",
+            category: .windowTiling,
+            customFillText: "win 21"
+        ),
+        .init(
+            keyword: "win swap",
+            title: "Swap Two Windows",
+            commandID: "window:swap",
+            destinationHost: nil,
+            exampleHint: "win swap → Swap two tiled windows",
+            exampleHintZh: "win swap → 互换双窗",
+            category: .windowTiling,
+            customFillText: "win swap"
+        ),
+        .init(
+            keyword: "win rotate",
+            title: "Rotate Tiled Windows",
+            commandID: "window:rotate",
+            destinationHost: nil,
+            exampleHint: "win rotate → Rotate 2–4 windows",
+            exampleHintZh: "win rotate → 顺时针轮换窗口",
+            category: .windowTiling,
+            customFillText: "win rotate"
+        ),
     ]
 
     public static let maximumURLArgumentBytes = 2_048
     public static let maximumQuestionBytes = 16_384
-    private static let reservedVerbs: Set<String> = ["ai", "qa", "tr", "translate", "img", "cb", "clip", "win"]
+    private static let reservedVerbs: Set<String> = [
+        "ai", "qa", "tr", "translate", "img", "cb", "clip", "win", "tab",
+    ]
     private static let defaultLinks = builtInLinks([
-        ("google", "g", "Search Google", "https://www.google.com/search", "q")
+        ("google", "g", "Search Google", "https://www.google.com/search", "q"),
     ])
     private static let optionalLinksZH = optionalBuiltInLinks(chinese: true)
     private static let optionalLinksEN = optionalBuiltInLinks(chinese: false)
@@ -115,7 +238,7 @@ public struct LumenCommandCatalog: Sendable {
             ("github", "gh", "Search GitHub", "https://github.com/search", "q"),
             ("wikipedia", "wiki", "Search Wikipedia",
              chinese ? "https://zh.wikipedia.org/w/index.php" : "https://en.wikipedia.org/w/index.php", "search"),
-            ("maps", "map", "Search Maps", "https://www.google.com/maps/search/", "query")
+            ("maps", "map", "Search Maps", "https://www.google.com/maps/search/", "query"),
         ])
     }
 
@@ -133,7 +256,7 @@ public struct LumenCommandCatalog: Sendable {
     /// opt-in built-ins so enabling those searches cannot redirect an existing alias.
     public init(includeOptionalLinks: Bool = false, additionalLinks: [LumenHTTPSQueryLink] = [], chinese: Bool = true) {
         var table: [String: LumenHTTPSQueryLink] = [:]
-        var usedIDs = Set(["qa", "translate", "discover", "img", "clipboard", "window"])
+        var usedIDs = Set(["qa", "translate", "discover", "img", "clipboard", "window", "tab"])
         let optionals = includeOptionalLinks ? (chinese ? Self.optionalLinksZH : Self.optionalLinksEN) : []
         for link in Self.defaultLinks + additionalLinks + optionals {
             guard !Self.reservedVerbs.contains(link.keyword), table[link.keyword] == nil,
@@ -144,36 +267,118 @@ public struct LumenCommandCatalog: Sendable {
     }
 
     public var entries: [Entry] {
-        [.init(keyword: "?", title: "Browse Commands", commandID: "discover", destinationHost: nil),
-         .init(keyword: "ai", title: "AI Assistant", commandID: "qa", destinationHost: nil),
-         .init(keyword: "tr", title: "Translate", commandID: "translate", destinationHost: nil),
-         .init(keyword: "img", title: "Search Images", commandID: "img", destinationHost: nil),
-         .init(keyword: "cb", title: "Clipboard History", commandID: "clipboard", destinationHost: nil),
-         .init(keyword: "win", title: "Window Management", commandID: "window", destinationHost: nil)]
+        [
+            .init(keyword: "?", title: "Browse Commands", commandID: "discover", destinationHost: nil, category: .searchPreview),
+            .init(
+                keyword: "ai",
+                title: "AI Assistant",
+                commandID: "qa",
+                destinationHost: nil,
+                exampleHint: "ai summarize folder → Local AI",
+                exampleHintZh: "ai 总结目录要点 → 本地 AI 助手",
+                category: .localAI
+            ),
+            .init(
+                keyword: "tr",
+                title: "Translate",
+                commandID: "translate",
+                destinationHost: nil,
+                exampleHint: "tr Hello → Instant translation",
+                exampleHintZh: "tr Hello → 即时多语翻译",
+                category: .localAI
+            ),
+            .init(
+                keyword: "img",
+                title: "Search Images",
+                commandID: "img",
+                destinationHost: nil,
+                exampleHint: "img deer → Offline image search",
+                exampleHintZh: "img 鹿 → 离线搜图",
+                category: .localAI
+            ),
+            .init(
+                keyword: "cb",
+                title: "Clipboard History",
+                commandID: "clipboard",
+                destinationHost: nil,
+                exampleHint: "cb invoice → History & offline OCR",
+                exampleHintZh: "cb 发票 → 剪贴板与离线 OCR",
+                category: .clipboardSnippets
+            ),
+            .init(
+                keyword: "win",
+                title: "Window Management",
+                commandID: "window",
+                destinationHost: nil,
+                exampleHint: "win 21 → 2:1 split · win swap → Swap",
+                exampleHintZh: "win 21 → 2:1 分屏 · win swap → 互换双窗",
+                category: .windowTiling
+            ),
+            .init(
+                keyword: "tab",
+                title: "Open Browser Tabs",
+                commandID: "tab",
+                destinationHost: nil,
+                exampleHint: "tab github → Switch browser tab",
+                exampleHintZh: "tab github → 切换浏览器标签页",
+                category: .tabsScripts
+            ),
+        ]
         + links.values.sorted { $0.keyword < $1.keyword }.map {
-            Entry(keyword: $0.keyword, title: $0.title, commandID: $0.commandID, destinationHost: $0.destinationHost)
+            Entry(
+                keyword: $0.keyword,
+                title: $0.title,
+                commandID: $0.commandID,
+                destinationHost: $0.destinationHost,
+                exampleHint: "\($0.keyword) rust → \($0.destinationHost)",
+                exampleHintZh: "\($0.keyword) rust → \($0.destinationHost)",
+                category: .tabsScripts
+            )
         }
+    }
+
+    /// Categorized entries for the `?` Command Palette across all 5 workflow groups (`#169`).
+    public var paletteEntries: [Entry] {
+        let searchGroup = Self.filterDiscoveryEntries
+        let windowGroup = Self.windowPaletteEntries
+        let clipboardGroup = entries.filter { $0.commandID == "clipboard" }
+        let aiGroup = entries.filter { ["qa", "img", "translate"].contains($0.commandID) }
+        let tabsAndLinksGroup = entries.filter { $0.category == .tabsScripts && $0.commandID != "discover" }
+        return searchGroup + windowGroup + clipboardGroup + aiGroup + tabsAndLinksGroup
     }
 
     public func resolve(_ input: String, isExistingTranslation: (String) -> Bool = { _ in false }) -> LumenCommandResolution {
         // Pass raw input to the active 0.3.2 translator; no clone of its multilingual parsing.
         if isExistingTranslation(input) { return .translation }
         if input == "?" || input == "？" { return .discovery }
-        // Bare qa/g are still searchable filenames. Except for cb/clip, a command
-        // starts at the first character and requires a space/tab. Newlines are payload only.
+
         let delimiter = input.firstIndex(where: { $0 == " " || $0 == "\t" })
         let token = input[..<(delimiter ?? input.endIndex)]
-        guard !token.isEmpty, token.utf8.count <= (delimiter == nil ? 4 : 24),
+        guard !token.isEmpty else { return .search }
+
+        // Support Chinese browser-tab prefix `标签页` / `标签页 <query>`.
+        if token == "标签页" {
+            guard let delimiter else { return .browserTabs("") }
+            let payload = input[input.index(after: delimiter)...].trimmingCharacters(in: .whitespacesAndNewlines)
+            return .browserTabs(payload)
+        }
+
+        // Bare qa/g are still searchable filenames. Except for cb/clip/win/tab, a command
+        // starts at the first character and requires a space/tab. Newlines are payload only.
+        guard token.utf8.count <= (delimiter == nil ? 4 : 24),
               token.utf8.allSatisfy({ $0 < 128 }) else { return .search }
         let keyword = token.lowercased()
         let isClipboard = keyword == "cb" || keyword == "clip"
         guard let delimiter else {
             if isClipboard { return .clipboard("") }
-            return keyword == "win" ? .window("") : .search
+            if keyword == "win" { return .window("") }
+            if keyword == "tab" { return .browserTabs("") }
+            return .search
         }
         let payload = input[input.index(after: delimiter)...].trimmingCharacters(in: .whitespacesAndNewlines)
         if isClipboard { return .clipboard(payload) }
         if keyword == "win" { return .window(payload) }
+        if keyword == "tab" { return .browserTabs(payload) }
         if keyword == "img" {
             if payload.isEmpty { return .missingArgument(commandID: "img") }
             if payload.utf8.count > 8192 { return .argumentTooLong(commandID: "img", maximumUTF8Bytes: 8192) }

@@ -44,6 +44,15 @@ pub enum ActionOutcome {
     },
     OpenUrl(String),
     EmptyRecycleBin,
+    RunClipboardOcr {
+        id: String,
+    },
+    RunBrowserTabAction {
+        action: String,
+        row_id: String,
+        title: String,
+        url: Option<String>,
+    },
 }
 
 /// Outcome of calling the Windows Recycle Bin shell API off the UI thread.
@@ -537,44 +546,59 @@ pub fn build_context_actions_for_locale_with_context(
                 destructive: false,
             },
         ],
-        ResultKind::ClipboardItem => vec![
-            ContextActionItem {
-                id: "paste_clipboard".to_string(),
-                label: t("粘贴", "Paste"),
-                shortcut: Some("Enter".to_string()),
-                destructive: false,
-            },
-            ContextActionItem {
-                id: "copy_clipboard".to_string(),
-                label: t("复制", "Copy"),
-                shortcut: Some("Shift+Enter".to_string()),
-                destructive: false,
-            },
-            ContextActionItem {
-                id: "clipboard_save_snippet".to_string(),
-                label: t("保存为常用短语…", "Save as Snippet…"),
-                shortcut: None,
-                destructive: false,
-            },
-            ContextActionItem {
-                id: "clipboard_toggle_pin".to_string(),
-                label: t("置顶 / 取消置顶", "Pin / Unpin"),
-                shortcut: None,
-                destructive: false,
-            },
-            ContextActionItem {
-                id: "clipboard_delete".to_string(),
-                label: t("删除此条", "Delete Entry"),
-                shortcut: None,
-                destructive: true,
-            },
-            ContextActionItem {
-                id: "clipboard_clear".to_string(),
-                label: t("清空未置顶历史", "Clear Unpinned"),
-                shortcut: None,
-                destructive: true,
-            },
-        ],
+        ResultKind::ClipboardItem => {
+            let is_image_clip = row.symbol.as_deref() == Some("image")
+                || matches!(row.category_badge.as_deref(), Some("IMG" | "图片"));
+            let mut items = vec![
+                ContextActionItem {
+                    id: "paste_clipboard".to_string(),
+                    label: t("粘贴", "Paste"),
+                    shortcut: Some("Enter".to_string()),
+                    destructive: false,
+                },
+                ContextActionItem {
+                    id: "copy_clipboard".to_string(),
+                    label: t("复制", "Copy"),
+                    shortcut: Some("Shift+Enter".to_string()),
+                    destructive: false,
+                },
+            ];
+            if is_image_clip {
+                items.push(ContextActionItem {
+                    id: "clipboard_ocr".to_string(),
+                    label: crate::i18n::t(locale, "clipboard.action.ocr").to_string(),
+                    shortcut: None,
+                    destructive: false,
+                });
+            }
+            items.extend([
+                ContextActionItem {
+                    id: "clipboard_save_snippet".to_string(),
+                    label: t("保存为常用短语…", "Save as Snippet…"),
+                    shortcut: None,
+                    destructive: false,
+                },
+                ContextActionItem {
+                    id: "clipboard_toggle_pin".to_string(),
+                    label: t("置顶 / 取消置顶", "Pin / Unpin"),
+                    shortcut: None,
+                    destructive: false,
+                },
+                ContextActionItem {
+                    id: "clipboard_delete".to_string(),
+                    label: t("删除此条", "Delete Entry"),
+                    shortcut: None,
+                    destructive: true,
+                },
+                ContextActionItem {
+                    id: "clipboard_clear".to_string(),
+                    label: t("清空未置顶历史", "Clear Unpinned"),
+                    shortcut: None,
+                    destructive: true,
+                },
+            ]);
+            items
+        }
         ResultKind::Dictionary => vec![ContextActionItem {
             id: "copy_value".to_string(),
             label: t("复制", "Copy"),
@@ -623,6 +647,38 @@ pub fn build_context_actions_for_locale_with_context(
                 destructive: false,
             },
         ],
+        ResultKind::BrowserTab => {
+            if matches!(row.id.as_str(), "tab:empty" | "tab:loading") {
+                Vec::new()
+            } else {
+                vec![
+                    ContextActionItem {
+                        id: "tab_activate".to_string(),
+                        label: crate::i18n::t(locale, "tab.action.activate").to_string(),
+                        shortcut: Some("Enter".to_string()),
+                        destructive: false,
+                    },
+                    ContextActionItem {
+                        id: "tab_copy_url".to_string(),
+                        label: crate::i18n::t(locale, "tab.action.copy_url").to_string(),
+                        shortcut: None,
+                        destructive: false,
+                    },
+                    ContextActionItem {
+                        id: "tab_copy_markdown".to_string(),
+                        label: crate::i18n::t(locale, "tab.action.copy_markdown").to_string(),
+                        shortcut: None,
+                        destructive: false,
+                    },
+                    ContextActionItem {
+                        id: "tab_close".to_string(),
+                        label: crate::i18n::t(locale, "tab.action.close").to_string(),
+                        shortcut: None,
+                        destructive: true,
+                    },
+                ]
+            }
+        }
         ResultKind::WindowAction | ResultKind::Script => {
             vec![ContextActionItem {
                 id: row.id.clone(),
@@ -730,6 +786,18 @@ pub fn activate_result_localized(
         }),
         ResultKind::WebQuicklink | ResultKind::Bookmark => {
             execute_action_localized("open_url", target, is_zh)
+        }
+        ResultKind::BrowserTab => {
+            if matches!(row.id.as_str(), "tab:empty" | "tab:loading") {
+                Ok(ActionOutcome::NoOp)
+            } else {
+                Ok(ActionOutcome::RunBrowserTabAction {
+                    action: "activate".to_string(),
+                    row_id: row.id.clone(),
+                    title: row.title.clone(),
+                    url: row.path.clone(),
+                })
+            }
         }
         ResultKind::SystemAction => execute_action_localized(&row.id, target, is_zh),
         ResultKind::WindowAction => Ok(ActionOutcome::RunWindowCommand(row.id.clone())),
@@ -855,6 +923,18 @@ pub fn execute_action_localized(action_id: &str, path: &str, is_zh: bool) -> Res
             Ok(ActionOutcome::PasteClipboard {
                 id: String::new(),
                 text: trimmed.to_string(),
+            })
+        }
+        "clipboard_ocr" => Ok(ActionOutcome::RunClipboardOcr {
+            id: trimmed.to_string(),
+        }),
+        "tab_activate" | "tab_close" | "tab_copy_url" | "tab_copy_markdown" => {
+            let sub_action = action_id.strip_prefix("tab_").unwrap_or("activate");
+            Ok(ActionOutcome::RunBrowserTabAction {
+                action: sub_action.to_string(),
+                row_id: trimmed.to_string(),
+                title: String::new(),
+                url: None,
             })
         }
         "run_ai_translate" => Ok(ActionOutcome::RunAi {

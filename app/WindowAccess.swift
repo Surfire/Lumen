@@ -80,6 +80,9 @@ final class AXWindowAccess<Adapter: WindowAccessAdapter>: @unchecked Sendable {
         switch command {
         case .autoTile: return autoTile(targetPID: targetPID, planner: planner, ratio: nil)
         case .autoTileRatio(let ratio): return autoTile(targetPID: targetPID, planner: planner, ratio: ratio)
+        case .swap: return swapOrRotate(targetPID: targetPID, planner: planner, swapOnly: true, clockwise: true)
+        case .rotate: return swapOrRotate(targetPID: targetPID, planner: planner, swapOnly: false, clockwise: true)
+        case .rotateCcw: return swapOrRotate(targetPID: targetPID, planner: planner, swapOnly: false, clockwise: false)
         default: break
         }
         let target = targetPID.flatMap { eligibleWindow(in: $0) }
@@ -227,6 +230,75 @@ final class AXWindowAccess<Adapter: WindowAccessAdapter>: @unchecked Sendable {
                                         from: current, to: entry.window)
                 if result.actual.map({ $0 != entry.frame }) ?? false { applied += 1 }
             }
+        }
+        return applied > 0 ? nil : .couldNotMove
+    }
+
+    private func swapOrRotate(
+        targetPID: pid_t?,
+        planner: WindowLayoutPlanner,
+        swapOnly: Bool,
+        clockwise: Bool
+    ) -> WindowActionIssue? {
+        let snapshot = adapter.onScreenSnapshot(excludingPID: ProcessInfo.processInfo.processIdentifier)
+        let candidates = snapshot.eligible.filter { $0.attributes.isEligible }
+        let target = targetPID.flatMap { eligibleWindow(in: $0) }
+        guard let anchor = target?.1
+            ?? targetPID.flatMap({ snapshot.frontmostBoundsByPID[$0] })
+            ?? candidates.first?.frame
+            ?? snapshot.unreachable.first?.frame else {
+            if let targetPID {
+                let status = adapter.appAccessibilityStatus(for: targetPID)
+                if status.apiDisabled { return .appAccessibilityUnavailable(status.appName) }
+            }
+            return .noWindow
+        }
+        guard let display = planner.displayIndex(for: planner.appKitFrame(anchor)) else { return .couldNotMove }
+        let disabledOnDisplay = snapshot.unreachable.filter {
+            $0.apiDisabled && planner.displayIndex(for: planner.appKitFrame($0.frame)) == display
+        }
+        if let blockedTarget = disabledOnDisplay.first(where: { $0.pid == targetPID }) {
+            return .appAccessibilityUnavailable(blockedTarget.appName)
+        }
+        var onDisplay = candidates.filter { planner.displayIndex(for: planner.appKitFrame($0.frame)) == display }
+        if onDisplay.count < 2, let blocked = disabledOnDisplay.first {
+            return .appAccessibilityUnavailable(blocked.appName)
+        }
+        guard onDisplay.count >= 2 else { return .noWindow }
+
+        // Ensure the active target window is included among the primary windows if on this display.
+        if let target,
+           let targetIdx = onDisplay.firstIndex(where: { $0.window == target.0 }),
+           targetIdx >= (swapOnly ? 2 : 4) {
+            let entry = onDisplay.remove(at: targetIdx)
+            onDisplay.insert(entry, at: 0)
+        }
+
+        let maxCount = swapOnly ? 2 : min(onDisplay.count, 4)
+        let primary = Array(onDisplay.prefix(maxCount))
+        let orderedIndices = WindowLayoutPlanner.orderedIndicesForRotation(primary.map(\.frame))
+        let selected = orderedIndices.map { primary[$0] }
+        let sourceFrames = selected.map(\.frame)
+
+        let targetFrames: [CGRect]? = swapOnly
+            ? WindowLayoutPlanner.swapFrames(sourceFrames)
+            : WindowLayoutPlanner.rotateFrames(sourceFrames, clockwise: clockwise)
+        guard let targetFrames, targetFrames.count == selected.count else { return .couldNotMove }
+
+        // Record pre-move frames into the `win restore` batch undo stack.
+        batchHistory = selected.map { ($0.window, $0.frame) }
+
+        let bounds = planner.axFrame(planner.displays[display].visibleFrame)
+        var applied = 0
+        for (entry, cell) in zip(selected, targetFrames) {
+            if approximatelyEqual(entry.frame, cell) {
+                applied += 1
+                continue
+            }
+            let placement = WindowLayoutPlanner.Placement(frame: cell, bounds: bounds)
+            let result = applyFrame(placement, from: entry.frame, to: entry.window)
+            let actual = result.actual ?? cell
+            if actual != entry.frame { applied += 1 }
         }
         return applied > 0 ? nil : .couldNotMove
     }

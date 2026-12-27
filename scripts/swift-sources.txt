@@ -7,6 +7,7 @@
 #   app/ExtractImageOcr.swift (standalone helper binary)
 app/PanelGeometryController.swift
 app/CommandRouter.swift
+app/QuickTourShowcase.swift
 app/OnboardingView.swift
 app/LumenI18n.swift
 app/PowerStateMonitor.swift
@@ -18,6 +19,8 @@ app/LauncherKeybindings.swift
 app/LauncherModel.swift
 app/WindowAccess.swift
 app/WindowManagement.swift
+app/TilingHotKeyManager.swift
+app/BrowserTabService.swift
 app/FileDialogBridge.swift
 app/SelectionContextBridge.swift
 app/LauncherViews.swift
@@ -30,6 +33,7 @@ app/LauncherActions.swift
 app/LauncherSystemActions.swift
 app/LauncherFileQuery.swift
 app/LauncherPreview.swift
+app/FileDragSession.swift
 app/LauncherAITools.swift
 app/LauncherShortcuts.swift
 app/SnippetLibrary.swift
@@ -48,6 +52,7 @@ app/AgentMarkdownView.swift
 app/AgentWindow.swift
 app/ClipboardStore.swift
 app/ClipboardFeedbackHUD.swift
+app/ClipboardImageOCR.swift
 app/ClipboardManager.swift
 app/ClipboardViews.swift
 app/InlinePreview.swift

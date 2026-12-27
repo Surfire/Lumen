@@ -29,6 +29,10 @@ use crate::actions::{
 };
 use crate::apps::AppCatalog;
 use crate::bookmarks::BookmarkLibrary;
+use crate::browser_tabs::{
+    BrowserTabCache, BrowserTabProvider, BrowserTabTarget, default_browser_tab_provider,
+    format_tab_markdown_or_title,
+};
 use crate::clipboard::{
     ClipboardHistoryItem, ClipboardHistoryStore, ClipboardTracker, MAX_IMAGE_PNG_BYTES,
     clipboard_image_mime_for_path,
@@ -40,7 +44,12 @@ use crate::gemma_runtime::{
     GemmaHomeStatus, GemmaUninstallReport, GemmaUninstallTarget, HardwareCapability,
     OfflineGemmaImportKind, Sha256, detect_hardware_capability, inspect_gemma_home,
 };
-use crate::hotkey::{HotKeyConfig, HotKeyStatus};
+use crate::hotkey::{
+    HotKeyConfig, HotKeyStatus, parse_tiling_hotkey_action,
+    probe_external_keybinding_conflicts_with_extra,
+};
+#[cfg(windows)]
+use crate::hotkey::{tiling_action_from_hotkey_id, tiling_hotkey_id};
 use crate::icons::FileIconCache;
 use crate::mft::{
     MftAccessState, MftScanOutcome, NtfsVolumeInfo, detect_ntfs_volumes, enumerate_ntfs_mft,
@@ -211,11 +220,17 @@ pub enum HostEffect {
     SendToSettings(HostToUi),
     PushSelectionUpdate(usize),
     ResizePanel,
+    ShowPanel,
     HidePanel,
     ShowFloatingPreview(PreviewUiState),
     HideFloatingPreview,
     RebindHotKey(HotKeyConfig),
     RebindClipboardHotKey(Option<HotKeyConfig>),
+    RebindTilingHotKey {
+        action: lumen_domain::window_layout::TilingHotkeyAction,
+        config: Option<HotKeyConfig>,
+    },
+    ArmClipboardExpiryTimer(Option<u64>),
     SetHotKeyRecording(bool),
     SetPanelKeybindingRecording(bool),
     SyncQuickLookHook(bool),
@@ -407,6 +422,17 @@ pub enum HostEffect {
     ResetPanelPosition,
     StartFileDrag {
         path: PathBuf,
+    },
+    StartFilesDrag {
+        paths: Vec<PathBuf>,
+    },
+    RunClipboardOcr {
+        clip_id: String,
+        image_path: PathBuf,
+    },
+    ExecuteBrowserTabAction {
+        action: String,
+        target: BrowserTabTarget,
     },
 }
 
@@ -608,6 +634,9 @@ pub fn parse_window_command_id(id: &str) -> Option<WindowCommand> {
         "window:previous-display" => Some(WindowCommand::PreviousDisplay),
         "window:restore" => Some(WindowCommand::Restore),
         "window:auto-tile" => Some(WindowCommand::AutoTile),
+        "window:swap" => Some(WindowCommand::Swap),
+        "window:rotate" => Some(WindowCommand::Rotate),
+        "window:rotate-ccw" => Some(WindowCommand::RotateCcw),
         "window:top-third" => Some(WindowCommand::TopThird),
         "window:middle-third" => Some(WindowCommand::MiddleThird),
         "window:bottom-third" => Some(WindowCommand::BottomThird),

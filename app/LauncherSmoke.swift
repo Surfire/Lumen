@@ -3453,16 +3453,19 @@ final class LauncherSmoke {
         try type("?", into: app)
         try check(portraitDisplayChecks == checksBeforeShow && !NSApp.isActive,
                   "showSearch or regular typing invoked CGWindowListCopyWindowInfo display orientation probe")
-        try check(commands.resolution == .discovery && commands.selectedEntry?.keyword == "ai" &&
-                  commands.entries.count == 10 &&
+        try check(commands.resolution == .discovery && commands.selectedEntry?.keyword == "s:" &&
+                  Set(commands.entries.map(\.category)) == Set(LumenCommandCatalog.PaletteCategory.allCases) &&
+                  commands.entries.count == 14 &&
                   commands.entries.contains { $0.commandID == "window" } &&
+                  commands.entries.contains { $0.commandID == "window:swap" } &&
+                  commands.entries.contains { $0.commandID == "tab" } &&
                   ["filter:size", "filter:modified", "filter:kind", "filter:ext"].allSatisfy { id in
                       commands.entries.contains { $0.commandID == id && $0.isFilter }
                   },
-                  "missing command chooser, win entry, or v0.9 filter entries")
+                  "missing categorized command chooser, win/tab entries, or filter entries")
         // Chinese full-width `？` also opens command & filter discovery.
         try type("？", into: app)
-        try check(commands.resolution == .discovery && commands.entries.count == 10,
+        try check(commands.resolution == .discovery && commands.entries.count == 14,
                   "full-width ？ did not open command & filter discovery")
         // Choosing a filter entry in `?` inserts the flush prefix (`s:`) and triggers QueryFilterHints immediately.
         guard let sizeFilterIndex = commands.entries.firstIndex(where: { $0.commandID == "filter:size" }) else {
@@ -3475,12 +3478,16 @@ final class LauncherSmoke {
                   "activating filter:size from ? did not fill flush s: and open filter hints")
         // Clicking the empty-footer `? Commands & Filters` button opens discovery cleanly.
         app.applyFilterHintCompletion("?")
-        try check(commands.resolution == .discovery && commands.selectedEntry?.keyword == "ai",
+        try check(commands.resolution == .discovery && commands.selectedEntry?.keyword == "s:",
                   "footer ? trigger did not open command & filter discovery")
         if exists("capture-icons") {
             try capture("lumen-command-chooser.png", appearance: .aqua, window: panel)
             panel.appearance = nil
         }
+        guard let qaIndex = commands.entries.firstIndex(where: { $0.commandID == "qa" }) else {
+            throw Failure("qa missing from categorized discovery")
+        }
+        commands.choose(qaIndex)
         try key(kVK_DownArrow, "\u{f701}", in: app)
         try check(commands.selectedEntry?.keyword == "tr", "arrows did not move in the chooser")
         try key(kVK_UpArrow, "\u{f700}", in: app)

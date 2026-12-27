@@ -11,6 +11,7 @@
 
 <p align="center">
   <a href="https://github.com/Surfire/Lumen/releases/latest"><img src="https://img.shields.io/github/v/release/Surfire/Lumen?style=flat-square&color=0284c7&label=Release" alt="Latest Release"></a>
+  <a href="https://github.com/Surfire/Lumen/stargazers"><img src="https://img.shields.io/github/stars/Surfire/Lumen?style=flat-square&color=ef3426&label=Stars" alt="GitHub Stars"></a>
   <a href="https://github.com/Surfire/Lumen/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Surfire/Lumen/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status"></a>
   <a href="https://github.com/Surfire/Lumen/stargazers"><img src="https://img.shields.io/github/stars/Surfire/Lumen?style=flat-square&color=ef3426&label=Stars" alt="GitHub Stars"></a>
   <img src="https://img.shields.io/badge/Platform-macOS_14%2B_Universal_%7C_Windows_10%2F11_x64-1e293b?style=flat-square" alt="Platform">
@@ -292,3 +293,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-win-installer.
 
 - **源代码**：采用 [MIT License](../../LICENSE) 开源。项目在早期独立构建时曾受到 Tinycast、Oil Find、DigUp 与 Luminator Index 的启发。
 - **名称与官方图标**：Lumen 名称及官方折纸鹿图标为 Surfire 保留商标。MIT 许可证不授予商标使用权，第三方不得暗示官方来源或背书。（官方资产含 `app/Assets/`、`windows/assets/` 与 `assets/readme/lumen-logo.png`。）
+
+## 星标趋势（Star History）
+
+<a href="https://www.star-history.com/#Surfire/Lumen&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=Surfire/Lumen&type=Date&theme=dark" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=Surfire/Lumen&type=Date" />
+    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=Surfire/Lumen&type=Date" />
+  </picture>
+</a>

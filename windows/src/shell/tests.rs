@@ -3314,6 +3314,7 @@ fn start_file_drag_blocks_cloud_placeholder_and_allows_resident_file() {
         index: 0,
         expected_id: None,
         results_gen: None,
+        paths: Vec::new(),
     });
     assert!(
         ok_effs
@@ -3326,6 +3327,7 @@ fn start_file_drag_blocks_cloud_placeholder_and_allows_resident_file() {
         index: 1,
         expected_id: None,
         results_gen: None,
+        paths: Vec::new(),
     });
     assert!(
         !cloud_effs
@@ -4638,6 +4640,7 @@ fn context_menu_and_file_drag_enforce_expected_id_and_results_gen() {
         index: 0,
         expected_id: Some("file:first".to_string()),
         results_gen: Some(gen1),
+        paths: Vec::new(),
     });
     let dragged_path = drag_eff
         .iter()
@@ -4657,6 +4660,7 @@ fn context_menu_and_file_drag_enforce_expected_id_and_results_gen() {
             index: 0,
             expected_id: Some("file:gone".to_string()),
             results_gen: Some(gen2),
+            paths: Vec::new(),
         })
         .is_empty()
     );
@@ -4665,6 +4669,7 @@ fn context_menu_and_file_drag_enforce_expected_id_and_results_gen() {
             index: 0,
             expected_id: None,
             results_gen: Some(gen1),
+            paths: Vec::new(),
         })
         .is_empty()
     );
@@ -7660,4 +7665,397 @@ fn progressive_image_search_pagination_advances_tiers_preserves_scroll_and_reset
     assert_eq!(core.image_search_limit(), 48);
     assert!(!core.is_image_search_loading_more());
     assert!(!core.has_more_images());
+}
+
+#[test]
+fn rc2_host_core_tiling_hotkeys_browser_tabs_clipboard_ocr_ttl_and_quick_tour() {
+    use crate::browser_tabs::PlatformBrowserTab;
+    use crate::clipboard::encode_png_rgba;
+    use lumen_domain::browser_tabs::BrowserTab;
+    use lumen_domain::window_layout::TilingHotkeyAction;
+
+    let temp = create_smoke_temp_dir().unwrap();
+    let dir = &temp.0;
+    let mut core = make_host_core(dir);
+
+    // 1. Default SettingsSnapshot has all 6 optional tiling hotkeys OFF (sparse empty map), 90s TTL, and browser_tabs_blend_enabled = true.
+    let snap0 = core.settings_snapshot();
+    assert!(snap0.tiling_hotkey_statuses.is_empty());
+    assert_eq!(snap0.clipboard_sensitive_ttl_secs, 90);
+    assert!(snap0.browser_tabs_blend_enabled);
+
+    // 2. SetTilingHotKey rejects collision with main hotkey (Alt+Space) and accepts a clean shortcut.
+    let collide_eff = core.handle_ui_message(UiToHost::SetTilingHotKey {
+        action: "swap".to_string(),
+        shortcut: Some("Alt+Space".to_string()),
+    });
+    assert_eq!(
+        core.settings().tiling_hotkeys.get(TilingHotkeyAction::Swap),
+        None
+    );
+    assert!(collide_eff.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::Toast { is_error: true, .. })
+            | HostEffect::SendToSettings(HostToUi::Toast { is_error: true, .. })
+    )));
+
+    let bind_eff = core.handle_ui_message(UiToHost::SetTilingHotKey {
+        action: "swap".to_string(),
+        shortcut: Some("Ctrl+Alt+S".to_string()),
+    });
+    assert!(
+        core.settings()
+            .tiling_hotkeys
+            .get(TilingHotkeyAction::Swap)
+            .is_some()
+    );
+    assert!(bind_eff.iter().any(|e| matches!(
+        e,
+        HostEffect::RebindTilingHotKey {
+            action: TilingHotkeyAction::Swap,
+            config: Some(_)
+        }
+    )));
+
+    let clear_eff = core.handle_ui_message(UiToHost::SetTilingHotKey {
+        action: "swap".to_string(),
+        shortcut: None,
+    });
+    assert_eq!(
+        core.settings().tiling_hotkeys.get(TilingHotkeyAction::Swap),
+        None
+    );
+    assert!(clear_eff.iter().any(|e| matches!(
+        e,
+        HostEffect::RebindTilingHotKey {
+            action: TilingHotkeyAction::Swap,
+            config: None
+        }
+    )));
+
+    // 3. SetClipboardSensitiveTtl, SetBrowserTabsBlendEnabled, and OpenQuickTour wire cleanly.
+    let _ = core.handle_ui_message(UiToHost::SetClipboardSensitiveTtl { ttl_secs: 60 });
+    assert_eq!(core.settings().clipboard_sensitive_ttl_secs, 60);
+    let _ = core.handle_ui_message(UiToHost::SetBrowserTabsBlendEnabled { enabled: false });
+    assert!(!core.settings().browser_tabs_blend_enabled);
+
+    let tour_eff = core.handle_ui_message(UiToHost::OpenQuickTour);
+    assert!(tour_eff.iter().any(|e| matches!(e, HostEffect::ShowPanel)));
+    assert!(
+        tour_eff
+            .iter()
+            .any(|e| matches!(e, HostEffect::SendToUi(HostToUi::ShowQuickTour)))
+    );
+    assert_eq!(core.current_logical_size(), (840, 560));
+
+    let dismiss_tour_eff = core.handle_ui_message(UiToHost::DismissCard);
+    assert!(!core.quick_tour_open);
+    assert!(
+        dismiss_tour_eff
+            .iter()
+            .any(|e| matches!(e, HostEffect::ResizePanel))
+    );
+    assert_eq!(core.current_logical_size().0, 680);
+    assert!(core.current_logical_size().1 < 560);
+
+    // 4. Clipboard offline OCR action dispatches RunClipboardOcr and handles success/empty/error.
+    let png = encode_png_rgba(2, 2, &[120; 16]).unwrap();
+    let clip_img = core
+        .clipboard
+        .record_image(&png, None, Some("SnippingTool".into()), 50_000)
+        .unwrap();
+    let ocr_eff = core.handle_ui_message(UiToHost::ClipboardAction {
+        action: "ocr".to_string(),
+        id: Some(clip_img.id.clone()),
+    });
+    assert!(ocr_eff.iter().any(|e| matches!(
+        e,
+        HostEffect::RunClipboardOcr { clip_id, image_path }
+            if clip_id == &clip_img.id && image_path.exists()
+    )));
+
+    let ok_ocr = core.handle_clipboard_ocr_completed(Ok("Invoice #4096".to_string()));
+    assert!(ok_ocr.iter().any(|e| matches!(
+        e,
+        HostEffect::CopyText {
+            text,
+            toast_message: Some(_)
+        } if text == "Invoice #4096"
+    )));
+
+    let empty_ocr = core.handle_clipboard_ocr_completed(Ok("   \n ".to_string()));
+    assert!(
+        !empty_ocr
+            .iter()
+            .any(|e| matches!(e, HostEffect::CopyText { .. }))
+    );
+    assert!(empty_ocr.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::Toast {
+            is_error: false,
+            ..
+        })
+    )));
+
+    let failed_ocr = core.handle_clipboard_ocr_completed(Err("ocr engine unavailable".to_string()));
+    assert!(failed_ocr.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::Toast { is_error: true, .. })
+    )));
+
+    // 5. BrowserTab row activation and Ctrl+K context actions dispatch cleanly.
+    let tab = PlatformBrowserTab {
+        tab: BrowserTab {
+            browser: "Microsoft Edge".to_string(),
+            window_index: 1,
+            tab_index: 1,
+            title: "Rust Release Notes".to_string(),
+            url: "https://blog.rust-lang.org/".to_string(),
+            active: false,
+        },
+        hwnd: 42,
+    };
+    let row_id = tab.row_id();
+    core.browser_tabs
+        .store_snapshot(vec![tab], crate::clipboard::current_unix_ms());
+    let _ = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "tab rust".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+        query_gen: 1,
+    });
+    assert_eq!(core.results.len(), 1);
+    assert_eq!(core.results[0].kind, ResultKind::BrowserTab);
+
+    let md_eff = core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: "tab_copy_markdown".to_string(),
+        path: "https://blog.rust-lang.org/".to_string(),
+    });
+    assert!(md_eff.iter().any(|e| matches!(
+        e,
+        HostEffect::CopyText { text, .. }
+            if text == "[Rust Release Notes](https://blog.rust-lang.org/)"
+    )));
+
+    let close_eff = core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: "tab_close".to_string(),
+        path: row_id,
+    });
+    assert!(close_eff.iter().any(|e| matches!(
+        e,
+        HostEffect::ExecuteBrowserTabAction { action, .. } if action == "close"
+    )));
+}
+
+#[test]
+fn start_file_drag_supports_multi_file_ai_images_and_clipboard_files_and_pngs() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let root = &temp.0;
+    let file_a = root.join("alpha.pdf");
+    let file_b = root.join("beta.docx");
+    let img_hit = root.join("sunset.jpg");
+    let cloud_placeholder = root.join("cloud-stub.pptx");
+    std::fs::write(&file_a, b"%PDF-1.4\n").unwrap();
+    std::fs::write(&file_b, b"docx").unwrap();
+    std::fs::write(&img_hit, b"jpeg").unwrap();
+    std::fs::write(&cloud_placeholder, b"stub").unwrap();
+    let expected_file_a = crate::drag_drop::validate_draggable_local_file(&file_a).unwrap();
+    let expected_file_b = crate::drag_drop::validate_draggable_local_file(&file_b).unwrap();
+    let expected_img_hit = crate::drag_drop::validate_draggable_local_file(&img_hit).unwrap();
+
+    let mut core = make_host_core(root);
+
+    // 1. Multi-selected file + `img` AI image search rows filter out cloud placeholders & duplicates.
+    core.results = vec![
+        ResultRow {
+            id: "file:a".to_string(),
+            title: "alpha.pdf".to_string(),
+            subtitle: root.to_string_lossy().into_owned(),
+            path: Some(file_a.to_string_lossy().into_owned()),
+            kind: ResultKind::File,
+            availability: Some("local".to_string()),
+            category_badge: Some("PDF".to_string()),
+            icon_data_uri: None,
+            symbol: Some("doc".to_string()),
+            snippet: None,
+            pdf_page: None,
+            has_preview: true,
+            highlight_ranges: Vec::new(),
+        },
+        ResultRow {
+            id: "img:1".to_string(),
+            title: "sunset.jpg".to_string(),
+            subtitle: root.to_string_lossy().into_owned(),
+            path: Some(img_hit.to_string_lossy().into_owned()),
+            kind: ResultKind::File,
+            availability: Some("local".to_string()),
+            category_badge: Some("IMG".to_string()),
+            icon_data_uri: None,
+            symbol: Some("image".to_string()),
+            snippet: None,
+            pdf_page: None,
+            has_preview: true,
+            highlight_ranges: Vec::new(),
+        },
+        ResultRow {
+            id: "cloud:1".to_string(),
+            title: "cloud-stub.pptx".to_string(),
+            subtitle: root.to_string_lossy().into_owned(),
+            path: Some(cloud_placeholder.to_string_lossy().into_owned()),
+            kind: ResultKind::File,
+            availability: Some("placeholder".to_string()),
+            category_badge: Some("Cloud".to_string()),
+            icon_data_uri: None,
+            symbol: Some("doc".to_string()),
+            snippet: None,
+            pdf_page: None,
+            has_preview: false,
+            highlight_ranges: Vec::new(),
+        },
+    ];
+
+    // Single `img` AI image search row drag -> StartFileDrag.
+    let img_single = core.handle_ui_message(UiToHost::StartFileDrag {
+        index: 1,
+        expected_id: Some("img:1".to_string()),
+        results_gen: None,
+        paths: Vec::new(),
+    });
+    assert!(img_single.iter().any(|e| matches!(
+        e,
+        HostEffect::StartFileDrag { path } if path == &expected_img_hit
+    )));
+
+    // Multi-file drag across file + img + cloud placeholder + UNC + duplicate -> StartFilesDrag with resident files only.
+    let multi_eff = core.handle_ui_message(UiToHost::StartFileDrag {
+        index: 0,
+        expected_id: Some("file:a".to_string()),
+        results_gen: None,
+        paths: vec![
+            cloud_placeholder.to_string_lossy().into_owned(),
+            file_a.to_string_lossy().into_owned(),
+            file_a.to_string_lossy().into_owned(),
+            img_hit.to_string_lossy().into_owned(),
+            r"\\server\share\blocked.pdf".to_string(),
+        ],
+    });
+    let dragged_multi = multi_eff
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::StartFilesDrag { paths } => Some(paths.clone()),
+            _ => None,
+        })
+        .expect("multi-file drag must emit HostEffect::StartFilesDrag");
+    assert_eq!(
+        dragged_multi,
+        vec![expected_file_a.clone(), expected_img_hit.clone()]
+    );
+
+    // 2. Clipboard `image`, `files`, and `text` rows (`cb` mode).
+    let png = crate::clipboard::encode_png_rgba(2, 2, &[200; 16]).unwrap();
+    let clip_img = core
+        .clipboard
+        .record_image(&png, None, Some("SnippingTool".into()), 60_000)
+        .unwrap();
+    let clip_img_path = PathBuf::from(clip_img.file_path.as_deref().unwrap());
+    assert!(clip_img_path.exists());
+    let expected_clip_img =
+        crate::drag_drop::validate_draggable_local_file(&clip_img_path).unwrap();
+
+    let clip_files = core
+        .clipboard
+        .record_files(
+            vec![
+                file_a.to_string_lossy().into_owned(),
+                file_b.to_string_lossy().into_owned(),
+                root.join("vanished.txt").to_string_lossy().into_owned(),
+            ],
+            Some("Explorer".into()),
+            61_000,
+        )
+        .unwrap();
+    let clip_text = core
+        .clipboard
+        .record_text("plain text snippet", 62_000)
+        .unwrap();
+
+    let _ = core.handle_ui_message(UiToHost::SetClipboardConfig {
+        enabled: true,
+        limit: 200,
+    });
+    let _ = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "cb ".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+        query_gen: 2,
+    });
+    assert_eq!(core.results.len(), 3);
+    assert!(
+        core.results
+            .iter()
+            .all(|r| r.kind == ResultKind::ClipboardItem)
+    );
+
+    // Plain text clipboard row does not drag and does not emit an error toast.
+    let text_drag = core.handle_ui_message(UiToHost::StartFileDrag {
+        index: 0,
+        expected_id: Some(clip_text.id.clone()),
+        results_gen: None,
+        paths: Vec::new(),
+    });
+    assert!(text_drag.is_empty());
+
+    // Clipboard `image` row drags its persisted `clipboard-media/<id>.png` file.
+    let img_clip_drag = core.handle_ui_message(UiToHost::StartFileDrag {
+        index: 0,
+        expected_id: Some(clip_img.id.clone()),
+        results_gen: None,
+        paths: Vec::new(),
+    });
+    assert!(img_clip_drag.iter().any(|e| matches!(
+        e,
+        HostEffect::StartFileDrag { path } if path == &expected_clip_img
+    )));
+
+    // Clipboard `files` row drags all resident local files while skipping vanished/non-resident items.
+    let files_clip_drag = core.handle_ui_message(UiToHost::StartFileDrag {
+        index: 0,
+        expected_id: Some(clip_files.id.clone()),
+        results_gen: None,
+        paths: Vec::new(),
+    });
+    let dragged_clip_files = files_clip_drag
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::StartFilesDrag { paths } => Some(paths.clone()),
+            _ => None,
+        })
+        .expect("clipboard files entry with 2 resident files must emit StartFilesDrag");
+    assert_eq!(
+        dragged_clip_files,
+        vec![expected_file_a.clone(), expected_file_b.clone()]
+    );
+
+    // Clipboard multi-select combining screenshot PNG + copied files drags all 3 files together.
+    let multi_clip_drag = core.handle_ui_message(UiToHost::StartFileDrag {
+        index: 0,
+        expected_id: Some(clip_img.id.clone()),
+        results_gen: None,
+        paths: vec![
+            clip_img_path.to_string_lossy().into_owned(),
+            file_a.to_string_lossy().into_owned(),
+            file_b.to_string_lossy().into_owned(),
+        ],
+    });
+    let dragged_multi_clips = multi_clip_drag
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::StartFilesDrag { paths } => Some(paths.clone()),
+            _ => None,
+        })
+        .expect("multi-selected clipboard image + files must emit StartFilesDrag");
+    assert_eq!(
+        dragged_multi_clips,
+        vec![expected_clip_img, expected_file_a, expected_file_b]
+    );
 }

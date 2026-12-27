@@ -151,6 +151,23 @@
                 </div>
               </details>
               </div>
+              <div class="hairline"></div>
+              <details id="tiling-hotkeys-details" class="keybindings-details">
+                <summary class="keybindings-summary">
+                  <span id="tiling-hotkeys-summary-title" class="keybindings-summary-title" data-i18n-key="settings.tiling_hotkeys_title" data-i18n-zh="全局窗口平铺快捷键（可选）" data-i18n-en="Global Window Tiling Hotkeys (Optional)">全局窗口平铺快捷键（可选）</span>
+                  <span id="tiling-hotkeys-summary-meta" class="keybindings-summary-meta"></span>
+                </summary>
+                <div class="keybindings-body">
+                  <p id="tiling-hotkeys-desc" class="note" data-i18n-key="settings.tiling_hotkeys_desc" data-i18n-zh="默认全部关闭，绝不抢占系统快捷键；仅按需录制常用分屏动作。" data-i18n-en="Disabled by default so system shortcuts are never hijacked. Record only the actions you want.">默认全部关闭，绝不抢占系统快捷键；仅按需录制常用分屏动作。</p>
+                  <div id="tiling-hotkey-conflict-banner" class="alert-banner alert-warn" hidden></div>
+                  <div id="tiling-hotkeys-list" class="well kb-well"></div>
+                </div>
+              </details>
+              <div class="hairline"></div>
+              <div class="row-between">
+                <span class="row-sub" data-i18n-key="onboarding.tour_title" data-i18n-zh="30 秒核心效率速览" data-i18n-en="30-Second Quick Tour">30 秒核心效率速览</span>
+                <button id="open-quick-tour-btn" class="btn btn-secondary btn-sm" type="button" data-i18n-key="onboarding.tour_reopen_btn" data-i18n-zh="打开 30 秒功能速览" data-i18n-en="Open 30s Quick Tour">打开 30 秒功能速览</button>
+              </div>
             </article>
 
             <article class="card">
@@ -298,6 +315,19 @@
                   <div id="clipboard-hotkey-conflict-banner" class="alert-banner alert-warn" hidden></div>
                 </div>
                 <div class="hairline"></div>
+                <div class="row-between">
+                  <div>
+                    <label for="clipboard-sensitive-ttl-select" class="row-label" data-i18n-key="settings.clipboard_sensitive_ttl_label" data-i18n-zh="敏感条目自动过期" data-i18n-en="Sensitive Item Auto-Expiry">敏感条目自动过期</label>
+                    <div class="row-sub" data-i18n-key="settings.clipboard_sensitive_ttl_desc" data-i18n-zh="检测到验证码或 API 密钥后在设定时长后自动清除（已固定条目永不自动过期）。" data-i18n-en="Automatically remove detected OTP codes and API keys after a short timeout (pinned clips never expire).">检测到验证码或 API 密钥后在设定时长后自动清除（已固定条目永不自动过期）。</div>
+                  </div>
+                  <select id="clipboard-sensitive-ttl-select" class="field-select" aria-label="敏感条目自动过期" data-aria-zh="敏感条目自动过期" data-aria-en="Sensitive Item Auto-Expiry">
+                    <option value="0" data-i18n-key="settings.clipboard_sensitive_ttl_off" data-i18n-zh="关闭" data-i18n-en="Off">关闭</option>
+                    <option value="60" data-i18n-key="settings.clipboard_sensitive_ttl_60s" data-i18n-zh="60 秒" data-i18n-en="60 seconds">60 秒</option>
+                    <option value="90" selected data-i18n-key="settings.clipboard_sensitive_ttl_90s" data-i18n-zh="90 秒（推荐）" data-i18n-en="90 seconds (Recommended)">90 秒（推荐）</option>
+                    <option value="120" data-i18n-key="settings.clipboard_sensitive_ttl_120s" data-i18n-zh="120 秒" data-i18n-en="120 seconds">120 秒</option>
+                  </select>
+                </div>
+                <div class="hairline"></div>
                 <label class="row-between">
                   <span class="row-label" data-i18n-zh="删除记录前确认" data-i18n-en="Confirm before deleting clips">删除记录前确认</span>
                   <input id="clip-delete-confirm" type="checkbox" />
@@ -365,6 +395,36 @@
                 <h2 class="card-title" data-i18n-zh="搜索来源与汇率" data-i18n-en="Search Sources &amp; Currency">搜索来源与汇率</h2>
               </div>
               <div class="well">
+                <div class="row-between">
+                  <div class="status-inline">
+                    <span class="status-dot" aria-hidden="true"></span>
+                    <span id="browser-tabs-native-title" class="row-label" data-i18n-zh="已打开浏览器标签页检索（tab）" data-i18n-en="Open Browser Tab Search (tab)">已打开浏览器标签页检索（tab）</span>
+                  </div>
+                  <span id="browser-tabs-native-badge" class="badge badge-ok" data-i18n-zh="原生 Win32 UIA · 免扩展 · 免授权弹窗" data-i18n-en="Native Win32 UIA · Zero-Extension · No Permission Popup">原生 Win32 UIA · 免扩展 · 免授权弹窗</span>
+                </div>
+                <div id="browser-tabs-native-desc" class="row-sub" data-i18n-zh="通过 Windows 原生 UI Automation 按需读取已打开标签页，无需安装浏览器扩展、无需额外系统授权弹窗，也绝不需要开启 --remote-debugging-port；自动跳过无痕 / InPrivate 隐私窗口。输入 tab 关键词即可秒切、复制链接或关闭标签页。" data-i18n-en="Reads open tabs on demand via native Win32 UI Automation — zero browser extensions, no extra permission popup needed on Windows, and zero --remote-debugging-port required. Automatically skips Incognito / InPrivate windows; type tab github to switch, copy URL, or close tabs.">通过 Windows 原生 UI Automation 按需读取已打开标签页，无需安装浏览器扩展、无需额外系统授权弹窗，也绝不需要开启 --remote-debugging-port；自动跳过无痕 / InPrivate 隐私窗口。输入 tab 关键词即可秒切、复制链接或关闭标签页。</div>
+                <div id="browser-tabs-supported-row" class="btn-row">
+                  <kbd>tab</kbd>
+                  <span class="badge">Chrome</span>
+                  <span class="badge">Edge</span>
+                  <span class="badge">Brave</span>
+                  <span class="badge">Vivaldi</span>
+                  <span class="badge">Arc</span>
+                  <span class="badge">Firefox</span>
+                  <span id="browser-tabs-privacy-pill" class="badge badge-accent" data-i18n-zh="零调试端口 · 自动过滤无痕窗" data-i18n-en="Zero Debug Port · Skips Incognito">零调试端口 · 自动过滤无痕窗</span>
+                </div>
+                <div class="hairline"></div>
+                <div class="row-between">
+                  <div>
+                    <label for="browser-tabs-blend-toggle" class="row-label" data-i18n-key="settings.browser_tabs_blend_label" data-i18n-zh="主搜索中低权重混排匹配的浏览器标签页" data-i18n-en="Show matching browser tabs in main search">主搜索中低权重混排匹配的浏览器标签页</label>
+                    <div class="row-sub" data-i18n-key="settings.browser_tabs_blend_desc" data-i18n-zh="高置信度命中时在主搜索展示最多 2 条已打开标签页（后台异步按需读取，不淹没本地文件，不读取无痕窗口）。" data-i18n-en="Blend up to 2 high-confidence open tabs into main search without drowning out local files (on-demand async, never reads incognito).">高置信度命中时在主搜索展示最多 2 条已打开标签页（后台异步按需读取，不淹没本地文件，不读取无痕窗口）。</div>
+                  </div>
+                  <label class="switch">
+                    <input id="browser-tabs-blend-toggle" type="checkbox" checked />
+                    <span class="switch-slider"></span>
+                  </label>
+                </div>
+                <div class="hairline"></div>
                 <div class="row-between">
                   <div>
                     <div class="row-label" data-i18n-zh="浏览器书签搜索" data-i18n-en="Browser Bookmarks">浏览器书签搜索</div>

@@ -246,11 +246,11 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
  <key>CFBundleName</key><string>Lumen</string>
  <key>CFBundleIconFile</key><string>Lumen.icns</string>
  <key>CFBundlePackageType</key><string>APPL</string>
- <key>CFBundleShortVersionString</key><string>0.16.0-rc.1</string>
- <key>CFBundleVersion</key><string>95</string>
+ <key>CFBundleShortVersionString</key><string>0.16.0-rc.2</string>
+ <key>CFBundleVersion</key><string>96</string>
  <key>LSMinimumSystemVersion</key><string>14.0</string>
  <key>LSUIElement</key><true/>
- <key>NSAppleEventsUsageDescription</key><string>Lumen uses macOS automation only when you run a system action such as Empty Trash or Toggle Dark Mode.</string>
+ <key>NSAppleEventsUsageDescription</key><string>Lumen uses macOS automation only when you search open browser tabs or run a system action such as Empty Trash or Toggle Dark Mode.</string>
  <key>NSContactsUsageDescription</key><string>Lumen searches your local Contacts only after you explicitly turn on Contacts search in Settings.</string>
  <key>NSCalendarsFullAccessUsageDescription</key><string>Lumen searches your upcoming Calendar events and meeting links only after you explicitly turn on Calendar search in Settings.</string>
  <key>NSRemindersFullAccessUsageDescription</key><string>Lumen searches and lets you complete your Reminders only after you explicitly turn on Reminders search in Settings.</string>

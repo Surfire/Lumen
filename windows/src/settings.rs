@@ -406,6 +406,94 @@ pub fn resolve_effective_gemma_mirror(raw: &str) -> &'static str {
     }
 }
 
+/// Optional user-configurable global window tiling shortcuts (`#166`).
+///
+/// All 6 actions default to `None` (OFF by default) so system shortcuts are never hijacked
+/// and legacy `windows-settings.json` files deserialize seamlessly.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TilingHotkeysConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_half: Option<HotKeyConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right_half: Option<HotKeyConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maximize: Option<HotKeyConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub center: Option<HotKeyConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap: Option<HotKeyConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotate: Option<HotKeyConfig>,
+}
+
+impl TilingHotkeysConfig {
+    pub const fn is_empty(&self) -> bool {
+        self.left_half.is_none()
+            && self.right_half.is_none()
+            && self.maximize.is_none()
+            && self.center.is_none()
+            && self.swap.is_none()
+            && self.rotate.is_none()
+    }
+
+    pub const fn get(
+        &self,
+        action: lumen_domain::window_layout::TilingHotkeyAction,
+    ) -> Option<HotKeyConfig> {
+        use lumen_domain::window_layout::TilingHotkeyAction as A;
+        match action {
+            A::LeftHalf => self.left_half,
+            A::RightHalf => self.right_half,
+            A::Maximize => self.maximize,
+            A::Center => self.center,
+            A::Swap => self.swap,
+            A::Rotate => self.rotate,
+        }
+    }
+
+    pub fn set(
+        &mut self,
+        action: lumen_domain::window_layout::TilingHotkeyAction,
+        config: Option<HotKeyConfig>,
+    ) {
+        use lumen_domain::window_layout::TilingHotkeyAction as A;
+        match action {
+            A::LeftHalf => self.left_half = config,
+            A::RightHalf => self.right_half = config,
+            A::Maximize => self.maximize = config,
+            A::Center => self.center = config,
+            A::Swap => self.swap = config,
+            A::Rotate => self.rotate = config,
+        }
+    }
+
+    pub fn configured_entries(
+        &self,
+    ) -> Vec<(
+        lumen_domain::window_layout::TilingHotkeyAction,
+        HotKeyConfig,
+    )> {
+        lumen_domain::window_layout::TilingHotkeyAction::ALL
+            .into_iter()
+            .filter_map(|action| self.get(action).map(|cfg| (action, cfg)))
+            .collect()
+    }
+
+    pub fn find_action_for(
+        &self,
+        candidate: HotKeyConfig,
+    ) -> Option<lumen_domain::window_layout::TilingHotkeyAction> {
+        lumen_domain::window_layout::TilingHotkeyAction::ALL
+            .into_iter()
+            .find(|&action| self.get(action) == Some(candidate))
+    }
+}
+
+fn default_clipboard_sensitive_ttl() -> u64 {
+    lumen_domain::clipboard_policy::DEFAULT_SENSITIVE_TTL_SECS
+}
+
 /// Persisted user configuration for `lumen-win`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -416,6 +504,8 @@ pub struct WinSettings {
     pub hotkey: HotKeyConfig,
     #[serde(default)]
     pub clipboard_hotkey: Option<HotKeyConfig>,
+    #[serde(default, skip_serializing_if = "TilingHotkeysConfig::is_empty")]
+    pub tiling_hotkeys: TilingHotkeysConfig,
     pub locale: Option<String>,
     #[serde(default = "default_theme_mode")]
     pub theme_mode: String,
@@ -433,12 +523,16 @@ pub struct WinSettings {
     pub clipboard_feedback_hud: bool,
     #[serde(default = "default_clipboard_limit")]
     pub clipboard_limit: usize,
+    #[serde(default = "default_clipboard_sensitive_ttl")]
+    pub clipboard_sensitive_ttl_secs: u64,
     #[serde(default)]
     pub clipboard_ignored_apps: Vec<String>,
     #[serde(default = "default_true")]
     pub selection_enabled: bool,
     #[serde(default = "default_true")]
     pub bookmarks_enabled: bool,
+    #[serde(default = "default_true")]
+    pub browser_tabs_blend_enabled: bool,
     #[serde(default = "default_true")]
     pub currency_auto_refresh: bool,
     #[serde(default = "default_true")]
@@ -511,6 +605,7 @@ impl Default for WinSettings {
             quick_switch_folders: Vec::new(),
             hotkey: HotKeyConfig::default(),
             clipboard_hotkey: None,
+            tiling_hotkeys: TilingHotkeysConfig::default(),
             locale: None,
             theme_mode: default_theme_mode(),
             clipboard_enabled: false,
@@ -520,9 +615,11 @@ impl Default for WinSettings {
             clipboard_feedback_sound: true,
             clipboard_feedback_hud: true,
             clipboard_limit: DEFAULT_CLIPBOARD_LIMIT,
+            clipboard_sensitive_ttl_secs: default_clipboard_sensitive_ttl(),
             clipboard_ignored_apps: Vec::new(),
             selection_enabled: true,
             bookmarks_enabled: true,
+            browser_tabs_blend_enabled: true,
             currency_auto_refresh: true,
             scripts_enabled: true,
             scripts_folder: None,
@@ -609,6 +706,10 @@ impl WinSettings {
     /// Clamps and normalizes bounded configuration fields in place.
     pub fn normalize(&mut self) {
         self.clipboard_limit = clamp_clipboard_limit(self.clipboard_limit);
+        self.clipboard_sensitive_ttl_secs =
+            lumen_domain::clipboard_policy::normalize_sensitive_ttl_secs(
+                self.clipboard_sensitive_ttl_secs,
+            );
         self.clipboard_ignored_apps = crate::clipboard::normalize_clipboard_ignored_apps(
             std::mem::take(&mut self.clipboard_ignored_apps),
         );
@@ -726,6 +827,43 @@ impl WinSettings {
             {
                 self.clipboard_hotkey = None;
             }
+        }
+
+        let mut accepted_tiling: Vec<HotKeyConfig> = Vec::new();
+        for action in lumen_domain::window_layout::TilingHotkeyAction::ALL {
+            let Some(cfg) = self.tiling_hotkeys.get(action) else {
+                continue;
+            };
+            if !cfg.is_valid()
+                || cfg.is_standalone_win_key()
+                || cfg.is_double_tap()
+                || cfg == self.hotkey
+                || self.clipboard_hotkey == Some(cfg)
+                || accepted_tiling.contains(&cfg)
+            {
+                self.tiling_hotkeys.set(action, None);
+                continue;
+            }
+            if let Some(tiling_chord) = lumen_domain::keybindings::parse_global_hotkey_for_conflict(
+                Some(&cfg.format_shortcut()),
+            ) {
+                self.keybindings = lumen_domain::keybindings::normalize_overrides(
+                    lumen_domain::keybindings::Platform::Windows,
+                    &self.keybindings,
+                    Some(tiling_chord),
+                );
+                if lumen_domain::keybindings::find_panel_conflict_for_global(
+                    lumen_domain::keybindings::Platform::Windows,
+                    &self.keybindings,
+                    tiling_chord,
+                )
+                .is_some()
+                {
+                    self.tiling_hotkeys.set(action, None);
+                    continue;
+                }
+            }
+            accepted_tiling.push(cfg);
         }
     }
 
@@ -2487,6 +2625,88 @@ mod tests {
         let loaded_2 = WinSettings::load(&roundtrip_path).expect("load hud=false");
         assert!(loaded_2.clipboard_feedback_sound);
         assert!(!loaded_2.clipboard_feedback_hud);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tiling_hotkeys_sensitive_ttl_and_browser_tabs_blend_defaults_legacy_and_conflict_norm() {
+        use lumen_domain::window_layout::TilingHotkeyAction;
+
+        let dir = unique_temp_dir("rc2-settings");
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        // 1. Fresh defaults: all 6 tiling hotkeys OFF (None), TTL = 90s, browser tab blend = true.
+        let fresh = WinSettings::default();
+        assert!(fresh.tiling_hotkeys.is_empty());
+        for action in TilingHotkeyAction::ALL {
+            assert_eq!(fresh.tiling_hotkeys.get(action), None);
+        }
+        assert_eq!(fresh.clipboard_sensitive_ttl_secs, 90);
+        assert!(fresh.browser_tabs_blend_enabled);
+
+        // Empty tiling_hotkeys is omitted from serialized JSON.
+        let fresh_json = serde_json::to_string(&fresh).expect("serialize fresh");
+        assert!(!fresh_json.contains("\"tiling_hotkeys\""));
+
+        // 2. Legacy settings.json missing all 3 fields upgrades cleanly with safe defaults.
+        let legacy_path = dir.join("legacy.json");
+        fs::write(&legacy_path, r#"{"theme_mode":"light"}"#).expect("write legacy");
+        let upgraded = WinSettings::load(&legacy_path).expect("load legacy");
+        assert!(upgraded.tiling_hotkeys.is_empty());
+        assert_eq!(upgraded.clipboard_sensitive_ttl_secs, 90);
+        assert!(upgraded.browser_tabs_blend_enabled);
+
+        // 3. TTL clamping + hotkey conflict normalization (main, clipboard, and sibling duplicates).
+        let main_hk = HotKeyConfig::default(); // Alt+Space
+        let clip_hk = HotKeyConfig {
+            modifiers: crate::hotkey::MOD_CONTROL | crate::hotkey::MOD_SHIFT,
+            vk: u32::from(b'V'),
+            double_tap: None,
+        };
+        let valid_left = HotKeyConfig {
+            modifiers: crate::hotkey::MOD_CONTROL | crate::hotkey::MOD_ALT,
+            vk: 0x25, // Left Arrow
+            double_tap: None,
+        };
+        let mut custom = WinSettings {
+            hotkey: main_hk,
+            clipboard_hotkey: Some(clip_hk),
+            clipboard_sensitive_ttl_secs: 45,
+            browser_tabs_blend_enabled: false,
+            ..WinSettings::default()
+        };
+        custom
+            .tiling_hotkeys
+            .set(TilingHotkeyAction::LeftHalf, Some(valid_left));
+        custom
+            .tiling_hotkeys
+            .set(TilingHotkeyAction::RightHalf, Some(valid_left)); // duplicate of LeftHalf
+        custom
+            .tiling_hotkeys
+            .set(TilingHotkeyAction::Swap, Some(main_hk)); // collides with main hotkey
+        custom
+            .tiling_hotkeys
+            .set(TilingHotkeyAction::Rotate, Some(clip_hk)); // collides with clipboard hotkey
+
+        let custom_path = dir.join("custom.json");
+        custom.save(&custom_path).expect("save custom");
+        let reloaded = WinSettings::load(&custom_path).expect("reload custom");
+        assert_eq!(reloaded.clipboard_sensitive_ttl_secs, 60);
+        assert!(!reloaded.browser_tabs_blend_enabled);
+        assert_eq!(
+            reloaded.tiling_hotkeys.get(TilingHotkeyAction::LeftHalf),
+            Some(valid_left)
+        );
+        assert_eq!(
+            reloaded.tiling_hotkeys.get(TilingHotkeyAction::RightHalf),
+            None
+        );
+        assert_eq!(reloaded.tiling_hotkeys.get(TilingHotkeyAction::Swap), None);
+        assert_eq!(
+            reloaded.tiling_hotkeys.get(TilingHotkeyAction::Rotate),
+            None
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

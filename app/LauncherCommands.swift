@@ -13,6 +13,7 @@ enum PanelMode: Equatable {
     case imageSetup
     case clipboard
     case window
+    case browserTabs
     case commandCard
     case definition(word: String, text: String?, loading: Bool)
     case search
@@ -57,6 +58,8 @@ struct PanelState: Equatable {
             mode = .clipboard
         } else if commands.isWindowCommand {
             mode = .window
+        } else if commands.isBrowserTabCommand {
+            mode = .browserTabs
         } else if commands.showsCard {
             mode = .commandCard
         } else if let definition = commands.definition {
@@ -68,7 +71,7 @@ struct PanelState: Equatable {
         let overlay: PanelOverlay
         if hasLocalPreview {
             overlay = .localQuickLook
-        } else if contextActions.isOpen, mode == .search || mode == .clipboard {
+        } else if contextActions.isOpen, mode == .search || mode == .clipboard || mode == .browserTabs {
             overlay = .contextMenu(count: contextActions.items.count)
         } else if mode == .commandCard,
                   let hit = inlinePreview.hit,
@@ -96,6 +99,7 @@ struct PanelState: Equatable {
                     case .shortcut(let shortcut): return shortcut.title
                     case .snippet(let snippet): return snippet.title
                     case .bookmark(let bookmark): return bookmark.title.isEmpty ? bookmark.domain : bookmark.title
+                    case .browserTab(let tab): return tab.displayTitle
                     case .finderFolder(let folder): return folder.name
                     case .calculation(let calc): return calc.display
                     case .dictionary(let dict): return dict.word
@@ -119,6 +123,8 @@ struct PanelState: Equatable {
 
 enum PanelGeometry {
     static let defaultWidth: CGFloat = 680
+    static let browserTabsSplitWidth: CGFloat = 820
+    static let browserTabsSplitHeight: CGFloat = 336
     static let previewWidth: CGFloat = 960
     static let headerHeight: CGFloat = 56
     static let footerHeight: CGFloat = 28
@@ -147,8 +153,13 @@ enum PanelGeometry {
         hasExpandedCommandCard: Bool = false
     ) -> CGSize {
         let width: CGFloat
-        if state.overlay.isInlinePreview { width = previewWidth }
-        else { width = defaultWidth }
+        if state.overlay.isInlinePreview {
+            width = previewWidth
+        } else if state.mode == .browserTabs, case .none = state.overlay, !rows.isEmpty {
+            width = browserTabsSplitWidth
+        } else {
+            width = defaultWidth
+        }
 
         let showsContextQuickActions = hasContextQuickActions
             ?? (hasContextBanner && state.mode == .search && state.overlay == .none)
@@ -183,6 +194,14 @@ enum PanelGeometry {
             }
         case .window:
             bodyHeight = CGFloat(min(max(rows.count, 1), maximumVisibleRows)) * standardRowHeight
+        case .browserTabs:
+            if case .contextMenu(let count) = state.overlay {
+                bodyHeight = CGFloat(min(count, maximumVisibleRows)) * standardRowHeight
+            } else if rows.isEmpty {
+                bodyHeight = emptyResultsHeight
+            } else {
+                bodyHeight = browserTabsSplitHeight
+            }
         case .search:
             if case .contextMenu(let count) = state.overlay {
                 bodyHeight = CGFloat(min(count, maximumVisibleRows)) * standardRowHeight
@@ -232,6 +251,8 @@ final class LauncherCommands: ObservableObject {
     @Published private(set) var isMergingClipboard = false
     @Published private(set) var windowRows: [LaunchAction] = []
     @Published private(set) var windowSelection = 0
+    @Published private(set) var browserTabRows: [BrowserTabItem] = []
+    @Published private(set) var browserTabSelection = 0
     @Published private(set) var answer: LumenQuickAnswer.State = .idle
     @Published private var partialAnswer = ""
     @Published private(set) var copied = false
@@ -270,8 +291,10 @@ final class LauncherCommands: ObservableObject {
     var isImageCommand: Bool { if case .image = resolution { return true }; return false }
     var isClipboardCommand: Bool { if case .clipboard = resolution { return true }; return false }
     var isWindowCommand: Bool { if case .window = resolution { return true }; return false }
+    var isBrowserTabCommand: Bool { if case .browserTabs = resolution { return true }; return false }
     var isEditingClipboard: Bool { editingClipboardID != nil }
     var selectedWindowAction: LaunchAction? { windowRows.indices.contains(windowSelection) ? windowRows[windowSelection] : nil }
+    var selectedBrowserTab: BrowserTabItem? { browserTabRows.indices.contains(browserTabSelection) ? browserTabRows[browserTabSelection] : nil }
     var selectedClipboardItem: ClipboardItem? { clipboardRows.first { $0.id == clipboardSelection } }
     var effectiveSelectedClipIDs: Set<Int64> {
         if clipboardMultiSelect { return Set(clipboardSelectedIDs) }
@@ -301,15 +324,14 @@ final class LauncherCommands: ObservableObject {
     var showsCard: Bool {
         switch resolution {
         case .discovery, .question, .web, .missingArgument, .argumentTooLong: return true
-        case .search, .translation, .image, .clipboard, .window: return false
+        case .search, .translation, .image, .clipboard, .window, .browserTabs: return false
         }
     }
     var selectedEntry: LumenCommandCatalog.Entry? { entries.indices.contains(selection) ? entries[selection] : nil }
 
     func update(_ next: LumenCommandResolution, raw: String, catalog: LumenCommandCatalog) {
         if next == .discovery {
-            let available = catalog.entries.filter { $0.commandID != "discover" }
-                + LumenCommandCatalog.filterDiscoveryEntries
+            let available = catalog.paletteEntries
             if entries != available { entries = available }
         }
         guard next != resolution || self.raw != raw else { return }
@@ -319,6 +341,10 @@ final class LauncherCommands: ObservableObject {
         if webFailed { webFailed = false }
         if resolution != next { resolution = next }
         if !isClipboardCommand { resetClipboardInteractionState() }
+        if !isBrowserTabCommand && !browserTabRows.isEmpty {
+            browserTabRows = []
+            browserTabSelection = 0
+        }
     }
 
     func matchExecutables(_ actions: [LaunchAction], in model: Launcher, resetSelection: Bool = false) {
@@ -636,6 +662,36 @@ final class LauncherCommands: ObservableObject {
 
     func chooseWindowAction(_ id: String) {
         if let index = windowRows.firstIndex(where: { $0.id == id }) { windowSelection = index }
+    }
+
+    func updateBrowserTabs(from service: BrowserTabService, resetSelection: Bool = false) {
+        guard case .browserTabs(let payload) = resolution else {
+            if !browserTabRows.isEmpty { browserTabRows = [] }
+            if browserTabSelection != 0 { browserTabSelection = 0 }
+            return
+        }
+        let selectedID = selectedBrowserTab?.id
+        let rows = service.rankedExplicitTabs(query: payload, maxResults: 40).map(\.tab)
+        if browserTabRows != rows { browserTabRows = rows }
+        let next = resetSelection ? 0 : (rows.firstIndex { $0.id == selectedID } ?? 0)
+        if browserTabSelection != next { browserTabSelection = next }
+    }
+
+    func moveBrowserTabSelection(_ delta: Int) {
+        guard !browserTabRows.isEmpty, delta != 0 else { return }
+        if delta == 1 {
+            browserTabSelection = (browserTabSelection + 1) % browserTabRows.count
+        } else if delta == -1 {
+            browserTabSelection = (browserTabSelection - 1 + browserTabRows.count) % browserTabRows.count
+        } else {
+            browserTabSelection = min(max(0, browserTabSelection + delta), browserTabRows.count - 1)
+        }
+    }
+
+    func chooseBrowserTab(_ id: String) {
+        if let index = browserTabRows.firstIndex(where: { $0.id == id }) {
+            browserTabSelection = index
+        }
     }
 
     func move(_ delta: Int) {
@@ -1032,21 +1088,22 @@ struct LauncherCommandCard: View {
     }
 
     private var discovery: some View {
-        ScrollViewReader { scroll in
+        let isZh = effectiveLocale == .zhHans
+        return ScrollViewReader { scroll in
             ScrollView {
-                VStack(alignment: .leading, spacing: 1) {
+                VStack(alignment: .leading, spacing: 2) {
                     ForEach(Array(commands.entries.enumerated()), id: \.element.commandID) { index, item in
-                        if item.isFilter && (index == 0 || !commands.entries[index - 1].isFilter) {
+                        if index == 0 || commands.entries[index - 1].category != item.category {
                             HStack(spacing: 6) {
-                                Image(systemName: "line.3.horizontal.decrease")
+                                Image(systemName: item.category.symbolName)
                                     .font(.system(size: 10, weight: .semibold))
-                                Text(t("搜索筛选", "Search Filters"))
+                                Text(tr(item.category.titleKey))
                                     .font(.system(size: 10.5, weight: .semibold))
                                 Rectangle().fill(.primary.opacity(0.08)).frame(height: 0.75)
                             }
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 8)
-                            .padding(.top, 5)
+                            .padding(.top, index == 0 ? 2 : 6)
                             .padding(.bottom, 2)
                         }
                         Button {
@@ -1054,18 +1111,31 @@ struct LauncherCommandCard: View {
                             activate()
                         } label: {
                             HStack(spacing: 10) {
-                                Text(item.keyword).font(.body.monospaced()).lineLimit(1)
-                                    .truncationMode(.middle).frame(width: 105, alignment: .leading)
+                                Text(item.keyword)
+                                    .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .frame(width: 96, alignment: .leading)
                                     .help(item.keyword)
-                                Text(entryTitle(item)).lineLimit(1)
-                                Spacer()
-                                if let host = item.destinationHost {
-                                    Text(host).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                                } else if let hint = item.exampleHint {
-                                    Text(hint).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1)
+                                Text(entryTitle(item))
+                                    .font(.system(size: 12.5))
+                                    .lineLimit(1)
+                                Spacer(minLength: 6)
+                                if let hint = item.localizedExample(chinese: isZh) {
+                                    Text(hint)
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                } else if let host = item.destinationHost {
+                                    Text(host)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
                                 }
                             }
-                            .padding(.horizontal, 8).frame(height: 23)
+                            .padding(.horizontal, 8)
+                            .frame(height: 24)
                             .background(commands.selection == index ? Color.accentColor.opacity(0.17) : .clear,
                                         in: RoundedRectangle(cornerRadius: 6))
                         }
@@ -1095,6 +1165,10 @@ struct LauncherCommandCard: View {
         case "img": return t("按画面搜索图片", "Search Images by Description")
         case "clipboard": return t("剪贴板历史", "Clipboard History")
         case "window": return t("窗口管理与自动分屏", "Window Management & Auto-Tile")
+        case "window:ratio21": return t("2:1 比例分屏", "2:1 Split Ratio")
+        case "window:swap": return tr("window.cmd.swap_title")
+        case "window:rotate": return tr("window.cmd.rotate_title")
+        case "tab": return tr("tab.section_title")
         case "filter:size": return t("按文件大小筛选", "Filter by Size")
         case "filter:modified": return t("按修改时间筛选", "Filter by Modified Date")
         case "filter:kind": return t("按文件类型筛选", "Filter by File Kind")

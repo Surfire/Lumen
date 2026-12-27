@@ -132,8 +132,25 @@ char *lumen_domain_snippet_expand_json(const char *request_json);
 
 /* Compute multi-display window placement, auto-tile geometry, or parse `win ...` commands
  * via lumen-domain::window_layout.
- * request_json: {"op"?:"parse_command"|"placement"|"auto_tile",...}. */
+ * request_json: {"op"?:"parse_command"|"placement"|"auto_tile"|"swap"|"rotate",...}. */
 char *lumen_domain_window_layout_json(const char *request_json);
+
+/* Classify whether clipboard text contains a sensitive expiring secret (API key, JWT,
+ * PEM private key, Bearer token) or contextual OTP/verification code via
+ * lumen-domain::clipboard_policy. NULL or invalid UTF-8 safely returns false. */
+bool lumen_is_sensitive_clipboard_text(const char *text);
+
+/* Score and rank open browser tabs against query via lumen-domain::browser_tabs.
+ * tabs_json is a NUL-terminated UTF-8 JSON array of BrowserTab objects; query is a
+ * NUL-terminated UTF-8 query string ("" lists active-first tabs when main_search_blend is false).
+ * Returns an owned NUL-terminated JSON array of ScoredBrowserTab objects (free with
+ * lumen_string_free), or NULL on invalid pointers/UTF-8/JSON. */
+char *lumen_rank_browser_tabs_json(
+    const char *tabs_json,
+    const char *query,
+    size_t max_results,
+    bool main_search_blend
+);
 
 /* Config-time cross-platform shortcut registry, validation, conflict resolution, and swap
  * engine via lumen-domain::keybindings (never called on per-keystroke hot paths).

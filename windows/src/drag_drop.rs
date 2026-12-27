@@ -693,8 +693,10 @@ mod tests {
         assert_eq!(i32::from_le_bytes(bytes[16..20].try_into().unwrap()), 1);
 
         let u16s: Vec<u16> = bytes[20..]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
             .collect();
         let decoded = String::from_utf16(&u16s).expect("valid UTF-16LE");
         assert_eq!(decoded, "C:\\DirA\\alpha.pdf\0D:\\DirB\\文档 2.pdf\0\0");

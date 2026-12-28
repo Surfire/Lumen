@@ -18,7 +18,7 @@ pub fn all_tool_schemas() -> Vec<ToolSchema> {
     vec![
         ToolSchema {
             name: "lumen_search".to_owned(),
-            description: "Search the user's local files by filename, pinyin, full-text, quantized semantic vectors, or local image index using Lumen's local index (read-only, zero cloud download).".to_owned(),
+            description: "Instant (~20ms) indexed search across the user's local and cloud-metadata files by filename, pinyin, full-text, quantized semantic vectors, or local image index (read-only, zero cloud download). Returns modified timestamps and sizes, and natively supports date filters (time:24h, time:today, time:7d, time:YYYY-MM-DD..YYYY-MM-DD) and sorting (time:desc, size:desc). Always use this instead of shell find/mdfind/Get-ChildItem for locating or counting files.".to_owned(),
             parameters: search::schema(),
         },
         ToolSchema {
@@ -48,7 +48,7 @@ pub fn all_tool_schemas() -> Vec<ToolSchema> {
         },
         ToolSchema {
             name: "run_shell".to_owned(),
-            description: "Run a local shell command (zsh on macOS, PowerShell on Windows) to execute code, tests, scripts, or install/configure software (requires explicit user approval). Prefer non-interactive flags for package installs.".to_owned(),
+            description: "Run a local shell command (zsh on macOS, PowerShell on Windows) to execute code, tests, scripts, or install/configure software (requires explicit user approval). Prefer non-interactive flags for package installs. NEVER use run_shell (`find`, `mdfind`, `ls -R`, `Get-ChildItem -Recurse`) to scan home/user directories or run a redundant fallback `find` in parallel with `lumen_search`—`lumen_search` already covers the index in ~20ms without touching cloud storage.".to_owned(),
             parameters: json!({
                 "type": "object",
                 "properties": {

@@ -2540,8 +2540,9 @@ mod tests {
         .unwrap();
         apply_content_scope(&database, vec![docs], false).unwrap();
         if timeout {
-            // Exercise the real extractor deadline, not a mocked error.
-            fs::write(&helper, "#!/bin/sh\ncat >/dev/null\nwhile :; do :; done\n").unwrap();
+            // Exercise the real extractor deadline without a 100% CPU busy loop or
+            // immortal orphan if the outer test runner is externally SIGKILLed.
+            fs::write(&helper, "#!/bin/sh\ncat >/dev/null\nexec sleep 30\n").unwrap();
         } else {
             fs::set_permissions(&helper, fs::Permissions::from_mode(0o644)).unwrap();
         }
@@ -3297,7 +3298,7 @@ mod tests {
             fs::write(
                 &helper,
                 format!(
-                    "#!/bin/sh\ncat >/dev/null\n: > \"{}\"\nwhile [ ! -f \"{}\" ]; do sleep 0.01; done\nprintf 'pdf body'\n",
+                    "#!/bin/sh\ncat >/dev/null\n: > \"{}\"\ni=0\nwhile [ ! -f \"{}\" ] && [ \"$i\" -lt 3000 ]; do i=$((i+1)); sleep 0.01; done\nprintf 'pdf body'\n",
                     started.display(),
                     proceed.display()
                 ),

@@ -672,8 +672,28 @@ fn is_readonly_segment(segment: &str) -> bool {
     )
 }
 
+fn is_broad_find_root(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return raw.trim().starts_with('/');
+    }
+    if matches!(
+        trimmed,
+        "~" | "$HOME" | "${HOME}" | "/Users" | "/home" | "/Volumes"
+    ) {
+        return true;
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("/Users/")
+        .or_else(|| trimmed.strip_prefix("/home/"))
+    {
+        return !rest.is_empty() && !rest.contains('/');
+    }
+    false
+}
+
 fn is_readonly_find(args: &[String]) -> bool {
-    !args.iter().any(|a| {
+    if args.iter().any(|a| {
         matches!(
             a.as_str(),
             "-delete"
@@ -686,7 +706,45 @@ fn is_readonly_find(args: &[String]) -> bool {
                 | "-fprintf"
                 | "-fls"
         )
-    })
+    }) {
+        return false;
+    }
+
+    let has_shallow_maxdepth = args
+        .windows(2)
+        .any(|pair| pair[0] == "-maxdepth" && pair[1].parse::<u32>().is_ok_and(|depth| depth <= 2));
+    if has_shallow_maxdepth {
+        return true;
+    }
+
+    // Unbounded recursive `find` over `/`, `~`, `$HOME`, `/Users/<user>`, `/home/<user>`,
+    // or `/Volumes` frequently times out (30s+) and traverses CloudStorage mounts; keep it L2
+    // so Smart Allow does not auto-run a full-home scan alongside `lumen_search`.
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if matches!(a, "-H" | "-L" | "-P" | "-E" | "-X" | "-d" | "-s" | "-x") {
+            i += 1;
+            continue;
+        }
+        if a == "-f" {
+            if let Some(path) = args.get(i + 1)
+                && is_broad_find_root(path)
+            {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') || a == "(" || a == "!" || a == "," {
+            break;
+        }
+        if is_broad_find_root(a) {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 fn is_readonly_sort(args: &[String]) -> bool {
@@ -1954,6 +2012,33 @@ mod approval_broker_tests {
         ));
         assert!(is_readonly_shell_command_for_platform(
             "ls -la | head -n 10",
+            false
+        ));
+
+        // Unbounded full-home/root `find` stays L2 (prevents 30s timeout & CloudStorage walks),
+        // while project-scoped or shallow `-maxdepth <= 2` `find` stays L0.
+        assert!(!is_readonly_shell_command_for_platform(
+            r#"find /Users/chenmin -type f \( -iname "*成都*" \) -newermt "2026-12-28 00:00:00" 2>/dev/null"#,
+            false
+        ));
+        assert!(!is_readonly_shell_command_for_platform(
+            "find ~ -name '*.pdf'",
+            false
+        ));
+        assert!(!is_readonly_shell_command_for_platform(
+            "find / -name foo",
+            false
+        ));
+        assert!(is_readonly_shell_command_for_platform(
+            "find /Users/chenmin -maxdepth 1 -type d",
+            false
+        ));
+        assert!(is_readonly_shell_command_for_platform(
+            "find /Users/chenmin/dev/projects/Lumen -name '*.rs'",
+            false
+        ));
+        assert!(is_readonly_shell_command_for_platform(
+            "find src -name '*.rs'",
             false
         ));
     }

@@ -709,7 +709,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }
         model.indexStatus.objectWillChange.sink { [weak self] _ in
             self?.scheduleStatusMenuUpdate()
-            DispatchQueue.main.async { [weak self] in self?.syncClipboardIndexingCapabilities() }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if self.engine.hasDatabase {
+                    self.imageSearch.ensureStatus()
+                }
+                self.syncClipboardIndexingCapabilities()
+            }
         }.store(in: &cancellables)
         model.$textEmbeddingBackend.dropFirst().sink { [weak self] _ in
             DispatchQueue.main.async { [weak self] in self?.syncClipboardIndexingCapabilities() }
@@ -809,6 +815,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }
         clipboard.onExplicitCopy = { [weak self] key in
             self?.emitClipboardFeedback(.copied, key: key)
+        }
+        clipboard.onBackfillBatchCompleted = { [weak self] in
+            guard let self,
+                  self.searchPresented,
+                  self.commands.isClipboardCommand,
+                  self.commands.clipboardEligibleForEnriched else { return }
+            self.scheduleEnrichedClipboardSearch()
         }
         clipboard.start()
         #if LUMEN_SMOKE
@@ -988,6 +1001,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(300)) { [weak self] in
             guard let self, FileManager.default.fileExists(atPath: self.engine.database.path) else { return }
             self.model.warmNameSearch()
+            self.imageSearch.ensureStatus()
         }
     }
 
@@ -1598,7 +1612,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             }
         }
         if previousCommand != next {
-            if commands.isClipboardCommand { clipboard.loadHistory() }
+            if commands.isClipboardCommand {
+                clipboard.loadHistory()
+                imageSearch.ensureStatus()
+            }
             commands.updateClipboard(clipboard.items, resetSelection: true)
             if commands.isClipboardCommand {
                 scheduleEnrichedClipboardSearch()
@@ -1828,6 +1845,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }
     }
 
+    private func activeClipboardFilterHints(for raw: String? = nil) -> [QueryFilterHint] {
+        guard commands.isClipboardCommand, !commands.isEditingClipboard else { return [] }
+        return ClipboardItem.suggestFilterHints(
+            for: raw ?? commands.raw,
+            recentApps: clipboard.recentSourceAppNames,
+            chinese: model.zh
+        )
+    }
+
     private func handleTabCompletion(in textView: NSTextView?) {
         let state = panelState
         if state.mode == .commandCard, commands.resolution == .discovery,
@@ -1842,6 +1868,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             let trimmed = raw.lowercased()
             if !browsingHistory && (trimmed == "cb" || trimmed == "clip") && !raw.contains(where: \.isWhitespace) {
                 applyFilterHintCompletion(trimmed + " ")
+                return
+            }
+            if state.overlay == .none,
+               let first = activeClipboardFilterHints(for: raw).first {
+                applyFilterHintCompletion(first.replacement)
                 return
             }
             cycleClipboardFilter(delta: 1)
@@ -4305,8 +4336,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         let allowTextSemantic = (model.localModelState == .ready || validOpenAI)
             && docsEnabled == true
             && !model.indexStatus.embeddingPaused
-        let readyProjector = imageSearch.readyProjector
-        let allowImageSemantic = readyProjector != nil
+        let imageProjector: URL? = imageSearch.readyProjector
+            ?? ((imageSearch.scope?.hasFolders == true) ? imageSearch.projector : nil)
+        let allowImageSemantic = imageProjector != nil
         let autoBackgroundOCR = docsEnabled == true || allowImageSemantic
 
         clipboard.indexingCapabilities = ClipboardIndexingCapabilities(
@@ -4315,7 +4347,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             allowImageSemantic: allowImageSemantic,
             autoBackgroundOCR: autoBackgroundOCR,
             gemmaHome: engine.installedGemmaHome?.path,
-            projectorPath: readyProjector?.path,
+            projectorPath: imageProjector?.path,
             openAIURL: validOpenAI ? model.textEmbeddingBackend.trimmedBaseURL : nil,
             openAIModel: validOpenAI ? model.textEmbeddingBackend.trimmedModel : nil,
             allowLanHttp: validOpenAI && engine.allowLanHttp,
@@ -4334,8 +4366,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         guard searchPresented,
               commands.isClipboardCommand,
               case .clipboard(let rawQuery) = commands.resolution else { return }
-        let effectiveText = commands.clipboardEffectiveQueryText
-        guard effectiveText.count >= 2, !clipboard.items.isEmpty else { return }
+        guard commands.clipboardEligibleForEnriched, !clipboard.items.isEmpty else { return }
         let caps = clipboard.indexingCapabilities
         guard caps.allowFileBody || caps.allowTextSemantic || caps.allowImageSemantic else { return }
 
@@ -4348,6 +4379,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         let allowTextSemantic = caps.allowTextSemantic
         let allowImageSemantic = caps.allowImageSemantic
         let limit = max(clipboard.items.count, 50)
+        let now = Date.now
+        let timeZone = TimeZone.current
 
         clipboardEnrichedSearchTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(120))
@@ -4365,7 +4398,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 allowFileBody: allowFileBody,
                 allowTextSemantic: allowTextSemantic,
                 allowImageSemantic: allowImageSemantic,
-                limit: limit
+                limit: limit,
+                now: now,
+                timeZone: timeZone
             )
             guard !Task.isCancelled,
                   self.clipboardEnrichedSearchGeneration == generation,
@@ -4397,6 +4432,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         model.setFileDialogContext(nil, finderFolders: [])
         model.setActiveContext(nil)
         clipboard.loadHistory()
+        imageSearch.ensureStatus()
         setSearchFieldAndRoute("")
         commands.updateClipboard(clipboard.items, resetSelection: true)
         scheduleEnrichedClipboardSearch()
@@ -4927,9 +4963,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         default:
             geometryRows = model.visibleResults
         }
-        let hasFilterHintBar = state.mode == .search
-            && state.overlay == .none
-            && !(QueryFilterHints.suggestions(for: model.query)?.isEmpty ?? true)
+        let hasFilterHintBar: Bool = {
+            guard state.overlay == .none else { return false }
+            if state.mode == .search {
+                return !(QueryFilterHints.suggestions(for: model.query)?.isEmpty ?? true)
+            }
+            if state.mode == .clipboard && !commands.isEditingClipboard {
+                return !activeClipboardFilterHints().isEmpty
+            }
+            return false
+        }()
         let hasExpandedCommandCard = state.mode == .commandCard
             && (commands.resolution == .discovery || commands.answer != .idle || !commands.ragCitations.isEmpty || commands.ragEmptyNotice != nil)
         let hasContextQuickActions = state.mode == .search

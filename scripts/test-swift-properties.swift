@@ -9020,4 +9020,164 @@ private func testV0170ClipboardSearchOCRFilterAndVectors() async throws {
     }
     try propCheck((try remainingVectorIDs()).isEmpty,
                   "clearAll did not atomically clear clip_vector table")
+
+    // 6. v0.17.0-rc.2: Single-CJK image search eligibility (`img 人`), SQLite byteSize (nil for files),
+    // structured filters (`size:>100kb`, `time:today`, `app:Notes`), Tab filter hints with prefix
+    // preservation, `recentSourceAppNames`, and read-only `ClipboardVectorIndexer.status`.
+    let rc2Dir = root.appendingPathComponent("rc2-ux", isDirectory: true)
+    let rc2Store = ClipboardStore(directory: rc2Dir, limit: 50)
+    let rc2Now = Date(timeIntervalSince1970: 1_760_000_000) // fixed reference timestamp
+    let rc2TZ = TimeZone(secondsFromGMT: 0)!
+    let rc2TwoDaysAgo = rc2Now.addingTimeInterval(-2 * 86_400)
+
+    let largePNGPayload = Data(repeating: 0x41, count: 150 * 1024) // 150 KB image
+    let smallPNGPayload = Data(repeating: 0x42, count: 4 * 1024)   // 4 KB image
+    guard let notesTodayText = try rc2Store.upsertText(
+        "Quarterly budget notes for Notes app",
+        capturedAt: rc2Now.addingTimeInterval(-60),
+        bundleID: "com.apple.Notes",
+        appName: "Notes"
+    )?.item,
+    let safariOldText = try rc2Store.upsertText(
+        "Old article saved from Safari",
+        capturedAt: rc2TwoDaysAgo,
+        bundleID: "com.apple.Safari",
+        appName: "Safari"
+    )?.item,
+    let largeImg = try rc2Store.upsertImage(
+        largePNGPayload,
+        thumbnail: smallPNGPayload,
+        capturedAt: rc2Now.addingTimeInterval(-30),
+        bundleID: "com.apple.Preview",
+        appName: "Preview"
+    )?.item,
+    let rc2FileClip = try rc2Store.upsertFile(
+        "/Users/demo/iCloud/Placeholder.pdf",
+        capturedAt: rc2Now.addingTimeInterval(-10),
+        bundleID: "com.apple.finder",
+        appName: "Finder"
+    )?.item else {
+        throw TestFailure(message: "failed to seed v0.17.0-rc.2 test store")
+    }
+
+    let reloadedRC2 = try rc2Store.items()
+    let reloadedLargeImg = reloadedRC2.first { $0.id == largeImg.id }
+    let reloadedNotesText = reloadedRC2.first { $0.id == notesTodayText.id }
+    let reloadedFile = reloadedRC2.first { $0.id == rc2FileClip.id }
+    try propCheck(reloadedLargeImg?.byteSize == UInt64(largePNGPayload.count),
+                  "SQLite byteSize mismatch for image clip: \(String(describing: reloadedLargeImg?.byteSize))")
+    try propCheck(reloadedNotesText?.byteSize == UInt64("Quarterly budget notes for Notes app".utf8.count),
+                  "SQLite byteSize mismatch for text clip: \(String(describing: reloadedNotesText?.byteSize))")
+    try propCheck(reloadedFile?.byteSize == nil,
+                  "File clip byteSize MUST remain nil so cloud placeholders are never touched")
+
+    // `img 人` parses as filter = .image, text = "人", eligibleForEnriched == true.
+    let cjkImgParsed = ClipboardItem.parseQuery("img 人", uiFilter: .all, now: rc2Now, timeZone: rc2TZ)
+    try propCheck(cjkImgParsed.filter == .image &&
+                  cjkImgParsed.explicit_filter == .image &&
+                  cjkImgParsed.text == "人" &&
+                  cjkImgParsed.eligibleForEnriched,
+                  "img 人 parse mismatch: \(cjkImgParsed)")
+    let singleASCIIParsed = ClipboardItem.parseQuery("a", uiFilter: .all, now: rc2Now, timeZone: rc2TZ)
+    try propCheck(!singleASCIIParsed.eligibleForEnriched,
+                  "Single ASCII letter should not be eligible for enriched search")
+    commands.update(.clipboard("img 人"), raw: "cb img 人", catalog: catalog)
+    commands.updateClipboard(reloadedRC2, resetSelection: true)
+    try propCheck(commands.clipboardEffectiveFilter == .image &&
+                  commands.clipboardEffectiveQueryText == "人" &&
+                  commands.clipboardEligibleForEnriched,
+                  "LauncherCommands did not expose clipboardEligibleForEnriched for cb img 人")
+
+    // Structured filters (`size:>100kb`, `time:today`, `app:Notes`) match accurately in memory.
+    let sizeOutcome = ClipboardItem.searchLexical(reloadedRC2, query: "size:>100kb", uiFilter: .all, limit: 50, now: rc2Now, timeZone: rc2TZ)
+    try propCheck(sizeOutcome.items.map(\.id) == [largeImg.id],
+                  "size:>100kb should match only the 150KB image (got \(sizeOutcome.items.map(\.id)))")
+    let timeOutcome = ClipboardItem.searchLexical(reloadedRC2, query: "time:today", uiFilter: .all, limit: 50, now: rc2Now, timeZone: rc2TZ)
+    try propCheck(!timeOutcome.items.contains(where: { $0.id == safariOldText.id }) &&
+                  timeOutcome.items.contains(where: { $0.id == notesTodayText.id }) &&
+                  timeOutcome.items.contains(where: { $0.id == largeImg.id }),
+                  "time:today should include today's clips and exclude 2-day-old clip: \(timeOutcome.items.map(\.id))")
+    let appOutcome = ClipboardItem.searchLexical(reloadedRC2, query: "app:Notes", uiFilter: .all, limit: 50, now: rc2Now, timeZone: rc2TZ)
+    try propCheck(appOutcome.items.map(\.id) == [notesTodayText.id],
+                  "app:Notes should match only Notes clip (got \(appOutcome.items.map(\.id)))")
+
+    // `ClipboardItem.suggestFilterHints` produces kind:/size:/time:/app: hints & preserves prefixes.
+    let cbKHints = ClipboardItem.suggestFilterHints(for: "cb k", recentApps: ["Notes", "Safari"], chinese: false)
+    try propCheck(cbKHints.first?.code == "kind:" && cbKHints.first?.replacement == "cb kind:",
+                  "cb k hint mismatch: \(cbKHints)")
+    let standaloneKHints = ClipboardItem.suggestFilterHints(for: "k", recentApps: ["Notes"], chinese: false)
+    try propCheck(standaloneKHints.first?.code == "kind:" && standaloneKHints.first?.replacement == "kind:",
+                  "standalone k hint mismatch: \(standaloneKHints)")
+    let cbSizeHints = ClipboardItem.suggestFilterHints(for: "cb s", recentApps: [], chinese: true)
+    try propCheck(cbSizeHints.first?.code == "size:" && cbSizeHints.first?.replacement == "cb size:",
+                  "cb s hint mismatch: \(cbSizeHints)")
+    let cbTimeHints = ClipboardItem.suggestFilterHints(for: "clip ti", recentApps: [], chinese: false)
+    try propCheck(cbTimeHints.first?.code == "time:" && cbTimeHints.first?.replacement == "clip time:",
+                  "clip ti hint mismatch: \(cbTimeHints)")
+    let cbAppHints = ClipboardItem.suggestFilterHints(for: "剪贴板 a", recentApps: ["Notes", "Safari"], chinese: true)
+    try propCheck(cbAppHints.first?.code == "app:" &&
+                  cbAppHints.first?.replacement == "剪贴板 app:" &&
+                  cbAppHints.contains(where: { $0.code == "app:Notes" && $0.replacement == "剪贴板 app:Notes " }),
+                  "剪贴板 a hint mismatch: \(cbAppHints)")
+    try propCheck(ClipboardItem.suggestFilterHints(for: "cb kind:image ", recentApps: ["Notes"], chinese: false).isEmpty,
+                  "Trailing space must suppress clipboard filter hints")
+
+    // `ClipboardManager.recentSourceAppNames` + `liveClipRefs()` metadata.
+    let rc2Suite = "io.github.surfire.lumen.cliprc2.\(UUID().uuidString)"
+    let rc2Defaults = UserDefaults(suiteName: rc2Suite)!
+    defer { rc2Defaults.removePersistentDomain(forName: rc2Suite) }
+    let rc2PB = NSPasteboard.withUniqueName()
+    defer { rc2PB.releaseGlobally() }
+    let rc2Manager = ClipboardManager(
+        defaults: rc2Defaults,
+        pasteboard: rc2PB,
+        directory: rc2Dir,
+        automaticPolling: false,
+        sessionCenter: NotificationCenter(),
+        isConsoleSessionActive: { true }
+    )
+    rc2Manager.loadHistory()
+    try propCheck(rc2Manager.recentSourceAppNames == ["Finder", "Preview", "Safari", "Notes"],
+                  "recentSourceAppNames mismatch: \(rc2Manager.recentSourceAppNames)")
+    let refs = rc2Manager.liveClipRefs()
+    let imgRef = refs.first { $0.id == String(largeImg.id) }
+    let fileRef = refs.first { $0.id == String(rc2FileClip.id) }
+    try propCheck(imgRef?.byte_size == UInt64(largePNGPayload.count) &&
+                  imgRef?.source_app == "Preview" &&
+                  imgRef?.source_bundle_id == "com.apple.Preview" &&
+                  imgRef?.captured_at_ms != nil &&
+                  fileRef?.byte_size == nil,
+                  "liveClipRefs metadata mismatch: img=\(String(describing: imgRef)) file=\(String(describing: fileRef))")
+
+    // `ClipboardVectorIndexer.status` reports missing IDs without creating an absent DB file!
+    let freshVectorsPath = rc2Dir.appendingPathComponent(".status-test-vectors.sqlite").path
+    try propCheck(!fm.fileExists(atPath: freshVectorsPath), "freshVectorsPath should not exist before status")
+    let statusConfig = ClipboardVectorConfig(
+        vectorsDBPath: freshVectorsPath,
+        gemmaHome: nil,
+        projectorPath: nil,
+        openAIURL: nil,
+        openAIModel: nil,
+        allowLanHttp: false
+    )
+    let textCands = [
+        ClipboardVectorCandidateDTO(id: String(notesTodayText.id), digest: notesTodayText.contentDigestHex),
+        ClipboardVectorCandidateDTO(id: String(safariOldText.id), digest: safariOldText.contentDigestHex),
+    ]
+    let imgCands = [
+        ClipboardVectorCandidateDTO(id: String(largeImg.id), digest: largeImg.contentDigestHex),
+    ]
+    let absentStatus = await ClipboardVectorIndexer.status(
+        config: statusConfig,
+        textCandidates: textCands,
+        imageCandidates: imgCands,
+        checkImages: true
+    )
+    try propCheck(!fm.fileExists(atPath: freshVectorsPath),
+                  "ClipboardVectorIndexer.status must NEVER create an absent vectors DB file")
+    try propCheck(absentStatus?.indexed_text_count == 0 &&
+                  absentStatus?.indexed_image_count == 0 &&
+                  absentStatus?.missing_text_ids == [String(notesTodayText.id), String(safariOldText.id)] &&
+                  absentStatus?.missing_image_ids == [String(largeImg.id)],
+                  "ClipboardVectorIndexer.status absent DB mismatch: \(String(describing: absentStatus))")
 }

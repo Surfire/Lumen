@@ -143,10 +143,22 @@ struct SearchWindow: View {
                     onDropSucceeded: onDragDropSucceeded
                 )
             }
-            if state.mode == .search,
-               case .none = state.overlay,
-               let hints = QueryFilterHints.suggestions(for: model.query), !hints.isEmpty {
-                QueryFilterHintBar(hints: hints, apply: applyFilterHint)
+            let activeFilterHints: [QueryFilterHint] = {
+                guard case .none = state.overlay else { return [] }
+                if state.mode == .search {
+                    return QueryFilterHints.suggestions(for: model.query) ?? []
+                }
+                if state.mode == .clipboard && !commands.isEditingClipboard {
+                    return ClipboardItem.suggestFilterHints(
+                        for: commands.raw,
+                        recentApps: clipboard.recentSourceAppNames,
+                        chinese: model.zh
+                    )
+                }
+                return []
+            }()
+            if !activeFilterHints.isEmpty {
+                QueryFilterHintBar(hints: activeFilterHints, apply: applyFilterHint)
                     .frame(height: QueryFilterHintBar.launcherHeight)
             }
             switch (state.mode, state.overlay) {

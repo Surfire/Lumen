@@ -8118,6 +8118,15 @@
       }
       return;
     }
+    // Clipboard item deletion uses Forward Delete (`Delete`) only — bare `Backspace` always
+    // edits `#search-input` even after ArrowUp/ArrowDown browsing.
+    const cursorAtInputEnd =
+      !dom.searchInput ||
+      !dom.searchInput.value ||
+      (typeof dom.searchInput.selectionStart === "number" &&
+        typeof dom.searchInput.selectionEnd === "number" &&
+        dom.searchInput.selectionStart === dom.searchInput.value.length &&
+        dom.searchInput.selectionEnd === dom.searchInput.value.length);
     if (
       state.panelMode === "clipboard" &&
       !isContextMenuOpen() &&
@@ -8126,8 +8135,8 @@
       !e.altKey &&
       !e.metaKey &&
       !e.shiftKey &&
-      (key === "Delete" || key === "Backspace") &&
-      (state.navigatedSelection || !(dom.searchInput && dom.searchInput.value))
+      key === "Delete" &&
+      (state.navigatedSelection || !(dom.searchInput && dom.searchInput.value) || cursorAtInputEnd)
     ) {
       e.preventDefault();
       if (!e.repeat) requestClipDeletion();

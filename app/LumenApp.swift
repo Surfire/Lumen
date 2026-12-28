@@ -305,10 +305,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 return true
             }
             guard !self.commands.isEditingClipboard,
-                  event.modifierFlags.isDisjoint(with: [.command, .control, .option, .shift]),
-                  event.keyCode == kVK_Delete || event.keyCode == kVK_ForwardDelete,
-                  self.commands.isClipboardCommand, !self.contextActions.isOpen,
-                  self.panel.browsing || self.searchText.isEmpty else { return false }
+                  self.commands.isClipboardCommand, !self.contextActions.isOpen else { return false }
+            let mods = event.modifierFlags.intersection([.command, .control, .option, .shift]);
+            // Bare Backspace (`kVK_Delete`) must ALWAYS edit the search box (never prompt to delete
+            // a clip while browsing up/down). Exit browsing mode and let `NSTextView` deleteBackward.
+            if event.keyCode == kVK_Delete && mods.isEmpty {
+                self.panel.browsing = false
+                return false
+            }
+            let isForwardDelete = event.keyCode == kVK_ForwardDelete && mods.isEmpty
+            let isCommandBackspace = event.keyCode == kVK_Delete && mods == [.command]
+            guard isForwardDelete || isCommandBackspace else { return false }
+            let isCursorAtEnd: Bool = {
+                guard let editor = self.searchField.currentEditor() as? NSTextView else { return true }
+                let sel = editor.selectedRange()
+                return sel.length == 0 && sel.location == (editor.string as NSString).length
+            }()
+            let allowed = if isForwardDelete {
+                self.panel.browsing || self.searchText.isEmpty || isCursorAtEnd
+            } else {
+                self.panel.browsing || self.searchText.isEmpty
+            }
+            guard allowed else { return false }
             if !event.isARepeat { self.deleteSelectedClips() }
             return true
         }

@@ -1358,4 +1358,28 @@ test("v0.17.0-rc.2 clipboard Tab filter hints bar, dual-mode Tab, recent apps, a
   });
   assert.equal(app.dom.clipboardIndexingStatus.hidden, true);
   assert.equal(app.dom.clipboardIndexingStatus.textContent, "");
+
+  // 6. Bare Backspace after navigating clipboard rows NEVER opens delete confirmation;
+  //    only Forward Delete (`Delete`) triggers clip deletion.
+  app.dom.deleteDialog.showModal = () => {
+    app.dom.deleteDialog.open = true;
+  };
+  app.dom.deleteDialog.close = () => {
+    app.dom.deleteDialog.open = false;
+  };
+  app.dom.deleteDialog.open = false;
+  typeQuery("cb img");
+  sandbox.document.dispatchDocEvent("keydown", { key: "ArrowDown" });
+  sandbox.document.dispatchDocEvent("keydown", { key: "Backspace", code: "Backspace" });
+  assert.equal(
+    app.dom.deleteDialog.open,
+    false,
+    "Backspace while browsing clipboard must edit search input, not prompt to delete clip"
+  );
+  sandbox.document.dispatchDocEvent("keydown", { key: "Delete", code: "Delete" });
+  assert.equal(
+    app.dom.deleteDialog.open,
+    true,
+    "Forward Delete (Del) must prompt to delete the selected clip"
+  );
 });

@@ -46,14 +46,22 @@ const FILE_SEMANTIC_MIN_COSINE: f32 = 0.30;
 /// Minimum cosine similarity for built-in EmbeddingGemma 2 text & file-text matches
 /// (calibrated to EmbeddingGemma 2's anisotropic cone, matching `GEMMA_CORPUS_MIN_COSINE`).
 const GEMMA_TEXT_MIN_COSINE: f32 = 0.78;
+/// Standard-deviation multiplier for built-in Gemma clipboard text adaptive floor
+/// (matching `semantic::GEMMA_Z_THRESHOLD`).
+const GEMMA_TEXT_ADAPTIVE_Z: f64 = 2.2;
+/// Standard-deviation multiplier for Local OpenAI clipboard text adaptive floor
+/// (matching `semantic::LOCAL_OPENAI_Z_THRESHOLD`).
+const LOCAL_OPENAI_TEXT_ADAPTIVE_Z: f64 = 1.5;
 /// Minimum cosine similarity for built-in EmbeddingGemma 2 cross-modal image matches
 /// (matching `image_search::MIN_COSINE`).
 const GEMMA_IMAGE_MIN_COSINE: f32 = 0.65;
-/// Standard-deviation multiplier for adaptive image floor when enough image candidates exist.
-const GEMMA_IMAGE_ADAPTIVE_Z: f64 = 1.0;
-/// Upper cap on the adaptive image floor so real visual matches around `0.69..0.73` still pass.
-const GEMMA_IMAGE_ADAPTIVE_CAP: f32 = 0.70;
-/// Minimum scored image candidate count before applying the adaptive z-score floor.
+/// Standard-deviation multiplier for adaptive image floor when enough image candidates exist
+/// (slightly stricter than 30k-photo global search to avoid borderline false positives on
+/// small 20-50 image clipboards when zero true visual matches exist).
+const GEMMA_IMAGE_ADAPTIVE_Z: f64 = 1.35;
+/// Upper cap on the adaptive image floor so real visual matches around `0.70..0.75` still pass.
+const GEMMA_IMAGE_ADAPTIVE_CAP: f32 = 0.72;
+/// Minimum scored candidate count before applying the adaptive z-score floor.
 const GEMMA_IMAGE_ADAPTIVE_MIN_CANDIDATES: usize = 16;
 
 const CLIP_VECTOR_SCHEMA: &str = "
@@ -930,6 +938,7 @@ fn record_enriched_hit(
     }
 }
 
+#[cfg(test)]
 struct VectorScoreQuery<'a> {
     modality: &'a str,
     model_id: &'a str,
@@ -972,6 +981,7 @@ fn collect_clip_vector_scores(
     Ok(scored)
 }
 
+#[cfg(test)]
 fn score_clip_vectors(
     vconn: &Connection,
     spec: &VectorScoreQuery<'_>,
@@ -1173,25 +1183,66 @@ pub fn search_clipboard_enriched(
             && let Some(encoded) = session.encode_clipboard_text_query(&effective.text)?
             && let Some(norm_query) = l2_normalize(&encoded.vector)
         {
-            let (clip_text_min_cosine, file_text_min_cosine) = if encoded.is_builtin_gemma {
-                (GEMMA_TEXT_MIN_COSINE, GEMMA_TEXT_MIN_COSINE)
+            let (clip_text_min_cosine, file_text_min_cosine, text_z) = if encoded.is_builtin_gemma {
+                (
+                    GEMMA_TEXT_MIN_COSINE,
+                    GEMMA_TEXT_MIN_COSINE,
+                    GEMMA_TEXT_ADAPTIVE_Z,
+                )
             } else {
-                (TEXT_SEMANTIC_MIN_COSINE, FILE_SEMANTIC_MIN_COSINE)
+                (
+                    TEXT_SEMANTIC_MIN_COSINE,
+                    FILE_SEMANTIC_MIN_COSINE,
+                    LOCAL_OPENAI_TEXT_ADAPTIVE_Z,
+                )
             };
 
-            if let Some(ref vconn) = vectors_conn {
-                score_clip_vectors(
+            // Under explicit `Image` filter (`cb img ...` / `kind:image ...`) when visual image
+            // embeddings are active, exclude Image clips' OCR text-semantic vectors so loose
+            // text topic associations (e.g. an article/survey screenshot) do not pollute visual
+            // image search. Exact/multi-token literal OCR search still runs on the lexical path,
+            // and text-only backends without `mmproj` (`!run_image_semantic`) still use OCR vectors.
+            let skip_image_ocr_text_semantic =
+                effective.filter == ClipboardKindFilter::Image && run_image_semantic;
+            let text_eligible_owned: HashMap<&str, &LiveClipRef>;
+            let text_eligible: &HashMap<&str, &LiveClipRef> = if skip_image_ocr_text_semantic {
+                text_eligible_owned = eligible_by_id
+                    .iter()
+                    .filter(|(_, clip)| clip.kind != ClipboardItemKind::Image)
+                    .map(|(&id, &clip)| (id, clip))
+                    .collect();
+                &text_eligible_owned
+            } else {
+                &eligible_by_id
+            };
+
+            if let Some(ref vconn) = vectors_conn
+                && !text_eligible.is_empty()
+            {
+                let clip_text_scores = collect_clip_vector_scores(
                     vconn,
-                    &VectorScoreQuery {
-                        modality: "text",
-                        model_id: &encoded.model_id,
-                        query_vec: &norm_query,
-                        min_cosine: clip_text_min_cosine,
-                        match_kind: ClipboardMatchKind::SemanticText,
-                    },
-                    &eligible_by_id,
-                    &mut best_by_id,
+                    "text",
+                    &encoded.model_id,
+                    &norm_query,
+                    text_eligible,
                 )?;
+                let text_floor = if clip_text_scores.len() >= GEMMA_IMAGE_ADAPTIVE_MIN_CANDIDATES {
+                    let raw: Vec<f32> = clip_text_scores.iter().map(|(_, c)| *c).collect();
+                    crate::vector::adaptive_floor(&raw, clip_text_min_cosine, text_z) as f32
+                } else {
+                    clip_text_min_cosine
+                };
+                for (clip_id, cos) in clip_text_scores {
+                    if cos >= text_floor {
+                        record_enriched_hit(
+                            &mut best_by_id,
+                            &clip_id,
+                            ClipboardMatchKind::SemanticText,
+                            f64::from(cos),
+                            None,
+                        );
+                    }
+                }
             }
 
             if let Some(ref iconn) = index_conn
@@ -2747,6 +2798,239 @@ mod tests {
             !adapt_ids.contains("bg_5"),
             "0.660 background noise must be filtered by adaptive floor"
         );
+    }
+
+    #[test]
+    fn visual_image_search_excludes_ocr_text_semantic_topic_drift_but_keeps_text_only_fallback() {
+        let tmp = TempDir::new("img-ocr-isolation");
+        let index_db = tmp.0.join("index.sqlite");
+        let vectors_db = tmp.0.join("clipboard-vectors.sqlite");
+        let _ = crate::open_write(&index_db, false).unwrap();
+
+        // A survey screenshot has a very high OCR text-semantic score (0.95) for a loosely
+        // related topic query, but a low visual image score (0.60).
+        index_clipboard_texts_with_encoder(
+            &vectors_db,
+            &[ClipboardTextInput {
+                id: "survey_shot".into(),
+                digest: "d_survey".into(),
+                text: "survey article screenshot ocr text".into(),
+                sensitive: false,
+            }],
+            crate::GEMMA_MODEL_ID,
+            crate::gemma::DIMENSIONS,
+            16,
+            |_| {
+                Ok(vec![Some(vec_with_cosine_to_axis0(
+                    crate::gemma::DIMENSIONS,
+                    0.95,
+                ))])
+            },
+        )
+        .unwrap();
+        index_clipboard_images_with_encoder(
+            &vectors_db,
+            &[
+                ClipboardImageInput {
+                    id: "survey_shot".into(),
+                    digest: "d_survey".into(),
+                    png_bytes: vec![0x89, b'P', b'N', b'G'],
+                    image_path: None,
+                },
+                ClipboardImageInput {
+                    id: "visual_match".into(),
+                    digest: "d_visual".into(),
+                    png_bytes: vec![0x89, b'P', b'N', b'G'],
+                    image_path: None,
+                },
+            ],
+            8,
+            |_| {
+                Ok(vec![
+                    Some(vec_with_cosine_to_axis0(crate::gemma::DIMENSIONS, 0.60)),
+                    Some(vec_with_cosine_to_axis0(crate::gemma::DIMENSIONS, 0.74)),
+                ])
+            },
+        )
+        .unwrap();
+
+        let gemma_session = GemmaSearchSession::open_image_fixture_for_test(&index_db, || {
+            unit_vec(crate::gemma::DIMENSIONS, 0)
+        })
+        .unwrap();
+
+        let clips = vec![
+            LiveClipRef {
+                id: "survey_shot".into(),
+                kind: ClipboardItemKind::Image,
+                pinned: false,
+                digest: "d_survey".into(),
+                file_paths: Vec::new(),
+                sensitive: false,
+                captured_at_ms: None,
+                byte_size: None,
+                source_app: None,
+                source_bundle_id: None,
+            },
+            LiveClipRef {
+                id: "visual_match".into(),
+                kind: ClipboardItemKind::Image,
+                pinned: false,
+                digest: "d_visual".into(),
+                file_paths: Vec::new(),
+                sensitive: false,
+                captured_at_ms: None,
+                byte_size: None,
+                source_app: None,
+                source_bundle_id: None,
+            },
+        ];
+
+        // With visual image search enabled (`img ...`), OCR text-semantic must NOT pull in
+        // `survey_shot`; only `visual_match` matches.
+        let visual_hits = search_clipboard_enriched(
+            Some(&index_db),
+            &vectors_db,
+            Some(&gemma_session),
+            &ClipboardEnrichedRequest {
+                query: "img 风景".into(),
+                ui_filter: ClipboardKindFilter::All,
+                live_clips: clips.clone(),
+                allow_file_body: false,
+                allow_text_semantic: true,
+                allow_image_semantic: true,
+                limit: 10,
+                now_ms: None,
+                tz_offset_secs: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(visual_hits.len(), 1);
+        assert_eq!(visual_hits[0].id, "visual_match");
+        assert_eq!(visual_hits[0].match_kind, ClipboardMatchKind::SemanticImage);
+
+        // When visual image search is disabled (`allow_image_semantic = false`, e.g. text-only
+        // backend without mmproj), OCR text-semantic still acts as fallback.
+        let fallback_hits = search_clipboard_enriched(
+            Some(&index_db),
+            &vectors_db,
+            Some(&gemma_session),
+            &ClipboardEnrichedRequest {
+                query: "img 风景".into(),
+                ui_filter: ClipboardKindFilter::All,
+                live_clips: clips,
+                allow_file_body: false,
+                allow_text_semantic: true,
+                allow_image_semantic: false,
+                limit: 10,
+                now_ms: None,
+                tz_offset_secs: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(fallback_hits.len(), 1);
+        assert_eq!(fallback_hits[0].id, "survey_shot");
+        assert_eq!(
+            fallback_hits[0].match_kind,
+            ClipboardMatchKind::SemanticText
+        );
+    }
+
+    #[test]
+    fn gemma_text_semantic_applies_adaptive_floor_against_high_background_cluster() {
+        let tmp = TempDir::new("text-adapt");
+        let index_db = tmp.0.join("index.sqlite");
+        let vectors_db = tmp.0.join("clipboard-vectors.sqlite");
+        let _ = crate::open_write(&index_db, false).unwrap();
+
+        let mut inputs = Vec::new();
+        let mut cosines = Vec::new();
+        let mut live = Vec::new();
+        for idx in 0..16 {
+            let id = format!("tbg_{idx}");
+            let digest = format!("dtbg_{idx}");
+            let cos = 0.785 + (idx as f32) * 0.001; // 0.785..0.800
+            inputs.push(ClipboardTextInput {
+                id: id.clone(),
+                digest: digest.clone(),
+                text: format!("background text note {idx}"),
+                sensitive: false,
+            });
+            cosines.push(cos);
+            live.push(LiveClipRef {
+                id,
+                kind: ClipboardItemKind::Text,
+                pinned: false,
+                digest,
+                file_paths: Vec::new(),
+                sensitive: false,
+                captured_at_ms: None,
+                byte_size: None,
+                source_app: None,
+                source_bundle_id: None,
+            });
+        }
+        inputs.push(ClipboardTextInput {
+            id: "real_text_hit".into(),
+            digest: "d_real_txt".into(),
+            text: "strongly matching target note".into(),
+            sensitive: false,
+        });
+        cosines.push(0.92);
+        live.push(LiveClipRef {
+            id: "real_text_hit".into(),
+            kind: ClipboardItemKind::Text,
+            pinned: false,
+            digest: "d_real_txt".into(),
+            file_paths: Vec::new(),
+            sensitive: false,
+            captured_at_ms: None,
+            byte_size: None,
+            source_app: None,
+            source_bundle_id: None,
+        });
+
+        index_clipboard_texts_with_encoder(
+            &vectors_db,
+            &inputs,
+            crate::GEMMA_MODEL_ID,
+            crate::gemma::DIMENSIONS,
+            32,
+            |_| {
+                Ok(cosines
+                    .iter()
+                    .map(|&c| Some(vec_with_cosine_to_axis0(crate::gemma::DIMENSIONS, c)))
+                    .collect())
+            },
+        )
+        .unwrap();
+
+        let gemma_session = GemmaSearchSession::open_image_fixture_for_test(&index_db, || {
+            unit_vec(crate::gemma::DIMENSIONS, 0)
+        })
+        .unwrap();
+
+        let hits = search_clipboard_enriched(
+            Some(&index_db),
+            &vectors_db,
+            Some(&gemma_session),
+            &ClipboardEnrichedRequest {
+                query: "target note".into(),
+                ui_filter: ClipboardKindFilter::Text,
+                live_clips: live,
+                allow_file_body: false,
+                allow_text_semantic: true,
+                allow_image_semantic: false,
+                limit: 20,
+                now_ms: None,
+                tz_offset_secs: 0,
+            },
+        )
+        .unwrap();
+        let hit_ids: HashSet<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+        assert!(hit_ids.contains("real_text_hit"));
+        assert!(!hit_ids.contains("tbg_0"));
+        assert!(!hit_ids.contains("tbg_15"));
     }
 
     #[test]

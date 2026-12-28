@@ -618,10 +618,17 @@ impl HostCore {
                 let before_len = self.clipboard.items.len();
                 self.clipboard.set_limit(self.settings.clipboard_limit);
                 if self.clipboard.items.len() != before_len {
+                    self.note_clipboard_vectors_mutated();
                     let _ = self.save_clipboard_and_flush();
                     self.prune_clipboard_vectors_to_live();
                 }
+                if !enabled {
+                    self.cancel_clipboard_backfill();
+                }
                 let mut effects = self.persist_settings();
+                if enabled && let Some(backfill) = self.build_schedule_clipboard_backfill_effect() {
+                    effects.push(backfill);
+                }
                 self.refresh_results();
                 effects.push(self.state_update_effect());
                 effects.push(self.settings_snapshot_effect());
@@ -645,6 +652,7 @@ impl HostCore {
                     .resolve_clipboard_migration(keep_enabled);
                 let mut effects = Vec::new();
                 if clear_history {
+                    self.cancel_clipboard_backfill();
                     let removed = self.clipboard.clear_all();
                     self.clear_all_clipboard_vectors();
                     self.mark_clipboard_consumed_or_stripped();
@@ -665,6 +673,11 @@ impl HostCore {
                     }
                 }
                 effects.extend(self.persist_settings());
+                if !keep_enabled {
+                    self.cancel_clipboard_backfill();
+                } else if let Some(backfill) = self.build_schedule_clipboard_backfill_effect() {
+                    effects.push(backfill);
+                }
                 self.refresh_results();
                 effects.push(self.state_update_effect());
                 effects.push(self.settings_snapshot_effect());
@@ -1037,7 +1050,13 @@ impl HostCore {
             UiToHost::SetGemmaSemanticEnabled { enabled } => {
                 self.settings_mut().gemma_semantic_enabled = enabled;
                 self.sync_engine_embedding_config();
+                if !enabled {
+                    self.cancel_clipboard_backfill();
+                }
                 let mut effects = self.persist_settings();
+                if enabled && let Some(backfill) = self.build_schedule_clipboard_backfill_effect() {
+                    effects.push(backfill);
+                }
                 effects.push(self.settings_snapshot_effect());
                 effects.push(HostEffect::RefreshSettingsProbes);
                 effects.push(toast_info(if enabled {
@@ -1172,7 +1191,13 @@ impl HostCore {
                 }
                 self.sync_engine_embedding_config();
                 self.refresh_gemma_cache();
+                self.cancel_clipboard_backfill();
                 let mut effects = self.persist_settings();
+                if self.settings.gemma_semantic_enabled
+                    && let Some(backfill) = self.build_schedule_clipboard_backfill_effect()
+                {
+                    effects.push(backfill);
+                }
                 effects.push(self.settings_snapshot_effect());
                 effects.push(toast_info(
                     self.t("已更新语义模型设置", "Updated embedding settings"),
@@ -1969,6 +1994,7 @@ impl HostCore {
         if query_gen > 0 {
             self.client_query_gen = query_gen;
         }
+        let was_clipboard_mode = self.is_clipboard_panel_mode();
         self.pending_force_query_sync
             .store(false, Ordering::Release);
         self.query = query;
@@ -2018,6 +2044,12 @@ impl HostCore {
         }
         if let Some(enriched) = self.build_schedule_clipboard_enriched_search_effect() {
             effects.push(enriched);
+        }
+        if !was_clipboard_mode
+            && self.is_clipboard_panel_mode()
+            && let Some(backfill) = self.build_schedule_clipboard_backfill_effect()
+        {
+            effects.push(backfill);
         }
         if let Some(async_effect) = self.build_schedule_async_search_effect(search_gen) {
             effects.push(async_effect);

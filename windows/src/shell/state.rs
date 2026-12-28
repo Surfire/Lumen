@@ -27,6 +27,11 @@ pub struct HostCore {
     pub(super) clipboard_filter: lumen_domain::clipboard_search::ClipboardKindFilter,
     pub(super) clipboard_enriched_query_gen: u64,
     pub(super) clipboard_enriched_hits: Vec<lumen_domain::clipboard_search::ClipboardSearchHit>,
+    pub(super) clipboard_ocr_attempted_ids: HashSet<String>,
+    pub(super) clipboard_backfill_progress: Option<ClipboardBackfillProgress>,
+    pub(super) clipboard_backfill_in_flight: bool,
+    pub(super) clipboard_backfill_cancel: Arc<AtomicBool>,
+    pub(super) clipboard_deleted_during_backfill: bool,
     pub(super) bookmarks: BookmarkLibrary,
     pub(super) browser_tabs: Arc<BrowserTabCache>,
     pub(super) browser_tab_provider: Arc<dyn BrowserTabProvider>,
@@ -279,6 +284,11 @@ impl HostCore {
             clipboard_filter: lumen_domain::clipboard_search::ClipboardKindFilter::All,
             clipboard_enriched_query_gen: 0,
             clipboard_enriched_hits: Vec::new(),
+            clipboard_ocr_attempted_ids: HashSet::new(),
+            clipboard_backfill_progress: None,
+            clipboard_backfill_in_flight: false,
+            clipboard_backfill_cancel: Arc::new(AtomicBool::new(false)),
+            clipboard_deleted_during_backfill: false,
             bookmarks,
             browser_tabs: Arc::new(BrowserTabCache::new()),
             browser_tab_provider: default_browser_tab_provider(),
@@ -592,10 +602,44 @@ impl HostCore {
     pub fn sweep_expired_clipboard_items(&mut self, now_ms: u64) -> usize {
         let removed = self.clipboard.purge_expired(now_ms);
         if removed > 0 {
+            self.note_clipboard_vectors_mutated();
             self.schedule_clipboard_save();
             self.prune_clipboard_vectors_to_live();
         }
         removed
+    }
+
+    /// Cancels any active background clipboard backfill and clears its UI progress status.
+    pub fn cancel_clipboard_backfill(&mut self) {
+        self.clipboard_backfill_cancel
+            .store(true, Ordering::Release);
+        self.clipboard_backfill_in_flight = false;
+        self.clipboard_backfill_progress = None;
+        self.clipboard_deleted_during_backfill = false;
+    }
+
+    /// Marks that clipboard entries were removed/mutated while a backfill job was running so
+    /// the completion handler prunes any vectors written concurrently for removed clips.
+    pub(super) fn note_clipboard_vectors_mutated(&mut self) {
+        if self.clipboard_backfill_in_flight {
+            self.clipboard_deleted_during_backfill = true;
+        }
+    }
+
+    /// Short localized progress pill text shown inside `#clipboard-filter-bar` ONLY while
+    /// background clipboard backfill is actively running, else `None`.
+    pub fn clipboard_indexing_status_text(&self) -> Option<String> {
+        let progress = self.clipboard_backfill_progress?;
+        if progress.done || progress.total == 0 {
+            return None;
+        }
+        let indexed = progress.indexed.min(progress.total).to_string();
+        let total = progress.total.to_string();
+        Some(crate::i18n::t_fmt(
+            self.locale(),
+            "clipboard.backfill.indexing",
+            &[("indexed", indexed.as_str()), ("total", total.as_str())],
+        ))
     }
 
     /// Path to the private per-user clipboard semantic vector cache (`clipboard-vectors.sqlite`).
@@ -660,8 +704,12 @@ impl HostCore {
         Vec<crate::protocol::ClipboardItemView>,
     ) {
         if !self.settings.clipboard_enabled {
-            let effective =
-                lumen_domain::clipboard_search::parse_clipboard_query(tail, self.clipboard_filter);
+            let effective = lumen_domain::clipboard_search::parse_clipboard_query_at(
+                tail,
+                self.clipboard_filter,
+                Some(current_unix_ms()),
+                crate::clipboard::local_tz_offset_secs(),
+            );
             return (effective, Vec::new());
         }
         let limit = self.settings.clipboard_limit;
@@ -708,6 +756,8 @@ impl HostCore {
     }
 
     pub(super) fn clear_all_clipboard_vectors(&self) {
+        self.clipboard_backfill_cancel
+            .store(true, Ordering::Release);
         let vectors_db = self.clipboard_vectors_db_path();
         if vectors_db.exists() {
             let _ = self.engine.clear_clipboard_vectors(&vectors_db);
@@ -1642,7 +1692,12 @@ impl HostCore {
         self.reset_image_search_pagination();
         self.refresh_results_with_options(false, true);
         self.pending_force_query_sync.store(true, Ordering::Release);
-        (self.show_generation, vec![self.state_update_effect()])
+        let backfill = self.build_schedule_clipboard_backfill_effect();
+        let mut effects = vec![self.state_update_effect()];
+        if let Some(effect) = backfill {
+            effects.push(effect);
+        }
+        (self.show_generation, effects)
     }
 
     /// Handles a standalone global Clipboard History hotkey trigger:
@@ -1807,7 +1862,12 @@ impl HostCore {
         self.reset_clipboard_search_state();
         self.refresh_results();
         self.pending_force_query_sync.store(true, Ordering::Release);
-        vec![self.state_update_effect(), HostEffect::ResizePanel]
+        let backfill = self.build_schedule_clipboard_backfill_effect();
+        let mut effects = vec![self.state_update_effect(), HostEffect::ResizePanel];
+        if let Some(effect) = backfill {
+            effects.push(effect);
+        }
+        effects
     }
 
     pub fn is_clipboard_panel_mode(&self) -> bool {
@@ -2178,6 +2238,14 @@ impl HostCore {
         let preserve_scroll = self.pending_preserve_scroll.replace(false);
         let (panel_mode, clipboard_items, clipboard_filter, clipboard_explicit_filter) =
             self.resolve_panel_mode_and_clipboard_items();
+        let (clipboard_recent_apps, clipboard_indexing_status) = if panel_mode == "clipboard" {
+            (
+                self.clipboard.recent_source_apps(8),
+                self.clipboard_indexing_status_text(),
+            )
+        } else {
+            (Vec::new(), None)
+        };
         let results = self.clone_results_with_virtual_icons();
         HostToUi::ResultsUpdate {
             query: self.query.clone(),
@@ -2189,6 +2257,8 @@ impl HostCore {
             clipboard_items,
             clipboard_filter,
             clipboard_explicit_filter,
+            clipboard_recent_apps,
+            clipboard_indexing_status,
             query_gen: self.client_query_gen,
             results_gen: self.results_gen,
             force_query_sync: false,
@@ -2214,6 +2284,14 @@ impl HostCore {
         let wake_id = self.pending_wake_id.take();
         let (panel_mode, clipboard_items, clipboard_filter, clipboard_explicit_filter) =
             self.resolve_panel_mode_and_clipboard_items();
+        let (clipboard_recent_apps, clipboard_indexing_status) = if panel_mode == "clipboard" {
+            (
+                self.clipboard.recent_source_apps(8),
+                self.clipboard_indexing_status_text(),
+            )
+        } else {
+            (Vec::new(), None)
+        };
         let is_zh = self.is_zh();
         let results = self.clone_results_with_virtual_icons();
         HostToUi::StateUpdate {
@@ -2236,6 +2314,8 @@ impl HostCore {
             clipboard_items,
             clipboard_filter,
             clipboard_explicit_filter,
+            clipboard_recent_apps,
+            clipboard_indexing_status,
             clipboard_migration_pending: self.settings.clipboard_migration_pending,
             skip_clip_delete_confirmation: self.settings.skip_clip_delete_confirmation,
             backdrop_active: self.backdrop_active,

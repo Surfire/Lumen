@@ -1360,5 +1360,8 @@
   "clipboard.match.semantic_text": "語意",
   "clipboard.match.semantic_image": "搜圖",
   "clipboard.ocr.recognized_title": "辨識文字（離線 OCR）",
-  "clipboard.ocr.copy_text": "複製文字"
+  "clipboard.ocr.copy_text": "複製文字",
+  "clipboard.backfill.indexing": "語意索引 {indexed}/{total}…",
+  "filter.hint_time": "時間",
+  "filter.hint_app": "來源 App"
 }

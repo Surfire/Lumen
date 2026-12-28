@@ -594,6 +594,10 @@ pub enum HostToUi {
         clipboard_filter: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         clipboard_explicit_filter: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        clipboard_recent_apps: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clipboard_indexing_status: Option<String>,
         #[serde(default)]
         clipboard_migration_pending: bool,
         #[serde(default)]
@@ -639,6 +643,10 @@ pub enum HostToUi {
         clipboard_filter: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         clipboard_explicit_filter: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        clipboard_recent_apps: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clipboard_indexing_status: Option<String>,
         #[serde(default)]
         query_gen: u64,
         #[serde(default)]
@@ -2173,6 +2181,8 @@ mod tests {
             clipboard_items: Vec::new(),
             clipboard_filter: None,
             clipboard_explicit_filter: None,
+            clipboard_recent_apps: Vec::new(),
+            clipboard_indexing_status: None,
             clipboard_migration_pending: false,
             skip_clip_delete_confirmation: false,
             backdrop_active: false,
@@ -3151,6 +3161,8 @@ mod tests {
                 clipboard_items: vec![],
                 clipboard_filter: None,
                 clipboard_explicit_filter: None,
+                clipboard_recent_apps: vec![],
+                clipboard_indexing_status: None,
                 query_gen: 1,
                 results_gen: 2,
                 force_query_sync: false,
@@ -3460,6 +3472,8 @@ mod tests {
             clipboard_items: vec![],
             clipboard_filter: None,
             clipboard_explicit_filter: None,
+            clipboard_recent_apps: vec![],
+            clipboard_indexing_status: None,
             query_gen: 1,
             results_gen: 1,
             force_query_sync: false,
@@ -3486,6 +3500,8 @@ mod tests {
             clipboard_items: vec![],
             clipboard_filter: None,
             clipboard_explicit_filter: None,
+            clipboard_recent_apps: vec![],
+            clipboard_indexing_status: None,
             query_gen: 2,
             results_gen: 3,
             force_query_sync: false,

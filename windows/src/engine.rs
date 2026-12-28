@@ -3056,6 +3056,40 @@ impl EngineHandle {
         )
     }
 
+    /// Read-only coverage check against `clipboard-vectors.sqlite` (`<1ms`, never creates an
+    /// absent DB file, zero model spawn).
+    pub fn clipboard_vector_status(
+        &self,
+        vectors_db: &Path,
+        text_candidates: &[lumen::clipboard_index::ClipboardVectorCandidate],
+        image_candidates: &[lumen::clipboard_index::ClipboardVectorCandidate],
+        check_images: bool,
+    ) -> Result<lumen::clipboard_index::ClipboardVectorStatus> {
+        let embed_cfg = self.current_embedding_config();
+        let trimmed_model = embed_cfg.local_openai_model.trim();
+        let matcher = if crate::settings::normalize_embedding_backend(&embed_cfg.backend)
+            == "local_openai"
+            && !trimmed_model.is_empty()
+        {
+            lumen::clipboard_index::TextModelMatcher::LocalOpenAiModel(trimmed_model)
+        } else {
+            lumen::clipboard_index::TextModelMatcher::Exact(lumen::GEMMA_MODEL_ID)
+        };
+        lumen::clipboard_index::clipboard_vector_status(
+            vectors_db,
+            text_candidates,
+            image_candidates,
+            Some(matcher),
+            check_images,
+        )
+    }
+
+    /// Returns `true` when Gemma/embedding background work has been asked to stop.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn is_gemma_stop_requested(&self) -> bool {
+        self.gemma_stop_requested.load(Ordering::Acquire)
+    }
+
     /// Atomically deletes cached clipboard vectors for `ids`.
     pub fn delete_clipboard_vectors(&self, vectors_db: &Path, ids: &[String]) -> Result<usize> {
         lumen::clipboard_index::delete_clips(vectors_db, ids)

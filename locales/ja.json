@@ -1360,5 +1360,8 @@
   "clipboard.match.semantic_text": "意味",
   "clipboard.match.semantic_image": "画像検索",
   "clipboard.ocr.recognized_title": "認識されたテキスト（OCR）",
-  "clipboard.ocr.copy_text": "テキストをコピー"
+  "clipboard.ocr.copy_text": "テキストをコピー",
+  "clipboard.backfill.indexing": "インデックス中 {indexed}/{total}…",
+  "filter.hint_time": "時間",
+  "filter.hint_app": "アプリ"
 }

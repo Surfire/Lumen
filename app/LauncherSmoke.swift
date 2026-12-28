@@ -10571,8 +10571,15 @@ final class LauncherSmoke {
                   model.query == queryBeforeSubmenuNav,
                   "ArrowLeft in open-in-ai submenu did not return to parent context menu or mutated query")
         try key(kVK_LeftArrow, "", in: app, throughPanel: true)
-        try check(app.contextActions.isOpen && model.query == queryBeforeSubmenuNav,
-                  "ArrowLeft at root context menu closed menu or mutated query")
+        try check(!app.contextActions.isOpen &&
+                  app.searchPresented &&
+                  model.query == queryBeforeSubmenuNav,
+                  "ArrowLeft at root context menu did not close menu or mutated query")
+        try key(kVK_RightArrow, "", in: app, throughPanel: true)
+        try check(app.contextActions.isOpen &&
+                  app.contextActions.items.contains { $0.id == "open-in-ai" } &&
+                  model.query == queryBeforeSubmenuNav,
+                  "ArrowRight at end of query did not reopen root context menu")
         app.contextActions.run(app.contextActions.items.firstIndex(where: { $0.id == "open-in-ai" })!)
         try check(app.contextActions.items.first?.id == "open-in-ai-back",
                   "failed to re-enter open-in-ai submenu for Escape test")

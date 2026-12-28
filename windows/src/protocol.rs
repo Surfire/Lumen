@@ -244,6 +244,9 @@ pub enum UiToHost {
     ClipboardDeleteMany {
         ids: Vec<String>,
     },
+    SetClipboardFilter {
+        filter: String,
+    },
     SetSelectionEnabled {
         enabled: bool,
     },
@@ -587,6 +590,10 @@ pub enum HostToUi {
         theme_mode: String,
         #[serde(default)]
         clipboard_items: Vec<ClipboardItemView>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clipboard_filter: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clipboard_explicit_filter: Option<String>,
         #[serde(default)]
         clipboard_migration_pending: bool,
         #[serde(default)]
@@ -628,6 +635,10 @@ pub enum HostToUi {
         show_onboarding: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         clipboard_items: Vec<ClipboardItemView>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clipboard_filter: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clipboard_explicit_filter: Option<String>,
         #[serde(default)]
         query_gen: u64,
         #[serde(default)]
@@ -1099,6 +1110,12 @@ pub struct ClipboardItemView {
     pub paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_excerpt: Option<String>,
 }
 
 /// Removable or network volume exposed in index settings.
@@ -2154,6 +2171,8 @@ mod tests {
             pinned_snippets: vec![snippet.clone()],
             theme_mode: "dark".to_string(),
             clipboard_items: Vec::new(),
+            clipboard_filter: None,
+            clipboard_explicit_filter: None,
             clipboard_migration_pending: false,
             skip_clip_delete_confirmation: false,
             backdrop_active: false,
@@ -2266,6 +2285,9 @@ mod tests {
                 image_data_uri: None,
                 paths: Vec::new(),
                 expires_at_ms: None,
+                ocr_text: None,
+                match_kind: None,
+                match_excerpt: None,
             }],
             selection_enabled: true,
             bookmarks_enabled: true,
@@ -2942,6 +2964,7 @@ mod tests {
                 UiToHost::ClipboardEditText { .. } => "clipboard_edit_text",
                 UiToHost::ClipboardMerge { .. } => "clipboard_merge",
                 UiToHost::ClipboardDeleteMany { .. } => "clipboard_delete_many",
+                UiToHost::SetClipboardFilter { .. } => "set_clipboard_filter",
                 UiToHost::SetSelectionEnabled { .. } => "set_selection_enabled",
                 UiToHost::SetBookmarksEnabled { .. } => "set_bookmarks_enabled",
                 UiToHost::SetBrowserTabsBlendEnabled { .. } => "set_browser_tabs_blend_enabled",
@@ -3100,6 +3123,9 @@ mod tests {
             UiToHost::ClipboardDeleteMany {
                 ids: vec!["clip-1".to_string()],
             },
+            UiToHost::SetClipboardFilter {
+                filter: "image".to_string(),
+            },
             UiToHost::TestLocalOpenAiEmbedding {
                 url: "http://127.0.0.1:11434".to_string(),
                 model: "nomic".to_string(),
@@ -3123,6 +3149,8 @@ mod tests {
                 panel_mode: "search".to_string(),
                 show_onboarding: false,
                 clipboard_items: vec![],
+                clipboard_filter: None,
+                clipboard_explicit_filter: None,
                 query_gen: 1,
                 results_gen: 2,
                 force_query_sync: false,
@@ -3430,6 +3458,8 @@ mod tests {
             panel_mode: "search".to_string(),
             show_onboarding: false,
             clipboard_items: vec![],
+            clipboard_filter: None,
+            clipboard_explicit_filter: None,
             query_gen: 1,
             results_gen: 1,
             force_query_sync: false,
@@ -3454,6 +3484,8 @@ mod tests {
             panel_mode: "search".to_string(),
             show_onboarding: false,
             clipboard_items: vec![],
+            clipboard_filter: None,
+            clipboard_explicit_filter: None,
             query_gen: 2,
             results_gen: 3,
             force_query_sync: false,

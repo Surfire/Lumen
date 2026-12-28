@@ -61,6 +61,9 @@
     multiSelectHint: document.getElementById("multi-select-hint"),
     multiSelectAskBtn: document.getElementById("multi-select-ask-btn"),
     multiSelectClearBtn: document.getElementById("multi-select-clear-btn"),
+    clipboardFilterBar: document.getElementById("clipboard-filter-bar"),
+    clipboardFilterPills: document.getElementById("clipboard-filter-pills"),
+    clipboardFilterHintLabel: document.getElementById("clipboard-filter-hint-label"),
     clipboardMultiBar: document.getElementById("clipboard-multi-bar"),
     clipboardMultiCount: document.getElementById("clipboard-multi-count"),
     clipboardMergeSep: document.getElementById("clipboard-merge-sep"),
@@ -148,6 +151,7 @@
     clipboardDetailAlias: document.getElementById("clipboard-detail-alias"),
     clipboardDetailTime: document.getElementById("clipboard-detail-time"),
     clipboardDetailBody: document.getElementById("clipboard-detail-body"),
+    clipboardDetailMatchExcerpt: document.getElementById("clipboard-detail-match-excerpt"),
     clipboardDetailText: document.getElementById("clipboard-detail-text"),
     clipboardEditWrap: document.getElementById("clipboard-edit-wrap"),
     clipboardEditTextarea: document.getElementById("clipboard-edit-textarea"),
@@ -156,6 +160,10 @@
     clipboardEditSaveBtn: document.getElementById("clipboard-edit-save-btn"),
     clipboardDetailImageWrap: document.getElementById("clipboard-detail-image-wrap"),
     clipboardDetailImage: document.getElementById("clipboard-detail-image"),
+    clipboardDetailOcrBlock: document.getElementById("clipboard-detail-ocr-block"),
+    clipboardDetailOcrTitle: document.getElementById("clipboard-detail-ocr-title"),
+    clipboardDetailOcrCopyBtn: document.getElementById("clipboard-detail-ocr-copy-btn"),
+    clipboardDetailOcrText: document.getElementById("clipboard-detail-ocr-text"),
     clipboardDetailFiles: document.getElementById("clipboard-detail-files"),
     clipboardDetailActions: document.getElementById("clipboard-detail-actions"),
     clipboardCopyBtn: document.getElementById("clipboard-copy-btn"),
@@ -250,6 +258,8 @@
     capturedContext: null,
     pinnedSnippets: [],
     clipboardItems: [],
+    clipboardFilter: "all",
+    clipboardExplicitFilter: null,
     clipboardMigrationPending: false,
     skipClipDeleteConfirmation: false,
     directClipboard: false,
@@ -980,11 +990,145 @@
     return String((row && row.id) || "").replace(/^clip(board)?:/i, "");
   }
 
+  const CLIPBOARD_FILTER_ORDER = ["all", "text", "image", "file", "pinned"];
+
+  function normalizeClipboardFilter(raw) {
+    const val = String(raw || "").trim().toLowerCase();
+    return CLIPBOARD_FILTER_ORDER.includes(val) ? val : "all";
+  }
+
+  function isClipboardFilterBarVisible() {
+    return (
+      state.panelMode === "clipboard" &&
+      !isAiStreamOpen() &&
+      !isScriptOutputOpen() &&
+      !isScriptArgPromptOpen() &&
+      !isInlinePreviewOpen() &&
+      !isOnboardingVisible()
+    );
+  }
+
+  function setClipboardFilter(nextFilter) {
+    const normalized = normalizeClipboardFilter(nextFilter);
+    state.clipboardFilter = normalized;
+    state.clipboardExplicitFilter = null;
+    renderClipboardFilterBar();
+    postToHost({ type: "set_clipboard_filter", filter: normalized });
+  }
+
+  function cycleClipboardFilter(direction) {
+    const current = normalizeClipboardFilter(
+      state.clipboardExplicitFilter || state.clipboardFilter
+    );
+    const idx = CLIPBOARD_FILTER_ORDER.indexOf(current);
+    const step = direction < 0 ? -1 : 1;
+    const next =
+      CLIPBOARD_FILTER_ORDER[
+        (idx + step + CLIPBOARD_FILTER_ORDER.length) % CLIPBOARD_FILTER_ORDER.length
+      ];
+    setClipboardFilter(next);
+  }
+
+  function computeClipboardFilterBarSig() {
+    if (!dom.clipboardFilterBar) return "none";
+    const visible = isClipboardFilterBarVisible();
+    if (!visible) return "hidden";
+    return `${activeLocaleSig()}|${state.clipboardFilter || "all"}|${state.clipboardExplicitFilter || ""}`;
+  }
+
+  function renderClipboardFilterBar() {
+    trackRender("clipboardFilterBar", computeClipboardFilterBarSig, () => {
+      if (!dom.clipboardFilterBar) return;
+      const visible = isClipboardFilterBarVisible();
+      dom.clipboardFilterBar.hidden = !visible;
+      if (!visible) return;
+
+      const labelMap = {
+        all: tKeyWithFallback("clipboard.filter.all", "全部", "All"),
+        text: tKeyWithFallback("clipboard.filter.text", "文本", "Text"),
+        image: tKeyWithFallback("clipboard.filter.image", "图片", "Image"),
+        file: tKeyWithFallback("clipboard.filter.file", "文件", "File"),
+        pinned: tKeyWithFallback("clipboard.filter.pinned", "置顶", "Pinned"),
+      };
+      const effective = normalizeClipboardFilter(
+        state.clipboardExplicitFilter || state.clipboardFilter
+      );
+      const isExplicit = Boolean(state.clipboardExplicitFilter);
+
+      dom.clipboardFilterBar.setAttribute(
+        "aria-label",
+        tKeyWithFallback("clipboard.filter.aria", "剪贴板类型筛选", "Clipboard type filter")
+      );
+      if (dom.clipboardFilterHintLabel) {
+        dom.clipboardFilterHintLabel.textContent = tKeyWithFallback(
+          "clipboard.filter.tab_hint",
+          "切类型",
+          "Switch Type"
+        );
+      }
+
+      const container = dom.clipboardFilterPills || dom.clipboardFilterBar;
+      const pills = container && typeof container.querySelectorAll === "function"
+        ? container.querySelectorAll(".clipboard-filter-pill")
+        : container && Array.isArray(container.children)
+        ? container.children
+        : [];
+      for (const pill of pills) {
+        const key = normalizeClipboardFilter(
+          (pill.dataset && pill.dataset.filter) ||
+            (typeof pill.getAttribute === "function" && pill.getAttribute("data-filter")) ||
+            ""
+        );
+        const active = key === effective;
+        pill.textContent = labelMap[key] || key;
+        pill.classList.toggle("is-active", active);
+        pill.classList.toggle("is-explicit", active && isExplicit);
+        pill.setAttribute("aria-selected", active ? "true" : "false");
+      }
+    });
+  }
+
+  function getClipboardMatchBadgeMeta(matchKind) {
+    switch (String(matchKind || "").toLowerCase()) {
+      case "body":
+        return {
+          label: tKeyWithFallback("clipboard.match.body", "正文", "Body"),
+          className: "row-badge--match-body",
+        };
+      case "ocr":
+        return {
+          label: tKeyWithFallback("clipboard.match.ocr", "图内文字", "OCR"),
+          className: "row-badge--match-ocr",
+        };
+      case "file_body":
+        return {
+          label: tKeyWithFallback("clipboard.match.file_body", "文件正文", "File"),
+          className: "row-badge--match-file-body",
+        };
+      case "semantic_text":
+        return {
+          label: tKeyWithFallback("clipboard.match.semantic_text", "语义", "Semantic"),
+          className: "row-badge--match-semantic",
+        };
+      case "semantic_image":
+        return {
+          label: tKeyWithFallback("clipboard.match.semantic_image", "搜图", "Visual"),
+          className: "row-badge--match-semantic",
+        };
+      default:
+        return null;
+    }
+  }
+
   function resetClipboardInteractiveState() {
     state.clipboardEditingId = null;
     state.clipboardMultiSelect = false;
     state.clipboardSelectedIds = [];
     state.clipAnchor = null;
+    if (state.panelMode !== "clipboard") {
+      state.clipboardFilter = "all";
+      state.clipboardExplicitFilter = null;
+    }
   }
 
   function pruneClipboardSelectedIds() {
@@ -3479,6 +3623,10 @@
     content.appendChild(top);
 
     const hasBodySnippet = Boolean(row.has_preview && row.snippet);
+    const clipRowItem =
+      !isQuickSwitchSynth && row.kind === "clipboard_item"
+        ? getClipboardItemForRow(row)
+        : null;
     if (hasBodySnippet) {
       const snipEl = document.createElement("div");
       snipEl.className = "row-snippet";
@@ -3488,6 +3636,12 @@
           ? t(`第 ${pageNum} 页 · `, `Page ${pageNum} · `)
           : "";
       snipEl.textContent = pagePrefix + row.snippet;
+      snipEl.title = snipEl.textContent;
+      content.appendChild(snipEl);
+    } else if (clipRowItem && clipRowItem.match_excerpt) {
+      const snipEl = document.createElement("div");
+      snipEl.className = "row-snippet row-snippet--clipboard";
+      snipEl.textContent = String(clipRowItem.match_excerpt);
       snipEl.title = snipEl.textContent;
       content.appendChild(snipEl);
     }
@@ -3505,9 +3659,15 @@
     const badges = document.createElement("div");
     badges.className = "row-badges";
 
-    if (!isQuickSwitchSynth && row.kind === "clipboard_item") {
-      const clipItem = getClipboardItemForRow(row);
-      if (isExpiringClipboardItem(clipItem)) {
+    if (clipRowItem) {
+      const matchMeta = getClipboardMatchBadgeMeta(clipRowItem.match_kind);
+      if (matchMeta) {
+        const matchBadge = document.createElement("span");
+        matchBadge.className = `row-badge row-badge--match ${matchMeta.className}`;
+        matchBadge.textContent = matchMeta.label;
+        badges.appendChild(matchBadge);
+      }
+      if (isExpiringClipboardItem(clipRowItem)) {
         const expBadge = document.createElement("span");
         expBadge.className = "row-badge row-badge--expiring";
         expBadge.textContent = tKeyWithFallback(
@@ -5252,6 +5412,9 @@
           c.alias || "",
           c.captured_at || "",
           c.text || "",
+          c.ocr_text || "",
+          c.match_kind || "",
+          c.match_excerpt || "",
           c.preview || "",
           c.image_data_uri || "",
           Array.isArray(c.paths) ? c.paths.join("\0") : "",
@@ -5282,6 +5445,13 @@
       }
 
       dom.clipboardDetailText.hidden = true;
+      if (dom.clipboardDetailMatchExcerpt) {
+        dom.clipboardDetailMatchExcerpt.hidden = true;
+        dom.clipboardDetailMatchExcerpt.textContent = "";
+      }
+      if (dom.clipboardDetailOcrBlock) {
+        dom.clipboardDetailOcrBlock.hidden = true;
+      }
       if (dom.clipboardEditWrap) {
         dom.clipboardEditWrap.hidden = true;
       }
@@ -5377,6 +5547,18 @@
       }
       const editingThis = isClipboardEditing() && state.clipboardEditingId === item.id && isTextKind;
 
+      if (dom.clipboardDetailMatchExcerpt) {
+        const excerptText =
+          !editingThis && item.match_excerpt ? String(item.match_excerpt).trim() : "";
+        if (excerptText) {
+          dom.clipboardDetailMatchExcerpt.hidden = false;
+          dom.clipboardDetailMatchExcerpt.textContent = excerptText;
+        } else {
+          dom.clipboardDetailMatchExcerpt.hidden = true;
+          dom.clipboardDetailMatchExcerpt.textContent = "";
+        }
+      }
+
       if (editingThis && dom.clipboardEditWrap) {
         dom.clipboardEditWrap.hidden = false;
         if (dom.clipboardEditHint) {
@@ -5396,6 +5578,37 @@
         dom.clipboardDetailImage.draggable = false;
         dom.clipboardDetailImage.src = imgUri;
         dom.clipboardDetailImage.alt = item.preview || t("剪贴板图片预览", "Clipboard image preview");
+      }
+      if (dom.clipboardDetailOcrBlock) {
+        const ocrText =
+          !editingThis && (isImageKind || Boolean(imgUri)) && item.ocr_text
+            ? String(item.ocr_text).trim()
+            : "";
+        if (ocrText) {
+          dom.clipboardDetailOcrBlock.hidden = false;
+          if (dom.clipboardDetailOcrTitle) {
+            dom.clipboardDetailOcrTitle.textContent = tKeyWithFallback(
+              "clipboard.ocr.recognized_title",
+              "识别文字（离线 OCR）",
+              "Recognized Text (OCR)"
+            );
+          }
+          if (dom.clipboardDetailOcrCopyBtn) {
+            dom.clipboardDetailOcrCopyBtn.textContent = tKeyWithFallback(
+              "clipboard.ocr.copy_text",
+              "复制文字",
+              "Copy Text"
+            );
+          }
+          if (dom.clipboardDetailOcrText) {
+            dom.clipboardDetailOcrText.textContent = ocrText;
+          }
+        } else {
+          dom.clipboardDetailOcrBlock.hidden = true;
+          if (dom.clipboardDetailOcrText) {
+            dom.clipboardDetailOcrText.textContent = "";
+          }
+        }
       }
       if (!editingThis && paths.length > 0) {
         dom.clipboardDetailFiles.hidden = false;
@@ -6241,6 +6454,20 @@
       state.directClipboard = state.panelMode === "clipboard" && q === "";
     }
     state.clipboardItems = Array.isArray(msg.clipboard_items) ? msg.clipboard_items : [];
+    if (state.panelMode === "clipboard") {
+      if (typeof msg.clipboard_filter === "string" && msg.clipboard_filter) {
+        state.clipboardFilter = normalizeClipboardFilter(msg.clipboard_filter);
+      } else if (forceSync) {
+        state.clipboardFilter = "all";
+      }
+      state.clipboardExplicitFilter =
+        typeof msg.clipboard_explicit_filter === "string" && msg.clipboard_explicit_filter
+          ? normalizeClipboardFilter(msg.clipboard_explicit_filter)
+          : null;
+    } else {
+      state.clipboardFilter = "all";
+      state.clipboardExplicitFilter = null;
+    }
     if (q !== "" || msg.show_onboarding) {
       state.quickTourOnly = false;
     }
@@ -6349,6 +6576,7 @@
     renderIfDirty("headerControls", computeHeaderControlsSig, renderHeaderControls);
     renderIfDirty("contextQuickActions", computeContextQuickActionsSig, renderContextQuickActions);
     renderIfDirty("multiSelectBar", computeMultiSelectBarSig, renderMultiSelectBar);
+    renderIfDirty("clipboardFilterBar", computeClipboardFilterBarSig, renderClipboardFilterBar);
     renderIfDirty("clipboardMultiBar", computeClipboardMultiBarSig, renderClipboardMultiBar);
     renderIfDirty("pinnedSnippets", computePinnedSnippetsSig, renderPinnedSnippets);
     renderIfDirty("filterHints", computeFilterHintsSig, renderFilterHints);
@@ -6375,6 +6603,7 @@
     renderContextStrip();
     renderContextQuickActions();
     renderMultiSelectBar();
+    renderClipboardFilterBar();
     renderClipboardMultiBar();
     renderPinnedSnippets();
     renderFilterHints();
@@ -7460,6 +7689,44 @@
     });
   }
 
+  if (dom.clipboardFilterBar) {
+    dom.clipboardFilterBar.addEventListener("mousedown", (e) => {
+      if (e.target && typeof e.target.closest === "function" && e.target.closest(".clipboard-filter-pill")) {
+        e.preventDefault();
+      }
+    });
+    dom.clipboardFilterBar.addEventListener("click", (e) => {
+      const target = e.target;
+      const pill =
+        (target &&
+          typeof target.closest === "function" &&
+          target.closest(".clipboard-filter-pill")) ||
+        (target &&
+          target.classList &&
+          target.classList.contains("clipboard-filter-pill") &&
+          target) ||
+        null;
+      if (!pill) return;
+      const filter =
+        (pill.dataset && pill.dataset.filter) ||
+        (typeof pill.getAttribute === "function" && pill.getAttribute("data-filter")) ||
+        "";
+      if (!filter) return;
+      setClipboardFilter(filter);
+    });
+  }
+
+  if (dom.clipboardDetailOcrCopyBtn) {
+    dom.clipboardDetailOcrCopyBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const item = findSelectedClipboardItem();
+      const ocrText = item && item.ocr_text ? String(item.ocr_text).trim() : "";
+      if (!ocrText) return;
+      postToHost({ type: "copy_text", text: ocrText });
+    });
+  }
+
   if (dom.clipboardCopyBtn) {
     dom.clipboardCopyBtn.addEventListener("click", () => {
       const item = findSelectedClipboardItem();
@@ -8389,6 +8656,21 @@
       return;
     }
 
+    // Cycle clipboard type filter pills (Tab / Shift+Tab) when in clipboard mode
+    if (
+      key === "Tab" &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      !e.metaKey &&
+      isClipboardFilterBarVisible() &&
+      !isClipboardEditing() &&
+      !isContextMenuOpen()
+    ) {
+      e.preventDefault();
+      cycleClipboardFilter(e.shiftKey ? -1 : 1);
+      return;
+    }
+
     // Scope into folder, complete command hint, or accept filter suggestion (Tab)
     if (key === "Tab" && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
       const selected = state.results[state.selectedIndex];
@@ -8526,6 +8808,9 @@
       toggleClipboardMultiSelect,
       toggleClipboardSelectedId,
       renderClipboardDetailPane,
+      renderClipboardFilterBar,
+      setClipboardFilter,
+      cycleClipboardFilter,
       renderClipboardMultiBar,
       renderBrowserTabDetailPane,
       renderQuickTourReturnBar,

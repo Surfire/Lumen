@@ -7774,7 +7774,8 @@ fn rc2_host_core_tiling_hotkeys_browser_tabs_clipboard_ocr_ttl_and_quick_tour() 
             if clip_id == &clip_img.id && image_path.exists()
     )));
 
-    let ok_ocr = core.handle_clipboard_ocr_completed(Ok("Invoice #4096".to_string()));
+    let ok_ocr =
+        core.handle_clipboard_ocr_completed(&clip_img.id, Ok("Invoice #4096".to_string()), false);
     assert!(ok_ocr.iter().any(|e| matches!(
         e,
         HostEffect::CopyText {
@@ -7782,8 +7783,15 @@ fn rc2_host_core_tiling_hotkeys_browser_tabs_clipboard_ocr_ttl_and_quick_tour() 
             toast_message: Some(_)
         } if text == "Invoice #4096"
     )));
+    assert_eq!(
+        core.clipboard
+            .get_item(&clip_img.id)
+            .and_then(|item| item.ocr_text.as_deref()),
+        Some("Invoice #4096")
+    );
 
-    let empty_ocr = core.handle_clipboard_ocr_completed(Ok("   \n ".to_string()));
+    let empty_ocr =
+        core.handle_clipboard_ocr_completed(&clip_img.id, Ok("   \n ".to_string()), false);
     assert!(
         !empty_ocr
             .iter()
@@ -7797,7 +7805,11 @@ fn rc2_host_core_tiling_hotkeys_browser_tabs_clipboard_ocr_ttl_and_quick_tour() 
         })
     )));
 
-    let failed_ocr = core.handle_clipboard_ocr_completed(Err("ocr engine unavailable".to_string()));
+    let failed_ocr = core.handle_clipboard_ocr_completed(
+        &clip_img.id,
+        Err("ocr engine unavailable".to_string()),
+        false,
+    );
     assert!(failed_ocr.iter().any(|e| matches!(
         e,
         HostEffect::SendToUi(HostToUi::Toast { is_error: true, .. })
@@ -8375,4 +8387,364 @@ fn v17_clipboard_source_app_icons_resolve_past_index_11_and_add_folder_preserves
         core.fayt_unindexed_cache.is_some(),
         "fayt_unindexed_cache must stay alive until background reindex completes"
     );
+}
+
+#[test]
+fn v0170_clipboard_filter_ocr_vector_cleanup_and_zero_hydration_file_body_search() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let dir = &temp.0;
+    let index_db = dir.join("index.sqlite");
+    let engine = EngineHandle::open(&index_db).unwrap();
+    let settings = WinSettings {
+        clipboard_enabled: true,
+        file_indexing_enabled: true,
+        gemma_semantic_enabled: true,
+        embedding_backend: "local_openai".to_string(),
+        local_openai_url: "http://127.0.0.1:11434".to_string(),
+        local_openai_model: "nomic-embed-text".to_string(),
+        ..WinSettings::default()
+    };
+    let settings_path = dir.join("settings.json");
+
+    let mut core = HostCore::new(
+        engine.clone(),
+        AppCatalog::default(),
+        settings,
+        settings_path,
+        Box::new(SmokeMockDialog::default()),
+        false,
+        "zh-CN".to_string(),
+    );
+
+    // 1. Seed text, image, file, and pinned clips + real indexed local vs cloud placeholder docs.
+    let docs_dir = dir.join("docs");
+    fs::create_dir_all(&docs_dir).unwrap();
+    let local_indexed_path = docs_dir.join("local-contract.txt");
+    let cloud_placeholder_path = docs_dir.join("cloud-contract.txt");
+    fs::write(
+        &local_indexed_path,
+        "Confidential settlement clause aurora-9917 approved",
+    )
+    .unwrap();
+    fs::write(
+        &cloud_placeholder_path,
+        "Cloud placeholder aurora-9917 must never match",
+    )
+    .unwrap();
+    lumen::scan(
+        &index_db,
+        &lumen::Scope {
+            roots: vec![docs_dir.clone()],
+            documents: true,
+            content_roots: Some(vec![docs_dir.clone()]),
+            ..lumen::Scope::default()
+        },
+    )
+    .unwrap();
+    lumen::index_content(&index_db, 50).unwrap();
+    let local_indexed_abs = fs::canonicalize(&local_indexed_path)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let cloud_placeholder_abs = fs::canonicalize(&cloud_placeholder_path)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    {
+        let conn = rusqlite::Connection::open(&index_db).unwrap();
+        conn.execute(
+            "UPDATE item SET availability = 'placeholder' WHERE path = ?1",
+            rusqlite::params![&cloud_placeholder_abs],
+        )
+        .unwrap();
+    }
+    // Remove both files from disk BEFORE searching to prove ZERO disk reads / ZERO cloud hydration!
+    fs::remove_file(&local_indexed_path).unwrap();
+    fs::remove_file(&cloud_placeholder_path).unwrap();
+
+    let text_item = core
+        .clipboard
+        .record_text_with_source("Hello roadmap summary", 10_000, Some("Code".into()))
+        .unwrap();
+    let png = crate::clipboard::encode_png_rgba(2, 2, &[88; 16]).unwrap();
+    let img_item = core
+        .clipboard
+        .record_image(&png, None, Some("SnippingTool".into()), 20_000)
+        .unwrap();
+    let local_file_clip = core
+        .clipboard
+        .record_files(vec![local_indexed_abs], Some("explorer".into()), 30_000)
+        .unwrap();
+    let cloud_file_clip = core
+        .clipboard
+        .record_files(vec![cloud_placeholder_abs], Some("explorer".into()), 31_000)
+        .unwrap();
+    core.clipboard.toggle_pin(&text_item.id);
+
+    // 2. Open clipboard mode and test SetClipboardFilter + reset on hide/exit.
+    let _ = core.open_clipboard_history();
+    let filter_effects = core.handle_ui_message(UiToHost::SetClipboardFilter {
+        filter: "image".to_string(),
+    });
+    let img_update = filter_effects.iter().find_map(|e| match e {
+        HostEffect::SendToUi(HostToUi::ResultsUpdate {
+            clipboard_items,
+            clipboard_filter,
+            clipboard_explicit_filter,
+            ..
+        }) => Some((clipboard_items, clipboard_filter, clipboard_explicit_filter)),
+        _ => None,
+    });
+    let (items, eff_filter, explicit_filter) = img_update.expect("ResultsUpdate after filter");
+    assert_eq!(eff_filter.as_deref(), Some("image"));
+    assert_eq!(explicit_filter.as_deref(), None);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].id, img_item.id);
+
+    // Switching to Pinned shows only pinned entry.
+    let pin_effects = core.handle_ui_message(UiToHost::SetClipboardFilter {
+        filter: "pinned".to_string(),
+    });
+    let pin_items = pin_effects
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::SendToUi(HostToUi::ResultsUpdate {
+                clipboard_items, ..
+            }) => Some(clipboard_items),
+            _ => None,
+        })
+        .expect("ResultsUpdate for pinned");
+    assert_eq!(pin_items.len(), 1);
+    assert_eq!(pin_items[0].id, text_item.id);
+
+    // Closing panel resets clipboard_filter back to All.
+    let _ = core.handle_ui_message(UiToHost::ClosePanel);
+    assert_eq!(
+        core.clipboard_filter,
+        lumen_domain::clipboard_search::ClipboardKindFilter::All
+    );
+
+    // Leaving clipboard mode via QueryChanged also resets clipboard_filter back to All.
+    let _ = core.open_clipboard_history();
+    let _ = core.handle_ui_message(UiToHost::SetClipboardFilter {
+        filter: "file".to_string(),
+    });
+    assert_eq!(
+        core.clipboard_filter,
+        lumen_domain::clipboard_search::ClipboardKindFilter::File
+    );
+    let _ = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "normal query".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+        query_gen: 2,
+    });
+    assert_eq!(
+        core.clipboard_filter,
+        lumen_domain::clipboard_search::ClipboardKindFilter::All
+    );
+
+    // 3. Auto-background OCR planned on non-sensitive image capture; sensitive text skipped from vectorization.
+    let bg_img_effects = core.plan_clipboard_capture_effects(
+        &crate::clipboard::ClipboardRecordOutcome::Recorded(img_item.clone()),
+        false,
+    );
+    assert!(bg_img_effects.iter().any(|e| matches!(
+        e,
+        HostEffect::RunBackgroundClipboardOcr { clip_id, .. } if clip_id == &img_item.id
+    )));
+
+    let secret_outcome = core.record_system_clipboard_change_with_outcome(
+        91,
+        false,
+        Some("OPENAI_API_KEY=sk-1234567890abcdefghijklmnop".to_string()),
+        Some("Terminal".into()),
+    );
+    let secret_effects = core.plan_clipboard_capture_effects(&secret_outcome, false);
+    assert!(
+        !secret_effects
+            .iter()
+            .any(|e| matches!(e, HostEffect::IndexClipboardTexts { .. })),
+        "sensitive secret clips must NEVER enqueue vector indexing"
+    );
+
+    // 4. Silent background OCR stores ocr_text without CopyText/Toast, refreshes clipboard mode,
+    //    and skips sensitive OCR text from vector indexing while indexing safe OCR text.
+    let _ = core.open_clipboard_history();
+    let silent_secret_ocr = core.handle_clipboard_ocr_completed(
+        &img_item.id,
+        Ok("您的验证码 654321，请勿泄露".to_string()),
+        true,
+    );
+    assert!(!silent_secret_ocr.iter().any(|e| matches!(
+        e,
+        HostEffect::CopyText { .. }
+            | HostEffect::IndexClipboardTexts { .. }
+            | HostEffect::SendToUi(HostToUi::Toast { .. })
+    )));
+
+    let silent_safe_ocr = core.handle_clipboard_ocr_completed(
+        &img_item.id,
+        Ok("Invoice 2026 Q4 Architecture Diagram".to_string()),
+        true,
+    );
+    assert!(!silent_safe_ocr.iter().any(|e| matches!(
+        e,
+        HostEffect::CopyText { .. } | HostEffect::SendToUi(HostToUi::Toast { .. })
+    )));
+    assert!(silent_safe_ocr.iter().any(|e| matches!(
+        e,
+        HostEffect::IndexClipboardTexts { items, .. }
+            if items.len() == 1 && items[0].id == img_item.id && items[0].text.contains("Invoice 2026")
+    )));
+    assert_eq!(
+        core.clipboard
+            .get_item(&img_item.id)
+            .and_then(|it| it.ocr_text.as_deref()),
+        Some("Invoice 2026 Q4 Architecture Diagram")
+    );
+
+    // 5. Enriched file-body search hits local indexed doc in SQLite and NEVER hydrates cloud placeholder.
+    let query_effects = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "aurora-9917".to_string(),
+        scope_stack: Vec::new(),
+        mode: Some("clipboard".to_string()),
+        query_gen: 3,
+    });
+    let (enr_gen, enr_vdb, mut enr_req) = query_effects
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::ScheduleClipboardEnrichedSearch {
+                generation,
+                vectors_db,
+                request,
+            } => Some((*generation, vectors_db.clone(), request.clone())),
+            _ => None,
+        })
+        .expect("clipboard query >= 2 chars must emit ScheduleClipboardEnrichedSearch");
+
+    // Disable semantic flags so we strictly verify file-body path spawns ZERO model sessions.
+    enr_req.allow_text_semantic = false;
+    enr_req.allow_image_semantic = false;
+    let hits = engine
+        .search_clipboard_enriched(&enr_vdb, &enr_req)
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, local_file_clip.id);
+    assert_eq!(
+        hits[0].match_kind,
+        lumen_domain::clipboard_search::ClipboardMatchKind::FileBody
+    );
+    assert!(
+        hits[0]
+            .excerpt
+            .as_deref()
+            .is_some_and(|e| e.contains("aurora-9917"))
+    );
+    assert!(!hits.iter().any(|h| h.id == cloud_file_clip.id));
+    assert!(!local_indexed_path.exists());
+    assert!(!cloud_placeholder_path.exists());
+
+    // Stale generation is ignored; active generation fuses into ResultsUpdate with match_kind & excerpt!
+    assert!(
+        core.handle_clipboard_enriched_search_completed(enr_gen.saturating_sub(1), hits.clone())
+            .is_empty()
+    );
+    let fused_effects = core.handle_clipboard_enriched_search_completed(enr_gen, hits);
+    let fused_items = fused_effects
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::SendToUi(HostToUi::ResultsUpdate {
+                clipboard_items, ..
+            }) => Some(clipboard_items),
+            _ => None,
+        })
+        .expect("fused ResultsUpdate");
+    assert_eq!(fused_items.len(), 1);
+    assert_eq!(fused_items[0].id, local_file_clip.id);
+    assert_eq!(fused_items[0].match_kind.as_deref(), Some("file_body"));
+    assert!(
+        fused_items[0]
+            .match_excerpt
+            .as_deref()
+            .is_some_and(|e| e.contains("aurora-9917"))
+    );
+
+    // 6. Atomic vector cleanup on delete, batch delete, expiry sweep, and clear_all.
+    let vdb = core.clipboard_vectors_db_path();
+    let expiring_clip = match core.clipboard.record_text_with_ttl(
+        "Your OTP is 492817",
+        50_000,
+        Some("Edge".into()),
+        60,
+    ) {
+        crate::clipboard::ClipboardRecordOutcome::Recorded(it) => it,
+        other => panic!("expected Recorded expiring clip, got {other:?}"),
+    };
+    {
+        crate::security::write_private_atomic(&vdb, &[]).unwrap();
+        let conn = rusqlite::Connection::open(&vdb).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS clip_vector (
+                clip_id TEXT NOT NULL,
+                digest TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                modality TEXT NOT NULL,
+                dims INTEGER NOT NULL,
+                vector BLOB NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (clip_id, model_id, modality)
+            );",
+        )
+        .unwrap();
+        for id in [
+            text_item.id.as_str(),
+            img_item.id.as_str(),
+            local_file_clip.id.as_str(),
+            expiring_clip.id.as_str(),
+        ] {
+            conn.execute(
+                "INSERT INTO clip_vector(clip_id, digest, model_id, modality, dims, vector, updated_at)
+                 VALUES (?1, 'd', 'gemma', 'text', 2, X'00000000', 1)",
+                rusqlite::params![id],
+            )
+            .unwrap();
+        }
+    }
+    let count_vec_id = |target_id: &str| -> i64 {
+        let conn = rusqlite::Connection::open(&vdb).unwrap();
+        conn.query_row(
+            "SELECT COUNT(*) FROM clip_vector WHERE clip_id = ?1",
+            rusqlite::params![target_id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+
+    // Expiry sweep prunes expiring_clip's vector.
+    assert_eq!(core.sweep_expired_clipboard_items(110_001), 1);
+    assert_eq!(count_vec_id(&expiring_clip.id), 0);
+    assert_eq!(count_vec_id(&img_item.id), 1);
+
+    // Single delete prunes img_item's vector.
+    let _ = core.handle_ui_message(UiToHost::ClipboardAction {
+        action: "delete".to_string(),
+        id: Some(img_item.id.clone()),
+    });
+    assert_eq!(count_vec_id(&img_item.id), 0);
+    assert_eq!(count_vec_id(&local_file_clip.id), 1);
+
+    // Batch delete prunes local_file_clip's vector.
+    let _ = core.handle_ui_message(UiToHost::ClipboardDeleteMany {
+        ids: vec![local_file_clip.id.clone()],
+    });
+    assert_eq!(count_vec_id(&local_file_clip.id), 0);
+    assert_eq!(count_vec_id(&text_item.id), 1);
+
+    // clear_all wipes all remaining vectors (including pinned).
+    let _ = core.handle_ui_message(UiToHost::ClipboardAction {
+        action: "clear_all".to_string(),
+        id: None,
+    });
+    assert_eq!(count_vec_id(&text_item.id), 0);
 }

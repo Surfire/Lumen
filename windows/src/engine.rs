@@ -2835,6 +2835,242 @@ impl EngineHandle {
         lumen::has_image_vectors(&self.db_path).unwrap_or(false)
     }
 
+    /// Returns `true` when the local Gemma text model + runtime assets are installed on disk.
+    pub fn gemma_model_assets_ready(&self) -> bool {
+        lumen::GemmaModel::installed(Some(&crate::paths::gemma_home())).is_ok_and(|model| {
+            let st = model.install_status();
+            st.has_model && st.has_runtime
+        })
+    }
+
+    /// Returns `true` when clipboard image semantic search/indexing is ready (either global image
+    /// search is ready OR image scope is enabled with model+projector+runtime present).
+    pub fn clipboard_image_semantic_ready(&self) -> bool {
+        if self.image_search_ready() {
+            return true;
+        }
+        if !self.file_indexing_enabled() {
+            return false;
+        }
+        let image_scope_enabled = self
+            .saved_scope()
+            .is_some_and(|s| s.documents && s.content_filter.enable_images);
+        if !image_scope_enabled {
+            return false;
+        }
+        lumen::GemmaModel::installed(Some(&crate::paths::gemma_home())).is_ok_and(|model| {
+            let st = model.install_status();
+            st.has_model && st.has_projector && st.has_runtime
+        })
+    }
+
+    /// Runs zero-disk-I/O enriched clipboard search (`FileBody`, `SemanticText`, `SemanticImage`)
+    /// reusing the existing `GemmaSearchSession` / `LocalOpenAi` session.
+    ///
+    /// When only `request.allow_file_body` is true (both semantic flags false), passes `None` for
+    /// the session so ZERO model processes are spawned.
+    pub fn search_clipboard_enriched(
+        &self,
+        vectors_db: &Path,
+        request: &lumen::clipboard_index::ClipboardEnrichedRequest,
+    ) -> Result<Vec<lumen_domain::clipboard_search::ClipboardSearchHit>> {
+        if !request.allow_file_body && !request.allow_text_semantic && !request.allow_image_semantic
+        {
+            return Ok(Vec::new());
+        }
+        let index_db = (self.file_indexing_enabled() && self.db_path.exists())
+            .then_some(self.db_path.as_path());
+        let needs_session = request.allow_text_semantic || request.allow_image_semantic;
+        let session: Option<Arc<GemmaSearchSession>> = if !needs_session {
+            None
+        } else {
+            self.acquire_clipboard_semantic_session(
+                request.allow_text_semantic,
+                request.allow_image_semantic,
+            )
+        };
+        lumen::clipboard_index::search_clipboard_enriched(
+            index_db,
+            vectors_db,
+            session.as_deref(),
+            request,
+        )
+    }
+
+    fn acquire_clipboard_semantic_session(
+        &self,
+        allow_text_semantic: bool,
+        allow_image_semantic: bool,
+    ) -> Option<Arc<GemmaSearchSession>> {
+        let embed_cfg = self.current_embedding_config();
+        let use_local_openai = allow_text_semantic
+            && crate::settings::normalize_embedding_backend(&embed_cfg.backend) == "local_openai"
+            && !embed_cfg.local_openai_model.trim().is_empty();
+
+        if use_local_openai {
+            let policy = LocalHttpPolicy::from_allow_lan(embed_cfg.allow_lan_http);
+            if lumen::validate_local_http_url(&embed_cfg.local_openai_url, policy).is_ok() {
+                let cfg = LocalOpenAiConfig::new(
+                    embed_cfg.local_openai_url.trim(),
+                    embed_cfg.local_openai_model.trim(),
+                )
+                .with_allow_lan_http(embed_cfg.allow_lan_http);
+                let mut guard = self.local_openai_session.lock().ok()?;
+                let needs_open = guard
+                    .as_ref()
+                    .is_none_or(|(cached_cfg, _)| *cached_cfg != cfg);
+                if needs_open && self.db_path.exists() {
+                    let image_model = if allow_image_semantic {
+                        lumen::GemmaModel::installed(Some(&crate::paths::gemma_home())).ok()
+                    } else {
+                        None
+                    };
+                    if let Ok(opened) = SemanticSearchSession::open_local_openai(
+                        &self.db_path,
+                        &cfg,
+                        image_model.as_ref(),
+                    ) {
+                        *guard = Some((cfg, Arc::new(opened)));
+                    }
+                }
+                if let Some((_, session)) = guard.as_ref() {
+                    return Some(Arc::clone(session));
+                }
+            }
+            if !allow_image_semantic {
+                return None;
+            }
+        }
+
+        if self.gemma_stop_requested.load(Ordering::Acquire) || !self.db_path.exists() {
+            return None;
+        }
+        let session = {
+            let mut guard = self.gemma_session.lock().ok()?;
+            if guard.is_none() {
+                let model = lumen::GemmaModel::installed(Some(&crate::paths::gemma_home())).ok()?;
+                let st = model.install_status();
+                if !st.has_model || !st.has_runtime {
+                    return None;
+                }
+                let opened = GemmaSearchSession::open(&self.db_path, &model).ok()?;
+                *guard = Some(Arc::new(opened));
+            }
+            guard.as_ref().map(Arc::clone)
+        };
+        if session.is_some() {
+            self.mark_gemma_used();
+        }
+        session
+    }
+
+    /// Background helper that embeds non-sensitive clipboard texts into `clipboard-vectors.sqlite`.
+    pub fn index_clipboard_texts_background(
+        &self,
+        vectors_db: &Path,
+        items: &[lumen::clipboard_index::ClipboardTextInput],
+        max_batch: usize,
+    ) -> Result<usize> {
+        if items.is_empty()
+            || max_batch == 0
+            || !items
+                .iter()
+                .any(lumen::clipboard_index::is_text_eligible_for_embedding)
+        {
+            return Ok(0);
+        }
+        let embed_cfg = self.current_embedding_config();
+        if !embed_cfg.enabled {
+            return Ok(0);
+        }
+        if crate::settings::normalize_embedding_backend(&embed_cfg.backend) == "local_openai" {
+            let policy = LocalHttpPolicy::from_allow_lan(embed_cfg.allow_lan_http);
+            let trimmed_model = embed_cfg.local_openai_model.trim();
+            if trimmed_model.is_empty()
+                || lumen::validate_local_http_url(&embed_cfg.local_openai_url, policy).is_err()
+            {
+                return Ok(0);
+            }
+            let cfg = LocalOpenAiConfig::new(embed_cfg.local_openai_url.trim(), trimmed_model)
+                .with_allow_lan_http(embed_cfg.allow_lan_http);
+            return lumen::clipboard_index::index_clipboard_texts(
+                vectors_db,
+                items,
+                lumen::clipboard_index::ClipboardEmbedBackend::LocalOpenAi(&cfg),
+                max_batch,
+            );
+        }
+        if self.gemma_stop_requested.load(Ordering::Acquire) {
+            return Ok(0);
+        }
+        let _idx_guard = self
+            .gemma_index_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.gemma_stop_requested.load(Ordering::Acquire) {
+            return Ok(0);
+        }
+        let Ok(model) = lumen::GemmaModel::installed(Some(&crate::paths::gemma_home())) else {
+            return Ok(0);
+        };
+        let st = model.install_status();
+        if !st.has_model || !st.has_runtime {
+            return Ok(0);
+        }
+        lumen::clipboard_index::index_clipboard_texts(
+            vectors_db,
+            items,
+            lumen::clipboard_index::ClipboardEmbedBackend::Gemma(&model),
+            max_batch,
+        )
+    }
+
+    /// Background helper that embeds clipboard images into `clipboard-vectors.sqlite` and
+    /// immediately drops the Gemma multimodal projector worker.
+    pub fn index_clipboard_images_background(
+        &self,
+        vectors_db: &Path,
+        items: &[lumen::clipboard_index::ClipboardImageInput],
+        max_batch: usize,
+    ) -> Result<usize> {
+        if items.is_empty() || max_batch == 0 || self.gemma_stop_requested.load(Ordering::Acquire) {
+            return Ok(0);
+        }
+        let _idx_guard = self
+            .gemma_index_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.gemma_stop_requested.load(Ordering::Acquire) {
+            return Ok(0);
+        }
+        let Ok(model) = lumen::GemmaModel::installed(Some(&crate::paths::gemma_home())) else {
+            return Ok(0);
+        };
+        let st = model.install_status();
+        if !st.has_model || !st.has_projector || !st.has_runtime {
+            return Ok(0);
+        }
+        let projector = model.home().join("mmproj-embeddinggemma-2-Q8_0.gguf");
+        lumen::clipboard_index::index_clipboard_images(
+            vectors_db, items, &model, &projector, max_batch,
+        )
+    }
+
+    /// Atomically deletes cached clipboard vectors for `ids`.
+    pub fn delete_clipboard_vectors(&self, vectors_db: &Path, ids: &[String]) -> Result<usize> {
+        lumen::clipboard_index::delete_clips(vectors_db, ids)
+    }
+
+    /// Atomically prunes cached clipboard vectors whose IDs are not in `live_ids`.
+    pub fn prune_clipboard_vectors(&self, vectors_db: &Path, live_ids: &[String]) -> Result<usize> {
+        lumen::clipboard_index::prune_except(vectors_db, live_ids)
+    }
+
+    /// Atomically clears all cached clipboard vectors.
+    pub fn clear_clipboard_vectors(&self, vectors_db: &Path) -> Result<usize> {
+        lumen::clipboard_index::clear_vectors(vectors_db)
+    }
+
     /// Returns `true` without blocking when `GemmaSearchSession` and its image matrix cache are warm.
     pub fn is_image_session_warm(&self) -> bool {
         self.gemma_session.try_lock().is_ok_and(|guard| {

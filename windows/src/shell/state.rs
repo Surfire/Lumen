@@ -24,6 +24,9 @@ pub struct HostCore {
     pub(super) clipboard: ClipboardHistoryStore,
     pub(super) clipboard_writer: crate::clipboard::ClipboardAsyncWriter,
     pub(super) clipboard_tracker: Arc<Mutex<ClipboardTracker>>,
+    pub(super) clipboard_filter: lumen_domain::clipboard_search::ClipboardKindFilter,
+    pub(super) clipboard_enriched_query_gen: u64,
+    pub(super) clipboard_enriched_hits: Vec<lumen_domain::clipboard_search::ClipboardSearchHit>,
     pub(super) bookmarks: BookmarkLibrary,
     pub(super) browser_tabs: Arc<BrowserTabCache>,
     pub(super) browser_tab_provider: Arc<dyn BrowserTabProvider>,
@@ -273,6 +276,9 @@ impl HostCore {
             clipboard,
             clipboard_writer: crate::clipboard::ClipboardAsyncWriter::new(),
             clipboard_tracker: Arc::new(Mutex::new(ClipboardTracker::new(initial_clipboard_seq()))),
+            clipboard_filter: lumen_domain::clipboard_search::ClipboardKindFilter::All,
+            clipboard_enriched_query_gen: 0,
+            clipboard_enriched_hits: Vec::new(),
             bookmarks,
             browser_tabs: Arc::new(BrowserTabCache::new()),
             browser_tab_provider: default_browser_tab_provider(),
@@ -581,13 +587,194 @@ impl HostCore {
     }
 
     /// Sweeps unpinned sensitive clipboard items whose TTL has elapsed (`#168`),
-    /// scheduling an asynchronous disk flush whenever expired entries are evicted.
+    /// scheduling an asynchronous disk flush and pruning stale clipboard vectors whenever expired
+    /// entries are evicted.
     pub fn sweep_expired_clipboard_items(&mut self, now_ms: u64) -> usize {
         let removed = self.clipboard.purge_expired(now_ms);
         if removed > 0 {
             self.schedule_clipboard_save();
+            self.prune_clipboard_vectors_to_live();
         }
         removed
+    }
+
+    /// Path to the private per-user clipboard semantic vector cache (`clipboard-vectors.sqlite`).
+    pub fn clipboard_vectors_db_path(&self) -> PathBuf {
+        self.data_dir.join("clipboard-vectors.sqlite")
+    }
+
+    /// Computes zero-toggle auto-enabled clipboard enrichment capabilities:
+    /// `(allow_file_body, allow_text_semantic, allow_image_semantic, auto_background_ocr)`.
+    pub fn clipboard_capabilities(&self) -> (bool, bool, bool, bool) {
+        let allow_file_body = self.settings.file_indexing_enabled;
+        let gemma_model_ready = self.cached_gemma_home.as_ref().map_or_else(
+            || self.engine.gemma_model_assets_ready(),
+            |st| st.has_model && st.has_runtime,
+        );
+        let allow_text_semantic = self.settings.gemma_semantic_enabled
+            && (gemma_model_ready
+                || crate::settings::normalize_embedding_backend(&self.settings.embedding_backend)
+                    == "local_openai");
+        let allow_image_semantic = self.engine.clipboard_image_semantic_ready();
+        let auto_background_ocr = self.settings.clipboard_enabled
+            && (self.settings.file_indexing_enabled
+                || self.settings.gemma_semantic_enabled
+                || allow_image_semantic);
+        (
+            allow_file_body,
+            allow_text_semantic,
+            allow_image_semantic,
+            auto_background_ocr,
+        )
+    }
+
+    pub(super) fn clipboard_query_tail(&self) -> Option<&str> {
+        if self.active_dialog.is_some() {
+            return None;
+        }
+        if self.mode.as_deref() == Some("clipboard") {
+            Some(self.query.trim())
+        } else if self.scope_stack.is_empty() {
+            clipboard_command_tail(&self.query)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn invalidate_clipboard_enriched_hits(&mut self) {
+        self.clipboard_enriched_query_gen =
+            self.clipboard_enriched_query_gen.wrapping_add(1).max(1);
+        self.clipboard_enriched_hits.clear();
+    }
+
+    pub(super) fn reset_clipboard_search_state(&mut self) {
+        self.clipboard_filter = lumen_domain::clipboard_search::ClipboardKindFilter::All;
+        self.invalidate_clipboard_enriched_hits();
+    }
+
+    pub(super) fn compute_clipboard_views(
+        &self,
+        tail: &str,
+    ) -> (
+        lumen_domain::clipboard_search::EffectiveClipboardQuery,
+        Vec<crate::protocol::ClipboardItemView>,
+    ) {
+        if !self.settings.clipboard_enabled {
+            let effective =
+                lumen_domain::clipboard_search::parse_clipboard_query(tail, self.clipboard_filter);
+            return (effective, Vec::new());
+        }
+        let limit = self.settings.clipboard_limit;
+        let (effective, lexical_hits) =
+            self.clipboard
+                .search_lexical_hits(tail, self.clipboard_filter, limit);
+        let has_terms = !effective.terms.is_empty();
+        let final_hits = if has_terms && !self.clipboard_enriched_hits.is_empty() {
+            lumen_domain::clipboard_search::fuse_clipboard_hits(
+                lexical_hits,
+                self.clipboard_enriched_hits.clone(),
+                limit,
+            )
+        } else {
+            lexical_hits
+        };
+        let views = self.clipboard.hydrate_hits(&final_hits, has_terms);
+        (effective, views)
+    }
+
+    pub(super) fn prune_clipboard_vectors_to_live(&self) {
+        let vectors_db = self.clipboard_vectors_db_path();
+        if !vectors_db.exists() {
+            return;
+        }
+        let live_ids: Vec<String> = self
+            .clipboard
+            .items
+            .iter()
+            .filter(|item| !item.is_sensitive_for_indexing())
+            .map(|item| item.id.clone())
+            .collect();
+        let _ = self.engine.prune_clipboard_vectors(&vectors_db, &live_ids);
+    }
+
+    pub(super) fn delete_clipboard_vectors_for_ids(&self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        let vectors_db = self.clipboard_vectors_db_path();
+        if vectors_db.exists() {
+            let _ = self.engine.delete_clipboard_vectors(&vectors_db, ids);
+        }
+    }
+
+    pub(super) fn clear_all_clipboard_vectors(&self) {
+        let vectors_db = self.clipboard_vectors_db_path();
+        if vectors_db.exists() {
+            let _ = self.engine.clear_clipboard_vectors(&vectors_db);
+        }
+    }
+
+    /// Plans off-UI-thread background OCR and semantic vectorization effects for a newly captured
+    /// clipboard entry, strictly skipping sensitive/expiring items.
+    pub fn plan_clipboard_capture_effects(
+        &self,
+        outcome: &crate::clipboard::ClipboardRecordOutcome,
+        sensitive: bool,
+    ) -> Vec<HostEffect> {
+        if sensitive || !self.settings.clipboard_enabled {
+            return Vec::new();
+        }
+        let crate::clipboard::ClipboardRecordOutcome::Recorded(item) = outcome else {
+            return Vec::new();
+        };
+        if item.is_sensitive_for_indexing() {
+            return Vec::new();
+        }
+        let (_, allow_text_semantic, allow_image_semantic, auto_background_ocr) =
+            self.clipboard_capabilities();
+        let mut effects = Vec::new();
+        let vectors_db = self.clipboard_vectors_db_path();
+        if item.kind == "text" {
+            if allow_text_semantic
+                && let Some(text) = item.text.as_deref()
+                && !text.trim().is_empty()
+                && !lumen_domain::clipboard_policy::is_sensitive_expiring_text(text)
+            {
+                effects.push(HostEffect::IndexClipboardTexts {
+                    vectors_db,
+                    items: vec![lumen::clipboard_index::ClipboardTextInput {
+                        id: item.id.clone(),
+                        digest: item.vector_digest(),
+                        text: text.to_string(),
+                        sensitive: false,
+                    }],
+                });
+            }
+        } else if item.kind == "image" {
+            if auto_background_ocr
+                && item.ocr_text.is_none()
+                && let Some(image_path) = item.resolve_ocr_image_path()
+            {
+                effects.push(HostEffect::RunBackgroundClipboardOcr {
+                    clip_id: item.id.clone(),
+                    image_path,
+                });
+            }
+            if allow_image_semantic
+                && let Some(path) = item.file_path.as_deref().filter(|p| !p.trim().is_empty())
+            {
+                effects.push(HostEffect::IndexClipboardImages {
+                    vectors_db,
+                    items: vec![lumen::clipboard_index::ClipboardImageInput {
+                        id: item.id.clone(),
+                        digest: item.vector_digest(),
+                        png_bytes: Vec::new(),
+                        image_path: Some(PathBuf::from(path)),
+                    }],
+                });
+            }
+        }
+        effects
     }
 
     /// Returns the earliest pending auto-expiry timestamp among unpinned clipboard items.
@@ -1112,11 +1299,13 @@ impl HostCore {
             );
             if outcome.did_mutate() || purged > 0 {
                 self.schedule_clipboard_save();
+                self.prune_clipboard_vectors_to_live();
             }
             return outcome;
         }
         if purged > 0 {
             self.schedule_clipboard_save();
+            self.prune_clipboard_vectors_to_live();
         }
         crate::clipboard::ClipboardRecordOutcome::Skipped
     }
@@ -1180,11 +1369,13 @@ impl HostCore {
             );
             if outcome.did_mutate() || purged > 0 {
                 self.schedule_clipboard_save();
+                self.prune_clipboard_vectors_to_live();
             }
             return outcome;
         }
         if purged > 0 {
             self.schedule_clipboard_save();
+            self.prune_clipboard_vectors_to_live();
         }
         crate::clipboard::ClipboardRecordOutcome::Skipped
     }
@@ -1231,11 +1422,13 @@ impl HostCore {
             );
             if outcome.did_mutate() || purged > 0 {
                 self.schedule_clipboard_save();
+                self.prune_clipboard_vectors_to_live();
             }
             return outcome;
         }
         if purged > 0 {
             self.schedule_clipboard_save();
+            self.prune_clipboard_vectors_to_live();
         }
         crate::clipboard::ClipboardRecordOutcome::Skipped
     }
@@ -1444,6 +1637,7 @@ impl HostCore {
         self.query.clear();
         self.scope_stack.clear();
         self.mode = Some("clipboard".to_string());
+        self.reset_clipboard_search_state();
         self.selected_index = 0;
         self.reset_image_search_pagination();
         self.refresh_results_with_options(false, true);
@@ -1610,6 +1804,7 @@ impl HostCore {
         self.dismiss_transient_state();
         let _ = self.sweep_expired_clipboard_items(current_unix_ms());
         self.mode = Some("clipboard".into());
+        self.reset_clipboard_search_state();
         self.refresh_results();
         self.pending_force_query_sync.store(true, Ordering::Release);
         vec![self.state_update_effect(), HostEffect::ResizePanel]
@@ -1880,18 +2075,13 @@ impl HostCore {
 
     fn resolve_panel_mode_and_clipboard_items(
         &self,
-    ) -> (&'static str, Vec<crate::protocol::ClipboardItemView>) {
-        let clipboard_tail = if self.active_dialog.is_none() {
-            if self.mode.as_deref() == Some("clipboard") {
-                Some(self.query.trim())
-            } else if self.scope_stack.is_empty() {
-                clipboard_command_tail(&self.query)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+    ) -> (
+        &'static str,
+        Vec<crate::protocol::ClipboardItemView>,
+        Option<String>,
+        Option<String>,
+    ) {
+        let clipboard_tail = self.clipboard_query_tail();
         let panel_mode = if self.active_dialog.is_some() {
             "quick_switch"
         } else if clipboard_tail.is_some() {
@@ -1899,11 +2089,19 @@ impl HostCore {
         } else {
             "search"
         };
-        let mut clipboard_items = if panel_mode == "clipboard" && self.settings.clipboard_enabled {
-            self.clipboard
-                .search(clipboard_tail.unwrap_or(""), self.settings.clipboard_limit)
+        let (mut clipboard_items, clipboard_filter, clipboard_explicit_filter) = if panel_mode
+            == "clipboard"
+        {
+            let (effective, views) = self.compute_clipboard_views(clipboard_tail.unwrap_or(""));
+            (
+                views,
+                Some(crate::clipboard::clipboard_kind_filter_as_str(effective.filter).to_string()),
+                effective
+                    .explicit_filter
+                    .map(|f| crate::clipboard::clipboard_kind_filter_as_str(f).to_string()),
+            )
         } else {
-            Vec::new()
+            (Vec::new(), None, None)
         };
         if !clipboard_items.is_empty() {
             let len = clipboard_items.len();
@@ -1948,7 +2146,12 @@ impl HostCore {
                 item.source_app_icon = icon;
             }
         }
-        (panel_mode, clipboard_items)
+        (
+            panel_mode,
+            clipboard_items,
+            clipboard_filter,
+            clipboard_explicit_filter,
+        )
     }
 
     fn clone_results_with_virtual_icons(&self) -> Vec<ResultRow> {
@@ -1973,7 +2176,8 @@ impl HostCore {
     /// avoiding cloning `captured_context` (up to 16 KiB) and `pinned_snippets` twice per keystroke.
     pub fn results_update_message(&self) -> HostToUi {
         let preserve_scroll = self.pending_preserve_scroll.replace(false);
-        let (panel_mode, clipboard_items) = self.resolve_panel_mode_and_clipboard_items();
+        let (panel_mode, clipboard_items, clipboard_filter, clipboard_explicit_filter) =
+            self.resolve_panel_mode_and_clipboard_items();
         let results = self.clone_results_with_virtual_icons();
         HostToUi::ResultsUpdate {
             query: self.query.clone(),
@@ -1983,6 +2187,8 @@ impl HostCore {
             panel_mode: panel_mode.to_string(),
             show_onboarding: self.should_show_onboarding(),
             clipboard_items,
+            clipboard_filter,
+            clipboard_explicit_filter,
             query_gen: self.client_query_gen,
             results_gen: self.results_gen,
             force_query_sync: false,
@@ -2006,7 +2212,8 @@ impl HostCore {
             self.pending_preserve_scroll.replace(false)
         };
         let wake_id = self.pending_wake_id.take();
-        let (panel_mode, clipboard_items) = self.resolve_panel_mode_and_clipboard_items();
+        let (panel_mode, clipboard_items, clipboard_filter, clipboard_explicit_filter) =
+            self.resolve_panel_mode_and_clipboard_items();
         let is_zh = self.is_zh();
         let results = self.clone_results_with_virtual_icons();
         HostToUi::StateUpdate {
@@ -2027,6 +2234,8 @@ impl HostCore {
             pinned_snippets: self.snippets.pinned_views(),
             theme_mode: self.settings.theme_mode.clone(),
             clipboard_items,
+            clipboard_filter,
+            clipboard_explicit_filter,
             clipboard_migration_pending: self.settings.clipboard_migration_pending,
             skip_clip_delete_confirmation: self.settings.skip_clip_delete_confirmation,
             backdrop_active: self.backdrop_active,

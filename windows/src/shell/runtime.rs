@@ -351,6 +351,12 @@ pub(super) struct PreviewRenderJob {
     pub(super) debounce_ms: u64,
 }
 
+pub(super) struct ClipboardEnrichedJob {
+    pub(super) generation: u64,
+    pub(super) vectors_db: PathBuf,
+    pub(super) request: lumen::clipboard_index::ClipboardEnrichedRequest,
+}
+
 pub(super) struct AiStreamMsg {
     pub(super) generation: u64,
     pub(super) state: TranslationStateView,
@@ -438,6 +444,14 @@ pub(super) enum AuxHostEvent {
     ClipboardOcrFinished {
         clip_id: String,
         result: std::result::Result<String, String>,
+    },
+    BackgroundClipboardOcrFinished {
+        clip_id: String,
+        result: std::result::Result<String, String>,
+    },
+    ClipboardEnrichedSearchFinished {
+        generation: u64,
+        hits: Vec<lumen_domain::clipboard_search::ClipboardSearchHit>,
     },
     BrowserTabCopyResolved {
         text: String,
@@ -1168,6 +1182,14 @@ pub(super) struct ShellRuntime {
     pub(super) search_tx: Sender<SearchWorkerEvent>,
     pub(super) pending_search: Arc<(Mutex<PendingSearch>, Condvar)>,
     pub(super) pending_preview_render: Arc<(Mutex<Option<PreviewRenderJob>>, Condvar)>,
+    pub(super) pending_clipboard_enriched: Arc<(Mutex<Option<ClipboardEnrichedJob>>, Condvar)>,
+    pub(super) clipboard_enriched_gen: Arc<AtomicU64>,
+    pub(super) clipboard_enriched_worker_started: Cell<bool>,
+    pub(super) pending_clipboard_bg_ocr: Arc<(
+        Mutex<std::collections::VecDeque<(String, PathBuf)>>,
+        Condvar,
+    )>,
+    pub(super) clipboard_bg_ocr_worker_started: Cell<bool>,
     pub(super) show_probe_rx: Receiver<ShowProbeResult>,
     pub(super) show_probe_tx: Sender<ShowProbeResult>,
     pub(super) pending_show_probe: Arc<(Mutex<ShowProbeQueue>, Condvar)>,
@@ -3048,9 +3070,37 @@ impl ShellRuntime {
                 core.record_system_clipboard_change_with_outcome(seq, capture.sensitive, None, None)
             }
         };
+        let bg_effects = core.plan_clipboard_capture_effects(&outcome, capture.sensitive);
         let next_expiry = core.next_clipboard_expiry_ms();
         drop(core);
         self.arm_clipboard_expiry_timer(next_expiry);
+        for effect in bg_effects {
+            match effect {
+                HostEffect::RunBackgroundClipboardOcr {
+                    clip_id,
+                    image_path,
+                } => self.enqueue_background_clipboard_ocr(clip_id, image_path),
+                HostEffect::IndexClipboardTexts { vectors_db, items } => {
+                    let engine = self.core.borrow().engine().clone();
+                    let _ = std::thread::Builder::new()
+                        .name("lumen-win-clip-embed-text".to_string())
+                        .spawn(move || {
+                            let _ =
+                                engine.index_clipboard_texts_background(&vectors_db, &items, 16);
+                        });
+                }
+                HostEffect::IndexClipboardImages { vectors_db, items } => {
+                    let engine = self.core.borrow().engine().clone();
+                    let _ = std::thread::Builder::new()
+                        .name("lumen-win-clip-embed-img".to_string())
+                        .spawn(move || {
+                            let _ =
+                                engine.index_clipboard_images_background(&vectors_db, &items, 4);
+                        });
+                }
+                _ => {}
+            }
+        }
         if clipboard_enabled
             && !capture.sensitive
             && !capture.skipped_for_remote_bridge
@@ -4295,8 +4345,24 @@ impl ShellRuntime {
                     self.push_settings_snapshot();
                 }
                 AuxHostEvent::ClipboardOcrFinished { clip_id, result } => {
-                    let _ = clip_id;
-                    let effects = self.core.borrow().handle_clipboard_ocr_completed(result);
+                    let effects = self
+                        .core
+                        .borrow_mut()
+                        .handle_clipboard_ocr_completed(&clip_id, result, false);
+                    self.execute_effects(effects);
+                }
+                AuxHostEvent::BackgroundClipboardOcrFinished { clip_id, result } => {
+                    let effects = self
+                        .core
+                        .borrow_mut()
+                        .handle_clipboard_ocr_completed(&clip_id, result, true);
+                    self.execute_effects(effects);
+                }
+                AuxHostEvent::ClipboardEnrichedSearchFinished { generation, hits } => {
+                    let effects = self
+                        .core
+                        .borrow_mut()
+                        .handle_clipboard_enriched_search_completed(generation, hits);
                     self.execute_effects(effects);
                 }
                 AuxHostEvent::BrowserTabCopyResolved { text, toast } => {
@@ -5026,10 +5092,185 @@ impl ShellRuntime {
                 } => {
                     self.spawn_clipboard_ocr(clip_id, image_path);
                 }
+                HostEffect::RunBackgroundClipboardOcr {
+                    clip_id,
+                    image_path,
+                } => {
+                    self.enqueue_background_clipboard_ocr(clip_id, image_path);
+                }
+                HostEffect::ScheduleClipboardEnrichedSearch {
+                    generation,
+                    vectors_db,
+                    request,
+                } => {
+                    self.schedule_clipboard_enriched_search(generation, vectors_db, request);
+                }
+                HostEffect::IndexClipboardTexts { vectors_db, items } => {
+                    let engine = self.core.borrow().engine().clone();
+                    let _ = std::thread::Builder::new()
+                        .name("lumen-win-clip-embed-text".to_string())
+                        .spawn(move || {
+                            let _ =
+                                engine.index_clipboard_texts_background(&vectors_db, &items, 16);
+                        });
+                }
+                HostEffect::IndexClipboardImages { vectors_db, items } => {
+                    let engine = self.core.borrow().engine().clone();
+                    let _ = std::thread::Builder::new()
+                        .name("lumen-win-clip-embed-img".to_string())
+                        .spawn(move || {
+                            let _ =
+                                engine.index_clipboard_images_background(&vectors_db, &items, 4);
+                        });
+                }
                 HostEffect::ExecuteBrowserTabAction { action, target } => {
                     self.spawn_browser_tab_action(action, target);
                 }
             }
+        }
+    }
+
+    fn schedule_clipboard_enriched_search(
+        &self,
+        generation: u64,
+        vectors_db: PathBuf,
+        request: lumen::clipboard_index::ClipboardEnrichedRequest,
+    ) {
+        self.clipboard_enriched_gen
+            .store(generation, Ordering::Release);
+        {
+            let (lock, cvar) = &*self.pending_clipboard_enriched;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(ClipboardEnrichedJob {
+                generation,
+                vectors_db,
+                request,
+            });
+            cvar.notify_all();
+        }
+        if !self.clipboard_enriched_worker_started.replace(true) {
+            let pending = Arc::clone(&self.pending_clipboard_enriched);
+            let latest_gen = Arc::clone(&self.clipboard_enriched_gen);
+            let shutdown_flag = Arc::clone(&self.shutdown_flag);
+            let engine = self.core.borrow().engine().clone();
+            let tx = self.aux_tx.clone();
+            let hwnd_raw = self.hwnd.get();
+            let _ = std::thread::Builder::new()
+                .name("lumen-win-clip-enriched".to_string())
+                .spawn(move || {
+                    const DEBOUNCE: Duration = Duration::from_millis(120);
+                    loop {
+                        let job = {
+                            let (lock, cvar) = &*pending;
+                            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if shutdown_flag.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                if let Some(next) = guard.take() {
+                                    break next;
+                                }
+                                guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            }
+                        };
+                        // Debounce 120ms so rapid typing supersedes intermediate clipboard queries.
+                        let (lock, cvar) = &*pending;
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut current = job;
+                        loop {
+                            if shutdown_flag.load(Ordering::Acquire) {
+                                return;
+                            }
+                            let (next_guard, wait_res) = cvar
+                                .wait_timeout(guard, DEBOUNCE)
+                                .unwrap_or_else(|e| e.into_inner());
+                            guard = next_guard;
+                            if let Some(newer) = guard.take() {
+                                current = newer;
+                                continue;
+                            }
+                            if wait_res.timed_out() {
+                                break;
+                            }
+                        }
+                        drop(guard);
+                        if shutdown_flag.load(Ordering::Acquire)
+                            || latest_gen.load(Ordering::Acquire) != current.generation
+                        {
+                            continue;
+                        }
+                        let hits = engine
+                            .search_clipboard_enriched(&current.vectors_db, &current.request)
+                            .unwrap_or_default();
+                        if !shutdown_flag.load(Ordering::Acquire)
+                            && latest_gen.load(Ordering::Acquire) == current.generation
+                        {
+                            let _ = tx.send(AuxHostEvent::ClipboardEnrichedSearchFinished {
+                                generation: current.generation,
+                                hits,
+                            });
+                            post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
+                        }
+                    }
+                });
+        }
+    }
+
+    fn enqueue_background_clipboard_ocr(&self, clip_id: String, image_path: PathBuf) {
+        {
+            let (lock, cvar) = &*self.pending_clipboard_bg_ocr;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() >= 16 {
+                guard.pop_front();
+            }
+            guard.push_back((clip_id, image_path));
+            cvar.notify_one();
+        }
+        if !self.clipboard_bg_ocr_worker_started.replace(true) {
+            let queue = Arc::clone(&self.pending_clipboard_bg_ocr);
+            let shutdown_flag = Arc::clone(&self.shutdown_flag);
+            let tx = self.aux_tx.clone();
+            let hwnd_raw = self.hwnd.get();
+            let _ = std::thread::Builder::new()
+                .name("lumen-win-clip-bg-ocr".to_string())
+                .spawn(move || {
+                    loop {
+                        let (clip_id, image_path) = {
+                            let (lock, cvar) = &*queue;
+                            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if shutdown_flag.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                if let Some(next) = guard.pop_front() {
+                                    break next;
+                                }
+                                guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            }
+                        };
+                        if shutdown_flag.load(Ordering::Acquire) {
+                            return;
+                        }
+                        // Strict zero-hydration guard before reading image bytes on background thread.
+                        if is_path_cloud_placeholder_or_disallowed(&image_path)
+                            || !crate::paths::is_regular_non_reparse_file(&image_path)
+                        {
+                            continue;
+                        }
+                        let result = std::fs::read(&image_path)
+                            .map_err(|e| e.to_string())
+                            .and_then(|bytes| {
+                                lumen::ocr_image_bytes(&bytes).map_err(|e| e.to_string())
+                            });
+                        if !shutdown_flag.load(Ordering::Acquire) {
+                            let _ = tx.send(AuxHostEvent::BackgroundClipboardOcrFinished {
+                                clip_id,
+                                result,
+                            });
+                            post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
+                        }
+                    }
+                });
         }
     }
 
@@ -5049,6 +5290,8 @@ impl ShellRuntime {
         *self.low_memory_watcher.borrow_mut() = None;
         self.pending_search.1.notify_all();
         self.pending_preview_render.1.notify_all();
+        self.pending_clipboard_enriched.1.notify_all();
+        self.pending_clipboard_bg_ocr.1.notify_all();
         self.pending_show_probe.1.notify_all();
         let hook_raw = self.win_event_hook.replace(0);
         if hook_raw != 0 {
@@ -5311,6 +5554,14 @@ pub fn run_desktop_shell(start_hidden: bool) -> Result<()> {
         search_tx,
         pending_search: Arc::default(),
         pending_preview_render: Arc::new((Mutex::new(None), Condvar::new())),
+        pending_clipboard_enriched: Arc::new((Mutex::new(None), Condvar::new())),
+        clipboard_enriched_gen: Arc::new(AtomicU64::new(0)),
+        clipboard_enriched_worker_started: Cell::new(false),
+        pending_clipboard_bg_ocr: Arc::new((
+            Mutex::new(std::collections::VecDeque::new()),
+            Condvar::new(),
+        )),
+        clipboard_bg_ocr_worker_started: Cell::new(false),
         show_probe_rx,
         show_probe_tx,
         pending_show_probe: Arc::new((Mutex::new(ShowProbeQueue::default()), Condvar::new())),

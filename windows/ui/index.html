@@ -148,6 +148,18 @@
       </div>
     </div>
 
+    <!-- Clipboard Type Filter Strip (28px, clipboard mode only) -->
+    <div id="clipboard-filter-bar" class="clipboard-filter-bar" role="tablist" aria-label="剪贴板类型筛选" data-i18n-aria="clipboard.filter.aria" hidden>
+      <div id="clipboard-filter-pills" class="clipboard-filter-pills">
+        <button id="clipboard-filter-all" class="clipboard-filter-pill is-active" type="button" role="tab" data-filter="all" aria-selected="true" data-i18n="clipboard.filter.all">全部</button>
+        <button id="clipboard-filter-text" class="clipboard-filter-pill" type="button" role="tab" data-filter="text" aria-selected="false" data-i18n="clipboard.filter.text">文本</button>
+        <button id="clipboard-filter-image" class="clipboard-filter-pill" type="button" role="tab" data-filter="image" aria-selected="false" data-i18n="clipboard.filter.image">图片</button>
+        <button id="clipboard-filter-file" class="clipboard-filter-pill" type="button" role="tab" data-filter="file" aria-selected="false" data-i18n="clipboard.filter.file">文件</button>
+        <button id="clipboard-filter-pinned" class="clipboard-filter-pill" type="button" role="tab" data-filter="pinned" aria-selected="false" data-i18n="clipboard.filter.pinned">置顶</button>
+      </div>
+      <span id="clipboard-filter-hint" class="clipboard-filter-hint"><kbd>Tab</kbd><span id="clipboard-filter-hint-label" data-i18n="clipboard.filter.tab_hint">切类型</span></span>
+    </div>
+
     <!-- Clipboard Multi-Select Batch Action Bar -->
     <div id="clipboard-multi-bar" class="clipboard-multi-bar" hidden>
       <div class="clipboard-multi-lead">
@@ -327,6 +339,7 @@
           <span id="clipboard-detail-time" class="clipboard-detail-time"></span>
         </div>
         <div id="clipboard-detail-body" class="clipboard-detail-body">
+          <div id="clipboard-detail-match-excerpt" class="clipboard-detail-match-excerpt" hidden></div>
           <pre id="clipboard-detail-text" class="clipboard-detail-text" hidden></pre>
           <div id="clipboard-edit-wrap" class="clipboard-edit-wrap" hidden>
             <textarea
@@ -348,6 +361,13 @@
           <div id="clipboard-detail-image-wrap" class="clipboard-detail-image-wrap" hidden>
             <img id="clipboard-detail-image" class="clipboard-detail-image" alt="" />
           </div>
+          <details id="clipboard-detail-ocr-block" class="clipboard-detail-ocr-block" open hidden>
+            <summary class="clipboard-detail-ocr-summary">
+              <span id="clipboard-detail-ocr-title" data-i18n="clipboard.ocr.recognized_title">识别文字（离线 OCR）</span>
+              <button id="clipboard-detail-ocr-copy-btn" class="panel-btn clipboard-detail-ocr-copy-btn" type="button" data-i18n="clipboard.ocr.copy_text">复制文字</button>
+            </summary>
+            <pre id="clipboard-detail-ocr-text" class="clipboard-detail-ocr-text"></pre>
+          </details>
           <ul id="clipboard-detail-files" class="clipboard-detail-files" hidden></ul>
         </div>
         <div id="clipboard-detail-actions" class="clipboard-detail-actions">

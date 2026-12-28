@@ -1346,5 +1346,19 @@
   "onboarding.tour_reopen_btn": "30 秒クイックツアーを開く",
   "onboarding.tour_card1_title": "あらゆるファイルをミリ秒で検索・即座にプレビュー",
   "onboarding.tour_card2_title": "画面分割・タブ切り替え・スマートなクリップボード",
-  "onboarding.tour_card3_title": "オフライン AI 検索・Q&A・コマンドパレット"
+  "onboarding.tour_card3_title": "オフライン AI 検索・Q&A・コマンドパレット",
+  "clipboard.filter.aria": "クリップボードの種類フィルター",
+  "clipboard.filter.all": "すべて",
+  "clipboard.filter.text": "テキスト",
+  "clipboard.filter.image": "画像",
+  "clipboard.filter.file": "ファイル",
+  "clipboard.filter.pinned": "ピン留め",
+  "clipboard.filter.tab_hint": "種類切替",
+  "clipboard.match.body": "本文",
+  "clipboard.match.ocr": "画像文字",
+  "clipboard.match.file_body": "ファイル本文",
+  "clipboard.match.semantic_text": "意味",
+  "clipboard.match.semantic_image": "画像検索",
+  "clipboard.ocr.recognized_title": "認識されたテキスト（OCR）",
+  "clipboard.ocr.copy_text": "テキストをコピー"
 }

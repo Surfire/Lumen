@@ -437,6 +437,23 @@ pub enum HostEffect {
         clip_id: String,
         image_path: PathBuf,
     },
+    RunBackgroundClipboardOcr {
+        clip_id: String,
+        image_path: PathBuf,
+    },
+    ScheduleClipboardEnrichedSearch {
+        generation: u64,
+        vectors_db: PathBuf,
+        request: lumen::clipboard_index::ClipboardEnrichedRequest,
+    },
+    IndexClipboardTexts {
+        vectors_db: PathBuf,
+        items: Vec<lumen::clipboard_index::ClipboardTextInput>,
+    },
+    IndexClipboardImages {
+        vectors_db: PathBuf,
+        items: Vec<lumen::clipboard_index::ClipboardImageInput>,
+    },
     ExecuteBrowserTabAction {
         action: String,
         target: BrowserTabTarget,

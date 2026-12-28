@@ -2213,15 +2213,18 @@ fn clipboard_rows(rest: &str, services: &SearchServicesOpt<'_>, is_zh: bool) -> 
     else {
         return Vec::new();
     };
-    let terms: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
-    store
-        .search(rest, 50)
+    let (effective, views) = store.search_with_filter(
+        rest,
+        lumen_domain::clipboard_search::ClipboardKindFilter::All,
+        50,
+    );
+    views
         .into_iter()
-        .map(|item| clipboard_item_to_row(item, &terms, is_zh))
+        .map(|item| clipboard_item_to_row(item, &effective.terms, is_zh))
         .collect()
 }
 
-fn clipboard_item_to_row(item: ClipboardItemView, terms: &[String], is_zh: bool) -> ResultRow {
+pub fn clipboard_item_to_row(item: ClipboardItemView, terms: &[String], is_zh: bool) -> ResultRow {
     let target = if item.kind == "files" && !item.paths.is_empty() {
         item.paths.join("\n")
     } else {
@@ -5386,6 +5389,9 @@ mod tests {
             image_data_uri: Some("data:image/png;base64,iVBOR==".to_string()),
             paths: Vec::new(),
             expires_at_ms: None,
+            ocr_text: None,
+            match_kind: None,
+            match_excerpt: None,
         };
         let img_row_zh = clipboard_item_to_row(img_view.clone(), &[], true);
         assert_eq!(img_row_zh.category_badge.as_deref(), Some("图片"));
@@ -5410,6 +5416,9 @@ mod tests {
             image_data_uri: None,
             paths: vec![r"C:\Docs\a.txt".to_string(), r"C:\Docs\b.pdf".to_string()],
             expires_at_ms: None,
+            ocr_text: None,
+            match_kind: None,
+            match_excerpt: None,
         };
         let files_row_zh = clipboard_item_to_row(files_view.clone(), &[], true);
         assert_eq!(files_row_zh.category_badge.as_deref(), Some("文件"));

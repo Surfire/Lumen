@@ -1346,5 +1346,19 @@
   "onboarding.tour_reopen_btn": "30-Sek.-Schnellstart öffnen",
   "onboarding.tour_card1_title": "Alles in Millisekunden finden & direkt in der Vorschau prüfen",
   "onboarding.tour_card2_title": "Fenster teilen, Tabs wechseln & intelligent einfügen",
-  "onboarding.tour_card3_title": "Offline-KI-Suche, Q&A & Befehlspalette"
+  "onboarding.tour_card3_title": "Offline-KI-Suche, Q&A & Befehlspalette",
+  "clipboard.filter.aria": "Zwischenablage-Typfilter",
+  "clipboard.filter.all": "Alle",
+  "clipboard.filter.text": "Text",
+  "clipboard.filter.image": "Bilder",
+  "clipboard.filter.file": "Dateien",
+  "clipboard.filter.pinned": "Angepinnt",
+  "clipboard.filter.tab_hint": "Typ",
+  "clipboard.match.body": "Text",
+  "clipboard.match.ocr": "OCR",
+  "clipboard.match.file_body": "Datei",
+  "clipboard.match.semantic_text": "Semantisch",
+  "clipboard.match.semantic_image": "Visuell",
+  "clipboard.ocr.recognized_title": "Erkannter Text (OCR)",
+  "clipboard.ocr.copy_text": "Text kopieren"
 }

@@ -1346,5 +1346,19 @@
   "onboarding.tour_reopen_btn": "Ouvrir la visite rapide de 30 s",
   "onboarding.tour_card1_title": "Trouvez et prévisualisez tout en quelques millisecondes",
   "onboarding.tour_card2_title": "Partagez l’écran, changez d’onglet et collez intelligemment",
-  "onboarding.tour_card3_title": "Recherche IA hors ligne, Q&R et palette de commandes"
+  "onboarding.tour_card3_title": "Recherche IA hors ligne, Q&R et palette de commandes",
+  "clipboard.filter.aria": "Filtre de type du presse-papiers",
+  "clipboard.filter.all": "Tout",
+  "clipboard.filter.text": "Texte",
+  "clipboard.filter.image": "Images",
+  "clipboard.filter.file": "Fichiers",
+  "clipboard.filter.pinned": "Épinglés",
+  "clipboard.filter.tab_hint": "Type",
+  "clipboard.match.body": "Contenu",
+  "clipboard.match.ocr": "OCR",
+  "clipboard.match.file_body": "Fichier",
+  "clipboard.match.semantic_text": "Sémantique",
+  "clipboard.match.semantic_image": "Visuel",
+  "clipboard.ocr.recognized_title": "Texte reconnu (OCR)",
+  "clipboard.ocr.copy_text": "Copier le texte"
 }

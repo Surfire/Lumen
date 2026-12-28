@@ -1346,5 +1346,19 @@
   "onboarding.tour_reopen_btn": "Abrir recorrido rápido de 30 s",
   "onboarding.tour_card1_title": "Encuentra y previsualiza todo en milisegundos",
   "onboarding.tour_card2_title": "Divide ventanas, cambia de pestaña y pega con inteligencia",
-  "onboarding.tour_card3_title": "Búsqueda con IA sin conexión, preguntas y paleta de comandos"
+  "onboarding.tour_card3_title": "Búsqueda con IA sin conexión, preguntas y paleta de comandos",
+  "clipboard.filter.aria": "Filtro de tipo del portapapeles",
+  "clipboard.filter.all": "Todo",
+  "clipboard.filter.text": "Texto",
+  "clipboard.filter.image": "Imágenes",
+  "clipboard.filter.file": "Archivos",
+  "clipboard.filter.pinned": "Fijados",
+  "clipboard.filter.tab_hint": "Tipo",
+  "clipboard.match.body": "Texto",
+  "clipboard.match.ocr": "OCR",
+  "clipboard.match.file_body": "Archivo",
+  "clipboard.match.semantic_text": "Semántico",
+  "clipboard.match.semantic_image": "Visual",
+  "clipboard.ocr.recognized_title": "Texto reconocido (OCR)",
+  "clipboard.ocr.copy_text": "Copiar texto"
 }

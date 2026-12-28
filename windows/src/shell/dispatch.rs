@@ -619,6 +619,7 @@ impl HostCore {
                 self.clipboard.set_limit(self.settings.clipboard_limit);
                 if self.clipboard.items.len() != before_len {
                     let _ = self.save_clipboard_and_flush();
+                    self.prune_clipboard_vectors_to_live();
                 }
                 let mut effects = self.persist_settings();
                 self.refresh_results();
@@ -645,6 +646,7 @@ impl HostCore {
                 let mut effects = Vec::new();
                 if clear_history {
                     let removed = self.clipboard.clear_all();
+                    self.clear_all_clipboard_vectors();
                     self.mark_clipboard_consumed_or_stripped();
                     if matches!(
                         self.captured_context.as_deref(),
@@ -721,6 +723,19 @@ impl HostCore {
                 reopen,
             } => self.paste_clips(ids, results_gen, reopen),
             UiToHost::ClipboardDeleteMany { ids } => self.handle_clipboard_delete_many(&ids),
+            UiToHost::SetClipboardFilter { filter } => {
+                self.clipboard_filter = crate::clipboard::parse_clipboard_kind_filter(&filter);
+                self.invalidate_clipboard_enriched_hits();
+                self.selected_index = 0;
+                self.refresh_results_with_options(true, true);
+                let mut effects = Vec::new();
+                if let Some(enriched) = self.build_schedule_clipboard_enriched_search_effect() {
+                    effects.push(enriched);
+                }
+                effects.push(self.results_update_effect());
+                effects.push(HostEffect::ResizePanel);
+                effects
+            }
             UiToHost::SetClipboardSensitiveTtl { ttl_secs } => {
                 let normalized =
                     lumen_domain::clipboard_policy::normalize_sensitive_ttl_secs(ttl_secs);
@@ -1986,6 +2001,13 @@ impl HostCore {
             }));
         }
         let search_gen = self.next_search_gen();
+        if self.is_clipboard_panel_mode() {
+            self.invalidate_clipboard_enriched_hits();
+        } else if self.clipboard_filter != lumen_domain::clipboard_search::ClipboardKindFilter::All
+            || !self.clipboard_enriched_hits.is_empty()
+        {
+            self.reset_clipboard_search_state();
+        }
         self.refresh_results_with_options(true, true);
         self.selected_index = 0;
 
@@ -1993,6 +2015,9 @@ impl HostCore {
             effects.extend(self.refresh_inline_preview_for_selection());
         } else {
             self.cancel_preview_render();
+        }
+        if let Some(enriched) = self.build_schedule_clipboard_enriched_search_effect() {
+            effects.push(enriched);
         }
         if let Some(async_effect) = self.build_schedule_async_search_effect(search_gen) {
             effects.push(async_effect);

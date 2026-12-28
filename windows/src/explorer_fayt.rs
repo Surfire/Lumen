@@ -491,6 +491,8 @@ pub fn score_fayt_entries(entries: &[FaytLocalEntry], query: &str, limit: usize)
                 pdf_page: None,
                 has_preview: false,
                 highlight_ranges,
+                mtime: None,
+                size_bytes: None,
             }
         })
         .collect()

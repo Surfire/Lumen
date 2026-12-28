@@ -749,6 +749,56 @@ impl HostCore {
                 effects.push(HostEffect::ResizePanel);
                 effects
             }
+            UiToHost::SetFileSort { sort } => {
+                self.file_sort = sort;
+                let (cleaned_query, query_changed) =
+                    crate::search::strip_inline_sort_tokens(&self.query);
+                if query_changed {
+                    self.query = cleaned_query;
+                }
+                self.selected_index = 0;
+                let search_gen = self.next_search_gen();
+                self.refresh_results_with_options(true, true);
+                let mut effects = Vec::new();
+                if matches!(self.overlay, OverlayState::InlinePreview { .. }) {
+                    effects.extend(self.refresh_inline_preview_for_selection());
+                } else {
+                    self.cancel_preview_render();
+                }
+                if let Some(async_effect) = self.build_schedule_async_search_effect(search_gen) {
+                    effects.push(async_effect);
+                }
+                effects.push(self.results_update_effect_with_sync(query_changed));
+                effects.push(HostEffect::ResizePanel);
+                effects
+            }
+            UiToHost::SetClipboardSort { sort } => {
+                let ui_sort = match sort {
+                    lumen_domain::SearchSort::Relevance
+                    | lumen_domain::SearchSort::TimeDesc
+                    | lumen_domain::SearchSort::TimeAsc => sort,
+                    lumen_domain::SearchSort::SizeDesc | lumen_domain::SearchSort::SizeAsc => {
+                        lumen_domain::SearchSort::Relevance
+                    }
+                };
+                self.clipboard_sort = ui_sort;
+                let direct_mode = self.mode.as_deref() == Some("clipboard");
+                let (cleaned_query, query_changed) =
+                    strip_clipboard_query_sort_tokens(&self.query, direct_mode);
+                if query_changed {
+                    self.query = cleaned_query;
+                }
+                self.invalidate_clipboard_enriched_hits();
+                self.selected_index = 0;
+                self.refresh_results_with_options(true, true);
+                let mut effects = Vec::new();
+                if let Some(enriched) = self.build_schedule_clipboard_enriched_search_effect() {
+                    effects.push(enriched);
+                }
+                effects.push(self.results_update_effect_with_sync(query_changed));
+                effects.push(HostEffect::ResizePanel);
+                effects
+            }
             UiToHost::SetClipboardSensitiveTtl { ttl_secs } => {
                 let normalized =
                     lumen_domain::clipboard_policy::normalize_sensitive_ttl_secs(ttl_secs);
@@ -2029,10 +2079,16 @@ impl HostCore {
         let search_gen = self.next_search_gen();
         if self.is_clipboard_panel_mode() {
             self.invalidate_clipboard_enriched_hits();
-        } else if self.clipboard_filter != lumen_domain::clipboard_search::ClipboardKindFilter::All
-            || !self.clipboard_enriched_hits.is_empty()
-        {
-            self.reset_clipboard_search_state();
+        } else {
+            if self.clipboard_filter != lumen_domain::clipboard_search::ClipboardKindFilter::All
+                || self.clipboard_sort != lumen_domain::SearchSort::Relevance
+                || !self.clipboard_enriched_hits.is_empty()
+            {
+                self.reset_clipboard_search_state();
+            }
+            if self.query.trim().is_empty() && self.scope_stack.is_empty() {
+                self.file_sort = lumen_domain::SearchSort::Relevance;
+            }
         }
         self.refresh_results_with_options(true, true);
         self.selected_index = 0;
@@ -2096,14 +2152,20 @@ impl HostCore {
                     ResultKind::File | ResultKind::QuickSwitchFolder | ResultKind::App
                 )
         });
-        let has_lane2_work =
-            plan_lane2_query(&state, &self.settings, self.captured_context.as_deref()).is_some();
+        let has_lane2_work = crate::search::plan_lane2_query_with_sort(
+            &state,
+            self.file_sort,
+            &self.settings,
+            self.captured_context.as_deref(),
+        )
+        .is_some();
         if !has_missing_icons && !has_lane2_work {
             return None;
         }
         Some(HostEffect::ScheduleAsyncSearch {
             generation,
             state,
+            file_sort: self.file_sort,
             lane1_rows: self.results.clone(),
             settings: Arc::clone(&self.settings),
             captured_context: self.captured_context.as_ref().map(Arc::clone),
@@ -2991,6 +3053,9 @@ impl HostCore {
         self.cancel_preview_render();
         self.selected_index = 0;
         self.reset_image_search_pagination();
+        if self.query.trim().is_empty() && self.scope_stack.is_empty() {
+            self.file_sort = lumen_domain::SearchSort::Relevance;
+        }
         let search_gen = self.next_search_gen();
         self.refresh_results_with_options(true, true);
         let mut effects = Vec::new();

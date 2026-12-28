@@ -8,6 +8,15 @@ pub(super) enum PendingAsyncUiReply {
     Agent(HostToUi),
 }
 
+struct ResolvedPanelClipboardState {
+    panel_mode: &'static str,
+    clipboard_items: Vec<crate::protocol::ClipboardItemView>,
+    clipboard_filter: Option<String>,
+    clipboard_explicit_filter: Option<String>,
+    clipboard_sort: lumen_domain::SearchSort,
+    clipboard_explicit_sort: Option<lumen_domain::SearchSort>,
+}
+
 /// Pure, cross-platform state controller behind the Win32 + WebView2 launcher host.
 pub struct HostCore {
     pub(super) engine: EngineHandle,
@@ -24,7 +33,9 @@ pub struct HostCore {
     pub(super) clipboard: ClipboardHistoryStore,
     pub(super) clipboard_writer: crate::clipboard::ClipboardAsyncWriter,
     pub(super) clipboard_tracker: Arc<Mutex<ClipboardTracker>>,
+    pub(super) file_sort: lumen_domain::SearchSort,
     pub(super) clipboard_filter: lumen_domain::clipboard_search::ClipboardKindFilter,
+    pub(super) clipboard_sort: lumen_domain::SearchSort,
     pub(super) clipboard_enriched_query_gen: u64,
     pub(super) clipboard_enriched_hits: Vec<lumen_domain::clipboard_search::ClipboardSearchHit>,
     pub(super) clipboard_ocr_attempted_ids: HashSet<String>,
@@ -281,7 +292,9 @@ impl HostCore {
             clipboard,
             clipboard_writer: crate::clipboard::ClipboardAsyncWriter::new(),
             clipboard_tracker: Arc::new(Mutex::new(ClipboardTracker::new(initial_clipboard_seq()))),
+            file_sort: lumen_domain::SearchSort::Relevance,
             clipboard_filter: lumen_domain::clipboard_search::ClipboardKindFilter::All,
+            clipboard_sort: lumen_domain::SearchSort::Relevance,
             clipboard_enriched_query_gen: 0,
             clipboard_enriched_hits: Vec::new(),
             clipboard_ocr_attempted_ids: HashSet::new(),
@@ -693,7 +706,16 @@ impl HostCore {
 
     pub(super) fn reset_clipboard_search_state(&mut self) {
         self.clipboard_filter = lumen_domain::clipboard_search::ClipboardKindFilter::All;
+        self.clipboard_sort = lumen_domain::SearchSort::Relevance;
         self.invalidate_clipboard_enriched_hits();
+    }
+
+    pub(super) fn effective_file_sort(&self) -> lumen_domain::SearchSort {
+        if self.active_dialog.is_some() || self.is_clipboard_panel_mode() {
+            return lumen_domain::SearchSort::Relevance;
+        }
+        let active_scope = self.scope_stack.last().map(|c| c.path.as_str());
+        crate::search::effective_file_sort_for_query(&self.query, active_scope, self.file_sort)
     }
 
     pub(super) fn compute_clipboard_views(
@@ -704,25 +726,40 @@ impl HostCore {
         Vec<crate::protocol::ClipboardItemView>,
     ) {
         if !self.settings.clipboard_enabled {
-            let effective = lumen_domain::clipboard_search::parse_clipboard_query_at(
+            let effective = lumen_domain::clipboard_search::parse_clipboard_query_at_with_sort(
                 tail,
                 self.clipboard_filter,
+                self.clipboard_sort,
                 Some(current_unix_ms()),
                 crate::clipboard::local_tz_offset_secs(),
             );
             return (effective, Vec::new());
         }
         let limit = self.settings.clipboard_limit;
-        let (effective, lexical_hits) =
-            self.clipboard
-                .search_lexical_hits(tail, self.clipboard_filter, limit);
+        let (effective, lexical_hits) = self.clipboard.search_lexical_hits_with_sort(
+            tail,
+            self.clipboard_filter,
+            self.clipboard_sort,
+            limit,
+        );
         let has_terms = !effective.terms.is_empty();
         let final_hits = if has_terms && !self.clipboard_enriched_hits.is_empty() {
-            lumen_domain::clipboard_search::fuse_clipboard_hits(
-                lexical_hits,
-                self.clipboard_enriched_hits.clone(),
-                limit,
-            )
+            if effective.sort.is_explicit() {
+                let meta_by_id = self.clipboard.sort_metadata_map();
+                lumen_domain::clipboard_search::fuse_clipboard_hits_sorted(
+                    lexical_hits,
+                    self.clipboard_enriched_hits.clone(),
+                    &meta_by_id,
+                    effective.sort,
+                    limit,
+                )
+            } else {
+                lumen_domain::clipboard_search::fuse_clipboard_hits(
+                    lexical_hits,
+                    self.clipboard_enriched_hits.clone(),
+                    limit,
+                )
+            }
         } else {
             lexical_hits
         };
@@ -1687,6 +1724,7 @@ impl HostCore {
         self.query.clear();
         self.scope_stack.clear();
         self.mode = Some("clipboard".to_string());
+        self.file_sort = lumen_domain::SearchSort::Relevance;
         self.reset_clipboard_search_state();
         self.selected_index = 0;
         self.reset_image_search_pagination();
@@ -1881,6 +1919,7 @@ impl HostCore {
             && self.active_dialog.is_none()
             && self.query.trim().is_empty()
             && self.scope_stack.is_empty()
+            && !self.file_sort.is_explicit()
             && !self.ai_card_open
             && !self.script_card_open
             && !self.script_arg_prompt_open
@@ -1893,7 +1932,9 @@ impl HostCore {
     pub fn current_logical_size(&self) -> (i32, i32) {
         let metrics = self.settings.panel_layout_metrics();
         let has_banner = self.file_dialog_banner().is_some();
-        let empty_query = self.query.trim().is_empty() && self.scope_stack.is_empty();
+        let empty_query = self.query.trim().is_empty()
+            && self.scope_stack.is_empty()
+            && !self.file_sort.is_explicit();
         let (mut w, mut h) = PanelGeometry::compute_size_with_metrics(
             &self.results,
             &self.overlay,
@@ -2162,14 +2203,7 @@ impl HostCore {
         }
     }
 
-    fn resolve_panel_mode_and_clipboard_items(
-        &self,
-    ) -> (
-        &'static str,
-        Vec<crate::protocol::ClipboardItemView>,
-        Option<String>,
-        Option<String>,
-    ) {
+    fn resolve_panel_mode_and_clipboard_items(&self) -> ResolvedPanelClipboardState {
         let clipboard_tail = self.clipboard_query_tail();
         let panel_mode = if self.active_dialog.is_some() {
             "quick_switch"
@@ -2178,9 +2212,13 @@ impl HostCore {
         } else {
             "search"
         };
-        let (mut clipboard_items, clipboard_filter, clipboard_explicit_filter) = if panel_mode
-            == "clipboard"
-        {
+        let (
+            mut clipboard_items,
+            clipboard_filter,
+            clipboard_explicit_filter,
+            clipboard_sort,
+            clipboard_explicit_sort,
+        ) = if panel_mode == "clipboard" {
             let (effective, views) = self.compute_clipboard_views(clipboard_tail.unwrap_or(""));
             (
                 views,
@@ -2188,9 +2226,17 @@ impl HostCore {
                 effective
                     .explicit_filter
                     .map(|f| crate::clipboard::clipboard_kind_filter_as_str(f).to_string()),
+                effective.sort,
+                effective.explicit_sort,
             )
         } else {
-            (Vec::new(), None, None)
+            (
+                Vec::new(),
+                None,
+                None,
+                lumen_domain::SearchSort::Relevance,
+                None,
+            )
         };
         if !clipboard_items.is_empty() {
             let len = clipboard_items.len();
@@ -2235,12 +2281,14 @@ impl HostCore {
                 item.source_app_icon = icon;
             }
         }
-        (
+        ResolvedPanelClipboardState {
             panel_mode,
             clipboard_items,
             clipboard_filter,
             clipboard_explicit_filter,
-        )
+            clipboard_sort,
+            clipboard_explicit_sort,
+        }
     }
 
     fn clone_results_with_virtual_icons(&self) -> Vec<ResultRow> {
@@ -2264,9 +2312,25 @@ impl HostCore {
     /// Lightweight hot-path message emitted on keystroke searches and Lane 2 results arrival,
     /// avoiding cloning `captured_context` (up to 16 KiB) and `pinned_snippets` twice per keystroke.
     pub fn results_update_message(&self) -> HostToUi {
-        let preserve_scroll = self.pending_preserve_scroll.replace(false);
-        let (panel_mode, clipboard_items, clipboard_filter, clipboard_explicit_filter) =
-            self.resolve_panel_mode_and_clipboard_items();
+        self.results_update_message_with_sync(false)
+    }
+
+    pub(super) fn results_update_message_with_sync(&self, force_query_sync: bool) -> HostToUi {
+        let preserve_scroll = if force_query_sync {
+            self.pending_preserve_scroll.set(false);
+            false
+        } else {
+            self.pending_preserve_scroll.replace(false)
+        };
+        let ResolvedPanelClipboardState {
+            panel_mode,
+            clipboard_items,
+            clipboard_filter,
+            clipboard_explicit_filter,
+            clipboard_sort,
+            clipboard_explicit_sort,
+        } = self.resolve_panel_mode_and_clipboard_items();
+        let file_sort = self.effective_file_sort();
         let (clipboard_recent_apps, clipboard_indexing_status) = if panel_mode == "clipboard" {
             (
                 self.clipboard.recent_source_apps(8),
@@ -2288,9 +2352,12 @@ impl HostCore {
             clipboard_explicit_filter,
             clipboard_recent_apps,
             clipboard_indexing_status,
+            file_sort,
+            clipboard_sort,
+            clipboard_explicit_sort,
             query_gen: self.client_query_gen,
             results_gen: self.results_gen,
-            force_query_sync: false,
+            force_query_sync,
             search_diagnostic: self.search_diagnostic.clone(),
             has_more_images: self.has_more_images,
             preserve_scroll,
@@ -2302,6 +2369,10 @@ impl HostCore {
         HostEffect::SendToUi(self.results_update_message())
     }
 
+    pub(super) fn results_update_effect_with_sync(&self, force_query_sync: bool) -> HostEffect {
+        HostEffect::SendToUi(self.results_update_message_with_sync(force_query_sync))
+    }
+
     pub fn state_update_message(&self) -> HostToUi {
         let force_query_sync = self.pending_force_query_sync.swap(false, Ordering::AcqRel);
         let preserve_scroll = if force_query_sync {
@@ -2311,8 +2382,15 @@ impl HostCore {
             self.pending_preserve_scroll.replace(false)
         };
         let wake_id = self.pending_wake_id.take();
-        let (panel_mode, clipboard_items, clipboard_filter, clipboard_explicit_filter) =
-            self.resolve_panel_mode_and_clipboard_items();
+        let ResolvedPanelClipboardState {
+            panel_mode,
+            clipboard_items,
+            clipboard_filter,
+            clipboard_explicit_filter,
+            clipboard_sort,
+            clipboard_explicit_sort,
+        } = self.resolve_panel_mode_and_clipboard_items();
+        let file_sort = self.effective_file_sort();
         let (clipboard_recent_apps, clipboard_indexing_status) = if panel_mode == "clipboard" {
             (
                 self.clipboard.recent_source_apps(8),
@@ -2345,6 +2423,9 @@ impl HostCore {
             clipboard_explicit_filter,
             clipboard_recent_apps,
             clipboard_indexing_status,
+            file_sort,
+            clipboard_sort,
+            clipboard_explicit_sort,
             clipboard_migration_pending: self.settings.clipboard_migration_pending,
             skip_clip_delete_confirmation: self.settings.skip_clip_delete_confirmation,
             backdrop_active: self.backdrop_active,
@@ -2718,6 +2799,8 @@ mod tests {
             pdf_page: None,
             has_preview: false,
             highlight_ranges: Vec::new(),
+            mtime: None,
+            size_bytes: None,
         });
         assert_eq!(
             core.current_logical_size(),

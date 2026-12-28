@@ -991,6 +991,8 @@ fn windows_uat_regressions_cover_hotkey_quick_switch_shell_filter_and_context_l1
         pdf_page: None,
         has_preview: true,
         highlight_ranges: Vec::new(),
+        mtime: None,
+        size_bytes: None,
     }];
     core.selected_index = 0;
     let menu_zh = core.handle_ui_message(UiToHost::ToggleContextMenu);
@@ -1074,6 +1076,8 @@ fn wave_a_regressions_zero_hydration_selection_ai_updates_and_layout() {
             pdf_page: None,
             has_preview: true,
             highlight_ranges: Vec::new(),
+            mtime: None,
+            size_bytes: None,
         },
         ResultRow {
             id: "f2".to_string(),
@@ -1095,6 +1099,8 @@ fn wave_a_regressions_zero_hydration_selection_ai_updates_and_layout() {
             pdf_page: None,
             has_preview: false,
             highlight_ranges: Vec::new(),
+            mtime: None,
+            size_bytes: None,
         },
     ];
     core.selected_index = 0;
@@ -1315,6 +1321,8 @@ fn wave_b_async_preview_dispatch_pdf_page_and_floating_placeholder_guard() {
         pdf_page: None,
         has_preview: true,
         highlight_ranges: Vec::new(),
+        mtime: None,
+        size_bytes: None,
     }];
     core.selected_index = 0;
 
@@ -1636,6 +1644,8 @@ fn rc3_regressions_preview_toggle_deferred_shell_clear_query_discovery_quick_cop
         pdf_page: None,
         has_preview: true,
         highlight_ranges: Vec::new(),
+        mtime: None,
+        size_bytes: None,
     };
 
     // 1. Ctrl+Y & Space set allow_cloud_download = true; passive MoveSelection stays false; second Space hides.
@@ -2224,6 +2234,8 @@ fn wave2a_quicklook_wiring_tray_state_and_context_actions() {
             pdf_page: None,
             has_preview: true,
             highlight_ranges: Vec::new(),
+            mtime: None,
+            size_bytes: None,
         }];
         core.selected_index = 0;
         let inline_effs = core.handle_ui_message(UiToHost::ToggleInlinePreview);
@@ -2263,6 +2275,8 @@ fn wave2a_quicklook_wiring_tray_state_and_context_actions() {
         pdf_page: None,
         has_preview: true,
         highlight_ranges: Vec::new(),
+        mtime: None,
+        size_bytes: None,
     }];
     core.selected_index = 0;
     assert!(
@@ -2596,6 +2610,8 @@ fn inline_preview_selection_move_debounces_and_syncs_state_on_non_file_row() {
             pdf_page: None,
             has_preview: true,
             highlight_ranges: Vec::new(),
+            mtime: None,
+            size_bytes: None,
         },
         ResultRow {
             id: "f2".to_string(),
@@ -2611,6 +2627,8 @@ fn inline_preview_selection_move_debounces_and_syncs_state_on_non_file_row() {
             pdf_page: None,
             has_preview: true,
             highlight_ranges: Vec::new(),
+            mtime: None,
+            size_bytes: None,
         },
         ResultRow {
             id: "app1".to_string(),
@@ -2626,6 +2644,8 @@ fn inline_preview_selection_move_debounces_and_syncs_state_on_non_file_row() {
             pdf_page: None,
             has_preview: false,
             highlight_ranges: Vec::new(),
+            mtime: None,
+            size_bytes: None,
         },
     ];
     core.selected_index = 0;
@@ -2976,6 +2996,8 @@ fn issue_31_run_as_admin_context_menu_dispatch_and_placeholder_guard() {
         pdf_page: None,
         has_preview: false,
         highlight_ranges: Vec::new(),
+        mtime: None,
+        size_bytes: None,
     }];
     core.selected_index = 0;
 
@@ -3026,6 +3048,8 @@ fn issue_31_run_as_admin_context_menu_dispatch_and_placeholder_guard() {
         pdf_page: None,
         has_preview: false,
         highlight_ranges: Vec::new(),
+        mtime: None,
+        size_bytes: None,
     }];
     core.selected_index = 0;
     let blocked = core.handle_ui_message(UiToHost::RunContextAction {
@@ -3074,6 +3098,8 @@ fn pr42_open_in_ai_lazy_submenu_back_and_copy_path_dispatch() {
         pdf_page: None,
         has_preview: true,
         highlight_ranges: Vec::new(),
+        mtime: None,
+        size_bytes: None,
     }];
     core.selected_index = 0;
 
@@ -3292,6 +3318,8 @@ fn start_file_drag_blocks_cloud_placeholder_and_allows_resident_file() {
             pdf_page: None,
             has_preview: true,
             highlight_ranges: Vec::new(),
+            mtime: None,
+            size_bytes: None,
         },
         ResultRow {
             id: "cloud-1".to_string(),
@@ -3307,6 +3335,8 @@ fn start_file_drag_blocks_cloud_placeholder_and_allows_resident_file() {
             pdf_page: None,
             has_preview: false,
             highlight_ranges: Vec::new(),
+            mtime: None,
+            size_bytes: None,
         },
     ];
 
@@ -3607,6 +3637,8 @@ fn state_update_rewrites_png_data_uris_to_virtual_icon_urls() {
         pdf_page: None,
         has_preview: false,
         highlight_ranges: Vec::new(),
+        mtime: None,
+        size_bytes: None,
     });
 
     let HostToUi::StateUpdate { results, .. } = core.state_update_message() else {
@@ -4345,6 +4377,8 @@ fn app_context_action_and_activate_share_hashed_frecency_key_without_plaintext_l
         pdf_page: None,
         has_preview: false,
         highlight_ranges: Vec::new(),
+        mtime: None,
+        size_bytes: None,
     };
     core.results = vec![app_row.clone()];
     core.selected_index = 0;
@@ -4499,6 +4533,8 @@ fn activate_relocates_by_expected_id_and_noops_when_missing_or_stale_results_gen
         pdf_page: None,
         has_preview: true,
         highlight_ranges: Vec::new(),
+        mtime: None,
+        size_bytes: None,
     };
     let row_a = make_row("file:a", &file_a);
     let row_b = make_row("file:b", &file_b);
@@ -4594,6 +4630,8 @@ fn context_menu_and_file_drag_enforce_expected_id_and_results_gen() {
         pdf_page: None,
         has_preview: true,
         highlight_ranges: Vec::new(),
+        mtime: None,
+        size_bytes: None,
     };
     let row1 = make_row("file:first", &file1);
     let row2 = make_row("file:second", &file2);
@@ -4861,6 +4899,8 @@ fn instant_show_defers_cold_recent_files_and_gates_async_hydration() {
         document_stamp: None,
         pdf_page: None,
         score: None,
+        mtime: None,
+        size_bytes: None,
     };
 
     // Matching generation with empty query hydrates recent rows and clears the pending flag.
@@ -5058,6 +5098,8 @@ fn custom_panel_keybindings_rebind_swap_global_conflict_and_dynamic_menus() {
         pdf_page: None,
         has_preview: true,
         highlight_ranges: Vec::new(),
+        mtime: None,
+        size_bytes: None,
     }];
     let menu = core.handle_ui_message(UiToHost::OpenContextMenuAt {
         index: 0,
@@ -5199,6 +5241,8 @@ fn user_flow_copy_text_lane2_rerank_pinning_and_settings_snapshot_completeness()
         pdf_page: None,
         has_preview: true,
         highlight_ranges: Vec::new(),
+        mtime: None,
+        size_bytes: None,
     };
     let _ = core.handle_ui_message(UiToHost::QueryChanged {
         query: "plan".to_string(),
@@ -7118,6 +7162,8 @@ fn right_click_fill_active_dialog_open_save_and_dismissed_fallback() {
         pdf_page: None,
         has_preview: true,
         highlight_ranges: Vec::new(),
+        mtime: None,
+        size_bytes: None,
     };
 
     // 1. Open dialog + file: fill_active_dialog is index 0 with Enter, Enter removed from open,
@@ -7481,6 +7527,8 @@ fn progressive_image_search_pagination_advances_tiers_preserves_scroll_and_reset
                 pdf_page: None,
                 has_preview: true,
                 highlight_ranges: Vec::new(),
+                mtime: None,
+                size_bytes: None,
             })
             .collect()
     };
@@ -7893,6 +7941,8 @@ fn start_file_drag_supports_multi_file_ai_images_and_clipboard_files_and_pngs() 
             pdf_page: None,
             has_preview: true,
             highlight_ranges: Vec::new(),
+            mtime: None,
+            size_bytes: None,
         },
         ResultRow {
             id: "img:1".to_string(),
@@ -7908,6 +7958,8 @@ fn start_file_drag_supports_multi_file_ai_images_and_clipboard_files_and_pngs() 
             pdf_page: None,
             has_preview: true,
             highlight_ranges: Vec::new(),
+            mtime: None,
+            size_bytes: None,
         },
         ResultRow {
             id: "cloud:1".to_string(),
@@ -7923,6 +7975,8 @@ fn start_file_drag_supports_multi_file_ai_images_and_clipboard_files_and_pngs() 
             pdf_page: None,
             has_preview: false,
             highlight_ranges: Vec::new(),
+            mtime: None,
+            size_bytes: None,
         },
     ];
 
@@ -9146,4 +9200,283 @@ fn v0170_rc2_single_cjk_img_eligibility_structured_filters_and_backfill_lifecycl
         h_cb_no_hints + 32,
         "active clipboard filter hints must add +32px to non-empty clipboard HWND height"
     );
+}
+
+#[test]
+fn v0170_rc3_file_and_clipboard_sort_single_source_of_truth_and_ephemeral_reset() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let docs = temp.0.join("Docs");
+    fs::create_dir_all(&docs).unwrap();
+    let big_file = docs.join("report-big.txt");
+    let small_file = docs.join("report-small.txt");
+    fs::write(&big_file, "a".repeat(4096)).unwrap();
+    fs::write(&small_file, "a".repeat(64)).unwrap();
+
+    let db = temp.0.join("test.sqlite");
+    let scope = lumen::Scope {
+        roots: vec![docs.clone()],
+        documents: true,
+        ..lumen::Scope::default()
+    };
+    lumen::scan(&db, &scope).unwrap();
+
+    let mut core = make_host_core(&temp.0);
+
+    // 1. Typing inline `report sort:size` exposes effective `file_sort: SizeDesc` in ResultsUpdate.
+    let effs = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "report sort:size".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+        query_gen: 1,
+    });
+    let (res_query, res_sort, res_sync) = effs
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::SendToUi(HostToUi::ResultsUpdate {
+                query,
+                file_sort,
+                force_query_sync,
+                ..
+            }) => Some((query.clone(), *file_sort, *force_query_sync)),
+            _ => None,
+        })
+        .expect("ResultsUpdate emitted");
+    assert_eq!(res_query, "report sort:size");
+    assert_eq!(res_sort, lumen_domain::SearchSort::SizeDesc);
+    assert!(!res_sync);
+    assert_eq!(core.file_sort, lumen_domain::SearchSort::Relevance);
+
+    // 2. Invoking SetFileSort strips conflicting inline `sort:size` with force_query_sync: true
+    //    and re-runs search immediately (smallest first for SizeAsc).
+    let set_effs = core.handle_ui_message(UiToHost::SetFileSort {
+        sort: lumen_domain::SearchSort::SizeAsc,
+    });
+    let (after_query, after_sort, after_sync, after_titles) = set_effs
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::SendToUi(HostToUi::ResultsUpdate {
+                query,
+                file_sort,
+                force_query_sync,
+                results,
+                ..
+            }) => Some((
+                query.clone(),
+                *file_sort,
+                *force_query_sync,
+                results.iter().map(|r| r.title.clone()).collect::<Vec<_>>(),
+            )),
+            _ => None,
+        })
+        .expect("SetFileSort must emit ResultsUpdate");
+    assert_eq!(after_query, "report");
+    assert_eq!(after_sort, lumen_domain::SearchSort::SizeAsc);
+    assert!(
+        after_sync,
+        "stripping inline sort token must force query sync"
+    );
+    let small_pos = after_titles
+        .iter()
+        .position(|t| t == "report-small.txt")
+        .unwrap();
+    let big_pos = after_titles
+        .iter()
+        .position(|t| t == "report-big.txt")
+        .unwrap();
+    assert!(small_pos < big_pos);
+
+    // 3. Clearing the query resets ephemeral file_sort back to Relevance.
+    let clear_effs = core.handle_ui_message(UiToHost::QueryChanged {
+        query: String::new(),
+        scope_stack: Vec::new(),
+        mode: None,
+        query_gen: 2,
+    });
+    assert_eq!(core.file_sort, lumen_domain::SearchSort::Relevance);
+    assert!(clear_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::ResultsUpdate {
+            file_sort: lumen_domain::SearchSort::Relevance,
+            ..
+        })
+    )));
+
+    // 4. ClosePanel / dismiss_transient_state resets file_sort to Relevance.
+    let _ = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "report".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+        query_gen: 3,
+    });
+    let _ = core.handle_ui_message(UiToHost::SetFileSort {
+        sort: lumen_domain::SearchSort::TimeDesc,
+    });
+    assert_eq!(core.file_sort, lumen_domain::SearchSort::TimeDesc);
+    let _ = core.handle_ui_message(UiToHost::ClosePanel);
+    assert_eq!(core.file_sort, lumen_domain::SearchSort::Relevance);
+
+    // 5. Clipboard sorting: inline `cb sort:time-asc`, `cb sort:size`, UI `SetClipboardSort`,
+    //    enriched fusion via `fuse_clipboard_hits_sorted`, and auto-reset on exit/hide.
+    core.settings_mut().clipboard_enabled = true;
+    core.clipboard.items.clear();
+    let mk_clip = |id: &str, text: &str, ts_ms: u64| crate::clipboard::ClipboardHistoryItem {
+        id: id.to_string(),
+        kind: "text".to_string(),
+        text: Some(text.to_string()),
+        file_path: None,
+        image_data_uri: None,
+        paths: Vec::new(),
+        sha256: None,
+        source_app: Some("Notes".to_string()),
+        source_app_path: None,
+        pinned: false,
+        alias: None,
+        captured_at_ms: ts_ms,
+        last_pasted_ms: None,
+        expires_at_ms: None,
+        ocr_text: None,
+        byte_size: Some(text.len() as u64),
+    };
+    // Stored newest-first: c3 (3000ms, small) -> c2 (2000ms, huge) -> c1 (1000ms, medium).
+    core.clipboard.items.push(mk_clip("c3", "budget ok", 3_000));
+    core.clipboard
+        .items
+        .push(mk_clip("c2", &format!("budget {}", "z".repeat(400)), 2_000));
+    core.clipboard
+        .items
+        .push(mk_clip("c1", "budget medium note here", 1_000));
+
+    // Inline `cb sort:time-asc` orders oldest-first (c1 -> c2 -> c3).
+    let cb_asc = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "cb budget sort:time-asc".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+        query_gen: 4,
+    });
+    let (cb_ids, cb_sort, cb_exp_sort) = cb_asc
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::SendToUi(HostToUi::ResultsUpdate {
+                clipboard_items,
+                clipboard_sort,
+                clipboard_explicit_sort,
+                ..
+            }) => Some((
+                clipboard_items
+                    .iter()
+                    .map(|it| it.id.clone())
+                    .collect::<Vec<_>>(),
+                *clipboard_sort,
+                *clipboard_explicit_sort,
+            )),
+            _ => None,
+        })
+        .expect("clipboard ResultsUpdate");
+    assert_eq!(cb_ids, vec!["c1", "c2", "c3"]);
+    assert_eq!(cb_sort, lumen_domain::SearchSort::TimeAsc);
+    assert_eq!(cb_exp_sort, Some(lumen_domain::SearchSort::TimeAsc));
+
+    // Inline `cb sort:size` orders largest-first (c2 -> c1 -> c3) even though UI has no size button.
+    let cb_size = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "cb budget sort:size".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+        query_gen: 5,
+    });
+    let size_ids = cb_size
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::SendToUi(HostToUi::ResultsUpdate {
+                clipboard_items,
+                clipboard_sort,
+                ..
+            }) => {
+                assert_eq!(*clipboard_sort, lumen_domain::SearchSort::SizeDesc);
+                Some(
+                    clipboard_items
+                        .iter()
+                        .map(|it| it.id.clone())
+                        .collect::<Vec<_>>(),
+                )
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(size_ids, vec!["c2", "c1", "c3"]);
+
+    // UI `SetClipboardSort { TimeDesc }` strips inline `sort:size`, preserves `cb budget`,
+    // emits force_query_sync: true, and orders newest-first (c3 -> c2 -> c1).
+    let ui_cb_sort = core.handle_ui_message(UiToHost::SetClipboardSort {
+        sort: lumen_domain::SearchSort::TimeDesc,
+    });
+    let (stripped_q, ui_ids, ui_sort, ui_exp, ui_sync) = ui_cb_sort
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::SendToUi(HostToUi::ResultsUpdate {
+                query,
+                clipboard_items,
+                clipboard_sort,
+                clipboard_explicit_sort,
+                force_query_sync,
+                ..
+            }) => Some((
+                query.clone(),
+                clipboard_items
+                    .iter()
+                    .map(|it| it.id.clone())
+                    .collect::<Vec<_>>(),
+                *clipboard_sort,
+                *clipboard_explicit_sort,
+                *force_query_sync,
+            )),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(stripped_q, "cb budget");
+    assert_eq!(ui_ids, vec!["c3", "c2", "c1"]);
+    assert_eq!(ui_sort, lumen_domain::SearchSort::TimeDesc);
+    assert_eq!(ui_exp, None);
+    assert!(ui_sync);
+
+    // Enriched semantic hit (c4, ts=2500ms) fuses monotonically into TimeAsc order (c1 -> c2 -> c4 -> c3).
+    core.clipboard
+        .items
+        .push(mk_clip("c4", "quarterly fiscal ledger", 2_500));
+    let _ = core.handle_ui_message(UiToHost::SetClipboardSort {
+        sort: lumen_domain::SearchSort::TimeAsc,
+    });
+    let enriched_gen = core.clipboard_enriched_query_gen;
+    let fused_effs = core.handle_clipboard_enriched_search_completed(
+        enriched_gen,
+        vec![lumen_domain::clipboard_search::ClipboardSearchHit {
+            id: "c4".to_string(),
+            match_kind: lumen_domain::clipboard_search::ClipboardMatchKind::SemanticText,
+            score: 0.92,
+            excerpt: None,
+        }],
+    );
+    let fused_ids = fused_effs
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::SendToUi(HostToUi::ResultsUpdate {
+                clipboard_items, ..
+            }) => Some(
+                clipboard_items
+                    .iter()
+                    .map(|it| it.id.clone())
+                    .collect::<Vec<_>>(),
+            ),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(fused_ids, vec!["c1", "c2", "c4", "c3"]);
+
+    // Exiting clipboard mode via QueryChanged resets clipboard_sort back to Relevance.
+    let _ = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "report".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+        query_gen: 6,
+    });
+    assert_eq!(core.clipboard_sort, lumen_domain::SearchSort::Relevance);
 }

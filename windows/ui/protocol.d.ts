@@ -7,6 +7,7 @@
 
 export type DefaultFileAction = "open" | "reveal";
 export type UpdateChannel = "stable" | "prerelease";
+export type SearchSort = "relevance" | "time_desc" | "time_asc" | "size_desc" | "size_asc";
 
 export interface ScopeBreadcrumb {
   path: string;
@@ -46,6 +47,8 @@ export interface ResultRow {
   snippet: string | null;
   has_preview: boolean;
   highlight_ranges: Array<[number, number]>;
+  mtime?: number | null;
+  size_bytes?: number | null;
 }
 
 export type OverlayState =
@@ -262,6 +265,9 @@ export type UiToHost =
   | { type: "clean_clips"; before_ms: number; kind: string }
   | { type: "paste_clips"; ids: string[]; results_gen: number; reopen?: boolean }
   | { type: "clipboard_delete_many"; ids: string[] }
+  | { type: "set_clipboard_filter"; filter: string }
+  | { type: "set_file_sort"; sort: SearchSort }
+  | { type: "set_clipboard_sort"; sort: SearchSort }
   | { type: "set_selection_enabled"; enabled: boolean }
   | { type: "set_bookmarks_enabled"; enabled: boolean }
   | { type: "set_browser_tabs_blend_enabled"; enabled: boolean }
@@ -417,6 +423,9 @@ export type HostToUi =
       pinned_snippets?: SnippetItemView[];
       theme_mode?: string;
       clipboard_items?: ClipboardItemView[];
+      file_sort?: SearchSort;
+      clipboard_sort?: SearchSort;
+      clipboard_explicit_sort?: SearchSort | null;
       clipboard_migration_pending?: boolean;
       skip_clip_delete_confirmation?: boolean;
       backdrop_active?: boolean;
@@ -439,6 +448,9 @@ export type HostToUi =
       panel_mode: string;
       show_onboarding?: boolean;
       clipboard_items?: ClipboardItemView[];
+      file_sort?: SearchSort;
+      clipboard_sort?: SearchSort;
+      clipboard_explicit_sort?: SearchSort | null;
       query_gen?: number;
       results_gen?: number;
       force_query_sync?: boolean;

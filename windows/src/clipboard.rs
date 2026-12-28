@@ -5,11 +5,12 @@ use crate::protocol::ClipboardItemView;
 use crate::security::write_private_atomic;
 use anyhow::{Context, Result};
 use lumen::clipboard_index::LiveClipRef;
+use lumen_domain::SearchSort;
 use lumen_domain::clipboard_policy::is_sensitive_expiring_text;
 use lumen_domain::clipboard_search::{
     ClipboardItemKind, ClipboardKindFilter, ClipboardLexicalCandidate, ClipboardMatchKind,
-    ClipboardSearchHit, EffectiveClipboardQuery, fold_search_text, parse_clipboard_query_at,
-    search_clipboard_lexical,
+    ClipboardSearchHit, EffectiveClipboardQuery, fold_search_text,
+    parse_clipboard_query_at_with_sort, search_clipboard_lexical,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -1405,17 +1406,19 @@ impl ClipboardHistoryStore {
         out
     }
 
-    /// Searches stored history items with explicit type filtering, structured query parsing, and
-    /// explicit wall-clock timestamp + local timezone offset.
-    pub fn search_lexical_hits_at(
+    /// Searches stored history items with explicit type filtering, UI sort order, structured
+    /// query parsing, and explicit wall-clock timestamp + local timezone offset.
+    pub fn search_lexical_hits_at_with_sort(
         &self,
         query: &str,
         filter: ClipboardKindFilter,
+        ui_sort: SearchSort,
         limit: usize,
         now_ms: Option<u64>,
         tz_offset_secs: i32,
     ) -> (EffectiveClipboardQuery, Vec<ClipboardSearchHit>) {
-        let effective = parse_clipboard_query_at(query, filter, now_ms, tz_offset_secs);
+        let effective =
+            parse_clipboard_query_at_with_sort(query, filter, ui_sort, now_ms, tz_offset_secs);
         if limit == 0 || self.items.is_empty() {
             return (effective, Vec::new());
         }
@@ -1428,6 +1431,46 @@ impl ClipboardHistoryStore {
         (effective, hits)
     }
 
+    /// Searches stored history items with explicit type filtering, structured query parsing, and
+    /// explicit wall-clock timestamp + local timezone offset.
+    pub fn search_lexical_hits_at(
+        &self,
+        query: &str,
+        filter: ClipboardKindFilter,
+        limit: usize,
+        now_ms: Option<u64>,
+        tz_offset_secs: i32,
+    ) -> (EffectiveClipboardQuery, Vec<ClipboardSearchHit>) {
+        self.search_lexical_hits_at_with_sort(
+            query,
+            filter,
+            SearchSort::Relevance,
+            limit,
+            now_ms,
+            tz_offset_secs,
+        )
+    }
+
+    /// Searches stored history items with explicit type filtering, UI sort order, and structured
+    /// query parsing via [`lumen_domain::clipboard_search`], returning raw lexical hits for
+    /// downstream fusion.
+    pub fn search_lexical_hits_with_sort(
+        &self,
+        query: &str,
+        filter: ClipboardKindFilter,
+        ui_sort: SearchSort,
+        limit: usize,
+    ) -> (EffectiveClipboardQuery, Vec<ClipboardSearchHit>) {
+        self.search_lexical_hits_at_with_sort(
+            query,
+            filter,
+            ui_sort,
+            limit,
+            Some(current_unix_ms()),
+            local_tz_offset_secs(),
+        )
+    }
+
     /// Searches stored history items with explicit type filtering and structured query parsing
     /// via [`lumen_domain::clipboard_search`], returning raw lexical hits for downstream fusion.
     pub fn search_lexical_hits(
@@ -1436,13 +1479,21 @@ impl ClipboardHistoryStore {
         filter: ClipboardKindFilter,
         limit: usize,
     ) -> (EffectiveClipboardQuery, Vec<ClipboardSearchHit>) {
-        self.search_lexical_hits_at(
-            query,
-            filter,
-            limit,
-            Some(current_unix_ms()),
-            local_tz_offset_secs(),
-        )
+        self.search_lexical_hits_with_sort(query, filter, SearchSort::Relevance, limit)
+    }
+
+    /// Builds a per-item `(captured_at_ms, byte_size)` lookup table for explicit-sort fusion via
+    /// [`lumen_domain::clipboard_search::fuse_clipboard_hits_sorted`].
+    pub fn sort_metadata_map(&self) -> HashMap<String, (u64, Option<u64>)> {
+        self.items
+            .iter()
+            .map(|item| {
+                (
+                    item.id.clone(),
+                    (item.captured_at_ms, item.effective_byte_size()),
+                )
+            })
+            .collect()
     }
 
     /// Hydrates ranked [`ClipboardSearchHit`]s into UI-facing [`ClipboardItemView`]s,

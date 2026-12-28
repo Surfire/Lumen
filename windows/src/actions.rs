@@ -1697,6 +1697,8 @@ mod tests {
             pdf_page: None,
             has_preview: false,
             highlight_ranges: Vec::new(),
+            mtime: None,
+            size_bytes: None,
         }
     }
 

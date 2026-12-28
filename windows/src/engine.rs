@@ -2919,16 +2919,13 @@ impl EngineHandle {
                 let needs_open = guard
                     .as_ref()
                     .is_none_or(|(cached_cfg, _)| *cached_cfg != cfg);
-                if needs_open && self.db_path.exists() {
-                    let image_model = if allow_image_semantic {
-                        lumen::GemmaModel::installed(Some(&crate::paths::gemma_home())).ok()
-                    } else {
-                        None
-                    };
-                    if let Ok(opened) = SemanticSearchSession::open_local_openai(
-                        &self.db_path,
+                if needs_open {
+                    let db = self.db_path.exists().then_some(self.db_path.as_path());
+                    let gemma_home = crate::paths::gemma_home();
+                    if let Ok(opened) = SemanticSearchSession::open_local_openai_for_clipboard(
+                        db,
                         &cfg,
-                        image_model.as_ref(),
+                        Some(gemma_home.as_path()),
                     ) {
                         *guard = Some((cfg, Arc::new(opened)));
                     }
@@ -2942,7 +2939,7 @@ impl EngineHandle {
             }
         }
 
-        if self.gemma_stop_requested.load(Ordering::Acquire) || !self.db_path.exists() {
+        if self.gemma_stop_requested.load(Ordering::Acquire) {
             return None;
         }
         let session = {
@@ -2953,7 +2950,10 @@ impl EngineHandle {
                 if !st.has_model || !st.has_runtime {
                     return None;
                 }
-                let opened = GemmaSearchSession::open(&self.db_path, &model).ok()?;
+                let db = self.db_path.exists().then_some(self.db_path.as_path());
+                let opened = db
+                    .and_then(|path| GemmaSearchSession::open(path, &model).ok())
+                    .or_else(|| GemmaSearchSession::open_for_clipboard(db, &model).ok())?;
                 *guard = Some(Arc::new(opened));
             }
             guard.as_ref().map(Arc::clone)
@@ -3054,6 +3054,40 @@ impl EngineHandle {
         lumen::clipboard_index::index_clipboard_images(
             vectors_db, items, &model, &projector, max_batch,
         )
+    }
+
+    /// Read-only coverage check against `clipboard-vectors.sqlite` (`<1ms`, never creates an
+    /// absent DB file, zero model spawn).
+    pub fn clipboard_vector_status(
+        &self,
+        vectors_db: &Path,
+        text_candidates: &[lumen::clipboard_index::ClipboardVectorCandidate],
+        image_candidates: &[lumen::clipboard_index::ClipboardVectorCandidate],
+        check_images: bool,
+    ) -> Result<lumen::clipboard_index::ClipboardVectorStatus> {
+        let embed_cfg = self.current_embedding_config();
+        let trimmed_model = embed_cfg.local_openai_model.trim();
+        let matcher = if crate::settings::normalize_embedding_backend(&embed_cfg.backend)
+            == "local_openai"
+            && !trimmed_model.is_empty()
+        {
+            lumen::clipboard_index::TextModelMatcher::LocalOpenAiModel(trimmed_model)
+        } else {
+            lumen::clipboard_index::TextModelMatcher::Exact(lumen::GEMMA_MODEL_ID)
+        };
+        lumen::clipboard_index::clipboard_vector_status(
+            vectors_db,
+            text_candidates,
+            image_candidates,
+            Some(matcher),
+            check_images,
+        )
+    }
+
+    /// Returns `true` when Gemma/embedding background work has been asked to stop.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn is_gemma_stop_requested(&self) -> bool {
+        self.gemma_stop_requested.load(Ordering::Acquire)
     }
 
     /// Atomically deletes cached clipboard vectors for `ids`.

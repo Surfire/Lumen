@@ -2071,6 +2071,7 @@ impl HostCore {
                 vec![toast_error(message)]
             };
         }
+        self.note_clipboard_vectors_mutated();
         self.prune_clipboard_vectors_to_live();
         self.refresh_results();
         let mut effects = vec![self.state_update_effect(), self.settings_snapshot_effect()];
@@ -2276,6 +2277,7 @@ impl HostCore {
                 self.finish_clipboard_removal(None)
             }
             "clear_all" => {
+                self.cancel_clipboard_backfill();
                 self.clipboard.clear_all();
                 self.clear_all_clipboard_vectors();
                 self.mark_clipboard_consumed_or_stripped();
@@ -2301,6 +2303,7 @@ impl HostCore {
             }
             "clear" | "clear_unpinned" => {
                 self.clipboard.clear_unpinned();
+                self.note_clipboard_vectors_mutated();
                 self.prune_clipboard_vectors_to_live();
                 if let Err(err) = self.save_clipboard_and_flush() {
                     return vec![toast_error(if self.is_zh() {
@@ -2348,6 +2351,7 @@ impl HostCore {
                     toast_info(self.t("已保存剪贴板修改", "Saved clipboard edit")),
                 ];
                 if updated.is_sensitive_for_indexing() {
+                    self.note_clipboard_vectors_mutated();
                     self.delete_clipboard_vectors_for_ids(std::slice::from_ref(&updated.id));
                 } else {
                     let (_, allow_text_semantic, _, _) = self.clipboard_capabilities();
@@ -2405,6 +2409,7 @@ impl HostCore {
                 format!("Failed to save clipboard: {err}")
             })];
         }
+        self.note_clipboard_vectors_mutated();
         self.prune_clipboard_vectors_to_live();
         self.refresh_results();
         if let Some(pos) = self.results.iter().position(|r| r.id == merged.id) {
@@ -2450,6 +2455,7 @@ impl HostCore {
         if removed == 0 {
             return Vec::new();
         }
+        self.note_clipboard_vectors_mutated();
         self.delete_clipboard_vectors_for_ids(ids);
         if let Err(err) = self.save_clipboard_and_flush() {
             return vec![toast_error(if self.is_zh() {
@@ -3252,6 +3258,9 @@ impl HostCore {
                     self.gemma_indexing = true;
                     effects.push(HostEffect::TriggerGemmaIndex);
                 }
+                if let Some(backfill) = self.build_schedule_clipboard_backfill_effect() {
+                    effects.push(backfill);
+                }
             }
             Err(_) if cancelled => {
                 self.gemma_status_msg =
@@ -3450,6 +3459,9 @@ impl HostCore {
                 self.gemma_status_msg = Some(msg.clone());
                 effects.push(self.settings_snapshot_effect());
                 effects.push(toast_info(msg));
+                if let Some(backfill) = self.build_schedule_clipboard_backfill_effect() {
+                    effects.push(backfill);
+                }
             }
             Err(err) => {
                 self.record_diagnostic(
@@ -3608,20 +3620,29 @@ impl HostCore {
     }
 
     /// Builds a debounced asynchronous enriched clipboard search effect when the active clipboard
-    /// query has at least 2 characters and at least one enrichment capability is auto-enabled.
+    /// query is eligible under [`lumen_domain::clipboard_search::query_eligible_for_enriched_search`]
+    /// (including single-CJK queries such as `"img 人"` or `"人"`).
     pub(super) fn build_schedule_clipboard_enriched_search_effect(&self) -> Option<HostEffect> {
         if !self.settings.clipboard_enabled || !self.is_clipboard_panel_mode() {
             return None;
         }
         let tail = self.clipboard_query_tail()?;
-        let effective =
-            lumen_domain::clipboard_search::parse_clipboard_query(tail, self.clipboard_filter);
-        if effective.text.chars().count() < 2 {
-            return None;
-        }
+        let now_ms = current_unix_ms();
+        let tz_offset_secs = crate::clipboard::local_tz_offset_secs();
+        let effective = lumen_domain::clipboard_search::parse_clipboard_query_at(
+            tail,
+            self.clipboard_filter,
+            Some(now_ms),
+            tz_offset_secs,
+        );
         let (allow_file_body, allow_text_semantic, allow_image_semantic, _) =
             self.clipboard_capabilities();
-        if !allow_file_body && !allow_text_semantic && !allow_image_semantic {
+        if !lumen_domain::clipboard_search::query_eligible_for_enriched_search(
+            &effective,
+            allow_file_body,
+            allow_text_semantic,
+            allow_image_semantic,
+        ) {
             return None;
         }
         let live_clips = self
@@ -3641,8 +3662,190 @@ impl HostCore {
                 allow_text_semantic,
                 allow_image_semantic,
                 limit: self.settings.clipboard_limit.clamp(1, 200),
+                now_ms: Some(now_ms),
+                tz_offset_secs,
             },
         })
+    }
+
+    /// Inspects existing clipboard history (newest-first) against `clipboard-vectors.sqlite`
+    /// (pure read-only, `<1ms`, zero model spawn) and builds an incremental background backfill
+    /// plan for un-OCR'd images, missing text vectors, and missing image vectors.
+    pub fn build_schedule_clipboard_backfill_effect(&mut self) -> Option<HostEffect> {
+        if !self.settings.clipboard_enabled
+            || self.clipboard.items.is_empty()
+            || self.clipboard_backfill_in_flight
+        {
+            return None;
+        }
+        let (_, allow_text_semantic, allow_image_semantic, auto_background_ocr) =
+            self.clipboard_capabilities();
+        if !allow_text_semantic && !allow_image_semantic && !auto_background_ocr {
+            return None;
+        }
+
+        let mut ocr_items = Vec::new();
+        let mut text_candidates = Vec::new();
+        let mut text_inputs: std::collections::HashMap<
+            String,
+            lumen::clipboard_index::ClipboardTextInput,
+        > = std::collections::HashMap::new();
+        let mut image_candidates = Vec::new();
+        let mut image_inputs: std::collections::HashMap<
+            String,
+            lumen::clipboard_index::ClipboardImageInput,
+        > = std::collections::HashMap::new();
+
+        for item in &self.clipboard.items {
+            if item.is_sensitive_for_indexing() {
+                continue;
+            }
+            if auto_background_ocr
+                && item.kind == "image"
+                && item.ocr_text.is_none()
+                && !self.clipboard_ocr_attempted_ids.contains(&item.id)
+                && let Some(image_path) = item.resolve_ocr_image_path()
+            {
+                ocr_items.push(ClipboardBackfillOcrItem {
+                    id: item.id.clone(),
+                    image_path,
+                });
+            }
+            if allow_text_semantic
+                && matches!(item.kind.as_str(), "text" | "image")
+                && let Some((_, trimmed_text)) = item.text_embed_digest()
+                && !lumen_domain::clipboard_policy::is_sensitive_expiring_text(&trimmed_text)
+            {
+                let digest = item.vector_digest();
+                text_candidates.push(lumen::clipboard_index::ClipboardVectorCandidate {
+                    id: item.id.clone(),
+                    digest: digest.clone(),
+                });
+                text_inputs.insert(
+                    item.id.clone(),
+                    lumen::clipboard_index::ClipboardTextInput {
+                        id: item.id.clone(),
+                        digest,
+                        text: trimmed_text,
+                        sensitive: false,
+                    },
+                );
+            }
+            if allow_image_semantic
+                && item.kind == "image"
+                && let Some(path) = item.file_path.as_deref().filter(|p| !p.trim().is_empty())
+            {
+                let digest = item.vector_digest();
+                image_candidates.push(lumen::clipboard_index::ClipboardVectorCandidate {
+                    id: item.id.clone(),
+                    digest: digest.clone(),
+                });
+                image_inputs.insert(
+                    item.id.clone(),
+                    lumen::clipboard_index::ClipboardImageInput {
+                        id: item.id.clone(),
+                        digest,
+                        png_bytes: Vec::new(),
+                        image_path: Some(PathBuf::from(path)),
+                    },
+                );
+            }
+        }
+
+        let vectors_db = self.clipboard_vectors_db_path();
+        let (text_items, image_items) = if text_candidates.is_empty() && image_candidates.is_empty()
+        {
+            (Vec::new(), Vec::new())
+        } else {
+            let status = self
+                .engine
+                .clipboard_vector_status(
+                    &vectors_db,
+                    &text_candidates,
+                    &image_candidates,
+                    allow_image_semantic,
+                )
+                .ok()?;
+            let missing_texts: Vec<lumen::clipboard_index::ClipboardTextInput> = status
+                .missing_text_ids
+                .into_iter()
+                .filter_map(|id| text_inputs.remove(&id))
+                .collect();
+            let missing_images: Vec<lumen::clipboard_index::ClipboardImageInput> = status
+                .missing_image_ids
+                .into_iter()
+                .filter_map(|id| image_inputs.remove(&id))
+                .collect();
+            (missing_texts, missing_images)
+        };
+
+        for ocr in &ocr_items {
+            self.clipboard_ocr_attempted_ids.insert(ocr.id.clone());
+        }
+
+        if ocr_items.is_empty() && text_items.is_empty() && image_items.is_empty() {
+            return None;
+        }
+
+        let vector_total = text_items.len() + image_items.len();
+        let cancel = if vector_total > 0 {
+            let fresh = Arc::new(AtomicBool::new(false));
+            self.clipboard_backfill_cancel = Arc::clone(&fresh);
+            self.clipboard_backfill_in_flight = true;
+            self.clipboard_deleted_during_backfill = false;
+            self.clipboard_backfill_progress = Some(ClipboardBackfillProgress {
+                indexed: 0,
+                total: vector_total,
+                done: false,
+            });
+            fresh
+        } else {
+            Arc::clone(&self.clipboard_backfill_cancel)
+        };
+
+        Some(HostEffect::ScheduleClipboardBackfill(
+            ClipboardBackfillPlan {
+                vectors_db,
+                ocr_items,
+                text_items,
+                image_items,
+                cancel,
+            },
+        ))
+    }
+
+    /// Applies incremental progress from the background clipboard backfill worker, updating
+    /// `clipboard_indexing_status`, clearing it on completion, and re-scheduling active
+    /// enriched clipboard search whenever newly indexed clips land.
+    pub fn handle_clipboard_backfill_progress(
+        &mut self,
+        progress: ClipboardBackfillProgress,
+    ) -> Vec<HostEffect> {
+        let finished = progress.done || progress.total == 0 || progress.indexed >= progress.total;
+        if finished {
+            self.clipboard_backfill_in_flight = false;
+            self.clipboard_backfill_progress = None;
+            if self.clipboard_deleted_during_backfill {
+                self.clipboard_deleted_during_backfill = false;
+                self.prune_clipboard_vectors_to_live();
+            }
+        } else {
+            self.clipboard_backfill_in_flight = true;
+            self.clipboard_backfill_progress = Some(progress);
+        }
+
+        if !self.is_clipboard_panel_mode() {
+            return Vec::new();
+        }
+        let mut effects = vec![self.results_update_effect()];
+        if progress.indexed > 0 {
+            self.clipboard_enriched_query_gen =
+                self.clipboard_enriched_query_gen.wrapping_add(1).max(1);
+            if let Some(enriched) = self.build_schedule_clipboard_enriched_search_effect() {
+                effects.push(enriched);
+            }
+        }
+        effects
     }
 
     /// Applies asynchronous enriched clipboard search hits for `generation`, dropping stale replies
@@ -3675,6 +3878,7 @@ impl HostCore {
         result: Result<String, String>,
         silent: bool,
     ) -> Vec<HostEffect> {
+        self.clipboard_ocr_attempted_ids.insert(clip_id.to_string());
         let locale = self.locale().to_string();
         match result {
             Ok(raw_text) => {
@@ -3710,7 +3914,8 @@ impl HostCore {
                     effects.push(HostEffect::ResizePanel);
                 }
 
-                // Enqueue background text vectorization for OCR text, strictly skipping secrets/OTPs.
+                // Enqueue background text vectorization for OCR text, strictly skipping secrets/OTPs;
+                // if OCR reveals sensitive text on an image that already had an image vector, purge it.
                 if !lumen_domain::clipboard_policy::is_sensitive_expiring_text(trimmed) {
                     let (_, allow_text_semantic, _, _) = self.clipboard_capabilities();
                     if allow_text_semantic
@@ -3727,6 +3932,9 @@ impl HostCore {
                             }],
                         });
                     }
+                } else {
+                    self.note_clipboard_vectors_mutated();
+                    self.delete_clipboard_vectors_for_ids(&[clip_id.to_string()]);
                 }
                 effects
             }

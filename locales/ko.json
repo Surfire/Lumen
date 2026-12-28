@@ -1360,5 +1360,8 @@
   "clipboard.match.semantic_text": "의미",
   "clipboard.match.semantic_image": "시각",
   "clipboard.ocr.recognized_title": "인식된 텍스트 (OCR)",
-  "clipboard.ocr.copy_text": "텍스트 복사"
+  "clipboard.ocr.copy_text": "텍스트 복사",
+  "clipboard.backfill.indexing": "색인 중 {indexed}/{total}…",
+  "filter.hint_time": "시간",
+  "filter.hint_app": "앱"
 }

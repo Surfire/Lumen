@@ -444,6 +444,7 @@ final class LauncherCommands: ObservableObject {
     @Published var clipboardFilterKind: ClipboardFilterKind = .all
     @Published private(set) var clipboardEffectiveFilter: ClipboardFilterKind = .all
     @Published private(set) var clipboardEffectiveQueryText = ""
+    @Published private(set) var clipboardEligibleForEnriched = false
     @Published private(set) var clipboardMatches: [Int64: ClipboardSearchMatch] = [:]
     private var clipboardLexicalHits: [ClipboardSearchHitDTO] = []
     @Published var clipboardMultiSelect = false
@@ -483,7 +484,7 @@ final class LauncherCommands: ObservableObject {
     private var executionTask: Task<Void, Never>?
     private var feedbackTask: Task<Void, Never>?
     private var definitionTask: Task<Void, Never>?
-    private(set) var raw = ""
+    @Published private(set) var raw = ""
     private lazy var request: LumenQuickAnswer = {
         let request = LumenQuickAnswer()
         request.onChange = { [weak self] state in
@@ -667,6 +668,9 @@ final class LauncherCommands: ObservableObject {
             if clipboardEffectiveQueryText != outcome.effectiveQuery.text {
                 clipboardEffectiveQueryText = outcome.effectiveQuery.text
             }
+            if clipboardEligibleForEnriched != outcome.effectiveQuery.eligibleForEnriched {
+                clipboardEligibleForEnriched = outcome.effectiveQuery.eligibleForEnriched
+            }
             if clipboardMatches != outcome.matchesByID {
                 clipboardMatches = outcome.matchesByID
             }
@@ -676,6 +680,7 @@ final class LauncherCommands: ObservableObject {
             if clipboardFilterKind != .all { clipboardFilterKind = .all }
             if clipboardEffectiveFilter != .all { clipboardEffectiveFilter = .all }
             if !clipboardEffectiveQueryText.isEmpty { clipboardEffectiveQueryText = "" }
+            if clipboardEligibleForEnriched { clipboardEligibleForEnriched = false }
             if !clipboardMatches.isEmpty { clipboardMatches = [:] }
         }
         applyClipboardRows(rows, resetSelection: resetSelection)
@@ -897,6 +902,7 @@ final class LauncherCommands: ObservableObject {
         if clipboardFilterKind != .all { clipboardFilterKind = .all }
         if clipboardEffectiveFilter != .all { clipboardEffectiveFilter = .all }
         if !clipboardEffectiveQueryText.isEmpty { clipboardEffectiveQueryText = "" }
+        if clipboardEligibleForEnriched { clipboardEligibleForEnriched = false }
         if !clipboardMatches.isEmpty { clipboardMatches = [:] }
         clipboardLexicalHits = []
     }

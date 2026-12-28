@@ -8818,3 +8818,332 @@ fn v0170_clipboard_filter_ocr_vector_cleanup_and_zero_hydration_file_body_search
     );
     assert_eq!(count_vec_id(&newest_a), 1);
 }
+
+#[test]
+fn v0170_rc2_single_cjk_img_eligibility_structured_filters_and_backfill_lifecycle() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let dir = &temp.0;
+    let index_db = dir.join("index.sqlite");
+    let engine = EngineHandle::open(&index_db).unwrap();
+    let settings = WinSettings {
+        clipboard_enabled: true,
+        file_indexing_enabled: true,
+        gemma_semantic_enabled: true,
+        embedding_backend: "local_openai".to_string(),
+        local_openai_url: "http://127.0.0.1:11434".to_string(),
+        local_openai_model: "nomic-embed-text".to_string(),
+        ..WinSettings::default()
+    };
+    let settings_path = dir.join("settings.json");
+
+    let mut core = HostCore::new(
+        engine.clone(),
+        AppCatalog::default(),
+        settings,
+        settings_path,
+        Box::new(SmokeMockDialog::default()),
+        false,
+        "zh-CN".to_string(),
+    );
+
+    let now_ms = current_unix_ms();
+
+    // Seed normal text, sensitive API key, expiring OTP, and a >100 KiB image from WeChat.
+    let safe_text_old = core
+        .clipboard
+        .record_text_with_source(
+            "Quarterly planning doc",
+            now_ms.saturating_sub(10_000),
+            Some("Notion".into()),
+        )
+        .unwrap();
+    let _secret_text = core
+        .clipboard
+        .record_text_with_source(
+            "OPENAI_API_KEY=sk-1234567890abcdefghijklmnop",
+            now_ms.saturating_sub(8_000),
+            Some("Terminal".into()),
+        )
+        .unwrap();
+    let _expiring_otp = core.clipboard.record_text_with_ttl(
+        "Your OTP is 654321",
+        now_ms.saturating_sub(6_000),
+        Some("Edge".into()),
+        60,
+    );
+    let safe_text_new = core
+        .clipboard
+        .record_text_with_source(
+            "Architecture review notes",
+            now_ms.saturating_sub(4_000),
+            Some("Code".into()),
+        )
+        .unwrap();
+
+    let mut noisy = vec![0u8; 200 * 200 * 4];
+    let mut seed: u32 = 0xCAFE_BABE;
+    for byte in &mut noisy {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        *byte = (seed >> 24) as u8;
+    }
+    let big_png = crate::clipboard::encode_png_rgba(200, 200, &noisy).unwrap();
+    assert!(big_png.len() > 102_400);
+    let wechat_img = core
+        .clipboard
+        .record_image(
+            &big_png,
+            None,
+            Some("WeChat".into()),
+            now_ms.saturating_sub(1_000),
+        )
+        .unwrap();
+
+    // 1. Opening clipboard mode emits ScheduleClipboardBackfill detecting ONLY non-sensitive clips
+    //    (newest-first), skipping secrets/expiring clips, and queues un-OCR'd image once!
+    let open_effects = core.open_clipboard_history();
+    let plan = open_effects
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::ScheduleClipboardBackfill(plan) => Some(plan.clone()),
+            _ => None,
+        })
+        .expect("open_clipboard_history must schedule backfill for unindexed clips");
+    let text_ids: Vec<&str> = plan.text_items.iter().map(|it| it.id.as_str()).collect();
+    assert_eq!(
+        text_ids,
+        vec![safe_text_new.id.as_str(), safe_text_old.id.as_str()],
+        "backfill must be newest-first and skip sensitive/expiring clips"
+    );
+    assert_eq!(plan.ocr_items.len(), 1);
+    assert_eq!(plan.ocr_items[0].id, wechat_img.id);
+
+    // StateUpdate while backfill starts reports localized progress pill and recent apps.
+    let open_state = open_effects
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::SendToUi(HostToUi::StateUpdate {
+                clipboard_recent_apps,
+                clipboard_indexing_status,
+                ..
+            }) => Some((clipboard_recent_apps, clipboard_indexing_status)),
+            _ => None,
+        })
+        .expect("StateUpdate on open_clipboard_history");
+    assert!(open_state.0.iter().any(|app| app == "WeChat"));
+    assert!(
+        open_state.1.as_deref().is_some_and(|s| s.contains("0/2")),
+        "expected active indexing status pill, got {:?}",
+        open_state.1
+    );
+
+    // 2. Single-CJK query `img 人` parses as Image + "人" and triggers ScheduleClipboardEnrichedSearch!
+    let cjk_effects = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "img 人".to_string(),
+        scope_stack: Vec::new(),
+        mode: Some("clipboard".to_string()),
+        query_gen: 1,
+    });
+    let enr_req = cjk_effects
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::ScheduleClipboardEnrichedSearch { request, .. } => Some(request.clone()),
+            _ => None,
+        })
+        .expect("`img 人` must trigger ScheduleClipboardEnrichedSearch via single-CJK eligibility");
+    assert_eq!(enr_req.query, "img 人");
+    assert!(enr_req.now_ms.is_some());
+    let parsed_cjk = lumen_domain::clipboard_search::parse_clipboard_query_at(
+        &enr_req.query,
+        enr_req.ui_filter,
+        enr_req.now_ms,
+        enr_req.tz_offset_secs,
+    );
+    assert_eq!(
+        parsed_cjk.filter,
+        lumen_domain::clipboard_search::ClipboardKindFilter::Image
+    );
+    assert_eq!(parsed_cjk.text, "人");
+
+    // 3. Intermediate backfill batch progress updates status pill AND re-schedules enriched search
+    //    so newly indexed clips pop in live; completion clears clipboard_indexing_status to None!
+    let mid_effects = core.handle_clipboard_backfill_progress(ClipboardBackfillProgress {
+        indexed: 1,
+        total: 2,
+        done: false,
+    });
+    let mid_status = mid_effects
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::SendToUi(HostToUi::ResultsUpdate {
+                clipboard_indexing_status,
+                ..
+            }) => Some(clipboard_indexing_status.clone()),
+            _ => None,
+        })
+        .expect("ResultsUpdate on mid-backfill progress");
+    assert!(
+        mid_status.as_deref().is_some_and(|s| s.contains("1/2")),
+        "expected 1/2 progress pill, got {mid_status:?}"
+    );
+    assert!(
+        mid_effects
+            .iter()
+            .any(|e| matches!(e, HostEffect::ScheduleClipboardEnrichedSearch { .. })),
+        "completed backfill batch must re-schedule active eligible enriched search"
+    );
+
+    let done_effects = core.handle_clipboard_backfill_progress(ClipboardBackfillProgress {
+        indexed: 2,
+        total: 2,
+        done: true,
+    });
+    let done_status = done_effects
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::SendToUi(HostToUi::ResultsUpdate {
+                clipboard_indexing_status,
+                ..
+            }) => Some(clipboard_indexing_status.clone()),
+            _ => None,
+        })
+        .expect("ResultsUpdate on backfill completion");
+    assert_eq!(
+        done_status, None,
+        "clipboard_indexing_status must clear to None once backfill completes"
+    );
+
+    // Pure photo OCR is attempted at most once per session: re-running backfill after indexing
+    // texts into clipboard-vectors.sqlite returns None (zero redundant OCR or embedding!).
+    let vdb = core.clipboard_vectors_db_path();
+    {
+        crate::security::write_private_atomic(&vdb, &[]).unwrap();
+        let conn = rusqlite::Connection::open(&vdb).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS clip_vector (
+                clip_id TEXT NOT NULL,
+                digest TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                modality TEXT NOT NULL,
+                dims INTEGER NOT NULL,
+                vector BLOB NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (clip_id, model_id, modality)
+            );",
+        )
+        .unwrap();
+        let prefix_model = "openai-local:nomic-embed-text@768";
+        for item in [&safe_text_new, &safe_text_old] {
+            conn.execute(
+                "INSERT INTO clip_vector(clip_id, digest, model_id, modality, dims, vector, updated_at)
+                 VALUES (?1, ?2, ?3, 'text', 2, X'00000000', 1)",
+                rusqlite::params![item.id, item.vector_digest(), prefix_model],
+            )
+            .unwrap();
+        }
+    }
+    assert!(
+        core.build_schedule_clipboard_backfill_effect().is_none(),
+        "already-indexed clips and already-attempted OCR photos must produce zero redundant backfill"
+    );
+
+    // 4. Unified structured filters `kind:image size:>100kb time:today app:WeChat` work in HostCore.
+    let structured_effects = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "kind:image size:>100kb time:today app:WeChat".to_string(),
+        scope_stack: Vec::new(),
+        mode: Some("clipboard".to_string()),
+        query_gen: 2,
+    });
+    let filtered_items = structured_effects
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::SendToUi(HostToUi::ResultsUpdate {
+                clipboard_items, ..
+            }) => Some(clipboard_items.clone()),
+            _ => None,
+        })
+        .expect("ResultsUpdate for structured clipboard filter query");
+    assert_eq!(filtered_items.len(), 1);
+    assert_eq!(filtered_items[0].id, wechat_img.id);
+
+    // 5. Post-OCR secret screenshot vector cleanup: if an image vector was already written before
+    //    OCR discovered an OTP/secret, handle_clipboard_ocr_completed MUST purge it atomically.
+    {
+        let conn = rusqlite::Connection::open(&vdb).unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO clip_vector(clip_id, digest, model_id, modality, dims, vector, updated_at)
+             VALUES (?1, ?2, ?3, 'image', 2, X'00000000', 1)",
+            rusqlite::params![wechat_img.id, wechat_img.vector_digest(), lumen::IMAGE_MODEL_ID],
+        )
+        .unwrap();
+    }
+    let count_img_vec = || -> i64 {
+        let conn = rusqlite::Connection::open(&vdb).unwrap();
+        conn.query_row(
+            "SELECT COUNT(*) FROM clip_vector WHERE clip_id = ?1",
+            rusqlite::params![wechat_img.id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(count_img_vec(), 1);
+    let _ = core.handle_clipboard_ocr_completed(
+        &wechat_img.id,
+        Ok("您的验证码 654321，请勿泄露".to_string()),
+        true,
+    );
+    assert_eq!(
+        count_img_vec(),
+        0,
+        "post-OCR sensitive text detection must atomically purge any pre-existing image vector"
+    );
+
+    // 6. Windows HWND logical height preserves clipboard filter bar + filter hints strip (+32px)
+    //    even in Compact density (580px) when a half-typed filter like `cb k` yields 0 lexical hits.
+    core.settings_mut().panel_density = lumen_domain::panel_layout::PanelDensity::Compact;
+    let compact_metrics = core.settings.panel_layout_metrics();
+    let _ = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "cb ".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+        query_gen: 3,
+    });
+    assert!(!core.results.is_empty());
+    let (_, h_cb_no_hints) = core.current_logical_size();
+
+    let _ = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "cb sz".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+        query_gen: 4,
+    });
+    assert!(
+        core.results.is_empty(),
+        "half-typed `cb sz` has 0 lexical hits in this fixture"
+    );
+    let (_, h_cb_empty_with_hints) = core.current_logical_size();
+    let min_expected_empty_hints_h = compact_metrics.header_height
+        + compact_metrics.footer_height
+        + 32
+        + 32
+        + compact_metrics.empty_height;
+    assert!(
+        h_cb_empty_with_hints >= min_expected_empty_hints_h,
+        "empty clipboard query with active filter hints must reserve >= {min_expected_empty_hints_h}px (got {h_cb_empty_with_hints}px)"
+    );
+
+    // When a clipboard query with active filter hints DOES have matching results (e.g. `cb k` matches `sk-` / `cb a` matches "Architecture"),
+    // HWND height expands by +32px over the non-hint clipboard height so `#filter-hints-strip` never clips.
+    let _ = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "cb k".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+        query_gen: 5,
+    });
+    assert!(!core.results.is_empty());
+    let (_, h_cb_nonempty_with_hints) = core.current_logical_size();
+    assert_eq!(
+        h_cb_nonempty_with_hints,
+        h_cb_no_hints + 32,
+        "active clipboard filter hints must add +32px to non-empty clipboard HWND height"
+    );
+}

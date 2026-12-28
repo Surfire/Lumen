@@ -8,7 +8,8 @@ use lumen::clipboard_index::LiveClipRef;
 use lumen_domain::clipboard_policy::is_sensitive_expiring_text;
 use lumen_domain::clipboard_search::{
     ClipboardItemKind, ClipboardKindFilter, ClipboardLexicalCandidate, ClipboardMatchKind,
-    ClipboardSearchHit, EffectiveClipboardQuery, parse_clipboard_query, search_clipboard_lexical,
+    ClipboardSearchHit, EffectiveClipboardQuery, fold_search_text, parse_clipboard_query_at,
+    search_clipboard_lexical,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -296,6 +297,82 @@ pub struct ClipboardHistoryItem {
     pub expires_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ocr_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byte_size: Option<u64>,
+}
+
+/// Returns the current local timezone offset from UTC in seconds (positive east of UTC),
+/// used to resolve relative clipboard time filters such as `time:today` and `time:yesterday`.
+#[cfg(windows)]
+pub fn local_tz_offset_secs() -> i32 {
+    #[repr(C)]
+    #[derive(Default)]
+    struct WinFileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemTimeAsFileTime(lp_system_time_as_file_time: *mut WinFileTime);
+        fn FileTimeToLocalFileTime(
+            lp_file_time: *const WinFileTime,
+            lp_local_file_time: *mut WinFileTime,
+        ) -> i32;
+    }
+
+    let mut utc = WinFileTime::default();
+    let mut local = WinFileTime::default();
+    unsafe {
+        GetSystemTimeAsFileTime(&mut utc);
+        if FileTimeToLocalFileTime(&utc, &mut local) == 0 {
+            return 0;
+        }
+    }
+    let utc_ticks = i128::from((u64::from(utc.high) << 32) | u64::from(utc.low));
+    let local_ticks = i128::from((u64::from(local.high) << 32) | u64::from(local.low));
+    let diff_secs = (local_ticks - utc_ticks) / 10_000_000;
+    diff_secs.clamp(-86_400, 86_400) as i32
+}
+
+#[cfg(all(unix, target_pointer_width = "64"))]
+pub fn local_tz_offset_secs() -> i32 {
+    use core::ffi::{c_char, c_int, c_long};
+
+    #[repr(C)]
+    struct PosixTm {
+        tm_sec: c_int,
+        tm_min: c_int,
+        tm_hour: c_int,
+        tm_mday: c_int,
+        tm_mon: c_int,
+        tm_year: c_int,
+        tm_wday: c_int,
+        tm_yday: c_int,
+        tm_isdst: c_int,
+        tm_gmtoff: c_long,
+        tm_zone: *const c_char,
+        _pad: [usize; 4],
+    }
+
+    unsafe extern "C" {
+        fn time(tloc: *mut c_long) -> c_long;
+        fn localtime_r(timep: *const c_long, result: *mut PosixTm) -> *mut PosixTm;
+    }
+
+    let now_secs = unsafe { time(core::ptr::null_mut()) };
+    let mut tm = core::mem::MaybeUninit::<PosixTm>::zeroed();
+    let ptr = unsafe { localtime_r(&now_secs, tm.as_mut_ptr()) };
+    if ptr.is_null() {
+        return 0;
+    }
+    let tm = unsafe { tm.assume_init() };
+    i32::try_from(tm.tm_gmtoff.clamp(-86_400, 86_400)).unwrap_or(0)
+}
+
+#[cfg(all(not(windows), not(all(unix, target_pointer_width = "64"))))]
+pub fn local_tz_offset_secs() -> i32 {
+    0
 }
 
 /// Converts a [`ClipboardKindFilter`] to its canonical wire string (`"all" | "text" | "image" | "file" | "pinned"`).
@@ -461,6 +538,14 @@ impl ClipboardHistoryItem {
                 .is_some_and(is_sensitive_expiring_text)
     }
 
+    /// Returns the effective in-memory byte size for structured `size:` filtering without ever
+    /// touching disk or hydrating cloud files. Legacy JSON text entries missing `byte_size`
+    /// compute `text.len()` in memory; file entries return `None`.
+    pub fn effective_byte_size(&self) -> Option<u64> {
+        self.byte_size
+            .or_else(|| self.text.as_deref().map(|t| t.len() as u64))
+    }
+
     /// Converts this stored entry to a shared-domain lexical search candidate.
     pub fn to_lexical_candidate(&self) -> ClipboardLexicalCandidate {
         let file_paths = if !self.paths.is_empty() {
@@ -479,6 +564,9 @@ impl ClipboardHistoryItem {
             alias: self.alias.clone(),
             source_app: self.source_app.clone(),
             file_paths,
+            captured_at_ms: Some(self.captured_at_ms),
+            byte_size: self.effective_byte_size(),
+            source_bundle_id: None,
         }
     }
 
@@ -524,6 +612,10 @@ impl ClipboardHistoryItem {
             digest: self.vector_digest(),
             file_paths,
             sensitive: self.is_sensitive_for_indexing(),
+            captured_at_ms: Some(self.captured_at_ms),
+            byte_size: self.effective_byte_size(),
+            source_app: self.source_app.clone(),
+            source_bundle_id: None,
         }
     }
 
@@ -790,6 +882,11 @@ impl ClipboardHistoryStore {
                     self.items[0].source_app_path = clean_source_path;
                     mutated = true;
                 }
+                let text_len = bounded.len() as u64;
+                if self.items[0].byte_size != Some(text_len) {
+                    self.items[0].byte_size = Some(text_len);
+                    mutated = true;
+                }
                 if mutated {
                     return ClipboardRecordOutcome::Recorded(self.items[0].clone());
                 }
@@ -797,6 +894,7 @@ impl ClipboardHistoryStore {
             }
             let mut item = self.items.remove(existing_idx);
             item.captured_at_ms = now_ms;
+            item.byte_size = Some(bounded.len() as u64);
             if source_app.is_some() {
                 item.source_app = source_app;
             }
@@ -815,6 +913,7 @@ impl ClipboardHistoryStore {
         }
 
         let seq = ITEM_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let byte_size = Some(bounded.len() as u64);
         let item = ClipboardHistoryItem {
             id: format!("clip-{now_ms}-{seq}"),
             kind: "text".to_string(),
@@ -831,6 +930,7 @@ impl ClipboardHistoryStore {
             last_pasted_ms: None,
             expires_at_ms: computed_expiry,
             ocr_text: None,
+            byte_size,
         };
         self.items.insert(0, item.clone());
         self.prune_unpinned_to_limit();
@@ -894,8 +994,16 @@ impl ClipboardHistoryStore {
                 .as_deref()
                 .is_some_and(|p| Path::new(p).is_file());
             if existing_idx == 0 && existing_media_ok {
+                let mut mutated = false;
                 if self.items[0].source_app_path.is_none() && clean_source_path.is_some() {
                     self.items[0].source_app_path = clean_source_path;
+                    mutated = true;
+                }
+                if self.items[0].byte_size.is_none() {
+                    self.items[0].byte_size = Some(png_bytes.len() as u64);
+                    mutated = true;
+                }
+                if mutated {
                     return ClipboardRecordOutcome::Recorded(self.items[0].clone());
                 }
                 return ClipboardRecordOutcome::AlreadyTop(self.items[0].clone());
@@ -913,6 +1021,7 @@ impl ClipboardHistoryStore {
                 item.file_path = Some(media_path.to_string_lossy().into_owned());
             }
             item.captured_at_ms = now_ms;
+            item.byte_size = Some(png_bytes.len() as u64);
             if source_app.is_some() {
                 item.source_app = source_app;
             }
@@ -954,6 +1063,7 @@ impl ClipboardHistoryStore {
             last_pasted_ms: None,
             expires_at_ms: None,
             ocr_text: None,
+            byte_size: Some(png_bytes.len() as u64),
         };
         self.items.insert(0, item.clone());
         self.prune_unpinned_to_limit();
@@ -1058,6 +1168,7 @@ impl ClipboardHistoryStore {
             last_pasted_ms: None,
             expires_at_ms: None,
             ocr_text: None,
+            byte_size: None,
         };
         self.items.insert(0, item.clone());
         self.prune_unpinned_to_limit();
@@ -1152,6 +1263,7 @@ impl ClipboardHistoryStore {
         }
 
         let item = &mut self.items[idx];
+        item.byte_size = Some(bounded.len() as u64);
         item.text = Some(bounded);
         item.pinned = merged_pinned;
         if merged_pinned {
@@ -1265,15 +1377,45 @@ impl ClipboardHistoryStore {
         true
     }
 
-    /// Searches stored history items with explicit type filtering and structured query parsing
-    /// via [`lumen_domain::clipboard_search`], returning raw lexical hits for downstream fusion.
-    pub fn search_lexical_hits(
+    /// Returns deduplicated most-recent non-empty `source_app` names from clipboard history
+    /// (up to `limit`, preserving recency order).
+    pub fn recent_source_apps(&self, limit: usize) -> Vec<String> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut seen = HashSet::new();
+        let mut out = Vec::with_capacity(limit.min(8));
+        for item in &self.items {
+            let Some(app) = item
+                .source_app
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let folded = fold_search_text(app);
+            if !folded.is_empty() && seen.insert(folded) {
+                out.push(app.to_string());
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Searches stored history items with explicit type filtering, structured query parsing, and
+    /// explicit wall-clock timestamp + local timezone offset.
+    pub fn search_lexical_hits_at(
         &self,
         query: &str,
         filter: ClipboardKindFilter,
         limit: usize,
+        now_ms: Option<u64>,
+        tz_offset_secs: i32,
     ) -> (EffectiveClipboardQuery, Vec<ClipboardSearchHit>) {
-        let effective = parse_clipboard_query(query, filter);
+        let effective = parse_clipboard_query_at(query, filter, now_ms, tz_offset_secs);
         if limit == 0 || self.items.is_empty() {
             return (effective, Vec::new());
         }
@@ -1284,6 +1426,23 @@ impl ClipboardHistoryStore {
             .collect();
         let hits = search_clipboard_lexical(&candidates, &effective, limit);
         (effective, hits)
+    }
+
+    /// Searches stored history items with explicit type filtering and structured query parsing
+    /// via [`lumen_domain::clipboard_search`], returning raw lexical hits for downstream fusion.
+    pub fn search_lexical_hits(
+        &self,
+        query: &str,
+        filter: ClipboardKindFilter,
+        limit: usize,
+    ) -> (EffectiveClipboardQuery, Vec<ClipboardSearchHit>) {
+        self.search_lexical_hits_at(
+            query,
+            filter,
+            limit,
+            Some(current_unix_ms()),
+            local_tz_offset_secs(),
+        )
     }
 
     /// Hydrates ranked [`ClipboardSearchHit`]s into UI-facing [`ClipboardItemView`]s,
@@ -4377,6 +4536,7 @@ mod tests {
                 last_pasted_ms: None,
                 expires_at_ms: None,
                 ocr_text: None,
+                byte_size: None,
             };
             let before_digest = legacy_img.vector_digest();
             assert!(!before_digest.is_empty());
@@ -4388,6 +4548,126 @@ mod tests {
             );
             assert_eq!(legacy_img.to_live_clip_ref().digest, before_digest);
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v0170_rc2_clipboard_byte_size_structured_filters_and_recent_apps() {
+        let dir = std::env::temp_dir().join(format!(
+            "lumen-win-clip-rc2-filters-{}",
+            ITEM_ID_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("clipboard-history.json");
+        let mut store = ClipboardHistoryStore::load(&path, 50).unwrap();
+
+        // Reference clock: 2026-04-15 12:00:00 UTC (tz = +08:00 -> 20:00 local).
+        let now_ms: u64 = 1_776_254_400_000;
+        let tz_offset_secs: i32 = 8 * 3600;
+        let yesterday_ms = now_ms - 86_400_000;
+
+        // 1. Text clip records UTF-8 byte_size; file clip keeps byte_size = None (zero disk stat).
+        let txt = store
+            .record_text_with_source("hello world", now_ms - 1_000, Some("Code".into()))
+            .unwrap();
+        assert_eq!(txt.byte_size, Some(11));
+
+        let cloud_file = store
+            .record_files(
+                vec![r"C:\OneDrive\CloudOnly\BigDeck.pptx".to_string()],
+                Some("Explorer".into()),
+                now_ms - 500,
+            )
+            .unwrap();
+        assert_eq!(
+            cloud_file.byte_size, None,
+            "file clips must never stat disk for byte_size"
+        );
+        assert_eq!(cloud_file.effective_byte_size(), None);
+
+        // 2. Large (>100 KiB) today WeChat image vs small (<100 KiB) WeChat image vs old large WeChat image.
+        let small_png = encode_png_rgba(2, 2, &[12; 16]).unwrap();
+        assert!(small_png.len() < 102_400);
+        let small_img = store
+            .record_image(&small_png, None, Some("WeChat".into()), now_ms - 2_000)
+            .unwrap();
+        assert_eq!(small_img.byte_size, Some(small_png.len() as u64));
+
+        // Build a valid >100 KiB PNG (incompressible pseudo-random RGBA payload).
+        let mut noisy = vec![0u8; 200 * 200 * 4];
+        let mut seed: u32 = 0x1234_5678;
+        for byte in &mut noisy {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *byte = (seed >> 24) as u8;
+        }
+        let big_png = encode_png_rgba(200, 200, &noisy).unwrap();
+        assert!(
+            big_png.len() > 102_400,
+            "expected >100 KiB PNG, got {} bytes",
+            big_png.len()
+        );
+        let big_today_img = store
+            .record_image(&big_png, None, Some("WeChat".into()), now_ms - 3_000)
+            .unwrap();
+        assert_eq!(big_today_img.byte_size, Some(big_png.len() as u64));
+
+        // Different >100 KiB image captured yesterday from WeChat.
+        noisy[0] ^= 0xFF;
+        let big_old_png = encode_png_rgba(200, 200, &noisy).unwrap();
+        let big_old_img = store
+            .record_image(&big_old_png, None, Some("WeChat".into()), yesterday_ms)
+            .unwrap();
+        assert_eq!(big_old_img.byte_size, Some(big_old_png.len() as u64));
+
+        // Different >100 KiB image captured today from Chrome (wrong app).
+        noisy[1] ^= 0xAA;
+        let big_chrome_png = encode_png_rgba(200, 200, &noisy).unwrap();
+        let _big_chrome_img = store
+            .record_image(&big_chrome_png, None, Some("Chrome".into()), now_ms - 1_500)
+            .unwrap();
+
+        // 3. Combined `kind:image size:>100kb time:today app:WeChat` matches ONLY `big_today_img`.
+        let (eff, hits) = store.search_lexical_hits_at(
+            "kind:image size:>100kb time:today app:WeChat",
+            ClipboardKindFilter::All,
+            20,
+            Some(now_ms),
+            tz_offset_secs,
+        );
+        assert_eq!(eff.filter, ClipboardKindFilter::Image);
+        assert_eq!(eff.explicit_filter, Some(ClipboardKindFilter::Image));
+        assert!(eff.size_filter.is_some());
+        assert!(eff.time_filter.is_some());
+        assert_eq!(eff.app_filter.as_deref(), Some("wechat"));
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, big_today_img.id);
+
+        // 4. Legacy JSON text item missing `byte_size` computes text.len() in memory.
+        let legacy_json = r#"{"items":[{"id":"clip-legacy-txt","kind":"text","text":"0123456789abcdef","source_app":"Notepad","captured_at_ms":1776254399000}]}"#;
+        let legacy_path = dir.join("legacy-history.json");
+        fs::write(&legacy_path, legacy_json).unwrap();
+        let legacy_store = ClipboardHistoryStore::load(&legacy_path, 50).unwrap();
+        assert_eq!(legacy_store.items[0].byte_size, None);
+        assert_eq!(legacy_store.items[0].effective_byte_size(), Some(16));
+        assert_eq!(
+            legacy_store.items[0].to_lexical_candidate().byte_size,
+            Some(16)
+        );
+        let (_, legacy_hits) = legacy_store.search_lexical_hits_at(
+            "size:>=16b",
+            ClipboardKindFilter::All,
+            10,
+            Some(now_ms),
+            tz_offset_secs,
+        );
+        assert_eq!(legacy_hits.len(), 1);
+        assert_eq!(legacy_hits[0].id, "clip-legacy-txt");
+
+        // 5. Recent source apps are deduplicated case-insensitively in recency order.
+        let apps = store.recent_source_apps(8);
+        assert_eq!(apps, vec!["Chrome", "WeChat", "Explorer", "Code"]);
 
         let _ = fs::remove_dir_all(&dir);
     }

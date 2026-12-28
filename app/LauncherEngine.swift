@@ -1196,12 +1196,16 @@ final class LauncherEngine {
         allowFileBody: Bool,
         allowTextSemantic: Bool,
         allowImageSemantic: Bool,
-        limit: Int = 50
+        limit: Int = 50,
+        now: Date = .now,
+        timeZone: TimeZone = .current
     ) async -> [ClipboardSearchHitDTO] {
         guard allowFileBody || allowTextSemantic || allowImageSemantic, !liveClips.isEmpty else {
             return []
         }
         nextID &+= 1
+        let nowMs = UInt64(max(0.0, now.timeIntervalSince1970 * 1000.0))
+        let tzOffsetSecs = Int32(timeZone.secondsFromGMT(for: now))
         let request = ClipboardEnrichedSearchRequest(
             id: nextID,
             query: query,
@@ -1212,7 +1216,9 @@ final class LauncherEngine {
             allow_file_body: allowFileBody,
             allow_text_semantic: allowTextSemantic,
             allow_image_semantic: allowImageSemantic,
-            limit: limit
+            limit: limit,
+            now_ms: nowMs,
+            tz_offset_secs: tzOffsetSecs
         )
         if !allowTextSemantic && !allowImageSemantic {
             let queue = rpcQueue
@@ -1529,6 +1535,34 @@ struct ClipboardLiveClipRefDTO: Encodable, Equatable, Sendable {
     let digest: String
     let file_paths: [String]
     let sensitive: Bool
+    let captured_at_ms: UInt64?
+    let byte_size: UInt64?
+    let source_app: String?
+    let source_bundle_id: String?
+
+    init(
+        id: String,
+        kind: String,
+        pinned: Bool,
+        digest: String,
+        file_paths: [String],
+        sensitive: Bool,
+        captured_at_ms: UInt64? = nil,
+        byte_size: UInt64? = nil,
+        source_app: String? = nil,
+        source_bundle_id: String? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.pinned = pinned
+        self.digest = digest
+        self.file_paths = file_paths
+        self.sensitive = sensitive
+        self.captured_at_ms = captured_at_ms
+        self.byte_size = byte_size
+        self.source_app = source_app
+        self.source_bundle_id = source_bundle_id
+    }
 }
 
 struct ClipboardEnrichedSearchRequest: Encodable, Sendable {
@@ -1542,6 +1576,20 @@ struct ClipboardEnrichedSearchRequest: Encodable, Sendable {
     let allow_text_semantic: Bool
     let allow_image_semantic: Bool
     let limit: Int
+    let now_ms: UInt64?
+    let tz_offset_secs: Int32
+}
+
+struct ClipboardVectorCandidateDTO: Encodable, Equatable, Sendable {
+    let id: String
+    let digest: String
+}
+
+struct ClipboardVectorStatusDTO: Decodable, Equatable, Sendable {
+    let indexed_text_count: Int
+    let indexed_image_count: Int
+    let missing_text_ids: [String]
+    let missing_image_ids: [String]
 }
 
 struct ClipboardEnrichedSearchReply: Decodable, Sendable {
@@ -1677,6 +1725,50 @@ enum ClipboardVectorIndexer {
             images: nil
         )
         return await enqueue(request)
+    }
+
+    private struct StatusRequest: Encodable {
+        let op = "status"
+        let vectors_db_path: String
+        let gemma_home: String?
+        let openai_model: String?
+        let text_model_id: String?
+        let check_images: Bool
+        let text_candidates: [ClipboardVectorCandidateDTO]
+        let image_candidates: [ClipboardVectorCandidateDTO]
+    }
+
+    private struct StatusReply: Decodable {
+        let result: ClipboardVectorStatusDTO?
+        let error: String?
+    }
+
+    /// Read-only (<1ms, zero model spawn, never creates an absent DB file) inspection of
+    /// existing vs. missing clipboard text/image vectors for background backfill.
+    static func status(
+        config: ClipboardVectorConfig,
+        textCandidates: [ClipboardVectorCandidateDTO],
+        imageCandidates: [ClipboardVectorCandidateDTO],
+        checkImages: Bool,
+        textModelID: String? = nil
+    ) async -> ClipboardVectorStatusDTO? {
+        let request = StatusRequest(
+            vectors_db_path: config.vectorsDBPath,
+            gemma_home: config.gemmaHome,
+            openai_model: config.openAIModel,
+            text_model_id: textModelID,
+            check_images: checkImages,
+            text_candidates: textCandidates,
+            image_candidates: imageCandidates
+        )
+        return await withCheckedContinuation { continuation in
+            queue.async {
+                let reply: StatusReply? = try? CoreFFI.decodeReply(request, call: { json in
+                    lumen_clipboard_index_json(json)
+                })
+                continuation.resume(returning: reply?.result)
+            }
+        }
     }
 
     @discardableResult

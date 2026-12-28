@@ -1339,9 +1339,22 @@ final class LauncherSmoke {
                   "context Delete bypassed confirmation")
         try key(kVK_Escape, "\u{1b}", in: app, throughPanel: true)
         try check(history.pendingDeletion.isEmpty && history.items.contains { $0.id == clip.id }, "Escape deleted a clip")
+        // Bare Backspace (`kVK_Delete`) while browsing MUST NOT prompt to delete a clip;
+        // it exits browse mode so the user can edit the search box.
         app.panel.browsing = true
         try key(kVK_Delete, "\u{7f}", in: app, throughPanel: true)
-        try check(history.pendingDeletion == [clip.id], "Delete key did not target the selected clip")
+        try check(history.pendingDeletion.isEmpty && !app.panel.browsing && history.items.contains { $0.id == clip.id },
+                  "bare Backspace while browsing must edit search box instead of deleting clip")
+        try type("clip", into: app)
+        try key(kVK_DownArrow, "\u{f701}", in: app)
+        app.panel.browsing = true
+        try key(kVK_Delete, "\u{7f}", in: app, throughPanel: true, flags: [.command])
+        try check(history.pendingDeletion == [clip.id], "Cmd+Backspace did not target the selected clip")
+        try key(kVK_Escape, "\u{1b}", in: app, throughPanel: true)
+        try check(history.pendingDeletion.isEmpty, "Escape did not cancel Cmd+Backspace confirmation")
+        app.panel.browsing = true
+        try key(kVK_ForwardDelete, "\u{f728}", in: app, throughPanel: true)
+        try check(history.pendingDeletion == [clip.id], "Forward Delete (Del) did not target the selected clip")
         try key(kVK_Space, " ", in: app, throughPanel: true)
         try key(kVK_Return, "\r", in: app, throughPanel: true)
         try check(!history.confirmDeletion && app.searchPresented, "Return pasted or lost the suppression preference")
@@ -1550,9 +1563,9 @@ final class LauncherSmoke {
                   app.commands.effectiveSelectedClipIDs.isEmpty &&
                   app.commands.selectedClipboardItem != nil,
                   "multi-select with 0 checked must have empty effective selection and keep focused item")
-        try key(kVK_Delete, "\u{7f}", in: app, throughPanel: true)
+        try key(kVK_ForwardDelete, "\u{f728}", in: app, throughPanel: true)
         try check(history.pendingDeletion.isEmpty && app.commands.clipboardRows.count == 3,
-                  "Delete in multi-select with 0 checked targeted an unchecked row")
+                  "Forward Delete in multi-select with 0 checked targeted an unchecked row")
         // Cancelling batch delete preserves multi-select; confirming exits multi-select and deletes.
         app.commands.toggleClipboardSelected(msRows[0].id)
         app.commands.toggleClipboardSelected(msRows[1].id)
@@ -12029,6 +12042,24 @@ final class LauncherSmoke {
         try type("cb ", into: app)
         try check(app.commands.isClipboardCommand && app.commands.clipboardFilterKind == .all,
                   "Re-entering clipboard mode after normal search kept stale clipboardFilterKind (got \(app.commands.clipboardFilterKind))")
+        // v0.17.0-rc.2: Tab in clipboard mode completes active filter hint (`cb k` -> `cb kind:`)
+        // and expands panel height by +30pt while hint bar is visible, then cycles pills when no hint is active.
+        try type("cb k", into: app)
+        try check(app.panel.frame.size == CGSize(width: 680, height: cbShell + ClipboardHistoryView.height + QueryFilterHintBar.launcherHeight),
+                  "Clipboard filter hint bar did not expand panel height by +30pt: \(app.panel.frame.size)")
+        try key(kVK_Tab, "\t", in: app, throughPanel: true)
+        try check(app.searchField.stringValue == "cb kind:" && app.commands.clipboardFilterKind == .all,
+                  "Tab on `cb k` should complete filter hint to `cb kind:` without cycling pill (got text='\(app.searchField.stringValue)' filter=\(app.commands.clipboardFilterKind))")
+        try key(kVK_Tab, "\t", in: app, throughPanel: true)
+        try check(app.searchField.stringValue == "cb kind:image " && app.commands.clipboardEffectiveFilter == .image,
+                  "Tab on `cb kind:` should complete to `cb kind:image ` (got text='\(app.searchField.stringValue)' filter=\(app.commands.clipboardEffectiveFilter))")
+        try check(app.panel.frame.size == CGSize(width: 680, height: cbShell + ClipboardHistoryView.height),
+                  "Panel height did not collapse back after clipboard filter hint completed: \(app.panel.frame.size)")
+        try key(kVK_Tab, "\t", in: app, throughPanel: true)
+        try check(app.commands.clipboardFilterKind == .text,
+                  "Tab with no active clipboard filter hint should cycle filter pill .all -> .text (got \(app.commands.clipboardFilterKind))")
+        try type("cb ", into: app)
+        app.selectClipboardFilter(.all)
         // Inline `图片:发票` overrides UI filter `.text` and matches an image clip via persisted `ocr_text`.
         let ocrSmokePNG = Data(Self.minimalPNG())
         if let ocrImg = try clipMgr.store.upsertImage(

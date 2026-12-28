@@ -3871,6 +3871,32 @@ button.onboarding-dot {
   box-shadow: inset 0 0 0 1px var(--accent);
 }
 
+.clipboard-filter-right {
+  flex: 0 1 auto;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.clipboard-indexing-status {
+  flex: 0 1 auto;
+  max-width: 140px;
+  height: 18px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 16px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .clipboard-filter-hint {
   flex: 0 0 auto;
   display: inline-flex;
@@ -3899,6 +3925,11 @@ button.onboarding-dot {
   .clipboard-filter-pill {
     padding: 0 6px;
     font-size: 10.5px;
+  }
+  .clipboard-indexing-status {
+    max-width: 112px;
+    padding: 0 5px;
+    font-size: 10px;
   }
   .clipboard-filter-hint {
     display: none;

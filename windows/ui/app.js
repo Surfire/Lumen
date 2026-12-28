@@ -64,6 +64,7 @@
     clipboardFilterBar: document.getElementById("clipboard-filter-bar"),
     clipboardFilterPills: document.getElementById("clipboard-filter-pills"),
     clipboardFilterHintLabel: document.getElementById("clipboard-filter-hint-label"),
+    clipboardIndexingStatus: document.getElementById("clipboard-indexing-status"),
     clipboardMultiBar: document.getElementById("clipboard-multi-bar"),
     clipboardMultiCount: document.getElementById("clipboard-multi-count"),
     clipboardMergeSep: document.getElementById("clipboard-merge-sep"),
@@ -260,6 +261,8 @@
     clipboardItems: [],
     clipboardFilter: "all",
     clipboardExplicitFilter: null,
+    clipboardRecentApps: [],
+    clipboardIndexingStatus: null,
     clipboardMigrationPending: false,
     skipClipDeleteConfirmation: false,
     directClipboard: false,
@@ -1033,7 +1036,7 @@
     if (!dom.clipboardFilterBar) return "none";
     const visible = isClipboardFilterBarVisible();
     if (!visible) return "hidden";
-    return `${activeLocaleSig()}|${state.clipboardFilter || "all"}|${state.clipboardExplicitFilter || ""}`;
+    return `${activeLocaleSig()}|${state.clipboardFilter || "all"}|${state.clipboardExplicitFilter || ""}|${state.clipboardIndexingStatus || ""}`;
   }
 
   function renderClipboardFilterBar() {
@@ -1041,7 +1044,13 @@
       if (!dom.clipboardFilterBar) return;
       const visible = isClipboardFilterBarVisible();
       dom.clipboardFilterBar.hidden = !visible;
-      if (!visible) return;
+      if (!visible) {
+        if (dom.clipboardIndexingStatus) {
+          dom.clipboardIndexingStatus.hidden = true;
+          dom.clipboardIndexingStatus.textContent = "";
+        }
+        return;
+      }
 
       const labelMap = {
         all: tKeyWithFallback("clipboard.filter.all", "全部", "All"),
@@ -1065,6 +1074,11 @@
           "切类型",
           "Switch Type"
         );
+      }
+      if (dom.clipboardIndexingStatus) {
+        const statusText = state.clipboardIndexingStatus || "";
+        dom.clipboardIndexingStatus.hidden = !statusText;
+        dom.clipboardIndexingStatus.textContent = statusText;
       }
 
       const container = dom.clipboardFilterPills || dom.clipboardFilterBar;
@@ -6464,9 +6478,20 @@
         typeof msg.clipboard_explicit_filter === "string" && msg.clipboard_explicit_filter
           ? normalizeClipboardFilter(msg.clipboard_explicit_filter)
           : null;
+      state.clipboardRecentApps = Array.isArray(msg.clipboard_recent_apps)
+        ? msg.clipboard_recent_apps
+            .map((a) => String(a || "").trim())
+            .filter(Boolean)
+        : [];
+      state.clipboardIndexingStatus =
+        typeof msg.clipboard_indexing_status === "string" && msg.clipboard_indexing_status.trim()
+          ? msg.clipboard_indexing_status.trim()
+          : null;
     } else {
       state.clipboardFilter = "all";
       state.clipboardExplicitFilter = null;
+      state.clipboardRecentApps = [];
+      state.clipboardIndexingStatus = null;
     }
     if (q !== "" || msg.show_onboarding) {
       state.quickTourOnly = false;
@@ -6852,16 +6877,153 @@
     "g", "bd", "zh", "gh", "wiki", "map", "译", "翻译", "问",
   ]);
 
-  function computeFilterSuggestions(raw) {
+  function cleanRecentClipboardAppTokens(recentApps) {
+    const seen = new Set();
+    const out = [];
+    for (const rawApp of Array.isArray(recentApps) ? recentApps : []) {
+      const trimmed = String(rawApp || "").trim();
+      if (!trimmed || /[\s:：]/.test(trimmed)) continue;
+      const folded = trimmed.toLowerCase();
+      if (seen.has(folded)) continue;
+      seen.add(folded);
+      out.push(trimmed);
+    }
+    return out;
+  }
+
+  function isClipboardFilterInputActive(raw) {
     if (
-      !raw ||
-      /\s$/.test(raw) ||
-      isAiStreamOpen() ||
-      isScriptOutputOpen() ||
+      state.panelMode === "clipboard" ||
       isClipboardSplitOpen() ||
-      state.panelMode === "clipboard"
+      isClipboardFilterBarVisible()
     ) {
+      return true;
+    }
+    return /^(?:cb|clip|剪贴板)\s+/i.test(String(raw || "").trimStart());
+  }
+
+  function computeClipboardFilterSuggestions(raw, recentApps) {
+    if (!raw || /\s$/.test(raw)) {
       return [];
+    }
+    const lastSpace = raw.search(/\s[^\s]*$/);
+    const prefixBase = lastSpace >= 0 ? raw.slice(0, lastSpace + 1) : "";
+    const token = lastSpace >= 0 ? raw.slice(lastSpace + 1) : raw;
+    const lower = token.toLowerCase();
+    if (!lower || /^[a-z]:[\\/]/.test(lower)) {
+      return [];
+    }
+
+    const labelKind = tKeyWithFallback("filter.hint_kind", "类型", "Type");
+    const labelSize = tKeyWithFallback("filter.hint_size", "大小", "Size");
+    const labelTime = tKeyWithFallback("filter.hint_time", "时间", "Time");
+    const labelApp = tKeyWithFallback("filter.hint_app", "来源应用", "App");
+    const labelImage = tKeyWithFallback("clipboard.filter.image", "图片", "Image");
+
+    if (["k", "ki", "kin", "kind", "t", "ty", "typ", "type"].includes(lower)) {
+      return [
+        { code: "kind:", desc: labelKind, insert: `${prefixBase}kind:`, primary: true },
+        { code: "kind:image", desc: "", insert: `${prefixBase}kind:image ` },
+        { code: "kind:text", desc: "", insert: `${prefixBase}kind:text ` },
+        { code: "kind:file", desc: "", insert: `${prefixBase}kind:file ` },
+        { code: "kind:pin", desc: "", insert: `${prefixBase}kind:pin ` },
+      ];
+    }
+    if (["s", "si", "siz", "size", "sz"].includes(lower)) {
+      return [
+        { code: "size:", desc: labelSize, insert: `${prefixBase}size:`, primary: true },
+        { code: "size:>100kb", desc: "", insert: `${prefixBase}size:>100kb ` },
+        { code: "size:>1mb", desc: "", insert: `${prefixBase}size:>1mb ` },
+        { code: "size:<10kb", desc: "", insert: `${prefixBase}size:<10kb ` },
+      ];
+    }
+    if (
+      [
+        "m", "mo", "mod", "modi", "modif", "modifi", "modifie", "modified",
+        "mt", "mti", "mtim", "mtime",
+        "ti", "tim", "time",
+        "da", "dat", "date",
+      ].includes(lower)
+    ) {
+      return [
+        { code: "time:", desc: labelTime, insert: `${prefixBase}time:`, primary: true },
+        { code: "time:today", desc: "", insert: `${prefixBase}time:today ` },
+        { code: "time:yesterday", desc: "", insert: `${prefixBase}time:yesterday ` },
+        { code: "time:7d", desc: "", insert: `${prefixBase}time:7d ` },
+        { code: "time:30d", desc: "", insert: `${prefixBase}time:30d ` },
+      ];
+    }
+    if (["a", "ap", "app"].includes(lower)) {
+      const hints = [
+        { code: "app:", desc: labelApp, insert: `${prefixBase}app:`, primary: true },
+      ];
+      for (const app of cleanRecentClipboardAppTokens(recentApps).slice(0, 3)) {
+        hints.push({
+          code: `app:${app}`,
+          desc: "",
+          insert: `${prefixBase}app:${app} `,
+        });
+      }
+      return hints;
+    }
+    if (lower === "img") {
+      return [
+        { code: "kind:image", desc: labelImage, insert: `${prefixBase}kind:image `, primary: true },
+      ];
+    }
+
+    const normalized = lower.replace(/：/g, ":");
+    const colonIdx = normalized.indexOf(":");
+    if (colonIdx <= 0) {
+      return [];
+    }
+    const key = normalized.slice(0, colonIdx);
+    const val = normalized.slice(colonIdx + 1);
+    if (["图片", "图", "文本", "文字", "文件", "置顶", "全部"].includes(key)) {
+      return [];
+    }
+    const rawKey = `${key}:`;
+    if (key === "app") {
+      const matches = cleanRecentClipboardAppTokens(recentApps)
+        .filter((app) => {
+          const folded = app.toLowerCase();
+          return folded.startsWith(val) && folded !== val;
+        })
+        .slice(0, 5);
+      return matches.map((app, idx) => ({
+        code: `${rawKey}${app}`,
+        desc: "",
+        insert: `${prefixBase}${rawKey}${app} `,
+        primary: idx === 0,
+      }));
+    }
+
+    let presets = null;
+    if (["kind", "type", "k", "t"].includes(key)) {
+      presets = ["image", "text", "file", "pin"];
+    } else if (["size", "sz", "s"].includes(key)) {
+      presets = [">100kb", ">1mb", "<10kb", "1kb..100kb"];
+    } else if (["time", "modified", "mtime", "date", "mod", "m"].includes(key)) {
+      presets = ["today", "yesterday", "week", "7d", "30d"];
+    }
+    if (!presets) {
+      return [];
+    }
+    const matches = presets.filter((p) => p.startsWith(val) && p !== val);
+    return matches.map((p, idx) => ({
+      code: `${rawKey}${p}`,
+      desc: "",
+      insert: `${prefixBase}${rawKey}${p} `,
+      primary: idx === 0,
+    }));
+  }
+
+  function computeFilterSuggestions(raw) {
+    if (!raw || /\s$/.test(raw) || isAiStreamOpen() || isScriptOutputOpen()) {
+      return [];
+    }
+    if (isClipboardFilterInputActive(raw)) {
+      return computeClipboardFilterSuggestions(raw, state.clipboardRecentApps);
     }
     const trimmedStart = raw.trimStart();
     const parts = trimmedStart.split(/\s+/);
@@ -7956,6 +8118,15 @@
       }
       return;
     }
+    // Clipboard item deletion uses Forward Delete (`Delete`) only — bare `Backspace` always
+    // edits `#search-input` even after ArrowUp/ArrowDown browsing.
+    const cursorAtInputEnd =
+      !dom.searchInput ||
+      !dom.searchInput.value ||
+      (typeof dom.searchInput.selectionStart === "number" &&
+        typeof dom.searchInput.selectionEnd === "number" &&
+        dom.searchInput.selectionStart === dom.searchInput.value.length &&
+        dom.searchInput.selectionEnd === dom.searchInput.value.length);
     if (
       state.panelMode === "clipboard" &&
       !isContextMenuOpen() &&
@@ -7964,8 +8135,8 @@
       !e.altKey &&
       !e.metaKey &&
       !e.shiftKey &&
-      (key === "Delete" || key === "Backspace") &&
-      (state.navigatedSelection || !(dom.searchInput && dom.searchInput.value))
+      key === "Delete" &&
+      (state.navigatedSelection || !(dom.searchInput && dom.searchInput.value) || cursorAtInputEnd)
     ) {
       e.preventDefault();
       if (!e.repeat) requestClipDeletion();
@@ -8656,17 +8827,25 @@
       return;
     }
 
-    // Cycle clipboard type filter pills (Tab / Shift+Tab) when in clipboard mode
+    // Clipboard mode Tab: first accept active clipboard filter hint (forward Tab only);
+    // otherwise cycle clipboard type filter pills (Tab / Shift+Tab).
     if (
       key === "Tab" &&
       !e.ctrlKey &&
       !e.altKey &&
       !e.metaKey &&
-      isClipboardFilterBarVisible() &&
+      (isClipboardFilterBarVisible() || isClipboardSplitOpen()) &&
       !isClipboardEditing() &&
       !isContextMenuOpen()
     ) {
       e.preventDefault();
+      if (!e.shiftKey) {
+        const clipSuggestions = computeFilterSuggestions(dom.searchInput.value);
+        if (clipSuggestions.length > 0) {
+          applyFilterSuggestion(clipSuggestions[0]);
+          return;
+        }
+      }
       cycleClipboardFilter(e.shiftKey ? -1 : 1);
       return;
     }

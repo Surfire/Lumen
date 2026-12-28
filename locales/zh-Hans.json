@@ -1360,5 +1360,8 @@
   "clipboard.match.semantic_text": "语义",
   "clipboard.match.semantic_image": "搜图",
   "clipboard.ocr.recognized_title": "识别文字（离线 OCR）",
-  "clipboard.ocr.copy_text": "复制文字"
+  "clipboard.ocr.copy_text": "复制文字",
+  "clipboard.backfill.indexing": "语义索引 {indexed}/{total}…",
+  "filter.hint_time": "时间",
+  "filter.hint_app": "来源应用"
 }

@@ -1360,5 +1360,8 @@
   "clipboard.match.semantic_text": "Semántico",
   "clipboard.match.semantic_image": "Visual",
   "clipboard.ocr.recognized_title": "Texto reconocido (OCR)",
-  "clipboard.ocr.copy_text": "Copiar texto"
+  "clipboard.ocr.copy_text": "Copiar texto",
+  "clipboard.backfill.indexing": "Indexando {indexed}/{total}…",
+  "filter.hint_time": "Fecha",
+  "filter.hint_app": "App"
 }

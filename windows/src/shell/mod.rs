@@ -210,6 +210,31 @@ pub struct AgentFileSearch {
     limit: usize,
 }
 
+/// One existing clipboard image queued for silent background OCR backfill.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipboardBackfillOcrItem {
+    pub id: String,
+    pub image_path: PathBuf,
+}
+
+/// Incremental background backfill plan for existing clipboard history (newest-first).
+#[derive(Clone, Debug)]
+pub struct ClipboardBackfillPlan {
+    pub vectors_db: PathBuf,
+    pub ocr_items: Vec<ClipboardBackfillOcrItem>,
+    pub text_items: Vec<lumen::clipboard_index::ClipboardTextInput>,
+    pub image_items: Vec<lumen::clipboard_index::ClipboardImageInput>,
+    pub cancel: Arc<AtomicBool>,
+}
+
+/// Progress notification posted by the background clipboard backfill worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClipboardBackfillProgress {
+    pub indexed: usize,
+    pub total: usize,
+    pub done: bool,
+}
+
 /// Side-effect commands produced by pure `HostCore` state transitions for the native shell.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
@@ -446,6 +471,7 @@ pub enum HostEffect {
         vectors_db: PathBuf,
         request: lumen::clipboard_index::ClipboardEnrichedRequest,
     },
+    ScheduleClipboardBackfill(ClipboardBackfillPlan),
     IndexClipboardTexts {
         vectors_db: PathBuf,
         items: Vec<lumen::clipboard_index::ClipboardTextInput>,

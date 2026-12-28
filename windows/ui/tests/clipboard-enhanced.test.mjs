@@ -1214,3 +1214,172 @@ test("v0.17.0 clipboard filter bar visibility, pill click, Tab/Shift+Tab cycling
   assert.equal(app.dom.clipboardFilterBar.hidden, false);
   assert.equal(pills[2].getAttribute("aria-selected"), "true");
 });
+
+test("v0.17.0-rc.2 clipboard Tab filter hints bar, dual-mode Tab, recent apps, and indexing progress pill", () => {
+  const { sandbox, postedMessages, runScript } = createAppSandbox();
+  runScript("i18n.js");
+  runScript("keybindings.js");
+  runScript("app.js");
+  const app = sandbox.window.__LUMEN_TEST__.app;
+  app.dom.clipboardFilterBar.appendChild(app.dom.clipboardFilterPills);
+  app.dom.clipboardFilterBar.appendChild(app.dom.clipboardIndexingStatus);
+
+  const sampleClip = {
+    id: "clip-hint-1",
+    kind: "image",
+    preview: "Image",
+    file_path: "C:\\Users\\alice\\AppData\\Local\\Lumen\\clipboard-media\\clip-hint-1.png",
+    source_app: "WeChat",
+    pinned: false,
+    captured_at: 1760000000000,
+    paths: [],
+  };
+
+  // Enter clipboard mode with recent apps and active indexing status pill.
+  app.handleHostMessage(
+    Object.assign(makeClipboardStateUpdate([sampleClip], 0, { locale: "zh-CN", query: "cb " }), {
+      clipboard_filter: "all",
+      clipboard_recent_apps: ["WeChat", "Code", "Chrome"],
+      clipboard_indexing_status: "语义索引 12/43…",
+    })
+  );
+  assert.equal(app.dom.clipboardIndexingStatus.hidden, false);
+  assert.equal(app.dom.clipboardIndexingStatus.textContent, "语义索引 12/43…");
+
+  const typeQuery = (val) => {
+    app.dom.searchInput.value = val;
+    app.dom.searchInput.dispatchEvent({ type: "input" });
+  };
+  const visibleChipCodes = () =>
+    app.dom.filterHintsList
+      .querySelectorAll(".filter-chip-code")
+      .map((el) => el.textContent);
+
+  // 1. `cb k` shows kind: + kind:image/text/file/pin in #filter-hints-strip with Tab badge.
+  typeQuery("cb k");
+  assert.equal(app.dom.filterHintsStrip.hidden, false);
+  assert.deepEqual(visibleChipCodes(), [
+    "kind:",
+    "kind:image",
+    "kind:text",
+    "kind:file",
+    "kind:pin",
+  ]);
+  assert.equal(
+    app.dom.filterHintsList.querySelector(".filter-chip-kbd").textContent,
+    "Tab"
+  );
+
+  // 2. `cb s`, `cb ti`, `cb a` (with recent apps!), and `cb img` show expected suggestions.
+  typeQuery("cb s");
+  assert.deepEqual(visibleChipCodes(), [
+    "size:",
+    "size:>100kb",
+    "size:>1mb",
+    "size:<10kb",
+  ]);
+
+  typeQuery("cb ti");
+  assert.deepEqual(visibleChipCodes(), [
+    "time:",
+    "time:today",
+    "time:yesterday",
+    "time:7d",
+    "time:30d",
+  ]);
+
+  typeQuery("cb a");
+  assert.deepEqual(visibleChipCodes(), [
+    "app:",
+    "app:WeChat",
+    "app:Code",
+    "app:Chrome",
+  ]);
+
+  typeQuery("cb img");
+  assert.deepEqual(visibleChipCodes(), ["kind:image"]);
+
+  // 3. Pressing Tab when hints are visible completes `cb kind:` instead of cycling pill bar!
+  typeQuery("cb k");
+  postedMessages.length = 0;
+  sandbox.document.dispatchDocEvent("keydown", { key: "Tab", shiftKey: false });
+  assert.equal(app.dom.searchInput.value, "cb kind:");
+  assert.ok(
+    !postedMessages.some((m) => m.type === "set_clipboard_filter"),
+    "Tab with active filter hint must NOT cycle clipboard filter pills"
+  );
+  assert.equal(postedMessages[postedMessages.length - 1].type, "query_changed");
+  assert.equal(postedMessages[postedMessages.length - 1].query, "cb kind:");
+
+  // Second Tab completes `cb kind:image ` preserving `cb ` prefix.
+  sandbox.document.dispatchDocEvent("keydown", { key: "Tab", shiftKey: false });
+  assert.equal(app.dom.searchInput.value, "cb kind:image ");
+  assert.equal(app.dom.filterHintsStrip.hidden, true);
+
+  // 4. Pressing Tab when NO hints are visible cycles clipboard filter pills (`all -> text`),
+  //    and Shift+Tab ALWAYS cycles backwards (`text -> all`) even when hints are visible!
+  postedMessages.length = 0;
+  sandbox.document.dispatchDocEvent("keydown", { key: "Tab", shiftKey: false });
+  assert.deepEqual(postedMessages[postedMessages.length - 1], {
+    type: "set_clipboard_filter",
+    filter: "text",
+  });
+
+  typeQuery("剪贴板 k");
+  assert.equal(app.dom.filterHintsStrip.hidden, false);
+  postedMessages.length = 0;
+  sandbox.document.dispatchDocEvent("keydown", { key: "Tab", shiftKey: true });
+  assert.deepEqual(postedMessages[postedMessages.length - 1], {
+    type: "set_clipboard_filter",
+    filter: "all",
+  });
+
+  // 5. `#clipboard-indexing-status` hides cleanly when clipboard_indexing_status becomes null/absent.
+  app.handleHostMessage({
+    type: "results_update",
+    query: "cb ",
+    scope_stack: [],
+    results: [
+      {
+        id: sampleClip.id,
+        kind: "clipboard_item",
+        title: "Image",
+        subtitle: "WeChat",
+      },
+    ],
+    selected_index: 0,
+    panel_mode: "clipboard",
+    clipboard_items: [sampleClip],
+    clipboard_filter: "all",
+    clipboard_recent_apps: ["WeChat"],
+    clipboard_indexing_status: null,
+    query_gen: 10,
+    results_gen: 10,
+  });
+  assert.equal(app.dom.clipboardIndexingStatus.hidden, true);
+  assert.equal(app.dom.clipboardIndexingStatus.textContent, "");
+
+  // 6. Bare Backspace after navigating clipboard rows NEVER opens delete confirmation;
+  //    only Forward Delete (`Delete`) triggers clip deletion.
+  app.dom.deleteDialog.showModal = () => {
+    app.dom.deleteDialog.open = true;
+  };
+  app.dom.deleteDialog.close = () => {
+    app.dom.deleteDialog.open = false;
+  };
+  app.dom.deleteDialog.open = false;
+  typeQuery("cb img");
+  sandbox.document.dispatchDocEvent("keydown", { key: "ArrowDown" });
+  sandbox.document.dispatchDocEvent("keydown", { key: "Backspace", code: "Backspace" });
+  assert.equal(
+    app.dom.deleteDialog.open,
+    false,
+    "Backspace while browsing clipboard must edit search input, not prompt to delete clip"
+  );
+  sandbox.document.dispatchDocEvent("keydown", { key: "Delete", code: "Delete" });
+  assert.equal(
+    app.dom.deleteDialog.open,
+    true,
+    "Forward Delete (Del) must prompt to delete the selected clip"
+  );
+});

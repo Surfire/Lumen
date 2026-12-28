@@ -458,6 +458,7 @@ pub(super) enum AuxHostEvent {
         generation: u64,
         hits: Vec<lumen_domain::clipboard_search::ClipboardSearchHit>,
     },
+    ClipboardBackfillProgress(ClipboardBackfillProgress),
     BrowserTabCopyResolved {
         text: String,
         toast: String,
@@ -4367,6 +4368,13 @@ impl ShellRuntime {
                         .handle_clipboard_enriched_search_completed(generation, hits);
                     self.execute_effects(effects);
                 }
+                AuxHostEvent::ClipboardBackfillProgress(progress) => {
+                    let effects = self
+                        .core
+                        .borrow_mut()
+                        .handle_clipboard_backfill_progress(progress);
+                    self.execute_effects(effects);
+                }
                 AuxHostEvent::BrowserTabCopyResolved { text, toast } => {
                     self.copy_text_with_toast(&text, Some(toast));
                 }
@@ -5107,6 +5115,9 @@ impl ShellRuntime {
                 } => {
                     self.schedule_clipboard_enriched_search(generation, vectors_db, request);
                 }
+                HostEffect::ScheduleClipboardBackfill(plan) => {
+                    self.spawn_clipboard_backfill(plan);
+                }
                 HostEffect::IndexClipboardTexts { vectors_db, items } => {
                     let engine = self.core.borrow().engine().clone();
                     let _ = std::thread::Builder::new()
@@ -5218,11 +5229,105 @@ impl ShellRuntime {
         }
     }
 
+    fn spawn_clipboard_backfill(&self, plan: ClipboardBackfillPlan) {
+        for ocr in plan.ocr_items {
+            self.enqueue_background_clipboard_ocr(ocr.id, ocr.image_path);
+        }
+        let total = plan.text_items.len() + plan.image_items.len();
+        if total == 0 {
+            return;
+        }
+        let engine = self.core.borrow().engine().clone();
+        let shutdown_flag = Arc::clone(&self.shutdown_flag);
+        let cancel = plan.cancel;
+        let vectors_db = plan.vectors_db;
+        let text_items = plan.text_items;
+        let image_items = plan.image_items;
+        let tx = self.aux_tx.clone();
+        let hwnd_raw = self.hwnd.get();
+        let spawn_res = std::thread::Builder::new()
+            .name("lumen-win-clip-backfill".to_string())
+            .spawn(move || {
+                let mut indexed = 0usize;
+                for chunk in text_items.chunks(16) {
+                    if shutdown_flag.load(Ordering::Acquire)
+                        || cancel.load(Ordering::Acquire)
+                        || engine.is_gemma_stop_requested()
+                    {
+                        break;
+                    }
+                    match engine.index_clipboard_texts_background(&vectors_db, chunk, 16) {
+                        Ok(written) => {
+                            indexed = indexed.saturating_add(chunk.len()).min(total);
+                            if written > 0 && !shutdown_flag.load(Ordering::Acquire) {
+                                let _ = tx.send(AuxHostEvent::ClipboardBackfillProgress(
+                                    ClipboardBackfillProgress {
+                                        indexed,
+                                        total,
+                                        done: false,
+                                    },
+                                ));
+                                post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                for chunk in image_items.chunks(4) {
+                    if shutdown_flag.load(Ordering::Acquire)
+                        || cancel.load(Ordering::Acquire)
+                        || engine.is_gemma_stop_requested()
+                    {
+                        break;
+                    }
+                    match engine.index_clipboard_images_background(&vectors_db, chunk, 4) {
+                        Ok(written) => {
+                            indexed = indexed.saturating_add(chunk.len()).min(total);
+                            if written > 0 && !shutdown_flag.load(Ordering::Acquire) {
+                                let _ = tx.send(AuxHostEvent::ClipboardBackfillProgress(
+                                    ClipboardBackfillProgress {
+                                        indexed,
+                                        total,
+                                        done: false,
+                                    },
+                                ));
+                                post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if !shutdown_flag.load(Ordering::Acquire) {
+                    let _ = tx.send(AuxHostEvent::ClipboardBackfillProgress(
+                        ClipboardBackfillProgress {
+                            indexed,
+                            total,
+                            done: true,
+                        },
+                    ));
+                    post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
+                }
+            });
+        if spawn_res.is_err() && !self.shutdown_flag.load(Ordering::Acquire) {
+            let _ = self.aux_tx.send(AuxHostEvent::ClipboardBackfillProgress(
+                ClipboardBackfillProgress {
+                    indexed: 0,
+                    total,
+                    done: true,
+                },
+            ));
+            post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
+        }
+    }
+
     fn enqueue_background_clipboard_ocr(&self, clip_id: String, image_path: PathBuf) {
         {
             let (lock, cvar) = &*self.pending_clipboard_bg_ocr;
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.len() >= 16 {
+            if guard.iter().any(|(existing_id, _)| existing_id == &clip_id) {
+                return;
+            }
+            if guard.len() >= 256 {
                 guard.pop_front();
             }
             guard.push_back((clip_id, image_path));
@@ -5305,6 +5410,7 @@ impl ShellRuntime {
             let mut core = self.core.borrow_mut();
             core.cancel_preview_hydration();
             core.cancel_preview_render();
+            core.cancel_clipboard_backfill();
             core.next_search_gen();
             core.cancel_ai_prompt();
             core.shutdown_agent_runtime();
@@ -5697,6 +5803,15 @@ pub fn run_desktop_shell(start_hidden: bool) -> Result<()> {
     runtime.spawn_search_worker();
     runtime.spawn_preview_worker();
     runtime.spawn_show_probe_worker();
+
+    // Kick off incremental background clipboard backfill (OCR + text/image vectors) if needed.
+    if let Some(backfill) = runtime
+        .core
+        .borrow_mut()
+        .build_schedule_clipboard_backfill_effect()
+    {
+        runtime.execute_effects(vec![backfill]);
+    }
 
     // Start in-process background scanner + watcher notifying UI thread via coalesced PostMessageW.
     let hwnd_raw = hwnd.0 as isize;

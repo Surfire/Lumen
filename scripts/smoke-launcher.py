@@ -25,11 +25,14 @@ class GuiTranslationFixture(BaseHTTPRequestHandler):
 
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        source = request["messages"][1]["content"]
+        raw_user = request["messages"][1]["content"]
         root = self.server.root
         if "You are Lumen AI" in request["messages"][0]["content"] or "You have no live sources" in request["messages"][0]["content"]:
-            self.reply_qa(request, source, root)
+            self.reply_qa(request, raw_user, root)
             return
+        prefix, suffix = "<source_text>\n", "\n</source_text>"
+        assert raw_user.startswith(prefix) and raw_user.endswith(suffix), raw_user
+        source = raw_user[len(prefix):-len(suffix)]
         self.server.requests.append((self.path, request))
         (root / "translation-request-started").touch()
         assert self.headers["Authorization"] == "Bearer synthetic-smoke-key"
@@ -107,7 +110,9 @@ def verify_gui_translation(root, language):
                 assert path == "/translated/v1/chat/completions"
                 assert request["model"] == "sandbox-model"
                 assert direction in request["messages"][0]["content"]
-                assert request["messages"][1]["content"] == source
+                assert "Output ONLY the translated text itself" in request["messages"][0]["content"]
+                assert request["messages"][1]["content"] == f"<source_text>\n{source}\n</source_text>"
+                assert abs(request.get("temperature", -1) - 0.2) < 1e-4, request
         finally:
             server.shutdown()
             worker.join()

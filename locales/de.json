@@ -1363,5 +1363,20 @@
   "clipboard.ocr.copy_text": "Text kopieren",
   "clipboard.backfill.indexing": "Indizierung {indexed}/{total}…",
   "filter.hint_time": "Zeit",
-  "filter.hint_app": "App"
+  "filter.hint_app": "App",
+  "filter.hint_sort": "Sortieren",
+  "sort.label": "Sortieren",
+  "sort.relevance": "Relevanz",
+  "sort.time_desc": "Geändert: Neueste",
+  "sort.time_asc": "Geändert: Älteste",
+  "sort.size_desc": "Größe: Größte",
+  "sort.size_asc": "Größe: Kleinste",
+  "sort.pill.time_desc": "Zeit ↓",
+  "sort.pill.time_asc": "Zeit ↑",
+  "sort.pill.size_desc": "Größe ↓",
+  "sort.pill.size_asc": "Größe ↑",
+  "clipboard.sort.aria": "Zwischenablage sortieren",
+  "clipboard.sort.default": "Standard",
+  "clipboard.sort.newest": "Neueste",
+  "clipboard.sort.oldest": "Älteste"
 }

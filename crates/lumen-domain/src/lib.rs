@@ -21,3 +21,5 @@ pub mod snippets;
 pub mod translation_prompt;
 pub mod update_envelope;
 pub mod window_layout;
+
+pub use search_fusion::SearchSort;

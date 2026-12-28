@@ -7,11 +7,129 @@
 //!    and RAG retrieval paths.
 
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
 /// Default Reciprocal Rank Fusion smoothing constant (`1 / (k + rank)`).
 pub const DEFAULT_RRF_K: f64 = 60.0;
+
+/// User-selectable search result sort order shared across file search, clipboard search,
+/// external volumes, and cross-platform FFI boundaries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchSort {
+    #[default]
+    Relevance,
+    TimeDesc,
+    TimeAsc,
+    SizeDesc,
+    SizeAsc,
+}
+
+impl SearchSort {
+    /// Parse a single whitespace-delimited `sort:...` token (accepting ASCII `:` and full-width `：`).
+    pub fn parse_token(word: &str) -> Option<Self> {
+        let lower = word.to_ascii_lowercase();
+        let rest = lower
+            .strip_prefix("sort:")
+            .or_else(|| lower.strip_prefix("sort："))?;
+        match rest {
+            "relevance" | "default" | "rel" => Some(Self::Relevance),
+            "time" | "mtime" | "date" | "new" | "newest" | "recent" | "time-desc"
+            | "mtime-desc" | "date-desc" => Some(Self::TimeDesc),
+            "time-asc" | "mtime-asc" | "date-asc" | "old" | "oldest" => Some(Self::TimeAsc),
+            "size" | "big" | "large" | "largest" | "size-desc" => Some(Self::SizeDesc),
+            "size-asc" | "small" | "smallest" => Some(Self::SizeAsc),
+            _ => None,
+        }
+    }
+
+    /// Canonical inline query token for an explicit sort mode (`None` for `Relevance`).
+    #[inline]
+    pub const fn canonical_token(self) -> Option<&'static str> {
+        match self {
+            Self::Relevance => None,
+            Self::TimeDesc => Some("sort:time"),
+            Self::TimeAsc => Some("sort:time-asc"),
+            Self::SizeDesc => Some("sort:size"),
+            Self::SizeAsc => Some("sort:size-asc"),
+        }
+    }
+
+    /// Returns `true` when an explicit time or size sort overrides relevance ranking.
+    #[inline]
+    pub const fn is_explicit(self) -> bool {
+        !matches!(self, Self::Relevance)
+    }
+}
+
+/// Compare two file search candidates by an explicit [`SearchSort`] with strict `NULLS LAST`
+/// semantics for BOTH ascending and descending orders.
+///
+/// - `TimeDesc` / `TimeAsc`: missing or non-positive `mtime` (`None` or `<= 0`) always sorts last.
+/// - `SizeDesc` / `SizeAsc`: directories (`is_dir == true`) and unknown sizes (`size == None`)
+///   always sort last; equal sizes tie-break by `mtime` descending.
+/// - `Relevance`: returns `Ordering::Equal` so callers preserve relevance order.
+#[inline]
+pub fn compare_file_sort_meta(
+    sort: SearchSort,
+    a_mtime: Option<i64>,
+    a_size: Option<u64>,
+    a_is_dir: bool,
+    b_mtime: Option<i64>,
+    b_size: Option<u64>,
+    b_is_dir: bool,
+) -> Ordering {
+    match sort {
+        SearchSort::Relevance => Ordering::Equal,
+        SearchSort::TimeDesc => {
+            let a_t = a_mtime.filter(|&t| t > 0);
+            let b_t = b_mtime.filter(|&t| t > 0);
+            a_t.is_none()
+                .cmp(&b_t.is_none())
+                .then_with(|| b_t.cmp(&a_t))
+        }
+        SearchSort::TimeAsc => {
+            let a_t = a_mtime.filter(|&t| t > 0);
+            let b_t = b_mtime.filter(|&t| t > 0);
+            a_t.is_none()
+                .cmp(&b_t.is_none())
+                .then_with(|| a_t.cmp(&b_t))
+        }
+        SearchSort::SizeDesc => {
+            let a_s = (!a_is_dir).then_some(a_size).flatten();
+            let b_s = (!b_is_dir).then_some(b_size).flatten();
+            let a_t = a_mtime.unwrap_or(0).max(0);
+            let b_t = b_mtime.unwrap_or(0).max(0);
+            a_s.is_none()
+                .cmp(&b_s.is_none())
+                .then_with(|| b_s.cmp(&a_s))
+                .then_with(|| b_t.cmp(&a_t))
+        }
+        SearchSort::SizeAsc => {
+            let a_s = (!a_is_dir).then_some(a_size).flatten();
+            let b_s = (!b_is_dir).then_some(b_size).flatten();
+            let a_t = a_mtime.unwrap_or(0).max(0);
+            let b_t = b_mtime.unwrap_or(0).max(0);
+            a_s.is_none()
+                .cmp(&b_s.is_none())
+                .then_with(|| a_s.cmp(&b_s))
+                .then_with(|| b_t.cmp(&a_t))
+        }
+    }
+}
+
+/// Sort metadata extracted from a lexical search item for [`fuse_lexical_lanes_sorted`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LexicalSortMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    #[serde(default)]
+    pub is_dir: bool,
+}
 
 /// Returns `true` when `matched_by` represents a weak parent-directory path match
 /// that must rank below body-text matches and never suppress semantic recall.
@@ -31,7 +149,7 @@ pub struct LexicalItem<T> {
     pub value: T,
 }
 
-/// Options governing [`fuse_lexical_lanes`] and [`fuse_lexical_order`].
+/// Options governing [`fuse_lexical_lanes`], [`fuse_lexical_lanes_sorted`], and [`fuse_lexical_order`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LexicalFusionOptions {
     /// Whether weak parent-path matches may fill remaining slots after strong names and body text.
@@ -39,6 +157,8 @@ pub struct LexicalFusionOptions {
     pub include_weak_paths: bool,
     /// Maximum number of fused items to return.
     pub limit: usize,
+    /// Sort mode applied across deduplicated lexical buckets (`Relevance` preserves lane order).
+    pub sort: SearchSort,
 }
 
 impl LexicalFusionOptions {
@@ -47,7 +167,14 @@ impl LexicalFusionOptions {
         Self {
             include_weak_paths,
             limit,
+            sort: SearchSort::Relevance,
         }
+    }
+
+    #[inline]
+    pub const fn with_sort(mut self, sort: SearchSort) -> Self {
+        self.sort = sort;
+        self
     }
 }
 
@@ -145,6 +272,124 @@ where
     out
 }
 
+/// Fuse lexical name-lane and body-text-lane items with optional explicit sorting.
+///
+/// - When `options.sort == SearchSort::Relevance`, delegates directly to [`fuse_lexical_lanes`].
+/// - When `options.sort.is_explicit()`, deduplicates `name_hits` + `text_hits` by `key`, promotes
+///   any weak parent-path name hit that also matches in `text_hits` to direct (`!is_weak_path`)
+///   while merging evidence via `merge_evidence`, keeps direct matches ahead of optional weak-path
+///   matches, sorts each bucket stably by [`compare_file_sort_meta`] (tie-break by `key`), and
+///   truncates to `options.limit`.
+pub fn fuse_lexical_lanes_sorted<T, F, M>(
+    name_hits: Vec<LexicalItem<T>>,
+    text_hits: Vec<LexicalItem<T>>,
+    options: LexicalFusionOptions,
+    mut merge_evidence: F,
+    meta: M,
+) -> Vec<T>
+where
+    F: FnMut(&mut T, T),
+    M: Fn(&T) -> LexicalSortMeta,
+{
+    if !options.sort.is_explicit() {
+        return fuse_lexical_lanes(name_hits, text_hits, options, merge_evidence);
+    }
+    if options.limit == 0 || (name_hits.is_empty() && text_hits.is_empty()) {
+        return Vec::new();
+    }
+
+    struct Entry<T> {
+        key: String,
+        is_weak_path: bool,
+        value: T,
+    }
+
+    let mut entries: Vec<Entry<T>> =
+        Vec::with_capacity(name_hits.len().saturating_add(text_hits.len()));
+    let mut index_by_key: HashMap<String, usize> =
+        HashMap::with_capacity(name_hits.len().saturating_add(text_hits.len()));
+
+    for item in name_hits {
+        if let Some(&idx) = index_by_key.get(&item.key) {
+            if entries[idx].is_weak_path && !item.is_weak_path {
+                entries[idx].is_weak_path = false;
+                entries[idx].value = item.value;
+            }
+        } else {
+            let idx = entries.len();
+            index_by_key.insert(item.key.clone(), idx);
+            entries.push(Entry {
+                key: item.key,
+                is_weak_path: item.is_weak_path,
+                value: item.value,
+            });
+        }
+    }
+
+    let mut seen_text: HashSet<String> = HashSet::with_capacity(text_hits.len());
+    for item in text_hits {
+        if !seen_text.insert(item.key.clone()) {
+            continue;
+        }
+        if let Some(&idx) = index_by_key.get(&item.key) {
+            entries[idx].is_weak_path = false;
+            merge_evidence(&mut entries[idx].value, item.value);
+        } else {
+            let idx = entries.len();
+            index_by_key.insert(item.key.clone(), idx);
+            entries.push(Entry {
+                key: item.key,
+                is_weak_path: false,
+                value: item.value,
+            });
+        }
+    }
+
+    let mut direct: Vec<(String, LexicalSortMeta, T)> = Vec::with_capacity(entries.len());
+    let mut weak: Vec<(String, LexicalSortMeta, T)> = Vec::new();
+    for entry in entries {
+        let sort_meta = meta(&entry.value);
+        if entry.is_weak_path {
+            if options.include_weak_paths {
+                weak.push((entry.key, sort_meta, entry.value));
+            }
+        } else {
+            direct.push((entry.key, sort_meta, entry.value));
+        }
+    }
+
+    let sort = options.sort;
+    let cmp_bucket = |a: &(String, LexicalSortMeta, T), b: &(String, LexicalSortMeta, T)| {
+        compare_file_sort_meta(
+            sort,
+            a.1.mtime,
+            a.1.size_bytes,
+            a.1.is_dir,
+            b.1.mtime,
+            b.1.size_bytes,
+            b.1.is_dir,
+        )
+        .then_with(|| a.0.cmp(&b.0))
+    };
+    direct.sort_by(cmp_bucket);
+    if !weak.is_empty() {
+        weak.sort_by(cmp_bucket);
+    }
+
+    let capacity = options.limit.min(direct.len().saturating_add(weak.len()));
+    let mut out = Vec::with_capacity(capacity);
+    for (_, _, value) in direct.into_iter().take(options.limit) {
+        out.push(value);
+    }
+    if out.len() < options.limit {
+        let remaining = options.limit - out.len();
+        for (_, _, value) in weak.into_iter().take(remaining) {
+            out.push(value);
+        }
+    }
+    out
+}
+
 /// Count strong lexical hits (excluding weak parent-path filler) for semantic fallback gating.
 #[inline]
 pub fn strong_lexical_count<T>(items: &[T], is_weak_path: impl Fn(&T) -> bool) -> usize {
@@ -157,6 +402,12 @@ pub struct LexicalKeyInput {
     pub key: String,
     #[serde(default)]
     pub is_weak_path: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    #[serde(default)]
+    pub is_dir: bool,
 }
 
 /// Source lane identifier returned by [`fuse_lexical_order`].
@@ -195,11 +446,18 @@ pub fn fuse_lexical_order(
         .map(|(index, entry)| LexicalItem {
             key: entry.key.clone(),
             is_weak_path: entry.is_weak_path,
-            value: FusedLexicalRef {
-                source: LexicalLaneSource::Name,
-                index,
-                merged_text_index: None,
-            },
+            value: (
+                FusedLexicalRef {
+                    source: LexicalLaneSource::Name,
+                    index,
+                    merged_text_index: None,
+                },
+                LexicalSortMeta {
+                    mtime: entry.mtime,
+                    size_bytes: entry.size_bytes,
+                    is_dir: entry.is_dir,
+                },
+            ),
         })
         .collect();
     let text_items = text_hits
@@ -208,19 +466,42 @@ pub fn fuse_lexical_order(
         .map(|(index, entry)| LexicalItem {
             key: entry.key.clone(),
             is_weak_path: false,
-            value: FusedLexicalRef {
-                source: LexicalLaneSource::Text,
-                index,
-                merged_text_index: None,
-            },
+            value: (
+                FusedLexicalRef {
+                    source: LexicalLaneSource::Text,
+                    index,
+                    merged_text_index: None,
+                },
+                LexicalSortMeta {
+                    mtime: entry.mtime,
+                    size_bytes: entry.size_bytes,
+                    is_dir: entry.is_dir,
+                },
+            ),
         })
         .collect();
 
-    let items = fuse_lexical_lanes(name_items, text_items, options, |existing, text_ref| {
-        if existing.merged_text_index.is_none() {
-            existing.merged_text_index = Some(text_ref.index);
-        }
-    });
+    let items: Vec<FusedLexicalRef> = fuse_lexical_lanes_sorted(
+        name_items,
+        text_items,
+        options,
+        |existing, text_item| {
+            existing.1.mtime = existing.1.mtime.or(text_item.1.mtime);
+            existing.1.size_bytes = existing.1.size_bytes.or(text_item.1.size_bytes);
+            existing.1.is_dir = existing.1.is_dir && text_item.1.is_dir;
+            if matches!(existing.0.source, LexicalLaneSource::Name)
+                && name_hits[existing.0.index].is_weak_path
+            {
+                existing.0 = text_item.0;
+            } else if existing.0.merged_text_index.is_none() {
+                existing.0.merged_text_index = Some(text_item.0.index);
+            }
+        },
+        |entry| entry.1,
+    )
+    .into_iter()
+    .map(|(item, _)| item)
+    .collect();
     let strong_count = strong_lexical_count(&items, |entry| {
         matches!(entry.source, LexicalLaneSource::Name) && name_hits[entry.index].is_weak_path
     });
@@ -451,24 +732,39 @@ mod tests {
             LexicalKeyInput {
                 key: "/a.txt".into(),
                 is_weak_path: false,
+                mtime: None,
+                size_bytes: None,
+                is_dir: false,
             },
             LexicalKeyInput {
                 key: "/dir/weak1.txt".into(),
                 is_weak_path: true,
+                mtime: None,
+                size_bytes: None,
+                is_dir: false,
             },
             LexicalKeyInput {
                 key: "/dir/weak2.txt".into(),
                 is_weak_path: true,
+                mtime: None,
+                size_bytes: None,
+                is_dir: false,
             },
         ];
         let texts = vec![
             LexicalKeyInput {
                 key: "/a.txt".into(),
                 is_weak_path: false,
+                mtime: None,
+                size_bytes: None,
+                is_dir: false,
             },
             LexicalKeyInput {
                 key: "/body.md".into(),
                 is_weak_path: false,
+                mtime: None,
+                size_bytes: None,
+                is_dir: false,
             },
         ];
 
@@ -490,6 +786,245 @@ mod tests {
                 FusedLexicalRef {
                     source: LexicalLaneSource::Name,
                     index: 1,
+                    merged_text_index: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn search_sort_token_parsing_and_nulls_last_comparator() {
+        assert_eq!(
+            SearchSort::parse_token("sort:relevance"),
+            Some(SearchSort::Relevance)
+        );
+        assert_eq!(
+            SearchSort::parse_token("SORT:DEFAULT"),
+            Some(SearchSort::Relevance)
+        );
+        assert_eq!(
+            SearchSort::parse_token("sort：rel"),
+            Some(SearchSort::Relevance)
+        );
+        for tok in [
+            "sort:time",
+            "sort:mtime",
+            "sort:date",
+            "sort:new",
+            "sort:newest",
+            "sort:recent",
+            "sort:time-desc",
+            "sort:mtime-desc",
+            "sort:date-desc",
+            "SORT：TIME",
+        ] {
+            assert_eq!(
+                SearchSort::parse_token(tok),
+                Some(SearchSort::TimeDesc),
+                "{tok}"
+            );
+        }
+        for tok in [
+            "sort:time-asc",
+            "sort:mtime-asc",
+            "sort:date-asc",
+            "sort:old",
+            "sort:oldest",
+        ] {
+            assert_eq!(
+                SearchSort::parse_token(tok),
+                Some(SearchSort::TimeAsc),
+                "{tok}"
+            );
+        }
+        for tok in [
+            "sort:size",
+            "sort:big",
+            "sort:large",
+            "sort:largest",
+            "sort:size-desc",
+        ] {
+            assert_eq!(
+                SearchSort::parse_token(tok),
+                Some(SearchSort::SizeDesc),
+                "{tok}"
+            );
+        }
+        for tok in ["sort:size-asc", "sort:small", "sort:smallest"] {
+            assert_eq!(
+                SearchSort::parse_token(tok),
+                Some(SearchSort::SizeAsc),
+                "{tok}"
+            );
+        }
+        assert_eq!(SearchSort::parse_token("sort:unknown"), None);
+        assert_eq!(SearchSort::parse_token("time"), None);
+
+        assert_eq!(SearchSort::Relevance.canonical_token(), None);
+        assert_eq!(SearchSort::TimeDesc.canonical_token(), Some("sort:time"));
+        assert_eq!(SearchSort::TimeAsc.canonical_token(), Some("sort:time-asc"));
+        assert_eq!(SearchSort::SizeDesc.canonical_token(), Some("sort:size"));
+        assert_eq!(SearchSort::SizeAsc.canonical_token(), Some("sort:size-asc"));
+
+        // NULLS LAST in BOTH Asc and Desc for time and size (including dirs and mtime<=0).
+        assert_eq!(
+            compare_file_sort_meta(
+                SearchSort::TimeDesc,
+                Some(100),
+                None,
+                false,
+                Some(0),
+                None,
+                false
+            ),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_file_sort_meta(
+                SearchSort::TimeAsc,
+                Some(100),
+                None,
+                false,
+                None,
+                None,
+                false
+            ),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_file_sort_meta(
+                SearchSort::TimeAsc,
+                Some(100),
+                None,
+                false,
+                Some(200),
+                None,
+                false
+            ),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_file_sort_meta(
+                SearchSort::SizeDesc,
+                Some(50),
+                Some(100),
+                false,
+                Some(999),
+                Some(500),
+                true
+            ),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_file_sort_meta(
+                SearchSort::SizeAsc,
+                Some(50),
+                Some(100),
+                false,
+                Some(999),
+                None,
+                false
+            ),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_file_sort_meta(
+                SearchSort::SizeAsc,
+                Some(50),
+                Some(100),
+                false,
+                Some(999),
+                Some(200),
+                false
+            ),
+            Ordering::Less
+        );
+        // Tie-break equal size by newer mtime first.
+        assert_eq!(
+            compare_file_sort_meta(
+                SearchSort::SizeAsc,
+                Some(200),
+                Some(100),
+                false,
+                Some(100),
+                Some(100),
+                false
+            ),
+            Ordering::Less
+        );
+    }
+
+    #[test]
+    fn fuse_lexical_order_sorted_merges_monotonically_and_promotes_weak_path_body_hit() {
+        let names = vec![
+            LexicalKeyInput {
+                key: "/small-name.txt".into(),
+                is_weak_path: false,
+                mtime: Some(100),
+                size_bytes: Some(100),
+                is_dir: false,
+            },
+            LexicalKeyInput {
+                key: "/dir/promoted.txt".into(),
+                is_weak_path: true,
+                mtime: Some(500),
+                size_bytes: Some(5000),
+                is_dir: false,
+            },
+            LexicalKeyInput {
+                key: "/dir/weak-huge.bin".into(),
+                is_weak_path: true,
+                mtime: Some(900),
+                size_bytes: Some(9_000_000),
+                is_dir: false,
+            },
+        ];
+        let texts = vec![
+            LexicalKeyInput {
+                key: "/dir/promoted.txt".into(),
+                is_weak_path: false,
+                mtime: Some(500),
+                size_bytes: None,
+                is_dir: false,
+            },
+            LexicalKeyInput {
+                key: "/big-body.md".into(),
+                is_weak_path: false,
+                mtime: Some(200),
+                size_bytes: Some(10_000),
+                is_dir: false,
+            },
+        ];
+
+        let order = fuse_lexical_order(
+            &names,
+            &texts,
+            LexicalFusionOptions::new(true, 10).with_sort(SearchSort::SizeDesc),
+        );
+        // Direct bucket sorted by size DESC: /big-body.md (10k) -> /dir/promoted.txt (5k, promoted!) -> /small-name.txt (100),
+        // then weak bucket: /dir/weak-huge.bin (9M stays behind direct matches!).
+        assert_eq!(order.strong_count, 3);
+        assert_eq!(
+            order.items,
+            vec![
+                FusedLexicalRef {
+                    source: LexicalLaneSource::Text,
+                    index: 1,
+                    merged_text_index: None,
+                },
+                FusedLexicalRef {
+                    source: LexicalLaneSource::Text,
+                    index: 0,
+                    merged_text_index: None,
+                },
+                FusedLexicalRef {
+                    source: LexicalLaneSource::Name,
+                    index: 0,
+                    merged_text_index: None,
+                },
+                FusedLexicalRef {
+                    source: LexicalLaneSource::Name,
+                    index: 2,
                     merged_text_index: None,
                 },
             ]

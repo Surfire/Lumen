@@ -1129,7 +1129,12 @@ fn append_mounted(
     // Old releases allowed raw /Volumes scopes in the main catalog. Only
     // the separately opted-in catalog can now publish one of those paths.
     hits.retain(|hit| !is_external(Path::new(&hit.path)));
-    if !matches!(mode, Mode::Name | Mode::All) || hits.len() >= limit {
+    let sort = crate::query::Terms::parse(&crate::norm(query.trim()))
+        .map_or(lumen_domain::SearchSort::Relevance, |terms| terms.sort);
+    if !matches!(mode, Mode::Name | Mode::All)
+        || limit == 0
+        || (!sort.is_explicit() && hits.len() >= limit)
+    {
         return;
     }
     let Ok(mut lease) = CacheLease::acquire(database) else {
@@ -1137,6 +1142,11 @@ fn append_mounted(
     };
     let cache = lease.cache.as_mut().unwrap();
     cache.refresh_sidecars(&lease.key);
+    let fetch_limit = if sort.is_explicit() {
+        limit.clamp(1, 100)
+    } else {
+        100
+    };
     let candidates: Vec<_> = cache
         .active_indices()
         .into_iter()
@@ -1144,7 +1154,8 @@ fn append_mounted(
             let sidecar = &cache.sidecars[sidecar_idx];
             let volume = sidecar.mount.clone()?;
             let found =
-                super::search_with_names(&sidecar.conn, query, Mode::Name, 100, None, None).ok()?;
+                super::search_with_names(&sidecar.conn, query, Mode::Name, fetch_limit, None, None)
+                    .ok()?;
             (!found.is_empty()).then_some(Candidates {
                 sidecar: sidecar_idx,
                 reg_version: sidecar.reg_version,
@@ -1153,6 +1164,49 @@ fn append_mounted(
             })
         })
         .collect();
+    if sort.is_explicit() {
+        let budget = limit;
+        let ext_hits: Vec<Hit> = filter_mounted(
+            &lease.key,
+            cache,
+            candidates,
+            mount_state,
+            |hit| Path::new(&hit.path),
+            |conn, catalog, volume, found| {
+                check(conn, catalog, volume, found, budget);
+            },
+        )
+        .collect();
+        if !ext_hits.is_empty() {
+            let mut seen: std::collections::HashSet<String> =
+                hits.iter().map(|hit| hit.path.clone()).collect();
+            for hit in ext_hits {
+                if seen.insert(hit.path.clone()) {
+                    hits.push(hit);
+                }
+            }
+            hits.sort_by(|a, b| {
+                let a_weak = lumen_domain::search_fusion::is_weak_path_match(&a.matched_by);
+                let b_weak = lumen_domain::search_fusion::is_weak_path_match(&b.matched_by);
+                a_weak
+                    .cmp(&b_weak)
+                    .then_with(|| {
+                        lumen_domain::search_fusion::compare_file_sort_meta(
+                            sort,
+                            a.mtime,
+                            a.size_bytes,
+                            a.kind == "directory",
+                            b.mtime,
+                            b.size_bytes,
+                            b.kind == "directory",
+                        )
+                    })
+                    .then_with(|| a.path.cmp(&b.path))
+            });
+            hits.truncate(limit);
+        }
+        return;
+    }
     let budget = limit - hits.len();
     hits.extend(
         filter_mounted(
@@ -2205,6 +2259,124 @@ mod tests {
         );
         let survived_names: Vec<_> = survived.into_iter().map(|h| h.name).collect();
         assert_eq!(survived_names, ["budget-b3.txt", "budget-b4.txt"]);
+    }
+
+    #[test]
+    fn explicit_sort_merges_external_volume_hits_even_when_main_hits_fill_limit() {
+        let _cache_guard = lock_cache_tests();
+        let scratch = Scratch::new();
+        let primary = scratch.0.join("index.sqlite");
+        let directory = folder(&primary).unwrap();
+        crate::secure_dir(&directory).unwrap();
+
+        let root_ext = PathBuf::from("/Volumes/Lumen-Sort-Ext");
+        let vol_ext = macos::network_mount(&root_ext, "smbfs", "//nas.invalid/sort-share").unwrap();
+        let sidecar = directory.join(format!("{}.sqlite", vol_ext.uuid));
+        {
+            let (conn, _lease) = crate::open_write(&sidecar, true).unwrap();
+            for (id, name, mtime, bytes) in [
+                (
+                    1_i64,
+                    "report-ext-huge.bin",
+                    1_700_000_500_i64,
+                    90_000_000_i64,
+                ),
+                (2_i64, "report-ext-newest.txt", 1_700_999_999_i64, 1_024_i64),
+            ] {
+                let p = vol_ext.path.join(name);
+                let ps = p.to_str().unwrap();
+                conn.execute(
+                    "INSERT INTO item(id,path,display,kind,availability,name,full,initials,searchable_path,mtime)
+                     VALUES(?1,?2,?3,'file','local',?4,'','',?5,?6)",
+                    params![id, ps, name, crate::norm(name), crate::norm(ps), mtime],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO item_size(id, bytes) VALUES(?1, ?2)",
+                    params![id, bytes],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO name_fts(rowid,name,full,initials,searchable_path)
+                 SELECT id,name,full,initials,searchable_path FROM item",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO info(key,value) VALUES(?1,?2)",
+                params![KEY, serde_json::to_string(&vol_ext).unwrap()],
+            )
+            .unwrap();
+        }
+
+        let (primary_conn, _primary_lease) = crate::open_write(&primary, true).unwrap();
+        let scope = crate::Scope {
+            roots: vec![scratch.0.clone()],
+            ..crate::Scope::default()
+        };
+        primary_conn
+            .execute(
+                "INSERT INTO info(key,value) VALUES('scope',?1)",
+                [serde_json::to_string(&scope).unwrap()],
+            )
+            .unwrap();
+
+        let mk_main = |name: &str, mtime: i64, size: u64| Hit {
+            path: scratch.0.join(name).to_string_lossy().into_owned(),
+            name: name.to_owned(),
+            kind: "file".to_owned(),
+            availability: "local".to_owned(),
+            matched_by: "name".to_owned(),
+            snippet: None,
+            document_stamp: None,
+            pdf_page: None,
+            score: None,
+            mtime: Some(mtime),
+            size_bytes: Some(size),
+        };
+
+        // Main catalog already fills limit=2, yet sort:size MUST still pull in the 90MB external file at #1.
+        let mut by_size = vec![
+            mk_main("report-main-1.txt", 1_700_000_200, 10_000),
+            mk_main("report-main-2.txt", 1_700_000_100, 5_000),
+        ];
+        append_hits_with(
+            &primary,
+            "report sort:size",
+            Mode::Name,
+            2,
+            &mut by_size,
+            || Mounted {
+                eligible: vec![vol_ext.clone()],
+                points: vec![root_ext.clone()],
+            },
+        );
+        assert_eq!(
+            by_size.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(),
+            vec!["report-ext-huge.bin", "report-main-1.txt"]
+        );
+
+        // Same for sort:time: newest external file MUST rank #1 and cap output to limit=2.
+        let mut by_time = vec![
+            mk_main("report-main-1.txt", 1_700_000_800, 10_000),
+            mk_main("report-main-2.txt", 1_700_000_100, 5_000),
+        ];
+        append_hits_with(
+            &primary,
+            "report sort:time",
+            Mode::Name,
+            2,
+            &mut by_time,
+            || Mounted {
+                eligible: vec![vol_ext.clone()],
+                points: vec![root_ext.clone()],
+            },
+        );
+        assert_eq!(
+            by_time.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(),
+            vec!["report-ext-newest.txt", "report-main-1.txt"]
+        );
     }
 }
 

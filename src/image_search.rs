@@ -1636,6 +1636,8 @@ fn rank_images(
                 document_stamp: Some(live.clone()),
                 pdf_page: None,
                 score: Some(score.into()),
+                mtime: None,
+                size_bytes: None,
             });
             if out.len() >= limit {
                 break;

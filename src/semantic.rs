@@ -4731,6 +4731,8 @@ mod tests {
             document_stamp: None,
             pdf_page: None,
             score: Some(score),
+            mtime: None,
+            size_bytes: None,
         };
         let mut hits = vec![
             hit("/d/a.md", "semantic", 0.9),
@@ -4757,6 +4759,8 @@ mod tests {
             document_stamp: None,
             pdf_page: None,
             score: Some(score),
+            mtime: None,
+            size_bytes: None,
         };
         let mut hits = vec![
             hit("/d/1.md", "semantic", 0.85),

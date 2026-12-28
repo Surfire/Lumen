@@ -1529,6 +1529,8 @@ mod tests {
             document_stamp: None,
             pdf_page: None,
             score: None,
+            mtime: None,
+            size_bytes: None,
         };
 
         let mut hits = vec![

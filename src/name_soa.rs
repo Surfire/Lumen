@@ -1836,16 +1836,55 @@ impl Word<'_> {
     }
 }
 
-// Path-only separation, worst tier, best filename tier, and total tier come first,
-// keeping filename+path disambiguated matches ahead of pure parent-path filler,
-// cleanliness, recency, and kind. Width and lexical path stabilize ties.
-#[derive(Eq, PartialEq)]
+const MATCHED_NAME: u8 = 0;
+const MATCHED_PINYIN: u8 = 1;
+const MATCHED_PATH: u8 = 2;
+
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+enum RankScore {
+    Relevance(bool, u8, u8, u16, bool, bool, Reverse<u32>, u8, usize),
+    Explicit {
+        is_weak_path: bool,
+        missing_primary: bool,
+        primary_key: u32,
+        secondary_key: u32,
+        display_chars: usize,
+    },
+}
+
+// Path-only separation, worst tier, best filename tier, and total tier come first
+// in relevance mode; explicit time/size sorts use `RankScore::Explicit` with
+// direct-before-weak-path separation and strict `NULLS LAST` ordering.
 struct Ranked<'a> {
-    score: (bool, u8, u8, u16, bool, bool, Reverse<u32>, u8, usize),
+    score: RankScore,
+    matched_by: u8,
     parent: &'a str,
     display: &'a str,
     id: usize,
 }
+
+impl Ranked<'_> {
+    #[inline]
+    fn is_weak_path(&self) -> bool {
+        match self.score {
+            RankScore::Relevance(path_only, ..) => path_only,
+            RankScore::Explicit { is_weak_path, .. } => is_weak_path,
+        }
+    }
+
+    #[inline]
+    fn relevance_all_name_tiers(&self) -> bool {
+        matches!(self.score, RankScore::Relevance(false, worst, ..) if worst < 4)
+    }
+}
+
+impl PartialEq for Ranked<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for Ranked<'_> {}
 
 impl Ord for Ranked<'_> {
     fn cmp(&self, other: &Self) -> Ordering {
@@ -2672,41 +2711,38 @@ impl NameIndex {
         word.matches_fts(name).then_some(4)
     }
 
-    fn finish_hits(heap: BinaryHeap<Ranked<'_>>, flags_col: &Col<u8>) -> Vec<Hit> {
+    fn finish_hits(&self, heap: BinaryHeap<Ranked<'_>>) -> Vec<Hit> {
         heap.into_sorted_vec()
             .into_iter()
             .map(|row| {
-                let flags = flags_col[row.id];
+                let flags = self.flags[row.id];
+                let is_dir = flags & DIRECTORY != 0;
+                let mtime = self.mtime[row.id];
                 let path = [row.parent, row.display].concat();
                 Hit {
                     path,
                     name: row.display.to_owned(),
-                    kind: if flags & DIRECTORY != 0 {
-                        "directory"
-                    } else {
-                        "file"
-                    }
-                    .to_owned(),
+                    kind: if is_dir { "directory" } else { "file" }.to_owned(),
                     availability: match flags & (PROVIDER | PLACEHOLDER) {
                         PROVIDER => "provider_metadata_only",
                         PLACEHOLDER => "placeholder",
                         _ => "local",
                     }
                     .to_owned(),
-                    matched_by: if row.score.1 >= TIER_ACRONYM {
-                        "name"
-                    } else if row.score.0 {
-                        "path"
-                    } else if row.score.1 == 3 || row.score.2 == 3 {
-                        "pinyin"
-                    } else {
-                        "name"
+                    matched_by: match row.matched_by {
+                        MATCHED_PATH => "path",
+                        MATCHED_PINYIN => "pinyin",
+                        _ => "name",
                     }
                     .to_owned(),
                     snippet: None,
                     document_stamp: None,
                     pdf_page: None,
                     score: None,
+                    mtime: (mtime > 0).then_some(i64::from(mtime)),
+                    size_bytes: (!is_dir)
+                        .then(|| decode_size_u16(self.size_codes[row.id]))
+                        .flatten(),
                 }
             })
             .collect()
@@ -2778,37 +2814,123 @@ impl NameIndex {
             best = best.min(leaf_tier);
             sum += u16::from(tier);
         }
-        let prefix = rank_prefix(worst, best, sum, flags, self.mtime[id], kind);
-        if heap.peek().is_some_and(|top| {
-            heap.len() == ctx.limit
-                && prefix
-                    > (
-                        top.score.0,
-                        top.score.1,
-                        top.score.2,
-                        top.score.3,
-                        top.score.4,
-                        top.score.5,
-                        top.score.6,
-                        top.score.7,
+        let matched_by = if worst >= TIER_ACRONYM {
+            MATCHED_NAME
+        } else if best >= 4 {
+            MATCHED_PATH
+        } else if worst == 3 || best == 3 {
+            MATCHED_PINYIN
+        } else {
+            MATCHED_NAME
+        };
+        let mtime = self.mtime[id];
+        let score = if ctx.sort.is_explicit() {
+            let is_weak_path = best >= 4;
+            let (missing_primary, primary_key, secondary_key) = match ctx.sort {
+                lumen_domain::SearchSort::TimeDesc => {
+                    let missing = mtime == 0;
+                    (missing, if missing { 0 } else { u32::MAX - mtime }, 0)
+                }
+                lumen_domain::SearchSort::TimeAsc => {
+                    let missing = mtime == 0;
+                    (missing, if missing { 0 } else { mtime }, 0)
+                }
+                lumen_domain::SearchSort::SizeDesc => {
+                    let size_code = self.size_codes[id];
+                    let missing = (flags & DIRECTORY != 0) || size_code == SIZE_UNKNOWN;
+                    let pk = if missing {
+                        0
+                    } else {
+                        u32::from(u16::MAX - size_code)
+                    };
+                    let sk = if mtime == 0 {
+                        u32::MAX
+                    } else {
+                        u32::MAX - mtime
+                    };
+                    (missing, pk, sk)
+                }
+                lumen_domain::SearchSort::SizeAsc => {
+                    let size_code = self.size_codes[id];
+                    let missing = (flags & DIRECTORY != 0) || size_code == SIZE_UNKNOWN;
+                    let pk = if missing { 0 } else { u32::from(size_code) };
+                    let sk = if mtime == 0 {
+                        u32::MAX
+                    } else {
+                        u32::MAX - mtime
+                    };
+                    (missing, pk, sk)
+                }
+                lumen_domain::SearchSort::Relevance => unreachable!(),
+            };
+            if heap.peek().is_some_and(|top| {
+                heap.len() == ctx.limit
+                    && matches!(
+                        top.score,
+                        RankScore::Explicit {
+                            is_weak_path: tw,
+                            missing_primary: tm,
+                            primary_key: tp,
+                            secondary_key: ts,
+                            ..
+                        } if (is_weak_path, missing_primary, primary_key, secondary_key)
+                            > (tw, tm, tp, ts)
                     )
-        }) {
+            }) {
+                return;
+            }
+            let (display, _, _) = self.extras(id);
+            let display = if display.is_empty() { name } else { display };
+            let ranked = Ranked {
+                score: RankScore::Explicit {
+                    is_weak_path,
+                    missing_primary,
+                    primary_key,
+                    secondary_key,
+                    display_chars: display.chars().count(),
+                },
+                matched_by,
+                parent: self.parent_paths.get(parent_id),
+                display,
+                id,
+            };
+            if heap.len() < ctx.limit {
+                heap.push(ranked);
+            } else if let Some(mut top) = heap.peek_mut()
+                && ranked < *top
+            {
+                *top = ranked;
+            }
             return;
-        }
+        } else {
+            let prefix = rank_prefix(worst, best, sum, flags, mtime, kind);
+            if heap.peek().is_some_and(|top| {
+                heap.len() == ctx.limit
+                    && matches!(
+                        top.score,
+                        RankScore::Relevance(t0, t1, t2, t3, t4, t5, t6, t7, _)
+                            if prefix > (t0, t1, t2, t3, t4, t5, t6, t7)
+                    )
+            }) {
+                return;
+            }
+            prefix
+        };
         let (display, _, _) = self.extras(id);
         let display = if display.is_empty() { name } else { display };
         let ranked = Ranked {
-            score: (
-                prefix.0,
-                prefix.1,
-                prefix.2,
-                prefix.3,
-                prefix.4,
-                prefix.5,
-                prefix.6,
-                prefix.7,
+            score: RankScore::Relevance(
+                score.0,
+                score.1,
+                score.2,
+                score.3,
+                score.4,
+                score.5,
+                score.6,
+                score.7,
                 display.chars().count(),
             ),
+            matched_by,
             parent: self.parent_paths.get(parent_id),
             display,
             id,
@@ -2906,11 +3028,14 @@ impl NameIndex {
         } else {
             1
         };
+        let sort = terms.map_or(lumen_domain::SearchSort::Relevance, |t| t.sort);
+        let allow_fuzzy = allow_fuzzy && !sort.is_explicit();
         let ctx = QueryContext {
             words: &words,
             terms,
             path_state: path_state.as_deref(),
             limit,
+            sort,
         };
         let has_tombstones = self.tombstone_count != 0;
 
@@ -2962,12 +3087,17 @@ impl NameIndex {
                 heap
             });
 
-            // Tier-4 parent-path fallback only needed if fewer than `limit` all-name matches were found.
-            if !(merged.len() == limit
-                && merged
-                    .peek()
-                    .is_some_and(|top| !top.score.0 && top.score.1 < 4))
-            {
+            // Tier-4 parent-path fallback only needed if fewer than `limit` direct matches were found
+            // (or in explicit multi-word sort where a parent+leaf match can outrank existing direct hits).
+            let skip_tier4 = merged.len() == limit
+                && merged.peek().is_some_and(|top| {
+                    if sort.is_explicit() {
+                        words.len() <= 1 && !top.is_weak_path()
+                    } else {
+                        top.relevance_all_name_tiers()
+                    }
+                });
+            if !skip_tier4 {
                 let parent_word_hit: Vec<bool> = (0..num_parents)
                     .map(|p| find_bytes(self.parent_folded_str(p).as_bytes(), needle).is_some())
                     .collect();
@@ -2987,9 +3117,9 @@ impl NameIndex {
             }
 
             // Tier-5 acronym/word-boundary subsequence and Tier-6 Myers 1-edit typo fallback.
-            // Strictly ranked below tiers 0..=4 and completely skipped whenever `merged` is full
-            // or a Pinyin reading already matched (preventing English fuzzy noise on Pinyin input).
-            let has_pinyin_hit = merged.iter().any(|r| r.score.1 == 3 || r.score.2 == 3);
+            // Strictly ranked below tiers 0..=4 and completely skipped whenever `merged` is full,
+            // an explicit sort is active, or a Pinyin reading already matched.
+            let has_pinyin_hit = merged.iter().any(|r| r.matched_by == MATCHED_PINYIN);
             if allow_fuzzy
                 && merged.len() < limit
                 && !has_pinyin_hit
@@ -3080,7 +3210,7 @@ impl NameIndex {
                 heap
             });
         }
-        Self::finish_hits(merged, &self.flags)
+        self.finish_hits(merged)
     }
 
     /// Returns up to `limit` most recently modified local user-area files directly from RAM.
@@ -3105,17 +3235,11 @@ impl NameIndex {
             let prefix = rank_prefix(0, 0, 0, flags, mtime, self.kinds[id]);
             if heap.peek().is_some_and(|top| {
                 heap.len() == limit
-                    && prefix
-                        > (
-                            top.score.0,
-                            top.score.1,
-                            top.score.2,
-                            top.score.3,
-                            top.score.4,
-                            top.score.5,
-                            top.score.6,
-                            top.score.7,
-                        )
+                    && matches!(
+                        top.score,
+                        RankScore::Relevance(t0, t1, t2, t3, t4, t5, t6, t7, _)
+                            if prefix > (t0, t1, t2, t3, t4, t5, t6, t7)
+                    )
             }) {
                 continue;
             }
@@ -3123,7 +3247,7 @@ impl NameIndex {
             let (display, _, _) = self.extras(id);
             let display = if display.is_empty() { name } else { display };
             let ranked = Ranked {
-                score: (
+                score: RankScore::Relevance(
                     prefix.0,
                     prefix.1,
                     prefix.2,
@@ -3134,6 +3258,7 @@ impl NameIndex {
                     prefix.7,
                     display.chars().count(),
                 ),
+                matched_by: MATCHED_NAME,
                 parent: self.parent_paths.get(self.parent_ids[id] as usize),
                 display,
                 id,
@@ -3146,7 +3271,7 @@ impl NameIndex {
                 *top = ranked;
             }
         }
-        Self::finish_hits(heap, &self.flags)
+        self.finish_hits(heap)
     }
 }
 
@@ -3155,6 +3280,7 @@ struct QueryContext<'a, 'q> {
     terms: Option<&'a Terms>,
     path_state: Option<&'a [u8]>,
     limit: usize,
+    sort: lumen_domain::SearchSort,
 }
 
 fn merge_heap<'a>(dst: &mut BinaryHeap<Ranked<'a>>, src: BinaryHeap<Ranked<'a>>, limit: usize) {
@@ -3638,8 +3764,17 @@ mod tests {
             let (display, _, _) = index.extras(id);
             let display = if display.is_empty() { name } else { display };
             let prefix = rank_prefix(worst, best, sum, flags, index.mtime[id], kind);
+            let matched_by = if worst >= TIER_ACRONYM {
+                MATCHED_NAME
+            } else if best >= 4 {
+                MATCHED_PATH
+            } else if worst == 3 || best == 3 {
+                MATCHED_PINYIN
+            } else {
+                MATCHED_NAME
+            };
             let ranked = Ranked {
-                score: (
+                score: RankScore::Relevance(
                     prefix.0,
                     prefix.1,
                     prefix.2,
@@ -3650,6 +3785,7 @@ mod tests {
                     prefix.7,
                     display.chars().count(),
                 ),
+                matched_by,
                 parent: index.parent_paths.get(parent_id),
                 display,
                 id,
@@ -3662,7 +3798,7 @@ mod tests {
                 *top = ranked;
             }
         }
-        NameIndex::finish_hits(heap, &index.flags)
+        index.finish_hits(heap)
     }
 
     #[test]
@@ -4713,5 +4849,102 @@ mod tests {
             compute_parent_flags(r"C:\Work2\Notes", Some(home), Some(&scope_c_work)) & USER_AREA,
             0
         );
+    }
+
+    #[test]
+    fn explicit_sort_disables_fuzzy_and_keeps_direct_ahead_of_weak_path() -> Result<()> {
+        let dir = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-soa-sort-fuzzy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let db = dir.join("index.sqlite");
+        let (writer, _) = crate::open_write(&db, false)?;
+        let rows: &[(&str, &str, &str, i64, Option<i64>)] = &[
+            (
+                "/scope/quarterly_report.pdf",
+                "quarterly_report.pdf",
+                "file",
+                1_700_000_100,
+                Some(1000),
+            ),
+            (
+                "/scope/report_small.txt",
+                "report_small.txt",
+                "file",
+                1_700_000_200,
+                Some(500),
+            ),
+            (
+                "/scope/report/child_huge.bin",
+                "child_huge.bin",
+                "file",
+                1_700_000_999,
+                Some(50_000_000),
+            ),
+            (
+                "/scope/calendar.txt",
+                "calendar.txt",
+                "file",
+                1_700_000_500,
+                Some(4096),
+            ),
+        ];
+        for (idx, (path, display, kind, mtime, size)) in rows.iter().enumerate() {
+            let id = (idx + 1) as i64;
+            writer.execute(
+                "INSERT INTO item VALUES(?1,?2,?3,?4,'local',?5,'','',?6,?7)",
+                rusqlite::params![
+                    id,
+                    path,
+                    display,
+                    kind,
+                    crate::norm(display),
+                    crate::norm(path),
+                    mtime
+                ],
+            )?;
+            if let Some(bytes) = size {
+                writer.execute(
+                    "INSERT INTO item_size(id, bytes) VALUES(?1, ?2)",
+                    rusqlite::params![id, bytes],
+                )?;
+            }
+        }
+        drop(writer);
+
+        let (_, soa) = NameIndex::load(&db, &AtomicBool::new(false), 64 << 20)?.unwrap();
+
+        // Typo query `"calender"` matches `calendar.txt` in relevance fuzzy mode,
+        // but explicit sort MUST disable fuzzy typo fallback.
+        let fuzzy_rel = soa.search_with_fuzzy("calender", None, 10);
+        assert_eq!(fuzzy_rel.len(), 1);
+        assert_eq!(fuzzy_rel[0].name, "calendar.txt");
+
+        let sort_typo_q = crate::norm("calender sort:time");
+        let sort_typo_terms = Terms::parse(&sort_typo_q).unwrap();
+        let fuzzy_sorted = soa.search_with_fuzzy(&sort_typo_q, Some(&sort_typo_terms), 10);
+        assert!(
+            fuzzy_sorted.is_empty(),
+            "explicit sort must disable fuzzy typo fallback"
+        );
+
+        // Direct matches MUST beat Tier-4 weak parent-path matches even when the weak-path child is huge & newest.
+        let q_size = crate::norm("report sort:size");
+        let t_size = Terms::parse(&q_size).unwrap();
+        let hits = soa.search_with_fuzzy(&q_size, Some(&t_size), 10);
+        let names: Vec<&str> = hits.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["quarterly_report.pdf", "report_small.txt", "child_huge.bin"]
+        );
+        assert_eq!(hits[0].matched_by, "name");
+        assert_eq!(hits[1].matched_by, "name");
+        assert_eq!(hits[2].matched_by, "path");
+        assert_eq!(hits[0].mtime, Some(1_700_000_100));
+        assert!(hits[0].size_bytes.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

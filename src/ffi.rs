@@ -473,7 +473,7 @@ pub unsafe extern "C" fn lumen_session_recent_json(
 // ---------------------------------------------------------------------------
 
 pub const LUMEN_BIN_MAGIC: u32 = 0x4E4D_554C; // "LUMN"
-pub const LUMEN_BIN_VERSION: u16 = 1;
+pub const LUMEN_BIN_VERSION: u16 = 2;
 
 pub const LUMEN_BIN_OK: i32 = 0;
 pub const LUMEN_BIN_ERR_BUFFER_SMALL: i32 = 1;
@@ -488,6 +488,8 @@ pub const LUMEN_HIT_FLAG_HAS_SNIPPET: u32 = 1 << 0;
 pub const LUMEN_HIT_FLAG_HAS_DOCUMENT_STAMP: u32 = 1 << 1;
 pub const LUMEN_HIT_FLAG_HAS_PDF_PAGE: u32 = 1 << 2;
 pub const LUMEN_HIT_FLAG_HAS_SCORE: u32 = 1 << 3;
+pub const LUMEN_HIT_FLAG_HAS_MTIME: u32 = 1 << 4;
+pub const LUMEN_HIT_FLAG_HAS_SIZE_BYTES: u32 = 1 << 5;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -519,10 +521,12 @@ pub struct LumenBinHitRecord {
     pub pdf_page: u32,
     pub flags: u32,
     pub score: f64,
+    pub mtime: i64,
+    pub size_bytes: u64,
 }
 
 const _: () = assert!(size_of::<LumenBinHitsHeader>() == 16);
-const _: () = assert!(size_of::<LumenBinHitRecord>() == 72);
+const _: () = assert!(size_of::<LumenBinHitRecord>() == 88);
 
 unsafe fn write_required_bytes(out_required: *mut usize, value: usize) {
     if !out_required.is_null() {
@@ -629,6 +633,20 @@ unsafe fn pack_hits_into_buffer(
             }
             None => 0.0,
         };
+        let mtime = match hit.mtime {
+            Some(value) => {
+                flags |= LUMEN_HIT_FLAG_HAS_MTIME;
+                value
+            }
+            None => 0,
+        };
+        let size_bytes = match hit.size_bytes {
+            Some(value) => {
+                flags |= LUMEN_HIT_FLAG_HAS_SIZE_BYTES;
+                value
+            }
+            None => 0,
+        };
 
         let record = LumenBinHitRecord {
             path_off,
@@ -648,6 +666,8 @@ unsafe fn pack_hits_into_buffer(
             pdf_page,
             flags,
             score,
+            mtime,
+            size_bytes,
         };
         let rec_off = size_of::<LumenBinHitsHeader>() + idx * size_of::<LumenBinHitRecord>();
         unsafe {
@@ -1667,6 +1687,8 @@ struct FuseLexicalLanesRequest {
     #[serde(default = "default_true")]
     include_weak_paths: bool,
     limit: usize,
+    #[serde(default)]
+    sort: lumen_domain::SearchSort,
 }
 
 #[unsafe(no_mangle)]
@@ -1676,7 +1698,8 @@ pub unsafe extern "C" fn lumen_fuse_lexical_lanes_json(request_json: *const c_ch
         let options = lumen_domain::search_fusion::LexicalFusionOptions::new(
             req.include_weak_paths,
             req.limit,
-        );
+        )
+        .with_sort(req.sort);
         let fused = lumen_domain::search_fusion::fuse_lexical_order(
             &req.name_hits,
             &req.text_hits,
@@ -1693,12 +1716,26 @@ fn current_unix_ms() -> u64 {
 }
 
 #[derive(Deserialize)]
+struct ClipboardFuseMeta {
+    #[serde(default)]
+    captured_at_ms: u64,
+    #[serde(default)]
+    byte_size: Option<u64>,
+}
+
+#[derive(Deserialize)]
 struct DomainClipboardSearchRequest {
     op: String,
     #[serde(default)]
     query: Option<String>,
     #[serde(default)]
     ui_filter: lumen_domain::clipboard_search::ClipboardKindFilter,
+    #[serde(default)]
+    ui_sort: lumen_domain::SearchSort,
+    #[serde(default)]
+    sort: lumen_domain::SearchSort,
+    #[serde(default)]
+    meta: Option<std::collections::HashMap<String, ClipboardFuseMeta>>,
     #[serde(default)]
     now_ms: Option<u64>,
     #[serde(default)]
@@ -1730,9 +1767,10 @@ pub unsafe extern "C" fn lumen_domain_clipboard_search_json(
                 let query = req.query.as_deref().unwrap_or("");
                 let now_ms = req.now_ms.unwrap_or_else(current_unix_ms);
                 let tz_offset_secs = req.tz_offset_secs.unwrap_or(0);
-                let parsed = lumen_domain::clipboard_search::parse_clipboard_query_at(
+                let parsed = lumen_domain::clipboard_search::parse_clipboard_query_at_with_sort(
                     query,
                     req.ui_filter,
+                    req.ui_sort,
                     Some(now_ms),
                     tz_offset_secs,
                 );
@@ -1748,14 +1786,15 @@ pub unsafe extern "C" fn lumen_domain_clipboard_search_json(
                 }
                 Ok(val)
             }
-            "lexical" => {
+            "lexical" | "search" => {
                 let query = req.query.as_deref().unwrap_or("");
                 let items = req.items.unwrap_or_default();
                 let now_ms = req.now_ms.unwrap_or_else(current_unix_ms);
                 let tz_offset_secs = req.tz_offset_secs.unwrap_or(0);
-                let effective = lumen_domain::clipboard_search::parse_clipboard_query_at(
+                let effective = lumen_domain::clipboard_search::parse_clipboard_query_at_with_sort(
                     query,
                     req.ui_filter,
+                    req.ui_sort,
                     Some(now_ms),
                     tz_offset_secs,
                 );
@@ -1781,8 +1820,23 @@ pub unsafe extern "C" fn lumen_domain_clipboard_search_json(
             "fuse" => {
                 let lexical = req.lexical.unwrap_or_default();
                 let enriched = req.enriched.unwrap_or_default();
-                let hits =
-                    lumen_domain::clipboard_search::fuse_clipboard_hits(lexical, enriched, limit);
+                let hits = if req.sort.is_explicit() {
+                    let meta_by_id: std::collections::HashMap<String, (u64, Option<u64>)> = req
+                        .meta
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|(id, m)| (id, (m.captured_at_ms, m.byte_size)))
+                        .collect();
+                    lumen_domain::clipboard_search::fuse_clipboard_hits_sorted(
+                        lexical,
+                        enriched,
+                        &meta_by_id,
+                        req.sort,
+                        limit,
+                    )
+                } else {
+                    lumen_domain::clipboard_search::fuse_clipboard_hits(lexical, enriched, limit)
+                };
                 Ok(serde_json::json!({ "hits": hits }))
             }
             other => bail!("unsupported clipboard search op: {other}"),
@@ -3817,6 +3871,8 @@ mod tests {
             document_stamp: None,
             pdf_page: None,
             score: Some(0.9),
+            mtime: None,
+            size_bytes: None,
         };
 
         // limit = 0 with check_access = false must clamp up to 1.
@@ -5263,5 +5319,163 @@ mod tests {
 
             lumen_semantic_close(handle);
         }
+    }
+
+    #[test]
+    fn bin_hit_record_v2_round_trips_mtime_size_and_flags() {
+        let hits = vec![
+            Hit {
+                path: "/scope/archive.bin".into(),
+                name: "archive.bin".into(),
+                kind: "file".into(),
+                availability: "local".into(),
+                matched_by: "name".into(),
+                snippet: None,
+                document_stamp: None,
+                pdf_page: None,
+                score: None,
+                mtime: Some(1_700_123_456),
+                size_bytes: Some(987_654_321),
+            },
+            Hit {
+                path: "/scope/folder".into(),
+                name: "folder".into(),
+                kind: "directory".into(),
+                availability: "local".into(),
+                matched_by: "name".into(),
+                snippet: None,
+                document_stamp: None,
+                pdf_page: None,
+                score: None,
+                mtime: Some(1_700_000_111),
+                size_bytes: None,
+            },
+        ];
+
+        let mut required = 0usize;
+        let rc_size = unsafe { pack_hits_into_buffer(&hits, ptr::null_mut(), 0, &mut required) };
+        assert_eq!(rc_size, LUMEN_BIN_ERR_BUFFER_SMALL);
+        assert!(required >= size_of::<LumenBinHitsHeader>() + 2 * size_of::<LumenBinHitRecord>());
+
+        let mut buf = vec![0u8; required];
+        let rc_ok =
+            unsafe { pack_hits_into_buffer(&hits, buf.as_mut_ptr(), buf.len(), &mut required) };
+        assert_eq!(rc_ok, LUMEN_BIN_OK);
+
+        let header: LumenBinHitsHeader =
+            unsafe { ptr::read_unaligned(buf.as_ptr().cast::<LumenBinHitsHeader>()) };
+        assert_eq!(header.magic, LUMEN_BIN_MAGIC);
+        assert_eq!(header.version, LUMEN_BIN_VERSION);
+        assert_eq!(header.version, 2);
+        assert_eq!(header.hit_count, 2);
+        assert_eq!(header.total_bytes as usize, required);
+
+        let rec0: LumenBinHitRecord = unsafe {
+            ptr::read_unaligned(
+                buf.as_ptr()
+                    .add(size_of::<LumenBinHitsHeader>())
+                    .cast::<LumenBinHitRecord>(),
+            )
+        };
+        assert_ne!(rec0.flags & LUMEN_HIT_FLAG_HAS_MTIME, 0);
+        assert_ne!(rec0.flags & LUMEN_HIT_FLAG_HAS_SIZE_BYTES, 0);
+        assert_eq!(rec0.mtime, 1_700_123_456);
+        assert_eq!(rec0.size_bytes, 987_654_321);
+
+        let rec1: LumenBinHitRecord = unsafe {
+            ptr::read_unaligned(
+                buf.as_ptr()
+                    .add(size_of::<LumenBinHitsHeader>() + size_of::<LumenBinHitRecord>())
+                    .cast::<LumenBinHitRecord>(),
+            )
+        };
+        assert_ne!(rec1.flags & LUMEN_HIT_FLAG_HAS_MTIME, 0);
+        assert_eq!(rec1.flags & LUMEN_HIT_FLAG_HAS_SIZE_BYTES, 0);
+        assert_eq!(rec1.mtime, 1_700_000_111);
+        assert_eq!(rec1.size_bytes, 0);
+    }
+
+    #[test]
+    fn ffi_sorted_lexical_fusion_and_clipboard_ui_sort_and_fuse() {
+        // 1. lumen_fuse_lexical_lanes_json with explicit sort + metadata + weak-path promotion.
+        let fuse_req = cjson(&json!({
+            "name_hits": [
+                {"key": "/small.txt", "is_weak_path": false, "mtime": 100, "size_bytes": 500, "is_dir": false},
+                {"key": "/dir/promoted.md", "is_weak_path": true, "mtime": 200, "size_bytes": 5000, "is_dir": false},
+                {"key": "/dir/weak-giant.bin", "is_weak_path": true, "mtime": 900, "size_bytes": 9_999_999, "is_dir": false}
+            ],
+            "text_hits": [
+                {"key": "/dir/promoted.md", "is_weak_path": false, "mtime": 200, "size_bytes": 5000, "is_dir": false},
+                {"key": "/body-large.pdf", "is_weak_path": false, "mtime": 150, "size_bytes": 20000, "is_dir": false}
+            ],
+            "include_weak_paths": true,
+            "limit": 10,
+            "sort": "size_desc"
+        }));
+        let fuse_res = unsafe { reply(lumen_fuse_lexical_lanes_json(fuse_req.as_ptr())) };
+        assert_eq!(fuse_res["result"]["strong_count"], json!(3));
+        assert_eq!(
+            fuse_res["result"]["items"],
+            json!([
+                {"source": "text", "index": 1},
+                {"source": "text", "index": 0},
+                {"source": "name", "index": 0},
+                {"source": "name", "index": 2}
+            ])
+        );
+
+        // 2. lumen_domain_clipboard_search_json: ui_sort on parse/search/lexical + sorted fuse with meta.
+        let parse_req = cjson(&json!({
+            "op": "parse",
+            "query": "invoice",
+            "ui_sort": "time_asc"
+        }));
+        let parse_res = unsafe { reply(lumen_domain_clipboard_search_json(parse_req.as_ptr())) };
+        assert_eq!(parse_res["result"]["sort"], json!("time_asc"));
+
+        let lex_req = cjson(&json!({
+            "op": "search",
+            "query": "",
+            "ui_sort": "time_asc",
+            "items": [
+                {"id": "new", "kind": "text", "text": "a", "captured_at_ms": 5000, "byte_size": 10},
+                {"id": "old", "kind": "text", "text": "b", "captured_at_ms": 1000, "byte_size": 20},
+                {"id": "zero", "kind": "text", "text": "c", "captured_at_ms": 0, "byte_size": 30}
+            ],
+            "limit": 10
+        }));
+        let lex_res = unsafe { reply(lumen_domain_clipboard_search_json(lex_req.as_ptr())) };
+        let lex_ids: Vec<&str> = lex_res["result"]["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(lex_ids, vec!["old", "new", "zero"]);
+
+        let cb_fuse_req = cjson(&json!({
+            "op": "fuse",
+            "sort": "time_asc",
+            "lexical": [
+                {"id": "new", "match_kind": "exact", "score": 1.0}
+            ],
+            "enriched": [
+                {"id": "old", "match_kind": "semantic_text", "score": 0.8}
+            ],
+            "meta": {
+                "new": {"captured_at_ms": 5000, "byte_size": 10},
+                "old": {"captured_at_ms": 1000, "byte_size": 20}
+            },
+            "limit": 10
+        }));
+        let cb_fuse_res =
+            unsafe { reply(lumen_domain_clipboard_search_json(cb_fuse_req.as_ptr())) };
+        let fused_ids: Vec<&str> = cb_fuse_res["result"]["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(fused_ids, vec!["old", "new"]);
     }
 }

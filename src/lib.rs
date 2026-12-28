@@ -927,6 +927,10 @@ pub struct Hit {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pdf_page: Option<u32>,
     pub score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
 }
 
 fn row_hit(row: &rusqlite::Row<'_>, reason: &str) -> rusqlite::Result<Hit> {
@@ -940,7 +944,18 @@ fn row_hit(row: &rusqlite::Row<'_>, reason: &str) -> rusqlite::Result<Hit> {
         document_stamp: None,
         pdf_page: None,
         score: None,
+        mtime: None,
+        size_bytes: None,
     })
+}
+
+pub(crate) fn apply_hit_meta(hit: &mut Hit, mtime: i64, size_bytes: Option<i64>) {
+    hit.mtime = (mtime > 0).then_some(mtime);
+    hit.size_bytes = if hit.kind == "file" {
+        size_bytes.and_then(|b| u64::try_from(b).ok())
+    } else {
+        None
+    };
 }
 
 fn document_stamp_sql(conn: &Connection) -> rusqlite::Result<(&'static str, &'static str)> {
@@ -1733,10 +1748,12 @@ impl SearchSession {
 pub(crate) fn fuse_lexical_hits(
     name_hits: Vec<Hit>,
     text_hits: Vec<Hit>,
+    sort: lumen_domain::SearchSort,
     limit: usize,
 ) -> Vec<Hit> {
     use lumen_domain::search_fusion::{
-        LexicalFusionOptions, LexicalItem, fuse_lexical_lanes, is_weak_path_match,
+        LexicalFusionOptions, LexicalItem, LexicalSortMeta, fuse_lexical_lanes_sorted,
+        is_weak_path_match,
     };
     let name_items = name_hits
         .into_iter()
@@ -1754,11 +1771,14 @@ pub(crate) fn fuse_lexical_hits(
             value: hit,
         })
         .collect();
-    fuse_lexical_lanes(
+    fuse_lexical_lanes_sorted(
         name_items,
         text_items,
-        LexicalFusionOptions::new(true, limit),
+        LexicalFusionOptions::new(true, limit).with_sort(sort),
         |existing, text_hit| {
+            if is_weak_path_match(&existing.matched_by) {
+                existing.matched_by = text_hit.matched_by;
+            }
             if existing.snippet.is_none() {
                 existing.snippet = text_hit.snippet;
             }
@@ -1768,6 +1788,17 @@ pub(crate) fn fuse_lexical_hits(
             if existing.document_stamp.is_none() {
                 existing.document_stamp = text_hit.document_stamp;
             }
+            if existing.mtime.is_none() {
+                existing.mtime = text_hit.mtime;
+            }
+            if existing.size_bytes.is_none() {
+                existing.size_bytes = text_hit.size_bytes;
+            }
+        },
+        |hit| LexicalSortMeta {
+            mtime: hit.mtime,
+            size_bytes: hit.size_bytes,
+            is_dir: hit.kind == "directory",
         },
     )
 }
@@ -1837,28 +1868,36 @@ fn search_with_names(
                     .query_row([], |row| row.get::<_, bool>(0))?;
             if should_query {
                 let (stamp, state_join) = document_stamp_sql(snapshot)?;
+                let has_mtime = name_fast::has_mtime(snapshot)?;
+                let has_item_size = name_fast::has_item_size(snapshot)?;
+                let mtime_select = if has_mtime { "i.mtime" } else { "0" };
+                let (size_select, size_join) = if has_item_size {
+                    ("s.bytes", "LEFT JOIN item_size s ON s.id=i.id")
+                } else {
+                    ("NULL", "")
+                };
                 let sql = if char_count >= 3 {
-                    format!("SELECT i.path,i.display,i.kind,i.availability,d.body,{stamp} AS document_stamp,d.id
+                    format!("SELECT i.path,i.display,i.kind,i.availability,d.body,{stamp} AS document_stamp,d.id,{mtime_select},{size_select}
                              FROM content_fts JOIN item i ON i.id=content_fts.rowid JOIN document d ON d.id=i.id
-                             {state_join} WHERE content_fts MATCH ?1 AND ?2 IS NOT NULL
+                             {state_join} {size_join} WHERE content_fts MATCH ?1 AND ?2 IS NOT NULL
                              AND i.availability<>'unverified' ORDER BY rank,i.path LIMIT ?3")
                 } else if use_cjk_bigram {
                     format!(
                         // Drive from content_cjk_bigram PK(gram, doc_id) so 2-char CJK
                         // lookups never scan document or item tables.
-                        "SELECT i.path,i.display,i.kind,i.availability,d.body,{stamp} AS document_stamp,d.id
+                        "SELECT i.path,i.display,i.kind,i.availability,d.body,{stamp} AS document_stamp,d.id,{mtime_select},{size_select}
                              FROM content_cjk_bigram cb
                              CROSS JOIN document d ON d.id=cb.doc_id
                              CROSS JOIN item i ON i.id=d.id
-                             {state_join} WHERE ?1 IS NOT NULL AND cb.gram=?2 AND instr(d.normalized,?2)>0
+                             {state_join} {size_join} WHERE ?1 IS NOT NULL AND cb.gram=?2 AND instr(d.normalized,?2)>0
                              AND i.availability<>'unverified' ORDER BY i.path LIMIT ?3"
                     )
                 } else {
                     format!(
                         // Start at documents instead of scanning all items for ORDER BY i.path.
-                        "SELECT i.path,i.display,i.kind,i.availability,d.body,{stamp} AS document_stamp,d.id
+                        "SELECT i.path,i.display,i.kind,i.availability,d.body,{stamp} AS document_stamp,d.id,{mtime_select},{size_select}
                              FROM document d CROSS JOIN item i ON i.id=d.id
-                             {state_join} WHERE ?1 IS NOT NULL AND instr(d.normalized,?2)>0
+                             {state_join} {size_join} WHERE ?1 IS NOT NULL AND instr(d.normalized,?2)>0
                              AND i.availability<>'unverified' ORDER BY i.path LIMIT ?3"
                     )
                 };
@@ -1868,6 +1907,9 @@ fn search_with_names(
                     let mut h = row_hit(r, "text")?;
                     let text: String = r.get(4)?;
                     h.document_stamp = read_document_stamp(r)?;
+                    let mtime: i64 = r.get(7)?;
+                    let size_bytes: Option<i64> = r.get(8)?;
+                    apply_hit_meta(&mut h, mtime, size_bytes);
                     let is_stamped_pdf = h.document_stamp.is_some()
                         && index::DocumentKind::for_path(Path::new(&h.path))
                             == Some(index::DocumentKind::Pdf);
@@ -1914,7 +1956,12 @@ fn search_with_names(
         let mut hits = match mode {
             Mode::Name => name_hits,
             Mode::Text => text_hits,
-            Mode::All => fuse_lexical_hits(name_hits, text_hits, lex_limit),
+            Mode::All => fuse_lexical_hits(
+                name_hits,
+                text_hits,
+                lumen_domain::SearchSort::Relevance,
+                lex_limit,
+            ),
             Mode::Semantic => Vec::new(),
         };
         append_semantic_hits(snapshot, query, mode, limit, model, &mut hits)?;

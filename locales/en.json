@@ -1363,5 +1363,20 @@
   "clipboard.ocr.copy_text": "Copy Text",
   "clipboard.backfill.indexing": "Indexing {indexed}/{total}…",
   "filter.hint_time": "Time",
-  "filter.hint_app": "App"
+  "filter.hint_app": "App",
+  "filter.hint_sort": "Sort",
+  "sort.label": "Sort",
+  "sort.relevance": "Relevance",
+  "sort.time_desc": "Modified: Newest",
+  "sort.time_asc": "Modified: Oldest",
+  "sort.size_desc": "Size: Largest",
+  "sort.size_asc": "Size: Smallest",
+  "sort.pill.time_desc": "Time ↓",
+  "sort.pill.time_asc": "Time ↑",
+  "sort.pill.size_desc": "Size ↓",
+  "sort.pill.size_asc": "Size ↑",
+  "clipboard.sort.aria": "Sort clipboard items",
+  "clipboard.sort.default": "Default",
+  "clipboard.sort.newest": "Newest",
+  "clipboard.sort.oldest": "Oldest"
 }

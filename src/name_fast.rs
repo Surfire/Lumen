@@ -308,12 +308,26 @@ pub(super) fn recent_files_sql(conn: &Connection, limit: usize) -> Result<Vec<Hi
     if !has_mtime(conn)? {
         return Ok(Vec::new());
     }
-    let mut stmt = conn.prepare_cached(
-        "SELECT path,display,kind,availability FROM item
-         WHERE kind='file' AND availability='local' AND mtime>0
-         ORDER BY mtime DESC, path ASC LIMIT ?1",
-    )?;
-    let rows = stmt.query_map([limit as i64], |row| row_hit(row, "recent"))?;
+    let has_size = has_item_size(conn)?;
+    let sql = if has_size {
+        "SELECT i.path,i.display,i.kind,i.availability,i.mtime,s.bytes
+         FROM item i LEFT JOIN item_size s ON s.id=i.id
+         WHERE i.kind='file' AND i.availability='local' AND i.mtime>0
+         ORDER BY i.mtime DESC, i.path ASC LIMIT ?1"
+    } else {
+        "SELECT i.path,i.display,i.kind,i.availability,i.mtime,NULL
+         FROM item i
+         WHERE i.kind='file' AND i.availability='local' AND i.mtime>0
+         ORDER BY i.mtime DESC, i.path ASC LIMIT ?1"
+    };
+    let mut stmt = conn.prepare_cached(sql)?;
+    let rows = stmt.query_map([limit as i64], |row| {
+        let mut hit = row_hit(row, "recent")?;
+        let mtime: i64 = row.get(4)?;
+        let size_bytes: Option<i64> = row.get(5)?;
+        crate::apply_hit_meta(&mut hit, mtime, size_bytes);
+        Ok(hit)
+    })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -506,6 +520,37 @@ pub(super) fn short_han_seed(conn: &Connection, words: &[String]) -> Result<Opti
     Ok(None)
 }
 
+fn attach_disk_hit_meta(conn: &Connection, hits: &mut [Hit]) -> Result<()> {
+    if hits.is_empty() {
+        return Ok(());
+    }
+    let has_m = has_mtime(conn)?;
+    let has_s = has_item_size(conn)?;
+    if !has_m && !has_s {
+        return Ok(());
+    }
+    let mtime_col = if has_m { "i.mtime" } else { "0" };
+    let (size_col, size_join) = if has_s {
+        ("s.bytes", "LEFT JOIN item_size s ON s.id=i.id")
+    } else {
+        ("NULL", "")
+    };
+    let sql =
+        format!("SELECT {mtime_col}, {size_col} FROM item i {size_join} WHERE i.path=?1 LIMIT 1");
+    let mut stmt = conn.prepare_cached(&sql)?;
+    for hit in hits {
+        if let Some((mtime, size_bytes)) = stmt
+            .query_row([hit.path.as_str()], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?))
+            })
+            .optional()?
+        {
+            crate::apply_hit_meta(hit, mtime, size_bytes);
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn search_disk(conn: &Connection, query: &str, limit: usize) -> Result<Vec<Hit>> {
     search_disk_with_sep(conn, query, limit, cfg!(windows))
 }
@@ -516,13 +561,16 @@ fn search_disk_with_sep(
     limit: usize,
     windows_sep: bool,
 ) -> Result<Vec<Hit>> {
-    if let Some(hits) = ranked_prefix(conn, query, limit)? {
+    if let Some(mut hits) = ranked_prefix(conn, query, limit)? {
+        attach_disk_hit_meta(conn, &mut hits)?;
         return Ok(hits);
     }
-    if let Some(hits) = ranked_short_han_names(conn, query, limit)? {
+    if let Some(mut hits) = ranked_short_han_names(conn, query, limit)? {
+        attach_disk_hit_meta(conn, &mut hits)?;
         return Ok(hits);
     }
-    if let Some(hits) = ranked_short_han(conn, query, limit)? {
+    if let Some(mut hits) = ranked_short_han(conn, query, limit)? {
+        attach_disk_hit_meta(conn, &mut hits)?;
         return Ok(hits);
     }
     const LONG: &str = "SELECT i.path,i.display,i.kind,i.availability,CASE WHEN instr(i.name,?2)>0 THEN 'name' WHEN instr(i.full,?2)>0 OR instr(i.initials,?2)>0 THEN 'pinyin' ELSE 'path' END FROM name_fts JOIN item i ON i.id=name_fts.rowid WHERE name_fts MATCH ?1 AND i.availability<>'unverified' ORDER BY CASE WHEN i.name=?2 THEN 0 WHEN instr(i.name,?2)=1 THEN 1 WHEN instr(i.name,?2)>0 THEN 2 WHEN instr(i.full,?2)>0 OR instr(i.initials,?2)>0 THEN 3 ELSE 4 END,length(i.display),i.path LIMIT ?3";
@@ -542,10 +590,13 @@ fn search_disk_with_sep(
         (SHORT, fts_phrase(query))
     };
     let mut stmt = conn.prepare_cached(sql)?;
-    let hits = stmt.query_map(params![fts_input, query, limit as i64], |row| {
-        row_hit(row, &row.get::<_, String>(4)?)
-    })?;
-    Ok(hits.collect::<rusqlite::Result<_>>()?)
+    let mut hits: Vec<Hit> = stmt
+        .query_map(params![fts_input, query, limit as i64], |row| {
+            row_hit(row, &row.get::<_, String>(4)?)
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    attach_disk_hit_meta(conn, &mut hits)?;
+    Ok(hits)
 }
 
 struct Build {

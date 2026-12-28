@@ -28,7 +28,7 @@ struct LumenSemanticHandle {
 }
 
 const LUMEN_BIN_MAGIC: u32 = 0x4E4D_554C;
-const LUMEN_BIN_VERSION: u16 = 1;
+const LUMEN_BIN_VERSION: u16 = 2;
 
 const LUMEN_BIN_OK: i32 = 0;
 const LUMEN_BIN_ERR_BUFFER_SMALL: i32 = 1;
@@ -41,6 +41,8 @@ const LUMEN_HIT_FLAG_HAS_SNIPPET: u32 = 1 << 0;
 const LUMEN_HIT_FLAG_HAS_DOCUMENT_STAMP: u32 = 1 << 1;
 const LUMEN_HIT_FLAG_HAS_PDF_PAGE: u32 = 1 << 2;
 const LUMEN_HIT_FLAG_HAS_SCORE: u32 = 1 << 3;
+const LUMEN_HIT_FLAG_HAS_MTIME: u32 = 1 << 4;
+const LUMEN_HIT_FLAG_HAS_SIZE_BYTES: u32 = 1 << 5;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -72,6 +74,8 @@ struct LumenBinHitRecord {
     pdf_page: u32,
     flags: u32,
     score: f64,
+    mtime: i64,
+    size_bytes: u64,
 }
 
 type LumenP256VerifyCallback =
@@ -223,6 +227,16 @@ fn decode_bin_hits(buf: &[u8]) -> Vec<Hit> {
         } else {
             None
         };
+        let mtime = if (rec.flags & LUMEN_HIT_FLAG_HAS_MTIME) != 0 {
+            Some(rec.mtime)
+        } else {
+            None
+        };
+        let size_bytes = if (rec.flags & LUMEN_HIT_FLAG_HAS_SIZE_BYTES) != 0 {
+            Some(rec.size_bytes)
+        } else {
+            None
+        };
         hits.push(Hit {
             path: slice_str(rec.path_off, rec.path_len),
             name: slice_str(rec.name_off, rec.name_len),
@@ -233,6 +247,8 @@ fn decode_bin_hits(buf: &[u8]) -> Vec<Hit> {
             document_stamp,
             pdf_page,
             score,
+            mtime,
+            size_bytes,
         });
     }
     hits
@@ -256,6 +272,8 @@ fn assert_hits_equal(lhs: &[Hit], rhs: &[Hit]) {
         );
         assert_eq!(a.pdf_page, b.pdf_page, "hit[{idx}].pdf_page mismatch");
         assert_eq!(a.score, b.score, "hit[{idx}].score mismatch");
+        assert_eq!(a.mtime, b.mtime, "hit[{idx}].mtime mismatch");
+        assert_eq!(a.size_bytes, b.size_bytes, "hit[{idx}].size_bytes mismatch");
     }
 }
 

@@ -1363,5 +1363,20 @@
   "clipboard.ocr.copy_text": "텍스트 복사",
   "clipboard.backfill.indexing": "색인 중 {indexed}/{total}…",
   "filter.hint_time": "시간",
-  "filter.hint_app": "앱"
+  "filter.hint_app": "앱",
+  "filter.hint_sort": "정렬",
+  "sort.label": "정렬",
+  "sort.relevance": "관련도",
+  "sort.time_desc": "수정 시간: 최신순",
+  "sort.time_asc": "수정 시간: 오래된순",
+  "sort.size_desc": "크기: 큰 순",
+  "sort.size_asc": "크기: 작은 순",
+  "sort.pill.time_desc": "시간 ↓",
+  "sort.pill.time_asc": "시간 ↑",
+  "sort.pill.size_desc": "크기 ↓",
+  "sort.pill.size_asc": "크기 ↑",
+  "clipboard.sort.aria": "클립보드 항목 정렬",
+  "clipboard.sort.default": "기본값",
+  "clipboard.sort.newest": "최신순",
+  "clipboard.sort.oldest": "오래된순"
 }

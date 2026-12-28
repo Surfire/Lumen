@@ -1420,6 +1420,108 @@ pub unsafe extern "C" fn lumen_domain_keybindings_json(request_json: *const c_ch
 }
 
 #[derive(Deserialize)]
+struct DomainPanelLayoutRequest {
+    platform: lumen_domain::keybindings::Platform,
+    #[serde(default)]
+    density: lumen_domain::panel_layout::PanelDensity,
+    #[serde(default)]
+    custom_width: Option<u16>,
+    #[serde(default)]
+    work_width: Option<i32>,
+    #[serde(default)]
+    work_height: Option<i32>,
+    #[serde(default)]
+    proposed_width: Option<i32>,
+    #[serde(default)]
+    proposed_height: Option<i32>,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_domain_panel_layout_json(
+    request_json: *const c_char,
+) -> *mut c_char {
+    stateless_json_response(|| {
+        let req: DomainPanelLayoutRequest = serde_json::from_str(unsafe { input(request_json)? })?;
+        let metrics = lumen_domain::panel_layout::PanelLayoutMetrics::for_platform(
+            req.platform,
+            req.density,
+            req.custom_width,
+        );
+        let clamped = match (
+            req.proposed_width,
+            req.proposed_height,
+            req.work_width,
+            req.work_height,
+        ) {
+            (Some(pw), Some(ph), Some(ww), Some(wh)) => {
+                let (cw, ch) = lumen_domain::panel_layout::clamp_to_work_area(pw, ph, ww, wh);
+                Some(serde_json::json!({ "width": cw, "height": ch }))
+            }
+            _ => None,
+        };
+        Ok(serde_json::json!({
+            "metrics": metrics,
+            "clamped": clamped,
+        }))
+    })
+}
+
+#[derive(Deserialize)]
+struct DomainTranslationPromptRequest {
+    #[serde(default = "default_translation_prompt_op")]
+    op: String,
+    #[serde(default)]
+    source_lang: Option<String>,
+    #[serde(default)]
+    target_lang: String,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    style: lumen_domain::translation_prompt::TranslationStyle,
+    #[serde(default)]
+    custom_prompt: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    delimiter_tag: Option<String>,
+}
+
+fn default_translation_prompt_op() -> String {
+    "build".to_string()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_domain_translation_prompt_json(
+    request_json: *const c_char,
+) -> *mut c_char {
+    stateless_json_response(|| {
+        let req: DomainTranslationPromptRequest =
+            serde_json::from_str(unsafe { input(request_json)? })?;
+        match req.op.as_str() {
+            "build" => {
+                let payload = lumen_domain::translation_prompt::build_translation_prompt(
+                    req.source_lang.as_deref(),
+                    &req.target_lang,
+                    &req.text,
+                    req.style,
+                    req.custom_prompt.as_deref(),
+                    req.model.as_deref(),
+                );
+                Ok(serde_json::to_value(payload)?)
+            }
+            "sanitize_output" => {
+                let cleaned = lumen_domain::translation_prompt::sanitize_translation_output(
+                    &req.text,
+                    req.delimiter_tag.as_deref(),
+                );
+                Ok(serde_json::json!({ "output": cleaned }))
+            }
+            other => bail!("unsupported translation prompt op: {other}"),
+        }
+    })
+}
+
+#[derive(Deserialize)]
 struct DomainSettingsCatalogRequest {
     op: String,
     platform: lumen_domain::keybindings::Platform,

@@ -160,6 +160,19 @@ char *lumen_rank_browser_tabs_json(
  *                "conflict_mode"?:"reject"|"replace"|"swap","candidate_global"?:str}. */
 char *lumen_domain_keybindings_json(const char *request_json);
 
+/* Config-time cross-platform panel density & width metrics via lumen-domain::panel_layout (#175).
+ * request_json: {"platform":"macos"|"windows","density"?:"standard"|"compact",
+ *                "custom_width"?:u16,"proposed_width"?:i32,"proposed_height"?:i32,
+ *                "work_width"?:i32,"work_height"?:i32}. */
+char *lumen_domain_panel_layout_json(const char *request_json);
+
+/* Request-time strict translation prompt builder & output sanitizer via
+ * lumen-domain::translation_prompt (#178).
+ * request_json: {"op"?:"build"|"sanitize_output","source_lang"?:str,"target_lang":str,
+ *                "text":str,"style"?:"standard"|"technical"|"polished",
+ *                "custom_prompt"?:str,"model"?:str,"delimiter_tag"?:str}. */
+char *lumen_domain_translation_prompt_json(const char *request_json);
+
 /* Config-time cross-platform settings search catalog and contextual `?` help guidance
  * via lumen-domain::settings_catalog (loaded once when Settings opens; never on hot paths).
  * request_json: {"op":"snapshot"|"search","platform":"macos"|"windows","query"?:str}. */

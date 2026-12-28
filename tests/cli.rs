@@ -1533,7 +1533,8 @@ printf 'legacy indexed body'
             &helper,
             r#"#!/bin/sh
 : > "$0.started"
-while [ ! -f "$0.release" ]; do sleep 0.02; done
+i=0
+while [ ! -f "$0.release" ] && [ "$i" -lt 1500 ]; do i=$((i+1)); sleep 0.02; done
 printf 'second batch text'
 "#,
         );
@@ -2329,7 +2330,7 @@ printf 'second batch text'
         let helper = f.0.join("slow-helper");
         executable(
             &helper,
-            "#!/bin/sh\ncat >/dev/null\n: > \"$0.started\"\nwhile [ ! -f \"$0.release\" ]; do sleep 0.02; done\nprintf '[1,0,0,0,0,0,0,0]'\n",
+            "#!/bin/sh\ncat >/dev/null\n: > \"$0.started\"\ni=0\nwhile [ ! -f \"$0.release\" ] && [ \"$i\" -lt 1500 ]; do i=$((i+1)); sleep 0.02; done\nprintf '[1,0,0,0,0,0,0,0]'\n",
         );
         let embedding = Process::launch(f.cli().args([
             "embed",
@@ -4829,7 +4830,7 @@ static const struct { const void *replacement; const void *original; } interpose
         executable(
             &helper,
             &format!(
-                "#!/bin/sh\ncat >/dev/null\nif [ -e '{marker_quoted}' ]; then\n  printf '\\n' >> '{pdf_quoted}'\n  exit 1\nfi\nwhile :; do :; done\n"
+                "#!/bin/sh\ncat >/dev/null\nif [ -e '{marker_quoted}' ]; then\n  printf '\\n' >> '{pdf_quoted}'\n  exit 1\nfi\nexec sleep 30\n"
             ),
         );
 

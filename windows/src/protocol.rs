@@ -250,6 +250,9 @@ pub enum UiToHost {
     SetFileSort {
         sort: lumen_domain::SearchSort,
     },
+    SetFileSortMenuOpen {
+        open: bool,
+    },
     SetClipboardSort {
         sort: lumen_domain::SearchSort,
     },
@@ -3003,6 +3006,7 @@ mod tests {
                 UiToHost::ClipboardDeleteMany { .. } => "clipboard_delete_many",
                 UiToHost::SetClipboardFilter { .. } => "set_clipboard_filter",
                 UiToHost::SetFileSort { .. } => "set_file_sort",
+                UiToHost::SetFileSortMenuOpen { .. } => "set_file_sort_menu_open",
                 UiToHost::SetClipboardSort { .. } => "set_clipboard_sort",
                 UiToHost::SetSelectionEnabled { .. } => "set_selection_enabled",
                 UiToHost::SetBookmarksEnabled { .. } => "set_bookmarks_enabled",
@@ -3168,6 +3172,7 @@ mod tests {
             UiToHost::SetFileSort {
                 sort: lumen_domain::SearchSort::SizeDesc,
             },
+            UiToHost::SetFileSortMenuOpen { open: true },
             UiToHost::SetClipboardSort {
                 sort: lumen_domain::SearchSort::TimeAsc,
             },

@@ -827,7 +827,12 @@ impl HostCore {
             let mut rows = if let Some(cache) = self.fayt_unindexed_cache.as_ref()
                 && crate::explorer_fayt::paths_equal_dir(&cache.root, Path::new(unindexed_folder))
             {
-                crate::explorer_fayt::score_fayt_entries(&cache.entries, &self.query, 40)
+                crate::explorer_fayt::score_fayt_entries_with_sort(
+                    &cache.entries,
+                    &self.query,
+                    self.file_sort,
+                    40,
+                )
             } else {
                 Vec::new()
             };
@@ -1935,6 +1940,7 @@ impl HostCore {
         self.scope_stack.clear();
         self.mode = None;
         self.file_sort = lumen_domain::SearchSort::Relevance;
+        self.file_sort_menu_open = false;
         self.reset_clipboard_search_state();
         self.selected_index = 0;
         self.reset_image_search_pagination();

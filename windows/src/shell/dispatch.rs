@@ -751,6 +751,7 @@ impl HostCore {
             }
             UiToHost::SetFileSort { sort } => {
                 self.file_sort = sort;
+                self.file_sort_menu_open = false;
                 let (cleaned_query, query_changed) =
                     crate::search::strip_inline_sort_tokens(&self.query);
                 if query_changed {
@@ -771,6 +772,20 @@ impl HostCore {
                 effects.push(self.results_update_effect_with_sync(query_changed));
                 effects.push(HostEffect::ResizePanel);
                 effects
+            }
+            UiToHost::SetFileSortMenuOpen { open } => {
+                let next = open
+                    && !self.ai_card_open
+                    && !self.script_card_open
+                    && !self.script_arg_prompt_open
+                    && !self.is_clipboard_panel_mode()
+                    && matches!(self.overlay, OverlayState::None);
+                if self.file_sort_menu_open == next {
+                    Vec::new()
+                } else {
+                    self.file_sort_menu_open = next;
+                    vec![HostEffect::ResizePanel]
+                }
             }
             UiToHost::SetClipboardSort { sort } => {
                 let ui_sort = match sort {
@@ -2090,6 +2105,7 @@ impl HostCore {
                 self.file_sort = lumen_domain::SearchSort::Relevance;
             }
         }
+        self.file_sort_menu_open = false;
         self.refresh_results_with_options(true, true);
         self.selected_index = 0;
 
@@ -3056,6 +3072,7 @@ impl HostCore {
         if self.query.trim().is_empty() && self.scope_stack.is_empty() {
             self.file_sort = lumen_domain::SearchSort::Relevance;
         }
+        self.file_sort_menu_open = false;
         let search_gen = self.next_search_gen();
         self.refresh_results_with_options(true, true);
         let mut effects = Vec::new();

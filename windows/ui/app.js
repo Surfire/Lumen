@@ -1115,6 +1115,7 @@
     if (state.fileSortMenuOpen === next) return;
     state.fileSortMenuOpen = next;
     renderFooter();
+    postToHost({ type: "set_file_sort_menu_open", open: next });
   }
 
   function setFileSort(nextSort) {
@@ -6245,7 +6246,10 @@
     const visible = isFileSortControlVisible();
     dom.fileSortControl.hidden = !visible;
     if (!visible) {
-      state.fileSortMenuOpen = false;
+      if (state.fileSortMenuOpen) {
+        state.fileSortMenuOpen = false;
+        postToHost({ type: "set_file_sort_menu_open", open: false });
+      }
       dom.fileSortBtn.setAttribute("aria-expanded", "false");
       if (dom.fileSortMenu) {
         dom.fileSortMenu.hidden = true;

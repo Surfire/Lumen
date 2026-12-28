@@ -9479,4 +9479,35 @@ fn v0170_rc3_file_and_clipboard_sort_single_source_of_truth_and_ephemeral_reset(
         query_gen: 6,
     });
     assert_eq!(core.clipboard_sort, lumen_domain::SearchSort::Relevance);
+
+    // 6. Opening `#file-sort-menu` on compact 0–1 result expands HWND height so all 5 options fit,
+    //    and closing / selecting a sort collapses it back.
+    core.settings_mut().panel_density = lumen_domain::panel_layout::PanelDensity::Compact;
+    let _ = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "zz_no_match_for_popover_check".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+        query_gen: 7,
+    });
+    let (_, collapsed_h) = core.current_logical_size();
+    let open_effs = core.handle_ui_message(UiToHost::SetFileSortMenuOpen { open: true });
+    assert!(
+        open_effs
+            .iter()
+            .any(|e| matches!(e, HostEffect::ResizePanel))
+    );
+    let (_, expanded_h) = core.current_logical_size();
+    let metrics = core.settings().panel_layout_metrics();
+    assert!(
+        expanded_h >= metrics.header_height + metrics.footer_height + 156,
+        "expanded HWND height ({expanded_h}) must accommodate 5-option #file-sort-menu above footer"
+    );
+    assert!(expanded_h > collapsed_h);
+    let close_effs = core.handle_ui_message(UiToHost::SetFileSortMenuOpen { open: false });
+    assert!(
+        close_effs
+            .iter()
+            .any(|e| matches!(e, HostEffect::ResizePanel))
+    );
+    assert_eq!(core.current_logical_size().1, collapsed_h);
 }

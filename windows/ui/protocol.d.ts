@@ -267,6 +267,7 @@ export type UiToHost =
   | { type: "clipboard_delete_many"; ids: string[] }
   | { type: "set_clipboard_filter"; filter: string }
   | { type: "set_file_sort"; sort: SearchSort }
+  | { type: "set_file_sort_menu_open"; open: boolean }
   | { type: "set_clipboard_sort"; sort: SearchSort }
   | { type: "set_selection_enabled"; enabled: boolean }
   | { type: "set_bookmarks_enabled"; enabled: boolean }

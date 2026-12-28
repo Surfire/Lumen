@@ -529,10 +529,11 @@ test("v0.17.0-rc.3 footer file sort control visibility, popover menu selection, 
   assert.equal(app.dom.fileSortLabel.textContent, "排序");
   assert.equal(app.dom.fileSortBtn.classList.contains("is-active"), false);
 
-  // 4. Clicking sort button opens popover menu with all 5 localized options; Esc closes it.
+  // 4. Clicking sort button opens popover menu with all 5 localized options and notifies host; Esc closes it.
   app.dom.fileSortBtn.click();
   assert.equal(app.dom.fileSortMenu.hidden, false);
   assert.equal(app.dom.fileSortBtn.getAttribute("aria-expanded"), "true");
+  assert.deepEqual(postedMessages.at(-1), { type: "set_file_sort_menu_open", open: true });
   const opts = app.dom.fileSortMenu.querySelectorAll(".file-sort-option");
   assert.equal(opts.length, 5);
   assert.equal(opts[1].textContent, "修改时间：最新");
@@ -541,6 +542,7 @@ test("v0.17.0-rc.3 footer file sort control visibility, popover menu selection, 
   app.handleEscape();
   assert.equal(app.dom.fileSortMenu.hidden, true);
   assert.equal(app.dom.fileSortBtn.getAttribute("aria-expanded"), "false");
+  assert.deepEqual(postedMessages.at(-1), { type: "set_file_sort_menu_open", open: false });
 
   // 5. Re-open and pick `size_desc`: highlights pill (`大小 ↓`) and dispatches `set_file_sort`.
   app.dom.fileSortBtn.click();

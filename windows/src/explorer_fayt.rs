@@ -233,6 +233,8 @@ pub struct FaytLocalEntry {
     pub parent_display: String,
     pub is_dir: bool,
     pub depth: usize,
+    pub mtime: Option<i64>,
+    pub size_bytes: Option<u64>,
 }
 
 /// Output of a bounded unindexed local folder walk.
@@ -324,12 +326,21 @@ pub fn walk_unindexed_folder(
                 .parent()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default();
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .and_then(|d| i64::try_from(d.as_secs()).ok())
+                .filter(|&secs| secs > 0);
+            let size_bytes = (!is_dir).then_some(meta.len());
             entries.push(FaytLocalEntry {
                 path: path.clone(),
                 name: name_str,
                 parent_display,
                 is_dir,
                 depth: depth + 1,
+                mtime,
+                size_bytes,
             });
             if entries.len() >= max_entries {
                 truncated = true;
@@ -363,16 +374,36 @@ fn should_skip_path_metadata(path: &Path) -> bool {
 
 /// Scores and filters unindexed FAYT entries using exact/prefix/substring, pinyin full/initials
 /// (`lumen::pinyin_key_map`), and fuzzy subsequence matching.
+#[cfg(test)]
 pub fn score_fayt_entries(entries: &[FaytLocalEntry], query: &str, limit: usize) -> Vec<ResultRow> {
+    score_fayt_entries_with_sort(entries, query, lumen_domain::SearchSort::Relevance, limit)
+}
+
+/// Scores, filters, and optionally sorts unindexed FAYT entries by time or size (`sort:*` / UI sort).
+pub fn score_fayt_entries_with_sort(
+    entries: &[FaytLocalEntry],
+    query: &str,
+    ui_sort: lumen_domain::SearchSort,
+    limit: usize,
+) -> Vec<ResultRow> {
     if limit == 0 || entries.is_empty() {
         return Vec::new();
     }
     let trimmed = query.trim();
-    let tokens: Vec<String> = trimmed
-        .split_whitespace()
-        .map(|tok| tok.to_ascii_lowercase())
-        .filter(|tok| !tok.is_empty())
-        .collect();
+    let mut inline_sort: Option<lumen_domain::SearchSort> = None;
+    let mut tokens: Vec<String> = Vec::new();
+    for raw_tok in trimmed.split_whitespace() {
+        if let Some(parsed) = lumen_domain::SearchSort::parse_token(raw_tok) {
+            inline_sort = Some(parsed);
+            continue;
+        }
+        let lower = raw_tok.to_ascii_lowercase();
+        if !lower.is_empty() {
+            tokens.push(lower);
+        }
+    }
+    let effective_sort = inline_sort.unwrap_or(ui_sort);
+    let allow_fuzzy = !effective_sort.is_explicit();
 
     type ScoredFaytHit<'a> = (i32, &'a FaytLocalEntry, Vec<(usize, usize)>);
     let mut scored: Vec<ScoredFaytHit<'_>> = Vec::new();
@@ -429,8 +460,10 @@ pub fn score_fayt_entries(entries: &[FaytLocalEntry], query: &str, limit: usize)
                     continue;
                 }
             }
-            // Fuzzy ordered character subsequence match on filename.
-            if let Some((sub_score, sub_ranges)) = fuzzy_subsequence_match(&name_lower, tok) {
+            // Fuzzy ordered character subsequence match on filename (disabled under explicit sort).
+            if allow_fuzzy
+                && let Some((sub_score, sub_ranges)) = fuzzy_subsequence_match(&name_lower, tok)
+            {
                 total_score += sub_score;
                 ranges.extend(sub_ranges);
                 continue;
@@ -455,12 +488,28 @@ pub fn score_fayt_entries(entries: &[FaytLocalEntry], query: &str, limit: usize)
         scored.push((total_score, entry, merge_ranges(ranges)));
     }
 
-    scored.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| a.1.depth.cmp(&b.1.depth))
+    if effective_sort.is_explicit() {
+        scored.sort_by(|a, b| {
+            lumen_domain::search_fusion::compare_file_sort_meta(
+                effective_sort,
+                a.1.mtime,
+                a.1.size_bytes,
+                a.1.is_dir,
+                b.1.mtime,
+                b.1.size_bytes,
+                b.1.is_dir,
+            )
             .then_with(|| a.1.name.len().cmp(&b.1.name.len()))
             .then_with(|| a.1.name.cmp(&b.1.name))
-    });
+        });
+    } else {
+        scored.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.depth.cmp(&b.1.depth))
+                .then_with(|| a.1.name.len().cmp(&b.1.name.len()))
+                .then_with(|| a.1.name.cmp(&b.1.name))
+        });
+    }
     scored.truncate(limit);
 
     scored
@@ -491,8 +540,8 @@ pub fn score_fayt_entries(entries: &[FaytLocalEntry], query: &str, limit: usize)
                 pdf_page: None,
                 has_preview: false,
                 highlight_ranges,
-                mtime: None,
-                size_bytes: None,
+                mtime: entry.mtime,
+                size_bytes: entry.size_bytes,
             }
         })
         .collect()
@@ -1266,6 +1315,80 @@ mod tests {
         let nested_hits = score_fayt_entries(&walked.entries, "summary", 10);
         assert_eq!(nested_hits.len(), 1);
         assert_eq!(nested_hits[0].title, "summary.docx");
+        assert!(nested_hits[0].mtime.is_some());
+        assert!(nested_hits[0].size_bytes.is_some());
+
+        // Explicit sort (inline `sort:size` & UI `TimeDesc` / `SizeDesc`) orders files with
+        // directories last (`NULLS LAST`) and strips `sort:` from literal matching.
+        let synthetic = vec![
+            FaytLocalEntry {
+                path: root.join("sub"),
+                name: "sub".to_string(),
+                parent_display: root.to_string_lossy().into_owned(),
+                is_dir: true,
+                depth: 1,
+                mtime: Some(5_000),
+                size_bytes: None,
+            },
+            FaytLocalEntry {
+                path: root.join("report_small.txt"),
+                name: "report_small.txt".to_string(),
+                parent_display: root.to_string_lossy().into_owned(),
+                is_dir: false,
+                depth: 1,
+                mtime: Some(3_000),
+                size_bytes: Some(128),
+            },
+            FaytLocalEntry {
+                path: root.join("report_big.txt"),
+                name: "report_big.txt".to_string(),
+                parent_display: root.to_string_lossy().into_owned(),
+                is_dir: false,
+                depth: 1,
+                mtime: Some(1_000),
+                size_bytes: Some(9_999_999),
+            },
+            FaytLocalEntry {
+                path: root.join("report_mid.txt"),
+                name: "report_mid.txt".to_string(),
+                parent_display: root.to_string_lossy().into_owned(),
+                is_dir: false,
+                depth: 1,
+                mtime: Some(4_000),
+                size_bytes: Some(4_096),
+            },
+        ];
+        let by_size = score_fayt_entries_with_sort(
+            &synthetic,
+            "sort:size",
+            lumen_domain::SearchSort::Relevance,
+            10,
+        );
+        let size_names: Vec<&str> = by_size.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(
+            size_names,
+            vec![
+                "report_big.txt",
+                "report_mid.txt",
+                "report_small.txt",
+                "sub"
+            ]
+        );
+        assert_eq!(by_size[0].size_bytes, Some(9_999_999));
+        assert_eq!(by_size[3].size_bytes, None);
+
+        let by_time = score_fayt_entries_with_sort(
+            &synthetic,
+            "report",
+            lumen_domain::SearchSort::TimeDesc,
+            10,
+        );
+        let time_names: Vec<&str> = by_time.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(
+            time_names,
+            vec!["report_mid.txt", "report_small.txt", "report_big.txt"]
+        );
+        assert_eq!(by_time[0].mtime, Some(4_000));
 
         // Cancellation stops walk cleanly
         let cancelled = AtomicBool::new(true);

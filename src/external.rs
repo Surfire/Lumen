@@ -1142,11 +1142,7 @@ fn append_mounted(
     };
     let cache = lease.cache.as_mut().unwrap();
     cache.refresh_sidecars(&lease.key);
-    let fetch_limit = if sort.is_explicit() {
-        limit.clamp(1, 100)
-    } else {
-        100
-    };
+    let fetch_limit = 100;
     let candidates: Vec<_> = cache
         .active_indices()
         .into_iter()

@@ -34,6 +34,7 @@ pub struct HostCore {
     pub(super) clipboard_writer: crate::clipboard::ClipboardAsyncWriter,
     pub(super) clipboard_tracker: Arc<Mutex<ClipboardTracker>>,
     pub(super) file_sort: lumen_domain::SearchSort,
+    pub(super) file_sort_menu_open: bool,
     pub(super) clipboard_filter: lumen_domain::clipboard_search::ClipboardKindFilter,
     pub(super) clipboard_sort: lumen_domain::SearchSort,
     pub(super) clipboard_enriched_query_gen: u64,
@@ -293,6 +294,7 @@ impl HostCore {
             clipboard_writer: crate::clipboard::ClipboardAsyncWriter::new(),
             clipboard_tracker: Arc::new(Mutex::new(ClipboardTracker::new(initial_clipboard_seq()))),
             file_sort: lumen_domain::SearchSort::Relevance,
+            file_sort_menu_open: false,
             clipboard_filter: lumen_domain::clipboard_search::ClipboardKindFilter::All,
             clipboard_sort: lumen_domain::SearchSort::Relevance,
             clipboard_enriched_query_gen: 0,
@@ -1725,6 +1727,7 @@ impl HostCore {
         self.scope_stack.clear();
         self.mode = Some("clipboard".to_string());
         self.file_sort = lumen_domain::SearchSort::Relevance;
+        self.file_sort_menu_open = false;
         self.reset_clipboard_search_state();
         self.selected_index = 0;
         self.reset_image_search_pagination();
@@ -2065,6 +2068,15 @@ impl HostCore {
                 }
                 + 300;
             h = h.max(card_min_h);
+        }
+        if self.file_sort_menu_open
+            && !self.ai_card_open
+            && !self.script_card_open
+            && !self.script_arg_prompt_open
+            && !self.is_clipboard_panel_mode()
+            && matches!(self.overlay, OverlayState::None)
+        {
+            h = h.max(shell_chrome + 156);
         }
         (w, h)
     }

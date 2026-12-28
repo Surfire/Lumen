@@ -765,7 +765,7 @@ pub(crate) fn merge_semantic_hits_into_rows(
     changed
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn plan_lane2_query(
     state: &QueryState,
     settings: &WinSettings,

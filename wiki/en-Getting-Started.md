@@ -2,7 +2,7 @@
 
 # Installation & 1-Minute Setup
 
-This guide covers installing **Lumen v0.16.0** on **macOS** and **Windows**, live 8-language UI switching, the 30-second animated Quick Tour, macOS System Permissions & Browser Automation setup, double-tap modifier & Windows standalone `Win`/`RWin` wake hotkeys, dedicated clipboard hotkey, 1-click migration, rollback-proof signed auto-updates, and preserving macOS permissions across upgrades.
+This guide covers installing **Lumen v0.17.0** on **macOS** and **Windows**, live 8-language UI switching, compact density &amp; customizable panel width, the 30-second animated Quick Tour, macOS System Permissions &amp; Browser Automation setup, double-tap modifier &amp; Windows standalone `Win`/`RWin` wake hotkeys, dedicated clipboard hotkey, 1-click migration, rollback-proof signed auto-updates, and preserving macOS permissions across upgrades.
 
 ---
 

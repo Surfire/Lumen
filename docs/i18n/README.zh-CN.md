@@ -53,7 +53,7 @@
 
 > Spotlight 对刚新建的文件经常搜不到，也不懂中文拼音首字母和文档正文；Raycast 把 AI 锁在按月订阅里；Everything 只能在 Windows 上跑，还不带文件预览和本地问答。
 >
-> **Lumen 把这些高频操作收进一个纯原生 Rust 启动器**（`v0.16.0` · Windows 安装包仅 `6.37 MB`，MIT 开源 `$0`，零遥测）。如果平时已经用惯 Raycast 或 Alfred，不用卸载——把它们留在 `⌘Space` 跑 SaaS 插件，把 Lumen 绑成 `⌥Space`，或使用双击修饰键 / Windows 单按 `Win` 唤醒。
+> **Lumen 把这些高频操作收进一个纯原生 Rust 启动器**（`v0.17.0` · Windows 安装包仅 `6.37 MB`，MIT 开源 `$0`，零遥测）。如果平时已经用惯 Raycast 或 Alfred，不用卸载——把它们留在 `⌘Space` 跑 SaaS 插件，把 Lumen 绑成 `⌥Space`，或使用双击修饰键 / Windows 单按 `Win` 唤醒。
 
 ---
 
@@ -111,7 +111,7 @@ Read https://surfire.github.io/Lumen/SKILL.md and set up Lumen on this machine.
 
 | 在 Lumen 里试试这样敲 | 立即发生什么 |
 | :--- | :--- |
-| `Q4 plan pdf`、`nf`、`docment`、`report s:>10mb m:week` | 多关键词、驼峰缩写、1 字符拼写容错、`0.13–0.29 ms` 实时增量热更新，以及亚毫秒 `s:` / `m:` / `kind:` / `ext:` 过滤 |
+| `Q4 plan pdf`、`nf`、`docment`、`report s:>10mb time:desc` | 多关键词、驼峰缩写、1 字符拼写容错、`0.13–0.29 ms` 实时增量热更新，以及亚毫秒 `s:` / `m:` / `time:` / `kind:` / `ext:` 过滤与全局按时间/大小排序（`big`/`small`/`new`/`old`） |
 | `⌘Y` / `Ctrl+Y` 或 `Space` | 内联预览或按比例缩放的独立悬浮预览（Markdown、Word/RTF、多表 Excel、代码，以及命中页琥珀色高亮的 PDF；Windows 资源管理器也支持按 `Space` 直接预览） |
 | 在「打开 / 保存」弹窗中呼出 | **Quick Switch** 自动置顶已打开的访达/资源管理器目录或模糊直达任意路径，已填好的保存文件名原封不动 |
 | `ai 总结这几个文件`（兼容 `qa`） | 内联快答附带可点击的 `[1] P.12` PDF 页码直跳；按 `⌘↵` 或触发改文件/跑命令时自动升窗停在 Diff 审批卡 |
@@ -222,11 +222,11 @@ python3 scripts/benchmark.py --entries 500000 --profile 8gb
 <a id="workflows"></a>
 ## 核心工作流
 
-- **01 · 全盘 Rust 秒搜、浏览器标签页搜索（`tab`）与多选原生拖出**：共享 `crates/lumen-domain` 将文件名、拼音全拼/首字母、驼峰缩写、1 字符拼写容错、`content_cjk_bigram` 与语义向量通过 RRF 统一融合，本地无命中时自动提供网页搜索兜底。内置零插件跨浏览器标签页搜索（`tab`，默认内嵌预览直跳）、全格式文档预览（`⌘Y`/`Ctrl+Y`/`Space`），并支持多选最多 32 个本地文件、搜图或剪贴板截图直接拖入聊天框与浏览器（严守云占位零下载）。
+- **01 · 全盘 Rust 秒搜、全局时间/大小排序、浏览器标签页（`tab`）与多选原生拖出（`v0.17.0`）**：共享 `crates/lumen-domain` 将文件名、拼音全拼/首字母、驼峰缩写、1 字符拼写容错、`content_cjk_bigram` 与语义向量通过 RRF 统一融合，支持零新前缀全局 Top-K 按时间/大小排序（`time:desc`、`size:desc`、`big`/`small`/`new`/`old`、底栏排序胶囊与 `⌘K`/`Ctrl+K` 排序二级菜单，零水合）。内置零插件跨浏览器标签页搜索（`tab`，默认内嵌预览直跳）、紧凑模式/自定义宽度与 Windows 资源管理器 FAYT、全格式文档预览（`⌘Y`/`Ctrl+Y`/`Space`），并支持多选最多 32 个本地文件、搜图或剪贴板截图直拖入聊天框与浏览器。
 - **02 · 文件弹窗 Quick Switch、右键秒填与 Arke 适配**：搜索结果右键一键填入当前「打开/保存」文件对话框（另存为严格保留文件名、后台弹窗不抢回车），Windows 同步支持原生资源管理器与第三方 **Arke** 文件管理器。对目录按 `Tab` 稳定下钻，按 `⌘K` / `Ctrl+K` 直达 AI 工具、终端或管理员启动。
 - **03 · 双击修饰键唤醒、单键 `Win` 与全量自定义快捷键**：共享纯 Rust `DoubleTapState` 状态机，支持 macOS 双击 `Ctrl`/`Option`/`Shift`/`Cmd` 与 Windows 双击 `Ctrl`/`Alt`/`Shift`/`Win`（以及单敲 `Win`/`RWin`），开放全量面板动作快捷键自定义、实时系统冲突检测与一键互换/重置。
-- **04 · 划词直通、永久短语与私密剪贴板历史（`v0.16.0`）**：跨原生应用、浏览器及 Electron/VS Code 抓取选区文本或最多 32 个文件（`tr` + `⌘↵` / `Ctrl+↵` 原位替换）；永久短语支持 `{{date}}`/`{{clipboard}}` 模板变量。剪贴板新增按需**离线截图 OCR**、**90s 敏感条目自动过期**（密钥/验证码，置顶豁免）、非抢焦复制/粘贴提示音与轻提示 HUD，以及独立热键、忽略应用名单、多选合并与图文混贴（RTFD/`CF_HTML`）。
-- **05 · 毫秒离线 AI 搜图（`img`）、Personal Agent 2.0、Mira 与无头 CLI（`v0.16.0`）**：显式 `img <关键词>` 收口至 310 MB 纯文本塔（**省 555 MB 内存**）并解耦文本/图片语义通道（27.8 GB / 3 万图实库并发 **`69.6 ms`** 返 48 条，峰值内存降 **69%**），支持滚底动态扩容 `48 → 240`。Agent 2.0 新增 **Mira 一键自动发现**与无限模型切换、默认关闭且严格 SSRF 隔离的 `web_search`/`web_fetch`、无头 JSON CLI（`lumen search --json` / `lumen agent run --json`）、`@` 搜文件与拖拽附件，以及可选 **局域网与 Tailscale HTTP**。
+- **04 · 划词直通、翻译风格定制、永久短语与智能剪贴板（`v0.17.0`）**：跨原生应用、浏览器及 Electron/VS Code 抓取选区文本或最多 32 个文件（`tr` + `⌘↵` / `Ctrl+↵` 原位替换，自动清洗 `<think>` 并支持标准/技术文档/润色预设与自定义提示词）；永久短语支持 `{{date}}`/`{{clipboard}}` 变量。剪贴板升级全文检索、后台离线截图 OCR 与存量自动回填、顶部类型筛选条与 `kind:`/`size:`/`time:`/`app:` `Tab` 补全、中文单字搜图与自动语义搜索、时间排序、来源应用图标与缩略图、90s 敏感自动过期（置顶豁免）、默认关闭提示音与轻提示降噪、`Backspace`/`Del` 职责分离，以及多选合并与图文混贴（RTFD/`CF_HTML`）。
+- **05 · 毫秒离线 AI 搜图（`img`）、Personal Agent 2.0、Mira 与无头 CLI（`v0.17.0`）**：显式 `img <关键词>` 收口至 310 MB 纯文本塔（**省 555 MB 内存**）并解耦文本/图片语义通道（27.8 GB / 3 万图实库并发 **`69.6 ms`** 返 48 条，峰值内存降 **69%**），支持滚底动态扩容 `48 → 240`。Agent 2.0 复用核心 `Mode::All` 融合排序并透出本地修改时间/大小与当前日期上下文、内置 **Mira 一键自动发现**与无限模型切换、opt-in SSRF 隔离 `web_search`/`web_fetch`、无头 JSON CLI（`lumen search --json` / `lumen agent run --json`）、`@` 搜文件与拖拽附件，以及可选 **局域网与 Tailscale HTTP**。
 - **06 · 窗口互换轮换（`win swap`/`rotate`）、电池优先 Schema v6 与 8 国原生界面**：支持随时关闭「启用文件索引」总开关将 Windows 内存直降 **95%**；新增 `win swap`/`rotate` 与 6 组可选全局分屏热键、5 大分类 `?` 命令面板与 30 秒动效速览，集成 `PowerPolicy` + E-core / EcoQoS、Schema v6 / NTFS MFT 加速、Alfred/Raycast 导入与 8 国原生界面。
 
 ---

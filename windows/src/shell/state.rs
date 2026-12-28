@@ -913,7 +913,7 @@ impl HostCore {
     }
 
     pub(super) fn app_build_number() -> &'static str {
-        option_env!("LUMEN_BUILD_NUMBER").unwrap_or("100")
+        option_env!("LUMEN_BUILD_NUMBER").unwrap_or("101")
     }
 
     pub fn record_diagnostic(&mut self, level: &str, component: &str, message: impl AsRef<str>) {

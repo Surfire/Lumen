@@ -1,5 +1,24 @@
 # 更新记录
 
+## 0.17.0（build 101）
+
+> 正式版：文件搜索全局 Top-K 按时间/大小排序（零新前缀复用 `size:`/`s:` 与 `modified:`/`m:`/`time:`、`big`/`small`/`new`/`old` `Tab` 补全、底栏零增高排序胶囊与 `⌘K`/`Ctrl+K` 排序二级菜单）及剪贴板按时间排序；剪贴板全面升级（全文检索、后台离线截图 OCR 与存量自动回填、类型筛选条与 `Tab` 结构化补全、中文单字以文搜图与自动语义搜索、来源应用图标与默认降噪、`Backspace`/`Del` 职责分离）；紧凑模式与可调节窗口宽度、Windows 资源管理器直接键入搜索（FAYT）与 `→`/`←` 动作菜单、翻译防跑偏提示词与风格定制，以及 Agent `lumen_search` 融合排序、本地修改时间透出与防全盘 `find` 加固。
+
+- **文件搜索全局 Top-K 按时间/大小排序与剪贴板按时间排序（#181，macOS / Windows / 共享核心）**：
+  - 共享 `lumen-domain::SearchSort` 与 Rust 核心引擎（`NameIndex` mmap、SQLite、`Mode::All` 归并、外接磁盘 sidecar）在 `LIMIT` 截断前完成全局 Top-K 排序，严格双向 `NULLS LAST`（目录与未知大小/时间永不抢占首位），零 Schema 变更、零新索引、零 `stat()`、零云占位符水合；零拷贝二进制 FFI 升级 `LUMEN_BIN_VERSION = 2`（88 字节 `LumenBinHitRecord`）直接透传 `mtime` 与 `size_bytes`，结果行右侧等宽数字直出修改时间或大小。
+  - 零新前缀复用 `size:`/`s:`（`:desc`/`:asc`/`:big`/`:small`）与 `modified:`/`m:`/`time:`（`:desc`/`:asc`/`:new`/`:old`，主搜索同步支持 `time:` 筛选），支持冒号与裸词 `big`/`small`/`new`/`old` `Tab` 补全（静默兼容 `sort:`）；双端底栏新增零增高临时排序胶囊（关闭/清空自动复位），`⌘K`/`Ctrl+K` 动作菜单新增「排序方式…」二级菜单；剪贴板同步支持「默认 / 最新 / 最早」排序切换与 `time:desc`/`new`/`old` 检索。
+- **剪贴板全文、离线 OCR 自动回填、类型/结构化筛选、语义搜图与交互打磨（#179、#180，macOS / Windows / 共享核心）**：
+  - 新增顶部类型筛选条（`全部 / 文本 / 图片 / 文件 / 置顶`）与文件搜索同款 `Tab` 结构化筛选补全（`kind:`/`size:`/`time:`/`app:`）及 `img <关键词>` 写法；文本升级多词全文匹配，已复制文件只读命中已索引正文与向量（零磁盘读、零云水合）。
+  - 开启索引时自动后台离线 OCR 截图并持久化，启动后自动增量回填存量历史 OCR 与文本/视觉向量（单字搜图 `cb img 人` + EmbeddingGemma 2 余弦精标 + 512px Retina 大图预处理，跑完释放 `mmproj` 零常驻，敏感/删除/过期原子清理向量）。
+  - 新增来源应用图标与微缩略图（#173）；「复制与粘贴提示音」与「右下角轻提示」默认关闭降噪；分离 `Backspace`（专注编辑搜索词）与 `Del` / `⌘⌫`（删除选中条目）职责，避免上下浏览时误删。
+- **紧凑模式、自定义宽度、Windows 资源管理器 FAYT、`→`/`←` 菜单与翻译定制（#179，macOS / Windows / 共享域）**：
+  - 共享 `lumen-domain::panel_layout` 新增「标准 / 紧凑」密度与 `520–820px` 窗口宽度滑块，按工作区与混合 HiDPI 自动安全钳制（#175）。
+  - Windows 新增默认关闭、可在设置启用的资源管理器直接键入搜索（FAYT，守护焦点/Win11 24H2 XAML/UIPI，支持当前目录搜索与未索引目录快扫及排序）；双端支持搜索框末尾按 `→` 打开动作菜单、`←` 返回（#174）。
+  - 翻译升级 `<source_text>` 防碰撞定界符忠实直译、流式过滤 `<think>...</think>`、推理模型跳过温度参数，并新增「标准 / 技术文档 / 润色」预设与自定义翻译提示词（#178）。
+- **Personal Agent `lumen_search` 融合排序、时间元数据与防全盘 `find` 加固（#182，macOS / Windows / Linux）**：
+  - `lumen_search` 的 `mode="all"` 直接复用核心 `session.search(..., Mode::All, ...)`，消除正文命中截断丢弃文件名命中的问题；零磁盘 `stat()` 输出本地修改时间（Unix `localtime_r` / Windows `SystemTimeToTzSpecificLocalTime`）与人类可读文件大小；系统提示词注入当前本地日期与拆词/`time:24h`/`time:desc` 引导。
+  - 工具描述与策略层（`is_readonly_find`）禁止在 `lumen_search` 旁并行发起无 `-maxdepth` 的全家目录 `find`，消除 30 秒级超时与云目录遍历风险；同步为超时测试辅助脚本替换 `exec sleep 30` 并设置循环上限，彻底消除外部中断测试时的孤儿进程隐患。
+
 ## 0.17.0-rc.3（build 100）
 
 > Pre-release 候选版本：文件搜索全局 Top-K 按时间与按大小排序（复用 `size:`/`s:` 与 `modified:`/`m:`/`time:` 零新前缀学习成本、兼容 `big`/`small`/`new`/`old` 冒号与裸词 `Tab` 补全）、双端底部极简排序胶囊与 `⌘K` / `Ctrl+K`「排序方式…」二级菜单、索引直出零水合行内时间/大小展示，以及剪贴板关键词搜索按时间排序。

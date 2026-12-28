@@ -6995,7 +6995,7 @@ private func testIssue163ClipboardFeedbackDebounceAndDedup() async throws {
     let defaults = UserDefaults(suiteName: suiteName)!
     defer { defaults.removePersistentDomain(forName: suiteName) }
 
-    // 1. feedbackSoundEnabled defaults to true, feedbackHUDEnabled defaults to false, persist independently, and never start polling when disabled.
+    // 1. Both feedbackSoundEnabled & feedbackHUDEnabled default to false, persist independently, and never start polling when disabled.
     let pasteboard = NSPasteboard.withUniqueName()
     let center = NotificationCenter()
     var simulatedBundleID: String? = "com.apple.TextEdit"
@@ -7008,16 +7008,17 @@ private func testIssue163ClipboardFeedbackDebounceAndDedup() async throws {
         isConsoleSessionActive: { true },
         frontmostApplicationProvider: { (simulatedBundleID, "TestSource") }
     )
-    try propCheck(manager.feedbackSoundEnabled == true && manager.feedbackHUDEnabled == false,
-                  "feedbackSoundEnabled must default to true and feedbackHUDEnabled must default to false")
+    try propCheck(manager.feedbackSoundEnabled == false && manager.feedbackHUDEnabled == false,
+                  "feedbackSoundEnabled and feedbackHUDEnabled must both default to false")
     try propCheck(!manager.enabled && !manager.isPollingActive,
                   "Clipboard history must remain disabled with zero polling by default")
 
-    manager.feedbackSoundEnabled = false
-    try propCheck(defaults.object(forKey: ClipboardManager.feedbackSoundEnabledKey) as? Bool == false &&
+    manager.feedbackSoundEnabled = true
+    try propCheck(defaults.object(forKey: ClipboardManager.feedbackSoundEnabledKey) as? Bool == true &&
                   manager.feedbackHUDEnabled == false,
-                  "Disabling feedbackSoundEnabled must persist false without altering feedbackHUDEnabled")
+                  "Enabling feedbackSoundEnabled must persist true without altering feedbackHUDEnabled")
 
+    manager.feedbackSoundEnabled = false
     manager.feedbackHUDEnabled = true
     try propCheck(defaults.object(forKey: ClipboardManager.feedbackHUDEnabledKey) as? Bool == true &&
                   manager.feedbackSoundEnabled == false,
@@ -8422,8 +8423,8 @@ private func testV0170UXBundleRegressions() throws {
             return bundleID.hasPrefix("missing.") ? nil : syntheticIcon
         }
     )
-    try propCheck(cachedManager.feedbackSoundEnabled == true && cachedManager.feedbackHUDEnabled == false,
-                  "v0.17.0 default must keep sound ON and bottom-right HUD OFF")
+    try propCheck(cachedManager.feedbackSoundEnabled == false && cachedManager.feedbackHUDEnabled == false,
+                  "v0.17.0 default must keep both copy/paste sound and bottom-right HUD OFF")
     try propCheck(cachedManager.sourceAppIcon(forBundleID: nil) == nil &&
                   cachedManager.sourceAppIcon(forBundleID: "   ") == nil,
                   "Empty/nil bundleID must return nil without touching cache")

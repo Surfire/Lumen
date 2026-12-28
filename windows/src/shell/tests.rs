@@ -8273,3 +8273,106 @@ fn v17_explorer_fayt_unindexed_walk_virtual_fallback_locate_menu_and_unified_hoo
             .any(|e| matches!(e, HostEffect::SyncQuickLookHook(false)))
     );
 }
+
+#[test]
+fn v17_clipboard_source_app_icons_resolve_past_index_11_and_add_folder_preserves_cache() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let dir = &temp.0;
+    let settings_path = dir.join("settings.json");
+    let unindexed_folder = dir.join("project_alpha");
+    fs::create_dir_all(&unindexed_folder).unwrap();
+    fs::write(unindexed_folder.join("readme.md"), b"hello").unwrap();
+
+    let engine = EngineHandle::open(&dir.join("index.db")).unwrap();
+    let tiny_png_uri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=".to_string();
+    let apps = AppCatalog::new(vec![crate::apps::AppEntry {
+        id: "app:code".to_string(),
+        name: "Code".to_string(),
+        launch_path: PathBuf::from(r"C:\Apps\Code.exe"),
+        subtitle: "Visual Studio Code".to_string(),
+        keywords: vec!["vscode".to_string()],
+        icon_data_uri: Some(tiny_png_uri),
+        is_uwp: false,
+    }]);
+    let mut core = HostCore::new(
+        engine,
+        apps,
+        WinSettings {
+            clipboard_enabled: true,
+            onboarding_completed: true,
+            ..WinSettings::default()
+        },
+        settings_path,
+        Box::new(SmokeMockDialog::default()),
+        false,
+        "zh-CN".to_string(),
+    );
+
+    // Record 18 text clips so indices >= 12 exist.
+    for i in 0..18 {
+        let _ = core.record_system_clipboard_change_with_source_path(
+            900 + i as u32,
+            false,
+            Some(format!("clip-entry-{i}")),
+            Some("Code".to_string()),
+            Some(r"C:\Apps\Code.exe".to_string()),
+        );
+    }
+    let _ = core.open_clipboard_history();
+    let HostToUi::StateUpdate {
+        clipboard_items, ..
+    } = core.state_update_message()
+    else {
+        panic!("expected StateUpdate");
+    };
+    assert_eq!(clipboard_items.len(), 18);
+    assert!(
+        clipboard_items[15]
+            .source_app_icon
+            .as_deref()
+            .is_some_and(|u| u.starts_with("https://lumen-local.invalid/icon/")),
+        "clipboard items past index 11 must resolve virtual source_app_icon URLs"
+    );
+
+    // Activate FAYT on an unindexed folder, seed cache, and run AddFolderToIndex:
+    // verify `show_generation` bumped, `context_stripped_in_show` set, and cache preserved during async reindex.
+    let before_gen = core.show_generation;
+    let effects =
+        core.activate_explorer_fayt(77, 88, Some(unindexed_folder.clone()), "read".to_string());
+    assert!(core.show_generation > before_gen);
+    assert!(core.context_stripped_in_show);
+    let walk_gen = effects
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::WalkFaytFolder { generation, .. } => Some(*generation),
+            _ => None,
+        })
+        .unwrap();
+    let walk_res = crate::explorer_fayt::walk_unindexed_folder(
+        &unindexed_folder,
+        &AtomicBool::new(false),
+        crate::explorer_fayt::FAYT_WALK_MAX_DEPTH,
+        crate::explorer_fayt::FAYT_WALK_MAX_ENTRIES,
+        Duration::from_secs(2),
+    );
+    let _ = core.handle_fayt_walk_completed(walk_gen, walk_res);
+    assert!(core.fayt_unindexed_cache.is_some());
+
+    let add_effects = core.handle_ui_message(UiToHost::AddFolderToIndex {
+        path: unindexed_folder.to_string_lossy().into_owned(),
+    });
+    assert!(
+        add_effects
+            .iter()
+            .any(|e| matches!(e, HostEffect::ApplyIndexScope(_))),
+        "valid local directory must emit ApplyIndexScope"
+    );
+    assert!(
+        core.fayt_unindexed_folder.is_none(),
+        "unindexed banner should dismiss once accepted"
+    );
+    assert!(
+        core.fayt_unindexed_cache.is_some(),
+        "fayt_unindexed_cache must stay alive until background reindex completes"
+    );
+}

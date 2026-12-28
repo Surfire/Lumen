@@ -2072,10 +2072,10 @@ test("settings.js renders clipboard_ignored_apps, adds normalized process names,
   assert.equal(settings.dom.clipboardIgnoredAppsList.children.length, 1);
 });
 
-test("settings.js renders clipboard_feedback_sound (default ON) and clipboard_feedback_hud (default OFF) and posts independent set_clipboard_feedback updates", () => {
+test("settings.js renders clipboard_feedback_sound and clipboard_feedback_hud (both default OFF) and posts independent set_clipboard_feedback updates", () => {
   const { settings, document, postedMessages, sendHost } = bootRealSettingsApp();
 
-  // Omitted fields default sound to true (ON) and HUD to false (OFF) in v0.17.0.
+  // Omitted fields default both sound and HUD to false (OFF) in v0.17.0.
   sendHost({
     type: "settings_snapshot",
     ...makeBaseSnapshot({
@@ -2090,7 +2090,7 @@ test("settings.js renders clipboard_feedback_sound (default ON) and clipboard_fe
   const hudLabel = document.querySelector("[for=\"clipboard-feedback-hud-toggle\"]");
 
   assert.ok(soundToggle && hudToggle);
-  assert.equal(soundToggle.checked, true);
+  assert.equal(soundToggle.checked, false);
   assert.equal(hudToggle.checked, false);
   assert.equal(
     soundLabel.getAttribute("data-i18n-key"),
@@ -2103,16 +2103,17 @@ test("settings.js renders clipboard_feedback_sound (default ON) and clipboard_fe
   assert.equal(soundLabel.textContent, "复制与粘贴提示音");
   assert.equal(hudLabel.textContent, "右下角轻提示");
 
-  // Disable sound while HUD stays OFF.
+  // Opt sound ON while HUD stays OFF.
   postedMessages.length = 0;
-  soundToggle.checked = false;
+  soundToggle.checked = true;
   soundToggle.dispatchEvent({ type: "change" });
   assert.deepEqual(postedMessages, [
-    { type: "set_clipboard_feedback", sound: false, hud: false },
+    { type: "set_clipboard_feedback", sound: true, hud: false },
   ]);
 
-  // Opt HUD back ON -> posts { sound: false, hud: true }.
+  // Turn sound OFF and opt HUD ON -> posts { sound: false, hud: true }.
   postedMessages.length = 0;
+  soundToggle.checked = false;
   hudToggle.checked = true;
   hudToggle.dispatchEvent({ type: "change" });
   assert.deepEqual(postedMessages, [

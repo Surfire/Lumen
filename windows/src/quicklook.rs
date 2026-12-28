@@ -680,18 +680,19 @@ mod win32 {
                                 .or_else(|| active_explorer_tab_hwnd(fg_hwnd))
                                 .map_or(0, |h| h.0 as isize);
                             let fg_raw = fg_hwnd.0 as isize;
-                            FAYT_BURST.with(|cell| {
-                                let _ = cell.borrow_mut().push((fg_raw, tab), ch, Instant::now());
+                            let accepted = FAYT_BURST.with(|cell| {
+                                cell.borrow_mut().push((fg_raw, tab), ch, Instant::now())
                             });
-                            if unsafe {
-                                PostMessageW(
-                                    Some(HWND(target_raw as *mut core::ffi::c_void)),
-                                    fayt_msg,
-                                    WPARAM(fg_raw as usize),
-                                    LPARAM(tab),
-                                )
-                            }
-                            .is_ok()
+                            if accepted
+                                && unsafe {
+                                    PostMessageW(
+                                        Some(HWND(target_raw as *mut core::ffi::c_void)),
+                                        fayt_msg,
+                                        WPARAM(fg_raw as usize),
+                                        LPARAM(tab),
+                                    )
+                                }
+                                .is_ok()
                             {
                                 return LRESULT(1);
                             }

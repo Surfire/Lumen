@@ -1388,25 +1388,42 @@ impl HostCore {
                 if trimmed.is_empty() {
                     return Vec::new();
                 }
+                let target_path = Path::new(trimmed);
+                if !crate::explorer_fayt::is_verified_local_directory(target_path) {
+                    return vec![toast_error(self.t(
+                        "该目录无效或不可加入本地索引",
+                        "Folder is invalid or cannot be added to the local index",
+                    ))];
+                }
                 let mut scope = self.engine.cached_scope_view();
-                let already_present = scope.roots.iter().any(|existing| {
-                    crate::explorer_fayt::paths_equal_dir(Path::new(existing), Path::new(trimmed))
+                let already_in_roots = scope.roots.iter().any(|existing| {
+                    crate::explorer_fayt::paths_equal_dir(Path::new(existing), target_path)
                 });
-                if !already_present {
+                if !already_in_roots {
                     scope.roots.push(trimmed.to_string());
                 }
+                if !scope.allow.is_empty() {
+                    let already_in_allow = scope.allow.iter().any(|existing| {
+                        crate::explorer_fayt::paths_equal_dir(Path::new(existing), target_path)
+                    });
+                    if !already_in_allow {
+                        scope.allow.push(trimmed.to_string());
+                    }
+                }
+                scope.deny.retain(|existing| {
+                    !crate::explorer_fayt::paths_equal_dir(Path::new(existing), target_path)
+                });
+                if let Err(err_msg) = crate::engine::validate_scope_view(&scope, self.is_zh()) {
+                    return vec![toast_error(err_msg)];
+                }
+                // Dismiss the unindexed banner while keeping `fayt_unindexed_cache` alive so
+                // continued typing stays responsive until the background reindex completes.
                 self.fayt_unindexed_folder = None;
-                self.fayt_unindexed_cache = None;
-                let mut effects = vec![
+                vec![
                     HostEffect::ApplyIndexScope(scope),
                     self.state_update_effect(),
                     HostEffect::ResizePanel,
-                    self.settings_snapshot_effect(),
-                ];
-                effects.push(toast_info(
-                    self.t("已将该目录加入索引范围", "Added folder to index scope"),
-                ));
-                effects
+                ]
             }
             UiToHost::SetIndexingPaused { paused } => {
                 self.engine.set_indexing_paused(paused);
@@ -2947,6 +2964,13 @@ impl HostCore {
         self.cancel_preview_render();
         self.cancel_ai_prompt();
         self.fayt_walk_cancel.store(true, Ordering::Release);
+        self.show_generation = self.show_generation.wrapping_add(1).max(1);
+        self.context_stripped_in_show = true;
+        self.dialog_dismissed_in_show = true;
+        self.recent_files_pending_in_show = false;
+        if hwnd != 0 {
+            self.last_foreground_hwnd = hwnd;
+        }
         self.mode = None;
         self.overlay = OverlayState::None;
         self.context_items.clear();

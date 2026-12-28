@@ -205,7 +205,6 @@ final class PanelGeometryController {
         var frame = panel.frame
         let widthDelta = target.width - frame.width
         let heightDelta = target.height - frame.height
-        guard widthDelta != 0 || heightDelta != 0 else { return }
         frame.origin.x -= widthDelta / 2
         frame.origin.y -= heightDelta
         frame.size = target

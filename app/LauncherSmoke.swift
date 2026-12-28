@@ -7367,7 +7367,7 @@ final class LauncherSmoke {
         let field = try editor(app)
         try type("?", into: app)
         try key(kVK_Tab, "\t", in: app)
-        try check(field.string == "ai " && !field.string.contains("\t"),
+        try check(field.string == "s:" && !field.string.contains("\t"),
                   "Tab in discovery did not fill selected command: \(field.string.debugDescription)")
         try type("im", into: app)
         try key(kVK_Tab, "\t", in: app)

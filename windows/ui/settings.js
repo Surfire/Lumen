@@ -471,7 +471,7 @@
     backdrop_active: false,
     clipboard_enabled: false,
     clipboard_migration_pending: false,
-    clipboard_feedback_sound: true,
+    clipboard_feedback_sound: false,
     clipboard_feedback_hud: false,
     clipboard_limit: 200,
     clipboard_ignored_apps: [],
@@ -2368,7 +2368,7 @@
     dom.selectionEnabledToggle.checked = Boolean(snapshot.selection_enabled);
     dom.clipboardEnabledToggle.checked = Boolean(snapshot.clipboard_enabled);
     if (dom.clipboardFeedbackSoundToggle) {
-      dom.clipboardFeedbackSoundToggle.checked = snapshot.clipboard_feedback_sound !== false;
+      dom.clipboardFeedbackSoundToggle.checked = Boolean(snapshot.clipboard_feedback_sound);
     }
     if (dom.clipboardFeedbackHudToggle) {
       dom.clipboardFeedbackHudToggle.checked = Boolean(snapshot.clipboard_feedback_hud);
@@ -5100,7 +5100,7 @@
   function commitClipboardFeedback() {
     const sound = dom.clipboardFeedbackSoundToggle
       ? Boolean(dom.clipboardFeedbackSoundToggle.checked)
-      : snapshot.clipboard_feedback_sound !== false;
+      : Boolean(snapshot.clipboard_feedback_sound);
     const hud = dom.clipboardFeedbackHudToggle
       ? Boolean(dom.clipboardFeedbackHudToggle.checked)
       : Boolean(snapshot.clipboard_feedback_hud);

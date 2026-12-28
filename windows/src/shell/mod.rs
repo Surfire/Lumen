@@ -89,8 +89,6 @@ use crate::settings::{
     normalize_quicklink_keyword, validate_quicklink_url_template,
 };
 use crate::snippets::{SnippetLibrary, expand_template_now};
-#[cfg(windows)]
-use crate::translation::stream_prompt_grounded_with_policy;
 use crate::translation::{stream_prompt, validate_endpoint_syntax_with_policy};
 use crate::updater::{
     UpdateCheckOutcome, WindowsReleaseManifest, is_newer_version, localize_updater_error,

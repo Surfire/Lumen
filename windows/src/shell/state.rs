@@ -1749,13 +1749,12 @@ impl HostCore {
         source_app: Option<&str>,
         source_app_path: Option<&str>,
     ) -> Option<String> {
-        if let Some(exe_path) = source_app_path.map(str::trim).filter(|p| !p.is_empty()) {
-            if let Some(url) =
-                self.file_icons
-                    .icon_url_for_path(exe_path, false, false, &self.preview_registry)
-            {
-                return Some(url);
-            }
+        let trimmed_path = source_app_path.map(str::trim).filter(|p| !p.is_empty());
+        let app_name = source_app.map(str::trim).filter(|s| !s.is_empty());
+
+        // 1. Prefer Start Menu / AppCatalog icon first (gives crisp UWP/MSIX icons for
+        // `WindowsApps\...\*.exe` instead of a generic blank executable glyph).
+        if let Some(exe_path) = trimmed_path {
             let target_lower = exe_path.to_ascii_lowercase();
             if let Some(entry) = self
                 .apps
@@ -1766,8 +1765,29 @@ impl HostCore {
             {
                 return Some(url);
             }
+            if target_lower.contains("\\windowsapps\\")
+                && let Some(name) = app_name
+            {
+                let name_lower = name.to_ascii_lowercase();
+                if let Some(entry) = self.apps.entries().iter().find(|e| {
+                    e.name.eq_ignore_ascii_case(name)
+                        || e.launch_path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|stem| stem.to_ascii_lowercase() == name_lower)
+                }) && let Some(url) = self.apps.icon_url_for(entry, &self.preview_registry)
+                {
+                    return Some(url);
+                }
+            }
+            if let Some(url) =
+                self.file_icons
+                    .icon_url_for_path(exe_path, false, false, &self.preview_registry)
+            {
+                return Some(url);
+            }
         }
-        let app_name = source_app.map(str::trim).filter(|s| !s.is_empty())?;
+        let app_name = app_name?;
         let target_lower = app_name.to_ascii_lowercase();
         if let Some(entry) = self.apps.entries().iter().find(|e| {
             e.name.eq_ignore_ascii_case(app_name)
@@ -1888,22 +1908,44 @@ impl HostCore {
         if !clipboard_items.is_empty() {
             let len = clipboard_items.len();
             let selected = self.selected_index.min(len.saturating_sub(1));
+            let stored_paths: std::collections::HashMap<&str, &str> = self
+                .clipboard
+                .items
+                .iter()
+                .filter_map(|stored| {
+                    stored
+                        .source_app_path
+                        .as_deref()
+                        .map(|p| (stored.id.as_str(), p))
+                })
+                .collect();
+            // Deduplicate icon resolution across distinct (source_app, source_app_path) pairs so
+            // all virtual-scrolled clipboard items (including idx >= 12) get source app icons in O(unique apps).
+            let mut resolved_icons: std::collections::HashMap<
+                (Option<String>, Option<String>),
+                Option<String>,
+            > = std::collections::HashMap::new();
             for (idx, item) in clipboard_items.iter_mut().enumerate() {
                 let near_head = idx < 12;
                 let near_sel = idx.abs_diff(selected) <= 4;
-                if near_head || near_sel {
-                    if matches!(item.kind.as_str(), "image" | "files") {
-                        self.enrich_clipboard_view_image_url(item);
-                    }
-                    let stored_path = self
-                        .clipboard
-                        .items
-                        .iter()
-                        .find(|stored| stored.id == item.id)
-                        .and_then(|stored| stored.source_app_path.as_deref());
-                    item.source_app_icon = self
-                        .resolve_clipboard_source_app_icon(item.source_app.as_deref(), stored_path);
+                if (near_head || near_sel) && matches!(item.kind.as_str(), "image" | "files") {
+                    self.enrich_clipboard_view_image_url(item);
                 }
+                let stored_path = stored_paths.get(item.id.as_str()).copied();
+                let key = (
+                    item.source_app.as_deref().map(str::to_ascii_lowercase),
+                    stored_path.map(str::to_ascii_lowercase),
+                );
+                let icon = resolved_icons
+                    .entry(key)
+                    .or_insert_with(|| {
+                        self.resolve_clipboard_source_app_icon(
+                            item.source_app.as_deref(),
+                            stored_path,
+                        )
+                    })
+                    .clone();
+                item.source_app_icon = icon;
             }
         }
         (panel_mode, clipboard_items)
@@ -2576,7 +2618,7 @@ mod tests {
         );
 
         let initial_snap = core.settings_snapshot();
-        assert!(initial_snap.clipboard_feedback_sound);
+        assert!(!initial_snap.clipboard_feedback_sound);
         assert!(!initial_snap.clipboard_feedback_hud);
 
         let effects = core.handle_ui_message(UiToHost::SetClipboardFeedback {

@@ -126,15 +126,28 @@ pub fn is_fayt_focus_eligible(
     )
 }
 
-/// Returns `true` when Win32 file attributes mark a cloud placeholder or reparse point
-/// that MUST be skipped without triggering hydration or symlink traversal.
+/// Returns `true` when Win32 file attributes (with optional reparse tag) mark a cloud-only
+/// placeholder or disallowed non-cloud reparse point (symlink/junction). Resident OneDrive /
+/// Windows Cloud Filter directories and hydrated files carry `FILE_ATTRIBUTE_REPARSE_POINT`
+/// with `IO_REPARSE_TAG_CLOUD*` and NO `RECALL_ON_*`/`OFFLINE` flags, so they are allowed
+/// without triggering cloud hydration.
+pub fn is_fayt_skipped_win_attrs_with_tag(attrs: u32, reparse_tag: Option<u32>) -> bool {
+    if crate::preview::is_windows_placeholder_attrs(attrs) {
+        return true;
+    }
+    if (attrs & WIN_ATTR_REPARSE_POINT) != 0 {
+        return match reparse_tag {
+            Some(tag) => crate::preview::is_disallowed_reparse(attrs, tag),
+            None => true,
+        };
+    }
+    false
+}
+
+/// Fast-path attribute check when no reparse tag is available: rejects cloud placeholders and
+/// unverified reparse points.
 pub fn is_fayt_skipped_win_attrs(attrs: u32) -> bool {
-    (attrs
-        & (WIN_ATTR_RECALL_ON_DATA_ACCESS
-            | WIN_ATTR_RECALL_ON_OPEN
-            | WIN_ATTR_OFFLINE
-            | WIN_ATTR_REPARSE_POINT))
-        != 0
+    is_fayt_skipped_win_attrs_with_tag(attrs, None)
 }
 
 /// Returns `true` when `dir_name` is a known build/VCS noise directory excluded from
@@ -298,7 +311,7 @@ pub fn walk_unindexed_folder(
             if meta.file_type().is_symlink() {
                 continue;
             }
-            if is_skipped_os_metadata(&meta) || is_cloud_placeholder_path(&path) {
+            if crate::preview::metadata_is_cloud_placeholder_or_disallowed(&path, &meta) {
                 continue;
             }
             let is_dir = meta.is_dir();
@@ -343,32 +356,7 @@ fn should_skip_path_metadata(path: &Path) -> bool {
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return true;
     }
-    is_skipped_os_metadata(&meta) || is_cloud_placeholder_path(path)
-}
-
-fn is_skipped_os_metadata(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        is_fayt_skipped_win_attrs(meta.file_attributes())
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = meta;
-        false
-    }
-}
-
-fn is_cloud_placeholder_path(path: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        crate::preview::is_path_cloud_placeholder_or_disallowed(path)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = path;
-        false
-    }
+    crate::preview::metadata_is_cloud_placeholder_or_disallowed(path, &meta)
 }
 
 /// Scores and filters unindexed FAYT entries using exact/prefix/substring, pinyin full/initials
@@ -558,8 +546,9 @@ fn merge_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
 }
 
 /// Validates that `path` is a verified local directory (rooted drive on Windows, existing dir,
-/// non-symlink, non-reparse). Virtual shell paths (`This PC`, `Home`, `Recycle Bin`, `::{...}`)
-/// fail cleanly and return `false`.
+/// non-symlink, non-placeholder; resident OneDrive `IO_REPARSE_TAG_CLOUD*` folders are allowed
+/// via `crate::preview::metadata_is_cloud_placeholder_or_disallowed` with zero hydration).
+/// Virtual shell paths (`This PC`, `Home`, `Recycle Bin`, `::{...}`) fail cleanly and return `false`.
 pub fn is_verified_local_directory(path: &Path) -> bool {
     let Some(s) = path.to_str() else {
         return false;
@@ -568,16 +557,7 @@ pub fn is_verified_local_directory(path: &Path) -> bool {
     if trimmed.is_empty() || trimmed.starts_with("::") || trimmed.starts_with(r"\\") {
         return false;
     }
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return false;
-    }
-    if is_skipped_os_metadata(&meta) {
-        return false;
-    }
-    true
+    crate::preview::is_verified_local_directory(path)
 }
 
 /// Checks whether two filesystem paths represent the same directory (case-insensitive and
@@ -1180,6 +1160,23 @@ mod tests {
         assert!(is_fayt_skipped_win_attrs(WIN_ATTR_REPARSE_POINT));
         assert!(!is_fayt_skipped_win_attrs(0x20)); // FILE_ATTRIBUTE_ARCHIVE
         assert!(!is_fayt_skipped_win_attrs(0x10)); // FILE_ATTRIBUTE_DIRECTORY
+
+        // Resident OneDrive/Cloud-Filter folder or downloaded file (REPARSE_POINT + IO_REPARSE_TAG_CLOUD,
+        // without RECALL_ON_*/OFFLINE) MUST be allowed so Win11 Desktop/Documents work in FAYT.
+        assert!(!is_fayt_skipped_win_attrs_with_tag(
+            0x10 | WIN_ATTR_REPARSE_POINT,
+            Some(0x9000_101A), // IO_REPARSE_TAG_CLOUD
+        ));
+        // Online-only OneDrive placeholder MUST still be skipped even with cloud tag.
+        assert!(is_fayt_skipped_win_attrs_with_tag(
+            WIN_ATTR_REPARSE_POINT | WIN_ATTR_RECALL_ON_DATA_ACCESS,
+            Some(0x9000_101A),
+        ));
+        // Non-cloud symlink/junction reparse tag MUST be skipped.
+        assert!(is_fayt_skipped_win_attrs_with_tag(
+            0x10 | WIN_ATTR_REPARSE_POINT,
+            Some(0xA000_0003), // IO_REPARSE_TAG_MOUNT_POINT
+        ));
     }
 
     #[test]

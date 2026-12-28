@@ -187,7 +187,7 @@ final class ClipboardManager: ObservableObject {
         self.sourceAppIconResolver = sourceAppIconResolver
         self.defaults = defaults
         confirmDeletion = !defaults.bool(forKey: Self.skipDeleteKey)
-        feedbackSoundEnabled = defaults.object(forKey: Self.feedbackSoundEnabledKey) as? Bool ?? true
+        feedbackSoundEnabled = defaults.object(forKey: Self.feedbackSoundEnabledKey) as? Bool ?? false
         feedbackHUDEnabled = defaults.object(forKey: Self.feedbackHUDEnabledKey) as? Bool ?? false
         self.pasteboard = pasteboard
         self.automaticPolling = automaticPolling

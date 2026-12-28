@@ -192,7 +192,7 @@ pub enum UiToHost {
         limit: usize,
     },
     SetClipboardFeedback {
-        #[serde(default = "default_true_flag")]
+        #[serde(default)]
         sound: bool,
         #[serde(default)]
         hud: bool,
@@ -1424,7 +1424,7 @@ pub struct SettingsSnapshot {
     pub clipboard_migration_pending: bool,
     #[serde(default)]
     pub skip_clip_delete_confirmation: bool,
-    #[serde(default = "default_true_flag")]
+    #[serde(default)]
     pub clipboard_feedback_sound: bool,
     #[serde(default)]
     pub clipboard_feedback_hud: bool,
@@ -1541,7 +1541,7 @@ impl Default for SettingsSnapshot {
             clipboard_enabled: false,
             clipboard_migration_pending: false,
             skip_clip_delete_confirmation: false,
-            clipboard_feedback_sound: true,
+            clipboard_feedback_sound: false,
             clipboard_feedback_hud: false,
             clipboard_limit: 0,
             clipboard_sensitive_ttl_secs: default_clipboard_sensitive_ttl_secs(),
@@ -3362,10 +3362,10 @@ mod tests {
         }
 
         // Legacy SettingsSnapshot JSON without clipboard_hotkey_status deserializes to None,
-        // clipboard_feedback_sound defaults to true, and clipboard_feedback_hud defaults to false.
+        // and both clipboard_feedback_sound and clipboard_feedback_hud default to false.
         let legacy_snap: SettingsSnapshot = serde_json::from_str("{}").unwrap();
         assert_eq!(legacy_snap.clipboard_hotkey_status, None);
-        assert!(legacy_snap.clipboard_feedback_sound);
+        assert!(!legacy_snap.clipboard_feedback_sound);
         assert!(!legacy_snap.clipboard_feedback_hud);
 
         let bare_feedback: UiToHost =
@@ -3373,7 +3373,7 @@ mod tests {
         assert_eq!(
             bare_feedback,
             UiToHost::SetClipboardFeedback {
-                sound: true,
+                sound: false,
                 hud: false
             }
         );

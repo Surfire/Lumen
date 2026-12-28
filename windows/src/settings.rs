@@ -517,7 +517,7 @@ pub struct WinSettings {
     pub clipboard_migration_pending: bool,
     #[serde(default)]
     pub skip_clip_delete_confirmation: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub clipboard_feedback_sound: bool,
     #[serde(default)]
     pub clipboard_feedback_hud: bool,
@@ -624,7 +624,7 @@ impl Default for WinSettings {
             clipboard_default_migrated: true,
             clipboard_migration_pending: false,
             skip_clip_delete_confirmation: false,
-            clipboard_feedback_sound: true,
+            clipboard_feedback_sound: false,
             clipboard_feedback_hud: false,
             clipboard_hud_default_v17_migrated: true,
             clipboard_limit: DEFAULT_CLIPBOARD_LIMIT,
@@ -706,6 +706,7 @@ impl WinSettings {
             }
         }
         if !loaded.clipboard_hud_default_v17_migrated {
+            loaded.clipboard_feedback_sound = false;
             loaded.clipboard_feedback_hud = false;
             loaded.clipboard_hud_default_v17_migrated = true;
             needs_migration_persist = true;
@@ -729,6 +730,7 @@ impl WinSettings {
     /// Clamps and normalizes bounded configuration fields in place.
     pub fn normalize(&mut self) {
         if !self.clipboard_hud_default_v17_migrated {
+            self.clipboard_feedback_sound = false;
             self.clipboard_feedback_hud = false;
             self.clipboard_hud_default_v17_migrated = true;
         }
@@ -2662,29 +2664,29 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_feedback_sound_defaults_true_hud_defaults_false_and_v17_migrates_once() {
+    fn clipboard_feedback_sound_and_hud_default_false_and_v17_migrates_once() {
         let dir = unique_temp_dir("clipboard-feedback");
         fs::create_dir_all(&dir).expect("create temp dir");
 
         let fresh = WinSettings::default();
-        assert!(fresh.clipboard_feedback_sound);
+        assert!(!fresh.clipboard_feedback_sound);
         assert!(!fresh.clipboard_feedback_hud);
         assert!(fresh.clipboard_hud_default_v17_migrated);
 
-        // Legacy v0.16.0 JSON with `clipboard_feedback_hud: true` and no migration flag
-        // gently migrates HUD to `false` once and persists the migration flag.
+        // Legacy v0.16.0 JSON with sound & HUD true and no migration flag
+        // gently migrates both to `false` once and persists the migration flag.
         let legacy_path = dir.join("legacy.json");
         fs::write(
             &legacy_path,
-            r#"{"clipboard_enabled":true,"clipboard_feedback_hud":true}"#,
+            r#"{"clipboard_enabled":true,"clipboard_feedback_sound":true,"clipboard_feedback_hud":true}"#,
         )
         .expect("write legacy json");
         let upgraded = WinSettings::load(&legacy_path).expect("load legacy json");
-        assert!(upgraded.clipboard_feedback_sound);
+        assert!(!upgraded.clipboard_feedback_sound);
         assert!(!upgraded.clipboard_feedback_hud);
         assert!(upgraded.clipboard_hud_default_v17_migrated);
 
-        // If the user explicitly opts back into HUD after migration, it persists forever.
+        // If the user explicitly opts back into sound or HUD after migration, it persists forever.
         let mut opted_back_in = upgraded;
         opted_back_in.set_clipboard_feedback(false, true);
         opted_back_in.save(&legacy_path).expect("save opt-in");
@@ -2694,8 +2696,8 @@ mod tests {
         assert!(loaded_1.clipboard_hud_default_v17_migrated);
 
         opted_back_in.set_clipboard_feedback(true, false);
-        opted_back_in.save(&legacy_path).expect("save hud=false");
-        let loaded_2 = WinSettings::load(&legacy_path).expect("load hud=false");
+        opted_back_in.save(&legacy_path).expect("save sound=true");
+        let loaded_2 = WinSettings::load(&legacy_path).expect("load sound=true");
         assert!(loaded_2.clipboard_feedback_sound);
         assert!(!loaded_2.clipboard_feedback_hud);
 

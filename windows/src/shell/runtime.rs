@@ -1120,6 +1120,14 @@ unsafe extern "system" fn foreground_win_event_proc(
     LAST_EXTERNAL_HWND.store(target.0 as isize, Ordering::Release);
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct PendingFaytWake {
+    pub(super) fg_hwnd: isize,
+    pub(super) tab_hwnd: isize,
+    pub(super) folder: Option<PathBuf>,
+    pub(super) text: String,
+}
+
 pub(super) struct ShellRuntime {
     pub(super) hwnd: Cell<isize>,
     pub(super) floating_hwnd: Cell<isize>,
@@ -1134,6 +1142,7 @@ pub(super) struct ShellRuntime {
     pub(super) webview_idle: RefCell<crate::webview::WebViewIdleLifecycle>,
     pub(super) low_memory_watcher: RefCell<Option<LowMemoryWatcher>>,
     pub(super) pending_wake_id: Cell<Option<u64>>,
+    pub(super) pending_fayt: RefCell<Option<PendingFaytWake>>,
     pub(super) settings_window: SettingsWindow,
     pub(super) agent_window: AgentWindow,
     pub(super) agent_rx: Receiver<AgentUiMsg>,
@@ -1416,6 +1425,10 @@ impl ShellRuntime {
             }
             crate::webview::AsyncInitCompletion::ShowReady { wake_kind } => {
                 let wake_id = self.pending_wake_id.take();
+                if let Some(pending) = self.pending_fayt.borrow_mut().take() {
+                    self.show_fayt_panel_ready(wake_id, None, pending);
+                    return;
+                }
                 match wake_kind {
                     crate::webview::WakeTriggerKind::Search => {
                         self.show_panel_ready(wake_id, None);
@@ -1431,6 +1444,10 @@ impl ShellRuntime {
             } => {
                 let wake_id = self.pending_wake_id.take();
                 if allow_controlled_retry && self.ensure_main_webview().is_ok() {
+                    if let Some(pending) = self.pending_fayt.borrow_mut().take() {
+                        self.show_fayt_panel_ready(wake_id, None, pending);
+                        return;
+                    }
                     match wake_kind {
                         crate::webview::WakeTriggerKind::Search => {
                             self.show_panel_ready(wake_id, None);
@@ -1441,6 +1458,7 @@ impl ShellRuntime {
                     }
                     return;
                 }
+                let _ = self.pending_fayt.borrow_mut().take();
                 if let Some(wake_id) = wake_id {
                     self.core
                         .borrow_mut()
@@ -2519,6 +2537,7 @@ impl ShellRuntime {
 
     fn show_panel_with_t0(self: &Rc<Self>, t0: Instant) {
         quicklook::cancel_probe();
+        let _ = self.pending_fayt.borrow_mut().take();
         if self.main_hwnd().is_none() {
             return;
         }
@@ -2696,6 +2715,7 @@ impl ShellRuntime {
     fn hide_panel(&self) {
         self.cancel_focus_retry_timer();
         quicklook::clear_fayt_burst();
+        let _ = self.pending_fayt.borrow_mut().take();
         self.last_shown_at.set(None);
         let was_visible = self
             .main_hwnd()
@@ -2762,6 +2782,7 @@ impl ShellRuntime {
     }
 
     fn show_clipboard_panel_with_t0(self: &Rc<Self>, already_visible: bool, t0: Instant) {
+        let _ = self.pending_fayt.borrow_mut().take();
         if self.main_hwnd().is_none() {
             return;
         }
@@ -3083,10 +3104,104 @@ impl ShellRuntime {
                     self.send_toast(msg, true);
                 }
             } else {
+                crate::quicklook::set_hook_features(ql_enabled, fayt_enabled, WM_APP_EXPLORER_FAYT);
                 crate::quicklook::set_quicklook_nav_message(WM_APP_QUICKLOOK_NAV);
             }
         } else {
             self.quicklook_hook.borrow_mut().uninstall();
+        }
+    }
+
+    fn show_fayt_panel_ready(
+        self: &Rc<Self>,
+        existing_wake_id: Option<u64>,
+        t0_opt: Option<Instant>,
+        pending: PendingFaytWake,
+    ) {
+        let Some(hwnd) = self.main_hwnd() else {
+            return;
+        };
+        let main_exists = self.main_webview.borrow().is_some();
+        let wake_mode = self.webview_idle.borrow().classify_wake_start(main_exists);
+        let wake = self.webview_idle.borrow_mut().on_main_shown();
+        if wake.cancel_idle_timer {
+            self.cancel_idle_timer();
+        }
+        self.cancel_prewarm_timer();
+        if let Some(watcher) = self.low_memory_watcher.borrow_mut().as_mut() {
+            watcher.rearm_if_normal();
+        }
+        if let Err(err) = self.ensure_main_webview() {
+            let _ = self.webview_idle.borrow_mut().on_main_hidden();
+            if let Some(wake_id) = existing_wake_id {
+                self.core
+                    .borrow_mut()
+                    .wake_telemetry_mut()
+                    .cancel_pending(Some(wake_id));
+            }
+            let is_zh = self.core.borrow().is_zh();
+            show_fatal_error_dialog(Some(hwnd), is_zh, &err);
+            return;
+        }
+        if wake.resume_main
+            && let Some(wv) = self.main_webview.borrow().as_ref()
+        {
+            let _ = wv.resume();
+        }
+        let wake_id = existing_wake_id.unwrap_or_else(|| {
+            let t0 = t0_opt.unwrap_or_else(Instant::now);
+            self.core.borrow_mut().wake_telemetry_mut().begin_wake(
+                wake_mode,
+                crate::webview::WakeTriggerKind::Search,
+                t0,
+            )
+        });
+        let dom_ready = self.webview_idle.borrow().is_main_dom_ready();
+        let effects = {
+            let mut core = self.core.borrow_mut();
+            if dom_ready {
+                core.set_pending_wake_id(Some(wake_id));
+            } else {
+                self.pending_wake_id.set(Some(wake_id));
+            }
+            core.activate_explorer_fayt(
+                pending.fg_hwnd,
+                pending.tab_hwnd,
+                pending.folder,
+                pending.text,
+            )
+        };
+        self.reposition_and_resize_main();
+        let effects: Vec<HostEffect> = effects
+            .into_iter()
+            .filter(|e| !matches!(e, HostEffect::ResizePanel))
+            .collect();
+        self.execute_effects(effects);
+        self.core
+            .borrow_mut()
+            .wake_telemetry_mut()
+            .record_host_state_sent(wake_id, Instant::now());
+        if let Some(wv) = self.main_webview.borrow().as_ref() {
+            let _ = wv.set_visible(true);
+        }
+        self.last_shown_at.set(Some(Instant::now()));
+        let used_fg_fallback = {
+            let _fg_guard = CellFlagGuard::enter(&self.acquiring_foreground);
+            acquire_launcher_foreground(hwnd)
+        };
+        self.core
+            .borrow_mut()
+            .wake_telemetry_mut()
+            .record_hwnd_visible(wake_id, Instant::now());
+        if let Some(wv) = self.main_webview.borrow().as_ref() {
+            let _ = wv.focus();
+            if wake.restore_normal_memory {
+                let _ = wv.set_normal_memory_target();
+            }
+        }
+        self.send_to_ui(HostToUi::FocusSearchInput);
+        if wake.resume_main || !dom_ready || used_fg_fallback {
+            self.arm_focus_retry_timer();
         }
     }
 
@@ -3095,10 +3210,30 @@ impl ShellRuntime {
         if burst.is_empty() {
             return;
         }
-        let panel_visible = self
-            .main_hwnd()
-            .is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() });
+        // 1. If a cold async WebView2 wake is already in flight for this Explorer tab,
+        // append burst characters directly to the pending FAYT payload without re-calling
+        // `on_wake_requested` (which would toggle-cancel the pending wake).
+        {
+            let mut pending_slot = self.pending_fayt.borrow_mut();
+            if let Some(pending) = pending_slot.as_mut()
+                && pending.fg_hwnd == fg_hwnd
+                && pending.tab_hwnd == tab_hwnd
+            {
+                if pending.text.chars().count() < 64 {
+                    pending.text.push_str(&burst);
+                }
+                return;
+            }
+        }
+
+        let main_hwnd = self.main_hwnd();
+        let panel_visible = main_hwnd.is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() });
+        let within_handoff_window = self
+            .last_shown_at
+            .get()
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
         let already_same_origin = panel_visible
+            && within_handoff_window
             && self
                 .core
                 .borrow()
@@ -3108,18 +3243,76 @@ impl ShellRuntime {
         if already_same_origin {
             let effects = self.core.borrow_mut().append_explorer_fayt_burst(&burst);
             self.execute_effects(effects);
+            if let Some(hwnd) = main_hwnd
+                && unsafe { GetForegroundWindow() } != hwnd
+            {
+                let _fg_guard = CellFlagGuard::enter(&self.acquiring_foreground);
+                let _ = acquire_launcher_foreground(hwnd);
+                if let Some(wv) = self.main_webview.borrow().as_ref() {
+                    let _ = wv.focus();
+                }
+                self.send_to_ui(HostToUi::FocusSearchInput);
+            }
             return;
         }
 
+        let Some(_hwnd) = main_hwnd else {
+            return;
+        };
+        let t0 = Instant::now();
         let folder = crate::explorer_fayt::resolve_explorer_tab_folder(fg_hwnd, tab_hwnd);
-        if !panel_visible {
-            self.show_panel();
+        let pending = PendingFaytWake {
+            fg_hwnd,
+            tab_hwnd,
+            folder,
+            text: burst,
+        };
+        let main_exists = self.main_webview.borrow().is_some();
+        if !main_exists {
+            let mode = self.webview_idle.borrow().classify_wake_start(false);
+            let action = self
+                .webview_idle
+                .borrow_mut()
+                .on_wake_requested(false, crate::webview::WakeTriggerKind::Search);
+            match action {
+                crate::webview::WakeInitAction::PromoteInFlight { .. } => {
+                    *self.pending_fayt.borrow_mut() = Some(pending);
+                    if self.pending_wake_id.get().is_none() {
+                        let wake_id = self.core.borrow_mut().wake_telemetry_mut().begin_wake(
+                            mode,
+                            crate::webview::WakeTriggerKind::Search,
+                            t0,
+                        );
+                        self.pending_wake_id.set(Some(wake_id));
+                    }
+                    return;
+                }
+                crate::webview::WakeInitAction::CancelPendingShow => {
+                    // Another non-FAYT wake was already in flight; stage FAYT and do not cancel.
+                    *self.pending_fayt.borrow_mut() = Some(pending);
+                    return;
+                }
+                crate::webview::WakeInitAction::StartForegroundAsync {
+                    generation,
+                    cancel_prewarm_timer,
+                } => {
+                    *self.pending_fayt.borrow_mut() = Some(pending);
+                    if cancel_prewarm_timer {
+                        self.cancel_prewarm_timer();
+                    }
+                    let wake_id = self.core.borrow_mut().wake_telemetry_mut().begin_wake(
+                        crate::webview::WakeStartMode::Cold,
+                        crate::webview::WakeTriggerKind::Search,
+                        t0,
+                    );
+                    self.pending_wake_id.set(Some(wake_id));
+                    self.start_async_main_webview_init(generation);
+                    return;
+                }
+                crate::webview::WakeInitAction::AlreadyReady => {}
+            }
         }
-        let effects = self
-            .core
-            .borrow_mut()
-            .activate_explorer_fayt(fg_hwnd, tab_hwnd, folder, burst);
-        self.execute_effects(effects);
+        self.show_fayt_panel_ready(None, Some(t0), pending);
     }
 
     fn spawn_fayt_folder_walk(&self, generation: u64, folder: PathBuf, cancel: Arc<AtomicBool>) {
@@ -5097,6 +5290,7 @@ pub fn run_desktop_shell(start_hidden: bool) -> Result<()> {
         webview_idle: RefCell::new(crate::webview::WebViewIdleLifecycle::new()),
         low_memory_watcher: RefCell::new(None),
         pending_wake_id: Cell::new(None),
+        pending_fayt: RefCell::new(None),
         settings_window: SettingsWindow::new(),
         agent_window: AgentWindow::new(),
         agent_rx,

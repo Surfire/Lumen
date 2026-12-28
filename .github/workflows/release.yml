@@ -25,14 +25,15 @@ on:
         default: false
         type: boolean
       macos_runner:
-        description: 'Override macOS build runner if macos-15 arm64 pool is congested'
+        description: 'Override macOS build runner (default: macos-26)'
         required: false
-        default: 'macos-15'
+        default: 'macos-26'
         type: choice
         options:
+          - macos-26
           - macos-15
+          - macos-26-intel
           - macos-15-intel
-          - macos-14
 
 permissions:
   contents: read
@@ -42,7 +43,7 @@ permissions:
 
 jobs:
   build-macos:
-    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
+    runs-on: ${{ inputs.macos_runner || 'macos-26' }}
     outputs:
       source_sha: ${{ steps.source.outputs.commit }}
       tag: ${{ steps.meta.outputs.tag }}

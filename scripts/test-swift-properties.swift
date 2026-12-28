@@ -9330,45 +9330,125 @@ private func testV0170ClipboardSearchOCRFilterAndVectors() async throws {
 
 @MainActor
 private func testV0170Rc3FileAndClipboardSorting() async throws {
-    // 1. SearchSortOrder.parseToken & LauncherFileQuery parsing / last-wins / isFiltered / replacingSortToken.
+    // 1. SearchSortOrder.parseToken (Scheme A reused size:/time:/modified: + silent sort: alias),
+    // canonicalToken, isValidModifiedFilter(time:), and LauncherFileQuery parsing / last-wins / replacingSortToken.
     try propCheck(SearchSortOrder.parseToken("sort:time") == .timeDesc
                   && SearchSortOrder.parseToken("sort:mtime") == .timeDesc
                   && SearchSortOrder.parseToken("sort:date") == .timeDesc
                   && SearchSortOrder.parseToken("sort:newest") == .timeDesc
                   && SearchSortOrder.parseToken("sort:recent") == .timeDesc
                   && SearchSortOrder.parseToken("sort:time-desc") == .timeDesc
-                  && SearchSortOrder.parseToken("SORT：TIME") == .timeDesc,
+                  && SearchSortOrder.parseToken("SORT：TIME") == .timeDesc
+                  && SearchSortOrder.parseToken("time:desc") == .timeDesc
+                  && SearchSortOrder.parseToken("time:new") == .timeDesc
+                  && SearchSortOrder.parseToken("time:newest") == .timeDesc
+                  && SearchSortOrder.parseToken("time:latest") == .timeDesc
+                  && SearchSortOrder.parseToken("time:recent") == .timeDesc
+                  && SearchSortOrder.parseToken("time:down") == .timeDesc
+                  && SearchSortOrder.parseToken("modified:desc") == .timeDesc
+                  && SearchSortOrder.parseToken("mtime:desc") == .timeDesc
+                  && SearchSortOrder.parseToken("date:latest") == .timeDesc
+                  && SearchSortOrder.parseToken("mod:new") == .timeDesc
+                  && SearchSortOrder.parseToken("m:desc") == .timeDesc
+                  && SearchSortOrder.parseToken("m:new") == .timeDesc
+                  && SearchSortOrder.parseToken("time：desc") == .timeDesc,
                   "SearchSortOrder.parseToken failed time_desc aliases")
     try propCheck(SearchSortOrder.parseToken("sort:time-asc") == .timeAsc
                   && SearchSortOrder.parseToken("sort:mtime-asc") == .timeAsc
                   && SearchSortOrder.parseToken("sort:old") == .timeAsc
-                  && SearchSortOrder.parseToken("sort:oldest") == .timeAsc,
+                  && SearchSortOrder.parseToken("sort:oldest") == .timeAsc
+                  && SearchSortOrder.parseToken("time:asc") == .timeAsc
+                  && SearchSortOrder.parseToken("time:old") == .timeAsc
+                  && SearchSortOrder.parseToken("time:oldest") == .timeAsc
+                  && SearchSortOrder.parseToken("time:earliest") == .timeAsc
+                  && SearchSortOrder.parseToken("time:up") == .timeAsc
+                  && SearchSortOrder.parseToken("modified:asc") == .timeAsc
+                  && SearchSortOrder.parseToken("m:asc") == .timeAsc
+                  && SearchSortOrder.parseToken("m:old") == .timeAsc
+                  && SearchSortOrder.parseToken("m：asc") == .timeAsc,
                   "SearchSortOrder.parseToken failed time_asc aliases")
     try propCheck(SearchSortOrder.parseToken("sort:size") == .sizeDesc
                   && SearchSortOrder.parseToken("sort:big") == .sizeDesc
                   && SearchSortOrder.parseToken("sort:large") == .sizeDesc
                   && SearchSortOrder.parseToken("sort:largest") == .sizeDesc
-                  && SearchSortOrder.parseToken("sort:size-desc") == .sizeDesc,
+                  && SearchSortOrder.parseToken("sort:size-desc") == .sizeDesc
+                  && SearchSortOrder.parseToken("size:desc") == .sizeDesc
+                  && SearchSortOrder.parseToken("size:big") == .sizeDesc
+                  && SearchSortOrder.parseToken("size:large") == .sizeDesc
+                  && SearchSortOrder.parseToken("size:largest") == .sizeDesc
+                  && SearchSortOrder.parseToken("size:max") == .sizeDesc
+                  && SearchSortOrder.parseToken("size:down") == .sizeDesc
+                  && SearchSortOrder.parseToken("sz:max") == .sizeDesc
+                  && SearchSortOrder.parseToken("s:desc") == .sizeDesc
+                  && SearchSortOrder.parseToken("s:big") == .sizeDesc
+                  && SearchSortOrder.parseToken("size：desc") == .sizeDesc,
                   "SearchSortOrder.parseToken failed size_desc aliases")
     try propCheck(SearchSortOrder.parseToken("sort:size-asc") == .sizeAsc
                   && SearchSortOrder.parseToken("sort:small") == .sizeAsc
-                  && SearchSortOrder.parseToken("sort:smallest") == .sizeAsc,
+                  && SearchSortOrder.parseToken("sort:smallest") == .sizeAsc
+                  && SearchSortOrder.parseToken("size:asc") == .sizeAsc
+                  && SearchSortOrder.parseToken("size:small") == .sizeAsc
+                  && SearchSortOrder.parseToken("size:smallest") == .sizeAsc
+                  && SearchSortOrder.parseToken("size:min") == .sizeAsc
+                  && SearchSortOrder.parseToken("size:up") == .sizeAsc
+                  && SearchSortOrder.parseToken("sz:min") == .sizeAsc
+                  && SearchSortOrder.parseToken("s:asc") == .sizeAsc
+                  && SearchSortOrder.parseToken("s:small") == .sizeAsc
+                  && SearchSortOrder.parseToken("s：asc") == .sizeAsc,
                   "SearchSortOrder.parseToken failed size_asc aliases")
     try propCheck(SearchSortOrder.parseToken("sort:relevance") == .relevance
                   && SearchSortOrder.parseToken("sort:default") == .relevance
                   && SearchSortOrder.parseToken("sort:rel") == .relevance
                   && SearchSortOrder.parseToken("sort:bogus") == nil
-                  && SearchSortOrder.parseToken("\"sort:time\"") == nil,
-                  "SearchSortOrder.parseToken failed relevance/invalid/quoted cases")
+                  && SearchSortOrder.parseToken("\"sort:time\"") == nil
+                  && SearchSortOrder.parseToken("\"s:desc\"") == nil
+                  && SearchSortOrder.parseToken("size:>10mb") == nil
+                  && SearchSortOrder.parseToken("s:<1mb") == nil
+                  && SearchSortOrder.parseToken("modified:7d") == nil
+                  && SearchSortOrder.parseToken("m:today") == nil
+                  && SearchSortOrder.parseToken("time:today") == nil
+                  && SearchSortOrder.parseToken("time:7d") == nil
+                  && SearchSortOrder.parseToken("time:2026-01-01") == nil
+                  && SearchSortOrder.parseToken("s:") == nil
+                  && SearchSortOrder.parseToken("time:") == nil,
+                  "SearchSortOrder.parseToken failed relevance/filter-isolation/quoted cases")
 
-    let fqLastWins = LauncherFileQuery("sort:time report sort:size-asc")
+    try propCheck(SearchSortOrder.relevance.canonicalToken == nil
+                  && SearchSortOrder.timeDesc.canonicalToken == "time:desc"
+                  && SearchSortOrder.timeAsc.canonicalToken == "time:asc"
+                  && SearchSortOrder.sizeDesc.canonicalToken == "size:desc"
+                  && SearchSortOrder.sizeAsc.canonicalToken == "size:asc",
+                  "SearchSortOrder.canonicalToken mismatch")
+
+    let fqLastWins = LauncherFileQuery("time:desc report s:asc")
     try propCheck(fqLastWins.sort == .sizeAsc
                   && fqLastWins.words == "report"
                   && fqLastWins.isFiltered
-                  && fqLastWins.engineQuery == "sort:size-asc report",
+                  && fqLastWins.engineQuery == "size:asc report",
                   "LauncherFileQuery last-wins sort parsing failed: sort=\(String(describing: fqLastWins.sort)) words=\(fqLastWins.words) engine=\(fqLastWins.engineQuery)")
 
-    let fqResetRel = LauncherFileQuery("sort:size report sort:relevance")
+    let fqComboSchemeA = LauncherFileQuery("report m:7d s:desc")
+    try propCheck(fqComboSchemeA.sort == .sizeDesc
+                  && fqComboSchemeA.words == "report"
+                  && fqComboSchemeA.isFiltered
+                  && fqComboSchemeA.engineQuery == "m:7d size:desc report",
+                  "Scheme A combo `report m:7d s:desc` failed: \(fqComboSchemeA.engineQuery)")
+
+    let fqTimeFilterAndSort = LauncherFileQuery("s:>10mb time:today time:desc")
+    try propCheck(fqTimeFilterAndSort.sort == .timeDesc
+                  && fqTimeFilterAndSort.words.isEmpty
+                  && fqTimeFilterAndSort.isFiltered
+                  && fqTimeFilterAndSort.engineQuery == "s:>10mb time:today time:desc",
+                  "Scheme A `time:` filter + sort combo failed: \(fqTimeFilterAndSort.engineQuery)")
+
+    let fqTimeISO = LauncherFileQuery("time:2026-01-01 time:7d notes")
+    try propCheck(fqTimeISO.sort == nil
+                  && fqTimeISO.words == "notes"
+                  && fqTimeISO.isFiltered
+                  && fqTimeISO.engineQuery == "time:2026-01-01 time:7d notes",
+                  "LauncherFileQuery `time:` modified filter parsing failed: \(fqTimeISO.engineQuery)")
+
+    let fqResetRel = LauncherFileQuery("s:desc report sort:relevance")
     try propCheck(fqResetRel.sort == .relevance
                   && fqResetRel.words == "report"
                   && !fqResetRel.isFiltered
@@ -9376,47 +9456,75 @@ private func testV0170Rc3FileAndClipboardSorting() async throws {
                   && fqResetRel.engineQuery(withFallbackSort: .timeDesc) == "report",
                   "Explicit inline sort:relevance must override earlier sort and fallback sort")
 
-    let fqBareSize = LauncherFileQuery("sort:size")
+    let fqBareSize = LauncherFileQuery("s:desc")
     try propCheck(fqBareSize.sort == .sizeDesc
                   && fqBareSize.words.isEmpty
                   && fqBareSize.isFiltered
-                  && fqBareSize.engineQuery == "sort:size",
-                  "Bare sort:size failed: words=\(fqBareSize.words) engine=\(fqBareSize.engineQuery)")
+                  && fqBareSize.engineQuery == "size:desc",
+                  "Bare s:desc failed: words=\(fqBareSize.words) engine=\(fqBareSize.engineQuery)")
 
     let fqFallback = LauncherFileQuery("quarterly report")
     try propCheck(fqFallback.sort == nil
                   && !fqFallback.isFiltered
-                  && fqFallback.engineQuery(withFallbackSort: .timeDesc) == "sort:time quarterly report"
+                  && fqFallback.engineQuery(withFallbackSort: .timeDesc) == "time:desc quarterly report"
                   && fqFallback.engineQuery(withFallbackSort: .relevance) == "quarterly report",
                   "engineQuery(withFallbackSort:) mismatch: \(fqFallback.engineQuery(withFallbackSort: .timeDesc))")
 
-    let fqQuoted = LauncherFileQuery("\"sort:time\" report")
-    try propCheck(fqQuoted.sort == nil && fqQuoted.words == "\"sort:time\" report" && !fqQuoted.isFiltered,
+    let fqQuoted = LauncherFileQuery("\"s:desc\" report")
+    try propCheck(fqQuoted.sort == nil && fqQuoted.words == "\"s:desc\" report" && !fqQuoted.isFiltered,
                   "Quoted sort token must remain literal words")
 
-    try propCheck(LauncherFileQuery.replacingSortToken(in: "report sort:time ext:pdf", with: nil) == "report ext:pdf",
-                  "replacingSortToken strip failed")
-    try propCheck(LauncherFileQuery.replacingSortToken(in: "sort:time report sort:size", with: .timeAsc) == "report sort:time-asc",
+    try propCheck(LauncherFileQuery.replacingSortToken(in: "report m:7d s:>10mb time:today s:desc ext:pdf", with: nil) == "report m:7d s:>10mb time:today ext:pdf",
+                  "replacingSortToken must strip sort tokens while preserving size/modified/time filter ranges")
+    try propCheck(LauncherFileQuery.replacingSortToken(in: "time:desc report sort:size m:old", with: .timeAsc) == "report time:asc",
                   "replacingSortToken replace failed")
-    try propCheck(LauncherFileQuery.replacingSortToken(in: "\"sort:time\" sort:size notes", with: nil) == "\"sort:time\" notes",
+    try propCheck(LauncherFileQuery.replacingSortToken(in: "\"sort:time\" \"s:desc\" s:desc notes", with: nil) == "\"sort:time\" \"s:desc\" notes",
                   "replacingSortToken must keep quoted sort literal intact")
 
-    // 2. QueryFilterHints suggestions for sort prefixes & colon completion.
-    let soHints = QueryFilterHints.suggestions(for: "report so") ?? []
-    try propCheck(soHints.first?.code == "sort:"
-                  && soHints.first?.replacement == "report sort:"
-                  && soHints.contains(where: { $0.code == "sort:time" })
-                  && soHints.contains(where: { $0.code == "sort:time-asc" })
-                  && soHints.contains(where: { $0.code == "sort:size" })
-                  && soHints.contains(where: { $0.code == "sort:size-asc" }),
-                  "QueryFilterHints missing sort hints for `report so`: \(soHints.map(\.code))")
+    // 2. QueryFilterHints suggestions for Scheme A reused size:/modified:/time: & quiet colon-only sort:.
+    try propCheck(QueryFilterHints.suggestions(for: "report so") == nil
+                  && QueryFilterHints.suggestions(for: "sort") == nil,
+                  "QueryFilterHints must stay quiet on bare `so`/`sort` without colon")
     let sortColonHints = QueryFilterHints.suggestions(for: "report sort:") ?? []
     try propCheck(sortColonHints.map(\.code) == ["sort:time", "sort:time-asc", "sort:size", "sort:size-asc"]
                   && sortColonHints.first?.replacement == "report sort:time ",
-                  "QueryFilterHints mismatch for `report sort:`: \(sortColonHints.map(\.code))")
+                  "QueryFilterHints quiet colon-only mismatch for `report sort:`: \(sortColonHints.map(\.code))")
     let sortFullWidthHints = QueryFilterHints.suggestions(for: "sort：s") ?? []
     try propCheck(sortFullWidthHints.map(\.code) == ["sort:size", "sort:size-asc"],
                   "QueryFilterHints mismatch for full-width `sort：s`: \(sortFullWidthHints.map(\.code))")
+
+    let sizePrefixHints = QueryFilterHints.suggestions(for: "report s") ?? []
+    try propCheck(sizePrefixHints.first?.code == "size:"
+                  && sizePrefixHints.contains(where: { $0.code == "size:>10mb" })
+                  && sizePrefixHints.contains(where: { $0.code == "size:desc" && !$0.desc.isEmpty })
+                  && sizePrefixHints.contains(where: { $0.code == "size:asc" && !$0.desc.isEmpty }),
+                  "QueryFilterHints missing combined size filter+sort hints for `report s`: \(sizePrefixHints.map(\.code))")
+    let sizeColonHints = QueryFilterHints.suggestions(for: "s:") ?? []
+    try propCheck(sizeColonHints.map(\.code) == ["s:>10mb", "s:>100mb", "s:<1mb", "s:1mb..50mb", "s:desc", "s:asc"]
+                  && !(sizeColonHints.last?.desc.isEmpty ?? true),
+                  "QueryFilterHints mismatch for `s:`: \(sizeColonHints.map(\.code))")
+    let sizeDescComplete = QueryFilterHints.suggestions(for: "report s:d") ?? []
+    try propCheck(sizeDescComplete.map(\.code) == ["s:desc"]
+                  && sizeDescComplete.first?.replacement == "report s:desc ",
+                  "QueryFilterHints mismatch for `report s:d`: \(sizeDescComplete.map(\.code))")
+
+    let modPrefixHints = QueryFilterHints.suggestions(for: "report m") ?? []
+    try propCheck(modPrefixHints.first?.code == "modified:"
+                  && modPrefixHints.contains(where: { $0.code == "modified:today" })
+                  && modPrefixHints.contains(where: { $0.code == "modified:desc" && !$0.desc.isEmpty })
+                  && modPrefixHints.contains(where: { $0.code == "modified:asc" && !$0.desc.isEmpty }),
+                  "QueryFilterHints missing combined modified filter+sort hints for `report m`: \(modPrefixHints.map(\.code))")
+    let timePrefixHints = QueryFilterHints.suggestions(for: "report time") ?? []
+    try propCheck(timePrefixHints.map(\.code) == ["time:", "time:today", "time:7d", "time:30d", "time:desc", "time:asc"]
+                  && !(timePrefixHints.last?.desc.isEmpty ?? true),
+                  "QueryFilterHints mismatch for `report time`: \(timePrefixHints.map(\.code))")
+    let timeColonHints = QueryFilterHints.suggestions(for: "time:") ?? []
+    try propCheck(timeColonHints.map(\.code) == ["time:today", "time:yesterday", "time:week", "time:7d", "time:30d", "time:desc", "time:asc"]
+                  && !(timeColonHints.last?.desc.isEmpty ?? true),
+                  "QueryFilterHints mismatch for `time:`: \(timeColonHints.map(\.code))")
+    let modColonHints = QueryFilterHints.suggestions(for: "m：a") ?? []
+    try propCheck(modColonHints.map(\.code) == ["m:asc"] && modColonHints.first?.replacement == "m:asc ",
+                  "QueryFilterHints mismatch for full-width `m：a`: \(modColonHints.map(\.code))")
 
     // 3. SearchHit JSON + LumenBinHitRecord v2 binary round-trip + mergingEvidence.
     let hitWithMeta = SearchHit(
@@ -9646,8 +9754,10 @@ private func testV0170Rc3FileAndClipboardSorting() async throws {
                   "Explicit time_asc fusion failed: \(fusedTimeAsc.map(\.path))")
 
     // Semantic / related excerpts must be suppressed for explicit inline sort queries.
-    try propCheck(!Launcher.qualifiesForRelatedExcerpts("sort:time 报销", directCount: 0),
-                  "Inline sort:time query must suppress semantic related excerpts")
+    try propCheck(!Launcher.qualifiesForRelatedExcerpts("time:desc 报销", directCount: 0)
+                  && !Launcher.qualifiesForRelatedExcerpts("s:desc 报销", directCount: 0)
+                  && !Launcher.qualifiesForRelatedExcerpts("sort:time 报销", directCount: 0),
+                  "Inline sort query must suppress semantic related excerpts")
 
     // 6. Clipboard time/size sorting end-to-end through lumen_domain_clipboard_search_json & LauncherCommands.
     let cOld = ClipboardItem(
@@ -9703,17 +9813,24 @@ private func testV0170Rc3FileAndClipboardSorting() async throws {
                   && lexSizeDescLocal.items.map(\.id) == [102, 101, 103, 104],
                   "Clipboard inline sort:size must sort largest first with nil-size file clip last: ffi=\(lexSizeDescFFI?.items.map(\.id) ?? []) local=\(lexSizeDescLocal.items.map(\.id))")
 
-    // Clipboard hints preserve `cb ` prefix and include sort:time / sort:time-asc.
+    // Clipboard hints drop bare `so`/`sort`, include time:desc / time:asc under `time:`/`m:`, and keep quiet `cb sort:`.
+    let cbSoHints = ClipboardItem.suggestFilterHints(for: "cb so", recentApps: [], chinese: false)
+    try propCheck(cbSoHints.isEmpty, "Clipboard suggestFilterHints must stay quiet on `cb so`: \(cbSoHints)")
+    let cbTimeHints = ClipboardItem.suggestFilterHints(for: "cb time:", recentApps: [], chinese: false)
+    try propCheck(cbTimeHints.contains(where: { $0.code == "time:desc" && $0.replacement == "cb time:desc " })
+                  && cbTimeHints.contains(where: { $0.code == "time:asc" && $0.replacement == "cb time:asc " }),
+                  "Clipboard suggestFilterHints for `cb time:` missing time:desc/asc: \(cbTimeHints)")
     let cbSortHints = ClipboardItem.suggestFilterHints(for: "cb sort:", recentApps: [], chinese: false)
     try propCheck(cbSortHints.map(\.code) == ["sort:time", "sort:time-asc"]
                   && cbSortHints.first?.replacement == "cb sort:time ",
                   "Clipboard suggestFilterHints for `cb sort:` mismatch: \(cbSortHints)")
 
-    // strippingSortTokens preserves command prefix cleanly.
+    // strippingSortTokens strips all Scheme A + sort: forms while preserving command prefix & filter ranges.
     try propCheck(ClipboardItem.strippingSortTokens(from: "cb alpha sort:time-asc") == "cb alpha"
-                  && ClipboardItem.strippingSortTokens(from: "cb sort:time") == "cb "
-                  && ClipboardItem.strippingSortTokens(from: "clip sort:size notes") == "clip notes"
-                  && ClipboardItem.strippingSortTokens(from: "sort:time alpha") == "alpha",
+                  && ClipboardItem.strippingSortTokens(from: "cb time:desc") == "cb "
+                  && ClipboardItem.strippingSortTokens(from: "cb time:7d m:old alpha") == "cb time:7d alpha"
+                  && ClipboardItem.strippingSortTokens(from: "clip s:desc size:>1mb notes") == "clip size:>1mb notes"
+                  && ClipboardItem.strippingSortTokens(from: "m:desc alpha") == "alpha",
                   "ClipboardItem.strippingSortTokens failed")
 
     // Clipboard FFI fuse with sort + meta + LauncherCommands integration & auto-reset.
@@ -9809,9 +9926,14 @@ private func testV0170Rc3FileAndClipboardSorting() async throws {
                       && timeDescHits[2].mtime == 1_710_000_000,
                       "Live FFI v2 sort:time mismatch: \(timeDescHits.map { "\($0.name):\($0.mtime ?? 0)" })")
 
-        let bareSizeReply = try worker.request(SearchRequest(id: 4, query: "sort:size", mode: "name", limit: 10, check_access: false))
+        let bareSizeReply = try worker.request(SearchRequest(id: 4, query: "s:desc", mode: "name", limit: 10, check_access: false))
         let bareSizeFiles = (bareSizeReply.hits ?? []).filter { $0.kind == "file" }
         try propCheck(bareSizeFiles.map(\.name) == ["sortprobe_big.txt", "sortprobe_med.txt", "sortprobe_small.txt"],
-                      "Live FFI v2 bare sort:size failed: \(bareSizeFiles.map(\.name))")
+                      "Live FFI v2 bare s:desc failed: \(bareSizeFiles.map(\.name))")
+
+        let schemeATimeReply = try worker.request(SearchRequest(id: 5, query: "time:desc sortprobe", mode: "name", limit: 10, check_access: false))
+        let schemeATimeHits = (schemeATimeReply.hits ?? []).filter { $0.kind == "file" }
+        try propCheck(schemeATimeHits.map(\.name) == ["sortprobe_med.txt", "sortprobe_big.txt", "sortprobe_small.txt"],
+                      "Live FFI v2 Scheme A time:desc failed: \(schemeATimeHits.map(\.name))")
     }
 }

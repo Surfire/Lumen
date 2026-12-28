@@ -14,33 +14,60 @@ enum SearchSortOrder: String, Equatable, Hashable, CaseIterable, Codable, Sendab
     var canonicalToken: String? {
         switch self {
         case .relevance: return nil
-        case .timeDesc: return "sort:time"
-        case .timeAsc: return "sort:time-asc"
-        case .sizeDesc: return "sort:size"
-        case .sizeAsc: return "sort:size-asc"
+        case .timeDesc: return "time:desc"
+        case .timeAsc: return "time:asc"
+        case .sizeDesc: return "size:desc"
+        case .sizeAsc: return "size:asc"
         }
     }
 
-    /// Parse a single whitespace-delimited `sort:...` token matching Rust `SearchSort::parse_token` 1:1.
+    /// Parse a single whitespace-delimited sort token matching Rust `SearchSort::parse_token` 1:1.
+    ///
+    /// Reuses existing `size:` (`s:`/`sz:`) and `time:`/`modified:` (`m:`/`mtime:`/`date:`/`mod:`)
+    /// prefixes with disjoint sort values (`desc`/`asc`/`big`/`small`/`new`/`old`), and keeps
+    /// `sort:...` as a silent backwards-compatible alias.
     static func parseToken(_ word: String) -> SearchSortOrder? {
-        let lower = word.lowercased()
-        let rest: Substring
-        if lower.hasPrefix("sort:") || lower.hasPrefix("sort：") {
-            rest = lower.dropFirst(5)
-        } else {
+        let normalized = word.lowercased().replacingOccurrences(of: "：", with: ":")
+        guard let colon = normalized.firstIndex(of: ":"), colon > normalized.startIndex else {
             return nil
         }
-        switch rest {
-        case "relevance", "default", "rel":
-            return .relevance
-        case "time", "mtime", "date", "new", "newest", "recent", "time-desc", "mtime-desc", "date-desc":
-            return .timeDesc
-        case "time-asc", "mtime-asc", "date-asc", "old", "oldest":
-            return .timeAsc
-        case "size", "big", "large", "largest", "size-desc":
-            return .sizeDesc
-        case "size-asc", "small", "smallest":
-            return .sizeAsc
+        let key = normalized[..<colon]
+        let rest = normalized[normalized.index(after: colon)...]
+        guard !rest.isEmpty else { return nil }
+        switch key {
+        case "size", "sz", "s":
+            switch rest {
+            case "desc", "big", "large", "largest", "max", "down":
+                return .sizeDesc
+            case "asc", "small", "smallest", "min", "up":
+                return .sizeAsc
+            default:
+                return nil
+            }
+        case "time", "modified", "mtime", "date", "mod", "m":
+            switch rest {
+            case "desc", "new", "newest", "latest", "recent", "down":
+                return .timeDesc
+            case "asc", "old", "oldest", "earliest", "up":
+                return .timeAsc
+            default:
+                return nil
+            }
+        case "sort":
+            switch rest {
+            case "relevance", "default", "rel":
+                return .relevance
+            case "time", "mtime", "date", "new", "newest", "recent", "time-desc", "mtime-desc", "date-desc":
+                return .timeDesc
+            case "time-asc", "mtime-asc", "date-asc", "old", "oldest":
+                return .timeAsc
+            case "size", "big", "large", "largest", "size-desc":
+                return .sizeDesc
+            case "size-asc", "small", "smallest":
+                return .sizeAsc
+            default:
+                return nil
+            }
         default:
             return nil
         }
@@ -161,8 +188,9 @@ struct LauncherFileQuery {
         return tokens.joined(separator: " ")
     }
 
-    /// Strips any existing inline `sort:...` tokens from `raw` and optionally appends the canonical
-    /// token for `sort` (when non-nil and explicit). Keeps quoted spans intact.
+    /// Strips any existing inline sort tokens (`size:desc`, `s:asc`, `time:desc`, `m:old`, `sort:...`)
+    /// from `raw` while preserving filter ranges (`s:>10mb`, `m:7d`, `time:today`) and quoted spans,
+    /// and optionally appends the canonical token for `sort` (when non-nil and explicit).
     static func replacingSortToken(in raw: String, with sort: SearchSortOrder?) -> String {
         let fullRange = NSRange(raw.startIndex..<raw.endIndex, in: raw)
         let matches = tokenRegex.matches(in: raw, range: fullRange)
@@ -229,6 +257,7 @@ struct LauncherFileQuery {
         let raw: Substring
         if lower.hasPrefix("modified:") { raw = lower.dropFirst(9) }
         else if lower.hasPrefix("mtime:") { raw = lower.dropFirst(6) }
+        else if lower.hasPrefix("time:") { raw = lower.dropFirst(5) }
         else if lower.hasPrefix("date:") { raw = lower.dropFirst(5) }
         else if lower.hasPrefix("mod:") { raw = lower.dropFirst(4) }
         else if lower.hasPrefix("m:") { raw = lower.dropFirst(2) }

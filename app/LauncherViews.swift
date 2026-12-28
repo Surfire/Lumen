@@ -605,8 +605,8 @@ struct SearchWindow: View {
             keyHint("?", showsResults ? model.t("命令", "Help") : model.t("命令与筛选", "Commands & Filters"))
         }
         .buttonStyle(.borderless)
-        .help(model.t("输入 ? 查看全部命令与筛选语法（s: 大小、m: 时间、kind: 类型、ext: 扩展名、sort: 排序）",
-                      "Type ? to browse commands & filters (s: size, m: modified, kind:, ext:, sort:)"))
+        .help(model.t("输入 ? 查看全部命令与筛选语法（s: 大小/排序、m:/time: 时间/排序、kind: 类型、ext: 扩展名）",
+                      "Type ? to browse commands & filters (s: size/sort, m:/time: time/sort, kind:, ext:)"))
         .accessibilityIdentifier("query-filter-hints")
         if !model.canSearch && model.fileIndexingEnabled {
             Button(model.t("在后台建立索引", "Build in Background"), action: beginIndex)
@@ -2037,9 +2037,9 @@ enum QueryFilterHints {
 
         let sizeLabel = "\(L10n.t("filter.hint_size")) (s:)"
         let modLabel = "\(L10n.t("filter.hint_modified")) (m:)"
+        let timeLabel = L10n.t("filter.hint_time")
         let kindLabel = L10n.t("filter.hint_kind")
         let extLabel = L10n.t("filter.hint_ext")
-        let sortLabel = L10n.t("filter.hint_sort")
 
         switch lower {
         case "s", "si", "siz", "size", "sz":
@@ -2048,14 +2048,8 @@ enum QueryFilterHints {
                 QueryFilterHint(code: "size:>10mb", desc: "", replacement: "\(prefixBase)size:>10mb ", primary: false),
                 QueryFilterHint(code: "size:>100mb", desc: "", replacement: "\(prefixBase)size:>100mb ", primary: false),
                 QueryFilterHint(code: "size:<1mb", desc: "", replacement: "\(prefixBase)size:<1mb ", primary: false),
-            ]
-        case "so", "sor", "sort":
-            return [
-                QueryFilterHint(code: "sort:", desc: sortLabel, replacement: "\(prefixBase)sort:", primary: true),
-                QueryFilterHint(code: "sort:time", desc: L10n.t("sort.pill.time_desc"), replacement: "\(prefixBase)sort:time ", primary: false),
-                QueryFilterHint(code: "sort:time-asc", desc: L10n.t("sort.pill.time_asc"), replacement: "\(prefixBase)sort:time-asc ", primary: false),
-                QueryFilterHint(code: "sort:size", desc: L10n.t("sort.pill.size_desc"), replacement: "\(prefixBase)sort:size ", primary: false),
-                QueryFilterHint(code: "sort:size-asc", desc: L10n.t("sort.pill.size_asc"), replacement: "\(prefixBase)sort:size-asc ", primary: false),
+                QueryFilterHint(code: "size:desc", desc: L10n.t("sort.pill.size_desc"), replacement: "\(prefixBase)size:desc ", primary: false),
+                QueryFilterHint(code: "size:asc", desc: L10n.t("sort.pill.size_asc"), replacement: "\(prefixBase)size:asc ", primary: false),
             ]
         case "m", "mo", "mod", "modi", "modif", "modifi", "modifie", "modified", "mt", "mti", "mtim", "mtime":
             return [
@@ -2064,6 +2058,17 @@ enum QueryFilterHints {
                 QueryFilterHint(code: "modified:week", desc: "", replacement: "\(prefixBase)modified:week ", primary: false),
                 QueryFilterHint(code: "modified:7d", desc: "", replacement: "\(prefixBase)modified:7d ", primary: false),
                 QueryFilterHint(code: "modified:30d", desc: "", replacement: "\(prefixBase)modified:30d ", primary: false),
+                QueryFilterHint(code: "modified:desc", desc: L10n.t("sort.pill.time_desc"), replacement: "\(prefixBase)modified:desc ", primary: false),
+                QueryFilterHint(code: "modified:asc", desc: L10n.t("sort.pill.time_asc"), replacement: "\(prefixBase)modified:asc ", primary: false),
+            ]
+        case "ti", "tim", "time":
+            return [
+                QueryFilterHint(code: "time:", desc: timeLabel, replacement: "\(prefixBase)time:", primary: true),
+                QueryFilterHint(code: "time:today", desc: "", replacement: "\(prefixBase)time:today ", primary: false),
+                QueryFilterHint(code: "time:7d", desc: "", replacement: "\(prefixBase)time:7d ", primary: false),
+                QueryFilterHint(code: "time:30d", desc: "", replacement: "\(prefixBase)time:30d ", primary: false),
+                QueryFilterHint(code: "time:desc", desc: L10n.t("sort.pill.time_desc"), replacement: "\(prefixBase)time:desc ", primary: false),
+                QueryFilterHint(code: "time:asc", desc: L10n.t("sort.pill.time_asc"), replacement: "\(prefixBase)time:asc ", primary: false),
             ]
         case "k", "ki", "kin", "kind":
             return [
@@ -2108,26 +2113,54 @@ enum QueryFilterHints {
                 )
             }
         }
-        let presets: [String]
+        let presets: [(String, String)]
         switch key {
         case "size", "sz", "s":
-            presets = [">10mb", ">100mb", "<1mb", "1mb..50mb"]
-        case "modified", "mtime", "date", "mod", "m":
-            presets = ["today", "yesterday", "week", "7d", "30d"]
+            presets = [
+                (">10mb", ""),
+                (">100mb", ""),
+                ("<1mb", ""),
+                ("1mb..50mb", ""),
+                ("desc", L10n.t("sort.pill.size_desc")),
+                ("asc", L10n.t("sort.pill.size_asc")),
+            ]
+        case "modified", "mtime", "time", "date", "mod", "m":
+            presets = [
+                ("today", ""),
+                ("yesterday", ""),
+                ("week", ""),
+                ("7d", ""),
+                ("30d", ""),
+                ("desc", L10n.t("sort.pill.time_desc")),
+                ("asc", L10n.t("sort.pill.time_asc")),
+            ]
         case "kind":
-            presets = ["folder", "doc", "image", "video", "code", "archive"]
+            presets = [
+                ("folder", ""),
+                ("doc", ""),
+                ("image", ""),
+                ("video", ""),
+                ("code", ""),
+                ("archive", ""),
+            ]
         case "ext":
-            presets = ["pdf", "md", "docx", "xlsx", "png"]
+            presets = [
+                ("pdf", ""),
+                ("md", ""),
+                ("docx", ""),
+                ("xlsx", ""),
+                ("png", ""),
+            ]
         default:
             return nil
         }
-        let matches = presets.filter { $0.hasPrefix(val) && $0 != val }
+        let matches = presets.filter { $0.0.hasPrefix(val) && $0.0 != val }
         guard !matches.isEmpty else { return nil }
-        return matches.enumerated().map { idx, preset in
+        return matches.enumerated().map { idx, pair in
             QueryFilterHint(
-                code: "\(rawPrefix)\(preset)",
-                desc: "",
-                replacement: "\(prefixBase)\(rawPrefix)\(preset) ",
+                code: "\(rawPrefix)\(pair.0)",
+                desc: pair.1,
+                replacement: "\(prefixBase)\(rawPrefix)\(pair.0) ",
                 primary: idx == 0
             )
         }

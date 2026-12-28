@@ -34,6 +34,7 @@ on:
           - macos-15
           - macos-26-intel
           - macos-15-intel
+          - lumen-local-release
 
 permissions:
   contents: read

@@ -1133,8 +1133,9 @@ mod tests {
         fn new(label: &str) -> Self {
             static SEQ: AtomicUsize = AtomicUsize::new(0);
             let n = SEQ.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir()
-                .join(format!("lumen-cb-index-{label}-{}-{n}", std::process::id()));
+            let base =
+                fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+            let dir = base.join(format!("lumen-cb-index-{label}-{}-{n}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).unwrap();
             Self(dir)
@@ -1362,20 +1363,20 @@ mod tests {
         crate::scan(&index_db, &scope).unwrap();
         crate::index_content(&index_db, 100).unwrap();
 
+        let cloud_path = fs::canonicalize(&cloud_file)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let local_path = fs::canonicalize(&local_file)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
         // Remove both files from disk AND mark cloud_file as `placeholder` in SQLite.
         // Because enriched search must NEVER read disk, local_file STILL matches from index.sqlite,
         // while cloud_file (`placeholder`) MUST be strictly skipped.
         fs::remove_file(&local_file).unwrap();
         fs::remove_file(&cloud_file).unwrap();
-
-        let cloud_path = crate::absolute(&cloud_file)
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
-        let local_path = crate::absolute(&local_file)
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
         {
             let conn = Connection::open(&index_db).unwrap();
             conn.execute(
@@ -1458,15 +1459,15 @@ mod tests {
         )
         .unwrap();
         crate::index_content(&index_db, 50).unwrap();
-        let img_path = crate::absolute(&img_file)
+        let img_path = fs::canonicalize(&img_file)
             .unwrap()
             .to_string_lossy()
             .into_owned();
-        let doc_path = crate::absolute(&doc_file)
+        let doc_path = fs::canonicalize(&doc_file)
             .unwrap()
             .to_string_lossy()
             .into_owned();
-        let cloud_doc_path = crate::absolute(&cloud_doc)
+        let cloud_doc_path = fs::canonicalize(&cloud_doc)
             .unwrap()
             .to_string_lossy()
             .into_owned();

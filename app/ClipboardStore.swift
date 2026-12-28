@@ -685,19 +685,23 @@ struct ClipboardItem: Identifiable, Equatable, Sendable {
             var neededOCR = false
             var matchedText = false
             for term in preparedTerms {
-                let inAlias = idx.aliasField?.contains(term) == true
-                let inFile = idx.fileNameField?.contains(term) == true || idx.filePathField?.contains(term) == true
-                let inSource = idx.sourceFields.contains(where: { $0.contains(term) })
-                let inText = idx.textField?.contains(term) == true
-                let inOCR = idx.ocrField?.contains(term) == true
-                if !(inAlias || inFile || inSource || inText || inOCR) {
-                    allMatched = false
-                    break
+                if idx.textField?.contains(term) == true {
+                    matchedText = true
+                    continue
                 }
-                if inText { matchedText = true }
-                if !(inAlias || inFile || inSource || inText) && inOCR {
+                if idx.aliasField?.contains(term) == true
+                    || idx.fileNameField?.contains(term) == true
+                    || idx.filePathField?.contains(term) == true
+                    || idx.sourceFields.contains(where: { $0.contains(term) })
+                {
+                    continue
+                }
+                if idx.ocrField?.contains(term) == true {
                     neededOCR = true
+                    continue
                 }
+                allMatched = false
+                break
             }
             if allMatched {
                 if neededOCR {

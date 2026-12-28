@@ -8873,7 +8873,13 @@ private func testV0170ClipboardSearchOCRFilterAndVectors() async throws {
         try propCheck(res.items.count == 200, "benchmark lexical search missed items")
     }
     let avgBench = tBench.duration(to: .now) / 10
-    try propCheck(avgBench < .milliseconds(15), "200-item lexical FFI search too slow: \(avgBench)")
+    #if LUMEN_SWIFT_UNOPTIMIZED
+    let benchBudgetMs = 80
+    #else
+    let benchBudgetMs = 15
+    #endif
+    try propCheck(avgBench < .milliseconds(benchBudgetMs),
+                  "200-item lexical FFI search too slow: \(avgBench) (budget \(benchBudgetMs)ms)")
 
     // 5. Sensitive clip skip + atomic vector cleanup (`delete`, `prune`, `clear`, and `ClipboardManager` delete/clear/expiry).
     let vectorsDBPath = store.vectorsDatabaseURL.path

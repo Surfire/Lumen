@@ -157,6 +157,7 @@ final class Launcher: ObservableObject {
 
     let indexStatus: IndexStatusState
     @Published private(set) var query = ""
+    @Published private(set) var fileSortOrder: SearchSortOrder = .relevance
     @Published private(set) var scopedDirectories: [String] = []
     @Published private(set) var activeAliasFolder: SavedShortcut? = nil
     @Published private(set) var activeFileDialog: FileDialogContext? = nil
@@ -482,12 +483,53 @@ final class Launcher: ObservableObject {
     }
 
     var activeHighlightQuery: String {
+        let base: String
         if let folder = activeAliasFolder,
            let resolved = shortcuts.resolveFolderAliasQuery(query),
            resolved.shortcut.id == folder.id {
-            return resolved.remainder
+            base = resolved.remainder
+        } else {
+            base = query
         }
-        return query
+        return LauncherFileQuery.replacingSortToken(in: base, with: nil)
+    }
+
+    /// Single source of truth for active file search sort order:
+    /// an explicit inline `sort:...` token overrides the ephemeral UI sort pill.
+    var effectiveFileSortOrder: SearchSortOrder {
+        LauncherFileQuery(activeFileQueryContext.raw).sort ?? fileSortOrder
+    }
+
+    private var isFileQueryFiltered: Bool {
+        effectiveFileSortOrder.isExplicit || LauncherFileQuery(query).isFiltered
+    }
+
+    func setFileSortOrder(_ order: SearchSortOrder) {
+        guard !closed else { return }
+        let strippedQuery: String
+        if let folder = activeAliasFolder,
+           let resolved = shortcuts.resolveFolderAliasQuery(query),
+           resolved.shortcut.id == folder.id {
+            let cleanedRemainder = LauncherFileQuery.replacingSortToken(in: resolved.remainder, with: nil)
+            let prefixEnd = query.index(query.endIndex, offsetBy: -resolved.remainder.count)
+            let prefix = String(query[..<prefixEnd])
+            strippedQuery = cleanedRemainder.isEmpty ? prefix : prefix + cleanedRemainder
+        } else {
+            strippedQuery = LauncherFileQuery.replacingSortToken(in: query, with: nil)
+        }
+        let queryChanged = strippedQuery != query
+        let sortChanged = fileSortOrder != order
+        guard queryChanged || sortChanged else { return }
+        set(\.fileSortOrder, to: order)
+        if queryChanged {
+            set(\.query, to: strippedQuery)
+        }
+        selectionPinnedByUser = false
+        if !visibleResults.isEmpty { scrollResetToken &+= 1 }
+        syncScopedAliasAndAuxiliaryResults(for: query)
+        scheduleSearch(clearRows: true)
+        rebuildVisibleResults()
+        reconcileSelection()
     }
 
     func setFileDialogContext(_ dialog: FileDialogContext?, fallback: FileDialogContext? = nil, finderFolders: [OpenFinderFolder]) {
@@ -619,6 +661,11 @@ final class Launcher: ObservableObject {
             } ?? hits
             return scopedHits.map(LauncherResult.file)
         }
+        if effectiveFileSortOrder.isExplicit {
+            // Axiom 1: explicit time/size sort suppresses non-file rows, semantic/askAI/webFallback,
+            // and preserves monotonic file order without frecency re-ranking.
+            return hits.map(LauncherResult.file)
+        }
         if activeScopedDirectory != nil || activeAliasFolder != nil {
             let fileRows = hits.map(LauncherResult.file)
             let scriptRows = activeScopedDirectory != nil
@@ -626,7 +673,7 @@ final class Launcher: ObservableObject {
                 : []
             var rows = scriptRows + fileRows
             if activeScopedDirectory != nil,
-               !LauncherFileQuery(query).isFiltered,
+               !isFileQueryFiltered,
                fileRows.count <= 2,
                CommandRouter.looksLikeNaturalQuestion(query) {
                 rows.append(.askAI(prompt: query.trimmingCharacters(in: .whitespacesAndNewlines)))
@@ -649,7 +696,7 @@ final class Launcher: ObservableObject {
         let executables = executableMatches.map { (LauncherResult.action($0.action), Double($0.score)) }
         let commands = native + saved + executables
         let result = calculation.map { [LauncherResult.calculation($0)] } ?? []
-        let filteredQuery = LauncherFileQuery(query).isFiltered
+        let filteredQuery = isFileQueryFiltered
         let snippetResults: [(LauncherResult, Double)] = (!filteredQuery ? snippets.matches(query) : []).map {
             (.snippet($0.snippet), Double($0.score))
         }
@@ -733,6 +780,7 @@ final class Launcher: ObservableObject {
 
     private func webFallbackResults() -> [LauncherResult] {
         guard !isImageSearch,
+              !effectiveFileSortOrder.isExplicit,
               activeScopedDirectory == nil,
               activeAliasFolder == nil,
               searchNotice == nil,
@@ -769,7 +817,9 @@ final class Launcher: ObservableObject {
     }
 
     var hasQuery: Bool {
-        activeScopedDirectory != nil || !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        activeScopedDirectory != nil
+            || !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || fileSortOrder.isExplicit
     }
     var canSearch: Bool { canSearchFlag }
 
@@ -1048,6 +1098,7 @@ final class Launcher: ObservableObject {
                 refreshSourcesAfterShow()
             }
         } else {
+            set(\.fileSortOrder, to: .relevance)
             cancelSilentRefresh()
         }
     }
@@ -1296,7 +1347,12 @@ final class Launcher: ObservableObject {
         let resolvedAlias = activeScopedDirectory == nil ? shortcuts.resolveFolderAliasQuery(text)?.shortcut : nil
         let changed = resolvedAlias != activeAliasFolder
         set(\.activeAliasFolder, to: resolvedAlias)
-        let shouldEvaluateCalc = activeScopedDirectory == nil && activeAliasFolder == nil && hasQuery && !isImageSearch
+        let shouldEvaluateCalc = activeScopedDirectory == nil
+            && activeAliasFolder == nil
+            && hasQuery
+            && !isImageSearch
+            && !effectiveFileSortOrder.isExplicit
+            && !LauncherFileQuery(text).isFiltered
         set(\.calculation, to: shouldEvaluateCalc ? CalculationResult.evaluate(text, rates: currencyStore.snapshot, preferChinese: zh) : nil)
         updateLaunchMatches()
         scheduleDictionaryLookup(for: text)
@@ -1304,6 +1360,9 @@ final class Launcher: ObservableObject {
     }
 
     private func refreshAfterScopeChange() {
+        if activeScopedDirectory == nil && query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            set(\.fileSortOrder, to: .relevance)
+        }
         selectionPinnedByUser = false
         scrollResetToken &+= 1
         syncScopedAliasAndAuxiliaryResults(for: query)
@@ -1330,7 +1389,13 @@ final class Launcher: ObservableObject {
         }
         let nextAlias = activeScopedDirectory == nil ? shortcuts.resolveFolderAliasQuery(text)?.shortcut : nil
         let aliasChanged = nextAlias != activeAliasFolder
-        guard text != query || leavingImages || aliasChanged else { return }
+        let resettingSort = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && activeScopedDirectory == nil
+            && fileSortOrder != .relevance
+        guard text != query || leavingImages || aliasChanged || resettingSort else { return }
+        if resettingSort {
+            set(\.fileSortOrder, to: .relevance)
+        }
         set(\.query, to: text)
         selectionPinnedByUser = false
         if !visibleResults.isEmpty { scrollResetToken &+= 1 }
@@ -1415,6 +1480,7 @@ final class Launcher: ObservableObject {
         if !preserveDirectoryScope {
             scopedDirectories = []
         }
+        set(\.fileSortOrder, to: .relevance)
         set(\.activeAliasFolder, to: nil)
         set(\.isImageSearch, to: true)
         set(\.query, to: text)
@@ -1437,7 +1503,7 @@ final class Launcher: ObservableObject {
             return
         }
         let now = Date.now
-        let current = LauncherFileQuery(query).isFiltered ? [] :
+        let current = isFileQueryFiltered ? [] :
             LaunchCatalog.matches(query, actions: builtInActions + appActions) { frecency.boost($0, query: query, now: now) }
         set(\.launchMatches, to: current)
     }
@@ -1473,6 +1539,7 @@ final class Launcher: ObservableObject {
         if !preserveDirectoryScope {
             scopedDirectories = []
         }
+        set(\.fileSortOrder, to: .relevance)
         clearFileSelection()
         set(\.activeAliasFolder, to: nil)
         set(\.query, to: "")
@@ -1495,6 +1562,7 @@ final class Launcher: ObservableObject {
     private func scheduleDictionaryLookup(for text: String) {
         cancelDictionaryLookup(clearResult: false)
         guard !closed, !isImageSearch, activeScopedDirectory == nil, activeAliasFolder == nil,
+              !effectiveFileSortOrder.isExplicit,
               let word = LaunchCatalog.bareDictionaryWord(text) else {
             set(\.dictionaryQuickResult, to: nil)
             return
@@ -1563,28 +1631,39 @@ final class Launcher: ObservableObject {
         search(revision: current, watchRefresh: keepAction)
     }
 
-    /// Rank each lexical tier with frecency and delegate dedup, evidence merging, tier ordering
-    /// (`strong names -> body hits -> optional weak paths`), and truncation to shared Rust
+    /// Rank each lexical tier with frecency (or preserve explicit sort order without frecency
+    /// scrambling) and delegate dedup, evidence merging, ordering, and truncation to shared Rust
     /// `lumen_fuse_lexical_lanes_json`.
     func fuseLexicalHits(
         nameHits: [SearchHit],
         bodyHits: [SearchHit],
         query: String,
         includeWeakPaths: Bool,
-        limit: Int = 60
+        limit: Int = 60,
+        sort: SearchSortOrder = .relevance
     ) -> [SearchHit] {
         guard limit > 0, (!nameHits.isEmpty || !bodyHits.isEmpty) else { return [] }
-        let strongNames = frecency.rankFiles(nameHits.filter { $0.matched_by != "path" }, query: query)
-        let weakPaths = includeWeakPaths
-            ? frecency.rankFiles(nameHits.filter { $0.matched_by == "path" }, query: query)
-            : []
-        let rankedNames = strongNames + weakPaths
-        let rankedBody = frecency.rankFiles(bodyHits, query: query)
+        let rankedNames: [SearchHit]
+        let rankedBody: [SearchHit]
+        if sort.isExplicit {
+            rankedNames = includeWeakPaths
+                ? nameHits
+                : nameHits.filter { $0.matched_by != "path" }
+            rankedBody = bodyHits
+        } else {
+            let strongNames = frecency.rankFiles(nameHits.filter { $0.matched_by != "path" }, query: query)
+            let weakPaths = includeWeakPaths
+                ? frecency.rankFiles(nameHits.filter { $0.matched_by == "path" }, query: query)
+                : []
+            rankedNames = strongNames + weakPaths
+            rankedBody = frecency.rankFiles(bodyHits, query: query)
+        }
         guard let order = LauncherEngine.fuseLexicalOrder(
             nameHits: rankedNames,
             textHits: rankedBody,
             includeWeakPaths: includeWeakPaths,
-            limit: limit
+            limit: limit,
+            sort: sort
         ) else {
             return []
         }
@@ -1617,15 +1696,17 @@ final class Launcher: ObservableObject {
         }
         let context = activeFileQueryContext
         let scope = context.scopedDirectory
+        let fileQuery = LauncherFileQuery(context.raw, scopedDirectory: scope)
+        let effectiveSort = fileQuery.sort ?? fileSortOrder
+        let engineQuery = fileQuery.engineQuery(withFallbackSort: effectiveSort)
         let keepStablePreviewRows = watchRefresh && presentedQuery == term && presentedScope == scope && hits.contains(where: \.hasPreview)
         var names: Result<[SearchHit], SearchFailure>?
         var text: Result<[SearchHit], SearchFailure>?
         var related: [SearchHit] = []
         let keepImageRelated = textEmbeddingBackend.mode == .localOpenAI
-        let oldRelated = presentedQuery == term && presentedScope == scope
+        let oldRelated = (!effectiveSort.isExplicit && presentedQuery == term && presentedScope == scope)
             ? hits.filter { $0.isRelatedHit && (localModelState == .ready || (keepImageRelated && $0.isImageMatch)) }
             : []
-        let fileQuery = LauncherFileQuery(context.raw, scopedDirectory: scope)
         // Short text falls back to a document scan. A one-character edit is a name lookup.
         let searchesText = fileQuery.kind != "folder" && fileQuery.words.count >= 2 &&
             gemmaCoverage?.documents_enabled != false
@@ -1646,7 +1727,8 @@ final class Launcher: ObservableObject {
                 bodyHits: bodyHits,
                 query: context.raw,
                 includeWeakPaths: complete,
-                limit: 60
+                limit: 60,
+                sort: effectiveSort
             )
             guard complete || !lexical.isEmpty else { return }
             self.presentedQuery = term
@@ -1672,7 +1754,7 @@ final class Launcher: ObservableObject {
                 publish()
             }
         }
-        engine.search(fileQuery.engineQuery, mode: "name") { [weak self] result in
+        engine.search(engineQuery, mode: "name") { [weak self] result in
             guard let self, self.revision == revision, !self.closed else { return }
             // Name replies have no snippets to inspect on disk.
             names = result.map { $0.filter { !$0.hasPreview } }
@@ -1682,7 +1764,7 @@ final class Launcher: ObservableObject {
         textDebounce = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(25))
             guard !Task.isCancelled, let self, !self.closed, self.revision == revision else { return }
-            self.engine.search(fileQuery.engineQuery, mode: "text") { [weak self] response in
+            self.engine.search(engineQuery, mode: "text") { [weak self] response in
                 guard let self, self.revision == revision, !self.closed else { return }
                 switch response {
                 case .success(let hits):
@@ -2085,7 +2167,7 @@ final class Launcher: ObservableObject {
     }
 
     private func relatedSearchKind(directCount: Int) -> RelatedSearchKind? {
-        guard !scopePending, activeScopedDirectory == nil, activeAliasFolder == nil else { return nil }
+        guard !scopePending, activeScopedDirectory == nil, activeAliasFolder == nil, !effectiveFileSortOrder.isExplicit else { return nil }
         let textBackendConfigured = textEmbeddingBackend.mode == .builtin || textEmbeddingBackend.isValidLocalOpenAI(allowLanHttp: allowLanHttp)
         let textReady = textEmbeddingBackend.mode == .builtin || canUseLocalTextModel
         if textBackendConfigured && textReady && gemmaCoverage?.hasResults == true &&
@@ -3275,6 +3357,8 @@ final class Launcher: ObservableObject {
         let context = activeFileQueryContext
         let scope = context.scopedDirectory
         let fileQuery = LauncherFileQuery(context.raw, scopedDirectory: scope)
+        let effectiveSort = fileQuery.sort ?? fileSortOrder
+        let engineQuery = fileQuery.engineQuery(withFallbackSort: effectiveSort)
         let searchesText = fileQuery.kind != "folder" && fileQuery.words.count >= 2 &&
             gemmaCoverage?.documents_enabled != false
         var names: Result<[SearchHit], SearchFailure>?
@@ -3282,7 +3366,8 @@ final class Launcher: ObservableObject {
 
         let finish = { [weak self] in
             guard let self, !self.closed, self.silentRefreshGeneration == generation,
-                  self.revision == currentRevision, self.isSearchPresented, self.query == term else { return }
+                  self.revision == currentRevision, self.isSearchPresented,
+                  self.query == term, self.effectiveFileSortOrder == effectiveSort else { return }
             guard names != nil && text != nil else { return }
             self.silentRefreshRunning = false
             if case .failure = names, (try? text?.get())?.isEmpty != false {
@@ -3296,7 +3381,8 @@ final class Launcher: ObservableObject {
                 bodyHits: bodyHits,
                 query: context.raw,
                 includeWeakPaths: true,
-                limit: 60
+                limit: 60,
+                sort: effectiveSort
             )
             let candidateKind = self.relatedSearchKind(directCount: lexical.count)
             let relatedKind: RelatedSearchKind? = candidateKind.flatMap { kind in
@@ -3343,14 +3429,14 @@ final class Launcher: ObservableObject {
             if self.silentRefreshPending { self.scheduleSilentRefresh() }
         }
 
-        engine.search(fileQuery.engineQuery, mode: "name") { [weak self] result in
+        engine.search(engineQuery, mode: "name") { [weak self] result in
             guard let self, !self.closed, self.silentRefreshGeneration == generation,
                   self.revision == currentRevision, self.isSearchPresented, self.query == term else { return }
             names = result.map { $0.filter { !$0.hasPreview } }
             finish()
         }
         guard searchesText else { return }
-        engine.search(fileQuery.engineQuery, mode: "text") { [weak self] response in
+        engine.search(engineQuery, mode: "text") { [weak self] response in
             guard let self, !self.closed, self.silentRefreshGeneration == generation,
                   self.revision == currentRevision, self.isSearchPresented, self.query == term else { return }
             switch response {

@@ -17,6 +17,8 @@ struct SearchWindow: View {
     let selectClipboard: (Int64) -> Void
     var onClipboardRowClick: ((Int64, Int, NSEvent.ModifierFlags) -> Void)? = nil
     var onSelectClipboardFilter: ((ClipboardFilterKind) -> Void)? = nil
+    var onSelectClipboardSort: ((SearchSortOrder) -> Void)? = nil
+    var onSelectFileSort: ((SearchSortOrder) -> Void)? = nil
     let previewClipboard: (ClipboardItem) -> Void
     let deleteClipboard: () -> Void
     let activateCommand: () -> Void
@@ -198,6 +200,7 @@ struct SearchWindow: View {
                                      density: model.panelDensity,
                                      select: selectClipboard, onRowClick: onClipboardRowClick,
                                      onSelectFilter: onSelectClipboardFilter,
+                                     onSelectSort: onSelectClipboardSort,
                                      copy: activateCommand, openSettings: showSettings,
                                      onOpenPreview: previewClipboard, onOpenSnippets: openSnippets,
                                      onExtractImageOCR: onExtractClipboardOCR,
@@ -595,12 +598,15 @@ struct SearchWindow: View {
                 .accessibilityIdentifier("launcher-notice")
         }
         Spacer(minLength: 8)
+        if !model.isImageSearch && (showsResults || model.effectiveFileSortOrder != .relevance || model.activeScopedDirectory != nil) {
+            fileSortMenuPill
+        }
         Button(action: { applyFilterHint("?") }) {
             keyHint("?", showsResults ? model.t("命令", "Help") : model.t("命令与筛选", "Commands & Filters"))
         }
         .buttonStyle(.borderless)
-        .help(model.t("输入 ? 查看全部命令与筛选语法（s: 大小、m: 时间、kind: 类型、ext: 扩展名）",
-                      "Type ? to browse commands & filters (s: size, m: modified, kind:, ext:)"))
+        .help(model.t("输入 ? 查看全部命令与筛选语法（s: 大小、m: 时间、kind: 类型、ext: 扩展名、sort: 排序）",
+                      "Type ? to browse commands & filters (s: size, m: modified, kind:, ext:, sort:)"))
         .accessibilityIdentifier("query-filter-hints")
         if !model.canSearch && model.fileIndexingEnabled {
             Button(model.t("在后台建立索引", "Build in Background"), action: beginIndex)
@@ -614,6 +620,74 @@ struct SearchWindow: View {
                 keyHint(model.keybindings.label(for: .toggleContextMenu) ?? "", model.t("操作", "Actions"))
             }
             .buttonStyle(.borderless)
+        }
+    }
+
+    private var fileSortMenuPill: some View {
+        let activeSort = model.effectiveFileSortOrder
+        return Menu {
+            ForEach(SearchSortOrder.allCases, id: \.self) { order in
+                Button {
+                    if let onSelectFileSort {
+                        onSelectFileSort(order)
+                    } else {
+                        model.setFileSortOrder(order)
+                    }
+                } label: {
+                    if activeSort == order {
+                        Label(fileSortMenuTitle(for: order), systemImage: "checkmark")
+                    } else {
+                        Text(fileSortMenuTitle(for: order))
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: "arrow.up.arrow.down")
+                    .font(.system(size: 9.5, weight: .semibold))
+                Text(fileSortPillTitle(for: activeSort))
+                    .font(.system(size: 10.5, weight: activeSort.isExplicit ? .semibold : .medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(activeSort.isExplicit ? LumenTheme.amber : LumenTheme.textSecondary)
+            .padding(.horizontal, 6.5)
+            .padding(.vertical, 2)
+            .background(
+                activeSort.isExplicit ? LumenTheme.amber.opacity(0.15) : Color.primary.opacity(0.05),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        activeSort.isExplicit ? LumenTheme.amber.opacity(0.42) : Color.primary.opacity(0.10),
+                        lineWidth: 0.75
+                    )
+            )
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel(model.tr("sort.label", fallbackChinese: "排序", fallbackEnglish: "Sort"))
+        .accessibilityIdentifier("file-sort-menu")
+    }
+
+    private func fileSortPillTitle(for order: SearchSortOrder) -> String {
+        switch order {
+        case .relevance: return model.tr("sort.label", fallbackChinese: "排序", fallbackEnglish: "Sort")
+        case .timeDesc: return model.tr("sort.pill.time_desc", fallbackChinese: "时间 ↓", fallbackEnglish: "Time ↓")
+        case .timeAsc: return model.tr("sort.pill.time_asc", fallbackChinese: "时间 ↑", fallbackEnglish: "Time ↑")
+        case .sizeDesc: return model.tr("sort.pill.size_desc", fallbackChinese: "大小 ↓", fallbackEnglish: "Size ↓")
+        case .sizeAsc: return model.tr("sort.pill.size_asc", fallbackChinese: "大小 ↑", fallbackEnglish: "Size ↑")
+        }
+    }
+
+    private func fileSortMenuTitle(for order: SearchSortOrder) -> String {
+        switch order {
+        case .relevance: return model.tr("sort.relevance", fallbackChinese: "相关度", fallbackEnglish: "Relevance")
+        case .timeDesc: return model.tr("sort.time_desc", fallbackChinese: "修改时间：最新", fallbackEnglish: "Modified: Newest")
+        case .timeAsc: return model.tr("sort.time_asc", fallbackChinese: "修改时间：最早", fallbackEnglish: "Modified: Oldest")
+        case .sizeDesc: return model.tr("sort.size_desc", fallbackChinese: "文件大小：从大到小", fallbackEnglish: "Size: Largest")
+        case .sizeAsc: return model.tr("sort.size_asc", fallbackChinese: "文件大小：从小到大", fallbackEnglish: "Size: Smallest")
         }
     }
 
@@ -1235,6 +1309,14 @@ struct SearchWindow: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            if let sortBadge = Self.fileSortMetadataText(for: hit, sort: model.effectiveFileSortOrder, chinese: model.zh) {
+                Text(verbatim: sortBadge)
+                    .font(.system(size: 11, weight: .regular).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .accessibilityIdentifier("file-sort-meta")
+            }
             if hit.isPlaceholder {
                 Label(model.t("仅在线", "Online only"), systemImage: "icloud")
                     .font(.caption).foregroundStyle(.secondary).fixedSize()
@@ -1332,6 +1414,68 @@ struct SearchWindow: View {
         }
         if hit.isImageMatch { return ResultCategory(title: model.t("图像内容", "Image Content"), symbol: "photo") }
         return nil
+    }
+
+    /// Formats inline row metadata purely from indexed `SearchHit.mtime` / `size_bytes` (zero disk I/O).
+    static func fileSortMetadataText(
+        for hit: SearchHit,
+        sort: SearchSortOrder,
+        now: Date = .now,
+        calendar: Calendar = .current,
+        chinese: Bool
+    ) -> String? {
+        switch sort {
+        case .relevance:
+            return nil
+        case .timeDesc, .timeAsc:
+            guard let mtime = hit.mtime, mtime > 0 else { return nil }
+            return formattedSortMtime(mtime, now: now, calendar: calendar, chinese: chinese)
+        case .sizeDesc, .sizeAsc:
+            guard hit.kind != "directory", let sizeBytes = hit.size_bytes else { return nil }
+            return formattedSortSize(sizeBytes)
+        }
+    }
+
+    static func formattedSortMtime(
+        _ mtime: Int64,
+        now: Date = .now,
+        calendar: Calendar = .current,
+        chinese: Bool
+    ) -> String {
+        let date = Date(timeIntervalSince1970: TimeInterval(mtime))
+        let comps = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: date)
+        let nowComps = calendar.dateComponents([.year, .month, .day], from: now)
+        if calendar.isDate(date, inSameDayAs: now) {
+            return String(format: "%02d:%02d", comps.hour ?? 0, comps.minute ?? 0)
+        }
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now),
+           calendar.isDate(date, inSameDayAs: yesterday) {
+            return L10n.pick("昨天", "Yesterday", chinese: chinese)
+        }
+        if comps.year == nowComps.year {
+            return String(format: "%02d-%02d", comps.month ?? 1, comps.day ?? 1)
+        }
+        return String(format: "%04d-%02d-%02d", comps.year ?? 1970, comps.month ?? 1, comps.day ?? 1)
+    }
+
+    static func formattedSortSize(_ bytes: UInt64) -> String {
+        if bytes < 1024 {
+            return "\(bytes) B"
+        }
+        let kb = Double(bytes) / 1024.0
+        if kb < 1024.0 {
+            return kb >= 100.0 ? String(format: "%.0f KB", kb) : String(format: "%.1f KB", kb)
+        }
+        let mb = kb / 1024.0
+        if mb < 1024.0 {
+            return mb >= 100.0 ? String(format: "%.0f MB", mb) : String(format: "%.1f MB", mb)
+        }
+        let gb = mb / 1024.0
+        if gb < 1024.0 {
+            return gb >= 10.0 ? String(format: "%.1f GB", gb) : String(format: "%.2f GB", gb)
+        }
+        let tb = gb / 1024.0
+        return String(format: "%.2f TB", tb)
     }
 
     /// Strips raw Markdown formatting markers (`**`, `__`, `` ` ``, `#` headings) for clean single-line row excerpts.
@@ -1895,6 +2039,7 @@ enum QueryFilterHints {
         let modLabel = "\(L10n.t("filter.hint_modified")) (m:)"
         let kindLabel = L10n.t("filter.hint_kind")
         let extLabel = L10n.t("filter.hint_ext")
+        let sortLabel = L10n.t("filter.hint_sort")
 
         switch lower {
         case "s", "si", "siz", "size", "sz":
@@ -1903,6 +2048,14 @@ enum QueryFilterHints {
                 QueryFilterHint(code: "size:>10mb", desc: "", replacement: "\(prefixBase)size:>10mb ", primary: false),
                 QueryFilterHint(code: "size:>100mb", desc: "", replacement: "\(prefixBase)size:>100mb ", primary: false),
                 QueryFilterHint(code: "size:<1mb", desc: "", replacement: "\(prefixBase)size:<1mb ", primary: false),
+            ]
+        case "so", "sor", "sort":
+            return [
+                QueryFilterHint(code: "sort:", desc: sortLabel, replacement: "\(prefixBase)sort:", primary: true),
+                QueryFilterHint(code: "sort:time", desc: L10n.t("sort.pill.time_desc"), replacement: "\(prefixBase)sort:time ", primary: false),
+                QueryFilterHint(code: "sort:time-asc", desc: L10n.t("sort.pill.time_asc"), replacement: "\(prefixBase)sort:time-asc ", primary: false),
+                QueryFilterHint(code: "sort:size", desc: L10n.t("sort.pill.size_desc"), replacement: "\(prefixBase)sort:size ", primary: false),
+                QueryFilterHint(code: "sort:size-asc", desc: L10n.t("sort.pill.size_asc"), replacement: "\(prefixBase)sort:size-asc ", primary: false),
             ]
         case "m", "mo", "mod", "modi", "modif", "modifi", "modifie", "modified", "mt", "mti", "mtim", "mtime":
             return [
@@ -1937,6 +2090,24 @@ enum QueryFilterHints {
         let key = String(normalizedLower[..<colon])
         let val = String(normalizedLower[normalizedLower.index(after: colon)...])
         let rawPrefix = "\(key):"
+        if key == "sort" {
+            let sortPresets: [(String, String)] = [
+                ("time", L10n.t("sort.pill.time_desc")),
+                ("time-asc", L10n.t("sort.pill.time_asc")),
+                ("size", L10n.t("sort.pill.size_desc")),
+                ("size-asc", L10n.t("sort.pill.size_asc")),
+            ]
+            let matches = sortPresets.filter { $0.0.hasPrefix(val) && $0.0 != val }
+            guard !matches.isEmpty else { return nil }
+            return matches.enumerated().map { idx, pair in
+                QueryFilterHint(
+                    code: "\(rawPrefix)\(pair.0)",
+                    desc: pair.1,
+                    replacement: "\(prefixBase)\(rawPrefix)\(pair.0) ",
+                    primary: idx == 0
+                )
+            }
+        }
         let presets: [String]
         switch key {
         case "size", "sz", "s":

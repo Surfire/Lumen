@@ -1,10 +1,58 @@
 import Foundation
 
+/// User-selectable search result sort order shared across file search, clipboard search,
+/// and cross-platform Rust FFI boundaries (`lumen_domain::SearchSort`).
+enum SearchSortOrder: String, Equatable, Hashable, CaseIterable, Codable, Sendable {
+    case relevance = "relevance"
+    case timeDesc = "time_desc"
+    case timeAsc = "time_asc"
+    case sizeDesc = "size_desc"
+    case sizeAsc = "size_asc"
+
+    var isExplicit: Bool { self != .relevance }
+
+    var canonicalToken: String? {
+        switch self {
+        case .relevance: return nil
+        case .timeDesc: return "sort:time"
+        case .timeAsc: return "sort:time-asc"
+        case .sizeDesc: return "sort:size"
+        case .sizeAsc: return "sort:size-asc"
+        }
+    }
+
+    /// Parse a single whitespace-delimited `sort:...` token matching Rust `SearchSort::parse_token` 1:1.
+    static func parseToken(_ word: String) -> SearchSortOrder? {
+        let lower = word.lowercased()
+        let rest: Substring
+        if lower.hasPrefix("sort:") || lower.hasPrefix("sort：") {
+            rest = lower.dropFirst(5)
+        } else {
+            return nil
+        }
+        switch rest {
+        case "relevance", "default", "rel":
+            return .relevance
+        case "time", "mtime", "date", "new", "newest", "recent", "time-desc", "mtime-desc", "date-desc":
+            return .timeDesc
+        case "time-asc", "mtime-asc", "date-asc", "old", "oldest":
+            return .timeAsc
+        case "size", "big", "large", "largest", "size-desc":
+            return .sizeDesc
+        case "size-asc", "small", "smallest":
+            return .sizeAsc
+        default:
+            return nil
+        }
+    }
+}
+
 /// Normalize Spotlight-style qualifiers before sending them to the lexical engine.
 struct LauncherFileQuery {
     private static let tokenRegex = try! NSRegularExpression(pattern: #"(?:[^\s"“”]+|["“][^"”]*(?:["”]|$))+"#)
 
     let words: String
+    let sort: SearchSortOrder?
     private let kinds: [String]
     private let paths: [String]
     private let extensions: [String]
@@ -18,7 +66,8 @@ struct LauncherFileQuery {
     }
 
     var isFiltered: Bool {
-        !kinds.isEmpty || !paths.isEmpty || !extensions.isEmpty || !sizeFilters.isEmpty || !modifiedFilters.isEmpty
+        !kinds.isEmpty || !paths.isEmpty || !extensions.isEmpty || !sizeFilters.isEmpty
+            || !modifiedFilters.isEmpty || (sort?.isExplicit == true)
     }
 
     static func normalizedDirectoryScope(_ path: String) -> String {
@@ -42,6 +91,7 @@ struct LauncherFileQuery {
         var paths: [String] = []
         var sizeFilters: [String] = []
         var modifiedFilters: [String] = []
+        var sort: SearchSortOrder?
         if let scopedDirectory {
             let normalizedScope = Self.normalizedDirectoryScope(scopedDirectory)
             if !normalizedScope.isEmpty {
@@ -73,11 +123,14 @@ struct LauncherFileQuery {
                 sizeFilters.append(lower)
             } else if Self.isValidModifiedFilter(lower) {
                 modifiedFilters.append(lower)
+            } else if let parsedSort = SearchSortOrder.parseToken(token) {
+                sort = parsedSort
             } else {
                 words.append(token)
             }
         }
         self.words = words.joined(separator: " ")
+        self.sort = sort
         self.kinds = kinds
         self.paths = paths
         self.extensions = extensions
@@ -86,6 +139,10 @@ struct LauncherFileQuery {
     }
 
     var engineQuery: String {
+        engineQuery(withFallbackSort: .relevance)
+    }
+
+    func engineQuery(withFallbackSort fallbackSort: SearchSortOrder) -> String {
         // The engine intersects paths and rejects conflicts; don't deduplicate or collapse qualifiers here.
         var tokens = paths.map { path in
             let quoteCharacters = "\"“”"
@@ -96,8 +153,33 @@ struct LauncherFileQuery {
         tokens += extensions
         tokens += sizeFilters
         tokens += modifiedFilters
+        let effectiveSort = sort ?? fallbackSort
+        if let sortToken = effectiveSort.canonicalToken {
+            tokens.append(sortToken)
+        }
         if !words.isEmpty { tokens.append(words) }
         return tokens.joined(separator: " ")
+    }
+
+    /// Strips any existing inline `sort:...` tokens from `raw` and optionally appends the canonical
+    /// token for `sort` (when non-nil and explicit). Keeps quoted spans intact.
+    static func replacingSortToken(in raw: String, with sort: SearchSortOrder?) -> String {
+        let fullRange = NSRange(raw.startIndex..<raw.endIndex, in: raw)
+        let matches = tokenRegex.matches(in: raw, range: fullRange)
+        var kept: [String] = []
+        kept.reserveCapacity(matches.count + 1)
+        for match in matches {
+            guard let range = Range(match.range, in: raw) else { continue }
+            let token = String(raw[range])
+            if SearchSortOrder.parseToken(token) != nil {
+                continue
+            }
+            kept.append(token)
+        }
+        if let token = sort?.canonicalToken {
+            kept.append(token)
+        }
+        return kept.joined(separator: " ")
     }
 
     private static func isValidSizeFilter(_ lower: String) -> Bool {

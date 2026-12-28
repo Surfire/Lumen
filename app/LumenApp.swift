@@ -471,6 +471,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             onSelectClipboardFilter: { [weak self] kind in
                 self?.selectClipboardFilter(kind)
             },
+            onSelectClipboardSort: { [weak self] sort in
+                self?.selectClipboardSort(sort)
+            },
+            onSelectFileSort: { [weak self] order in
+                self?.selectFileSortOrder(order)
+            },
             previewClipboard: { [weak self] item in
                 self?.previewClipboardItem(item)
             },
@@ -2148,6 +2154,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         } else if model.activeScopedDirectory != nil {
             panel.browsing = false
             model.clearDirectoryScope()
+            updatePresentation()
+            focusSearch()
+        } else if model.fileSortOrder.isExplicit {
+            panel.browsing = false
+            model.setFileSortOrder(.relevance)
             updatePresentation()
             focusSearch()
         } else {
@@ -4330,10 +4341,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         return true
     }
 
+    func selectFileSortOrder(_ order: SearchSortOrder) {
+        guard panelState.mode == .search, !model.isImageSearch else { return }
+        model.setFileSortOrder(order)
+        if searchField.stringValue != model.query {
+            if let editor = searchField.currentEditor() as? NSTextView {
+                editor.string = model.query
+                editor.setSelectedRange(NSRange(location: model.query.utf16.count, length: 0))
+            }
+            searchField.stringValue = model.query
+            commands.update(.search, raw: model.query, catalog: catalog)
+        }
+        updatePresentation()
+        focusSearch()
+    }
+
     func selectClipboardFilter(_ kind: ClipboardFilterKind) {
         guard commands.isClipboardCommand else { return }
         commands.setClipboardFilterKind(kind, items: clipboard.items)
         scheduleEnrichedClipboardSearch()
+        updatePresentation()
+        focusSearch()
+    }
+
+    func selectClipboardSort(_ sort: SearchSortOrder) {
+        guard commands.isClipboardCommand else { return }
+        let raw = searchText
+        let cleaned = ClipboardItem.strippingSortTokens(from: raw)
+        commands.clipboardSortOrder = sort
+        if cleaned != raw {
+            if let editor = searchField.currentEditor() as? NSTextView {
+                editor.string = cleaned
+                editor.setSelectedRange(NSRange(location: cleaned.utf16.count, length: 0))
+            }
+            searchField.stringValue = cleaned
+            literalCommand = nil
+            searchFieldAction()
+            if commands.clipboardEffectiveSort != sort {
+                commands.setClipboardSortOrder(sort, items: clipboard.items)
+                scheduleEnrichedClipboardSearch()
+            }
+        } else {
+            commands.setClipboardSortOrder(sort, items: clipboard.items)
+            scheduleEnrichedClipboardSearch()
+        }
         updatePresentation()
         focusSearch()
     }

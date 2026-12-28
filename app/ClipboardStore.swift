@@ -160,6 +160,8 @@ struct EffectiveClipboardQuery: Equatable, Decodable, Sendable {
     let size_filter: ClipboardSizeRange?
     let time_filter: ClipboardTimeRange?
     let app_filter: String?
+    let sort: SearchSortOrder
+    let explicit_sort: SearchSortOrder?
     let eligible_for_enriched: Bool
 
     var eligibleForEnriched: Bool { eligible_for_enriched }
@@ -172,6 +174,8 @@ struct EffectiveClipboardQuery: Equatable, Decodable, Sendable {
         size_filter: ClipboardSizeRange? = nil,
         time_filter: ClipboardTimeRange? = nil,
         app_filter: String? = nil,
+        sort: SearchSortOrder = .relevance,
+        explicit_sort: SearchSortOrder? = nil,
         eligible_for_enriched: Bool = false
     ) {
         self.filter = filter
@@ -181,6 +185,8 @@ struct EffectiveClipboardQuery: Equatable, Decodable, Sendable {
         self.size_filter = size_filter
         self.time_filter = time_filter
         self.app_filter = app_filter
+        self.sort = sort
+        self.explicit_sort = explicit_sort
         self.eligible_for_enriched = eligible_for_enriched
     }
 
@@ -192,6 +198,8 @@ struct EffectiveClipboardQuery: Equatable, Decodable, Sendable {
         case size_filter
         case time_filter
         case app_filter
+        case sort
+        case explicit_sort
         case eligible_for_enriched
     }
 
@@ -204,8 +212,15 @@ struct EffectiveClipboardQuery: Equatable, Decodable, Sendable {
         size_filter = try c.decodeIfPresent(ClipboardSizeRange.self, forKey: .size_filter)
         time_filter = try c.decodeIfPresent(ClipboardTimeRange.self, forKey: .time_filter)
         app_filter = try c.decodeIfPresent(String.self, forKey: .app_filter)
+        sort = try c.decodeIfPresent(SearchSortOrder.self, forKey: .sort) ?? .relevance
+        explicit_sort = try c.decodeIfPresent(SearchSortOrder.self, forKey: .explicit_sort)
         eligible_for_enriched = try c.decodeIfPresent(Bool.self, forKey: .eligible_for_enriched) ?? false
     }
+}
+
+struct ClipboardFuseMetaDTO: Encodable, Equatable, Sendable {
+    let captured_at_ms: UInt64
+    let byte_size: UInt64?
 }
 
 struct ClipboardSearchHitDTO: Equatable, Codable, Sendable {
@@ -696,12 +711,47 @@ struct ClipboardItem: Identifiable, Equatable, Sendable {
         let op = "parse"
         let query: String
         let ui_filter: ClipboardFilterKind
+        let ui_sort: SearchSortOrder
         let now_ms: UInt64
         let tz_offset_secs: Int32
     }
 
     private struct ParseReplyDTO: Decodable {
         let result: EffectiveClipboardQuery?
+    }
+
+    private struct LexicalCandidateDTO: Encodable {
+        let id: String
+        let kind: String
+        let pinned: Bool
+        let text: String?
+        let ocr_text: String?
+        let alias: String?
+        let source_app: String?
+        let file_paths: [String]
+        let captured_at_ms: UInt64
+        let byte_size: UInt64?
+        let source_bundle_id: String?
+    }
+
+    private struct LexicalRequestDTO: Encodable {
+        let op = "lexical"
+        let query: String
+        let ui_filter: ClipboardFilterKind
+        let ui_sort: SearchSortOrder
+        let now_ms: UInt64
+        let tz_offset_secs: Int32
+        let items: [LexicalCandidateDTO]
+        let limit: Int
+    }
+
+    private struct LexicalResultDTO: Decodable {
+        let effective_query: EffectiveClipboardQuery
+        let hits: [ClipboardSearchHitDTO]
+    }
+
+    private struct LexicalReplyDTO: Decodable {
+        let result: LexicalResultDTO?
     }
 
     private struct HintsRequestDTO: Encodable {
@@ -730,6 +780,8 @@ struct ClipboardItem: Identifiable, Equatable, Sendable {
         let op = "fuse"
         let lexical: [ClipboardSearchHitDTO]
         let enriched: [ClipboardSearchHitDTO]
+        let sort: SearchSortOrder
+        let meta: [String: ClipboardFuseMetaDTO]?
         let limit: Int
     }
 
@@ -758,21 +810,44 @@ struct ClipboardItem: Identifiable, Equatable, Sendable {
     static func parseQuery(
         _ query: String,
         uiFilter: ClipboardFilterKind = .all,
+        uiSort: SearchSortOrder = .relevance,
         now: Date = .now,
         timeZone: TimeZone = .current
     ) -> EffectiveClipboardQuery {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
-            return EffectiveClipboardQuery(filter: uiFilter, explicit_filter: nil, text: "", terms: [])
+            return EffectiveClipboardQuery(
+                filter: uiFilter,
+                explicit_filter: nil,
+                text: "",
+                terms: [],
+                sort: uiSort,
+                explicit_sort: nil
+            )
         }
         let nowMs = UInt64(max(0.0, now.timeIntervalSince1970 * 1000.0))
         let tzOffset = Int32(timeZone.secondsFromGMT(for: now))
         if let reply: ParseReplyDTO = callDomainSearch(
-            ParseRequestDTO(query: query, ui_filter: uiFilter, now_ms: nowMs, tz_offset_secs: tzOffset)
+            ParseRequestDTO(query: query, ui_filter: uiFilter, ui_sort: uiSort, now_ms: nowMs, tz_offset_secs: tzOffset)
         ), let parsed = reply.result {
             return parsed
         }
-        return EffectiveClipboardQuery(filter: uiFilter, explicit_filter: nil, text: trimmed, terms: [fold(trimmed)])
+        return EffectiveClipboardQuery(
+            filter: uiFilter,
+            explicit_filter: nil,
+            text: trimmed,
+            terms: [fold(trimmed)],
+            sort: uiSort,
+            explicit_sort: nil
+        )
+    }
+
+    /// Strips any inline `sort:...` tokens from a clipboard search field value while preserving
+    /// any leading clipboard command prefix (`cb `, `clip `, `剪贴板 `).
+    static func strippingSortTokens(from raw: String) -> String {
+        let (commandPrefix, body) = splitLeadingClipboardCommandPrefix(raw)
+        let cleanedBody = LauncherFileQuery.replacingSortToken(in: body, with: nil)
+        return commandPrefix + cleanedBody
     }
 
     /// Splits an optional leading clipboard command prefix (`cb `, `clip `, `剪贴板 `) so Tab/click
@@ -916,15 +991,134 @@ struct ClipboardItem: Identifiable, Equatable, Sendable {
         return nil
     }
 
+    /// Matches `lumen_domain::clipboard_search::compare_clipboard_sort_meta` 1:1 (NULLS / 0 LAST).
+    private static func compareSortMeta(_ sort: SearchSortOrder, lhs: ClipboardItem, rhs: ClipboardItem) -> ComparisonResult {
+        func cmpTimeDesc(_ a: UInt64?, _ b: UInt64?) -> ComparisonResult {
+            switch (a, b) {
+            case (nil, nil): return .orderedSame
+            case (nil, .some): return .orderedDescending
+            case (.some, nil): return .orderedAscending
+            case (.some(let x), .some(let y)):
+                if x == y { return .orderedSame }
+                return x > y ? .orderedAscending : .orderedDescending
+            }
+        }
+        func cmpTimeAsc(_ a: UInt64?, _ b: UInt64?) -> ComparisonResult {
+            switch (a, b) {
+            case (nil, nil): return .orderedSame
+            case (nil, .some): return .orderedDescending
+            case (.some, nil): return .orderedAscending
+            case (.some(let x), .some(let y)):
+                if x == y { return .orderedSame }
+                return x < y ? .orderedAscending : .orderedDescending
+            }
+        }
+        let aTime: UInt64? = lhs.capturedAtMs > 0 ? lhs.capturedAtMs : nil
+        let bTime: UInt64? = rhs.capturedAtMs > 0 ? rhs.capturedAtMs : nil
+        switch sort {
+        case .relevance:
+            return .orderedSame
+        case .timeDesc:
+            return cmpTimeDesc(aTime, bTime)
+        case .timeAsc:
+            return cmpTimeAsc(aTime, bTime)
+        case .sizeDesc:
+            switch (lhs.byteSize, rhs.byteSize) {
+            case (nil, nil): return cmpTimeDesc(aTime, bTime)
+            case (nil, .some): return .orderedDescending
+            case (.some, nil): return .orderedAscending
+            case (.some(let x), .some(let y)):
+                if x != y { return x > y ? .orderedAscending : .orderedDescending }
+                return cmpTimeDesc(aTime, bTime)
+            }
+        case .sizeAsc:
+            switch (lhs.byteSize, rhs.byteSize) {
+            case (nil, nil): return cmpTimeDesc(aTime, bTime)
+            case (nil, .some): return .orderedDescending
+            case (.some, nil): return .orderedAscending
+            case (.some(let x), .some(let y)):
+                if x != y { return x < y ? .orderedAscending : .orderedDescending }
+                return cmpTimeDesc(aTime, bTime)
+            }
+        }
+    }
+
+    /// Executes full lexical clipboard search directly through `lumen_domain_clipboard_search_json`
+    /// (`op: "lexical"`) forwarding `ui_filter` and `ui_sort`.
+    static func searchLexicalDomainFFI(
+        _ items: [ClipboardItem],
+        query: String,
+        uiFilter: ClipboardFilterKind = .all,
+        uiSort: SearchSortOrder = .relevance,
+        limit: Int = 500,
+        now: Date = .now,
+        timeZone: TimeZone = .current
+    ) -> ClipboardLexicalSearchOutcome? {
+        let effectiveLimit = max(limit, 0)
+        let nowMs = UInt64(max(0.0, now.timeIntervalSince1970 * 1000.0))
+        let tzOffset = Int32(timeZone.secondsFromGMT(for: now))
+        let candidates = items.map { item in
+            LexicalCandidateDTO(
+                id: String(item.id),
+                kind: item.kindRawValue,
+                pinned: item.pinned,
+                text: item.text,
+                ocr_text: item.ocrText,
+                alias: item.alias,
+                source_app: item.sourceAppName,
+                file_paths: item.filePath.map { [$0] } ?? [],
+                captured_at_ms: item.capturedAtMs,
+                byte_size: item.byteSize,
+                source_bundle_id: item.sourceBundleID
+            )
+        }
+        guard let reply: LexicalReplyDTO = callDomainSearch(
+            LexicalRequestDTO(
+                query: query,
+                ui_filter: uiFilter,
+                ui_sort: uiSort,
+                now_ms: nowMs,
+                tz_offset_secs: tzOffset,
+                items: candidates,
+                limit: effectiveLimit
+            )
+        ), let result = reply.result else {
+            return nil
+        }
+        let byID = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
+        var matchedItems: [ClipboardItem] = []
+        var matchesByID: [Int64: ClipboardSearchMatch] = [:]
+        matchedItems.reserveCapacity(result.hits.count)
+        let hasTextTerms = !result.effective_query.terms.isEmpty
+        for hit in result.hits {
+            guard let id = Int64(hit.id), let item = byID[id] else { continue }
+            matchedItems.append(item)
+            if hasTextTerms {
+                matchesByID[id] = ClipboardSearchMatch(
+                    matchKind: hit.match_kind,
+                    score: hit.score,
+                    excerpt: hit.excerpt
+                )
+            }
+        }
+        return ClipboardLexicalSearchOutcome(
+            effectiveQuery: result.effective_query,
+            items: matchedItems,
+            hits: result.hits,
+            matchesByID: matchesByID
+        )
+    }
+
     static func searchLexical(
         _ items: [ClipboardItem],
         query: String,
         uiFilter: ClipboardFilterKind = .all,
+        uiSort: SearchSortOrder = .relevance,
         limit: Int = 500,
         now: Date = .now,
         timeZone: TimeZone = .current
     ) -> ClipboardLexicalSearchOutcome {
-        let effective = parseQuery(query, uiFilter: uiFilter, now: now, timeZone: timeZone)
+        let effective = parseQuery(query, uiFilter: uiFilter, uiSort: uiSort, now: now, timeZone: timeZone)
         let effectiveLimit = max(limit, 0)
         guard effectiveLimit > 0, !items.isEmpty else {
             return ClipboardLexicalSearchOutcome(effectiveQuery: effective, items: [], hits: [], matchesByID: [:])
@@ -935,7 +1129,18 @@ struct ClipboardItem: Identifiable, Equatable, Sendable {
             .map { fold(String($0)) }
             .filter { !$0.isEmpty }
         if foldedTerms.isEmpty {
-            let matched = Array(items.filter { $0.matchesEffectiveFilters(effective) }.prefix(effectiveLimit))
+            let matched: [ClipboardItem]
+            if effective.sort.isExplicit {
+                var filtered = items.enumerated().filter { $0.element.matchesEffectiveFilters(effective) }
+                filtered.sort { lhs, rhs in
+                    let cmp = compareSortMeta(effective.sort, lhs: lhs.element, rhs: rhs.element)
+                    if cmp != .orderedSame { return cmp == .orderedAscending }
+                    return lhs.offset < rhs.offset
+                }
+                matched = Array(filtered.prefix(effectiveLimit).map(\.element))
+            } else {
+                matched = Array(items.filter { $0.matchesEffectiveFilters(effective) }.prefix(effectiveLimit))
+            }
             let hits = matched.map {
                 ClipboardSearchHitDTO(id: String($0.id), match_kind: .exact, score: 1.0, excerpt: nil)
             }
@@ -960,9 +1165,17 @@ struct ClipboardItem: Identifiable, Equatable, Sendable {
             }
         }
 
-        scored.sort { lhs, rhs in
-            if lhs.hit.score != rhs.hit.score { return lhs.hit.score > rhs.hit.score }
-            return lhs.recencyIdx < rhs.recencyIdx
+        if effective.sort.isExplicit {
+            scored.sort { lhs, rhs in
+                let cmp = compareSortMeta(effective.sort, lhs: lhs.item, rhs: rhs.item)
+                if cmp != .orderedSame { return cmp == .orderedAscending }
+                return lhs.recencyIdx < rhs.recencyIdx
+            }
+        } else {
+            scored.sort { lhs, rhs in
+                if lhs.hit.score != rhs.hit.score { return lhs.hit.score > rhs.hit.score }
+                return lhs.recencyIdx < rhs.recencyIdx
+            }
         }
 
         let capped = scored.prefix(effectiveLimit)
@@ -993,11 +1206,13 @@ struct ClipboardItem: Identifiable, Equatable, Sendable {
     static func fuseHits(
         lexical: [ClipboardSearchHitDTO],
         enriched: [ClipboardSearchHitDTO],
+        sort: SearchSortOrder = .relevance,
+        meta: [String: ClipboardFuseMetaDTO]? = nil,
         limit: Int = 500
     ) -> [ClipboardSearchHitDTO] {
         guard limit > 0, !lexical.isEmpty || !enriched.isEmpty else { return [] }
         if let reply: FuseReplyDTO = callDomainSearch(
-            FuseRequestDTO(lexical: lexical, enriched: enriched, limit: limit)
+            FuseRequestDTO(lexical: lexical, enriched: enriched, sort: sort, meta: meta, limit: limit)
         ), let result = reply.result {
             return result.hits
         }
@@ -1006,8 +1221,13 @@ struct ClipboardItem: Identifiable, Equatable, Sendable {
 
     /// Filter and rank clipboard items via `lumen_domain_clipboard_search_json` query parsing
     /// and pre-computed SIMD/KMP lexical scoring matching `lumen_domain::clipboard_search` 1:1.
-    static func filtered(_ items: [ClipboardItem], for query: String, filter: ClipboardFilterKind = .all) -> [ClipboardItem] {
-        searchLexical(items, query: query, uiFilter: filter, limit: max(items.count, 1)).items
+    static func filtered(
+        _ items: [ClipboardItem],
+        for query: String,
+        filter: ClipboardFilterKind = .all,
+        sort: SearchSortOrder = .relevance
+    ) -> [ClipboardItem] {
+        searchLexical(items, query: query, uiFilter: filter, uiSort: sort, limit: max(items.count, 1)).items
     }
 }
 

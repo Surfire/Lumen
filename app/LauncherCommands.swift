@@ -441,6 +441,11 @@ final class LauncherCommands: ObservableObject {
     @Published private(set) var selection = 0
     @Published private(set) var clipboardRows: [ClipboardItem] = []
     @Published private(set) var clipboardSelection: Int64?
+    @Published var clipboardFilterKind: ClipboardFilterKind = .all
+    @Published private(set) var clipboardEffectiveFilter: ClipboardFilterKind = .all
+    @Published private(set) var clipboardEffectiveQueryText = ""
+    @Published private(set) var clipboardMatches: [Int64: ClipboardSearchMatch] = [:]
+    private var clipboardLexicalHits: [ClipboardSearchHitDTO] = []
     @Published var clipboardMultiSelect = false
     @Published private(set) var clipboardSelectedIDs: [Int64] = []
     private var clipAnchor: Int64?
@@ -647,8 +652,71 @@ final class LauncherCommands: ObservableObject {
 
     func updateClipboard(_ items: [ClipboardItem], resetSelection: Bool = false) {
         let rows: [ClipboardItem]
-        if case .clipboard(let filter) = resolution { rows = ClipboardItem.filtered(items, for: filter) }
-        else { rows = [] }
+        if case .clipboard(let query) = resolution {
+            let outcome = ClipboardItem.searchLexical(
+                items,
+                query: query,
+                uiFilter: clipboardFilterKind,
+                limit: max(items.count, 1)
+            )
+            rows = outcome.items
+            clipboardLexicalHits = outcome.hits
+            if clipboardEffectiveFilter != outcome.effectiveQuery.filter {
+                clipboardEffectiveFilter = outcome.effectiveQuery.filter
+            }
+            if clipboardEffectiveQueryText != outcome.effectiveQuery.text {
+                clipboardEffectiveQueryText = outcome.effectiveQuery.text
+            }
+            if clipboardMatches != outcome.matchesByID {
+                clipboardMatches = outcome.matchesByID
+            }
+        } else {
+            rows = []
+            clipboardLexicalHits = []
+            if clipboardEffectiveFilter != .all { clipboardEffectiveFilter = .all }
+            if !clipboardEffectiveQueryText.isEmpty { clipboardEffectiveQueryText = "" }
+            if !clipboardMatches.isEmpty { clipboardMatches = [:] }
+        }
+        applyClipboardRows(rows, resetSelection: resetSelection)
+    }
+
+    func setClipboardFilterKind(_ kind: ClipboardFilterKind, items: [ClipboardItem]) {
+        if clipboardFilterKind != kind { clipboardFilterKind = kind }
+        updateClipboard(items, resetSelection: true)
+    }
+
+    func cycleClipboardFilterKind(delta: Int, items: [ClipboardItem]) {
+        setClipboardFilterKind(clipboardFilterKind.stepped(delta), items: items)
+    }
+
+    /// Fuses async enriched hits (file-body, text semantic, image semantic) onto the current
+    /// lexical results via `lumen_domain_clipboard_search_json` (`op: "fuse"`), preserving
+    /// the current selection if it remains visible.
+    func applyEnrichedClipboardHits(_ enrichedHits: [ClipboardSearchHitDTO], items: [ClipboardItem]) {
+        guard isClipboardCommand, !enrichedHits.isEmpty else { return }
+        let fusedHits = ClipboardItem.fuseHits(
+            lexical: clipboardLexicalHits,
+            enriched: enrichedHits,
+            limit: max(items.count, 1)
+        )
+        let byID = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
+        var rows: [ClipboardItem] = []
+        rows.reserveCapacity(fusedHits.count)
+        var nextMatches: [Int64: ClipboardSearchMatch] = [:]
+        for hit in fusedHits {
+            guard let id = Int64(hit.id), let item = byID[id] else { continue }
+            rows.append(item)
+            nextMatches[id] = ClipboardSearchMatch(
+                matchKind: hit.match_kind,
+                score: hit.score,
+                excerpt: hit.excerpt
+            )
+        }
+        if clipboardMatches != nextMatches { clipboardMatches = nextMatches }
+        applyClipboardRows(rows, resetSelection: false)
+    }
+
+    private func applyClipboardRows(_ rows: [ClipboardItem], resetSelection: Bool) {
         if clipboardRows != rows { clipboardRows = rows }
         if resetSelection || selectedClipboardItem == nil {
             if clipboardSelection != rows.first?.id { clipboardSelection = rows.first?.id }
@@ -674,7 +742,7 @@ final class LauncherCommands: ObservableObject {
             cancelClipboardEdit()
         }
         if rows.isEmpty {
-            resetClipboardInteractionState()
+            resetClipboardEditingAndMultiSelect()
         }
     }
 
@@ -814,9 +882,18 @@ final class LauncherCommands: ObservableObject {
         clipboardSelectedIDs.firstIndex(of: id).map { $0 + 1 }
     }
 
-    func resetClipboardInteractionState() {
+    private func resetClipboardEditingAndMultiSelect() {
         cancelClipboardEdit()
         exitClipboardMultiSelect()
+    }
+
+    func resetClipboardInteractionState() {
+        resetClipboardEditingAndMultiSelect()
+        if clipboardFilterKind != .all { clipboardFilterKind = .all }
+        if clipboardEffectiveFilter != .all { clipboardEffectiveFilter = .all }
+        if !clipboardEffectiveQueryText.isEmpty { clipboardEffectiveQueryText = "" }
+        if !clipboardMatches.isEmpty { clipboardMatches = [:] }
+        clipboardLexicalHits = []
     }
 
     func moveClipboard(_ delta: Int, extend: Bool = false) {

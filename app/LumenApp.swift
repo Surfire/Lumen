@@ -89,6 +89,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     private var clipboardCopyToken: UInt64 = 0
     private var clipboardEditSaveTask: Task<Void, Never>?
     private var clipboardEditSaveToken: UInt64 = 0
+    private var clipboardEnrichedSearchTask: Task<Void, Never>?
+    private var clipboardEnrichedSearchGeneration: UInt64 = 0
     private var statusItem: NSStatusItem?
     private var statusSymbol: String?
     private(set) var statusMenu: NSMenu?
@@ -367,6 +369,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             self.handleTabCompletion(in: self.searchField.currentEditor() as? NSTextView)
             return true
         }
+        panel.onShiftTab = { [weak self] in
+            guard let self else { return false }
+            return self.handleShiftTabNavigation()
+        }
         panel.onSpace = { [weak self] in
             guard let self else { return false }
             let state = self.panelState
@@ -443,6 +449,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 let toggle = self.commands.clipboardMultiSelect || !flags.isDisjoint(with: [.control, .command])
                 self.commands.chooseClipboard(id, toggle: toggle, extend: extend)
                 self.focusSearch()
+            },
+            onSelectClipboardFilter: { [weak self] kind in
+                self?.selectClipboardFilter(kind)
             },
             previewClipboard: { [weak self] item in
                 self?.previewClipboardItem(item)
@@ -700,6 +709,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }
         model.indexStatus.objectWillChange.sink { [weak self] _ in
             self?.scheduleStatusMenuUpdate()
+            DispatchQueue.main.async { [weak self] in self?.syncClipboardIndexingCapabilities() }
+        }.store(in: &cancellables)
+        model.$textEmbeddingBackend.dropFirst().sink { [weak self] _ in
+            DispatchQueue.main.async { [weak self] in self?.syncClipboardIndexingCapabilities() }
+        }.store(in: &cancellables)
+        imageSearch.objectWillChange.sink { [weak self] _ in
+            DispatchQueue.main.async { [weak self] in self?.syncClipboardIndexingCapabilities() }
+        }.store(in: &cancellables)
+        powerMonitor.$isLowPowerMode.removeDuplicates().dropFirst().sink { [weak self] _ in
+            DispatchQueue.main.async { [weak self] in self?.syncClipboardIndexingCapabilities() }
         }.store(in: &cancellables)
         model.$selectedID.removeDuplicates().dropFirst().sink { [weak self] _ in
             DispatchQueue.main.async { [weak self] in
@@ -766,9 +785,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.commands.isClipboardCommand else { return }
                 self.commands.updateClipboard(self.clipboard.items)
+                self.scheduleEnrichedClipboardSearch()
                 self.updatePresentation()
             }
         }.store(in: &cancellables)
+        syncClipboardIndexingCapabilities()
         let sharesGeneralPasteboard = clipboard.pasteboard === selectionContextPasteboard
         if sharesGeneralPasteboard {
             clipboard.onPasteboardChanged = { [weak self] pasteboard in
@@ -1442,6 +1463,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         if commands.visibleExecution != nil { commands.cancelExecution() }
         commands.update(.search, raw: "", catalog: catalog)
         commands.matchExecutables([], in: model, resetSelection: true)
+        cancelEnrichedClipboardSearch()
         commands.resetClipboardInteractionState()
         commands.updateClipboard([])
         literalCommand = nil
@@ -1578,6 +1600,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         if previousCommand != next {
             if commands.isClipboardCommand { clipboard.loadHistory() }
             commands.updateClipboard(clipboard.items, resetSelection: true)
+            if commands.isClipboardCommand {
+                scheduleEnrichedClipboardSearch()
+            } else {
+                cancelEnrichedClipboardSearch()
+            }
         }
         model.applyImageOrSearchCommand(
             next,
@@ -1721,6 +1748,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             return false
         case #selector(NSResponder.insertTab(_:)):
             handleTabCompletion(in: textView)
+        case #selector(NSResponder.insertBacktab(_:)):
+            _ = handleShiftTabNavigation()
         case #selector(NSResponder.deleteBackward(_:)):
             if contextActions.isOpen { return true }
             guard searchText.isEmpty, panelState.mode == .search, model.popDirectoryScope() else { return false }
@@ -1808,6 +1837,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }
         if case .contextMenu = state.overlay { return }
         let raw = textView?.string ?? searchText
+        if state.mode == .clipboard {
+            guard !commands.isEditingClipboard else { return }
+            let trimmed = raw.lowercased()
+            if !browsingHistory && (trimmed == "cb" || trimmed == "clip") && !raw.contains(where: \.isWhitespace) {
+                applyFilterHintCompletion(trimmed + " ")
+                return
+            }
+            cycleClipboardFilter(delta: 1)
+            return
+        }
         if case .translation(let command) = state.mode {
             if !raw.isEmpty, command.text.isEmpty,
                !raw.contains(where: { $0.isWhitespace || $0 == "/" || $0 == "\\" }) {
@@ -4233,6 +4272,114 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         return true
     }
 
+    private func handleShiftTabNavigation() -> Bool {
+        guard searchPresented,
+              commands.isClipboardCommand,
+              !contextActions.isOpen,
+              !commands.isEditingClipboard else { return false }
+        cycleClipboardFilter(delta: -1)
+        return true
+    }
+
+    func selectClipboardFilter(_ kind: ClipboardFilterKind) {
+        guard commands.isClipboardCommand else { return }
+        commands.setClipboardFilterKind(kind, items: clipboard.items)
+        scheduleEnrichedClipboardSearch()
+        updatePresentation()
+        focusSearch()
+    }
+
+    func cycleClipboardFilter(delta: Int) {
+        guard commands.isClipboardCommand else { return }
+        commands.cycleClipboardFilterKind(delta: delta, items: clipboard.items)
+        scheduleEnrichedClipboardSearch()
+        updatePresentation()
+        focusSearch()
+    }
+
+    func syncClipboardIndexingCapabilities() {
+        let docsEnabled = model.gemmaCoverage?.documents_enabled
+        let allowFileBody = docsEnabled != false
+        let validOpenAI = model.textEmbeddingBackend.mode == .localOpenAI
+            && model.textEmbeddingBackend.isValidLocalOpenAI(allowLanHttp: engine.allowLanHttp)
+        let allowTextSemantic = (model.localModelState == .ready || validOpenAI)
+            && docsEnabled == true
+            && !model.indexStatus.embeddingPaused
+        let readyProjector = imageSearch.readyProjector
+        let allowImageSemantic = readyProjector != nil
+        let autoBackgroundOCR = docsEnabled == true || allowImageSemantic
+
+        clipboard.indexingCapabilities = ClipboardIndexingCapabilities(
+            allowFileBody: allowFileBody,
+            allowTextSemantic: allowTextSemantic,
+            allowImageSemantic: allowImageSemantic,
+            autoBackgroundOCR: autoBackgroundOCR,
+            gemmaHome: engine.installedGemmaHome?.path,
+            projectorPath: readyProjector?.path,
+            openAIURL: validOpenAI ? model.textEmbeddingBackend.trimmedBaseURL : nil,
+            openAIModel: validOpenAI ? model.textEmbeddingBackend.trimmedModel : nil,
+            allowLanHttp: validOpenAI && engine.allowLanHttp,
+            isLowPowerMode: powerMonitor.isLowPowerMode
+        )
+    }
+
+    private func cancelEnrichedClipboardSearch() {
+        clipboardEnrichedSearchGeneration &+= 1
+        clipboardEnrichedSearchTask?.cancel()
+        clipboardEnrichedSearchTask = nil
+    }
+
+    private func scheduleEnrichedClipboardSearch() {
+        cancelEnrichedClipboardSearch()
+        guard searchPresented,
+              commands.isClipboardCommand,
+              case .clipboard(let rawQuery) = commands.resolution else { return }
+        let effectiveText = commands.clipboardEffectiveQueryText
+        guard effectiveText.count >= 2, !clipboard.items.isEmpty else { return }
+        let caps = clipboard.indexingCapabilities
+        guard caps.allowFileBody || caps.allowTextSemantic || caps.allowImageSemantic else { return }
+
+        let generation = clipboardEnrichedSearchGeneration
+        let clearGeneration = clipboard.clearGeneration
+        let uiFilter = commands.clipboardFilterKind
+        let liveClips = clipboard.liveClipRefs()
+        let vectorsDBPath = clipboard.store.vectorsDatabaseURL.path
+        let allowFileBody = caps.allowFileBody
+        let allowTextSemantic = caps.allowTextSemantic
+        let allowImageSemantic = caps.allowImageSemantic
+        let limit = max(clipboard.items.count, 50)
+
+        clipboardEnrichedSearchTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(120))
+            guard let self,
+                  !Task.isCancelled,
+                  self.clipboardEnrichedSearchGeneration == generation,
+                  self.clipboard.clearGeneration == clearGeneration,
+                  self.searchPresented,
+                  self.commands.isClipboardCommand else { return }
+            let hits = await self.engine.searchClipboardEnriched(
+                query: rawQuery,
+                uiFilter: uiFilter,
+                vectorsDBPath: vectorsDBPath,
+                liveClips: liveClips,
+                allowFileBody: allowFileBody,
+                allowTextSemantic: allowTextSemantic,
+                allowImageSemantic: allowImageSemantic,
+                limit: limit
+            )
+            guard !Task.isCancelled,
+                  self.clipboardEnrichedSearchGeneration == generation,
+                  self.clipboard.clearGeneration == clearGeneration,
+                  self.searchPresented,
+                  self.commands.isClipboardCommand else { return }
+            self.clipboardEnrichedSearchTask = nil
+            if !hits.isEmpty {
+                self.commands.applyEnrichedClipboardHits(hits, items: self.clipboard.items)
+                self.updatePresentation()
+            }
+        }
+    }
+
     @objc func toggleClipboardSearch() {
         if searchPresented && commands.isClipboardCommand {
             dismissSearch()
@@ -4252,6 +4399,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         clipboard.loadHistory()
         setSearchFieldAndRoute("")
         commands.updateClipboard(clipboard.items, resetSelection: true)
+        scheduleEnrichedClipboardSearch()
         updatePresentation()
     }
 
@@ -5008,6 +5156,7 @@ final class SearchPanel: NSPanel {
     var isHeaderResetClick: ((NSPoint) -> Bool)?
     var onResetPosition: (() -> Void)?
     var onTab: (() -> Bool)?
+    var onShiftTab: (() -> Bool)?
     var onClipboardDeleteKey: ((NSEvent) -> Bool)?
     var onSpace: (() -> Bool)?
     var onCancel: (() -> Void)?
@@ -5049,6 +5198,7 @@ final class SearchPanel: NSPanel {
            (event.keyCode == kVK_Return || event.keyCode == kVK_ANSI_KeypadEnter),
            onPasteAndReturn?(event.isARepeat) == true { return true }
         if modifiers == [.shift] {
+            if event.keyCode == kVK_Tab, onShiftTab?() == true { return true }
             if event.keyCode == kVK_DownArrow, onShiftNavigate?(1) == true { return true }
             if event.keyCode == kVK_UpArrow, onShiftNavigate?(-1) == true { return true }
         }

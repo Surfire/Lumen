@@ -16,6 +16,7 @@ struct SearchWindow: View {
     @ObservedObject var clipboard: ClipboardManager
     let selectClipboard: (Int64) -> Void
     var onClipboardRowClick: ((Int64, Int, NSEvent.ModifierFlags) -> Void)? = nil
+    var onSelectClipboardFilter: ((ClipboardFilterKind) -> Void)? = nil
     let previewClipboard: (ClipboardItem) -> Void
     let deleteClipboard: () -> Void
     let activateCommand: () -> Void
@@ -184,6 +185,7 @@ struct SearchWindow: View {
                 ClipboardHistoryView(commands: commands, clipboard: clipboard, chinese: model.zh,
                                      density: model.panelDensity,
                                      select: selectClipboard, onRowClick: onClipboardRowClick,
+                                     onSelectFilter: onSelectClipboardFilter,
                                      copy: activateCommand, openSettings: showSettings,
                                      onOpenPreview: previewClipboard, onOpenSnippets: openSnippets,
                                      onExtractImageOCR: onExtractClipboardOCR,

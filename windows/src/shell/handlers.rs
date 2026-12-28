@@ -811,6 +811,55 @@ impl HostCore {
         if !self.is_active_image_search_query() {
             self.reset_image_search_pagination();
         }
+        // When Explorer Find-As-You-Type is active on an unindexed local folder, serve
+        // results directly from the bounded in-memory walk cache (zero cloud hydration).
+        if let Some(unindexed_folder) = self.fayt_unindexed_folder.as_deref()
+            && self.scope_stack.last().is_some_and(|scope| {
+                crate::explorer_fayt::paths_equal_dir(
+                    Path::new(&scope.path),
+                    Path::new(unindexed_folder),
+                )
+            })
+        {
+            self.search_diagnostic = None;
+            self.has_more_images = false;
+            self.recent_files_pending_in_show = false;
+            let mut rows = if let Some(cache) = self.fayt_unindexed_cache.as_ref()
+                && crate::explorer_fayt::paths_equal_dir(&cache.root, Path::new(unindexed_folder))
+            {
+                crate::explorer_fayt::score_fayt_entries(&cache.entries, &self.query, 40)
+            } else {
+                Vec::new()
+            };
+            for row in &mut rows {
+                if let Some(path) = row.path.as_deref() {
+                    let is_dir = row.symbol.as_deref() == Some("folder");
+                    row.icon_data_uri = if cached_icons_only {
+                        self.file_icons.cached_icon_url_for_path(
+                            path,
+                            is_dir,
+                            false,
+                            &self.preview_registry,
+                        )
+                    } else {
+                        self.file_icons.icon_url_for_path(
+                            path,
+                            is_dir,
+                            false,
+                            &self.preview_registry,
+                        )
+                    };
+                }
+            }
+            self.results = rows;
+            if self.results.is_empty() {
+                self.selected_index = 0;
+            } else if self.selected_index >= self.results.len() {
+                self.selected_index = self.results.len() - 1;
+            }
+            self.bump_results_gen();
+            return;
+        }
         let state = QueryState {
             query: self.query.clone(),
             scope_stack: self.scope_stack.clone(),
@@ -1885,6 +1934,10 @@ impl HostCore {
         self.dialog_dismissed_in_show = false;
         self.cold_selection_retried_in_show = false;
         self.quick_tour_open = false;
+        self.explorer_fayt_origin = None;
+        self.fayt_unindexed_folder = None;
+        self.fayt_unindexed_cache = None;
+        self.fayt_walk_cancel.store(true, Ordering::Release);
     }
 
     pub(super) fn activate_snippet_by_id(&mut self, id: &str) -> Vec<HostEffect> {

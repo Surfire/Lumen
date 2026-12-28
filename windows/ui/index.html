@@ -98,6 +98,12 @@
       </div>
     </div>
 
+    <!-- Explorer Find-As-You-Type Unindexed Folder Notice (32px) -->
+    <div id="fayt-unindexed-banner" class="fayt-unindexed-banner" role="status" hidden>
+      <span id="fayt-unindexed-text" class="fayt-unindexed-text"></span>
+      <button id="fayt-add-index-btn" class="panel-btn panel-btn--primary" type="button">将该目录加入索引</button>
+    </div>
+
     <!-- Selection / Clipboard Context Strip -->
     <div id="context-strip" class="context-strip" hidden>
       <div class="context-strip-lead">
@@ -312,6 +318,7 @@
       <aside id="clipboard-detail-pane" class="clipboard-detail-pane" aria-label="剪贴板详情" data-aria-zh="剪贴板详情" data-aria-en="Clipboard Details" hidden>
         <div class="clipboard-detail-header">
           <div class="clipboard-detail-meta">
+            <img id="clipboard-detail-source-icon" class="clipboard-detail-source-icon" alt="" hidden />
             <span id="clipboard-detail-source" class="clipboard-detail-source"></span>
             <span id="clipboard-detail-pinned" class="panel-mode-badge" hidden>已置顶</span>
             <span id="clipboard-detail-expiring" class="panel-meta-pill clipboard-expiring-badge" hidden>敏感 · 自动过期</span>

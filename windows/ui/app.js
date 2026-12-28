@@ -3,10 +3,23 @@
 
   const PREVIEW_ORIGIN = "https://lumen-local.invalid";
   const INITIAL_RENDER_LIMIT = 80;
-  const VIRTUAL_ROW_HEIGHT = 44;
-  const VIRTUAL_CLIPBOARD_IMG_HEIGHT = 48;
-  const VIRTUAL_PREVIEW_ROW_HEIGHT = 60;
-  const VIRTUAL_SECTION_HEADER_HEIGHT = 26;
+  const DEFAULT_PANEL_LAYOUT = {
+    density: "standard",
+    custom_width: null,
+    default_width: 680,
+    preview_width: 860,
+    clipboard_width: 760,
+    clipboard_body_height: 340,
+    clipboard_preview_pane_width: 360,
+    header_height: 56,
+    footer_height: 28,
+    row_height: 44,
+    preview_row_height: 60,
+    clipboard_row_height: 44,
+    clipboard_image_row_height: 48,
+    section_header_height: 26,
+    max_visible_rows: 8,
+  };
   const VIRTUAL_OVERSCAN = 6;
 
   const dom = {
@@ -32,6 +45,9 @@
     clipboardMigrationKeepBtn: document.getElementById("clipboard-migration-keep-btn"),
     clipboardMigrationClearBtn: document.getElementById("clipboard-migration-clear-btn"),
     clipboardMigrationDismissBtn: document.getElementById("clipboard-migration-dismiss-btn"),
+    faytUnindexedBanner: document.getElementById("fayt-unindexed-banner"),
+    faytUnindexedText: document.getElementById("fayt-unindexed-text"),
+    faytAddIndexBtn: document.getElementById("fayt-add-index-btn"),
     contextStrip: document.getElementById("context-strip"),
     contextBadge: document.getElementById("context-badge"),
     contextApp: document.getElementById("context-app"),
@@ -125,6 +141,7 @@
     browserTabCopyUrlBtn: document.getElementById("browser-tab-copy-url-btn"),
     browserTabCopyMdBtn: document.getElementById("browser-tab-copy-md-btn"),
     browserTabCloseBtn: document.getElementById("browser-tab-close-btn"),
+    clipboardDetailSourceIcon: document.getElementById("clipboard-detail-source-icon"),
     clipboardDetailSource: document.getElementById("clipboard-detail-source"),
     clipboardDetailPinned: document.getElementById("clipboard-detail-pinned"),
     clipboardDetailExpiring: document.getElementById("clipboard-detail-expiring"),
@@ -266,7 +283,92 @@
     searchDiagnostic: null,
     hasMoreImages: false,
     loadingMoreImages: false,
+    panelLayout: Object.assign({}, DEFAULT_PANEL_LAYOUT),
+    faytUnindexedFolder: null,
   };
+
+  function getVirtualRowHeight(row) {
+    const layout = state.panelLayout || DEFAULT_PANEL_LAYOUT;
+    if (row && row.kind === "clipboard_item") {
+      return Number(layout.clipboard_row_height) || DEFAULT_PANEL_LAYOUT.clipboard_row_height;
+    }
+    return Number(layout.row_height) || DEFAULT_PANEL_LAYOUT.row_height;
+  }
+
+  function getVirtualPreviewRowHeight() {
+    const layout = state.panelLayout || DEFAULT_PANEL_LAYOUT;
+    return Number(layout.preview_row_height) || DEFAULT_PANEL_LAYOUT.preview_row_height;
+  }
+
+  function getVirtualClipboardImgHeight() {
+    const layout = state.panelLayout || DEFAULT_PANEL_LAYOUT;
+    return (
+      Number(layout.clipboard_image_row_height) ||
+      DEFAULT_PANEL_LAYOUT.clipboard_image_row_height
+    );
+  }
+
+  function getVirtualSectionHeaderHeight() {
+    const layout = state.panelLayout || DEFAULT_PANEL_LAYOUT;
+    return Number(layout.section_header_height) || DEFAULT_PANEL_LAYOUT.section_header_height;
+  }
+
+  function applyPanelLayout(layout) {
+    const prev = state.panelLayout || DEFAULT_PANEL_LAYOUT;
+    const next = Object.assign({}, DEFAULT_PANEL_LAYOUT, layout || {});
+    const changed =
+      prev.density !== next.density ||
+      prev.row_height !== next.row_height ||
+      prev.preview_row_height !== next.preview_row_height ||
+      prev.clipboard_row_height !== next.clipboard_row_height ||
+      prev.clipboard_image_row_height !== next.clipboard_image_row_height ||
+      prev.header_height !== next.header_height ||
+      prev.footer_height !== next.footer_height ||
+      prev.clipboard_width !== next.clipboard_width ||
+      prev.clipboard_preview_pane_width !== next.clipboard_preview_pane_width ||
+      prev.section_header_height !== next.section_header_height;
+    state.panelLayout = next;
+    if (document.body) {
+      document.body.dataset.density = next.density || "standard";
+    }
+    if (dom.root && dom.root.style && typeof dom.root.style.setProperty === "function") {
+      const cbListMaxW = Math.max(
+        220,
+        (Number(next.clipboard_width) || 760) -
+          (Number(next.clipboard_preview_pane_width) || 360)
+      );
+      dom.root.style.setProperty("--lumen-header-h", `${next.header_height}px`);
+      dom.root.style.setProperty("--lumen-footer-h", `${next.footer_height}px`);
+      dom.root.style.setProperty("--lumen-row-h", `${next.row_height}px`);
+      dom.root.style.setProperty("--lumen-preview-row-h", `${next.preview_row_height}px`);
+      dom.root.style.setProperty("--lumen-cb-row-h", `${next.clipboard_row_height}px`);
+      dom.root.style.setProperty("--lumen-cb-img-row-h", `${next.clipboard_image_row_height}px`);
+      dom.root.style.setProperty("--lumen-cb-list-max-w", `${cbListMaxW}px`);
+      dom.root.style.setProperty("--lumen-section-h", `${next.section_header_height}px`);
+    }
+    if (changed) {
+      virtualOffsets = [0];
+      virtualWindowStart = -1;
+      virtualWindowEnd = -1;
+    }
+  }
+
+  function renderFaytUnindexedBanner() {
+    if (!dom.faytUnindexedBanner) return;
+    const folder = state.faytUnindexedFolder;
+    dom.faytUnindexedBanner.hidden = !folder;
+    if (!folder) return;
+    if (dom.faytUnindexedText) {
+      dom.faytUnindexedText.textContent = t(
+        "当前目录未建立索引，已启用临时扫描",
+        "Folder not indexed — using quick scan"
+      );
+      dom.faytUnindexedText.title = folder;
+    }
+    if (dom.faytAddIndexBtn) {
+      dom.faytAddIndexBtn.textContent = t("将该目录加入索引", "Add Folder to Index");
+    }
+  }
 
   let isComposing = false;
   let lastSentQuery = "";
@@ -3272,7 +3374,14 @@
     }
 
     const el = document.createElement("div");
+    const isClipRow = !isQuickSwitchSynth && row.kind === "clipboard_item";
+    const clipItemForRow = isClipRow ? getClipboardItemForRow(row) : null;
+    const cbSourceIconUri = clipItemForRow ? sanitizeIconUri(clipItemForRow.source_app_icon) : null;
+    const cbSourceLabel =
+      clipItemForRow && clipItemForRow.source_app ? String(clipItemForRow.source_app) : "";
+
     el.className = "result-row" +
+      (isClipRow ? " is-clipboard-row" : "") +
       (row.has_preview && row.snippet ? " is-preview-row" : "") +
       (isClipImg ? " is-clipboard-image" : "") +
       (isClipFiles ? " is-clipboard-files" : "") +
@@ -3310,22 +3419,53 @@
     }
 
     const iconWrap = document.createElement("div");
-    iconWrap.className = "row-icon" +
-      (row.kind === "settings" ? " row-icon--settings" : "") +
-      (row.kind === "command_hint" ? " row-icon--cmd" : "") +
-      (isClipImg ? " row-icon--thumb" : "");
-    if (iconUri) {
-      iconWrap.classList.add("has-img");
-      const img = document.createElement("img");
-      img.className = "row-icon-img" + (isClipImg ? " row-icon-img--thumb" : "");
-      img.draggable = false;
-      img.src = iconUri;
-      img.alt = "";
-      iconWrap.appendChild(img);
+    if (isClipRow) {
+      iconWrap.className = "row-icon row-icon--cb-source";
+      if (cbSourceLabel) {
+        iconWrap.title = cbSourceLabel;
+      }
+      if (cbSourceIconUri) {
+        iconWrap.classList.add("has-img");
+        const srcImg = document.createElement("img");
+        srcImg.className = "row-icon-img row-icon-img--cb-source";
+        srcImg.draggable = false;
+        srcImg.src = cbSourceIconUri;
+        srcImg.alt = "";
+        iconWrap.appendChild(srcImg);
+      } else {
+        iconWrap.appendChild(createGlyphForRow(row));
+      }
+      el.appendChild(iconWrap);
+
+      if (isClipImg && iconUri) {
+        const thumbWrap = document.createElement("div");
+        thumbWrap.className = "cb-row-inline-thumb";
+        const thumbImg = document.createElement("img");
+        thumbImg.className = "cb-row-inline-thumb-img";
+        thumbImg.draggable = false;
+        thumbImg.src = iconUri;
+        thumbImg.alt = "";
+        thumbWrap.appendChild(thumbImg);
+        el.appendChild(thumbWrap);
+      }
     } else {
-      iconWrap.appendChild(createGlyphForRow(row));
+      iconWrap.className = "row-icon" +
+        (row.kind === "settings" ? " row-icon--settings" : "") +
+        (row.kind === "command_hint" ? " row-icon--cmd" : "") +
+        (isClipImg ? " row-icon--thumb" : "");
+      if (iconUri) {
+        iconWrap.classList.add("has-img");
+        const img = document.createElement("img");
+        img.className = "row-icon-img" + (isClipImg ? " row-icon-img--thumb" : "");
+        img.draggable = false;
+        img.src = iconUri;
+        img.alt = "";
+        iconWrap.appendChild(img);
+      } else {
+        iconWrap.appendChild(createGlyphForRow(row));
+      }
+      el.appendChild(iconWrap);
     }
-    el.appendChild(iconWrap);
 
     const content = document.createElement("div");
     content.className = "row-content";
@@ -3605,17 +3745,18 @@
     if (!state.hasMoreImages || state.loadingMoreImages || state.results.length === 0) {
       return;
     }
+    const baseRowH = getVirtualRowHeight(null);
     const virtualTotalHeight =
       virtualOffsets.length === state.results.length + 1
         ? virtualOffsets[state.results.length] || 0
-        : state.results.length * VIRTUAL_ROW_HEIGHT;
+        : state.results.length * baseRowH;
     const scrollHeight =
       dom.resultsPane.scrollHeight > 0 ? dom.resultsPane.scrollHeight : virtualTotalHeight;
     const clientHeight = dom.resultsPane.clientHeight || 0;
     const scrollTop = Math.max(0, dom.resultsPane.scrollTop || 0);
     if (
       scrollHeight > 0 &&
-      scrollTop + clientHeight >= scrollHeight - VIRTUAL_ROW_HEIGHT * 4
+      scrollTop + clientHeight >= scrollHeight - baseRowH * 4
     ) {
       requestLoadMoreImages();
     }
@@ -3631,12 +3772,12 @@
   }
 
   function rowPixelHeight(row) {
-    if (!row) return VIRTUAL_ROW_HEIGHT;
-    const sectionExtra = getCommandSectionHeader(row) ? VIRTUAL_SECTION_HEADER_HEIGHT : 0;
-    if (row.has_preview && row.snippet) return VIRTUAL_PREVIEW_ROW_HEIGHT + sectionExtra;
+    if (!row) return getVirtualRowHeight(null);
+    const sectionExtra = getCommandSectionHeader(row) ? getVirtualSectionHeaderHeight() : 0;
+    if (row.has_preview && row.snippet) return getVirtualPreviewRowHeight() + sectionExtra;
     const iconUri = sanitizeIconUri(row.icon_data_uri);
-    if (isClipboardImageRow(row, iconUri)) return VIRTUAL_CLIPBOARD_IMG_HEIGHT + sectionExtra;
-    return VIRTUAL_ROW_HEIGHT + sectionExtra;
+    if (isClipboardImageRow(row, iconUri)) return getVirtualClipboardImgHeight() + sectionExtra;
+    return getVirtualRowHeight(row) + sectionExtra;
   }
 
   function rebuildVirtualMetrics(rows) {
@@ -3730,7 +3871,7 @@
         rebuildVirtualMetrics(state.results);
       }
       const rowTop = virtualOffsets[idx] || 0;
-      const rowBottom = virtualOffsets[idx + 1] || rowTop + VIRTUAL_ROW_HEIGHT;
+      const rowBottom = virtualOffsets[idx + 1] || rowTop + getVirtualRowHeight(state.results[idx]);
       const viewTop = dom.resultsPane.scrollTop || 0;
       const viewHeight = dom.resultsPane.clientHeight || 360;
       if (rowTop < viewTop) {
@@ -5149,6 +5290,10 @@
       dom.clipboardDetailFiles.textContent = "";
 
       if (selection.length > 1) {
+        if (dom.clipboardDetailSourceIcon) {
+          dom.clipboardDetailSourceIcon.hidden = true;
+          dom.clipboardDetailSourceIcon.removeAttribute("src");
+        }
         dom.clipboardDetailSource.textContent = t(
           `已选 ${selection.length} 项`,
           `${selection.length} selected`
@@ -5187,6 +5332,16 @@
         : kindLower.includes("file")
         ? t("剪贴板文件", "Clipboard Files")
         : t("剪贴板文本", "Clipboard Text");
+      if (dom.clipboardDetailSourceIcon) {
+        const detailIconUri = sanitizeIconUri(item.source_app_icon);
+        if (detailIconUri) {
+          dom.clipboardDetailSourceIcon.src = detailIconUri;
+          dom.clipboardDetailSourceIcon.hidden = false;
+        } else {
+          dom.clipboardDetailSourceIcon.hidden = true;
+          dom.clipboardDetailSourceIcon.removeAttribute("src");
+        }
+      }
       dom.clipboardDetailSource.textContent = item.source_app || fallbackSource;
       dom.clipboardDetailPinned.hidden = !item.pinned;
       dom.clipboardDetailPinned.textContent = t("已置顶", "Pinned");
@@ -5897,6 +6052,14 @@
         !dom.searchInput.value.trim() &&
         state.scopeStack.length === 0;
     }
+    if (msg.panel_layout && typeof msg.panel_layout === "object") {
+      applyPanelLayout(msg.panel_layout);
+    }
+    if (typeof msg.fayt_unindexed_folder === "string" && msg.fayt_unindexed_folder.trim()) {
+      state.faytUnindexedFolder = msg.fayt_unindexed_folder;
+    } else if (msg.fayt_unindexed_folder === null || msg.fayt_unindexed_folder === undefined) {
+      state.faytUnindexedFolder = null;
+    }
     if (state.overlay.type !== "context_menu") {
       state.contextMenuOpen = false;
     }
@@ -6091,6 +6254,10 @@
     }
     state.hasMoreImages = Boolean(msg.has_more_images);
     state.loadingMoreImages = false;
+    state.faytUnindexedFolder =
+      typeof msg.fayt_unindexed_folder === "string" && msg.fayt_unindexed_folder.trim()
+        ? msg.fayt_unindexed_folder
+        : null;
     preserveNextResultsScroll = preserveScroll;
 
     if (forceSync) {
@@ -6202,6 +6369,7 @@
     applyLocale();
     renderQuickSwitchBanner();
     renderClipboardMigrationBanner();
+    renderFaytUnindexedBanner();
     renderScopeChips();
     renderHeaderControls();
     renderContextStrip();
@@ -6303,6 +6471,7 @@
         }
 
         applyAcceptedQueryPayload(msg, forceSync);
+        renderFaytUnindexedBanner();
         renderResultsHotPath();
         break;
       }
@@ -7283,6 +7452,14 @@
     });
   }
 
+  if (dom.faytAddIndexBtn) {
+    dom.faytAddIndexBtn.addEventListener("click", () => {
+      if (state.faytUnindexedFolder) {
+        postToHost({ type: "add_folder_to_index", path: state.faytUnindexedFolder });
+      }
+    });
+  }
+
   if (dom.clipboardCopyBtn) {
     dom.clipboardCopyBtn.addEventListener("click", () => {
       const item = findSelectedClipboardItem();
@@ -7626,6 +7803,8 @@
             action_id: backId,
             path: currentContextTargetPath(),
           });
+        } else if (key === "ArrowLeft") {
+          postToHost({ type: "toggle_context_menu" });
         }
         return;
       }
@@ -7826,6 +8005,32 @@
         renderOnboardingCard();
       }
       return;
+    }
+
+    // Right-Arrow (`→`) opens Context Action Menu when caret is at end of search input
+    // (or search input is not focused), not composing IME, and a result row is selected (#174).
+    if (
+      key === "ArrowRight" &&
+      noModifiers &&
+      !isImeActive(e) &&
+      !isAiStreamOpen() &&
+      !isScriptOutputOpen() &&
+      !isScriptArgPromptOpen() &&
+      !isOnboardingVisible() &&
+      !isClipboardEditing() &&
+      !isLocalQuickSwitchMode() &&
+      state.results.length > 0
+    ) {
+      const inputEl = dom.searchInput;
+      const valLen = inputEl ? String(inputEl.value || "").length : 0;
+      const selStart = inputEl && typeof inputEl.selectionStart === "number" ? inputEl.selectionStart : valLen;
+      const selEnd = inputEl && typeof inputEl.selectionEnd === "number" ? inputEl.selectionEnd : valLen;
+      const caretAtEnd = !inputEl || document.activeElement !== inputEl || (selStart === valLen && selEnd === valLen);
+      if (caretAtEnd) {
+        e.preventDefault();
+        postToHost({ type: "toggle_context_menu" });
+        return;
+      }
     }
 
     // Local Quick Switch fallback navigation when query empty and host returned banner folders

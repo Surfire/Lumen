@@ -174,28 +174,53 @@
               <div class="card-header">
                 <h2 class="card-title" data-i18n-zh="外观与行为" data-i18n-en="Appearance &amp; Behavior">外观与行为</h2>
               </div>
-              <div id="settings-sec-appearance" class="split-grid">
-                <div class="well">
-                  <div class="well-kicker" data-i18n-zh="外观主题" data-i18n-en="APPEARANCE">外观主题</div>
-                  <div id="theme-segmented" class="segmented" role="group" aria-label="外观主题" data-aria-zh="外观主题" data-aria-en="Appearance theme">
-                    <button type="button" class="seg-btn" data-theme="system" data-i18n-zh="跟随系统" data-i18n-en="System">跟随系统</button>
-                    <button type="button" class="seg-btn" data-theme="light" data-i18n-zh="浅色" data-i18n-en="Light">浅色</button>
-                    <button type="button" class="seg-btn" data-theme="dark" data-i18n-zh="深色" data-i18n-en="Dark">深色</button>
+              <div id="settings-sec-appearance" class="settings-anchor-wrap">
+                <div class="split-grid">
+                  <div class="well">
+                    <div class="well-kicker" data-i18n-zh="外观主题" data-i18n-en="APPEARANCE">外观主题</div>
+                    <div id="theme-segmented" class="segmented" role="group" aria-label="外观主题" data-aria-zh="外观主题" data-aria-en="Appearance theme">
+                      <button type="button" class="seg-btn" data-theme="system" data-i18n-zh="跟随系统" data-i18n-en="System">跟随系统</button>
+                      <button type="button" class="seg-btn" data-theme="light" data-i18n-zh="浅色" data-i18n-en="Light">浅色</button>
+                      <button type="button" class="seg-btn" data-theme="dark" data-i18n-zh="深色" data-i18n-en="Dark">深色</button>
+                    </div>
+                  </div>
+                  <div class="well">
+                    <div class="well-kicker" data-i18n="settings.language.title">界面语言</div>
+                    <select id="locale-select" class="field-select" aria-label="界面语言" data-i18n-aria="settings.language.title">
+                      <option value="" data-i18n="settings.language.system">跟随系统</option>
+                      <option value="en">English</option>
+                      <option value="zh-Hans">简体中文</option>
+                      <option value="zh-Hant">繁體中文</option>
+                      <option value="ja">日本語</option>
+                      <option value="ko">한국어</option>
+                      <option value="fr">Français</option>
+                      <option value="de">Deutsch</option>
+                      <option value="es">Español</option>
+                    </select>
                   </div>
                 </div>
                 <div class="well">
-                  <div class="well-kicker" data-i18n="settings.language.title">界面语言</div>
-                  <select id="locale-select" class="field-select" aria-label="界面语言" data-i18n-aria="settings.language.title">
-                    <option value="" data-i18n="settings.language.system">跟随系统</option>
-                    <option value="en">English</option>
-                    <option value="zh-Hans">简体中文</option>
-                    <option value="zh-Hant">繁體中文</option>
-                    <option value="ja">日本語</option>
-                    <option value="ko">한국어</option>
-                    <option value="fr">Français</option>
-                    <option value="de">Deutsch</option>
-                    <option value="es">Español</option>
-                  </select>
+                  <div class="row-between">
+                    <div>
+                      <div class="row-label" data-i18n-zh="窗口尺寸" data-i18n-en="Window Size">窗口尺寸</div>
+                      <div class="row-sub" data-i18n-zh="切换启动器与剪贴板面板的显示密度，高分屏下自动限制在安全可见区内。" data-i18n-en="Switch launcher and clipboard density; automatically clamped to monitor work area on HiDPI displays.">切换启动器与剪贴板面板的显示密度，高分屏下自动限制在安全可见区内。</div>
+                    </div>
+                    <div id="panel-density-segmented" class="segmented" role="group" aria-label="窗口尺寸" data-aria-zh="窗口尺寸" data-aria-en="Window Size">
+                      <button type="button" class="seg-btn" data-density="compact" data-i18n-zh="紧凑" data-i18n-en="Compact">紧凑</button>
+                      <button type="button" class="seg-btn" data-density="standard" data-i18n-zh="标准" data-i18n-en="Standard">标准</button>
+                    </div>
+                  </div>
+                  <div class="hairline"></div>
+                  <details id="panel-width-details" class="disclosure">
+                    <summary data-i18n-zh="自定义面板宽度" data-i18n-en="Custom Panel Width">自定义面板宽度</summary>
+                    <div class="disclosure-body">
+                      <div class="row-between">
+                        <input id="panel-width-range" type="range" min="520" max="820" step="10" value="680" aria-label="自定义面板宽度" data-aria-zh="自定义面板宽度" data-aria-en="Custom Panel Width" />
+                        <span id="panel-width-value" class="note">自动 (680 px)</span>
+                        <button id="panel-width-reset-btn" class="btn btn-secondary" type="button" data-i18n-zh="恢复自动" data-i18n-en="Auto">恢复自动</button>
+                      </div>
+                    </div>
+                  </details>
                 </div>
               </div>
               <div id="settings-sec-file-action" class="well">
@@ -221,6 +246,20 @@
                   </div>
                   <label class="switch">
                     <input id="explorer-quicklook-toggle" type="checkbox" checked />
+                    <span class="switch-slider"></span>
+                  </label>
+                </div>
+                <div class="hairline"></div>
+                <div class="row-between">
+                  <div>
+                    <div class="title-with-help">
+                      <label for="explorer-fayt-toggle" class="row-label" data-i18n-zh="资源管理器直接打字搜索当前目录" data-i18n-en="Explorer Find-As-You-Type Folder Search">资源管理器直接打字搜索当前目录</label>
+                      <button type="button" class="help-btn" data-help-id="help.explorer_fayt" aria-label="说明">?</button>
+                    </div>
+                    <div class="row-sub" data-i18n-zh="在文件资源管理器文件列表中直接输入字母或数字即可呼出 Lumen 搜当前目录（将替代系统原生首字母前缀跳转；绝不干扰重命名或搜索框）。" data-i18n-en="Type letters or digits in File Explorer file lists to search the active folder in Lumen (overrides Windows native prefix-jump; never interferes with rename or search inputs).">在文件资源管理器文件列表中直接输入字母或数字即可呼出 Lumen 搜当前目录（将替代系统原生首字母前缀跳转；绝不干扰重命名或搜索框）。</div>
+                  </div>
+                  <label class="switch">
+                    <input id="explorer-fayt-toggle" type="checkbox" />
                     <span class="switch-slider"></span>
                   </label>
                 </div>
@@ -293,7 +332,7 @@
                     <div class="row-sub" data-i18n-key="settings.clipboard_feedback_hud_desc" data-i18n-zh="在屏幕右下角短暂显示无焦点状态胶囊（仅显示“已复制 / 已粘贴”，绝不展示剪贴板原文）。" data-i18n-en="Briefly show a non-activating status capsule in the bottom-right corner (shows only Copied / Pasted, never clipboard contents).">在屏幕右下角短暂显示无焦点状态胶囊（仅显示“已复制 / 已粘贴”，绝不展示剪贴板原文）。</div>
                   </div>
                   <label class="switch">
-                    <input id="clipboard-feedback-hud-toggle" type="checkbox" checked />
+                    <input id="clipboard-feedback-hud-toggle" type="checkbox" />
                     <span class="switch-slider"></span>
                   </label>
                 </div>
@@ -982,6 +1021,32 @@
                     <option value="arabic">العربية</option>
                   </select>
                 </div>
+                <div class="hairline"></div>
+                <div class="row-between">
+                  <div>
+                    <div class="row-label" data-i18n-zh="翻译风格" data-i18n-en="Translation Style">翻译风格</div>
+                    <div class="row-sub" data-i18n-zh="所有翻译均自动过滤推理思考标签并严守原文边界，可按场景切换译文风格。" data-i18n-en="All translations strip reasoning tags and keep strict source boundaries; choose a style preset.">所有翻译均自动过滤推理思考标签并严守原文边界，可按场景切换译文风格。</div>
+                  </div>
+                  <div id="translation-style-segmented" class="segmented" role="group" aria-label="翻译风格" data-aria-zh="翻译风格" data-aria-en="Translation Style">
+                    <button type="button" class="seg-btn" data-style="standard" data-i18n-zh="标准" data-i18n-en="Standard">标准</button>
+                    <button type="button" class="seg-btn" data-style="technical" data-i18n-zh="技术文档" data-i18n-en="Technical">技术文档</button>
+                    <button type="button" class="seg-btn" data-style="polished" data-i18n-zh="润色" data-i18n-en="Polished">润色</button>
+                  </div>
+                </div>
+                <div class="hairline"></div>
+                <details id="translation-custom-prompt-details" class="disclosure">
+                  <summary data-i18n-zh="自定义翻译提示词（高级）" data-i18n-en="Custom Translation Prompt (Advanced)">自定义翻译提示词（高级）</summary>
+                  <div class="disclosure-body form-stack">
+                    <textarea id="translation-custom-prompt-input" class="field-input" rows="3" maxlength="600" placeholder="可选附加偏好（最多 600 字，如术语表或语气要求；仍仅输出译文）" data-placeholder-zh="可选附加偏好（最多 600 字，如术语表或语气要求；仍仅输出译文）" data-placeholder-en="Optional extra preference (max 600 chars, e.g. glossary or tone; still outputs translation only)"></textarea>
+                    <div class="row-between">
+                      <span id="translation-custom-prompt-count" class="note">0 / 600</span>
+                      <div class="btn-row">
+                        <button id="translation-custom-prompt-reset-btn" class="btn btn-secondary" type="button" data-i18n-zh="恢复默认" data-i18n-en="Reset">恢复默认</button>
+                        <button id="translation-custom-prompt-save-btn" class="btn btn-primary" type="button" data-i18n-zh="保存提示词" data-i18n-en="Save Prompt">保存提示词</button>
+                      </div>
+                    </div>
+                  </div>
+                </details>
               </div>
             </article>
 

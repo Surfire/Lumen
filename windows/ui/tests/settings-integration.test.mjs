@@ -2072,10 +2072,10 @@ test("settings.js renders clipboard_ignored_apps, adds normalized process names,
   assert.equal(settings.dom.clipboardIgnoredAppsList.children.length, 1);
 });
 
-test("settings.js renders clipboard_feedback_sound and clipboard_feedback_hud (default ON) and posts independent set_clipboard_feedback updates", () => {
+test("settings.js renders clipboard_feedback_sound (default ON) and clipboard_feedback_hud (default OFF) and posts independent set_clipboard_feedback updates", () => {
   const { settings, document, postedMessages, sendHost } = bootRealSettingsApp();
 
-  // Omitted fields on legacy snapshot default both independent toggles to true (ON).
+  // Omitted fields default sound to true (ON) and HUD to false (OFF) in v0.17.0.
   sendHost({
     type: "settings_snapshot",
     ...makeBaseSnapshot({
@@ -2091,7 +2091,7 @@ test("settings.js renders clipboard_feedback_sound and clipboard_feedback_hud (d
 
   assert.ok(soundToggle && hudToggle);
   assert.equal(soundToggle.checked, true);
-  assert.equal(hudToggle.checked, true);
+  assert.equal(hudToggle.checked, false);
   assert.equal(
     soundLabel.getAttribute("data-i18n-key"),
     "settings.clipboard_feedback_sound_label"
@@ -2103,20 +2103,20 @@ test("settings.js renders clipboard_feedback_sound and clipboard_feedback_hud (d
   assert.equal(soundLabel.textContent, "复制与粘贴提示音");
   assert.equal(hudLabel.textContent, "右下角轻提示");
 
-  // Disable sound while keeping HUD enabled.
+  // Disable sound while HUD stays OFF.
   postedMessages.length = 0;
   soundToggle.checked = false;
   soundToggle.dispatchEvent({ type: "change" });
   assert.deepEqual(postedMessages, [
-    { type: "set_clipboard_feedback", sound: false, hud: true },
+    { type: "set_clipboard_feedback", sound: false, hud: false },
   ]);
 
-  // Disable HUD too -> posts { sound: false, hud: false }.
+  // Opt HUD back ON -> posts { sound: false, hud: true }.
   postedMessages.length = 0;
-  hudToggle.checked = false;
+  hudToggle.checked = true;
   hudToggle.dispatchEvent({ type: "change" });
   assert.deepEqual(postedMessages, [
-    { type: "set_clipboard_feedback", sound: false, hud: false },
+    { type: "set_clipboard_feedback", sound: false, hud: true },
   ]);
 
   // Host snapshot update re-renders English labels and syncs independent toggle states.
@@ -2126,11 +2126,11 @@ test("settings.js renders clipboard_feedback_sound and clipboard_feedback_hud (d
       locale: "en-US",
       clipboard_enabled: true,
       clipboard_feedback_sound: true,
-      clipboard_feedback_hud: false,
+      clipboard_feedback_hud: true,
     }),
   });
   assert.equal(soundToggle.checked, true);
-  assert.equal(hudToggle.checked, false);
+  assert.equal(hudToggle.checked, true);
   assert.equal(soundLabel.textContent, "Copy & Paste Sound");
   assert.equal(hudLabel.textContent, "Bottom-Right Notification");
 });
@@ -2468,4 +2468,100 @@ test("v0.16-rc2 settings controls: collapsed tiling hotkeys, browser tab blend d
   postedMessages.length = 0;
   settings.dom.openQuickTourBtn.click();
   assert.deepEqual(postedMessages.at(-1), { type: "open_quick_tour" });
+});
+
+test("v0.17.0 settings controls: panel density & custom width, Explorer FAYT default OFF, and translation style & custom prompt", () => {
+  const { settings, document, postedMessages, sendHost } = bootRealSettingsApp();
+
+  sendHost({
+    type: "settings_snapshot",
+    ...makeBaseSnapshot({
+      locale: "zh-Hans",
+      explorer_fayt_enabled: false,
+      panel_layout: {
+        density: "standard",
+        custom_width: null,
+        default_width: 680,
+      },
+      translation_style: "standard",
+      translation_custom_prompt: "",
+    }),
+  });
+
+  // 1. Panel Density & Custom Width (#175)
+  const compactBtn = settings.dom.panelDensitySegmented.querySelector('[data-density="compact"]');
+  const standardBtn = settings.dom.panelDensitySegmented.querySelector('[data-density="standard"]');
+  assert.ok(compactBtn && standardBtn);
+  assert.equal(standardBtn.classList.contains("is-active"), true);
+  assert.equal(compactBtn.classList.contains("is-active"), false);
+
+  postedMessages.length = 0;
+  compactBtn.click();
+  assert.deepEqual(postedMessages.at(-1), {
+    type: "set_panel_layout",
+    density: "compact",
+    custom_width: null,
+  });
+
+  postedMessages.length = 0;
+  settings.dom.panelWidthRange.value = "620";
+  settings.dom.panelWidthRange.dispatchEvent({ type: "input" });
+  assert.equal(settings.dom.panelWidthValue.textContent, "620 px");
+  settings.dom.panelWidthRange.dispatchEvent({ type: "change" });
+  assert.deepEqual(postedMessages.at(-1), {
+    type: "set_panel_layout",
+    density: "compact",
+    custom_width: 620,
+  });
+
+  postedMessages.length = 0;
+  settings.dom.panelWidthResetBtn.click();
+  assert.deepEqual(postedMessages.at(-1), {
+    type: "set_panel_layout",
+    density: "compact",
+    custom_width: null,
+  });
+
+  // 2. Explorer Find-As-You-Type toggle defaults OFF and has help.explorer_fayt button (#174)
+  assert.equal(settings.dom.explorerFaytToggle.checked, false);
+  const faytHelpBtn = document.querySelector('[data-help-id="help.explorer_fayt"]');
+  assert.ok(faytHelpBtn, "settings.html must mount help.explorer_fayt button");
+  postedMessages.length = 0;
+  settings.dom.explorerFaytToggle.checked = true;
+  settings.dom.explorerFaytToggle.dispatchEvent({ type: "change" });
+  assert.deepEqual(postedMessages.at(-1), {
+    type: "set_explorer_fayt_enabled",
+    enabled: true,
+  });
+
+  // 3. Translation Style & Custom Prompt (#178)
+  const techBtn = settings.dom.translationStyleSegmented.querySelector('[data-style="technical"]');
+  assert.ok(techBtn);
+  postedMessages.length = 0;
+  techBtn.click();
+  assert.deepEqual(postedMessages.at(-1), {
+    type: "set_translation_prompt_config",
+    style: "technical",
+    custom_prompt: "",
+  });
+
+  settings.dom.translationCustomPromptInput.value = "Keep API names in English.";
+  settings.dom.translationCustomPromptInput.dispatchEvent({ type: "input" });
+  assert.equal(settings.dom.translationCustomPromptCount.textContent, "26 / 600");
+  postedMessages.length = 0;
+  settings.dom.translationCustomPromptSaveBtn.click();
+  assert.deepEqual(postedMessages.at(-1), {
+    type: "set_translation_prompt_config",
+    style: "technical",
+    custom_prompt: "Keep API names in English.",
+  });
+
+  postedMessages.length = 0;
+  settings.dom.translationCustomPromptResetBtn.click();
+  assert.equal(settings.dom.translationCustomPromptInput.value, "");
+  assert.deepEqual(postedMessages.at(-1), {
+    type: "set_translation_prompt_config",
+    style: "technical",
+    custom_prompt: "",
+  });
 });

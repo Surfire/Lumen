@@ -508,6 +508,29 @@ test("v0.17.0-rc.3 Scheme A reused size/time sort filter hints, quiet so, and co
   const cbSizeD = app.computeFilterSuggestions("cb s:d");
   assert.deepEqual(Array.from(cbSizeD), []);
 
+  // 4b. Natural aliases: colon prefixes (`s:b`/`s:sm`/`time:n`/`m:o`) + bare `big`/`small`/`new`/`old`,
+  // hiding cleanly once complete (`s:big`/`time:new`) and staying quiet on `b`/`n`/`o`.
+  assert.equal(app.computeFilterSuggestions("report s:b")[0]?.insert, "report s:big ");
+  assert.equal(app.computeFilterSuggestions("report s:sm")[0]?.insert, "report s:small ");
+  assert.equal(app.computeFilterSuggestions("report time:n")[0]?.insert, "report time:new ");
+  assert.equal(app.computeFilterSuggestions("report m:o")[0]?.insert, "report m:old ");
+  assert.equal(app.computeFilterSuggestions("ext:pdf big")[0]?.insert, "ext:pdf size:big ");
+  assert.equal(app.computeFilterSuggestions("ext:pdf small")[0]?.insert, "ext:pdf size:small ");
+  assert.equal(app.computeFilterSuggestions("report new")[0]?.insert, "report time:new ");
+  assert.equal(app.computeFilterSuggestions("report old")[0]?.insert, "report time:old ");
+  assert.deepEqual(Array.from(app.computeFilterSuggestions("s:big")), []);
+  assert.deepEqual(Array.from(app.computeFilterSuggestions("s:small")), []);
+  assert.deepEqual(Array.from(app.computeFilterSuggestions("time:new")), []);
+  assert.deepEqual(Array.from(app.computeFilterSuggestions("m:old")), []);
+  assert.deepEqual(Array.from(app.computeFilterSuggestions("b")), []);
+  assert.deepEqual(Array.from(app.computeFilterSuggestions("n")), []);
+  assert.deepEqual(Array.from(app.computeFilterSuggestions("o")), []);
+  assert.equal(app.computeFilterSuggestions("cb invoice time:n")[0]?.insert, "cb invoice time:new ");
+  assert.equal(app.computeFilterSuggestions("cb m:o")[0]?.insert, "cb m:old ");
+  assert.equal(app.computeFilterSuggestions("cb new")[0]?.insert, "cb time:new ");
+  assert.equal(app.computeFilterSuggestions("cb old")[0]?.insert, "cb time:old ");
+  assert.deepEqual(Array.from(app.computeFilterSuggestions("cb time:new")), []);
+
   // 5. Silent backwards-compatible `sort:` completion works ONLY after explicit colon.
   const fileColonFull = app.computeFilterSuggestions("report sort：");
   assert.deepEqual(

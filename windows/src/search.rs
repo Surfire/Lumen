@@ -4151,6 +4151,14 @@ pub fn has_query_filter_hints(raw: &str) -> bool {
             | "e"
             | "ex"
             | "ext"
+            | "big"
+            | "largest"
+            | "small"
+            | "smallest"
+            | "new"
+            | "newest"
+            | "old"
+            | "oldest"
     ) {
         return true;
     }
@@ -4160,10 +4168,30 @@ pub fn has_query_filter_hints(raw: &str) -> bool {
         .or_else(|| normalized.strip_prefix("sz:"))
         .or_else(|| normalized.strip_prefix("s:"))
     {
+        if matches!(
+            val,
+            "desc" | "asc" | "big" | "small" | "large" | "largest" | "smallest" | "max" | "min"
+        ) {
+            return false;
+        }
         return val.is_empty()
-            || [">10mb", ">100mb", "<1mb", "1mb..50mb", "desc", "asc"]
-                .iter()
-                .any(|p| p.starts_with(val) && *p != val);
+            || [
+                ">10mb",
+                ">100mb",
+                "<1mb",
+                "1mb..50mb",
+                "desc",
+                "asc",
+                "big",
+                "small",
+                "large",
+                "largest",
+                "smallest",
+                "max",
+                "min",
+            ]
+            .iter()
+            .any(|p| p.starts_with(val) && *p != val);
     }
     if let Some(val) = normalized
         .strip_prefix("modified:")
@@ -4173,10 +4201,43 @@ pub fn has_query_filter_hints(raw: &str) -> bool {
         .or_else(|| normalized.strip_prefix("mod:"))
         .or_else(|| normalized.strip_prefix("m:"))
     {
+        if matches!(
+            val,
+            "today"
+                | "yesterday"
+                | "week"
+                | "month"
+                | "7d"
+                | "30d"
+                | "desc"
+                | "asc"
+                | "new"
+                | "old"
+                | "newest"
+                | "oldest"
+                | "latest"
+                | "recent"
+        ) {
+            return false;
+        }
         return val.is_empty()
-            || ["today", "yesterday", "week", "7d", "30d", "desc", "asc"]
-                .iter()
-                .any(|p| p.starts_with(val) && *p != val);
+            || [
+                "today",
+                "yesterday",
+                "week",
+                "7d",
+                "30d",
+                "desc",
+                "asc",
+                "new",
+                "old",
+                "newest",
+                "oldest",
+                "latest",
+                "recent",
+            ]
+            .iter()
+            .any(|p| p.starts_with(val) && *p != val);
     }
     if let Some(val) = normalized.strip_prefix("kind:") {
         return val.is_empty()

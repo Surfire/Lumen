@@ -1107,6 +1107,24 @@ pub fn suggest_clipboard_filter_hints(
                 true,
             )];
         }
+        "new" | "newest" => {
+            let label = if is_zh { "最新" } else { "Newest" };
+            return vec![mk(
+                "time:new".into(),
+                label,
+                format!("{prefix_base}time:new "),
+                true,
+            )];
+        }
+        "old" | "oldest" => {
+            let label = if is_zh { "最早" } else { "Oldest" };
+            return vec![mk(
+                "time:old".into(),
+                label,
+                format!("{prefix_base}time:old "),
+                true,
+            )];
+        }
         _ => {}
     }
 
@@ -1176,20 +1194,56 @@ pub fn suggest_clipboard_filter_hints(
     }
 
     if matches!(key, "time" | "modified" | "mtime" | "date" | "mod" | "m") {
-        let presets: &[(&str, &str)] = &[
+        if matches!(
+            val,
+            "today"
+                | "yesterday"
+                | "week"
+                | "month"
+                | "7d"
+                | "30d"
+                | "desc"
+                | "asc"
+                | "new"
+                | "old"
+                | "newest"
+                | "oldest"
+                | "latest"
+                | "recent"
+        ) {
+            return Vec::new();
+        }
+        let newest = if is_zh { "最新" } else { "Newest" };
+        let oldest = if is_zh { "最早" } else { "Oldest" };
+        let base_presets: &[(&str, &str)] = &[
             ("today", ""),
             ("yesterday", ""),
             ("week", ""),
             ("7d", ""),
             ("30d", ""),
-            ("desc", if is_zh { "最新" } else { "Newest" }),
-            ("asc", if is_zh { "最早" } else { "Oldest" }),
+            ("desc", newest),
+            ("asc", oldest),
         ];
-        let matches: Vec<(&str, &str)> = presets
+        let alias_presets: &[(&str, &str)] = &[
+            ("new", newest),
+            ("old", oldest),
+            ("newest", newest),
+            ("oldest", oldest),
+            ("latest", newest),
+            ("recent", newest),
+        ];
+        let mut matches: Vec<(&str, &str)> = base_presets
             .iter()
             .copied()
             .filter(|(preset, _)| preset.starts_with(val) && *preset != val)
             .collect();
+        if !val.is_empty() {
+            for &(preset, desc) in alias_presets {
+                if preset.starts_with(val) && preset != val {
+                    matches.push((preset, desc));
+                }
+            }
+        }
         return matches
             .into_iter()
             .enumerate()
@@ -2633,6 +2687,28 @@ mod tests {
         assert_eq!(hints_time_d[0].code, "time:desc");
         assert_eq!(hints_time_d[0].desc, "Newest");
         assert_eq!(hints_time_d[0].replacement, "invoice time:desc ");
+
+        // Natural alias Tab completions: `time:n` -> `time:new`, `time:o` -> `time:old`,
+        // bare `new`/`old`, and complete `time:new`/`time:old` hide cleanly.
+        let hints_time_n = suggest_clipboard_filter_hints("invoice time:n", &[], true);
+        assert_eq!(hints_time_n[0].code, "time:new");
+        assert_eq!(hints_time_n[0].replacement, "invoice time:new ");
+        assert!(suggest_clipboard_filter_hints("invoice time:new", &[], true).is_empty());
+
+        let hints_time_o = suggest_clipboard_filter_hints("m:o", &[], false);
+        assert_eq!(hints_time_o[0].code, "m:old");
+        assert_eq!(hints_time_o[0].replacement, "m:old ");
+        assert!(suggest_clipboard_filter_hints("m:old", &[], false).is_empty());
+
+        let hints_bare_new = suggest_clipboard_filter_hints("invoice new", &[], true);
+        assert_eq!(hints_bare_new.len(), 1);
+        assert_eq!(hints_bare_new[0].code, "time:new");
+        assert_eq!(hints_bare_new[0].replacement, "invoice time:new ");
+
+        let hints_bare_old = suggest_clipboard_filter_hints("old", &[], false);
+        assert_eq!(hints_bare_old.len(), 1);
+        assert_eq!(hints_bare_old[0].code, "time:old");
+        assert_eq!(hints_bare_old[0].replacement, "time:old ");
 
         // Reused `time:7d time:asc` composes filter + sort cleanly on the same prefix.
         let q_combo = parse_clipboard_query("invoice time:7d time:asc", ClipboardKindFilter::All);

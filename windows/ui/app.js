@@ -7273,6 +7273,16 @@
         { code: "kind:image", desc: labelImage, insert: `${prefixBase}kind:image `, primary: true },
       ];
     }
+    if (lower === "new" || lower === "newest") {
+      return [
+        { code: "time:new", desc: labelNewest, insert: `${prefixBase}time:new `, primary: true },
+      ];
+    }
+    if (lower === "old" || lower === "oldest") {
+      return [
+        { code: "time:old", desc: labelOldest, insert: `${prefixBase}time:old `, primary: true },
+      ];
+    }
 
     const normalized = lower.replace(/：/g, ":");
     const colonIdx = normalized.indexOf(":");
@@ -7316,6 +7326,14 @@
     }
 
     if (["time", "modified", "mtime", "date", "mod", "m"].includes(key)) {
+      if (
+        [
+          "today", "yesterday", "week", "month", "7d", "30d",
+          "desc", "asc", "new", "old", "newest", "oldest", "latest", "recent",
+        ].includes(val)
+      ) {
+        return [];
+      }
       const timePresets = [
         { v: "today", desc: "" },
         { v: "yesterday", desc: "" },
@@ -7325,6 +7343,16 @@
         { v: "desc", desc: labelNewest },
         { v: "asc", desc: labelOldest },
       ];
+      if (val) {
+        timePresets.push(
+          { v: "new", desc: labelNewest },
+          { v: "old", desc: labelOldest },
+          { v: "newest", desc: labelNewest },
+          { v: "oldest", desc: labelOldest },
+          { v: "latest", desc: labelNewest },
+          { v: "recent", desc: labelNewest }
+        );
+      }
       return timePresets
         .filter((p) => p.v.startsWith(val) && p.v !== val)
         .map((p, idx) => ({
@@ -7429,6 +7457,26 @@
         { code: "ext:xlsx", desc: "", insert: `${prefixBase}ext:xlsx ` },
       ];
     }
+    if (lower === "big" || lower === "largest") {
+      return [
+        { code: "size:big", desc: labelSortSizeDesc, insert: `${prefixBase}size:big `, primary: true },
+      ];
+    }
+    if (lower === "small" || lower === "smallest") {
+      return [
+        { code: "size:small", desc: labelSortSizeAsc, insert: `${prefixBase}size:small `, primary: true },
+      ];
+    }
+    if (lower === "new" || lower === "newest") {
+      return [
+        { code: "time:new", desc: labelSortTimeDesc, insert: `${prefixBase}time:new `, primary: true },
+      ];
+    }
+    if (lower === "old" || lower === "oldest") {
+      return [
+        { code: "time:old", desc: labelSortTimeAsc, insert: `${prefixBase}time:old `, primary: true },
+      ];
+    }
     const normalized = lower.replace(/：/g, ":");
     const colonIdx = normalized.indexOf(":");
     if (colonIdx > 0) {
@@ -7452,6 +7500,9 @@
           }));
       }
       if (key === "size" || key === "sz" || key === "s") {
+        if (["desc", "asc", "big", "small", "large", "largest", "smallest", "max", "min"].includes(val)) {
+          return [];
+        }
         const sizePresets = [
           { v: ">10mb", desc: "" },
           { v: ">100mb", desc: "" },
@@ -7460,6 +7511,17 @@
           { v: "desc", desc: labelSortSizeDesc },
           { v: "asc", desc: labelSortSizeAsc },
         ];
+        if (val) {
+          sizePresets.push(
+            { v: "big", desc: labelSortSizeDesc },
+            { v: "small", desc: labelSortSizeAsc },
+            { v: "large", desc: labelSortSizeDesc },
+            { v: "largest", desc: labelSortSizeDesc },
+            { v: "smallest", desc: labelSortSizeAsc },
+            { v: "max", desc: labelSortSizeDesc },
+            { v: "min", desc: labelSortSizeAsc }
+          );
+        }
         return sizePresets
           .filter((p) => p.v.startsWith(val) && p.v !== val)
           .map((p, idx) => ({
@@ -7477,6 +7539,14 @@
         key === "mod" ||
         key === "m"
       ) {
+        if (
+          [
+            "today", "yesterday", "week", "month", "7d", "30d",
+            "desc", "asc", "new", "old", "newest", "oldest", "latest", "recent",
+          ].includes(val)
+        ) {
+          return [];
+        }
         const modPresets = [
           { v: "today", desc: "" },
           { v: "yesterday", desc: "" },
@@ -7486,6 +7556,16 @@
           { v: "desc", desc: labelSortTimeDesc },
           { v: "asc", desc: labelSortTimeAsc },
         ];
+        if (val) {
+          modPresets.push(
+            { v: "new", desc: labelSortTimeDesc },
+            { v: "old", desc: labelSortTimeAsc },
+            { v: "newest", desc: labelSortTimeDesc },
+            { v: "oldest", desc: labelSortTimeAsc },
+            { v: "latest", desc: labelSortTimeDesc },
+            { v: "recent", desc: labelSortTimeDesc }
+          );
+        }
         return modPresets
           .filter((p) => p.v.startsWith(val) && p.v !== val)
           .map((p, idx) => ({

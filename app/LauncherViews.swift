@@ -2086,6 +2086,22 @@ enum QueryFilterHints {
                 QueryFilterHint(code: "ext:docx", desc: "", replacement: "\(prefixBase)ext:docx ", primary: false),
                 QueryFilterHint(code: "ext:xlsx", desc: "", replacement: "\(prefixBase)ext:xlsx ", primary: false),
             ]
+        case "big", "largest":
+            return [
+                QueryFilterHint(code: "size:big", desc: L10n.t("sort.pill.size_desc"), replacement: "\(prefixBase)size:big ", primary: true),
+            ]
+        case "small", "smallest":
+            return [
+                QueryFilterHint(code: "size:small", desc: L10n.t("sort.pill.size_asc"), replacement: "\(prefixBase)size:small ", primary: true),
+            ]
+        case "new", "newest":
+            return [
+                QueryFilterHint(code: "time:new", desc: L10n.t("sort.pill.time_desc"), replacement: "\(prefixBase)time:new ", primary: true),
+            ]
+        case "old", "oldest":
+            return [
+                QueryFilterHint(code: "time:old", desc: L10n.t("sort.pill.time_asc"), replacement: "\(prefixBase)time:old ", primary: true),
+            ]
         default:
             break
         }
@@ -2116,7 +2132,10 @@ enum QueryFilterHints {
         let presets: [(String, String)]
         switch key {
         case "size", "sz", "s":
-            presets = [
+            if ["desc", "asc", "big", "small", "large", "largest", "smallest", "max", "min"].contains(val) {
+                return nil
+            }
+            var list: [(String, String)] = [
                 (">10mb", ""),
                 (">100mb", ""),
                 ("<1mb", ""),
@@ -2124,8 +2143,23 @@ enum QueryFilterHints {
                 ("desc", L10n.t("sort.pill.size_desc")),
                 ("asc", L10n.t("sort.pill.size_asc")),
             ]
+            if !val.isEmpty {
+                list += [
+                    ("big", L10n.t("sort.pill.size_desc")),
+                    ("small", L10n.t("sort.pill.size_asc")),
+                    ("large", L10n.t("sort.pill.size_desc")),
+                    ("largest", L10n.t("sort.pill.size_desc")),
+                    ("smallest", L10n.t("sort.pill.size_asc")),
+                    ("max", L10n.t("sort.pill.size_desc")),
+                    ("min", L10n.t("sort.pill.size_asc")),
+                ]
+            }
+            presets = list
         case "modified", "mtime", "time", "date", "mod", "m":
-            presets = [
+            if ["today", "yesterday", "week", "month", "7d", "30d", "desc", "asc", "new", "old", "newest", "oldest", "latest", "recent"].contains(val) {
+                return nil
+            }
+            var list: [(String, String)] = [
                 ("today", ""),
                 ("yesterday", ""),
                 ("week", ""),
@@ -2134,6 +2168,17 @@ enum QueryFilterHints {
                 ("desc", L10n.t("sort.pill.time_desc")),
                 ("asc", L10n.t("sort.pill.time_asc")),
             ]
+            if !val.isEmpty {
+                list += [
+                    ("new", L10n.t("sort.pill.time_desc")),
+                    ("old", L10n.t("sort.pill.time_asc")),
+                    ("newest", L10n.t("sort.pill.time_desc")),
+                    ("oldest", L10n.t("sort.pill.time_asc")),
+                    ("latest", L10n.t("sort.pill.time_desc")),
+                    ("recent", L10n.t("sort.pill.time_desc")),
+                ]
+            }
+            presets = list
         case "kind":
             presets = [
                 ("folder", ""),

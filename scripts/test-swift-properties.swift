@@ -9526,6 +9526,27 @@ private func testV0170Rc3FileAndClipboardSorting() async throws {
     try propCheck(modColonHints.map(\.code) == ["m:asc"] && modColonHints.first?.replacement == "m:asc ",
                   "QueryFilterHints mismatch for full-width `m：a`: \(modColonHints.map(\.code))")
 
+    // Natural alias Tab hints: `s:b`/`s:sm`/`time:n`/`m:o` + bare `big`/`small`/`new`/`old`,
+    // hiding cleanly once complete (`s:big`, `s:small`, `time:new`, `m:old`) and staying quiet on `b`/`n`/`o`.
+    try propCheck(QueryFilterHints.suggestions(for: "report s:b")?.first?.replacement == "report s:big "
+                  && QueryFilterHints.suggestions(for: "report s:sm")?.first?.replacement == "report s:small "
+                  && QueryFilterHints.suggestions(for: "report time:n")?.first?.replacement == "report time:new "
+                  && QueryFilterHints.suggestions(for: "report m:o")?.first?.replacement == "report m:old ",
+                  "Colon alias Tab hints failed for s:b/s:sm/time:n/m:o")
+    try propCheck(QueryFilterHints.suggestions(for: "report big")?.first?.replacement == "report size:big "
+                  && QueryFilterHints.suggestions(for: "report small")?.first?.replacement == "report size:small "
+                  && QueryFilterHints.suggestions(for: "report new")?.first?.replacement == "report time:new "
+                  && QueryFilterHints.suggestions(for: "report old")?.first?.replacement == "report time:old ",
+                  "Bare word Tab hints failed for big/small/new/old")
+    try propCheck(QueryFilterHints.suggestions(for: "s:big") == nil
+                  && QueryFilterHints.suggestions(for: "s:small") == nil
+                  && QueryFilterHints.suggestions(for: "time:new") == nil
+                  && QueryFilterHints.suggestions(for: "m:old") == nil
+                  && QueryFilterHints.suggestions(for: "b") == nil
+                  && QueryFilterHints.suggestions(for: "n") == nil
+                  && QueryFilterHints.suggestions(for: "o") == nil,
+                  "Completed alias or single-letter b/n/o unexpectedly triggered hints")
+
     // 3. SearchHit JSON + LumenBinHitRecord v2 binary round-trip + mergingEvidence.
     let hitWithMeta = SearchHit(
         path: "/tmp/a.pdf", name: "a.pdf", kind: "file", availability: "local",

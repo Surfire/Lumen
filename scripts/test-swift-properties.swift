@@ -8936,14 +8936,15 @@ private func testV0170ClipboardSearchOCRFilterAndVectors() async throws {
 
     func remainingVectorIDs() throws -> Set<String> {
         var vdb: OpaquePointer?
-        try propCheck(sqlite3_open_v2(vectorsDBPath, &vdb, SQLITE_OPEN_READONLY, nil) == SQLITE_OK,
-                      "failed to open vectors db read-only")
+        try propCheck(sqlite3_open_v2(vectorsDBPath, &vdb, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
+                      "failed to open vectors db")
         defer { sqlite3_close(vdb) }
         sqlite3_busy_timeout(vdb, 3000)
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
-        try propCheck(sqlite3_prepare_v2(vdb, "SELECT clip_id FROM clip_vector", -1, &stmt, nil) == SQLITE_OK,
-                      "failed to prepare vector count query")
+        let prepRC = sqlite3_prepare_v2(vdb, "SELECT clip_id FROM clip_vector", -1, &stmt, nil)
+        try propCheck(prepRC == SQLITE_OK,
+                      "failed to prepare vector count query (rc=\(prepRC), err=\(vdb.flatMap { sqlite3_errmsg($0) }.map { String(cString: $0) } ?? ""))")
         var out = Set<String>()
         while sqlite3_step(stmt) == SQLITE_ROW {
             if let c = sqlite3_column_text(stmt, 0) {
@@ -9244,6 +9245,9 @@ private func testV0170ClipboardSearchOCRFilterAndVectors() async throws {
     }
     try propCheck(sawTotalQueuedOrAttempted == 24 && ClipboardManager.maxPendingAutoOCRCount == 256,
                   "P0 regression: auto-OCR backfill must queue >16 images without dropping older clips (saw \(sawTotalQueuedOrAttempted)/24)")
+    // Stop startMgr before creating sweepMgr on the same directory so background Vision OCR
+    // workers from 7a never race with 7b/8 on `.vectors.sqlite`.
+    startMgr.stop()
 
     // 7b. `sweepExpiredItems()` reload path (simulating first Cmd+Space wake before `cb`) also schedules backfill.
     let sweepSuite = "io.github.surfire.lumen.clipsweep.\(UUID().uuidString)"
@@ -9272,6 +9276,14 @@ private func testV0170ClipboardSearchOCRFilterAndVectors() async throws {
 
     // 8. Regression P2 (#148): Post-OCR sensitive text detection atomically purges pre-OCR
     // `modality='image'` vector rows from `.vectors.sqlite`.
+    // Disable background auto-OCR on sweepMgr so synthetic PNG OCR tasks do not race with SQLite.
+    sweepMgr.indexingCapabilities = ClipboardIndexingCapabilities(
+        allowFileBody: false,
+        allowTextSemantic: false,
+        allowImageSemantic: false,
+        autoBackgroundOCR: false
+    )
+    sweepMgr.stop()
     guard let secretImgID = seededImageIDs.first else {
         throw TestFailure(message: "missing seeded image id")
     }
@@ -9303,13 +9315,15 @@ private func testV0170ClipboardSearchOCRFilterAndVectors() async throws {
     }
     func backfillRemainingVectorIDs() throws -> Set<String> {
         var vdb: OpaquePointer?
-        try propCheck(sqlite3_open_v2(backfillVectorsPath, &vdb, SQLITE_OPEN_READONLY, nil) == SQLITE_OK,
-                      "failed to open backfill vectors db read-only")
+        try propCheck(sqlite3_open_v2(backfillVectorsPath, &vdb, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
+                      "failed to open backfill vectors db")
         defer { sqlite3_close(vdb) }
+        sqlite3_busy_timeout(vdb, 3000)
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
-        try propCheck(sqlite3_prepare_v2(vdb, "SELECT clip_id FROM clip_vector", -1, &stmt, nil) == SQLITE_OK,
-                      "failed to prepare backfill vector query")
+        let prepRC = sqlite3_prepare_v2(vdb, "SELECT clip_id FROM clip_vector", -1, &stmt, nil)
+        try propCheck(prepRC == SQLITE_OK,
+                      "failed to prepare backfill vector query (rc=\(prepRC), err=\(vdb.flatMap { sqlite3_errmsg($0) }.map { String(cString: $0) } ?? ""))")
         var out = Set<String>()
         while sqlite3_step(stmt) == SQLITE_ROW {
             if let c = sqlite3_column_text(stmt, 0) { out.insert(String(cString: c)) }

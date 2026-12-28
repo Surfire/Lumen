@@ -5257,9 +5257,9 @@ impl ShellRuntime {
                         break;
                     }
                     match engine.index_clipboard_texts_background(&vectors_db, chunk, 16) {
-                        Ok(written) if written > 0 => {
+                        Ok(written) => {
                             indexed = indexed.saturating_add(chunk.len()).min(total);
-                            if !shutdown_flag.load(Ordering::Acquire) {
+                            if written > 0 && !shutdown_flag.load(Ordering::Acquire) {
                                 let _ = tx.send(AuxHostEvent::ClipboardBackfillProgress(
                                     ClipboardBackfillProgress {
                                         indexed,
@@ -5270,7 +5270,7 @@ impl ShellRuntime {
                                 post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
                             }
                         }
-                        _ => break,
+                        Err(_) => break,
                     }
                 }
                 for chunk in image_items.chunks(4) {
@@ -5281,9 +5281,9 @@ impl ShellRuntime {
                         break;
                     }
                     match engine.index_clipboard_images_background(&vectors_db, chunk, 4) {
-                        Ok(written) if written > 0 => {
+                        Ok(written) => {
                             indexed = indexed.saturating_add(chunk.len()).min(total);
-                            if !shutdown_flag.load(Ordering::Acquire) {
+                            if written > 0 && !shutdown_flag.load(Ordering::Acquire) {
                                 let _ = tx.send(AuxHostEvent::ClipboardBackfillProgress(
                                     ClipboardBackfillProgress {
                                         indexed,
@@ -5294,7 +5294,7 @@ impl ShellRuntime {
                                 post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
                             }
                         }
-                        _ => break,
+                        Err(_) => break,
                     }
                 }
                 if !shutdown_flag.load(Ordering::Acquire) {

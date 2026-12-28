@@ -2173,6 +2173,13 @@ pub(super) enum GemmaQuery {
     },
     #[cfg(test)]
     Fixture(Box<dyn FnMut() -> Vec<f32> + Send>),
+    #[cfg(test)]
+    LocalOpenAiFixture {
+        model_id: String,
+        dims: usize,
+        encode: Box<dyn FnMut() -> Vec<f32> + Send>,
+        image_backend: LocalOpenAiImageBackend,
+    },
 }
 
 impl GemmaQuery {
@@ -2182,6 +2189,8 @@ impl GemmaQuery {
             Self::LocalOpenAi { worker, .. } => worker.encode_query(text),
             #[cfg(test)]
             Self::Fixture(encode) => Ok(encode()),
+            #[cfg(test)]
+            Self::LocalOpenAiFixture { encode, .. } => Ok(encode()),
         }
     }
 }
@@ -2320,6 +2329,8 @@ impl GemmaSearchSession {
                 Err(_) if has_text => LocalOpenAiImageBackend::None,
                 Err(err) => return Err(err),
             }
+        } else if has_projector {
+            LocalOpenAiImageBackend::LazyHome(image_gemma.map(|m| m.home().to_path_buf()))
         } else {
             LocalOpenAiImageBackend::None
         };
@@ -2398,12 +2409,96 @@ impl GemmaSearchSession {
         })
     }
 
+    /// Opens a built-in Gemma query session for clipboard semantic search even when `index.sqlite`
+    /// has zero file text/image vectors (or does not exist yet).
+    pub fn open_for_clipboard(database: Option<&Path>, model: &crate::GemmaModel) -> Result<Self> {
+        let open_conn = || -> Result<Connection> {
+            match database.filter(|p| p.exists()) {
+                Some(path) => crate::open_read(path),
+                None => Ok(Connection::open_in_memory()?),
+            }
+        };
+        let text_conn = open_conn()?;
+        let worker = model.start()?;
+        let has_projector = model.has_image_projector();
+        let image_state = if has_projector {
+            Some(ImageSearchState {
+                conn: open_conn()?,
+                images: Default::default(),
+                last_image_query: None,
+            })
+        } else {
+            None
+        };
+        Ok(Self {
+            worker: Mutex::new(GemmaQuery::Worker(worker)),
+            text_state: Mutex::new(TextSearchState {
+                conn: text_conn,
+                matrix: QuantizedMatrixCache::default(),
+            }),
+            image_state: Mutex::new(image_state),
+            image_worker_ready: AtomicBool::new(has_projector),
+        })
+    }
+
+    /// Opens a Local OpenAI query session for clipboard semantic search even when `index.sqlite`
+    /// has zero file vectors (or does not exist yet), lazily wiring Gemma's text tower for image
+    /// queries whenever `has_image_projector()` is true.
+    pub fn open_local_openai_for_clipboard(
+        database: Option<&Path>,
+        config: &LocalOpenAiConfig,
+        gemma_home: Option<&Path>,
+    ) -> Result<Self> {
+        let open_conn = || -> Result<Connection> {
+            match database.filter(|p| p.exists()) {
+                Some(path) => crate::open_read(path),
+                None => Ok(Connection::open_in_memory()?),
+            }
+        };
+        let text_conn = open_conn()?;
+        let worker = LocalOpenAiWorker::new(config)?;
+        let (model_id, dims) = worker.probe()?;
+        let has_projector =
+            crate::GemmaModel::installed(gemma_home).is_ok_and(|m| m.has_image_projector());
+        let image_backend = if has_projector {
+            LocalOpenAiImageBackend::LazyHome(gemma_home.map(Path::to_path_buf))
+        } else {
+            LocalOpenAiImageBackend::None
+        };
+        let image_state = if has_projector {
+            Some(ImageSearchState {
+                conn: open_conn()?,
+                images: Default::default(),
+                last_image_query: None,
+            })
+        } else {
+            None
+        };
+        Ok(Self {
+            worker: Mutex::new(GemmaQuery::LocalOpenAi {
+                worker,
+                model_id,
+                dims,
+                image_backend,
+            }),
+            text_state: Mutex::new(TextSearchState {
+                conn: text_conn,
+                matrix: QuantizedMatrixCache::default(),
+            }),
+            image_state: Mutex::new(image_state),
+            image_worker_ready: AtomicBool::new(false),
+        })
+    }
+
     #[cfg(test)]
     fn new_for_test(database: &Path, worker: GemmaQuery, with_images: bool) -> Result<Self> {
         let image_ready = with_images
             && match &worker {
                 GemmaQuery::Worker(_) => true,
-                GemmaQuery::LocalOpenAi { image_backend, .. } => image_backend.is_started(),
+                GemmaQuery::LocalOpenAi { image_backend, .. }
+                | GemmaQuery::LocalOpenAiFixture { image_backend, .. } => {
+                    image_backend.is_started()
+                }
                 GemmaQuery::Fixture(_) => true,
             };
         let text_conn = crate::open_read(database)?;
@@ -2433,6 +2528,31 @@ impl GemmaSearchSession {
         encode: impl FnMut() -> Vec<f32> + Send + 'static,
     ) -> Result<Self> {
         Self::new_for_test(database, GemmaQuery::Fixture(Box::new(encode)), true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_local_openai_fixture_for_test(
+        database: &Path,
+        model_id: impl Into<String>,
+        dims: usize,
+        encode: impl FnMut() -> Vec<f32> + Send + 'static,
+        image_encode: Option<Box<dyn FnMut() -> Vec<f32> + Send>>,
+    ) -> Result<Self> {
+        let with_images = image_encode.is_some();
+        let image_backend = match image_encode {
+            Some(f) => LocalOpenAiImageBackend::Fixture(f),
+            None => LocalOpenAiImageBackend::None,
+        };
+        Self::new_for_test(
+            database,
+            GemmaQuery::LocalOpenAiFixture {
+                model_id: model_id.into(),
+                dims,
+                encode: Box::new(encode),
+                image_backend,
+            },
+            with_images,
+        )
     }
 
     #[cfg(test)]
@@ -3075,6 +3195,26 @@ impl GemmaSearchSession {
                     is_builtin_gemma: true,
                 }))
             }
+            #[cfg(test)]
+            GemmaQuery::LocalOpenAiFixture {
+                model_id,
+                dims,
+                encode,
+                ..
+            } => {
+                let vector = encode();
+                ensure!(
+                    vector.len() == *dims,
+                    "local OpenAI fixture query dims ({}) differ from expected ({dims})",
+                    vector.len()
+                );
+                Ok(Some(EncodedClipboardQuery {
+                    model_id: model_id.clone(),
+                    dims: *dims,
+                    vector,
+                    is_builtin_gemma: false,
+                }))
+            }
         }
     }
 
@@ -3082,7 +3222,11 @@ impl GemmaSearchSession {
     /// applying single-Han visual expansion via `image_search::image_query`.
     pub(crate) fn encode_clipboard_image_query(&self, query: &str) -> Result<Option<Vec<f32>>> {
         let query = query.trim();
-        if query.is_empty() || query.len() > 512 || !crate::query_allows_semantic(query) {
+        if query.is_empty()
+            || query.len() > 512
+            || !(crate::query_allows_semantic(query)
+                || lumen_domain::clipboard_search::contains_cjk(query))
+        {
             return Ok(None);
         }
         let prompt = crate::image_search::image_query(query);
@@ -3113,6 +3257,11 @@ impl GemmaSearchSession {
                     LocalOpenAiImageBackend::Fixture(encode) => Ok(Some(encode())),
                 }
             }
+            #[cfg(test)]
+            GemmaQuery::LocalOpenAiFixture { image_backend, .. } => match image_backend {
+                LocalOpenAiImageBackend::Fixture(encode) => Ok(Some(encode())),
+                _ => Ok(None),
+            },
             other => match other.encode(prompt.as_ref()) {
                 Ok(vector) => Ok(Some(vector)),
                 Err(error) if error.is::<Unencodable>() => Ok(None),

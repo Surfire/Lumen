@@ -3914,7 +3914,8 @@ impl HostCore {
                     effects.push(HostEffect::ResizePanel);
                 }
 
-                // Enqueue background text vectorization for OCR text, strictly skipping secrets/OTPs.
+                // Enqueue background text vectorization for OCR text, strictly skipping secrets/OTPs;
+                // if OCR reveals sensitive text on an image that already had an image vector, purge it.
                 if !lumen_domain::clipboard_policy::is_sensitive_expiring_text(trimmed) {
                     let (_, allow_text_semantic, _, _) = self.clipboard_capabilities();
                     if allow_text_semantic
@@ -3931,6 +3932,9 @@ impl HostCore {
                             }],
                         });
                     }
+                } else {
+                    self.note_clipboard_vectors_mutated();
+                    self.delete_clipboard_vectors_for_ids(&[clip_id.to_string()]);
                 }
                 effects
             }

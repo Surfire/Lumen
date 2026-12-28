@@ -754,10 +754,13 @@ pub fn parse_clipboard_query_at(
         kept_tokens.push(token);
     }
 
-    // Natural shorthand `img <query>` / `图片 <query>` when browsing `All` without another
-    // explicit kind filter. Preserves literal `img` when the user already narrowed to Text/File/Pinned.
+    // Natural shorthand `img <query>` / `图片 <query>` when browsing `All` or `Image` without
+    // another explicit kind filter. Preserves literal `img` when narrowed to Text/File/Pinned.
     if tokens.len() >= 2
-        && ui_filter == ClipboardKindFilter::All
+        && matches!(
+            ui_filter,
+            ClipboardKindFilter::All | ClipboardKindFilter::Image
+        )
         && explicit_filter.is_none()
         && (tokens[0].eq_ignore_ascii_case("img") || tokens[0] == "图片")
         && kept_tokens.first().copied() == Some(tokens[0])
@@ -2161,5 +2164,30 @@ mod tests {
             true,
             true
         ));
+    }
+
+    #[test]
+    fn leading_img_shorthand_strips_when_image_pill_already_active_but_preserves_on_text_file_pinned()
+     {
+        let q_img_pill = parse_clipboard_query("img 人", ClipboardKindFilter::Image);
+        assert_eq!(q_img_pill.filter, ClipboardKindFilter::Image);
+        assert_eq!(q_img_pill.explicit_filter, Some(ClipboardKindFilter::Image));
+        assert_eq!(q_img_pill.text, "人");
+
+        let q_zh_img_pill = parse_clipboard_query("图片 猫", ClipboardKindFilter::Image);
+        assert_eq!(q_zh_img_pill.filter, ClipboardKindFilter::Image);
+        assert_eq!(q_zh_img_pill.text, "猫");
+
+        // Text / File / Pinned filters keep literal "img" so searching code/docs for "img tag" still works.
+        for non_image in [
+            ClipboardKindFilter::Text,
+            ClipboardKindFilter::File,
+            ClipboardKindFilter::Pinned,
+        ] {
+            let q = parse_clipboard_query("img tag", non_image);
+            assert_eq!(q.filter, non_image);
+            assert_eq!(q.explicit_filter, None);
+            assert_eq!(q.text, "img tag");
+        }
     }
 }

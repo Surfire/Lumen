@@ -39,12 +39,22 @@ use std::{
 const MAX_CLIPBOARD_EMBED_BYTES: usize = 4096;
 /// Maximum raw image bytes accepted for clipboard image embedding (16 MiB).
 const MAX_CLIPBOARD_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
-/// Minimum cosine similarity for clipboard text semantic matches.
+/// Minimum cosine similarity for Local OpenAI clipboard text semantic matches.
 const TEXT_SEMANTIC_MIN_COSINE: f32 = 0.28;
-/// Minimum cosine similarity for already-indexed file document semantic matches.
+/// Minimum cosine similarity for Local OpenAI already-indexed file document semantic matches.
 const FILE_SEMANTIC_MIN_COSINE: f32 = 0.30;
-/// Minimum cosine similarity for clipboard & file image semantic matches.
-const IMAGE_SEMANTIC_MIN_COSINE: f32 = 0.22;
+/// Minimum cosine similarity for built-in EmbeddingGemma 2 text & file-text matches
+/// (calibrated to EmbeddingGemma 2's anisotropic cone, matching `GEMMA_CORPUS_MIN_COSINE`).
+const GEMMA_TEXT_MIN_COSINE: f32 = 0.78;
+/// Minimum cosine similarity for built-in EmbeddingGemma 2 cross-modal image matches
+/// (matching `image_search::MIN_COSINE`).
+const GEMMA_IMAGE_MIN_COSINE: f32 = 0.65;
+/// Standard-deviation multiplier for adaptive image floor when enough image candidates exist.
+const GEMMA_IMAGE_ADAPTIVE_Z: f64 = 1.0;
+/// Upper cap on the adaptive image floor so real visual matches around `0.69..0.73` still pass.
+const GEMMA_IMAGE_ADAPTIVE_CAP: f32 = 0.70;
+/// Minimum scored image candidate count before applying the adaptive z-score floor.
+const GEMMA_IMAGE_ADAPTIVE_MIN_CANDIDATES: usize = 16;
 
 const CLIP_VECTOR_SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS clip_vector (
@@ -669,13 +679,15 @@ fn read_local_clipboard_image(path: &Path) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn index_clipboard_images_with_encoder<F>(
+fn index_clipboard_images_with_preprocess<P, F>(
     vectors_db: &Path,
     items: &[ClipboardImageInput],
     max_batch: usize,
+    mut preprocess: P,
     encode: F,
 ) -> Result<usize>
 where
+    P: FnMut(&[u8]) -> Option<Vec<u8>>,
     F: FnOnce(&[&[u8]]) -> Result<Vec<Option<Vec<f32>>>>,
 {
     if items.is_empty() || max_batch == 0 {
@@ -714,7 +726,10 @@ where
         } else {
             continue;
         };
-        pending.push((item.id.as_str(), item.digest.as_str(), raw_bytes));
+        let Some(prepared) = preprocess(&raw_bytes).filter(|b| !b.is_empty()) else {
+            continue;
+        };
+        pending.push((item.id.as_str(), item.digest.as_str(), prepared));
     }
     if pending.is_empty() {
         return Ok(0);
@@ -741,9 +756,29 @@ where
     upsert_clip_vectors(&mut conn, crate::IMAGE_MODEL_ID, "image", &to_store)
 }
 
+#[cfg(test)]
+fn index_clipboard_images_with_encoder<F>(
+    vectors_db: &Path,
+    items: &[ClipboardImageInput],
+    max_batch: usize,
+    encode: F,
+) -> Result<usize>
+where
+    F: FnOnce(&[&[u8]]) -> Result<Vec<Option<Vec<f32>>>>,
+{
+    index_clipboard_images_with_preprocess(
+        vectors_db,
+        items,
+        max_batch,
+        |raw| Some(raw.to_vec()),
+        encode,
+    )
+}
+
 /// Embed clipboard PNG/JPEG images into `clipboard-vectors.sqlite` using the Gemma multimodal
-/// projector, capping each call to `max_batch.clamp(1, 8)` and dropping the projector worker
-/// immediately on return so the ~865 MB projector is never held idle.
+/// projector, downscaling each image to the canonical 512px `imageio512-v1` thumbnail (always
+/// well under `IMAGE_MAX_BYTES = 2 MiB`) before encoding, capping each call to `max_batch.clamp(1, 8)`,
+/// and dropping the projector worker immediately on return so the ~865 MB projector is never held idle.
 pub fn index_clipboard_images(
     vectors_db: &Path,
     items: &[ClipboardImageInput],
@@ -754,12 +789,18 @@ pub fn index_clipboard_images(
     if items.is_empty() || max_batch == 0 || !projector.exists() {
         return Ok(0);
     }
-    index_clipboard_images_with_encoder(vectors_db, items, max_batch, |slices| {
-        let worker = gemma.start_images(projector)?;
-        let out = worker.encode_images(slices, None);
-        drop(worker);
-        out
-    })
+    index_clipboard_images_with_preprocess(
+        vectors_db,
+        items,
+        max_batch,
+        crate::image_decode::thumbnail,
+        |slices| {
+            let worker = gemma.start_images(projector)?;
+            let out = worker.encode_images(slices, None);
+            drop(worker);
+            out
+        },
+    )
 }
 
 #[cfg(any(windows, test))]
@@ -897,19 +938,21 @@ struct VectorScoreQuery<'a> {
     match_kind: ClipboardMatchKind,
 }
 
-fn score_clip_vectors(
+fn collect_clip_vector_scores(
     vconn: &Connection,
-    spec: &VectorScoreQuery<'_>,
+    modality: &str,
+    model_id: &str,
+    query_vec: &[f32],
     eligible_by_id: &HashMap<&str, &LiveClipRef>,
-    best_by_id: &mut HashMap<String, ClipboardSearchHit>,
-) -> Result<()> {
-    let dims = spec.query_vec.len() as i64;
+) -> Result<Vec<(String, f32)>> {
+    let dims = query_vec.len() as i64;
     let mut stmt = vconn.prepare_cached(
         "SELECT clip_id, digest, vector
          FROM clip_vector
          WHERE modality = ?1 AND model_id = ?2 AND dims = ?3",
     )?;
-    let mut rows = stmt.query(params![spec.modality, spec.model_id, dims])?;
+    let mut rows = stmt.query(params![modality, model_id, dims])?;
+    let mut scored = Vec::new();
     while let Some(row) = rows.next()? {
         let clip_id: String = row.get(0)?;
         let Some(live) = eligible_by_id.get(clip_id.as_str()) else {
@@ -920,10 +963,29 @@ fn score_clip_vectors(
             continue;
         }
         if let rusqlite::types::ValueRef::Blob(blob) = row.get_ref(2)?
-            && let Some(cos) = dot_blob_f32(blob, spec.query_vec)
+            && let Some(cos) = dot_blob_f32(blob, query_vec)
             && cos.is_finite()
-            && cos >= spec.min_cosine
         {
+            scored.push((clip_id, cos));
+        }
+    }
+    Ok(scored)
+}
+
+fn score_clip_vectors(
+    vconn: &Connection,
+    spec: &VectorScoreQuery<'_>,
+    eligible_by_id: &HashMap<&str, &LiveClipRef>,
+    best_by_id: &mut HashMap<String, ClipboardSearchHit>,
+) -> Result<()> {
+    for (clip_id, cos) in collect_clip_vector_scores(
+        vconn,
+        spec.modality,
+        spec.model_id,
+        spec.query_vec,
+        eligible_by_id,
+    )? {
+        if cos >= spec.min_cosine {
             record_enriched_hit(best_by_id, &clip_id, spec.match_kind, f64::from(cos), None);
         }
     }
@@ -1111,6 +1173,12 @@ pub fn search_clipboard_enriched(
             && let Some(encoded) = session.encode_clipboard_text_query(&effective.text)?
             && let Some(norm_query) = l2_normalize(&encoded.vector)
         {
+            let (clip_text_min_cosine, file_text_min_cosine) = if encoded.is_builtin_gemma {
+                (GEMMA_TEXT_MIN_COSINE, GEMMA_TEXT_MIN_COSINE)
+            } else {
+                (TEXT_SEMANTIC_MIN_COSINE, FILE_SEMANTIC_MIN_COSINE)
+            };
+
             if let Some(ref vconn) = vectors_conn {
                 score_clip_vectors(
                     vconn,
@@ -1118,7 +1186,7 @@ pub fn search_clipboard_enriched(
                         modality: "text",
                         model_id: &encoded.model_id,
                         query_vec: &norm_query,
-                        min_cosine: TEXT_SEMANTIC_MIN_COSINE,
+                        min_cosine: clip_text_min_cosine,
                         match_kind: ClipboardMatchKind::SemanticText,
                     },
                     &eligible_by_id,
@@ -1135,7 +1203,7 @@ pub fn search_clipboard_enriched(
                         &query_paths,
                         &encoded.model_id,
                         &norm_query,
-                        FILE_SEMANTIC_MIN_COSINE,
+                        file_text_min_cosine,
                     )
                 })?;
                 for (path, cos) in file_scores {
@@ -1172,43 +1240,71 @@ pub fn search_clipboard_enriched(
             };
 
             if let Some(ref img_query) = norm_img_query {
-                if let Some(ref vconn) = vectors_conn {
-                    score_clip_vectors(
+                let clip_image_scores = if let Some(ref vconn) = vectors_conn {
+                    collect_clip_vector_scores(
                         vconn,
-                        &VectorScoreQuery {
-                            modality: "image",
-                            model_id: crate::IMAGE_MODEL_ID,
-                            query_vec: img_query,
-                            min_cosine: IMAGE_SEMANTIC_MIN_COSINE,
-                            match_kind: ClipboardMatchKind::SemanticImage,
-                        },
+                        "image",
+                        crate::IMAGE_MODEL_ID,
+                        img_query,
                         &eligible_by_id,
-                        &mut best_by_id,
-                    )?;
-                }
+                    )?
+                } else {
+                    Vec::new()
+                };
 
-                if let Some(ref iconn) = index_conn
+                let file_image_scores = if let Some(ref iconn) = index_conn
                     && !query_paths.is_empty()
                 {
-                    let img_scores = read_snapshot(iconn, |snapshot| {
+                    read_snapshot(iconn, |snapshot| {
                         crate::image_search::score_image_paths_in_snapshot(
                             snapshot,
                             &query_paths,
                             img_query,
-                            IMAGE_SEMANTIC_MIN_COSINE,
+                            GEMMA_IMAGE_MIN_COSINE,
                         )
-                    })?;
-                    for (path, cos) in img_scores {
-                        if let Some(clip_ids) = file_path_to_clips.get(&path) {
-                            for &clip_id in clip_ids {
-                                record_enriched_hit(
-                                    &mut best_by_id,
-                                    clip_id,
-                                    ClipboardMatchKind::SemanticImage,
-                                    f64::from(cos),
-                                    None,
-                                );
-                            }
+                    })?
+                } else {
+                    HashMap::new()
+                };
+
+                let mut all_scores: Vec<f32> =
+                    clip_image_scores.iter().map(|(_, cos)| *cos).collect();
+                all_scores.extend(file_image_scores.values().copied());
+                let image_floor = if all_scores.len() >= GEMMA_IMAGE_ADAPTIVE_MIN_CANDIDATES {
+                    (crate::vector::adaptive_floor(
+                        &all_scores,
+                        GEMMA_IMAGE_MIN_COSINE,
+                        GEMMA_IMAGE_ADAPTIVE_Z,
+                    ) as f32)
+                        .min(GEMMA_IMAGE_ADAPTIVE_CAP)
+                } else {
+                    GEMMA_IMAGE_MIN_COSINE
+                };
+
+                for (clip_id, cos) in clip_image_scores {
+                    if cos >= image_floor {
+                        record_enriched_hit(
+                            &mut best_by_id,
+                            &clip_id,
+                            ClipboardMatchKind::SemanticImage,
+                            f64::from(cos),
+                            None,
+                        );
+                    }
+                }
+
+                for (path, cos) in file_image_scores {
+                    if cos >= image_floor
+                        && let Some(clip_ids) = file_path_to_clips.get(&path)
+                    {
+                        for &clip_id in clip_ids {
+                            record_enriched_hit(
+                                &mut best_by_id,
+                                clip_id,
+                                ClipboardMatchKind::SemanticImage,
+                                f64::from(cos),
+                                None,
+                            );
                         }
                     }
                 }
@@ -2294,5 +2390,489 @@ mod tests {
         .unwrap();
         assert_eq!(s_openai.indexed_text_count, 1);
         assert_eq!(s_openai.missing_text_ids, vec!["t_mid", "t_oldest"]);
+    }
+
+    fn vec_with_cosine_to_axis0(dims: usize, cos: f32) -> Vec<f32> {
+        let mut v = vec![0.0_f32; dims];
+        v[0] = cos;
+        v[1] = (1.0 - cos * cos).max(0.0).sqrt();
+        v
+    }
+
+    #[test]
+    fn calibrated_gemma_vs_local_openai_cosine_floors_and_adaptive_image_floor() {
+        let tmp = TempDir::new("calibrated-floors");
+        let index_db = tmp.0.join("index.sqlite");
+        crate::open_write(&index_db, false).unwrap();
+        let vectors_db = tmp.0.join("clipboard-vectors.sqlite");
+
+        // 1. Built-in Gemma image floor (0.65): 0.60 noise REJECTED, 0.71 signal PASSES.
+        //    Built-in Gemma text floor (0.78): 0.65 noise REJECTED, 0.85 signal PASSES.
+        index_clipboard_images_with_encoder(
+            &vectors_db,
+            &[
+                ClipboardImageInput {
+                    id: "img_noise_60".into(),
+                    digest: "di60".into(),
+                    png_bytes: vec![0x89, b'P', b'N', b'G'],
+                    image_path: None,
+                },
+                ClipboardImageInput {
+                    id: "img_hit_71".into(),
+                    digest: "di71".into(),
+                    png_bytes: vec![0x89, b'P', b'N', b'G'],
+                    image_path: None,
+                },
+            ],
+            8,
+            |_| {
+                Ok(vec![
+                    Some(vec_with_cosine_to_axis0(crate::gemma::DIMENSIONS, 0.60)),
+                    Some(vec_with_cosine_to_axis0(crate::gemma::DIMENSIONS, 0.71)),
+                ])
+            },
+        )
+        .unwrap();
+
+        index_clipboard_texts_with_encoder(
+            &vectors_db,
+            &[
+                ClipboardTextInput {
+                    id: "txt_gemma_noise_65".into(),
+                    digest: "dt65".into(),
+                    text: "gemma anisotropic background noise".into(),
+                    sensitive: false,
+                },
+                ClipboardTextInput {
+                    id: "txt_gemma_hit_85".into(),
+                    digest: "dt85".into(),
+                    text: "gemma true semantic match".into(),
+                    sensitive: false,
+                },
+            ],
+            crate::GEMMA_MODEL_ID,
+            crate::gemma::DIMENSIONS,
+            16,
+            |_| {
+                Ok(vec![
+                    Some(vec_with_cosine_to_axis0(crate::gemma::DIMENSIONS, 0.65)),
+                    Some(vec_with_cosine_to_axis0(crate::gemma::DIMENSIONS, 0.85)),
+                ])
+            },
+        )
+        .unwrap();
+
+        let gemma_session = GemmaSearchSession::open_image_fixture_for_test(&index_db, || {
+            unit_vec(crate::gemma::DIMENSIONS, 0)
+        })
+        .unwrap();
+
+        // Also verify `encode_clipboard_image_query` accepts single-CJK & mixed CJK (`"人 png"`).
+        assert!(
+            gemma_session
+                .encode_clipboard_image_query("人")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            gemma_session
+                .encode_clipboard_image_query("人 png")
+                .unwrap()
+                .is_some()
+        );
+
+        let gemma_req = ClipboardEnrichedRequest {
+            query: "architecture design".into(),
+            ui_filter: ClipboardKindFilter::All,
+            live_clips: vec![
+                LiveClipRef {
+                    id: "img_noise_60".into(),
+                    kind: ClipboardItemKind::Image,
+                    pinned: false,
+                    digest: "di60".into(),
+                    file_paths: Vec::new(),
+                    sensitive: false,
+                    captured_at_ms: None,
+                    byte_size: None,
+                    source_app: None,
+                    source_bundle_id: None,
+                },
+                LiveClipRef {
+                    id: "img_hit_71".into(),
+                    kind: ClipboardItemKind::Image,
+                    pinned: false,
+                    digest: "di71".into(),
+                    file_paths: Vec::new(),
+                    sensitive: false,
+                    captured_at_ms: None,
+                    byte_size: None,
+                    source_app: None,
+                    source_bundle_id: None,
+                },
+                LiveClipRef {
+                    id: "txt_gemma_noise_65".into(),
+                    kind: ClipboardItemKind::Text,
+                    pinned: false,
+                    digest: "dt65".into(),
+                    file_paths: Vec::new(),
+                    sensitive: false,
+                    captured_at_ms: None,
+                    byte_size: None,
+                    source_app: None,
+                    source_bundle_id: None,
+                },
+                LiveClipRef {
+                    id: "txt_gemma_hit_85".into(),
+                    kind: ClipboardItemKind::Text,
+                    pinned: false,
+                    digest: "dt85".into(),
+                    file_paths: Vec::new(),
+                    sensitive: false,
+                    captured_at_ms: None,
+                    byte_size: None,
+                    source_app: None,
+                    source_bundle_id: None,
+                },
+            ],
+            allow_file_body: false,
+            allow_text_semantic: true,
+            allow_image_semantic: true,
+            limit: 10,
+            now_ms: None,
+            tz_offset_secs: 0,
+        };
+        let gemma_hits = search_clipboard_enriched(
+            Some(&index_db),
+            &vectors_db,
+            Some(&gemma_session),
+            &gemma_req,
+        )
+        .unwrap();
+        let hit_ids: HashSet<&str> = gemma_hits.iter().map(|h| h.id.as_str()).collect();
+        assert!(
+            !hit_ids.contains("img_noise_60"),
+            "0.60 Gemma image noise must be rejected"
+        );
+        assert!(
+            hit_ids.contains("img_hit_71"),
+            "0.71 Gemma image signal must pass"
+        );
+        assert!(
+            !hit_ids.contains("txt_gemma_noise_65"),
+            "0.65 Gemma text noise must be rejected"
+        );
+        assert!(
+            hit_ids.contains("txt_gemma_hit_85"),
+            "0.85 Gemma text signal must pass"
+        );
+
+        // 2. Local OpenAI text floor (0.28): 0.35 passes while 0.20 is rejected.
+        let openai_model = crate::local_openai::canonical_model_id("nomic-embed-text", 384);
+        index_clipboard_texts_with_encoder(
+            &vectors_db,
+            &[
+                ClipboardTextInput {
+                    id: "txt_openai_hit_35".into(),
+                    digest: "do35".into(),
+                    text: "openai moderate match".into(),
+                    sensitive: false,
+                },
+                ClipboardTextInput {
+                    id: "txt_openai_noise_20".into(),
+                    digest: "do20".into(),
+                    text: "openai low noise".into(),
+                    sensitive: false,
+                },
+            ],
+            &openai_model,
+            384,
+            16,
+            |_| {
+                Ok(vec![
+                    Some(vec_with_cosine_to_axis0(384, 0.35)),
+                    Some(vec_with_cosine_to_axis0(384, 0.20)),
+                ])
+            },
+        )
+        .unwrap();
+        let openai_session = GemmaSearchSession::open_local_openai_fixture_for_test(
+            &index_db,
+            openai_model,
+            384,
+            || unit_vec(384, 0),
+            None,
+        )
+        .unwrap();
+        let openai_req = ClipboardEnrichedRequest {
+            query: "moderate match".into(),
+            ui_filter: ClipboardKindFilter::All,
+            live_clips: vec![
+                LiveClipRef {
+                    id: "txt_openai_hit_35".into(),
+                    kind: ClipboardItemKind::Text,
+                    pinned: false,
+                    digest: "do35".into(),
+                    file_paths: Vec::new(),
+                    sensitive: false,
+                    captured_at_ms: None,
+                    byte_size: None,
+                    source_app: None,
+                    source_bundle_id: None,
+                },
+                LiveClipRef {
+                    id: "txt_openai_noise_20".into(),
+                    kind: ClipboardItemKind::Text,
+                    pinned: false,
+                    digest: "do20".into(),
+                    file_paths: Vec::new(),
+                    sensitive: false,
+                    captured_at_ms: None,
+                    byte_size: None,
+                    source_app: None,
+                    source_bundle_id: None,
+                },
+            ],
+            allow_file_body: false,
+            allow_text_semantic: true,
+            allow_image_semantic: false,
+            limit: 10,
+            now_ms: None,
+            tz_offset_secs: 0,
+        };
+        let openai_hits = search_clipboard_enriched(
+            Some(&index_db),
+            &vectors_db,
+            Some(&openai_session),
+            &openai_req,
+        )
+        .unwrap();
+        assert_eq!(openai_hits.len(), 1);
+        assert_eq!(openai_hits[0].id, "txt_openai_hit_35");
+
+        // 3. Adaptive image floor (>= 16 candidates, capped at 0.70):
+        //    16 background images clustered at 0.65..0.67 push adaptive floor above 0.67 while
+        //    remaining capped <= 0.70, rejecting 0.66 noise while keeping real 0.72 portrait match.
+        let adapt_db = tmp.0.join("adaptive-vectors.sqlite");
+        let mut live_adapt = Vec::new();
+        for batch in 0..2 {
+            let mut batch_inputs = Vec::new();
+            let mut batch_cos = Vec::new();
+            for j in 0..8 {
+                let idx = batch * 8 + j;
+                let id = format!("bg_{idx}");
+                let digest = format!("dbg_{idx}");
+                let cos = 0.655 + (idx as f32) * 0.001; // 0.655..0.670
+                batch_inputs.push(ClipboardImageInput {
+                    id: id.clone(),
+                    digest: digest.clone(),
+                    png_bytes: vec![0x89, b'P', b'N', b'G'],
+                    image_path: None,
+                });
+                batch_cos.push(cos);
+                live_adapt.push(LiveClipRef {
+                    id,
+                    kind: ClipboardItemKind::Image,
+                    pinned: false,
+                    digest,
+                    file_paths: Vec::new(),
+                    sensitive: false,
+                    captured_at_ms: None,
+                    byte_size: None,
+                    source_app: None,
+                    source_bundle_id: None,
+                });
+            }
+            index_clipboard_images_with_encoder(&adapt_db, &batch_inputs, 8, |_| {
+                Ok(batch_cos
+                    .iter()
+                    .map(|&c| Some(vec_with_cosine_to_axis0(crate::gemma::DIMENSIONS, c)))
+                    .collect())
+            })
+            .unwrap();
+        }
+        index_clipboard_images_with_encoder(
+            &adapt_db,
+            &[ClipboardImageInput {
+                id: "real_portrait_72".into(),
+                digest: "d_real".into(),
+                png_bytes: vec![0x89, b'P', b'N', b'G'],
+                image_path: None,
+            }],
+            8,
+            |_| {
+                Ok(vec![Some(vec_with_cosine_to_axis0(
+                    crate::gemma::DIMENSIONS,
+                    0.72,
+                ))])
+            },
+        )
+        .unwrap();
+        live_adapt.push(LiveClipRef {
+            id: "real_portrait_72".into(),
+            kind: ClipboardItemKind::Image,
+            pinned: false,
+            digest: "d_real".into(),
+            file_paths: Vec::new(),
+            sensitive: false,
+            captured_at_ms: None,
+            byte_size: None,
+            source_app: None,
+            source_bundle_id: None,
+        });
+
+        let adapt_hits = search_clipboard_enriched(
+            Some(&index_db),
+            &adapt_db,
+            Some(&gemma_session),
+            &ClipboardEnrichedRequest {
+                query: "img 人".into(),
+                ui_filter: ClipboardKindFilter::All,
+                live_clips: live_adapt,
+                allow_file_body: false,
+                allow_text_semantic: false,
+                allow_image_semantic: true,
+                limit: 20,
+                now_ms: None,
+                tz_offset_secs: 0,
+            },
+        )
+        .unwrap();
+        let adapt_ids: HashSet<&str> = adapt_hits.iter().map(|h| h.id.as_str()).collect();
+        assert!(adapt_ids.contains("real_portrait_72"));
+        assert!(
+            !adapt_ids.contains("bg_0"),
+            "0.655 background noise must be filtered by adaptive floor"
+        );
+        assert!(
+            !adapt_ids.contains("bg_5"),
+            "0.660 background noise must be filtered by adaptive floor"
+        );
+    }
+
+    #[test]
+    fn image_preprocess_skips_corrupt_sibling_without_aborting_batch() {
+        let tmp = TempDir::new("img-preprocess");
+        let db = tmp.0.join("clipboard-vectors.sqlite");
+        let mut received_lens = Vec::new();
+        let written = index_clipboard_images_with_preprocess(
+            &db,
+            &[
+                ClipboardImageInput {
+                    id: "bad_img".into(),
+                    digest: "dbad".into(),
+                    png_bytes: b"not-a-valid-image".to_vec(),
+                    image_path: None,
+                },
+                ClipboardImageInput {
+                    id: "good_img".into(),
+                    digest: "dgood".into(),
+                    png_bytes: vec![1, 2, 3, 4],
+                    image_path: None,
+                },
+            ],
+            4,
+            |raw| (raw.len() == 4).then(|| vec![9, 9]),
+            |slices| {
+                received_lens = slices.iter().map(|s| s.len()).collect();
+                Ok(vec![Some(unit_vec(crate::gemma::DIMENSIONS, 0))])
+            },
+        )
+        .unwrap();
+        assert_eq!(written, 1);
+        assert_eq!(received_lens, vec![2]);
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn real_thumbnail_downscales_oversized_retina_png_below_2mib() {
+        use flate2::{Compression, write::ZlibEncoder};
+        use std::io::Write;
+
+        // Build an uncompressed/noisy 900x900 RGB PNG (> 2 MiB raw PNG bytes) to prove
+        // `crate::image_decode::thumbnail` shrinks it well below `IMAGE_MAX_BYTES = 2 MiB`.
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFF_u32;
+            for &b in bytes {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = if (crc & 1) != 0 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            !crc
+        }
+        fn push_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(tag);
+            out.extend_from_slice(data);
+            let mut crc_buf = Vec::with_capacity(4 + data.len());
+            crc_buf.extend_from_slice(tag);
+            crc_buf.extend_from_slice(data);
+            out.extend_from_slice(&crc32(&crc_buf).to_be_bytes());
+        }
+        let (w, h) = (900_u32, 900_u32);
+        let row_bytes = w as usize * 3 + 1;
+        let mut raw_scanlines = vec![0u8; row_bytes * h as usize];
+        let mut seed: u32 = 0x9E37_79B9;
+        for row in raw_scanlines.chunks_exact_mut(row_bytes) {
+            for pixel in &mut row[1..] {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *pixel = (seed >> 24) as u8;
+            }
+        }
+        let mut z = ZlibEncoder::new(Vec::new(), Compression::none());
+        z.write_all(&raw_scanlines).unwrap();
+        let idat = z.finish().unwrap();
+        let mut big_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&w.to_be_bytes());
+        ihdr.extend_from_slice(&h.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit RGB
+        push_chunk(&mut big_png, b"IHDR", &ihdr);
+        push_chunk(&mut big_png, b"IDAT", &idat);
+        push_chunk(&mut big_png, b"IEND", &[]);
+        assert!(
+            big_png.len() > 2 * 1024 * 1024,
+            "fixture PNG must exceed 2 MiB IMAGE_MAX_BYTES, got {} bytes",
+            big_png.len()
+        );
+
+        let tmp = TempDir::new("retina-thumb");
+        let db = tmp.0.join("clipboard-vectors.sqlite");
+        let mut encoded_sizes = Vec::new();
+        let written = index_clipboard_images_with_preprocess(
+            &db,
+            &[
+                ClipboardImageInput {
+                    id: "corrupt_sibling".into(),
+                    digest: "dbad".into(),
+                    png_bytes: b"corrupt-png-bytes".to_vec(),
+                    image_path: None,
+                },
+                ClipboardImageInput {
+                    id: "retina_clip".into(),
+                    digest: "dretina".into(),
+                    png_bytes: big_png,
+                    image_path: None,
+                },
+            ],
+            4,
+            crate::image_decode::thumbnail,
+            |slices| {
+                encoded_sizes = slices.iter().map(|s| s.len()).collect();
+                Ok(vec![Some(unit_vec(crate::gemma::DIMENSIONS, 0))])
+            },
+        )
+        .unwrap();
+        assert_eq!(written, 1);
+        assert_eq!(encoded_sizes.len(), 1);
+        assert!(
+            encoded_sizes[0] < 2 * 1024 * 1024,
+            "thumbnail must shrink >2 MiB Retina PNG below IMAGE_MAX_BYTES, got {} bytes",
+            encoded_sizes[0]
+        );
     }
 }

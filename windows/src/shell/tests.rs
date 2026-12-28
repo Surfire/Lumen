@@ -9064,4 +9064,86 @@ fn v0170_rc2_single_cjk_img_eligibility_structured_filters_and_backfill_lifecycl
         .expect("ResultsUpdate for structured clipboard filter query");
     assert_eq!(filtered_items.len(), 1);
     assert_eq!(filtered_items[0].id, wechat_img.id);
+
+    // 5. Post-OCR secret screenshot vector cleanup: if an image vector was already written before
+    //    OCR discovered an OTP/secret, handle_clipboard_ocr_completed MUST purge it atomically.
+    {
+        let conn = rusqlite::Connection::open(&vdb).unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO clip_vector(clip_id, digest, model_id, modality, dims, vector, updated_at)
+             VALUES (?1, ?2, ?3, 'image', 2, X'00000000', 1)",
+            rusqlite::params![wechat_img.id, wechat_img.vector_digest(), lumen::IMAGE_MODEL_ID],
+        )
+        .unwrap();
+    }
+    let count_img_vec = || -> i64 {
+        let conn = rusqlite::Connection::open(&vdb).unwrap();
+        conn.query_row(
+            "SELECT COUNT(*) FROM clip_vector WHERE clip_id = ?1",
+            rusqlite::params![wechat_img.id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(count_img_vec(), 1);
+    let _ = core.handle_clipboard_ocr_completed(
+        &wechat_img.id,
+        Ok("您的验证码 654321，请勿泄露".to_string()),
+        true,
+    );
+    assert_eq!(
+        count_img_vec(),
+        0,
+        "post-OCR sensitive text detection must atomically purge any pre-existing image vector"
+    );
+
+    // 6. Windows HWND logical height preserves clipboard filter bar + filter hints strip (+32px)
+    //    even in Compact density (580px) when a half-typed filter like `cb k` yields 0 lexical hits.
+    core.settings_mut().panel_density = lumen_domain::panel_layout::PanelDensity::Compact;
+    let compact_metrics = core.settings.panel_layout_metrics();
+    let _ = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "cb ".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+        query_gen: 3,
+    });
+    assert!(!core.results.is_empty());
+    let (_, h_cb_no_hints) = core.current_logical_size();
+
+    let _ = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "cb sz".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+        query_gen: 4,
+    });
+    assert!(
+        core.results.is_empty(),
+        "half-typed `cb sz` has 0 lexical hits in this fixture"
+    );
+    let (_, h_cb_empty_with_hints) = core.current_logical_size();
+    let min_expected_empty_hints_h = compact_metrics.header_height
+        + compact_metrics.footer_height
+        + 32
+        + 32
+        + compact_metrics.empty_height;
+    assert!(
+        h_cb_empty_with_hints >= min_expected_empty_hints_h,
+        "empty clipboard query with active filter hints must reserve >= {min_expected_empty_hints_h}px (got {h_cb_empty_with_hints}px)"
+    );
+
+    // When a clipboard query with active filter hints DOES have matching results (e.g. `cb k` matches `sk-` / `cb a` matches "Architecture"),
+    // HWND height expands by +32px over the non-hint clipboard height so `#filter-hints-strip` never clips.
+    let _ = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "cb k".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+        query_gen: 5,
+    });
+    assert!(!core.results.is_empty());
+    let (_, h_cb_nonempty_with_hints) = core.current_logical_size();
+    assert_eq!(
+        h_cb_nonempty_with_hints,
+        h_cb_no_hints + 32,
+        "active clipboard filter hints must add +32px to non-empty clipboard HWND height"
+    );
 }

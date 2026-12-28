@@ -1945,14 +1945,28 @@ impl HostCore {
                 h = h.max(shell_chrome + 268);
             }
         }
-        let showing_filter_hints = !empty_query
+        let showing_search_filter_hints = !empty_query
             && !self.ai_card_open
             && !self.script_card_open
             && !self.is_clipboard_panel_mode()
             && crate::search::has_query_filter_hints(&self.query);
-        if showing_filter_hints {
-            h += 32;
-        }
+        let showing_clipboard_filter_hints = self.is_clipboard_panel_mode()
+            && !self.ai_card_open
+            && !self.script_card_open
+            && !self.script_arg_prompt_open
+            && matches!(self.overlay, OverlayState::None)
+            && !lumen_domain::clipboard_search::suggest_clipboard_filter_hints(
+                &self.query,
+                &self.clipboard.recent_source_apps(8),
+                self.is_zh(),
+            )
+            .is_empty();
+        let filter_hints_h = if showing_search_filter_hints || showing_clipboard_filter_hints {
+            32
+        } else {
+            0
+        };
+        h += filter_hints_h;
         let showing_pinned_snippets = empty_query
             && self.active_dialog.is_none()
             && !self.ai_card_open
@@ -1962,18 +1976,33 @@ impl HostCore {
             h += 36;
         }
         if self.is_clipboard_panel_mode()
-            && !self.results.is_empty()
+            && !self.ai_card_open
+            && !self.script_card_open
+            && !self.script_arg_prompt_open
             && matches!(self.overlay, OverlayState::None)
         {
-            w = w.max(metrics.clipboard_width);
-            let cb_min_h = shell_chrome
-                + if self.captured_context.is_some() {
-                    32
-                } else {
-                    0
-                }
-                + metrics.clipboard_body_height;
-            h = h.max(cb_min_h);
+            let ctx_h = if self.captured_context.is_some() {
+                32
+            } else {
+                0
+            };
+            const CLIPBOARD_FILTER_BAR_H: i32 = 32;
+            if !self.results.is_empty() {
+                w = w.max(metrics.clipboard_width);
+                let cb_min_h = shell_chrome
+                    + ctx_h
+                    + CLIPBOARD_FILTER_BAR_H
+                    + filter_hints_h
+                    + metrics.clipboard_body_height;
+                h = h.max(cb_min_h);
+            } else {
+                let cb_empty_min_h = shell_chrome
+                    + ctx_h
+                    + CLIPBOARD_FILTER_BAR_H
+                    + filter_hints_h
+                    + metrics.empty_height;
+                h = h.max(cb_empty_min_h);
+            }
         }
         if self.script_arg_prompt_open {
             h = h.max(

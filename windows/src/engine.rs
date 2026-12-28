@@ -2919,16 +2919,13 @@ impl EngineHandle {
                 let needs_open = guard
                     .as_ref()
                     .is_none_or(|(cached_cfg, _)| *cached_cfg != cfg);
-                if needs_open && self.db_path.exists() {
-                    let image_model = if allow_image_semantic {
-                        lumen::GemmaModel::installed(Some(&crate::paths::gemma_home())).ok()
-                    } else {
-                        None
-                    };
-                    if let Ok(opened) = SemanticSearchSession::open_local_openai(
-                        &self.db_path,
+                if needs_open {
+                    let db = self.db_path.exists().then_some(self.db_path.as_path());
+                    let gemma_home = crate::paths::gemma_home();
+                    if let Ok(opened) = SemanticSearchSession::open_local_openai_for_clipboard(
+                        db,
                         &cfg,
-                        image_model.as_ref(),
+                        Some(gemma_home.as_path()),
                     ) {
                         *guard = Some((cfg, Arc::new(opened)));
                     }
@@ -2942,7 +2939,7 @@ impl EngineHandle {
             }
         }
 
-        if self.gemma_stop_requested.load(Ordering::Acquire) || !self.db_path.exists() {
+        if self.gemma_stop_requested.load(Ordering::Acquire) {
             return None;
         }
         let session = {
@@ -2953,7 +2950,10 @@ impl EngineHandle {
                 if !st.has_model || !st.has_runtime {
                     return None;
                 }
-                let opened = GemmaSearchSession::open(&self.db_path, &model).ok()?;
+                let db = self.db_path.exists().then_some(self.db_path.as_path());
+                let opened = db
+                    .and_then(|path| GemmaSearchSession::open(path, &model).ok())
+                    .or_else(|| GemmaSearchSession::open_for_clipboard(db, &model).ok())?;
                 *guard = Some(Arc::new(opened));
             }
             guard.as_ref().map(Arc::clone)

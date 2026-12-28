@@ -915,6 +915,27 @@ fn open_semantic_session(config: &SemanticConfig) -> Result<OpenedSemantic> {
     Ok(OpenedSemantic::Gemma(Box::new(session)))
 }
 
+fn open_clipboard_semantic_session(config: &SemanticConfig) -> Result<OpenedSemantic> {
+    if let Ok(session) = open_semantic_session(config)
+        && matches!(session, OpenedSemantic::Gemma(_))
+    {
+        return Ok(session);
+    }
+    let db = config.db.exists().then_some(config.db.as_path());
+    let session = match &config.openai {
+        Some(openai) => GemmaSearchSession::open_local_openai_for_clipboard(
+            db,
+            openai,
+            config.gemma_home.as_deref(),
+        )?,
+        None => {
+            let model = GemmaModel::installed(config.gemma_home.as_deref())?;
+            GemmaSearchSession::open_for_clipboard(db, &model)?
+        }
+    };
+    Ok(OpenedSemantic::Gemma(Box::new(session)))
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lumen_semantic_search_json(
     handle: *mut LumenSemanticHandle,
@@ -1827,7 +1848,7 @@ pub unsafe extern "C" fn lumen_semantic_clipboard_search_json(
                     .lock()
                     .map_err(|_| anyhow::anyhow!("semantic session lock poisoned"))?;
                 if session_guard.is_none() {
-                    match open_semantic_session(&h.config) {
+                    match open_clipboard_semantic_session(&h.config) {
                         Ok(session) => *session_guard = Some(Arc::new(session)),
                         Err(_) if allow_file_body => {}
                         Err(err) => return Err(err),

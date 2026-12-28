@@ -2167,8 +2167,9 @@ private func testStateMachinesAndBanners(rng: inout SplitMix64) async throws {
     try Data(fakeScript.utf8).write(to: fakeBin)
     try propCheck(chmod(fakeBin.path, 0o755) == 0, "chmod fakeBin failed")
 
-    // Timeout recovery on LauncherEngine (b3c45cc)
-    let timeoutEngine = LauncherEngine(executable: fakeBin, database: dbURL, requestTimeout: .milliseconds(200))
+    // Timeout recovery on LauncherEngine (b3c45cc): "hang" sleeps 5s; use 800ms timeout so
+    // replacement python3 process startup on busy macOS CI runners never races the 200ms floor.
+    let timeoutEngine = LauncherEngine(executable: fakeBin, database: dbURL, requestTimeout: .milliseconds(800))
     defer { timeoutEngine.close() }
     var events: [String] = []
     var finished = false

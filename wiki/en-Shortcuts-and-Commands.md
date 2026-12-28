@@ -31,7 +31,7 @@ Bookmark this page as a compact daily cheat sheet for both **macOS** and **Windo
 | **Primary Action** | `↩` | `↩` | Open/reveal file, launch app, paste snippet, submit/copy `tr`/`qa`, run Quick Switch |
 | **Fill a file dialog** | Right-click or `⌘K` | Right-click or `Ctrl+K` | Choose the action for the intended app. Save As keeps the filename. Background dialogs require an explicit menu action. |
 | **Secondary Action / Replace Text** | `⌘↩` | `Ctrl+↩` | Swaps Open ↔ Reveal for regular files; replaces editable source text after `tr` |
-| **Context Actions Menu** | `⌘K` | `Ctrl+K` or `Alt+↩` | **Open in AI Tool… (Desktop & CLI)**, Copy File, Open in Terminal, Open With, Search in Folder, Pin App |
+| **Context Actions Menu** | `⌘K` or `→` at end of input | `Ctrl+K`, `Alt+↩`, or `→` at end of input | **Sort Results…**, **Open in AI Tool… (Desktop & CLI)**, Copy File, Open in Terminal, Open With, Search in Folder, Pin App; press `←` on root menu to return |
 | **Run as Administrator** | — | `Ctrl+Shift+↩` | Elevated on-demand launch for apps & local executables/scripts on Windows (Lumen stays zero-UAC; cloud placeholders blocked) |
 | **Drag Multi-Selected Files Out** | Drag selected row or multi-select bar (up to 32) | Drag selected row or multi-select bar (`>=6px`, up to 32) | Drag resident search hits, `img` results, or `cb` screenshots/files into chat, mail, browsers, or IDEs (zero cloud hydration) |
 | **Toggle Inline Right-Pane Preview** | `⌘Y` | `Ctrl+Y` | macOS opens a steady `960pt` `40/60` seamless glass split pane; `tab` search opens split preview by default |
@@ -44,7 +44,7 @@ Bookmark this page as a compact daily cheat sheet for both **macOS** and **Windo
 | **Strip Attached Context Banner** | `⌘⇧⌫` | `Ctrl+Shift+Backspace` | Preserves typed text; suppresses that clipboard copy from resurrecting |
 | **Copy File Name** | `⌘⇧C` | `Ctrl+Shift+C` | Copies selected item filename |
 | **Copy Full Path** | `⌘⌥C` | `Ctrl+Alt+C` | Copies selected item path |
-| **Clipboard / Snippet Actions** | `⇧↩` (actions menu in `cb`); `Shift+↑↓`/`⌘+Click` multi-select; `⌘/Ctrl+↩` paste & return; `⌫` delete confirm | `Shift+↩` (copy without paste); `Shift+↑↓`/`Ctrl+Click` multi-select; `Ctrl+↩` paste & return; `Delete` confirm | Supports inline edit, custom-separator merge, mixed RTFD/`CF_HTML` paste & age×type cleanup |
+| **Clipboard / Snippet Actions** | `⇧↩` (actions menu in `cb`); `Shift+↑↓`/`⌘+Click` multi-select; `⌘/Ctrl+↩` paste & return; `⌫` edits query, `⌦` / `⌘⌫` deletes item | `Shift+↩` (copy without paste); `Shift+↑↓`/`Ctrl+Click` multi-select; `Ctrl+↩` paste & return; `Backspace` edits query, `Delete` deletes item | Supports full-body search, background offline OCR, type chips & `Tab` filter/sort, inline edit, custom-separator merge, mixed RTFD/`CF_HTML` paste & age×type cleanup |
 
 ---
 
@@ -61,8 +61,8 @@ Bookmark this page as a compact daily cheat sheet for both **macOS** and **Windo
 | **`win`** (also `分屏` / `窗口` on Win) | Adaptive tiling, custom ratios, swap/rotate & batch restore (+ 6 optional global tiling hotkeys in Settings) | `win auto`, `win 21`, `win swap`, `win rotate`, `win restore` |
 | **`g`** | Google Search (enabled by default) | `g rust soa` |
 | **`gh` / `wiki` / `map`** | GitHub / Wikipedia / Google Maps (opt-in under Settings → Quicklinks) | `gh Surfire/Lumen`, `wiki Bayes` |
-| **`s:` / `size:`** | Sub-ms file size filter (with live Tab autocomplete) | `report s:>10mb`, `s:1mb..50mb pdf` |
-| **`m:` / `modified:`** | Sub-ms modified time filter (with live Tab autocomplete) | `m:today`, `contract m:week`, `m:>2026-01-01` |
+| **`s:` / `size:`** | Sub-ms file size filter or global sort (`Tab` autocomplete; also bare `big`/`small`) | `report s:>10mb`, `s:desc pdf`, `ext:pdf big` |
+| **`m:` / `modified:` / `time:`** | Sub-ms modified time filter or global sort (`Tab` autocomplete; also bare `new`/`old` & clipboard) | `m:today`, `contract time:desc`, `m:7d s:desc`, `cb new` |
 | **`kind:`** | Filter by category (`doc`, `image`, `video`, `audio`, `code`, `archive`, `folder`, `app`) | `kind:doc invoice`, `kind:folder design` |
 | **`ext:` / `.ext`** | Filter by extension | `ext:pdf proposal`, `.xlsx budget`, `proposal pdf` |
 | **`path:` / `/...` / `~/...`** | Filter by path prefix | `path:~/Work/ spec` |
@@ -72,11 +72,11 @@ Bookmark this page as a compact daily cheat sheet for both **macOS** and **Windo
 
 ---
 
-## 3. macOS vs. Windows Feature Parity (v0.16.0)
+## 3. macOS vs. Windows Feature Parity (v0.17.0)
 
-| Feature | macOS (`v0.16.0`) | Windows (`v0.16.0`) |
+| Feature | macOS (`v0.17.0`) | Windows (`v0.17.0`) |
 | :--- | :--- | :--- |
-| Rust `mmap` cold start, O(1) recent files, 2-char CJK bigram & non-blocking wake | ✅ `<db>-names.soa` + binary FFI + unified fusion + interruptible text search | ✅ `<db>-names.soa` + unified fusion + `query_gen`/`expected_id` safety + standalone `Win`/`RWin` |
+| Rust `mmap` cold start, global time/size sort, 2-char CJK bigram & non-blocking wake | ✅ `<db>-names.soa` + FFI v2 mtime/size + unified fusion & sort pill/menu | ✅ `<db>-names.soa` + unified fusion & sort pill/menu + Explorer FAYT + standalone `Win`/`RWin` |
 | Personal Agent 2.0 (`ai` window, parallel sessions, approvals, MCP) | ✅ Native SwiftUI + MRU streaming Markdown + approval-first Quick Ask writes | ✅ Shared WebView2 + **parallel multi-session runs** + O(1) streaming Markdown + MCP pool |
 | Active `CoarseIvf` ANN hybrid RRF RAG & multi-file AI | ✅ `872 B/vec` shortlist + `<5ms` 1..=5 file pre-assembly + `⌘1`–`⌘4` | ✅ `872 B/vec` shortlist + `Ctrl/Shift+Click`/`Ctrl+Shift+A` + `Ctrl+1`–`4` |
 | 3-step first-run onboarding, micro-motion & native surfaces | ✅ `LumenTheme`/`LumenMotion` + `960pt` 40/60 glass preview | ✅ `tokens.css` motion + Win11 Acrylic/Mica + 5s idle suspend |
@@ -91,7 +91,7 @@ Bookmark this page as a compact daily cheat sheet for both **macOS** and **Windo
 | Open/Save Dialog Quick Switch | ✅ Supported (incl. sandboxed sheets) | ✅ Supported (`IFileDialog` / `#32770` + Win11 tabs) |
 | Selection Pass-Through (incl. Electron/AGY), 60s clipboard & replace | ✅ Dual AX wake + `SystemWide` + deep BFS + `⌘↩` replace | ✅ UIA 64-hop + `FindAll` nested WebView docs + `Ctrl+↩` replace |
 | Dedicated Permanent Snippets (`{{date}}`, `{{clipboard}}`) | ✅ Supported | ✅ Supported |
-| Private Clipboard History (`cb`, off by default, v0.16.0 enhanced) | ✅ Direct hotkey + offline Vision OCR + 90s sensitive expiry + non-activating feedback HUD + multi-select drag/merge/RTFD | ✅ Direct hotkey + offline WinRT OCR + 90s sensitive expiry + Win32 feedback HUD + multi-select drag/merge/`CF_HTML` |
+| Private Clipboard History (`cb`, off by default, v0.17.0 upgrade) | ✅ Full-body & background offline Vision OCR/vector backfill + type chips & `Tab` filter/time sort + source app icons + quieter defaults + `Del`/`⌘⌫` delete + RTFD | ✅ Full-body & background offline WinRT OCR/vector backfill + type chips & `Tab` filter/time sort + source app icons + quieter defaults + `Delete` delete + `CF_HTML` |
 | Adaptive Window Tiling `win`, Swap/Rotate & 6 Optional Global Hotkeys | ✅ `win swap`/`rotate`/`rotate-ccw` + 6 optional global tiling hotkeys | ✅ `win swap`/`rotate`/`rotate-ccw` + 6 optional global tiling hotkeys (UIPI-safe skip) |
 | `tr` / Gemma 2, 1-Click Mira Discovery, Web Search & Headless CLI | ✅ Metal GPU + Mira discovery + opt-in `web_search`/`web_fetch` + `lumen search/agent --json` | ✅ Vulkan/AVX2 + Mira discovery + opt-in `web_search`/`web_fetch` + bundled `lumen.exe` |
 | Local Offline Image OCR | ✅ Apple Vision OCR (persistent `--batch` pool) | ✅ WinRT `Windows.Media.Ocr` |

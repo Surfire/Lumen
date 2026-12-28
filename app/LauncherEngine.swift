@@ -1185,6 +1185,52 @@ final class LauncherEngine {
         }
     }
 
+    /// Runs enriched clipboard search (indexed file-body lookup + text/image semantic scoring).
+    /// When both semantic flags are false, executes with a NULL handle and `index_db_path` only
+    /// so file-body lookup runs with zero model startup. Otherwise reuses the existing `semanticLane`.
+    func searchClipboardEnriched(
+        query: String,
+        uiFilter: ClipboardFilterKind,
+        vectorsDBPath: String,
+        liveClips: [ClipboardLiveClipRefDTO],
+        allowFileBody: Bool,
+        allowTextSemantic: Bool,
+        allowImageSemantic: Bool,
+        limit: Int = 50
+    ) async -> [ClipboardSearchHitDTO] {
+        guard allowFileBody || allowTextSemantic || allowImageSemantic, !liveClips.isEmpty else {
+            return []
+        }
+        nextID &+= 1
+        let request = ClipboardEnrichedSearchRequest(
+            id: nextID,
+            query: query,
+            ui_filter: uiFilter,
+            index_db_path: database.path,
+            vectors_db_path: vectorsDBPath,
+            live_clips: liveClips,
+            allow_file_body: allowFileBody,
+            allow_text_semantic: allowTextSemantic,
+            allow_image_semantic: allowImageSemantic,
+            limit: limit
+        )
+        if !allowTextSemantic && !allowImageSemantic {
+            let queue = rpcQueue
+            return await withCheckedContinuation { continuation in
+                queue.async {
+                    guard !Task.isCancelled else {
+                        continuation.resume(returning: [])
+                        return
+                    }
+                    let hits = (try? CoreSemanticWorker.clipboardSearchFileBodyOnly(request)) ?? []
+                    continuation.resume(returning: hits)
+                }
+            }
+        }
+        let lane = ensureSemanticLane()
+        return await lane.enqueueClipboardSearch(request)
+    }
+
     private func submit(_ query: String, mode: String, limit: Int,
                         to lane: ReferenceWritableKeyPath<LauncherEngine, SearchConnection?>,
                         command: [String], idleTimeout: Duration? = nil, complete: @escaping SearchCompletion) {
@@ -1450,6 +1496,205 @@ extension LauncherEngine {
             return nil
         }
         return reply.result
+    }
+}
+
+struct ClipboardVectorConfig: Equatable, Sendable {
+    let vectorsDBPath: String
+    let gemmaHome: String?
+    let projectorPath: String?
+    let openAIURL: String?
+    let openAIModel: String?
+    let allowLanHttp: Bool
+}
+
+struct ClipboardVectorTextInput: Encodable, Equatable, Sendable {
+    let id: String
+    let digest: String
+    let text: String
+    let sensitive: Bool
+}
+
+struct ClipboardVectorImageInput: Encodable, Equatable, Sendable {
+    let id: String
+    let digest: String
+    let png_b64: String?
+    let image_path: String?
+}
+
+struct ClipboardLiveClipRefDTO: Encodable, Equatable, Sendable {
+    let id: String
+    let kind: String
+    let pinned: Bool
+    let digest: String
+    let file_paths: [String]
+    let sensitive: Bool
+}
+
+struct ClipboardEnrichedSearchRequest: Encodable, Sendable {
+    let id: UInt64
+    let query: String
+    let ui_filter: ClipboardFilterKind
+    let index_db_path: String?
+    let vectors_db_path: String
+    let live_clips: [ClipboardLiveClipRefDTO]
+    let allow_file_body: Bool
+    let allow_text_semantic: Bool
+    let allow_image_semantic: Bool
+    let limit: Int
+}
+
+struct ClipboardEnrichedSearchReply: Decodable, Sendable {
+    let id: UInt64?
+    let hits: [ClipboardSearchHitDTO]?
+    let error: String?
+}
+
+/// Serialized off-MainActor wrappers around `lumen_clipboard_index_json` (`v0.17.0`).
+enum ClipboardVectorIndexer {
+    private static let queue = DispatchQueue(label: "io.github.surfire.lumen.clipboard.vectors", qos: .utility)
+
+    private struct IndexRequest: Encodable {
+        let op: String
+        let vectors_db_path: String
+        let gemma_home: String?
+        let projector: String?
+        let openai_url: String?
+        let openai_model: String?
+        let allow_lan_http: Bool?
+        let max_batch: Int?
+        let ids: [String]?
+        let texts: [ClipboardVectorTextInput]?
+        let images: [ClipboardVectorImageInput]?
+    }
+
+    private struct IndexReply: Decodable {
+        struct ResultBody: Decodable {
+            let processed: Int
+        }
+        let result: ResultBody?
+        let error: String?
+    }
+
+    private static func executeSync(_ request: IndexRequest) -> Int {
+        guard let reply: IndexReply = try? CoreFFI.decodeReply(request, call: { json in
+            lumen_clipboard_index_json(json)
+        }) else {
+            return 0
+        }
+        return reply.result?.processed ?? 0
+    }
+
+    private static func enqueue(_ request: IndexRequest) async -> Int {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                continuation.resume(returning: executeSync(request))
+            }
+        }
+    }
+
+    @discardableResult
+    static func indexTexts(
+        config: ClipboardVectorConfig,
+        texts: [ClipboardVectorTextInput],
+        maxBatch: Int = 16
+    ) async -> Int {
+        let safeTexts = texts.filter { !$0.sensitive && !ClipboardStore.isSensitiveText($0.text) }
+        guard !safeTexts.isEmpty, maxBatch > 0 else { return 0 }
+        let request = IndexRequest(
+            op: "index_texts",
+            vectors_db_path: config.vectorsDBPath,
+            gemma_home: config.gemmaHome,
+            projector: nil,
+            openai_url: config.openAIURL,
+            openai_model: config.openAIModel,
+            allow_lan_http: config.allowLanHttp ? true : nil,
+            max_batch: maxBatch,
+            ids: nil,
+            texts: safeTexts,
+            images: nil
+        )
+        return await enqueue(request)
+    }
+
+    @discardableResult
+    static func indexImages(
+        config: ClipboardVectorConfig,
+        images: [ClipboardVectorImageInput],
+        maxBatch: Int = 4
+    ) async -> Int {
+        guard !images.isEmpty, maxBatch > 0, let projector = config.projectorPath, !projector.isEmpty else {
+            return 0
+        }
+        let request = IndexRequest(
+            op: "index_images",
+            vectors_db_path: config.vectorsDBPath,
+            gemma_home: config.gemmaHome,
+            projector: projector,
+            openai_url: nil,
+            openai_model: nil,
+            allow_lan_http: nil,
+            max_batch: maxBatch,
+            ids: nil,
+            texts: nil,
+            images: images
+        )
+        return await enqueue(request)
+    }
+
+    @discardableResult
+    static func delete(vectorsDBPath: String, ids: [Int64]) async -> Int {
+        guard !ids.isEmpty else { return 0 }
+        let request = IndexRequest(
+            op: "delete",
+            vectors_db_path: vectorsDBPath,
+            gemma_home: nil,
+            projector: nil,
+            openai_url: nil,
+            openai_model: nil,
+            allow_lan_http: nil,
+            max_batch: nil,
+            ids: ids.map(String.init),
+            texts: nil,
+            images: nil
+        )
+        return await enqueue(request)
+    }
+
+    @discardableResult
+    static func prune(vectorsDBPath: String, liveIDs: [Int64]) async -> Int {
+        let request = IndexRequest(
+            op: "prune",
+            vectors_db_path: vectorsDBPath,
+            gemma_home: nil,
+            projector: nil,
+            openai_url: nil,
+            openai_model: nil,
+            allow_lan_http: nil,
+            max_batch: nil,
+            ids: liveIDs.map(String.init),
+            texts: nil,
+            images: nil
+        )
+        return await enqueue(request)
+    }
+
+    @discardableResult
+    static func clear(vectorsDBPath: String) async -> Int {
+        let request = IndexRequest(
+            op: "clear",
+            vectors_db_path: vectorsDBPath,
+            gemma_home: nil,
+            projector: nil,
+            openai_url: nil,
+            openai_model: nil,
+            allow_lan_http: nil,
+            max_batch: nil,
+            ids: nil,
+            texts: nil,
+            images: nil
+        )
+        return await enqueue(request)
     }
 }
 
@@ -2179,6 +2424,63 @@ final class CoreSemanticWorker: @unchecked Sendable {
         if let error = reply.error { throw SearchFailure(error) }
         return reply
     }
+
+    static func clipboardSearchFileBodyOnly(_ request: ClipboardEnrichedSearchRequest) throws -> [ClipboardSearchHitDTO] {
+        let reply: ClipboardEnrichedSearchReply = try CoreFFI.decodeReply(request) { json in
+            lumen_semantic_clipboard_search_json(nil, json)
+        }
+        guard reply.id == request.id || (reply.id == nil && reply.error != nil) else {
+            throw SearchFailure("Invalid clipboard search response from lumen core")
+        }
+        if let error = reply.error { throw SearchFailure(error) }
+        return reply.hits ?? []
+    }
+
+    func clipboardSearch(_ request: ClipboardEnrichedSearchRequest, generation: UInt64 = 0) throws -> [ClipboardSearchHitDTO] {
+        lock.lock()
+        guard generation >= minValidGeneration else {
+            lock.unlock()
+            throw SearchFailure("Semantic clipboard search cancelled")
+        }
+        let acquired: (box: SemanticHandleBox, raw: OpaquePointer)?
+        if let existing = handleBox, let raw = existing.acquire() {
+            acquired = (existing, raw)
+        } else {
+            handleBox = nil
+            if let opened = openRawHandleLocked() {
+                let created = SemanticHandleBox(opened)
+                if let raw = created.acquire() {
+                    handleBox = created
+                    acquired = (created, raw)
+                } else {
+                    acquired = nil
+                }
+            } else {
+                acquired = nil
+            }
+        }
+        if let acquired {
+            activeCallsGroup.enter()
+            lock.unlock()
+            defer {
+                acquired.box.release()
+                activeCallsGroup.leave()
+            }
+            let reply: ClipboardEnrichedSearchReply = try CoreFFI.decodeReply(request) { json in
+                lumen_semantic_clipboard_search_json(acquired.raw, json)
+            }
+            guard reply.id == request.id || (reply.id == nil && reply.error != nil) else {
+                throw SearchFailure("Invalid clipboard search response from lumen core")
+            }
+            if let error = reply.error { throw SearchFailure(error) }
+            return reply.hits ?? []
+        }
+        lock.unlock()
+        if request.allow_file_body {
+            return try Self.clipboardSearchFileBodyOnly(request)
+        }
+        return []
+    }
 }
 
 @MainActor
@@ -2232,6 +2534,25 @@ final class CoreSemanticLane {
         if isCompletelyIdle && idleWorkItem != nil {
             armIdleTimeout()
         }
+    }
+
+    /// Runs an enriched clipboard search on the existing semantic worker without spawning
+    /// a second model daemon, keeping the lane's idle eviction timer accurate.
+    func enqueueClipboardSearch(_ request: ClipboardEnrichedSearchRequest) async -> [ClipboardSearchHitDTO] {
+        idleWorkItem?.cancel()
+        idleWorkItem = nil
+        let capturedGeneration = generation
+        let worker = self.worker
+        let hits: [ClipboardSearchHitDTO] = await withCheckedContinuation { continuation in
+            worker.textQueue.async {
+                let result = (try? worker.clipboardSearch(request, generation: capturedGeneration)) ?? []
+                continuation.resume(returning: result)
+            }
+        }
+        if generation == capturedGeneration, isCompletelyIdle {
+            armIdleTimeout()
+        }
+        return hits
     }
 
     func enqueue(_ request: SearchRequest, explicit: Bool = false, complete: @escaping ServeCompletion) {

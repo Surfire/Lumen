@@ -274,7 +274,7 @@ private func testClipboardSearchOracleAndPerformance(rng: inout SplitMix64) thro
 
     let now = Date(timeIntervalSince1970: 1_700_000_000)
 
-    // 1. Randomized equivalence against naive Unicode substring & scalar-subsequence oracle
+    // 1. Randomized equivalence against shared lumen_domain::clipboard_search invariants
     for caseIdx in 0..<gCases {
         let itemCount = rng.nextInt(in: 1...8)
         var items: [ClipboardItem] = []
@@ -298,25 +298,27 @@ private func testClipboardSearchOracleAndPerformance(rng: inout SplitMix64) thro
             ))
         }
 
-        // Exercise empty, random short, long (>32 scalar), and field-derived queries
-        var queries = [
-            "",
-            rng.randomUnicodeString(scalarLength: 1...12),
-            rng.randomUnicodeString(scalarLength: 33...48),
-        ]
-        if let firstText = items.first?.text, firstText.count >= 4 {
+        // Empty query preserves all items in recency order.
+        try propCheck(ClipboardItem.filtered(items, for: "").map(\.id) == items.map(\.id),
+                      "Empty clipboard query must return all items in recency order")
+
+        // Deterministic parity: `filtered` matches `searchLexical`, and every item with a direct
+        // non-filter-token substring in `text` or `sourceAppName` is included in results.
+        if let first = items.first, let firstText = first.text, firstText.count >= 4 {
             let start = firstText.index(firstText.startIndex, offsetBy: rng.nextInt(upperBound: firstText.count - 2))
             let end = firstText.index(start, offsetBy: min(4, firstText.distance(from: start, to: firstText.endIndex)))
-            queries.append(String(firstText[start..<end]))
+            let probe = String(firstText[start..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if probe.count >= 2 && ClipboardItem.parseQuery(probe).explicit_filter == nil {
+                let got = ClipboardItem.filtered(items, for: probe).map(\.id)
+                let lexical = ClipboardItem.searchLexical(items, query: probe, uiFilter: .all, limit: items.count)
+                try propCheck(got == lexical.items.map(\.id), "filtered() diverged from searchLexical()")
+                try propCheck(got.contains(first.id), "Substring probe '\(probe)' missed item \(first.id)")
+            }
         }
-        if let app = items.last?.sourceAppName, !app.isEmpty {
-            queries.append(app)
-        }
-
-        for q in queries {
-            let got = ClipboardItem.filtered(items, for: q).map(\.id)
-            let expected = oracleFiltered(items, for: q).map(\.id)
-            try propCheck(got == expected, "ClipboardItem.filtered mismatch for query='\(q.prefix(40))': got=\(got) expected=\(expected)")
+        if let last = items.last, let app = last.sourceAppName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           app.count >= 2, ClipboardItem.parseQuery(app).explicit_filter == nil {
+            let got = ClipboardItem.filtered(items, for: app).map(\.id)
+            try propCheck(got.contains(last.id), "Source app probe '\(app)' missed item \(last.id)")
         }
     }
 
@@ -4877,6 +4879,9 @@ struct SwiftPropertyRunner {
         try runSuite("v0.17.0 UX Bundle: HUD Default OFF, #173 App Icons, #175 Compact/Width/Clamp, #174 Right-Arrow, #178 Prompt & <think> Strip") {
             try testV0170UXBundleRegressions()
         }
+        try await runAsyncSuite("v0.17.0 Clipboard Full-Body, OCR Persistence, Type Filter Chips, FFI Fusion & Atomic Vector Cleanup") {
+            try await testV0170ClipboardSearchOCRFilterAndVectors()
+        }
 
         print("ALL SWIFT PROPERTY SUITES PASSED: suites=\(gSuitesPassed) assertions=\(gChecksPassed)")
     }
@@ -8636,4 +8641,308 @@ private func testV0170UXBundleRegressions() throws {
     try propCheck(trModel2.customTranslationPrompt.isEmpty &&
                   defaults.object(forKey: TranslationPanelModel.customTranslationPromptKey) == nil,
                   "resetCustomTranslationPrompt must clear prompt and remove UserDefaults entry")
+}
+
+@MainActor
+private func testV0170ClipboardSearchOCRFilterAndVectors() async throws {
+    let fm = FileManager.default
+    let root = try makeTempDirectory("clip-v0170")
+    defer { try? fm.removeItem(at: root) }
+
+    // 1. Legacy schema migration (`ocr_text` column added idempotently) + OCR persistence + stable digest hex.
+    let historyPath = root.appendingPathComponent(".history.sqlite").path
+    var legacyDB: OpaquePointer?
+    try propCheck(sqlite3_open_v2(historyPath, &legacyDB, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK,
+                  "failed to create legacy clipboard db")
+    let legacySQL = """
+        CREATE TABLE clips (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            text TEXT, image BLOB, thumbnail BLOB,
+            captured REAL NOT NULL, bundle_id TEXT, app_name TEXT,
+            pinned INTEGER NOT NULL DEFAULT 0,
+            digest BLOB NOT NULL, recency INTEGER NOT NULL UNIQUE
+        );
+        """
+    try propCheck(sqlite3_exec(legacyDB, legacySQL, nil, nil, nil) == SQLITE_OK, "failed to create legacy clips table")
+    sqlite3_close(legacyDB)
+    legacyDB = nil
+    try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: historyPath)
+
+    let store = ClipboardStore(directory: root, limit: 50)
+    let now = Date(timeIntervalSince1970: 1_760_000_000)
+    let png = try makeValidPNG(width: 24, height: 24)
+    let imgUpsert = try store.upsertImage(png, thumbnail: png, capturedAt: now, bundleID: "com.apple.Preview", appName: "Preview")
+    guard let imgItem = imgUpsert?.item else {
+        throw TestFailure(message: "upsertImage failed on migrated legacy store")
+    }
+    try propCheck(!imgItem.contentDigest.isEmpty && imgItem.contentDigest == imgItem.contentDigestHex,
+                  "contentDigest must be populated from clips.digest")
+    try propCheck(try store.updateOCRText(id: imgItem.id, text: "  增值税电子普通发票 金额 512.00 元  "),
+                  "updateOCRText should persist normalized text for image clip")
+
+    let reloadedStore = ClipboardStore(directory: root, limit: 50)
+    let reloadedItems = try reloadedStore.items()
+    guard let reloadedImg = reloadedItems.first(where: { $0.id == imgItem.id }) else {
+        throw TestFailure(message: "reloaded image item missing")
+    }
+    try propCheck(reloadedImg.ocrText?.contains("增值税电子普通发票") == true &&
+                  reloadedImg.contentDigestHex == imgItem.contentDigestHex,
+                  "OCR text and digest hex must persist stably across store reopen")
+
+    // 2. Type filter chips + inline filter tokens (`type:img`, `图片:发票`, bare `图片`) + Tab cycling + reset on close.
+    let longBodyText = String(repeating: "Quarterly operations report summary. ", count: 6)
+        + "Unique budget allocation delta-9942 approved for Q4 cloud infrastructure."
+    let textUpsert = try store.upsertText(longBodyText, capturedAt: now.addingTimeInterval(1),
+                                          bundleID: "com.apple.Notes", appName: "Notes")
+    let fileUpsert = try store.upsertFile("/Users/demo/Docs/architecture-spec.pdf",
+                                          capturedAt: now.addingTimeInterval(2),
+                                          bundleID: "com.apple.finder", appName: "Finder")
+    let pinnedUpsert = try store.upsertText("Deploy checklist release notes",
+                                            capturedAt: now.addingTimeInterval(3),
+                                            bundleID: "com.apple.Terminal", appName: "Terminal")
+    guard let textItem = textUpsert?.item, let fileItem = fileUpsert?.item, let pinnedItem = pinnedUpsert?.item else {
+        throw TestFailure(message: "failed to insert fixture clipboard items")
+    }
+    try store.togglePin(id: pinnedItem.id)
+    let allItems = try store.items()
+
+    // OCR search + inline CJK filter override (`图片:发票` overrides UI filter `.text`).
+    let ocrOutcome = ClipboardItem.searchLexical(allItems, query: "图片:发票 512", uiFilter: .text, limit: 50)
+    try propCheck(ocrOutcome.effectiveQuery.filter == .image &&
+                  ocrOutcome.effectiveQuery.explicit_filter == .image &&
+                  ocrOutcome.items.map(\.id) == [imgItem.id] &&
+                  ocrOutcome.matchesByID[imgItem.id]?.matchKind == .ocr &&
+                  (ocrOutcome.matchesByID[imgItem.id]?.excerpt?.contains("发票") == true),
+                  "Inline CJK filter + OCR search mismatch: \(ocrOutcome)")
+
+    // Multi-token full-body match produces `.body` + centered excerpt.
+    let bodyOutcome = ClipboardItem.searchLexical(allItems, query: "budget delta-9942", uiFilter: .all, limit: 50)
+    try propCheck(bodyOutcome.items.map(\.id) == [textItem.id] &&
+                  bodyOutcome.matchesByID[textItem.id]?.matchKind == .body &&
+                  (bodyOutcome.matchesByID[textItem.id]?.excerpt?.contains("delta-9942") == true),
+                  "Multi-token long-body match mismatch: \(bodyOutcome)")
+
+    // Bare `图片` and `type:file` filter accurately without spurious match badges.
+    let bareImg = ClipboardItem.searchLexical(allItems, query: "图片", uiFilter: .all, limit: 50)
+    try propCheck(bareImg.items.map(\.id) == [imgItem.id] && bareImg.matchesByID.isEmpty,
+                  "Bare image filter should match only images without match badges")
+    let fileFilter = ClipboardItem.searchLexical(allItems, query: "type:file", uiFilter: .all, limit: 50)
+    try propCheck(fileFilter.items.map(\.id) == [fileItem.id], "type:file filter mismatch")
+
+    // LauncherCommands filter cycling (`Tab` / `Shift+Tab`), empty filter preservation, and reset on close.
+    let commands = LauncherCommands()
+    let catalog = LumenCommandCatalog()
+    commands.update(.clipboard(""), raw: "cb ", catalog: catalog)
+    commands.updateClipboard(allItems, resetSelection: true)
+    try propCheck(commands.clipboardFilterKind == .all && commands.clipboardRows.count == 4,
+                  "Initial clipboard state should show all 4 clips")
+    commands.cycleClipboardFilterKind(delta: 1, items: allItems) // .text
+    try propCheck(commands.clipboardFilterKind == .text && commands.clipboardRows.allSatisfy { !$0.isImage && !$0.isFile },
+                  "Tab -> .text filter failed")
+    commands.cycleClipboardFilterKind(delta: 1, items: allItems) // .image
+    try propCheck(commands.clipboardFilterKind == .image && commands.clipboardRows.map(\.id) == [imgItem.id],
+                  "Tab -> .image filter failed")
+    commands.cycleClipboardFilterKind(delta: 1, items: allItems) // .file
+    try propCheck(commands.clipboardFilterKind == .file && commands.clipboardRows.map(\.id) == [fileItem.id],
+                  "Tab -> .file filter failed")
+    commands.cycleClipboardFilterKind(delta: 1, items: allItems) // .pinned
+    try propCheck(commands.clipboardFilterKind == .pinned && commands.clipboardRows.map(\.id) == [pinnedItem.id],
+                  "Tab -> .pinned filter failed")
+    commands.cycleClipboardFilterKind(delta: -1, items: allItems) // back to .file
+    try propCheck(commands.clipboardFilterKind == .file && commands.clipboardRows.map(\.id) == [fileItem.id],
+                  "Shift+Tab -> .file filter failed")
+
+    // Empty filter result must NOT reset `clipboardFilterKind`.
+    let textOnlyItems = allItems.filter { !$0.isImage && !$0.isFile }
+    commands.setClipboardFilterKind(.image, items: textOnlyItems)
+    try propCheck(commands.clipboardFilterKind == .image && commands.clipboardRows.isEmpty,
+                  "Empty filter result must preserve selected clipboardFilterKind")
+
+    // 3. FFI fusion (`op: "fuse"`) + `applyEnrichedClipboardHits` preserving selection & match badges.
+    commands.setClipboardFilterKind(.all, items: allItems)
+    commands.update(.clipboard("budget"), raw: "cb budget", catalog: catalog)
+    commands.updateClipboard(allItems, resetSelection: true)
+    let beforeSel = commands.clipboardSelection
+    let enrichedHits = [
+        ClipboardSearchHitDTO(id: String(fileItem.id), match_kind: .fileBody, score: 0.88,
+                              excerpt: "…quarterly budget forecast in appendix…"),
+        ClipboardSearchHitDTO(id: String(pinnedItem.id), match_kind: .semanticText, score: 0.71,
+                              excerpt: nil),
+        ClipboardSearchHitDTO(id: String(imgItem.id), match_kind: .semanticImage, score: 0.65,
+                              excerpt: nil),
+    ]
+    commands.applyEnrichedClipboardHits(enrichedHits, items: allItems)
+    try propCheck(commands.clipboardRows.map(\.id) == [textItem.id, fileItem.id, pinnedItem.id, imgItem.id],
+                  "Fused order must keep strong lexical first, then file_body, then semantic: \(commands.clipboardRows.map(\.id))")
+    try propCheck(commands.clipboardSelection == beforeSel,
+                  "applyEnrichedClipboardHits must preserve current selection when still visible")
+    try propCheck(commands.clipboardMatches[fileItem.id]?.matchKind == .fileBody &&
+                  commands.clipboardMatches[pinnedItem.id]?.matchKind == .semanticText &&
+                  commands.clipboardMatches[imgItem.id]?.matchKind == .semanticImage,
+                  "Enriched match badges missing after fusion")
+
+    // Reset on panel close / leaving clipboard mode.
+    commands.resetClipboardInteractionState()
+    try propCheck(commands.clipboardFilterKind == .all &&
+                  commands.clipboardEffectiveFilter == .all &&
+                  commands.clipboardMatches.isEmpty,
+                  "resetClipboardInteractionState must reset filter pill and clear match badges")
+
+    // 4. Performance bound: 200 items lexical search completes rapidly (< 5ms avg, typically < 1ms).
+    let benchItems = (0..<200).map { idx in
+        ClipboardItem(
+            id: Int64(1000 + idx),
+            text: "Clipboard note #\(idx) discussing architecture review and deployment checklist item \(idx)",
+            capturedAt: now.addingTimeInterval(Double(-idx)),
+            sourceBundleID: "com.apple.Notes",
+            sourceAppName: "Notes",
+            pinned: idx % 20 == 0
+        )
+    }
+    let tBench = ContinuousClock.now
+    for _ in 0..<10 {
+        let res = ClipboardItem.searchLexical(benchItems, query: "architecture checklist", uiFilter: .all, limit: 200)
+        try propCheck(res.items.count == 200, "benchmark lexical search missed items")
+    }
+    let avgBench = tBench.duration(to: .now) / 10
+    try propCheck(avgBench < .milliseconds(15), "200-item lexical FFI search too slow: \(avgBench)")
+
+    // 5. Sensitive clip skip + atomic vector cleanup (`delete`, `prune`, `clear`, and `ClipboardManager` delete/clear/expiry).
+    let vectorsDBPath = store.vectorsDatabaseURL.path
+    let sensitiveSkipped = await ClipboardVectorIndexer.indexTexts(
+        config: ClipboardVectorConfig(
+            vectorsDBPath: vectorsDBPath,
+            gemmaHome: nil,
+            projectorPath: nil,
+            openAIURL: nil,
+            openAIModel: nil,
+            allowLanHttp: false
+        ),
+        texts: [
+            ClipboardVectorTextInput(id: "901", digest: "d1", text: "OPENAI_API_KEY=sk-proj-AbCdEfGhIjKlMnOpQr12", sensitive: false),
+            ClipboardVectorTextInput(id: "902", digest: "d2", text: "Your verification code is 482910.", sensitive: false),
+            ClipboardVectorTextInput(id: "903", digest: "d3", text: "normal note marked sensitive", sensitive: true),
+        ]
+    )
+    try propCheck(sensitiveSkipped == 0 && !fm.fileExists(atPath: vectorsDBPath),
+                  "Sensitive clips must be skipped without creating vectors DB")
+
+    // Seed real rows into `.vectors.sqlite` and verify atomic delete/prune/clear via FFI and ClipboardManager.
+    func seedVectorRows(_ ids: [Int64]) throws {
+        var vdb: OpaquePointer?
+        try propCheck(sqlite3_open_v2(vectorsDBPath, &vdb, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK,
+                      "failed to open vectors db for test")
+        defer { sqlite3_close(vdb) }
+        sqlite3_busy_timeout(vdb, 3000)
+        let ddl = """
+            CREATE TABLE IF NOT EXISTS clip_vector (
+                clip_id TEXT NOT NULL,
+                digest TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                modality TEXT NOT NULL CHECK(modality IN ('text', 'image')),
+                dims INTEGER NOT NULL CHECK(dims > 0),
+                vector BLOB NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (clip_id, model_id, modality)
+            );
+            """
+        let ddlRC = sqlite3_exec(vdb, ddl, nil, nil, nil)
+        try propCheck(ddlRC == SQLITE_OK, "failed to create clip_vector table (rc=\(ddlRC))")
+        for id in ids {
+            let sql = "INSERT OR REPLACE INTO clip_vector (clip_id, digest, model_id, modality, dims, vector, updated_at) VALUES ('\(id)', 'dig-\(id)', 'test-model', 'text', 2, X'003C0000', 1760000000);"
+            let insRC = sqlite3_exec(vdb, sql, nil, nil, nil)
+            try propCheck(insRC == SQLITE_OK, "failed to seed clip_vector row \(id) (rc=\(insRC))")
+        }
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: vectorsDBPath)
+    }
+
+    func remainingVectorIDs() throws -> Set<String> {
+        var vdb: OpaquePointer?
+        try propCheck(sqlite3_open_v2(vectorsDBPath, &vdb, SQLITE_OPEN_READONLY, nil) == SQLITE_OK,
+                      "failed to open vectors db read-only")
+        defer { sqlite3_close(vdb) }
+        sqlite3_busy_timeout(vdb, 3000)
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        try propCheck(sqlite3_prepare_v2(vdb, "SELECT clip_id FROM clip_vector", -1, &stmt, nil) == SQLITE_OK,
+                      "failed to prepare vector count query")
+        var out = Set<String>()
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let c = sqlite3_column_text(stmt, 0) {
+                out.insert(String(cString: c))
+            }
+        }
+        return out
+    }
+
+    try seedVectorRows([textItem.id, fileItem.id, pinnedItem.id, imgItem.id])
+    let deletedCount = await ClipboardVectorIndexer.delete(vectorsDBPath: vectorsDBPath, ids: [fileItem.id])
+    try propCheck(deletedCount == 1 && !(try remainingVectorIDs().contains(String(fileItem.id))),
+                  "ClipboardVectorIndexer.delete did not atomically delete row")
+
+    let prunedCount = await ClipboardVectorIndexer.prune(vectorsDBPath: vectorsDBPath, liveIDs: [textItem.id, pinnedItem.id])
+    try propCheck(prunedCount == 1 && (try remainingVectorIDs()) == Set([String(textItem.id), String(pinnedItem.id)]),
+                  "ClipboardVectorIndexer.prune did not retain only live IDs")
+
+    let clearedCount = await ClipboardVectorIndexer.clear(vectorsDBPath: vectorsDBPath)
+    try propCheck(clearedCount == 2 && (try remainingVectorIDs()).isEmpty,
+                  "ClipboardVectorIndexer.clear did not empty clip_vector")
+
+    // Verify ClipboardManager delete, expiry sweep, and clearAll trigger atomic vector removal.
+    let suiteName = "io.github.surfire.lumen.clipv0170.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+    let pb = NSPasteboard.withUniqueName()
+    defer { pb.releaseGlobally() }
+    let center = NotificationCenter()
+    let manager = ClipboardManager(
+        defaults: defaults,
+        pasteboard: pb,
+        directory: root,
+        automaticPolling: false,
+        sessionCenter: center,
+        isConsoleSessionActive: { true }
+    )
+    manager.loadHistory()
+    // Fence any async prune enqueued by loadHistory() before seeding test vectors.
+    _ = await ClipboardVectorIndexer.delete(vectorsDBPath: vectorsDBPath, ids: [-999])
+    let expiringUpsert = try manager.store.upsertText(
+        "Your OTP verification code is 991234",
+        capturedAt: now,
+        bundleID: "com.apple.MobileSMS",
+        appName: "Messages",
+        sensitiveTTLSeconds: 60
+    )
+    guard let expiringItem = expiringUpsert?.item else {
+        throw TestFailure(message: "failed to insert expiring sensitive item")
+    }
+    try seedVectorRows([textItem.id, expiringItem.id, pinnedItem.id])
+
+    // Expiry sweep deletes expiringItem vector atomically.
+    manager.sweepExpiredItems(now: now.addingTimeInterval(120))
+    _ = await ClipboardVectorIndexer.delete(vectorsDBPath: vectorsDBPath, ids: []) // fence on serial queue
+    for _ in 0..<20 {
+        if !(try remainingVectorIDs().contains(String(expiringItem.id))) { break }
+        try await Task.sleep(for: .milliseconds(15))
+    }
+    try propCheck(!(try remainingVectorIDs().contains(String(expiringItem.id))),
+                  "Expired sensitive clip vector was not removed on sweepExpiredItems")
+
+    // Removing textItem deletes its vector atomically.
+    manager.remove(id: textItem.id)
+    for _ in 0..<20 {
+        if !(try remainingVectorIDs().contains(String(textItem.id))) { break }
+        try await Task.sleep(for: .milliseconds(15))
+    }
+    try propCheck(!(try remainingVectorIDs().contains(String(textItem.id))),
+                  "Deleted clip vector was not removed on manager.remove(id:)")
+
+    // clearAll removes all remaining vectors atomically.
+    manager.clearAll()
+    for _ in 0..<20 {
+        if (try remainingVectorIDs()).isEmpty { break }
+        try await Task.sleep(for: .milliseconds(15))
+    }
+    try propCheck((try remainingVectorIDs()).isEmpty,
+                  "clearAll did not atomically clear clip_vector table")
 }

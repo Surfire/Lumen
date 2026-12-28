@@ -1,0 +1,1648 @@
+//! Private clipboard vector cache (`clipboard-vectors.sqlite`) and enriched search engine.
+//!
+//! Shared by macOS (via C FFI in `src/ffi.rs`) and Windows (direct Rust calls):
+//! - Stores compact L2-normalized IEEE 754 f16 vectors in an owner-only (`0o600` on Unix)
+//!   SQLite database configured with `secure_delete = ON` and `auto_vacuum = FULL`.
+//! - Strictly skips sensitive clipboard text (secrets, API keys, JWTs, PEM private keys, OTPs)
+//!   before any model worker is started or written to disk.
+//! - Runs zero-filesystem-read enriched search combining `index.sqlite` file-body lookup
+//!   (`availability IN ('local', 'provider_metadata_only')`) with text and image semantic scoring
+//!   reusing the active [`GemmaSearchSession`] without ever loading `mmproj` on the query path.
+
+use crate::{
+    GemmaModel, GemmaSearchSession, LocalOpenAiConfig, LocalOpenAiWorker, absolute,
+    content::has_table,
+    diagnose::read_snapshot,
+    open_private_file, open_read, secure_dir,
+    vector::{dot_blob_f32, pack},
+};
+use anyhow::{Context, Result, bail, ensure};
+use lumen_domain::{
+    clipboard_policy::is_sensitive_expiring_text,
+    clipboard_search::{
+        ClipboardItemKind, ClipboardKindFilter, ClipboardMatchKind, ClipboardSearchHit,
+        DEFAULT_EXCERPT_MAX_CHARS, build_match_excerpt, fold_search_text, item_matches_filter,
+        matches_all_terms, parse_clipboard_query,
+    },
+};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+/// Maximum UTF-8 byte length of clipboard text passed to an embedding worker.
+const MAX_CLIPBOARD_EMBED_BYTES: usize = 4096;
+/// Maximum raw image bytes accepted for clipboard image embedding (16 MiB).
+const MAX_CLIPBOARD_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
+/// Minimum cosine similarity for clipboard text semantic matches.
+const TEXT_SEMANTIC_MIN_COSINE: f32 = 0.28;
+/// Minimum cosine similarity for already-indexed file document semantic matches.
+const FILE_SEMANTIC_MIN_COSINE: f32 = 0.30;
+/// Minimum cosine similarity for clipboard & file image semantic matches.
+const IMAGE_SEMANTIC_MIN_COSINE: f32 = 0.22;
+
+const CLIP_VECTOR_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS clip_vector (
+        clip_id TEXT NOT NULL,
+        digest TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        modality TEXT NOT NULL CHECK(modality IN ('text', 'image')),
+        dims INTEGER NOT NULL CHECK(dims > 0),
+        vector BLOB NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (clip_id, model_id, modality)
+    );
+    CREATE INDEX IF NOT EXISTS idx_clip_vector_model ON clip_vector(model_id, modality);
+";
+
+/// Input payload for background clipboard text embedding.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClipboardTextInput {
+    pub id: String,
+    pub digest: String,
+    pub text: String,
+    #[serde(default)]
+    pub sensitive: bool,
+}
+
+/// Input payload for background clipboard image embedding.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClipboardImageInput {
+    pub id: String,
+    pub digest: String,
+    #[serde(default)]
+    pub png_bytes: Vec<u8>,
+    #[serde(default)]
+    pub image_path: Option<PathBuf>,
+}
+
+/// Active text embedding backend for background clipboard text indexing.
+pub enum ClipboardEmbedBackend<'a> {
+    Gemma(&'a GemmaModel),
+    LocalOpenAi(&'a LocalOpenAiConfig),
+}
+
+/// Lightweight live clipboard reference passed into enriched search (zero raw text needed).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LiveClipRef {
+    pub id: String,
+    pub kind: ClipboardItemKind,
+    #[serde(default)]
+    pub pinned: bool,
+    pub digest: String,
+    #[serde(default)]
+    pub file_paths: Vec<String>,
+    #[serde(default)]
+    pub sensitive: bool,
+}
+
+/// Request payload for [`search_clipboard_enriched`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClipboardEnrichedRequest {
+    pub query: String,
+    #[serde(default)]
+    pub ui_filter: ClipboardKindFilter,
+    #[serde(default)]
+    pub live_clips: Vec<LiveClipRef>,
+    #[serde(default = "default_true")]
+    pub allow_file_body: bool,
+    #[serde(default = "default_true")]
+    pub allow_text_semantic: bool,
+    #[serde(default = "default_true")]
+    pub allow_image_semantic: bool,
+    #[serde(default = "default_enriched_limit")]
+    pub limit: usize,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_enriched_limit() -> usize {
+    50
+}
+
+fn unix_timestamp_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
+    if input.len() <= max_bytes {
+        return input;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    &input[..end]
+}
+
+fn l2_normalize(values: &[f32]) -> Option<Vec<f32>> {
+    if values.is_empty() || values.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let norm_sq: f64 = values.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+    let norm = norm_sq.sqrt();
+    if !norm.is_finite() || norm <= 1e-12 {
+        return None;
+    }
+    Some(
+        values
+            .iter()
+            .map(|&v| (f64::from(v) / norm) as f32)
+            .collect(),
+    )
+}
+
+/// Returns `true` if a clipboard text item is eligible for vector indexing (strictly non-sensitive).
+pub fn is_text_eligible_for_embedding(item: &ClipboardTextInput) -> bool {
+    !item.sensitive
+        && !item.id.trim().is_empty()
+        && !item.digest.trim().is_empty()
+        && !item.text.trim().is_empty()
+        && !is_sensitive_expiring_text(&item.text)
+}
+
+fn open_vectors_write(vectors_db: &Path) -> Result<Connection> {
+    let vectors_db = absolute(vectors_db)?;
+    if let Some(parent) = vectors_db.parent().filter(|p| !p.as_os_str().is_empty()) {
+        secure_dir(parent)?;
+    }
+    // Enforce owner-only 0o600 regular file (and non-symlink) before SQLite creates WAL files.
+    let _guard_file =
+        open_private_file(&vectors_db).context("open private clipboard vectors db")?;
+    let conn = Connection::open_with_flags(&vectors_db, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    conn.busy_timeout(Duration::from_secs(3))?;
+    // Set auto_vacuum=FULL before creating tables on a brand-new database.
+    let page_count: i64 = conn.pragma_query_value(None, "page_count", |r| r.get(0))?;
+    if page_count == 0 {
+        conn.pragma_update(None, "auto_vacuum", "FULL")?;
+    }
+    conn.pragma_update(None, "secure_delete", "ON")?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.execute_batch(CLIP_VECTOR_SCHEMA)?;
+    Ok(conn)
+}
+
+fn open_vectors_read(vectors_db: &Path) -> Result<Option<Connection>> {
+    let vectors_db = absolute(vectors_db)?;
+    if !vectors_db.exists() {
+        return Ok(None);
+    }
+    let meta = fs::symlink_metadata(&vectors_db)?;
+    if !meta.is_file() {
+        bail!("clipboard vectors db is not a regular file");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if crate::platform::is_windows_reparse_point(meta.file_attributes()) {
+            bail!("clipboard vectors db must not be a reparse point");
+        }
+    }
+    let conn = Connection::open_with_flags(&vectors_db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(Duration::from_secs(3))?;
+    if !has_table(&conn, "clip_vector")? {
+        return Ok(None);
+    }
+    Ok(Some(conn))
+}
+
+/// Atomically delete cached vectors for the specified clipboard item IDs.
+pub fn delete_clips(vectors_db: &Path, ids: &[String]) -> Result<usize> {
+    if ids.is_empty() || !vectors_db.exists() {
+        return Ok(0);
+    }
+    let mut conn = open_vectors_write(vectors_db)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut deleted = 0usize;
+    {
+        let mut stmt = tx.prepare_cached("DELETE FROM clip_vector WHERE clip_id = ?1")?;
+        for id in ids {
+            deleted += stmt.execute(params![id])?;
+        }
+    }
+    tx.commit()?;
+    Ok(deleted)
+}
+
+/// Atomically prune all cached vectors whose `clip_id` is NOT in `live_ids`.
+/// When `live_ids` is empty, removes all rows from `clip_vector`.
+pub fn prune_except(vectors_db: &Path, live_ids: &[String]) -> Result<usize> {
+    if !vectors_db.exists() {
+        return Ok(0);
+    }
+    let mut conn = open_vectors_write(vectors_db)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let deleted = if live_ids.is_empty() {
+        tx.execute("DELETE FROM clip_vector", [])?
+    } else {
+        tx.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS _lumen_live_clip_ids(clip_id TEXT PRIMARY KEY);
+             DELETE FROM _lumen_live_clip_ids;",
+        )?;
+        {
+            let mut ins = tx.prepare_cached(
+                "INSERT OR IGNORE INTO _lumen_live_clip_ids(clip_id) VALUES (?1)",
+            )?;
+            for id in live_ids {
+                ins.execute(params![id])?;
+            }
+        }
+        let n = tx.execute(
+            "DELETE FROM clip_vector WHERE clip_id NOT IN (SELECT clip_id FROM _lumen_live_clip_ids)",
+            [],
+        )?;
+        tx.execute_batch("DROP TABLE IF EXISTS _lumen_live_clip_ids;")?;
+        n
+    };
+    tx.commit()?;
+    Ok(deleted)
+}
+
+/// Atomically erase all stored clipboard vectors.
+pub fn clear_vectors(vectors_db: &Path) -> Result<usize> {
+    if !vectors_db.exists() {
+        return Ok(0);
+    }
+    let mut conn = open_vectors_write(vectors_db)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let deleted = tx.execute("DELETE FROM clip_vector", [])?;
+    tx.commit()?;
+    Ok(deleted)
+}
+
+fn existing_digests(
+    conn: &Connection,
+    model_id: &str,
+    modality: &str,
+) -> Result<HashMap<String, String>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT clip_id, digest FROM clip_vector WHERE model_id = ?1 AND modality = ?2",
+    )?;
+    let mut rows = stmt.query(params![model_id, modality])?;
+    let mut map = HashMap::new();
+    while let Some(row) = rows.next()? {
+        map.insert(row.get::<_, String>(0)?, row.get::<_, String>(1)?);
+    }
+    Ok(map)
+}
+
+fn upsert_clip_vectors(
+    conn: &mut Connection,
+    model_id: &str,
+    modality: &str,
+    entries: &[(&str, &str, Vec<f32>)],
+) -> Result<usize> {
+    if entries.is_empty() {
+        return Ok(0);
+    }
+    let now = unix_timestamp_secs();
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut written = 0usize;
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO clip_vector(clip_id, digest, model_id, modality, dims, vector, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(clip_id, model_id, modality) DO UPDATE SET
+                 digest = excluded.digest,
+                 dims = excluded.dims,
+                 vector = excluded.vector,
+                 updated_at = excluded.updated_at",
+        )?;
+        for (clip_id, digest, raw_vec) in entries {
+            let Some(norm_vec) = l2_normalize(raw_vec) else {
+                continue;
+            };
+            let dims = norm_vec.len() as i64;
+            let blob = pack(&norm_vec);
+            stmt.execute(params![
+                clip_id, digest, model_id, modality, dims, blob, now
+            ])?;
+            written += 1;
+        }
+    }
+    tx.commit()?;
+    Ok(written)
+}
+
+fn index_clipboard_texts_with_encoder<F>(
+    vectors_db: &Path,
+    items: &[ClipboardTextInput],
+    model_id: &str,
+    expected_dims: usize,
+    max_batch: usize,
+    encode: F,
+) -> Result<usize>
+where
+    F: FnOnce(&[&str]) -> Result<Vec<Option<Vec<f32>>>>,
+{
+    if items.is_empty() || max_batch == 0 {
+        return Ok(0);
+    }
+
+    // Hard privacy guard BEFORE opening worker or touching model runtimes.
+    let mut seen_ids = HashSet::new();
+    let eligible: Vec<&ClipboardTextInput> = items
+        .iter()
+        .filter(|item| is_text_eligible_for_embedding(item) && seen_ids.insert(item.id.as_str()))
+        .collect();
+    if eligible.is_empty() {
+        return Ok(0);
+    }
+
+    let mut conn = open_vectors_write(vectors_db)?;
+    let existing = existing_digests(&conn, model_id, "text")?;
+    let cap = max_batch.clamp(1, 128);
+    let pending: Vec<&ClipboardTextInput> = eligible
+        .into_iter()
+        .filter(|item| existing.get(&item.id).map(String::as_str) != Some(item.digest.as_str()))
+        .take(cap)
+        .collect();
+    if pending.is_empty() {
+        return Ok(0);
+    }
+
+    let passages: Vec<&str> = pending
+        .iter()
+        .map(|item| truncate_utf8(item.text.trim(), MAX_CLIPBOARD_EMBED_BYTES))
+        .collect();
+    let vectors = encode(&passages)?;
+    ensure!(
+        vectors.len() == pending.len(),
+        "clipboard text encoder returned {} vectors for {} inputs",
+        vectors.len(),
+        pending.len()
+    );
+
+    let mut to_store: Vec<(&str, &str, Vec<f32>)> = Vec::with_capacity(pending.len());
+    for (item, maybe_vec) in pending.iter().zip(vectors) {
+        if let Some(vec) = maybe_vec
+            && vec.len() == expected_dims
+        {
+            to_store.push((item.id.as_str(), item.digest.as_str(), vec));
+        }
+    }
+
+    upsert_clip_vectors(&mut conn, model_id, "text", &to_store)
+}
+
+/// Embed non-sensitive clipboard texts into `clipboard-vectors.sqlite`.
+///
+/// Privacy & resource guarantees:
+/// - Skips any item with `sensitive == true`, empty trimmed text, or matching
+///   [`is_sensitive_expiring_text`] (API keys, JWTs, PEM keys, contextual OTPs).
+/// - Skips already-indexed `(clip_id, model_id, 'text')` rows with the same `digest`.
+/// - Starts the embedding worker only when at least one eligible uncached item exists,
+///   and drops the worker before returning (zero idle RAM).
+pub fn index_clipboard_texts(
+    vectors_db: &Path,
+    items: &[ClipboardTextInput],
+    backend: ClipboardEmbedBackend<'_>,
+    max_batch: usize,
+) -> Result<usize> {
+    if items.is_empty() || max_batch == 0 {
+        return Ok(0);
+    }
+    if !items.iter().any(is_text_eligible_for_embedding) {
+        return Ok(0);
+    }
+
+    match backend {
+        ClipboardEmbedBackend::Gemma(gemma) => index_clipboard_texts_with_encoder(
+            vectors_db,
+            items,
+            crate::GEMMA_MODEL_ID,
+            crate::gemma::DIMENSIONS,
+            max_batch,
+            |passages| {
+                let mut worker = gemma.start()?;
+                worker.encode_passages(passages)
+            },
+        ),
+        ClipboardEmbedBackend::LocalOpenAi(config) => {
+            let worker = LocalOpenAiWorker::new(config)?;
+            let (model_id, dims) = worker.probe()?;
+            index_clipboard_texts_with_encoder(
+                vectors_db,
+                items,
+                &model_id,
+                dims,
+                max_batch,
+                |passages| worker.encode_passages(passages),
+            )
+        }
+    }
+}
+
+/// Safely read a local resident clipboard image file (never follows symlinks or materializes
+/// cloud placeholders, capped to [`MAX_CLIPBOARD_IMAGE_BYTES`]).
+fn read_local_clipboard_image(path: &Path) -> Option<Vec<u8>> {
+    let path = absolute(path).ok()?;
+    let path = path.as_path();
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::macos::fs::MetadataExt as MacMetadataExt;
+            let meta = fs::symlink_metadata(path).ok()?;
+            const SF_DATALESS: u32 = 0x4000_0000;
+            if !meta.is_file() || (meta.st_flags() & SF_DATALESS) != 0 {
+                return None;
+            }
+            fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW_ANY)
+                .open(path)
+                .ok()?
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let meta = fs::symlink_metadata(path).ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(path)
+                .ok()?
+        }
+    };
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::MetadataExt;
+        let meta = fs::symlink_metadata(path).ok()?;
+        let attrs = meta.file_attributes();
+        const RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+        const RECALL_ON_OPEN: u32 = 0x0004_0000;
+        const OFFLINE: u32 = 0x0000_1000;
+        if !meta.is_file()
+            || crate::platform::is_windows_reparse_point(attrs)
+            || (attrs & (RECALL_ON_DATA_ACCESS | RECALL_ON_OPEN | OFFLINE)) != 0
+        {
+            return None;
+        }
+        fs::File::open(path).ok()?
+    };
+    #[cfg(not(any(unix, windows)))]
+    let file = {
+        let meta = fs::symlink_metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        fs::File::open(path).ok()?
+    };
+
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_CLIPBOARD_IMAGE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_CLIPBOARD_IMAGE_BYTES {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn index_clipboard_images_with_encoder<F>(
+    vectors_db: &Path,
+    items: &[ClipboardImageInput],
+    max_batch: usize,
+    encode: F,
+) -> Result<usize>
+where
+    F: FnOnce(&[&[u8]]) -> Result<Vec<Option<Vec<f32>>>>,
+{
+    if items.is_empty() || max_batch == 0 {
+        return Ok(0);
+    }
+
+    let mut conn = open_vectors_write(vectors_db)?;
+    let existing = existing_digests(&conn, crate::IMAGE_MODEL_ID, "image")?;
+    let cap = max_batch.clamp(1, 8);
+
+    let mut seen_ids = HashSet::new();
+    let mut pending: Vec<(&str, &str, Vec<u8>)> = Vec::new();
+    for item in items {
+        if pending.len() >= cap {
+            break;
+        }
+        if item.id.trim().is_empty()
+            || item.digest.trim().is_empty()
+            || !seen_ids.insert(item.id.as_str())
+        {
+            continue;
+        }
+        if existing.get(&item.id).map(String::as_str) == Some(item.digest.as_str()) {
+            continue;
+        }
+        let raw_bytes = if !item.png_bytes.is_empty() {
+            if item.png_bytes.len() as u64 > MAX_CLIPBOARD_IMAGE_BYTES {
+                continue;
+            }
+            item.png_bytes.clone()
+        } else if let Some(path) = item.image_path.as_deref() {
+            match read_local_clipboard_image(path) {
+                Some(bytes) => bytes,
+                None => continue,
+            }
+        } else {
+            continue;
+        };
+        pending.push((item.id.as_str(), item.digest.as_str(), raw_bytes));
+    }
+    if pending.is_empty() {
+        return Ok(0);
+    }
+
+    let slices: Vec<&[u8]> = pending.iter().map(|(_, _, b)| b.as_slice()).collect();
+    let vectors = encode(&slices)?;
+    ensure!(
+        vectors.len() == pending.len(),
+        "clipboard image encoder returned {} vectors for {} inputs",
+        vectors.len(),
+        pending.len()
+    );
+
+    let mut to_store: Vec<(&str, &str, Vec<f32>)> = Vec::with_capacity(pending.len());
+    for ((id, digest, _), maybe_vec) in pending.iter().zip(vectors) {
+        if let Some(vec) = maybe_vec
+            && vec.len() == crate::gemma::DIMENSIONS
+        {
+            to_store.push((*id, *digest, vec));
+        }
+    }
+
+    upsert_clip_vectors(&mut conn, crate::IMAGE_MODEL_ID, "image", &to_store)
+}
+
+/// Embed clipboard PNG/JPEG images into `clipboard-vectors.sqlite` using the Gemma multimodal
+/// projector, capping each call to `max_batch.clamp(1, 8)` and dropping the projector worker
+/// immediately on return so the ~865 MB projector is never held idle.
+pub fn index_clipboard_images(
+    vectors_db: &Path,
+    items: &[ClipboardImageInput],
+    gemma: &GemmaModel,
+    projector: &Path,
+    max_batch: usize,
+) -> Result<usize> {
+    if items.is_empty() || max_batch == 0 || !projector.exists() {
+        return Ok(0);
+    }
+    index_clipboard_images_with_encoder(vectors_db, items, max_batch, |slices| {
+        let worker = gemma.start_images(projector)?;
+        let out = worker.encode_images(slices, None);
+        drop(worker);
+        out
+    })
+}
+
+/// Expand pure string path variants (zero filesystem calls) so clipboard paths match
+/// `index.sqlite` `item.path` rows across `/var` vs `/private/var` (macOS) and slash forms.
+fn pure_path_lookup_variants(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut variants = Vec::with_capacity(3);
+    let clean = if trimmed.len() > 1 {
+        trimmed.trim_end_matches(['/', '\\'])
+    } else {
+        trimmed
+    };
+    if !clean.is_empty() {
+        variants.push(clean.to_owned());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for prefix in ["/var/", "/tmp/", "/etc/"] {
+            if let Some(rest) = clean.strip_prefix(prefix) {
+                variants.push(format!("/private{prefix}{rest}"));
+            } else if let Some(rest) = clean.strip_prefix(&format!("/private{prefix}")) {
+                variants.push(format!("{prefix}{rest}"));
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let back = clean.replace('/', "\\");
+        if back != clean {
+            variants.push(back);
+        }
+        let fwd = clean.replace('\\', "/");
+        if fwd != clean {
+            variants.push(fwd);
+        }
+    }
+    variants
+}
+
+fn record_enriched_hit(
+    best_by_id: &mut HashMap<String, ClipboardSearchHit>,
+    clip_id: &str,
+    match_kind: ClipboardMatchKind,
+    score: f64,
+    excerpt: Option<String>,
+) {
+    let priority = |k: ClipboardMatchKind| match k {
+        ClipboardMatchKind::FileBody => 2u8,
+        ClipboardMatchKind::SemanticText | ClipboardMatchKind::SemanticImage => 1u8,
+        _ => 0u8,
+    };
+    match best_by_id.get_mut(clip_id) {
+        Some(existing) => {
+            let better = priority(match_kind)
+                .cmp(&priority(existing.match_kind))
+                .then_with(|| score.total_cmp(&existing.score))
+                .is_gt();
+            if better {
+                existing.match_kind = match_kind;
+                existing.score = score;
+                existing.excerpt = excerpt;
+            }
+        }
+        None => {
+            best_by_id.insert(
+                clip_id.to_owned(),
+                ClipboardSearchHit {
+                    id: clip_id.to_owned(),
+                    match_kind,
+                    score,
+                    excerpt,
+                },
+            );
+        }
+    }
+}
+
+struct VectorScoreQuery<'a> {
+    modality: &'a str,
+    model_id: &'a str,
+    query_vec: &'a [f32],
+    min_cosine: f32,
+    match_kind: ClipboardMatchKind,
+}
+
+fn score_clip_vectors(
+    vconn: &Connection,
+    spec: &VectorScoreQuery<'_>,
+    eligible_by_id: &HashMap<&str, &LiveClipRef>,
+    best_by_id: &mut HashMap<String, ClipboardSearchHit>,
+) -> Result<()> {
+    let dims = spec.query_vec.len() as i64;
+    let mut stmt = vconn.prepare_cached(
+        "SELECT clip_id, digest, vector
+         FROM clip_vector
+         WHERE modality = ?1 AND model_id = ?2 AND dims = ?3",
+    )?;
+    let mut rows = stmt.query(params![spec.modality, spec.model_id, dims])?;
+    while let Some(row) = rows.next()? {
+        let clip_id: String = row.get(0)?;
+        let Some(live) = eligible_by_id.get(clip_id.as_str()) else {
+            continue;
+        };
+        let digest: String = row.get(1)?;
+        if live.digest != digest {
+            continue;
+        }
+        if let rusqlite::types::ValueRef::Blob(blob) = row.get_ref(2)?
+            && let Some(cos) = dot_blob_f32(blob, spec.query_vec)
+            && cos.is_finite()
+            && cos >= spec.min_cosine
+        {
+            record_enriched_hit(best_by_id, &clip_id, spec.match_kind, f64::from(cos), None);
+        }
+    }
+    Ok(())
+}
+
+fn score_file_semantic_vectors_in_snapshot(
+    snapshot: &Connection,
+    paths: &[String],
+    model_id: &str,
+    query_vec: &[f32],
+    min_cosine: f32,
+) -> Result<HashMap<String, f32>> {
+    let mut best_by_path: HashMap<String, f32> = HashMap::new();
+    if paths.is_empty()
+        || query_vec.is_empty()
+        || !has_table(snapshot, "semantic_vector")?
+        || !has_table(snapshot, "semantic_chunk")?
+    {
+        return Ok(best_by_path);
+    }
+    let paths_json = serde_json::to_string(paths)?;
+    let mut stmt = snapshot.prepare_cached(
+        "SELECT i.path, v.vector
+         FROM item i
+         JOIN semantic_chunk c ON c.document_id = i.id
+         JOIN semantic_vector v ON v.chunk_id = c.id
+         WHERE i.path IN (SELECT value FROM json_each(?1))
+           AND i.kind = 'file'
+           AND i.availability IN ('local', 'provider_metadata_only')
+           AND v.model = ?2
+           AND typeof(v.vector) = 'blob'",
+    )?;
+    let mut rows = stmt.query(params![paths_json, model_id])?;
+    while let Some(row) = rows.next()? {
+        let path: String = row.get(0)?;
+        if let rusqlite::types::ValueRef::Blob(blob) = row.get_ref(1)?
+            && let Some(cos) = dot_blob_f32(blob, query_vec)
+            && cos.is_finite()
+            && cos >= min_cosine
+        {
+            best_by_path
+                .entry(path)
+                .and_modify(|best| {
+                    if cos > *best {
+                        *best = cos;
+                    }
+                })
+                .or_insert(cos);
+        }
+    }
+    Ok(best_by_path)
+}
+
+/// Run zero-disk-I/O enriched clipboard search:
+/// 1. File-body lexical matching against already-indexed `document.body` rows in `index.sqlite`
+///    (strictly `availability IN ('local', 'provider_metadata_only')`).
+/// 2. Text semantic scoring against `clipboard-vectors.sqlite` (`modality = 'text'`) and
+///    already-indexed `semantic_vector` rows in `index.sqlite` for copied files.
+/// 3. Image semantic scoring against `clipboard-vectors.sqlite` (`modality = 'image'`) and
+///    already-indexed `image_embedding` rows in `index.sqlite` for copied files.
+pub fn search_clipboard_enriched(
+    index_db: Option<&Path>,
+    vectors_db: &Path,
+    session: Option<&GemmaSearchSession>,
+    request: &ClipboardEnrichedRequest,
+) -> Result<Vec<ClipboardSearchHit>> {
+    let effective = parse_clipboard_query(&request.query, request.ui_filter);
+    if effective.terms.is_empty() || request.limit == 0 || request.live_clips.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut eligible_by_id: HashMap<&str, &LiveClipRef> = HashMap::new();
+    let mut file_path_to_clips: HashMap<String, Vec<&str>> = HashMap::new();
+    for clip in &request.live_clips {
+        if clip.sensitive || !item_matches_filter(clip.kind, clip.pinned, effective.filter) {
+            continue;
+        }
+        eligible_by_id.insert(clip.id.as_str(), clip);
+        if clip.kind == ClipboardItemKind::File {
+            for raw_path in &clip.file_paths {
+                for variant in pure_path_lookup_variants(raw_path) {
+                    file_path_to_clips
+                        .entry(variant)
+                        .or_default()
+                        .push(clip.id.as_str());
+                }
+            }
+        }
+    }
+    if eligible_by_id.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let query_paths: Vec<String> = file_path_to_clips.keys().cloned().collect();
+    let index_conn = if !query_paths.is_empty()
+        && (request.allow_file_body || request.allow_text_semantic || request.allow_image_semantic)
+    {
+        index_db.and_then(|path| open_read(path).ok())
+    } else {
+        None
+    };
+
+    let mut best_by_id: HashMap<String, ClipboardSearchHit> = HashMap::new();
+
+    // Step 1: Indexed file-body lookup (0 filesystem reads -> 0 cloud hydration).
+    if request.allow_file_body
+        && let Some(ref iconn) = index_conn
+        && !query_paths.is_empty()
+    {
+        let phrase = effective.terms.join(" ");
+        read_snapshot(iconn, |snapshot| {
+            if !has_table(snapshot, "document")? {
+                return Ok(());
+            }
+            let paths_json = serde_json::to_string(&query_paths)?;
+            let mut stmt = snapshot.prepare_cached(
+                "SELECT i.path, d.body
+                 FROM item i
+                 JOIN document d ON d.id = i.id
+                 WHERE i.path IN (SELECT value FROM json_each(?1))
+                   AND i.kind = 'file'
+                   AND i.availability IN ('local', 'provider_metadata_only')",
+            )?;
+            let mut rows = stmt.query(params![paths_json])?;
+            while let Some(row) = rows.next()? {
+                let path: String = row.get(0)?;
+                let body: String = row.get(1)?;
+                if !matches_all_terms(&body, &effective.terms) {
+                    continue;
+                }
+                let score = if fold_search_text(&body).contains(&phrase) {
+                    0.92
+                } else {
+                    0.82
+                };
+                let excerpt =
+                    build_match_excerpt(&body, &effective.terms, DEFAULT_EXCERPT_MAX_CHARS);
+                if let Some(clip_ids) = file_path_to_clips.get(&path) {
+                    for &clip_id in clip_ids {
+                        record_enriched_hit(
+                            &mut best_by_id,
+                            clip_id,
+                            ClipboardMatchKind::FileBody,
+                            score,
+                            excerpt.clone(),
+                        );
+                    }
+                }
+            }
+            Ok(())
+        })?;
+    }
+
+    // Step 2: Text + Image semantic scoring reusing active GemmaSearchSession.
+    if let Some(session) = session
+        && (request.allow_text_semantic || request.allow_image_semantic)
+        && crate::query_allows_semantic(&effective.text)
+    {
+        let vectors_conn = open_vectors_read(vectors_db)?;
+        let mut reusable_gemma_vec: Option<Vec<f32>> = None;
+
+        if request.allow_text_semantic
+            && let Some(encoded) = session.encode_clipboard_text_query(&effective.text)?
+            && let Some(norm_query) = l2_normalize(&encoded.vector)
+        {
+            if let Some(ref vconn) = vectors_conn {
+                score_clip_vectors(
+                    vconn,
+                    &VectorScoreQuery {
+                        modality: "text",
+                        model_id: &encoded.model_id,
+                        query_vec: &norm_query,
+                        min_cosine: TEXT_SEMANTIC_MIN_COSINE,
+                        match_kind: ClipboardMatchKind::SemanticText,
+                    },
+                    &eligible_by_id,
+                    &mut best_by_id,
+                )?;
+            }
+
+            if let Some(ref iconn) = index_conn
+                && !query_paths.is_empty()
+            {
+                let file_scores = read_snapshot(iconn, |snapshot| {
+                    score_file_semantic_vectors_in_snapshot(
+                        snapshot,
+                        &query_paths,
+                        &encoded.model_id,
+                        &norm_query,
+                        FILE_SEMANTIC_MIN_COSINE,
+                    )
+                })?;
+                for (path, cos) in file_scores {
+                    if let Some(clip_ids) = file_path_to_clips.get(&path) {
+                        for &clip_id in clip_ids {
+                            record_enriched_hit(
+                                &mut best_by_id,
+                                clip_id,
+                                ClipboardMatchKind::SemanticText,
+                                f64::from(cos),
+                                None,
+                            );
+                        }
+                    }
+                }
+            }
+
+            if encoded.is_builtin_gemma && norm_query.len() == crate::gemma::DIMENSIONS {
+                reusable_gemma_vec = Some(norm_query);
+            }
+        }
+
+        if request.allow_image_semantic {
+            let trimmed_query = effective.text.trim();
+            let img_prompt = crate::image_search::image_query(trimmed_query);
+            let norm_img_query = if img_prompt.as_ref() == trimmed_query
+                && let Some(reused) = reusable_gemma_vec.take()
+            {
+                Some(reused)
+            } else {
+                session
+                    .encode_clipboard_image_query(trimmed_query)?
+                    .and_then(|v| l2_normalize(&v))
+            };
+
+            if let Some(ref img_query) = norm_img_query {
+                if let Some(ref vconn) = vectors_conn {
+                    score_clip_vectors(
+                        vconn,
+                        &VectorScoreQuery {
+                            modality: "image",
+                            model_id: crate::IMAGE_MODEL_ID,
+                            query_vec: img_query,
+                            min_cosine: IMAGE_SEMANTIC_MIN_COSINE,
+                            match_kind: ClipboardMatchKind::SemanticImage,
+                        },
+                        &eligible_by_id,
+                        &mut best_by_id,
+                    )?;
+                }
+
+                if let Some(ref iconn) = index_conn
+                    && !query_paths.is_empty()
+                {
+                    let img_scores = read_snapshot(iconn, |snapshot| {
+                        crate::image_search::score_image_paths_in_snapshot(
+                            snapshot,
+                            &query_paths,
+                            img_query,
+                            IMAGE_SEMANTIC_MIN_COSINE,
+                        )
+                    })?;
+                    for (path, cos) in img_scores {
+                        if let Some(clip_ids) = file_path_to_clips.get(&path) {
+                            for &clip_id in clip_ids {
+                                record_enriched_hit(
+                                    &mut best_by_id,
+                                    clip_id,
+                                    ClipboardMatchKind::SemanticImage,
+                                    f64::from(cos),
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let priority = |k: ClipboardMatchKind| match k {
+        ClipboardMatchKind::FileBody => 2u8,
+        ClipboardMatchKind::SemanticText | ClipboardMatchKind::SemanticImage => 1u8,
+        _ => 0u8,
+    };
+    let mut hits: Vec<ClipboardSearchHit> = best_by_id.into_values().collect();
+    hits.sort_by(|a, b| {
+        priority(b.match_kind)
+            .cmp(&priority(a.match_kind))
+            .then_with(|| b.score.total_cmp(&a.score))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    hits.truncate(request.limit.clamp(1, 200));
+    Ok(hits)
+}
+
+/// Decode standard base64 (optionally prefixed with `data:<mime>;base64,`) into raw bytes.
+pub(crate) fn decode_base64(input: &str) -> Result<Vec<u8>> {
+    let trimmed = input.trim();
+    let payload = trimmed
+        .strip_prefix("data:")
+        .and_then(|rest| rest.split_once(";base64,"))
+        .map_or(trimmed, |(_, b64)| b64);
+
+    let mut vals: Vec<u8> = Vec::with_capacity(payload.len());
+    let mut pad_count = 0usize;
+    for b in payload.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            pad_count += 1;
+            continue;
+        }
+        ensure!(pad_count == 0, "invalid base64 padding");
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => bail!("invalid base64 byte"),
+        };
+        vals.push(v);
+    }
+    ensure!(pad_count <= 2, "invalid base64 padding");
+    let total_chars = vals.len() + pad_count;
+    ensure!(total_chars.is_multiple_of(4), "invalid base64 length");
+    ensure!(vals.len() % 4 != 1, "invalid base64 quantum");
+
+    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
+    let mut i = 0;
+    while i + 4 <= vals.len() {
+        let n = (u32::from(vals[i]) << 18)
+            | (u32::from(vals[i + 1]) << 12)
+            | (u32::from(vals[i + 2]) << 6)
+            | u32::from(vals[i + 3]);
+        out.push(((n >> 16) & 0xff) as u8);
+        out.push(((n >> 8) & 0xff) as u8);
+        out.push((n & 0xff) as u8);
+        i += 4;
+    }
+    match vals.len() - i {
+        2 => {
+            let n = (u32::from(vals[i]) << 18) | (u32::from(vals[i + 1]) << 12);
+            out.push(((n >> 16) & 0xff) as u8);
+        }
+        3 => {
+            let n = (u32::from(vals[i]) << 18)
+                | (u32::from(vals[i + 1]) << 12)
+                | (u32::from(vals[i + 2]) << 6);
+            out.push(((n >> 16) & 0xff) as u8);
+            out.push(((n >> 8) & 0xff) as u8);
+        }
+        _ => {}
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static SEQ: AtomicUsize = AtomicUsize::new(0);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("lumen-cb-index-{label}-{}-{n}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn unit_vec(dims: usize, axis: usize) -> Vec<f32> {
+        let mut v = vec![0.0_f32; dims];
+        v[axis] = 1.0;
+        v
+    }
+
+    #[test]
+    fn schema_enforces_private_permissions_and_secure_delete() {
+        let tmp = TempDir::new("schema");
+        let db = tmp.0.join("clipboard-vectors.sqlite");
+        let conn = open_vectors_write(&db).unwrap();
+
+        let secure_delete: i64 = conn
+            .pragma_query_value(None, "secure_delete", |r| r.get(0))
+            .unwrap();
+        assert_eq!(secure_delete, 1);
+
+        let auto_vacuum: i64 = conn
+            .pragma_query_value(None, "auto_vacuum", |r| r.get(0))
+            .unwrap();
+        assert_eq!(auto_vacuum, 1); // FULL
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::symlink_metadata(&db).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn sensitive_texts_are_strictly_skipped_and_never_stored() {
+        let tmp = TempDir::new("privacy");
+        let db = tmp.0.join("clipboard-vectors.sqlite");
+        let api_key = format!("OPENAI_KEY={}{}", "sk-", "1234567890abcdefghij1234");
+        let items = vec![
+            ClipboardTextInput {
+                id: "secret_key".into(),
+                digest: "d1".into(),
+                text: api_key,
+                sensitive: false,
+            },
+            ClipboardTextInput {
+                id: "otp_msg".into(),
+                digest: "d2".into(),
+                text: "【银行】您的验证码 482910，请勿泄露".into(),
+                sensitive: false,
+            },
+            ClipboardTextInput {
+                id: "explicit_sensitive".into(),
+                digest: "d3".into(),
+                text: "ordinary looking password note".into(),
+                sensitive: true,
+            },
+            ClipboardTextInput {
+                id: "empty_ws".into(),
+                digest: "d4".into(),
+                text: "   \n\t  ".into(),
+                sensitive: false,
+            },
+            ClipboardTextInput {
+                id: "safe_note".into(),
+                digest: "d5".into(),
+                text: "Quarterly product roadmap review notes".into(),
+                sensitive: false,
+            },
+        ];
+
+        let mut encoded_inputs: Vec<String> = Vec::new();
+        let written = index_clipboard_texts_with_encoder(
+            &db,
+            &items,
+            crate::GEMMA_MODEL_ID,
+            crate::gemma::DIMENSIONS,
+            16,
+            |passages| {
+                encoded_inputs = passages.iter().map(|s| (*s).to_owned()).collect();
+                Ok(passages
+                    .iter()
+                    .map(|_| Some(unit_vec(crate::gemma::DIMENSIONS, 0)))
+                    .collect())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(written, 1);
+        assert_eq!(
+            encoded_inputs,
+            vec!["Quarterly product roadmap review notes"]
+        );
+
+        let conn = open_vectors_read(&db).unwrap().unwrap();
+        let stored_ids: Vec<String> = conn
+            .prepare("SELECT clip_id FROM clip_vector")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(stored_ids, vec!["safe_note"]);
+
+        // Re-running with identical digest skips encoding completely.
+        let mut called = false;
+        let written_again = index_clipboard_texts_with_encoder(
+            &db,
+            &items,
+            crate::GEMMA_MODEL_ID,
+            crate::gemma::DIMENSIONS,
+            16,
+            |_| {
+                called = true;
+                Ok(Vec::new())
+            },
+        )
+        .unwrap();
+        assert_eq!(written_again, 0);
+        assert!(!called);
+    }
+
+    #[test]
+    fn lifecycle_delete_prune_and_clear_erase_vectors_atomically() {
+        let tmp = TempDir::new("lifecycle");
+        let db = tmp.0.join("clipboard-vectors.sqlite");
+        let items = vec![
+            ClipboardTextInput {
+                id: "c1".into(),
+                digest: "d1".into(),
+                text: "alpha note".into(),
+                sensitive: false,
+            },
+            ClipboardTextInput {
+                id: "c2".into(),
+                digest: "d2".into(),
+                text: "beta note".into(),
+                sensitive: false,
+            },
+            ClipboardTextInput {
+                id: "c3".into(),
+                digest: "d3".into(),
+                text: "gamma note".into(),
+                sensitive: false,
+            },
+        ];
+        let written = index_clipboard_texts_with_encoder(
+            &db,
+            &items,
+            crate::GEMMA_MODEL_ID,
+            crate::gemma::DIMENSIONS,
+            16,
+            |passages| {
+                Ok(passages
+                    .iter()
+                    .enumerate()
+                    .map(|(i, _)| Some(unit_vec(crate::gemma::DIMENSIONS, i)))
+                    .collect())
+            },
+        )
+        .unwrap();
+        assert_eq!(written, 3);
+
+        assert_eq!(delete_clips(&db, &["c1".into()]).unwrap(), 1);
+        assert_eq!(prune_except(&db, &["c3".into()]).unwrap(), 1);
+        let conn = open_vectors_read(&db).unwrap().unwrap();
+        let remaining: Vec<String> = conn
+            .prepare("SELECT clip_id FROM clip_vector")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(remaining, vec!["c3"]);
+        drop(conn);
+
+        // Empty live_ids prunes everything.
+        assert_eq!(prune_except(&db, &[]).unwrap(), 1);
+        assert_eq!(clear_vectors(&db).unwrap(), 0);
+
+        // Re-populate and test clear_vectors.
+        index_clipboard_texts_with_encoder(
+            &db,
+            &items[..2],
+            crate::GEMMA_MODEL_ID,
+            crate::gemma::DIMENSIONS,
+            16,
+            |passages| {
+                Ok(passages
+                    .iter()
+                    .map(|_| Some(unit_vec(crate::gemma::DIMENSIONS, 0)))
+                    .collect())
+            },
+        )
+        .unwrap();
+        assert_eq!(clear_vectors(&db).unwrap(), 2);
+    }
+
+    #[test]
+    fn enriched_file_body_matches_local_and_skips_cloud_only_without_disk_reads() {
+        let tmp = TempDir::new("file-body");
+        let docs_dir = tmp.0.join("docs");
+        fs::create_dir_all(&docs_dir).unwrap();
+        let local_file = docs_dir.join("budget.txt");
+        let cloud_file = docs_dir.join("cloud_budget.txt");
+        fs::write(&local_file, "Quarterly budget approval memo for Q4 2026.").unwrap();
+        fs::write(&cloud_file, "Cloud budget approval memo.").unwrap();
+
+        let index_db = tmp.0.join("index.sqlite");
+        let scope = crate::Scope {
+            roots: vec![docs_dir.clone()],
+            documents: true,
+            content_roots: Some(vec![docs_dir.clone()]),
+            ..crate::Scope::default()
+        };
+        crate::scan(&index_db, &scope).unwrap();
+        crate::index_content(&index_db, 100).unwrap();
+
+        // Remove both files from disk AND mark cloud_file as `placeholder` in SQLite.
+        // Because enriched search must NEVER read disk, local_file STILL matches from index.sqlite,
+        // while cloud_file (`placeholder`) MUST be strictly skipped.
+        fs::remove_file(&local_file).unwrap();
+        fs::remove_file(&cloud_file).unwrap();
+
+        let cloud_path = crate::absolute(&cloud_file)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let local_path = crate::absolute(&local_file)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        {
+            let conn = Connection::open(&index_db).unwrap();
+            conn.execute(
+                "UPDATE item SET availability = 'placeholder' WHERE path = ?1",
+                params![cloud_path],
+            )
+            .unwrap();
+        }
+
+        let vectors_db = tmp.0.join("clipboard-vectors.sqlite");
+        let req = ClipboardEnrichedRequest {
+            query: "budget approval".into(),
+            ui_filter: ClipboardKindFilter::All,
+            live_clips: vec![
+                LiveClipRef {
+                    id: "clip_local".into(),
+                    kind: ClipboardItemKind::File,
+                    pinned: false,
+                    digest: "dl".into(),
+                    file_paths: vec![local_path],
+                    sensitive: false,
+                },
+                LiveClipRef {
+                    id: "clip_cloud".into(),
+                    kind: ClipboardItemKind::File,
+                    pinned: false,
+                    digest: "dc".into(),
+                    file_paths: vec![cloud_path],
+                    sensitive: false,
+                },
+                LiveClipRef {
+                    id: "clip_unindexed".into(),
+                    kind: ClipboardItemKind::File,
+                    pinned: false,
+                    digest: "du".into(),
+                    file_paths: vec!["/nonexistent/unindexed.txt".into()],
+                    sensitive: false,
+                },
+            ],
+            allow_file_body: true,
+            allow_text_semantic: false,
+            allow_image_semantic: false,
+            limit: 10,
+        };
+
+        let hits = search_clipboard_enriched(Some(&index_db), &vectors_db, None, &req).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "clip_local");
+        assert_eq!(hits[0].match_kind, ClipboardMatchKind::FileBody);
+        assert!(
+            hits[0]
+                .excerpt
+                .as_deref()
+                .unwrap()
+                .contains("budget approval")
+        );
+    }
+
+    #[test]
+    fn enriched_semantic_scores_f16_text_and_image_vectors_with_model_dims_isolation() {
+        let tmp = TempDir::new("semantic-score");
+        let docs_dir = tmp.0.join("docs");
+        fs::create_dir_all(&docs_dir).unwrap();
+        let img_file = docs_dir.join("cat.png");
+        let doc_file = docs_dir.join("design.txt");
+        let cloud_doc = docs_dir.join("cloud_design.txt");
+        fs::write(&img_file, b"not-read-during-query").unwrap();
+        fs::write(&doc_file, "architecture design notes").unwrap();
+        fs::write(&cloud_doc, "cloud architecture design notes").unwrap();
+
+        let index_db = tmp.0.join("index.sqlite");
+        crate::scan(
+            &index_db,
+            &crate::Scope {
+                roots: vec![docs_dir.clone()],
+                documents: true,
+                content_roots: Some(vec![docs_dir.clone()]),
+                ..crate::Scope::default()
+            },
+        )
+        .unwrap();
+        crate::index_content(&index_db, 50).unwrap();
+        let img_path = crate::absolute(&img_file)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let doc_path = crate::absolute(&doc_file)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let cloud_doc_path = crate::absolute(&cloud_doc)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        {
+            let conn = Connection::open(&index_db).unwrap();
+            let packed = pack(&unit_vec(crate::gemma::DIMENSIONS, 0));
+            conn.execute(
+                "INSERT INTO image_embedding SELECT id, ?1, 'stamp', ?2 FROM item WHERE path = ?3",
+                params![crate::IMAGE_MODEL_ID, packed, img_path],
+            )
+            .unwrap();
+            for p in [&doc_path, &cloud_doc_path] {
+                let doc_id: i64 = conn
+                    .query_row("SELECT id FROM item WHERE path = ?1", params![p], |r| {
+                        r.get(0)
+                    })
+                    .unwrap();
+                conn.execute(
+                    "INSERT INTO semantic_chunk(document_id, start_byte, end_byte) VALUES(?1, 0, 20)",
+                    params![doc_id],
+                )
+                .unwrap();
+                let chunk_id = conn.last_insert_rowid();
+                conn.execute(
+                    "INSERT INTO semantic_vector(model, chunk_id, vector) VALUES(?1, ?2, ?3)",
+                    params![crate::GEMMA_MODEL_ID, chunk_id, packed],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "UPDATE item SET availability = 'placeholder' WHERE path = ?1",
+                params![cloud_doc_path],
+            )
+            .unwrap();
+        }
+
+        let vectors_db = tmp.0.join("clipboard-vectors.sqlite");
+        // Store Gemma 768d text vectors: c_hit matches axis 0, c_miss is orthogonal (axis 1).
+        index_clipboard_texts_with_encoder(
+            &vectors_db,
+            &[
+                ClipboardTextInput {
+                    id: "c_gemma_hit".into(),
+                    digest: "dg1".into(),
+                    text: "design architecture document".into(),
+                    sensitive: false,
+                },
+                ClipboardTextInput {
+                    id: "c_gemma_miss".into(),
+                    digest: "dg2".into(),
+                    text: "completely orthogonal topic".into(),
+                    sensitive: false,
+                },
+            ],
+            crate::GEMMA_MODEL_ID,
+            crate::gemma::DIMENSIONS,
+            16,
+            |_| {
+                Ok(vec![
+                    Some(unit_vec(crate::gemma::DIMENSIONS, 0)),
+                    Some(unit_vec(crate::gemma::DIMENSIONS, 1)),
+                ])
+            },
+        )
+        .unwrap();
+
+        // Store an OpenAI 384d text vector on axis 0 under a different model_id & dims.
+        index_clipboard_texts_with_encoder(
+            &vectors_db,
+            &[ClipboardTextInput {
+                id: "c_openai_384".into(),
+                digest: "do1".into(),
+                text: "openai 384d vector".into(),
+                sensitive: false,
+            }],
+            "openai/text-embedding-3-small/384",
+            384,
+            16,
+            |_| Ok(vec![Some(unit_vec(384, 0))]),
+        )
+        .unwrap();
+
+        // Store a clipboard image vector matching axis 0.
+        index_clipboard_images_with_encoder(
+            &vectors_db,
+            &[ClipboardImageInput {
+                id: "c_clip_img".into(),
+                digest: "di1".into(),
+                png_bytes: vec![0x89, b'P', b'N', b'G'],
+                image_path: None,
+            }],
+            8,
+            |_| Ok(vec![Some(unit_vec(crate::gemma::DIMENSIONS, 0))]),
+        )
+        .unwrap();
+
+        // Query using a Gemma 768d fixture session on axis 0.
+        let session = GemmaSearchSession::open_image_fixture_for_test(&index_db, || {
+            unit_vec(crate::gemma::DIMENSIONS, 0)
+        })
+        .unwrap();
+
+        let req = ClipboardEnrichedRequest {
+            query: "architecture design".into(),
+            ui_filter: ClipboardKindFilter::All,
+            live_clips: vec![
+                LiveClipRef {
+                    id: "c_gemma_hit".into(),
+                    kind: ClipboardItemKind::Text,
+                    pinned: false,
+                    digest: "dg1".into(),
+                    file_paths: Vec::new(),
+                    sensitive: false,
+                },
+                LiveClipRef {
+                    id: "c_gemma_miss".into(),
+                    kind: ClipboardItemKind::Text,
+                    pinned: false,
+                    digest: "dg2".into(),
+                    file_paths: Vec::new(),
+                    sensitive: false,
+                },
+                LiveClipRef {
+                    id: "c_openai_384".into(),
+                    kind: ClipboardItemKind::Text,
+                    pinned: false,
+                    digest: "do1".into(),
+                    file_paths: Vec::new(),
+                    sensitive: false,
+                },
+                LiveClipRef {
+                    id: "c_clip_img".into(),
+                    kind: ClipboardItemKind::Image,
+                    pinned: false,
+                    digest: "di1".into(),
+                    file_paths: Vec::new(),
+                    sensitive: false,
+                },
+                LiveClipRef {
+                    id: "c_file_img".into(),
+                    kind: ClipboardItemKind::File,
+                    pinned: false,
+                    digest: "dfi1".into(),
+                    file_paths: vec![img_path],
+                    sensitive: false,
+                },
+                LiveClipRef {
+                    id: "c_file_doc".into(),
+                    kind: ClipboardItemKind::File,
+                    pinned: false,
+                    digest: "dfd1".into(),
+                    file_paths: vec![doc_path],
+                    sensitive: false,
+                },
+                LiveClipRef {
+                    id: "c_file_cloud".into(),
+                    kind: ClipboardItemKind::File,
+                    pinned: false,
+                    digest: "dfc1".into(),
+                    file_paths: vec![cloud_doc_path],
+                    sensitive: false,
+                },
+            ],
+            allow_file_body: false,
+            allow_text_semantic: true,
+            allow_image_semantic: true,
+            limit: 10,
+        };
+
+        let hits =
+            search_clipboard_enriched(Some(&index_db), &vectors_db, Some(&session), &req).unwrap();
+        let hit_map: HashMap<&str, ClipboardMatchKind> =
+            hits.iter().map(|h| (h.id.as_str(), h.match_kind)).collect();
+
+        // Gemma 768d text hit, local indexed doc vector, clipboard image hit, and indexed image file hit all match;
+        // orthogonal c_gemma_miss, cloud placeholder c_file_cloud, and different-model c_openai_384 MUST NOT match.
+        assert_eq!(
+            hit_map.get("c_gemma_hit"),
+            Some(&ClipboardMatchKind::SemanticText)
+        );
+        assert_eq!(
+            hit_map.get("c_file_doc"),
+            Some(&ClipboardMatchKind::SemanticText)
+        );
+        assert_eq!(
+            hit_map.get("c_clip_img"),
+            Some(&ClipboardMatchKind::SemanticImage)
+        );
+        assert_eq!(
+            hit_map.get("c_file_img"),
+            Some(&ClipboardMatchKind::SemanticImage)
+        );
+        assert!(!hit_map.contains_key("c_gemma_miss"));
+        assert!(!hit_map.contains_key("c_file_cloud"));
+        assert!(!hit_map.contains_key("c_openai_384"));
+
+        // Verify OpenAI 384d scoring isolates strictly to the 384d model_id and never collides with Gemma 768d.
+        let vconn = open_vectors_read(&vectors_db).unwrap().unwrap();
+        let live_refs: HashMap<&str, &LiveClipRef> =
+            req.live_clips.iter().map(|c| (c.id.as_str(), c)).collect();
+        let mut openai_hits = HashMap::new();
+        score_clip_vectors(
+            &vconn,
+            &VectorScoreQuery {
+                modality: "text",
+                model_id: "openai/text-embedding-3-small/384",
+                query_vec: &unit_vec(384, 0),
+                min_cosine: TEXT_SEMANTIC_MIN_COSINE,
+                match_kind: ClipboardMatchKind::SemanticText,
+            },
+            &live_refs,
+            &mut openai_hits,
+        )
+        .unwrap();
+        assert_eq!(openai_hits.len(), 1);
+        assert!(openai_hits.contains_key("c_openai_384"));
+    }
+
+    #[test]
+    fn base64_decoder_handles_standard_and_data_uri() {
+        assert_eq!(decode_base64("aGVsbG8=").unwrap(), b"hello");
+        assert_eq!(
+            decode_base64("data:image/png;base64,iVBORw==").unwrap(),
+            vec![0x89, 0x50, 0x4e, 0x47]
+        );
+        assert!(decode_base64("not!valid").is_err());
+    }
+}

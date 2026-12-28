@@ -217,11 +217,30 @@ struct ValidationHit {
 #[derive(Serialize)]
 #[serde(untagged)]
 enum Reply {
-    Search { id: u64, hits: Vec<Hit> },
-    Validate { id: u64, valid: Vec<bool> },
-    Status { id: u64, status: serde_json::Value },
-    Excerpt { id: u64, context: Option<String> },
-    Rpc { id: u64, result: serde_json::Value },
+    Search {
+        id: u64,
+        hits: Vec<Hit>,
+    },
+    ClipboardSearch {
+        id: u64,
+        hits: Vec<lumen_domain::clipboard_search::ClipboardSearchHit>,
+    },
+    Validate {
+        id: u64,
+        valid: Vec<bool>,
+    },
+    Status {
+        id: u64,
+        status: serde_json::Value,
+    },
+    Excerpt {
+        id: u64,
+        context: Option<String>,
+    },
+    Rpc {
+        id: u64,
+        result: serde_json::Value,
+    },
 }
 
 // The caller vouches that each non-null pointer is live for the duration of the call.
@@ -1643,6 +1662,294 @@ pub unsafe extern "C" fn lumen_fuse_lexical_lanes_json(request_json: *const c_ch
             options,
         );
         Ok(serde_json::to_value(fused)?)
+    })
+}
+
+#[derive(Deserialize)]
+struct DomainClipboardSearchRequest {
+    op: String,
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    ui_filter: lumen_domain::clipboard_search::ClipboardKindFilter,
+    #[serde(default)]
+    items: Option<Vec<lumen_domain::clipboard_search::ClipboardLexicalCandidate>>,
+    #[serde(default)]
+    lexical: Option<Vec<lumen_domain::clipboard_search::ClipboardSearchHit>>,
+    #[serde(default)]
+    enriched: Option<Vec<lumen_domain::clipboard_search::ClipboardSearchHit>>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_domain_clipboard_search_json(
+    request_json: *const c_char,
+) -> *mut c_char {
+    stateless_json_response(|| {
+        let req: DomainClipboardSearchRequest =
+            serde_json::from_str(unsafe { input(request_json)? })?;
+        let limit = req.limit.unwrap_or(100);
+        match req.op.as_str() {
+            "parse" => {
+                let query = req.query.as_deref().unwrap_or("");
+                let parsed =
+                    lumen_domain::clipboard_search::parse_clipboard_query(query, req.ui_filter);
+                Ok(serde_json::to_value(parsed)?)
+            }
+            "lexical" => {
+                let query = req.query.as_deref().unwrap_or("");
+                let items = req.items.unwrap_or_default();
+                let effective =
+                    lumen_domain::clipboard_search::parse_clipboard_query(query, req.ui_filter);
+                let hits = lumen_domain::clipboard_search::search_clipboard_lexical(
+                    &items, &effective, limit,
+                );
+                Ok(serde_json::json!({
+                    "effective_query": effective,
+                    "hits": hits,
+                }))
+            }
+            "fuse" => {
+                let lexical = req.lexical.unwrap_or_default();
+                let enriched = req.enriched.unwrap_or_default();
+                let hits =
+                    lumen_domain::clipboard_search::fuse_clipboard_hits(lexical, enriched, limit);
+                Ok(serde_json::json!({ "hits": hits }))
+            }
+            other => bail!("unsupported clipboard search op: {other}"),
+        }
+    })
+}
+
+#[derive(Deserialize)]
+struct SemanticClipboardSearchRequest {
+    id: u64,
+    query: String,
+    #[serde(default)]
+    ui_filter: lumen_domain::clipboard_search::ClipboardKindFilter,
+    #[serde(default)]
+    index_db_path: Option<String>,
+    vectors_db_path: String,
+    #[serde(default)]
+    live_clips: Vec<crate::clipboard_index::LiveClipRef>,
+    #[serde(default)]
+    allow_file_body: Option<bool>,
+    #[serde(default)]
+    allow_text_semantic: Option<bool>,
+    #[serde(default)]
+    allow_image_semantic: Option<bool>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_semantic_clipboard_search_json(
+    handle: *mut LumenSemanticHandle,
+    request_json: *const c_char,
+) -> *mut c_char {
+    json_response(|id| {
+        let req: SemanticClipboardSearchRequest =
+            serde_json::from_str(unsafe { input(request_json)? })?;
+        *id = Some(req.id);
+        ensure!(
+            !req.vectors_db_path.trim().is_empty(),
+            "vectors_db_path must not be empty"
+        );
+        let allow_file_body = req.allow_file_body.unwrap_or(true);
+        let allow_text_semantic = req.allow_text_semantic.unwrap_or(true);
+        let allow_image_semantic = req.allow_image_semantic.unwrap_or(true);
+        let needs_semantic = allow_text_semantic || allow_image_semantic;
+        let handle_ref = unsafe { handle.as_ref() };
+
+        let index_db: Option<PathBuf> = req
+            .index_db_path
+            .as_deref()
+            .filter(|p| !p.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| handle_ref.map(|h| h.config.db.clone()));
+
+        let opened_session: Option<Arc<OpenedSemantic>> = if needs_semantic {
+            if let Some(h) = handle_ref {
+                let mut session_guard = h
+                    .session
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("semantic session lock poisoned"))?;
+                if session_guard.is_none() {
+                    match open_semantic_session(&h.config) {
+                        Ok(session) => *session_guard = Some(Arc::new(session)),
+                        Err(_) if allow_file_body => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+                session_guard.as_ref().map(Arc::clone)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let gemma_session: Option<&GemmaSearchSession> =
+            opened_session.as_deref().and_then(|s| match s {
+                OpenedSemantic::Gemma(gemma) => Some(gemma.as_ref()),
+                OpenedSemantic::Image(_) => None,
+            });
+
+        let enriched_req = crate::clipboard_index::ClipboardEnrichedRequest {
+            query: req.query,
+            ui_filter: req.ui_filter,
+            live_clips: req.live_clips,
+            allow_file_body,
+            allow_text_semantic: allow_text_semantic && gemma_session.is_some(),
+            allow_image_semantic: allow_image_semantic && gemma_session.is_some(),
+            limit: req.limit.unwrap_or(50),
+        };
+
+        let hits = crate::clipboard_index::search_clipboard_enriched(
+            index_db.as_deref(),
+            Path::new(&req.vectors_db_path),
+            gemma_session,
+            &enriched_req,
+        )?;
+        Ok(Reply::ClipboardSearch { id: req.id, hits })
+    })
+}
+
+#[derive(Deserialize)]
+struct ClipboardImageFfiInput {
+    id: String,
+    digest: String,
+    #[serde(default)]
+    png_b64: Option<String>,
+    #[serde(default)]
+    image_path: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ClipboardIndexFfiRequest {
+    op: String,
+    vectors_db_path: String,
+    #[serde(default)]
+    gemma_home: Option<String>,
+    #[serde(default)]
+    projector: Option<String>,
+    #[serde(default)]
+    openai_url: Option<String>,
+    #[serde(default)]
+    openai_model: Option<String>,
+    #[serde(default)]
+    allow_lan_http: bool,
+    #[serde(default)]
+    max_batch: Option<usize>,
+    #[serde(default)]
+    ids: Option<Vec<String>>,
+    #[serde(default)]
+    texts: Option<Vec<crate::clipboard_index::ClipboardTextInput>>,
+    #[serde(default)]
+    images: Option<Vec<ClipboardImageFfiInput>>,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_clipboard_index_json(request_json: *const c_char) -> *mut c_char {
+    stateless_json_response(|| {
+        let req: ClipboardIndexFfiRequest = serde_json::from_str(unsafe { input(request_json)? })?;
+        ensure!(
+            !req.vectors_db_path.trim().is_empty(),
+            "vectors_db_path must not be empty"
+        );
+        let vectors_db = Path::new(&req.vectors_db_path);
+        let processed = match req.op.as_str() {
+            "index_texts" => {
+                let texts = req.texts.unwrap_or_default();
+                let max_batch = req.max_batch.unwrap_or(32);
+                if max_batch == 0
+                    || !texts
+                        .iter()
+                        .any(crate::clipboard_index::is_text_eligible_for_embedding)
+                {
+                    0
+                } else if let Some(openai) =
+                    parse_local_openai(req.openai_url, req.openai_model, req.allow_lan_http)?
+                {
+                    crate::clipboard_index::index_clipboard_texts(
+                        vectors_db,
+                        &texts,
+                        crate::clipboard_index::ClipboardEmbedBackend::LocalOpenAi(&openai),
+                        max_batch,
+                    )?
+                } else {
+                    let gemma_home = req
+                        .gemma_home
+                        .as_deref()
+                        .filter(|p| !p.trim().is_empty())
+                        .map(Path::new);
+                    let model = GemmaModel::installed(gemma_home)?;
+                    crate::clipboard_index::index_clipboard_texts(
+                        vectors_db,
+                        &texts,
+                        crate::clipboard_index::ClipboardEmbedBackend::Gemma(&model),
+                        max_batch,
+                    )?
+                }
+            }
+            "index_images" => {
+                let raw_images = req.images.unwrap_or_default();
+                let max_batch = req.max_batch.unwrap_or(8);
+                let projector_path = req
+                    .projector
+                    .as_deref()
+                    .filter(|p| !p.trim().is_empty())
+                    .map(PathBuf::from);
+                let Some(projector) = projector_path else {
+                    bail!("index_images requires projector path");
+                };
+                if raw_images.is_empty() || max_batch == 0 || !projector.exists() {
+                    0
+                } else {
+                    let mut inputs = Vec::with_capacity(raw_images.len());
+                    for img in raw_images {
+                        let png_bytes =
+                            match img.png_b64.as_deref().filter(|s| !s.trim().is_empty()) {
+                                Some(b64) => crate::clipboard_index::decode_base64(b64)
+                                    .context("invalid png_b64 payload")?,
+                                None => Vec::new(),
+                            };
+                        let image_path = img
+                            .image_path
+                            .as_deref()
+                            .filter(|p| !p.trim().is_empty())
+                            .map(PathBuf::from);
+                        inputs.push(crate::clipboard_index::ClipboardImageInput {
+                            id: img.id,
+                            digest: img.digest,
+                            png_bytes,
+                            image_path,
+                        });
+                    }
+                    let gemma_home = req
+                        .gemma_home
+                        .as_deref()
+                        .filter(|p| !p.trim().is_empty())
+                        .map(Path::new);
+                    let model = GemmaModel::installed(gemma_home)?;
+                    crate::clipboard_index::index_clipboard_images(
+                        vectors_db, &inputs, &model, &projector, max_batch,
+                    )?
+                }
+            }
+            "delete" => {
+                let ids = req.ids.unwrap_or_default();
+                crate::clipboard_index::delete_clips(vectors_db, &ids)?
+            }
+            "prune" => {
+                let live_ids = req.ids.unwrap_or_default();
+                crate::clipboard_index::prune_except(vectors_db, &live_ids)?
+            }
+            "clear" => crate::clipboard_index::clear_vectors(vectors_db)?,
+            other => bail!("unsupported clipboard index op: {other}"),
+        };
+        Ok(serde_json::json!({ "processed": processed }))
     })
 }
 
@@ -4516,5 +4823,193 @@ mod tests {
         let parse_swap = cjson(&json!({"op": "parse_command", "query": "win swap"}));
         let parsed = unsafe { reply(lumen_domain_window_layout_json(parse_swap.as_ptr())) };
         assert_eq!(parsed["result"]["command"]["kind"], json!("swap"));
+    }
+
+    #[test]
+    fn ffi_clipboard_search_index_and_semantic_smoke() {
+        let fixture = Fixture::new("lumen-ffi-clipboard");
+        let docs = fixture.0.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let report_file = docs.join("q4_report.txt");
+        fs::write(
+            &report_file,
+            "Annual revenue forecast and Q4 budget summary.",
+        )
+        .unwrap();
+
+        let index_db = fixture.0.join("index.sqlite");
+        let scope = crate::Scope {
+            roots: vec![docs.clone()],
+            documents: true,
+            content_roots: Some(vec![docs.clone()]),
+            ..crate::Scope::default()
+        };
+        crate::scan(&index_db, &scope).unwrap();
+        crate::index_content(&index_db, 50).unwrap();
+        let report_path = crate::absolute(&report_file)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let vectors_db = fixture.0.join("clipboard-vectors.sqlite");
+
+        unsafe {
+            // 1. lumen_domain_clipboard_search_json: parse + lexical + fuse.
+            let parse_req = cjson(&json!({
+                "op": "parse",
+                "query": "图片:发票",
+                "ui_filter": "text"
+            }));
+            let parse_res = reply(lumen_domain_clipboard_search_json(parse_req.as_ptr()));
+            assert_eq!(parse_res["result"]["filter"], json!("image"));
+            assert_eq!(parse_res["result"]["explicit_filter"], json!("image"));
+            assert_eq!(parse_res["result"]["terms"], json!(["发票"]));
+
+            let lexical_req = cjson(&json!({
+                "op": "lexical",
+                "query": "budget",
+                "items": [
+                    { "id": "t1", "kind": "text", "text": "Q4 budget note" },
+                    { "id": "i1", "kind": "image", "ocr_text": "invoice" }
+                ],
+                "limit": 10
+            }));
+            let lex_res = reply(lumen_domain_clipboard_search_json(lexical_req.as_ptr()));
+            assert_eq!(lex_res["result"]["hits"].as_array().unwrap().len(), 1);
+            assert_eq!(lex_res["result"]["hits"][0]["id"], json!("t1"));
+
+            let fuse_req = cjson(&json!({
+                "op": "fuse",
+                "lexical": [
+                    { "id": "t1", "match_kind": "exact", "score": 1.0 },
+                    { "id": "f1", "match_kind": "fuzzy", "score": 0.4 }
+                ],
+                "enriched": [
+                    { "id": "f1", "match_kind": "file_body", "score": 0.9, "excerpt": "matched body" }
+                ],
+                "limit": 10
+            }));
+            let fuse_res = reply(lumen_domain_clipboard_search_json(fuse_req.as_ptr()));
+            let fused_hits = fuse_res["result"]["hits"].as_array().unwrap();
+            assert_eq!(fused_hits.len(), 2);
+            assert_eq!(fused_hits[0]["id"], json!("t1"));
+            assert_eq!(fused_hits[1]["id"], json!("f1"));
+            assert_eq!(fused_hits[1]["match_kind"], json!("file_body"));
+
+            // 2. lumen_clipboard_index_json: sensitive-only batch skips cleanly + delete/prune/clear.
+            let secret_token = format!("{}{}", "sk-", "1234567890abcdefghij1234");
+            let skip_req = cjson(&json!({
+                "op": "index_texts",
+                "vectors_db_path": vectors_db.to_str().unwrap(),
+                "texts": [
+                    { "id": "s1", "digest": "d1", "text": secret_token, "sensitive": false },
+                    { "id": "s2", "digest": "d2", "text": "您的验证码 482910", "sensitive": false },
+                    { "id": "s3", "digest": "d3", "text": "manual secret", "sensitive": true }
+                ]
+            }));
+            let skip_res = reply(lumen_clipboard_index_json(skip_req.as_ptr()));
+            assert_eq!(skip_res["result"]["processed"], json!(0));
+
+            for op_req in [
+                json!({ "op": "delete", "vectors_db_path": vectors_db.to_str().unwrap(), "ids": ["a"] }),
+                json!({ "op": "prune", "vectors_db_path": vectors_db.to_str().unwrap(), "ids": [] }),
+                json!({ "op": "clear", "vectors_db_path": vectors_db.to_str().unwrap() }),
+            ] {
+                let res = reply(lumen_clipboard_index_json(cjson(&op_req).as_ptr()));
+                assert_eq!(res["result"]["processed"], json!(0));
+            }
+
+            // 3. lumen_semantic_clipboard_search_json: null-safe file-body mode + error handling.
+            let fb_req = cjson(&json!({
+                "id": 42,
+                "query": "revenue forecast",
+                "index_db_path": index_db.to_str().unwrap(),
+                "vectors_db_path": vectors_db.to_str().unwrap(),
+                "live_clips": [
+                    {
+                        "id": "clip_file_1",
+                        "kind": "file",
+                        "pinned": false,
+                        "digest": "df1",
+                        "file_paths": [report_path],
+                        "sensitive": false
+                    }
+                ],
+                "allow_file_body": true,
+                "allow_text_semantic": false,
+                "allow_image_semantic": false,
+                "limit": 10
+            }));
+            let fb_res = reply(lumen_semantic_clipboard_search_json(
+                ptr::null_mut(),
+                fb_req.as_ptr(),
+            ));
+            assert_eq!(fb_res["id"], json!(42));
+            let fb_hits = fb_res["hits"].as_array().unwrap();
+            assert_eq!(fb_hits.len(), 1);
+            assert_eq!(fb_hits[0]["id"], json!("clip_file_1"));
+            assert_eq!(fb_hits[0]["match_kind"], json!("file_body"));
+
+            // Error handling: empty vectors_db_path returns structured error with id preserved.
+            let bad_req = cjson(&json!({
+                "id": 99,
+                "query": "revenue",
+                "vectors_db_path": ""
+            }));
+            let bad_res = reply(lumen_semantic_clipboard_search_json(
+                ptr::null_mut(),
+                bad_req.as_ptr(),
+            ));
+            assert_eq!(bad_res["id"], json!(99));
+            assert!(
+                bad_res["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("vectors_db_path")
+            );
+
+            // 4. Warm LumenSemanticHandle path: reuses handle's GemmaSearchSession & default index db.
+            let gemma = GemmaSearchSession::open_image_fixture_for_test(&index_db, || {
+                let mut v = vec![0.0_f32; crate::gemma::DIMENSIONS];
+                v[0] = 1.0;
+                v
+            })
+            .unwrap();
+            let handle = Box::into_raw(Box::new(LumenSemanticHandle {
+                config: SemanticConfig {
+                    db: index_db.clone(),
+                    gemma_home: Some(fixture.0.clone()),
+                    openai: None,
+                    projector: None,
+                },
+                session: Mutex::new(Some(Arc::new(OpenedSemantic::Gemma(Box::new(gemma))))),
+            }));
+            let warm_req = cjson(&json!({
+                "id": 43,
+                "query": "revenue forecast",
+                "vectors_db_path": vectors_db.to_str().unwrap(),
+                "live_clips": [
+                    {
+                        "id": "clip_file_1",
+                        "kind": "file",
+                        "pinned": false,
+                        "digest": "df1",
+                        "file_paths": [report_path],
+                        "sensitive": false
+                    }
+                ],
+                "allow_file_body": true,
+                "allow_text_semantic": true,
+                "allow_image_semantic": true,
+                "limit": 10
+            }));
+            let warm_res = reply(lumen_semantic_clipboard_search_json(
+                handle,
+                warm_req.as_ptr(),
+            ));
+            assert_eq!(warm_res["id"], json!(43));
+            assert_eq!(warm_res["hits"][0]["id"], json!("clip_file_1"));
+            assert_eq!(warm_res["hits"][0]["match_kind"], json!("file_body"));
+            lumen_semantic_close(handle);
+        }
     }
 }

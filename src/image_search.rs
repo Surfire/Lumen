@@ -1794,6 +1794,51 @@ fn fetch_exact_image_scores(
     exact_scores
 }
 
+/// Score already-indexed `image_embedding` rows for a specific set of file paths
+/// inside an existing read snapshot, strictly restricting to local / metadata-only items.
+/// Never reads files from disk (zero cloud hydration).
+pub(crate) fn score_image_paths_in_snapshot(
+    snapshot: &Connection,
+    paths: &[String],
+    query: &[f32],
+    min_cosine: f32,
+) -> Result<std::collections::HashMap<String, f32>> {
+    let mut scores = std::collections::HashMap::new();
+    if paths.is_empty() || query.is_empty() || !has_table(snapshot, "image_embedding")? {
+        return Ok(scores);
+    }
+    let paths_json = serde_json::to_string(paths)?;
+    let mut stmt = snapshot.prepare_cached(
+        "SELECT i.path, e.vector
+         FROM item i
+         JOIN image_embedding e ON e.id = i.id
+         WHERE i.path IN (SELECT value FROM json_each(?1))
+           AND i.kind = 'file'
+           AND i.availability IN ('local', 'provider_metadata_only')
+           AND e.model = ?2
+           AND typeof(e.vector) = 'blob'",
+    )?;
+    let mut rows = stmt.query(params![paths_json, MODEL_ID])?;
+    while let Some(row) = rows.next()? {
+        let path: String = row.get(0)?;
+        if let rusqlite::types::ValueRef::Blob(blob) = row.get_ref(1)?
+            && let Some(cos) = dot_blob_f32(blob, query)
+            && cos.is_finite()
+            && cos >= min_cosine
+        {
+            scores
+                .entry(path)
+                .and_modify(|best: &mut f32| {
+                    if cos > *best {
+                        *best = cos;
+                    }
+                })
+                .or_insert(cos);
+        }
+    }
+    Ok(scores)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,5 +1,6 @@
 //! Independent local index. The CLI and native launcher share this implementation.
 pub mod agent;
+pub mod clipboard_index;
 mod content;
 mod diagnose;
 mod docx;

@@ -9511,3 +9511,304 @@ fn v0170_rc3_file_and_clipboard_sort_single_source_of_truth_and_ephemeral_reset(
     );
     assert_eq!(core.current_logical_size().1, collapsed_h);
 }
+
+#[test]
+fn v0170_rc3_context_menu_sort_submenus_for_file_and_clipboard() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let docs = temp.0.join("Docs");
+    fs::create_dir_all(&docs).unwrap();
+    let big_file = docs.join("alpha-big.txt");
+    let small_file = docs.join("alpha-small.txt");
+    fs::write(&big_file, "a".repeat(8192)).unwrap();
+    fs::write(&small_file, "a".repeat(32)).unwrap();
+
+    let db = temp.0.join("test.sqlite");
+    let scope = lumen::Scope {
+        roots: vec![docs.clone()],
+        documents: true,
+        ..lumen::Scope::default()
+    };
+    lumen::scan(&db, &scope).unwrap();
+
+    let mut core = make_host_core(&temp.0);
+    core.locale = "zh-Hans".to_string();
+
+    // 1. File search Ctrl+K menu appends `sort_menu` ("排序方式…") at the end.
+    let _ = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "alpha".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+        query_gen: 1,
+    });
+    assert!(!core.results.is_empty());
+    let file_idx = core
+        .results
+        .iter()
+        .position(|r| r.kind == ResultKind::File)
+        .expect("file result present");
+    let open_effs = core.handle_ui_message(UiToHost::OpenContextMenuAt {
+        index: file_idx,
+        expected_id: None,
+        results_gen: None,
+    });
+    let main_items = open_effs
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::SendToUi(HostToUi::ContextMenuUpdate { open: true, items }) => {
+                Some(items.clone())
+            }
+            _ => None,
+        })
+        .expect("main file context menu opened");
+    let last_item = main_items.last().expect("non-empty menu");
+    assert_eq!(last_item.id, "sort_menu");
+    assert_eq!(last_item.label, "排序方式…");
+    assert_eq!(last_item.shortcut, None);
+
+    // 2. Activating `sort_menu` opens the 6-item submenu (`sort_back` + 5 sort options, Relevance checked).
+    let sub_effs = core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: "sort_menu".to_string(),
+        path: String::new(),
+    });
+    let sub_items = sub_effs
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::SendToUi(HostToUi::ContextMenuUpdate { open: true, items }) => {
+                Some(items.clone())
+            }
+            _ => None,
+        })
+        .expect("file sort submenu opened");
+    assert_eq!(sub_items.len(), 6);
+    assert_eq!(sub_items[0].id, "sort_back");
+    assert_eq!(sub_items[0].label, "← 返回");
+    assert_eq!(sub_items[1].id, "sort_set:relevance");
+    assert_eq!(sub_items[1].label, "✓ 相关度");
+    assert_eq!(sub_items[4].id, "sort_set:size_desc");
+    assert_eq!(sub_items[4].label, "文件大小：从大到小");
+
+    // 3. `sort_back` restores the top-level file context menu.
+    let back_effs = core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: "sort_back".to_string(),
+        path: String::new(),
+    });
+    assert!(back_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::ContextMenuUpdate { open: true, items })
+            if items.last().is_some_and(|i| i.id == "sort_menu")
+    )));
+
+    // 4. Selecting `sort_set:size_desc` closes context menu, keeps panel open (no HidePanel),
+    //    applies SizeDesc immediately (big before small), and reflects active sort in top-level label.
+    let _ = core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: "sort_menu".to_string(),
+        path: String::new(),
+    });
+    let set_effs = core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: "sort_set:size_desc".to_string(),
+        path: String::new(),
+    });
+    assert!(set_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::ContextMenuUpdate { open: false, items }) if items.is_empty()
+    )));
+    assert!(
+        !set_effs.iter().any(|e| matches!(e, HostEffect::HidePanel)),
+        "selecting sort_set:* must keep launcher panel open"
+    );
+    let titles = set_effs
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::SendToUi(HostToUi::ResultsUpdate {
+                file_sort, results, ..
+            }) => {
+                assert_eq!(*file_sort, lumen_domain::SearchSort::SizeDesc);
+                Some(results.iter().map(|r| r.title.clone()).collect::<Vec<_>>())
+            }
+            _ => None,
+        })
+        .expect("sort_set:size_desc must emit ResultsUpdate");
+    let big_pos = titles.iter().position(|t| t == "alpha-big.txt").unwrap();
+    let small_pos = titles.iter().position(|t| t == "alpha-small.txt").unwrap();
+    assert!(big_pos < small_pos, "SizeDesc must sort big before small");
+
+    // Reopening Ctrl+K shows active sort summary (`排序：大小 ↓…`) and checkmark on `sort_set:size_desc`.
+    let reopen_effs = core.handle_ui_message(UiToHost::OpenContextMenuAt {
+        index: 0,
+        expected_id: None,
+        results_gen: None,
+    });
+    let active_label = reopen_effs
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::SendToUi(HostToUi::ContextMenuUpdate { open: true, items }) => {
+                items.last().map(|i| i.label.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(active_label, "排序：大小 ↓…");
+
+    let sub_active = core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: "sort_menu".to_string(),
+        path: String::new(),
+    });
+    assert!(sub_active.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::ContextMenuUpdate { open: true, items })
+            if items.iter().any(|i| i.id == "sort_set:size_desc" && i.label == "✓ 文件大小：从大到小")
+    )));
+    let _ = core.handle_ui_message(UiToHost::ToggleContextMenu);
+
+    // 5. Image search mode (`img sunset`) MUST NOT append `sort_menu` to File rows.
+    core.query = "img sunset".to_string();
+    core.results = vec![ResultRow {
+        id: "img:1".to_string(),
+        title: "sunset.png".to_string(),
+        subtitle: docs.to_string_lossy().into_owned(),
+        path: Some(big_file.to_string_lossy().into_owned()),
+        kind: ResultKind::File,
+        icon_data_uri: None,
+        symbol: Some("image".to_string()),
+        availability: Some("local".to_string()),
+        category_badge: Some("PNG".to_string()),
+        has_preview: true,
+        snippet: None,
+        pdf_page: None,
+        highlight_ranges: Vec::new(),
+        mtime: None,
+        size_bytes: None,
+    }];
+    let img_menu = core.handle_ui_message(UiToHost::OpenContextMenuAt {
+        index: 0,
+        expected_id: None,
+        results_gen: None,
+    });
+    assert!(img_menu.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::ContextMenuUpdate { open: true, items })
+            if !items.iter().any(|i| i.id == "sort_menu")
+    )));
+    let _ = core.handle_ui_message(UiToHost::ToggleContextMenu);
+
+    // 6. Clipboard Ctrl+K menu appends `clipboard_sort_menu`, opens 4-item submenu, supports `sort_back`,
+    //    and `clipboard_sort_set:time_asc` updates clipboard order while keeping clipboard mode open.
+    core.locale = "en".to_string();
+    core.settings_mut().clipboard_enabled = true;
+    core.clipboard.items.clear();
+    let mk_clip = |id: &str, text: &str, ts_ms: u64| crate::clipboard::ClipboardHistoryItem {
+        id: id.to_string(),
+        kind: "text".to_string(),
+        text: Some(text.to_string()),
+        file_path: None,
+        image_data_uri: None,
+        paths: Vec::new(),
+        sha256: None,
+        source_app: Some("Notes".to_string()),
+        source_app_path: None,
+        pinned: false,
+        alias: None,
+        captured_at_ms: ts_ms,
+        last_pasted_ms: None,
+        expires_at_ms: None,
+        ocr_text: None,
+        byte_size: Some(text.len() as u64),
+    };
+    core.clipboard
+        .items
+        .push(mk_clip("c3", "note newest", 3_000));
+    core.clipboard
+        .items
+        .push(mk_clip("c1", "note oldest", 1_000));
+
+    let _ = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "cb note".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+        query_gen: 2,
+    });
+    let cb_open = core.handle_ui_message(UiToHost::OpenContextMenuAt {
+        index: 0,
+        expected_id: None,
+        results_gen: None,
+    });
+    let cb_main_items = cb_open
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::SendToUi(HostToUi::ContextMenuUpdate { open: true, items }) => {
+                Some(items.clone())
+            }
+            _ => None,
+        })
+        .expect("clipboard context menu opened");
+    let cb_last = cb_main_items.last().expect("non-empty clipboard menu");
+    assert_eq!(cb_last.id, "clipboard_sort_menu");
+    assert_eq!(cb_last.label, "Sort Results…");
+
+    let cb_sub = core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: "clipboard_sort_menu".to_string(),
+        path: String::new(),
+    });
+    let cb_sub_items = cb_sub
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::SendToUi(HostToUi::ContextMenuUpdate { open: true, items }) => {
+                Some(items.clone())
+            }
+            _ => None,
+        })
+        .expect("clipboard sort submenu opened");
+    assert_eq!(cb_sub_items.len(), 4);
+    assert_eq!(cb_sub_items[0].id, "sort_back");
+    assert_eq!(cb_sub_items[0].label, "← Back");
+    assert_eq!(cb_sub_items[1].id, "clipboard_sort_set:relevance");
+    assert_eq!(cb_sub_items[1].label, "✓ Default");
+    assert_eq!(cb_sub_items[2].id, "clipboard_sort_set:time_desc");
+    assert_eq!(cb_sub_items[3].id, "clipboard_sort_set:time_asc");
+
+    let cb_back = core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: "sort_back".to_string(),
+        path: String::new(),
+    });
+    assert!(cb_back.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::ContextMenuUpdate { open: true, items })
+            if items.last().is_some_and(|i| i.id == "clipboard_sort_menu")
+    )));
+
+    let _ = core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: "clipboard_sort_menu".to_string(),
+        path: String::new(),
+    });
+    let cb_set = core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: "clipboard_sort_set:time_asc".to_string(),
+        path: String::new(),
+    });
+    assert!(cb_set.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::ContextMenuUpdate { open: false, items }) if items.is_empty()
+    )));
+    assert!(!cb_set.iter().any(|e| matches!(e, HostEffect::HidePanel)));
+    let (cb_mode, cb_sort, cb_ids) = cb_set
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::SendToUi(HostToUi::ResultsUpdate {
+                panel_mode,
+                clipboard_sort,
+                clipboard_items,
+                ..
+            }) => Some((
+                panel_mode.clone(),
+                *clipboard_sort,
+                clipboard_items
+                    .iter()
+                    .map(|it| it.id.clone())
+                    .collect::<Vec<_>>(),
+            )),
+            _ => None,
+        })
+        .expect("clipboard_sort_set:time_asc must emit ResultsUpdate");
+    assert_eq!(cb_mode, "clipboard");
+    assert_eq!(cb_sort, lumen_domain::SearchSort::TimeAsc);
+    assert_eq!(cb_ids, vec!["c1", "c3"]);
+}

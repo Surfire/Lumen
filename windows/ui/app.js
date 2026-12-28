@@ -7106,8 +7106,12 @@
         state.contextMenuOpen = Boolean(msg.open);
         state.contextItems = Array.isArray(msg.items) ? msg.items : [];
         state.contextSelectedIndex = 0;
+        if (!state.contextMenuOpen && state.overlay && state.overlay.type === "context_menu") {
+          state.overlay = { type: "none" };
+        }
         renderHeaderControls();
         renderContextMenu();
+        renderFileSortControl();
         break;
 
       case "show_quick_tour":
@@ -7213,7 +7217,6 @@
     const labelSize = tKeyWithFallback("filter.hint_size", "大小", "Size");
     const labelTime = tKeyWithFallback("filter.hint_time", "时间", "Time");
     const labelApp = tKeyWithFallback("filter.hint_app", "来源应用", "App");
-    const labelSort = tKeyWithFallback("filter.hint_sort", "排序", "Sort");
     const labelNewest = tKeyWithFallback("clipboard.sort.newest", "最新优先", "Newest");
     const labelOldest = tKeyWithFallback("clipboard.sort.oldest", "最早优先", "Oldest");
     const labelImage = tKeyWithFallback("clipboard.filter.image", "图片", "Image");
@@ -7246,9 +7249,10 @@
       return [
         { code: "time:", desc: labelTime, insert: `${prefixBase}time:`, primary: true },
         { code: "time:today", desc: "", insert: `${prefixBase}time:today ` },
-        { code: "time:yesterday", desc: "", insert: `${prefixBase}time:yesterday ` },
         { code: "time:7d", desc: "", insert: `${prefixBase}time:7d ` },
         { code: "time:30d", desc: "", insert: `${prefixBase}time:30d ` },
+        { code: "time:desc", desc: labelNewest, insert: `${prefixBase}time:desc ` },
+        { code: "time:asc", desc: labelOldest, insert: `${prefixBase}time:asc ` },
       ];
     }
     if (["a", "ap", "app"].includes(lower)) {
@@ -7263,13 +7267,6 @@
         });
       }
       return hints;
-    }
-    if (["so", "sor", "sort"].includes(lower)) {
-      return [
-        { code: "sort:", desc: labelSort, insert: `${prefixBase}sort:`, primary: true },
-        { code: "sort:time", desc: labelNewest, insert: `${prefixBase}sort:time ` },
-        { code: "sort:time-asc", desc: labelOldest, insert: `${prefixBase}sort:time-asc ` },
-      ];
     }
     if (lower === "img") {
       return [
@@ -7318,13 +7315,31 @@
         }));
     }
 
+    if (["time", "modified", "mtime", "date", "mod", "m"].includes(key)) {
+      const timePresets = [
+        { v: "today", desc: "" },
+        { v: "yesterday", desc: "" },
+        { v: "week", desc: "" },
+        { v: "7d", desc: "" },
+        { v: "30d", desc: "" },
+        { v: "desc", desc: labelNewest },
+        { v: "asc", desc: labelOldest },
+      ];
+      return timePresets
+        .filter((p) => p.v.startsWith(val) && p.v !== val)
+        .map((p, idx) => ({
+          code: `${rawKey}${p.v}`,
+          desc: p.desc,
+          insert: `${prefixBase}${rawKey}${p.v} `,
+          primary: idx === 0,
+        }));
+    }
+
     let presets = null;
     if (["kind", "type", "k", "t"].includes(key)) {
       presets = ["image", "text", "file", "pin"];
     } else if (["size", "sz", "s"].includes(key)) {
       presets = [">100kb", ">1mb", "<10kb", "1kb..100kb"];
-    } else if (["time", "modified", "mtime", "date", "mod", "m"].includes(key)) {
-      presets = ["today", "yesterday", "week", "7d", "30d"];
     }
     if (!presets) {
       return [];
@@ -7361,7 +7376,6 @@
     const labelMod = window.LumenI18n ? window.LumenI18n.tKey("filter.hint_modified") : t("修改时间", "Modified");
     const labelKind = window.LumenI18n ? window.LumenI18n.tKey("filter.hint_kind") : t("类型", "Kind");
     const labelExt = window.LumenI18n ? window.LumenI18n.tKey("filter.hint_ext") : t("扩展名", "Ext");
-    const labelSort = tKeyWithFallback("filter.hint_sort", "排序", "Sort");
     const labelSortTimeDesc = tKeyWithFallback("sort.pill.time_desc", "时间 ↓", "Time ↓");
     const labelSortTimeAsc = tKeyWithFallback("sort.pill.time_asc", "时间 ↑", "Time ↑");
     const labelSortSizeDesc = tKeyWithFallback("sort.pill.size_desc", "大小 ↓", "Size ↓");
@@ -7373,24 +7387,28 @@
         { code: "size:>10mb", desc: "", insert: `${prefixBase}size:>10mb ` },
         { code: "size:>100mb", desc: "", insert: `${prefixBase}size:>100mb ` },
         { code: "size:<1mb", desc: "", insert: `${prefixBase}size:<1mb ` },
-      ];
-    }
-    if (["so", "sor", "sort"].includes(lower)) {
-      return [
-        { code: "sort:", desc: labelSort, insert: `${prefixBase}sort:`, primary: true },
-        { code: "sort:time", desc: labelSortTimeDesc, insert: `${prefixBase}sort:time ` },
-        { code: "sort:time-asc", desc: labelSortTimeAsc, insert: `${prefixBase}sort:time-asc ` },
-        { code: "sort:size", desc: labelSortSizeDesc, insert: `${prefixBase}sort:size ` },
-        { code: "sort:size-asc", desc: labelSortSizeAsc, insert: `${prefixBase}sort:size-asc ` },
+        { code: "size:desc", desc: labelSortSizeDesc, insert: `${prefixBase}size:desc ` },
+        { code: "size:asc", desc: labelSortSizeAsc, insert: `${prefixBase}size:asc ` },
       ];
     }
     if (["m", "mo", "mod", "modi", "modif", "modifi", "modifie", "modified", "mt", "mti", "mtim", "mtime"].includes(lower)) {
       return [
         { code: "modified:", desc: `${labelMod} (m:)`, insert: `${prefixBase}modified:`, primary: true },
         { code: "modified:today", desc: "", insert: `${prefixBase}modified:today ` },
-        { code: "modified:week", desc: "", insert: `${prefixBase}modified:week ` },
         { code: "modified:7d", desc: "", insert: `${prefixBase}modified:7d ` },
         { code: "modified:30d", desc: "", insert: `${prefixBase}modified:30d ` },
+        { code: "modified:desc", desc: labelSortTimeDesc, insert: `${prefixBase}modified:desc ` },
+        { code: "modified:asc", desc: labelSortTimeAsc, insert: `${prefixBase}modified:asc ` },
+      ];
+    }
+    if (["ti", "tim", "time"].includes(lower)) {
+      return [
+        { code: "time:", desc: labelMod, insert: `${prefixBase}time:`, primary: true },
+        { code: "time:today", desc: "", insert: `${prefixBase}time:today ` },
+        { code: "time:7d", desc: "", insert: `${prefixBase}time:7d ` },
+        { code: "time:30d", desc: "", insert: `${prefixBase}time:30d ` },
+        { code: "time:desc", desc: labelSortTimeDesc, insert: `${prefixBase}time:desc ` },
+        { code: "time:asc", desc: labelSortTimeAsc, insert: `${prefixBase}time:asc ` },
       ];
     }
     if (["k", "ki", "kin", "kind"].includes(lower)) {
@@ -7433,12 +7451,52 @@
             primary: idx === 0,
           }));
       }
-      let presets = null;
       if (key === "size" || key === "sz" || key === "s") {
-        presets = [">10mb", ">100mb", "<1mb", "1mb..50mb"];
-      } else if (key === "modified" || key === "mtime" || key === "date" || key === "mod" || key === "m") {
-        presets = ["today", "yesterday", "week", "7d", "30d"];
-      } else if (key === "kind") {
+        const sizePresets = [
+          { v: ">10mb", desc: "" },
+          { v: ">100mb", desc: "" },
+          { v: "<1mb", desc: "" },
+          { v: "1mb..50mb", desc: "" },
+          { v: "desc", desc: labelSortSizeDesc },
+          { v: "asc", desc: labelSortSizeAsc },
+        ];
+        return sizePresets
+          .filter((p) => p.v.startsWith(val) && p.v !== val)
+          .map((p, idx) => ({
+            code: `${rawKey}${p.v}`,
+            desc: p.desc,
+            insert: `${prefixBase}${rawKey}${p.v} `,
+            primary: idx === 0,
+          }));
+      }
+      if (
+        key === "modified" ||
+        key === "mtime" ||
+        key === "time" ||
+        key === "date" ||
+        key === "mod" ||
+        key === "m"
+      ) {
+        const modPresets = [
+          { v: "today", desc: "" },
+          { v: "yesterday", desc: "" },
+          { v: "week", desc: "" },
+          { v: "7d", desc: "" },
+          { v: "30d", desc: "" },
+          { v: "desc", desc: labelSortTimeDesc },
+          { v: "asc", desc: labelSortTimeAsc },
+        ];
+        return modPresets
+          .filter((p) => p.v.startsWith(val) && p.v !== val)
+          .map((p, idx) => ({
+            code: `${rawKey}${p.v}`,
+            desc: p.desc,
+            insert: `${prefixBase}${rawKey}${p.v} `,
+            primary: idx === 0,
+          }));
+      }
+      let presets = null;
+      if (key === "kind") {
         presets = ["folder", "doc", "image", "video", "code", "archive"];
       } else if (key === "ext") {
         presets = ["pdf", "md", "docx", "xlsx", "png"];

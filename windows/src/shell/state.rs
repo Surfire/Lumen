@@ -720,6 +720,20 @@ impl HostCore {
         crate::search::effective_file_sort_for_query(&self.query, active_scope, self.file_sort)
     }
 
+    pub(super) fn effective_clipboard_sort(&self) -> lumen_domain::SearchSort {
+        let Some(tail) = self.clipboard_query_tail() else {
+            return self.clipboard_sort;
+        };
+        lumen_domain::clipboard_search::parse_clipboard_query_at_with_sort(
+            tail,
+            self.clipboard_filter,
+            self.clipboard_sort,
+            None,
+            0,
+        )
+        .sort
+    }
+
     pub(super) fn compute_clipboard_views(
         &self,
         tail: &str,

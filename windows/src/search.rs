@@ -4053,8 +4053,9 @@ pub(crate) fn effective_file_sort_for_query(
     ParsedFileQuery::parse(raw.trim(), scoped_directory).effective_sort(ui_sort)
 }
 
-/// Strips any unquoted inline `sort:...` tokens recognized by [`SearchSort::parse_token`]
-/// from a file search query, returning `(cleaned_query, changed)`.
+/// Strips any unquoted inline sort tokens (`size:desc`, `time:asc`, `sort:...`, etc.)
+/// recognized by [`SearchSort::parse_token`] from a file search query, returning
+/// `(cleaned_query, changed)`.
 pub(crate) fn strip_inline_sort_tokens(raw: &str) -> (String, bool) {
     let tokens = tokenize_query(raw);
     let mut kept = Vec::with_capacity(tokens.len());
@@ -4073,7 +4074,8 @@ pub(crate) fn strip_inline_sort_tokens(raw: &str) -> (String, bool) {
 }
 
 /// Returns `true` when the trailing search token should display inline structured-filter
-/// autocomplete chips (`size:`, `modified:`, `kind:`, `ext:`, `sort:`).
+/// autocomplete chips (`size:`, `modified:`, `time:`, `kind:`, `ext:`; plus quiet `sort:`
+/// completion only after an explicit colon).
 pub fn has_query_filter_hints(raw: &str) -> bool {
     if raw.is_empty() || raw.ends_with(char::is_whitespace) {
         return false;
@@ -4127,9 +4129,6 @@ pub fn has_query_filter_hints(raw: &str) -> bool {
             | "siz"
             | "size"
             | "sz"
-            | "so"
-            | "sor"
-            | "sort"
             | "m"
             | "mo"
             | "mod"
@@ -4142,6 +4141,9 @@ pub fn has_query_filter_hints(raw: &str) -> bool {
             | "mti"
             | "mtim"
             | "mtime"
+            | "ti"
+            | "tim"
+            | "time"
             | "k"
             | "ki"
             | "kin"
@@ -4159,19 +4161,20 @@ pub fn has_query_filter_hints(raw: &str) -> bool {
         .or_else(|| normalized.strip_prefix("s:"))
     {
         return val.is_empty()
-            || [">10mb", ">100mb", "<1mb", "1mb..50mb"]
+            || [">10mb", ">100mb", "<1mb", "1mb..50mb", "desc", "asc"]
                 .iter()
                 .any(|p| p.starts_with(val) && *p != val);
     }
     if let Some(val) = normalized
         .strip_prefix("modified:")
         .or_else(|| normalized.strip_prefix("mtime:"))
+        .or_else(|| normalized.strip_prefix("time:"))
         .or_else(|| normalized.strip_prefix("date:"))
         .or_else(|| normalized.strip_prefix("mod:"))
         .or_else(|| normalized.strip_prefix("m:"))
     {
         return val.is_empty()
-            || ["today", "yesterday", "week", "7d", "30d"]
+            || ["today", "yesterday", "week", "7d", "30d", "desc", "asc"]
                 .iter()
                 .any(|p| p.starts_with(val) && *p != val);
     }
@@ -4219,6 +4222,7 @@ fn is_structured_filter_token(lower: &str) -> bool {
     if let Some(raw) = lower
         .strip_prefix("modified:")
         .or_else(|| lower.strip_prefix("mtime:"))
+        .or_else(|| lower.strip_prefix("time:"))
         .or_else(|| lower.strip_prefix("date:"))
         .or_else(|| lower.strip_prefix("mod:"))
         .or_else(|| lower.strip_prefix("m:"))
@@ -7186,14 +7190,14 @@ mod tests {
         assert_eq!(q1.words, "report");
         assert_eq!(q1.sort, SearchSort::TimeDesc);
         assert!(q1.is_filtered());
-        assert_eq!(q1.engine_query(), "sort:time report");
+        assert_eq!(q1.engine_query(), "time:desc report");
 
         // Last-wins across multiple sort tokens and full-width colon.
         let q2 = ParsedFileQuery::parse("report sort:time sort：size-asc", None);
         assert_eq!(q2.words, "report");
         assert_eq!(q2.sort, SearchSort::SizeAsc);
         assert!(q2.is_filtered());
-        assert_eq!(q2.engine_query(), "sort:size-asc report");
+        assert_eq!(q2.engine_query(), "size:asc report");
 
         // Explicit sort:relevance overrides earlier sort token back to Relevance.
         let q3 = ParsedFileQuery::parse("report sort:size sort:relevance", None);
@@ -7201,6 +7205,34 @@ mod tests {
         assert_eq!(q3.sort, SearchSort::Relevance);
         assert!(!q3.is_filtered());
         assert_eq!(q3.engine_query(), "report");
+
+        // Scheme A reused filter prefixes compose cleanly with structured filters.
+        let q_combo_1 = ParsedFileQuery::parse("m:7d s:desc", None);
+        assert!(q_combo_1.words.is_empty());
+        assert_eq!(q_combo_1.structured, vec!["m:7d"]);
+        assert_eq!(q_combo_1.sort, SearchSort::SizeDesc);
+        assert!(q_combo_1.is_filtered());
+        assert_eq!(q_combo_1.engine_query(), "m:7d size:desc");
+
+        let q_combo_2 = ParsedFileQuery::parse("s:>10mb time:desc", None);
+        assert!(q_combo_2.words.is_empty());
+        assert_eq!(q_combo_2.structured, vec!["s:>10mb"]);
+        assert_eq!(q_combo_2.sort, SearchSort::TimeDesc);
+        assert!(q_combo_2.is_filtered());
+        assert_eq!(q_combo_2.engine_query(), "s:>10mb time:desc");
+
+        let q_time_filter = ParsedFileQuery::parse("time:today", None);
+        assert!(q_time_filter.words.is_empty());
+        assert_eq!(q_time_filter.structured, vec!["time:today"]);
+        assert_eq!(q_time_filter.sort, SearchSort::Relevance);
+        assert!(q_time_filter.is_filtered());
+        assert_eq!(q_time_filter.engine_query(), "time:today");
+
+        let q_time_date = ParsedFileQuery::parse("report time:2026-01-01", None);
+        assert_eq!(q_time_date.words, "report");
+        assert_eq!(q_time_date.structured, vec!["time:2026-01-01"]);
+        assert_eq!(q_time_date.sort, SearchSort::Relevance);
+        assert!(q_time_date.is_filtered());
 
         // UI sort fallback applies when inline sort is absent, but inline explicit sort wins.
         let q_plain = ParsedFileQuery::parse("report", None);
@@ -7210,7 +7242,7 @@ mod tests {
         );
         assert_eq!(
             q_plain.engine_query_with_sort(SearchSort::SizeDesc),
-            "sort:size report"
+            "size:desc report"
         );
         assert_eq!(
             q1.effective_sort(SearchSort::SizeDesc),
@@ -7218,28 +7250,52 @@ mod tests {
         );
 
         // Bare sort token produces non-empty engine query without words.
-        let q_bare = ParsedFileQuery::parse("sort:size", None);
+        let q_bare = ParsedFileQuery::parse("s:desc", None);
         assert!(q_bare.words.is_empty());
         assert_eq!(q_bare.sort, SearchSort::SizeDesc);
         assert!(q_bare.is_filtered());
-        assert_eq!(q_bare.engine_query(), "sort:size");
+        assert_eq!(q_bare.engine_query(), "size:desc");
 
-        // Strip inline sort tokens preserves quoted literals and non-sort filters.
+        // Strip inline sort tokens strips ONLY sort tokens and preserves filter tokens & quoted literals.
         assert_eq!(
             strip_inline_sort_tokens("report sort:time ext:pdf"),
             ("report ext:pdf".to_string(), true)
+        );
+        assert_eq!(
+            strip_inline_sort_tokens("m:7d s:desc"),
+            ("m:7d".to_string(), true)
+        );
+        assert_eq!(
+            strip_inline_sort_tokens("s:>10mb time:desc"),
+            ("s:>10mb".to_string(), true)
+        );
+        assert_eq!(
+            strip_inline_sort_tokens("time:today report"),
+            ("time:today report".to_string(), false)
         );
         assert_eq!(
             strip_inline_sort_tokens("\"sort:time\" report"),
             ("\"sort:time\" report".to_string(), false)
         );
 
-        // Filter hints for HWND height expansion.
+        // Filter hints for HWND height expansion (Scheme A + quiet `sort:` colon fallback).
         for raw in [
-            "so",
-            "sor",
-            "sort",
-            "report sort",
+            "ti",
+            "tim",
+            "time",
+            "time:",
+            "time：",
+            "time:d",
+            "time:a",
+            "time:t",
+            "m:d",
+            "m:a",
+            "s:d",
+            "s:a",
+            "size:d",
+            "size:a",
+            "report s:d",
+            "report time:d",
             "sort:",
             "sort：",
             "report sort:t",
@@ -7251,7 +7307,23 @@ mod tests {
                 "expected filter hints for `{raw}`"
             );
         }
-        for raw in ["sort:time-asc", "sort:size-asc", "cb sort:", "img sort:"] {
+        for raw in [
+            "so",
+            "sor",
+            "sort",
+            "report sort",
+            "size:desc",
+            "size:asc",
+            "s:desc",
+            "time:desc",
+            "time:asc",
+            "m:desc",
+            "time:today",
+            "sort:time-asc",
+            "sort:size-asc",
+            "cb sort:",
+            "img sort:",
+        ] {
             assert!(
                 !has_query_filter_hints(raw),
                 "did not expect filter hints for `{raw}`"
@@ -7527,7 +7599,7 @@ mod tests {
             None,
         )
         .expect("bare sort:size produces Lane 2 plan");
-        assert_eq!(bare_plan.engine_query, "sort:size");
+        assert_eq!(bare_plan.engine_query, "size:desc");
         assert_eq!(bare_plan.effective_sort, SearchSort::SizeDesc);
         assert!(bare_plan.allow_name);
         assert!(!bare_plan.allow_text);

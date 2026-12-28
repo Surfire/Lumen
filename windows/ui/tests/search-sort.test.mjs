@@ -431,18 +431,84 @@ function makeStateUpdate(overrides = {}) {
   );
 }
 
-test("v0.17.0-rc.3 file & clipboard sort filter hints support so/sor/sort and full-width colon", () => {
+test("v0.17.0-rc.3 Scheme A reused size/time sort filter hints, quiet so, and colon sort: fallback", () => {
   const { app } = createSortSandbox();
   app.handleHostMessage(makeStateUpdate({ locale: "en" }));
 
-  const fileSo = app.computeFilterSuggestions("so");
-  assert.deepEqual(
-    Array.from(fileSo, (s) => s.code),
-    ["sort:", "sort:time", "sort:time-asc", "sort:size", "sort:size-asc"]
-  );
-  assert.equal(fileSo[0].desc, "Sort");
-  assert.equal(fileSo[0].primary, true);
+  // 1. Bare `so` / `sor` / `sort` stay quiet in both file search and clipboard search.
+  assert.deepEqual(Array.from(app.computeFilterSuggestions("so")), []);
+  assert.deepEqual(Array.from(app.computeFilterSuggestions("sor")), []);
+  assert.deepEqual(Array.from(app.computeFilterSuggestions("sort")), []);
+  assert.deepEqual(Array.from(app.computeFilterSuggestions("cb so")), []);
+  assert.deepEqual(Array.from(app.computeFilterSuggestions("cb sort")), []);
 
+  // 2. File search `s` / `size` and `s:` / `size:d` include size:desc / size:asc sort options.
+  const fileSizeBare = app.computeFilterSuggestions("size");
+  assert.deepEqual(
+    Array.from(fileSizeBare, (s) => s.code),
+    ["size:", "size:>10mb", "size:>100mb", "size:<1mb", "size:desc", "size:asc"]
+  );
+  assert.equal(fileSizeBare[4].desc, "Size ↓");
+  assert.equal(fileSizeBare[5].desc, "Size ↑");
+
+  const fileShortSizeD = app.computeFilterSuggestions("report s:d");
+  assert.deepEqual(
+    Array.from(fileShortSizeD, (s) => s.code),
+    ["s:desc"]
+  );
+  assert.equal(fileShortSizeD[0].desc, "Size ↓");
+  assert.equal(fileShortSizeD[0].insert, "report s:desc ");
+
+  // 3. File search `m` / `time` and `time:` / `time:d` / `m:d` include time sort options.
+  const fileTimeBare = app.computeFilterSuggestions("time");
+  assert.deepEqual(
+    Array.from(fileTimeBare, (s) => s.code),
+    ["time:", "time:today", "time:7d", "time:30d", "time:desc", "time:asc"]
+  );
+  assert.equal(fileTimeBare[4].desc, "Time ↓");
+  assert.equal(fileTimeBare[5].desc, "Time ↑");
+
+  const fileTimeColon = app.computeFilterSuggestions("report time:");
+  assert.deepEqual(
+    Array.from(fileTimeColon, (s) => s.code),
+    ["time:today", "time:yesterday", "time:week", "time:7d", "time:30d", "time:desc", "time:asc"]
+  );
+
+  const fileTimeD = app.computeFilterSuggestions("report time:d");
+  assert.deepEqual(
+    Array.from(fileTimeD, (s) => s.code),
+    ["time:desc"]
+  );
+  assert.equal(fileTimeD[0].desc, "Time ↓");
+  assert.equal(fileTimeD[0].insert, "report time:desc ");
+
+  const fileModA = app.computeFilterSuggestions("report m:a");
+  assert.deepEqual(
+    Array.from(fileModA, (s) => s.code),
+    ["m:asc"]
+  );
+  assert.equal(fileModA[0].desc, "Time ↑");
+
+  // 4. Clipboard `cb time` / `cb time:d` / `cb m:a` include ONLY time sorts (no size sort hints!).
+  const cbTime = app.computeFilterSuggestions("cb time");
+  assert.deepEqual(
+    Array.from(cbTime, (s) => s.code),
+    ["time:", "time:today", "time:7d", "time:30d", "time:desc", "time:asc"]
+  );
+  assert.equal(cbTime[4].desc, "Newest");
+  assert.equal(cbTime[5].desc, "Oldest");
+
+  const cbTimeD = app.computeFilterSuggestions("cb invoice time:d");
+  assert.deepEqual(
+    Array.from(cbTimeD, (s) => s.code),
+    ["time:desc"]
+  );
+  assert.equal(cbTimeD[0].desc, "Newest");
+
+  const cbSizeD = app.computeFilterSuggestions("cb s:d");
+  assert.deepEqual(Array.from(cbSizeD), []);
+
+  // 5. Silent backwards-compatible `sort:` completion works ONLY after explicit colon.
   const fileColonFull = app.computeFilterSuggestions("report sort：");
   assert.deepEqual(
     Array.from(fileColonFull, (s) => s.code),
@@ -456,24 +522,74 @@ test("v0.17.0-rc.3 file & clipboard sort filter hints support so/sor/sort and fu
     ["sort:size", "sort:size-asc"]
   );
 
-  // Clipboard mode suggests ONLY time sorts (no size hints in clipboard autocomplete).
-  const cbSort = app.computeFilterSuggestions("cb sort");
-  assert.deepEqual(
-    Array.from(cbSort, (s) => s.code),
-    ["sort:", "sort:time", "sort:time-asc"]
-  );
   const cbSortColon = app.computeFilterSuggestions("cb sort:");
   assert.deepEqual(
     Array.from(cbSortColon, (s) => s.code),
     ["sort:time", "sort:time-asc"]
   );
 
-  // Render filter hints bar updates DOM strip visibility for `sort:`.
-  app.dom.searchInput.value = "report sort:";
+  // Render filter hints bar updates DOM strip visibility for `time:d`.
+  app.dom.searchInput.value = "report time:d";
   app.renderFilterHints();
   assert.equal(app.dom.filterHintsStrip.hidden, false);
   const chips = app.dom.filterHintsList.querySelectorAll(".filter-chip");
-  assert.equal(chips.length, 4);
+  assert.equal(chips.length, 1);
+});
+
+test("v0.17.0-rc.3 Ctrl+K sort submenu Left Arrow triggers sort_back and context_menu_update closes overlay", () => {
+  const { app, document, postedMessages } = createSortSandbox();
+  app.handleHostMessage(
+    makeStateUpdate({
+      locale: "en",
+      query: "report",
+      results: [
+        {
+          id: "f1",
+          title: "report.pdf",
+          subtitle: "C:\\Docs",
+          path: "C:\\Docs\\report.pdf",
+          kind: "file",
+          availability: "local",
+          category_badge: "PDF",
+          has_preview: false,
+          highlight_ranges: [],
+        },
+      ],
+      overlay: { type: "context_menu", count: 6 },
+    })
+  );
+  app.handleHostMessage({
+    type: "context_menu_update",
+    open: true,
+    items: [
+      { id: "sort_back", label: "← Back", shortcut: null, destructive: false },
+      { id: "sort_set:relevance", label: "✓ Relevance", shortcut: null, destructive: false },
+      { id: "sort_set:size_desc", label: "Size: Largest", shortcut: null, destructive: false },
+    ],
+  });
+  assert.equal(app.dom.fileSortControl.hidden, true);
+
+  postedMessages.length = 0;
+  document.dispatchEvent({
+    type: "keydown",
+    key: "ArrowLeft",
+    preventDefault() {},
+    stopPropagation() {},
+  });
+  assert.deepEqual(postedMessages.at(-1), {
+    type: "run_context_action",
+    action_id: "sort_back",
+    path: "C:\\Docs\\report.pdf",
+  });
+
+  // Closing context menu via context_menu_update clears context_menu overlay so footer sort pill returns.
+  app.handleHostMessage({
+    type: "context_menu_update",
+    open: false,
+    items: [],
+  });
+  assert.equal(app.dom.contextOverlay.hidden, true);
+  assert.equal(app.dom.fileSortControl.hidden, false);
 });
 
 test("v0.17.0-rc.3 footer file sort control visibility, popover menu selection, and Esc dismissal", () => {

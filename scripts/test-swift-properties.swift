@@ -9180,4 +9180,147 @@ private func testV0170ClipboardSearchOCRFilterAndVectors() async throws {
                   absentStatus?.missing_text_ids == [String(notesTodayText.id), String(safariOldText.id)] &&
                   absentStatus?.missing_image_ids == [String(largeImg.id)],
                   "ClipboardVectorIndexer.status absent DB mismatch: \(String(describing: absentStatus))")
+
+    // 7. Regression P0 (#148): `start()` and `sweepExpiredItems()` reload paths trigger backfill
+    // automatically AND auto-OCR queue accepts >16 images (up to 256) without dropping older images.
+    let backfillDir = root.appendingPathComponent("rc2-backfill-trigger", isDirectory: true)
+    let backfillStore = ClipboardStore(directory: backfillDir, limit: 100)
+    var seededImageIDs: [Int64] = []
+    for i in 0..<24 {
+        let uniquePNG = try makeValidPNG(width: 2 + i, height: 2)
+        guard let up = try backfillStore.upsertImage(
+            uniquePNG,
+            thumbnail: uniquePNG,
+            capturedAt: rc2Now.addingTimeInterval(Double(i)),
+            bundleID: "com.apple.Preview",
+            appName: "Preview"
+        ) else {
+            throw TestFailure(message: "failed to seed image \(i) for backfill regression")
+        }
+        seededImageIDs.append(up.item.id)
+    }
+
+    // 7a. `start()` with `enabled = true` loads persisted items immediately and schedules backfill,
+    // queuing/attempting all 24 images (>16 old cap!).
+    let startSuite = "io.github.surfire.lumen.clipstart.\(UUID().uuidString)"
+    let startDefaults = UserDefaults(suiteName: startSuite)!
+    defer { startDefaults.removePersistentDomain(forName: startSuite) }
+    startDefaults.set(true, forKey: "clipboard.enabled")
+    let startPB = NSPasteboard.withUniqueName()
+    defer { startPB.releaseGlobally() }
+    let startMgr = ClipboardManager(
+        defaults: startDefaults,
+        pasteboard: startPB,
+        directory: backfillDir,
+        automaticPolling: false,
+        sessionCenter: NotificationCenter(),
+        isConsoleSessionActive: { true }
+    )
+    defer { startMgr.stop() }
+    startMgr.backfillDebounceDuration = .milliseconds(10)
+    startMgr.indexingCapabilities = ClipboardIndexingCapabilities(
+        allowFileBody: true,
+        allowTextSemantic: false,
+        allowImageSemantic: false,
+        autoBackgroundOCR: true
+    )
+    // Before start(), items are empty so backfill hasn't scheduled.
+    try propCheck(startMgr.items.isEmpty && !startMgr.hasScheduledBackfillForTesting,
+                  "Expected empty items and no backfill before start()")
+    startMgr.start()
+    try propCheck(startMgr.items.count == 24 && startMgr.hasScheduledBackfillForTesting,
+                  "P0 regression: start() with enabled=true must load existing items and schedule backfill (items=\(startMgr.items.count), scheduled=\(startMgr.hasScheduledBackfillForTesting))")
+    var sawTotalQueuedOrAttempted = 0
+    for _ in 0..<40 {
+        sawTotalQueuedOrAttempted = max(
+            sawTotalQueuedOrAttempted,
+            startMgr.pendingAutoOCRCountForTesting + startMgr.attemptedAutoOCRCountForTesting
+        )
+        if sawTotalQueuedOrAttempted >= 24 { break }
+        try await Task.sleep(for: .milliseconds(15))
+    }
+    try propCheck(sawTotalQueuedOrAttempted == 24 && ClipboardManager.maxPendingAutoOCRCount == 256,
+                  "P0 regression: auto-OCR backfill must queue >16 images without dropping older clips (saw \(sawTotalQueuedOrAttempted)/24)")
+
+    // 7b. `sweepExpiredItems()` reload path (simulating first Cmd+Space wake before `cb`) also schedules backfill.
+    let sweepSuite = "io.github.surfire.lumen.clipsweep.\(UUID().uuidString)"
+    let sweepDefaults = UserDefaults(suiteName: sweepSuite)!
+    defer { sweepDefaults.removePersistentDomain(forName: sweepSuite) }
+    let sweepPB = NSPasteboard.withUniqueName()
+    defer { sweepPB.releaseGlobally() }
+    let sweepMgr = ClipboardManager(
+        defaults: sweepDefaults,
+        pasteboard: sweepPB,
+        directory: backfillDir,
+        automaticPolling: false,
+        sessionCenter: NotificationCenter(),
+        isConsoleSessionActive: { true }
+    )
+    defer { sweepMgr.stop() }
+    sweepMgr.indexingCapabilities = ClipboardIndexingCapabilities(
+        allowFileBody: true,
+        allowTextSemantic: false,
+        allowImageSemantic: false,
+        autoBackgroundOCR: true
+    )
+    sweepMgr.sweepExpiredItems(now: rc2Now.addingTimeInterval(60))
+    try propCheck(sweepMgr.items.count == 24 && sweepMgr.hasScheduledBackfillForTesting,
+                  "P0 regression: sweepExpiredItems() reload must schedule backfill (items=\(sweepMgr.items.count), scheduled=\(sweepMgr.hasScheduledBackfillForTesting))")
+
+    // 8. Regression P2 (#148): Post-OCR sensitive text detection atomically purges pre-OCR
+    // `modality='image'` vector rows from `.vectors.sqlite`.
+    guard let secretImgID = seededImageIDs.first else {
+        throw TestFailure(message: "missing seeded image id")
+    }
+    let backfillVectorsPath = sweepMgr.store.vectorsDatabaseURL.path
+    // Fence any async prune from sweepExpiredItems before seeding pre-OCR image vector row.
+    _ = await ClipboardVectorIndexer.delete(vectorsDBPath: backfillVectorsPath, ids: [-999])
+    do {
+        var vdb: OpaquePointer?
+        try propCheck(sqlite3_open_v2(backfillVectorsPath, &vdb, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK,
+                      "failed to open backfill vectors db")
+        defer { sqlite3_close(vdb) }
+        sqlite3_busy_timeout(vdb, 3000)
+        let ddl = """
+            CREATE TABLE IF NOT EXISTS clip_vector (
+                clip_id TEXT NOT NULL,
+                digest TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                modality TEXT NOT NULL CHECK(modality IN ('text', 'image')),
+                dims INTEGER NOT NULL CHECK(dims > 0),
+                vector BLOB NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (clip_id, model_id, modality)
+            );
+            """
+        try propCheck(sqlite3_exec(vdb, ddl, nil, nil, nil) == SQLITE_OK, "failed to create clip_vector")
+        let ins = "INSERT OR REPLACE INTO clip_vector (clip_id, digest, model_id, modality, dims, vector, updated_at) VALUES ('\(secretImgID)', 'dig-sec', 'gemma-img', 'image', 2, X'003C0000', 1760000000);"
+        try propCheck(sqlite3_exec(vdb, ins, nil, nil, nil) == SQLITE_OK, "failed to seed pre-OCR image vector")
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backfillVectorsPath)
+    }
+    func backfillRemainingVectorIDs() throws -> Set<String> {
+        var vdb: OpaquePointer?
+        try propCheck(sqlite3_open_v2(backfillVectorsPath, &vdb, SQLITE_OPEN_READONLY, nil) == SQLITE_OK,
+                      "failed to open backfill vectors db read-only")
+        defer { sqlite3_close(vdb) }
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        try propCheck(sqlite3_prepare_v2(vdb, "SELECT clip_id FROM clip_vector", -1, &stmt, nil) == SQLITE_OK,
+                      "failed to prepare backfill vector query")
+        var out = Set<String>()
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let c = sqlite3_column_text(stmt, 0) { out.insert(String(cString: c)) }
+        }
+        return out
+    }
+    try propCheck(try backfillRemainingVectorIDs().contains(String(secretImgID)),
+                  "pre-OCR image vector should exist before sensitive OCR persistence")
+    await sweepMgr.persistRecognizedOCRText(id: secretImgID, text: "Your verification code is 482910.")
+    _ = await ClipboardVectorIndexer.delete(vectorsDBPath: backfillVectorsPath, ids: []) // fence serial queue
+    for _ in 0..<20 {
+        if !(try backfillRemainingVectorIDs().contains(String(secretImgID))) { break }
+        try await Task.sleep(for: .milliseconds(15))
+    }
+    try propCheck(!(try backfillRemainingVectorIDs().contains(String(secretImgID))),
+                  "P2 regression: sensitive OCR text must atomically delete pre-OCR modality='image' vector")
 }

@@ -94,6 +94,7 @@ final class ClipboardManager: ObservableObject {
     static let feedbackHUDEnabledKey = "clipboard.feedbackHUDEnabled"
     private static let thumbnailCacheLimit = 32
     private static let sourceAppIconCacheLimit = 128
+    static let maxPendingAutoOCRCount = 256
     private enum CachedSourceAppIcon {
         case image(NSImage)
         case missing
@@ -205,6 +206,12 @@ final class ClipboardManager: ObservableObject {
     private var pendingImageVectorItems: [Int64: String] = [:]
     private var backfillTask: Task<Void, Never>?
     private var backfillGeneration: UInt64 = 0
+    private var lastBackfillCapabilities: ClipboardIndexingCapabilities?
+    var backfillDebounceDuration: Duration = .milliseconds(800)
+
+    var hasScheduledBackfillForTesting: Bool { backfillTask != nil }
+    var pendingAutoOCRCountForTesting: Int { pendingAutoOCRIDs.count }
+    var attemptedAutoOCRCountForTesting: Int { attemptedAutoOCRIDs.count }
 
     /// Deduplicated most-recent non-empty `sourceAppName` values from `items` (up to 8) for `app:` hints.
     var recentSourceAppNames: [String] {
@@ -299,6 +306,9 @@ final class ClipboardManager: ObservableObject {
         // Sample only once the observers can see subsequent session transitions.
         sessionActive = isConsoleSessionActive()
         configurePolling()
+        if enabled {
+            loadHistory()
+        }
     }
 
     func stop() {
@@ -348,6 +358,9 @@ final class ClipboardManager: ObservableObject {
                 manager.evictThumbnails(ids: payload.removed)
                 if manager.failed { manager.failed = false }
                 manager.loaded = true
+                if payload.reloaded != nil {
+                    manager.scheduleBackfillIfNeeded()
+                }
                 manager.scheduleExpirySweepIfNeeded()
             case .failure:
                 manager.failed = true
@@ -400,14 +413,15 @@ final class ClipboardManager: ObservableObject {
         return ocrOutcome
     }
 
-    private func persistRecognizedOCRText(id: Int64, text: String, expectedGeneration: UInt64) async {
+    func persistRecognizedOCRText(id: Int64, text: String, expectedGeneration: UInt64? = nil) async {
+        let generation = expectedGeneration ?? self.clearGeneration
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         let store = self.store
         let persisted = await runOnStoreQueue { () throws -> Bool in
             try store.updateOCRText(id: id, text: trimmed)
         }
-        guard self.clearGeneration == expectedGeneration,
+        guard self.clearGeneration == generation,
               case .success(true) = persisted else { return }
         var updatedItem: ClipboardItem?
         if let idx = items.firstIndex(where: { $0.id == id }) {
@@ -419,8 +433,11 @@ final class ClipboardManager: ObservableObject {
             }
             updatedItem = next
         }
-        // Privacy guard: NEVER embed sensitive OCR text (secrets/OTPs/tokens).
-        if let updatedItem, !ClipboardStore.isSensitiveText(trimmed) {
+        // Privacy guard: NEVER embed sensitive OCR text (secrets/OTPs/tokens),
+        // and atomically purge any pre-OCR image vector that may have been written earlier.
+        if ClipboardStore.isSensitiveText(trimmed) {
+            deleteVectorsAsync(ids: [id])
+        } else if let updatedItem {
             scheduleTextVectorIndexing(
                 id: updatedItem.id,
                 digest: updatedItem.contentDigestHex,
@@ -469,8 +486,8 @@ final class ClipboardManager: ObservableObject {
         guard !attemptedAutoOCRIDs.contains(item.id),
               !pendingAutoOCRIDs.contains(item.id) else { return }
         pendingAutoOCRIDs.append(item.id)
-        if pendingAutoOCRIDs.count > 16 {
-            pendingAutoOCRIDs.removeFirst(pendingAutoOCRIDs.count - 16)
+        if pendingAutoOCRIDs.count > Self.maxPendingAutoOCRCount {
+            pendingAutoOCRIDs.removeFirst(pendingAutoOCRIDs.count - Self.maxPendingAutoOCRCount)
         }
         drainAutoOCRQueueIfNeeded()
     }
@@ -494,9 +511,9 @@ final class ClipboardManager: ObservableObject {
                     return try store.image(id: id)
                 }
                 guard !Task.isCancelled,
-                      self.clearGeneration == expectedGeneration,
-                      case .success(let pngData?) = dataOutcome else { continue }
+                      self.clearGeneration == expectedGeneration else { continue }
                 self.attemptedAutoOCRIDs.insert(id)
+                guard case .success(let pngData?) = dataOutcome else { continue }
                 let outcome = await Task.detached(priority: .utility) {
                     ClipboardImageOCR.recognizeTextSync(fromImageData: pngData)
                 }.value
@@ -545,6 +562,7 @@ final class ClipboardManager: ObservableObject {
         backfillGeneration &+= 1
         backfillTask?.cancel()
         backfillTask = nil
+        lastBackfillCapabilities = nil
         if backfillStatus != nil { backfillStatus = nil }
     }
 
@@ -557,12 +575,16 @@ final class ClipboardManager: ObservableObject {
             cancelBackfill()
             return
         }
+        lastBackfillCapabilities = caps
         backfillGeneration &+= 1
         let gen = backfillGeneration
         let expectedClearGen = clearGeneration
+        let debounce = backfillDebounceDuration
         backfillTask?.cancel()
         backfillTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(800))
+            if debounce > .zero {
+                try? await Task.sleep(for: debounce)
+            }
             guard let self,
                   !Task.isCancelled,
                   self.backfillGeneration == gen,
@@ -580,19 +602,22 @@ final class ClipboardManager: ObservableObject {
         }
 
         let caps = indexingCapabilities
-        // (a) Queue existing non-sensitive image clips missing OCR (newest-first).
+        // (a) Queue existing non-sensitive image clips missing OCR (newest-first, up to 256).
         if caps.autoBackgroundOCR {
-            let missingOCRIDs = items.compactMap { item -> Int64? in
-                guard item.isImage,
-                      item.ocrText == nil,
-                      !item.isExpiringSensitive,
-                      !attemptedAutoOCRIDs.contains(item.id),
-                      !pendingAutoOCRIDs.contains(item.id) else { return nil }
-                return item.id
-            }
-            if !missingOCRIDs.isEmpty {
-                pendingAutoOCRIDs.append(contentsOf: missingOCRIDs)
-                drainAutoOCRQueueIfNeeded()
+            let availableSlots = max(0, Self.maxPendingAutoOCRCount - pendingAutoOCRIDs.count)
+            if availableSlots > 0 {
+                let missingOCRIDs = items.compactMap { item -> Int64? in
+                    guard item.isImage,
+                          item.ocrText == nil,
+                          !item.isExpiringSensitive,
+                          !attemptedAutoOCRIDs.contains(item.id),
+                          !pendingAutoOCRIDs.contains(item.id) else { return nil }
+                    return item.id
+                }.prefix(availableSlots)
+                if !missingOCRIDs.isEmpty {
+                    pendingAutoOCRIDs.append(contentsOf: missingOCRIDs)
+                    drainAutoOCRQueueIfNeeded()
+                }
             }
         }
 
@@ -904,6 +929,9 @@ final class ClipboardManager: ObservableObject {
         defaults.set(value, forKey: Self.enabledKey)
         enabled = value
         configurePolling()
+        if enabled {
+            loadHistory()
+        }
     }
 
     func addIgnoredBundleID(_ raw: String) {
@@ -939,15 +967,18 @@ final class ClipboardManager: ObservableObject {
                 case .reloaded(let records):
                     if manager.items != records { manager.items = records }
                     manager.pruneVectorsAsync(liveIDs: records.map(\.id))
+                    if manager.failed { manager.failed = false }
+                    manager.loaded = true
+                    manager.scheduleBackfillIfNeeded()
                 case .pruned(let evictedIDs):
                     if !evictedIDs.isEmpty {
                         manager.items.removeAll { evictedIDs.contains($0.id) }
                         manager.evictThumbnails(ids: evictedIDs)
                         manager.deleteVectorsAsync(ids: evictedIDs)
                     }
+                    if manager.failed { manager.failed = false }
+                    manager.loaded = true
                 }
-                if manager.failed { manager.failed = false }
-                manager.loaded = true
             case .failure:
                 manager.failed = true
             }
@@ -958,6 +989,9 @@ final class ClipboardManager: ObservableObject {
         if loaded && !failed {
             if items.contains(where: { !$0.pinned && ($0.expiresAt?.timeIntervalSinceNow ?? 1) <= 0 }) {
                 sweepExpiredItems()
+            }
+            if lastBackfillCapabilities != indexingCapabilities {
+                scheduleBackfillIfNeeded()
             }
             return
         }
@@ -1005,6 +1039,7 @@ final class ClipboardManager: ObservableObject {
                 manager.pruneVectorsAsync(liveIDs: records.map(\.id))
                 if manager.failed { manager.failed = false }
                 manager.loaded = true
+                manager.scheduleBackfillIfNeeded()
             case .success(.toggled(let id, let pinned, let evictedIDs)):
                 var next = manager.items
                 if let index = next.firstIndex(where: { $0.id == id }) {
@@ -1071,6 +1106,9 @@ final class ClipboardManager: ObservableObject {
             }
             if failed { failed = false }
             loaded = true
+            if value.reloaded != nil {
+                scheduleBackfillIfNeeded()
+            }
             return true
         case .failure:
             failed = true
@@ -1113,6 +1151,9 @@ final class ClipboardManager: ObservableObject {
             scheduleBackgroundEnrichment(for: merged.item)
             if failed { failed = false }
             loaded = true
+            if value.reloaded != nil {
+                scheduleBackfillIfNeeded()
+            }
             return merged.item
         case .failure:
             failed = true
@@ -1145,6 +1186,9 @@ final class ClipboardManager: ObservableObject {
                 manager.deleteVectorsAsync(ids: deletedSet)
                 if manager.failed { manager.failed = false }
                 manager.loaded = true
+                if payload.reloaded != nil {
+                    manager.scheduleBackfillIfNeeded()
+                }
             case .failure:
                 manager.failed = true
             }
@@ -1215,6 +1259,9 @@ final class ClipboardManager: ObservableObject {
                 manager.evictThumbnails(ids: payload.removed)
                 if manager.failed { manager.failed = false }
                 manager.loaded = true
+                if payload.reloaded != nil {
+                    manager.scheduleBackfillIfNeeded()
+                }
                 completion?(payload.removed.count)
             case .failure:
                 manager.failed = true
@@ -1237,6 +1284,7 @@ final class ClipboardManager: ObservableObject {
                 if let records {
                     if manager.items != records { manager.items = records }
                     manager.loaded = true
+                    manager.scheduleBackfillIfNeeded()
                 } else {
                     if manager.items.contains(where: { $0.id == id }) {
                         manager.items.removeAll { $0.id == id }
@@ -1719,6 +1767,7 @@ final class ClipboardManager: ObservableObject {
             }
             if failed { failed = false }
             loaded = true
+            scheduleBackfillIfNeeded()
         case .success(.upserted(let upserted)):
             var next = items
             next.removeAll { $0.id == upserted.item.id || upserted.evictedIDs.contains($0.id) }

@@ -1378,5 +1378,6 @@
   "clipboard.sort.aria": "클립보드 항목 정렬",
   "clipboard.sort.default": "기본값",
   "clipboard.sort.newest": "최신순",
-  "clipboard.sort.oldest": "오래된순"
+  "clipboard.sort.oldest": "오래된순",
+  "sort.menu_ellipsis": "정렬 기준…"
 }

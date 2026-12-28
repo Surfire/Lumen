@@ -292,6 +292,7 @@ pub(super) fn parse_modified_filter_at(word: &str, now_epoch: i64) -> Option<Num
     let raw = word
         .strip_prefix("modified:")
         .or_else(|| word.strip_prefix("mtime:"))
+        .or_else(|| word.strip_prefix("time:"))
         .or_else(|| word.strip_prefix("date:"))
         .or_else(|| word.strip_prefix("mod:"))
         .or_else(|| word.strip_prefix("m:"))?;
@@ -1910,6 +1911,24 @@ mod tests {
                 .as_deref()
                 .is_some_and(|s| s.contains("nested"))
         );
+
+        // Scheme A reused filter prefixes compose orthogonally with filter ranges on the same prefix.
+        let combo_a = Terms::parse_at(&norm("report m:7d s:desc"), 1_760_000_000).unwrap();
+        assert_eq!(combo_a.words, vec!["report"]);
+        assert!(combo_a.modified.is_some());
+        assert!(combo_a.size.is_none());
+        assert_eq!(combo_a.sort, lumen_domain::SearchSort::SizeDesc);
+
+        let combo_b =
+            Terms::parse_at(&norm("s:>10mb time:desc time:today"), 1_760_000_000).unwrap();
+        assert!(combo_b.words.is_empty());
+        assert!(combo_b.size.is_some());
+        assert!(combo_b.modified.is_some());
+        assert_eq!(combo_b.sort, lumen_domain::SearchSort::TimeDesc);
+
+        let bare_reused = Terms::parse_at(&norm("s:desc"), 1_760_000_000).unwrap();
+        assert!(!bare_reused.is_empty());
+        assert_eq!(bare_reused.sort, lumen_domain::SearchSort::SizeDesc);
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

@@ -28,19 +28,38 @@ pub enum SearchSort {
 }
 
 impl SearchSort {
-    /// Parse a single whitespace-delimited `sort:...` token (accepting ASCII `:` and full-width `：`).
+    /// Parse a single whitespace-delimited sort token (accepting ASCII `:` and full-width `：`).
+    ///
+    /// Reuses existing `size:` (`s:`/`sz:`) and `modified:`/`time:` (`m:`/`mtime:`/`date:`/`mod:`)
+    /// prefixes with disjoint sort values (`desc`/`asc`/`big`/`small`/`new`/`old`), and keeps
+    /// `sort:...` as a silent backwards-compatible alias.
     pub fn parse_token(word: &str) -> Option<Self> {
         let lower = word.to_ascii_lowercase();
-        let rest = lower
-            .strip_prefix("sort:")
-            .or_else(|| lower.strip_prefix("sort："))?;
-        match rest {
-            "relevance" | "default" | "rel" => Some(Self::Relevance),
-            "time" | "mtime" | "date" | "new" | "newest" | "recent" | "time-desc"
-            | "mtime-desc" | "date-desc" => Some(Self::TimeDesc),
-            "time-asc" | "mtime-asc" | "date-asc" | "old" | "oldest" => Some(Self::TimeAsc),
-            "size" | "big" | "large" | "largest" | "size-desc" => Some(Self::SizeDesc),
-            "size-asc" | "small" | "smallest" => Some(Self::SizeAsc),
+        let normalized = lower.replace('：', ":");
+        let (key, rest) = normalized.split_once(':')?;
+        if rest.is_empty() {
+            return None;
+        }
+        match key {
+            "size" | "sz" | "s" => match rest {
+                "desc" | "big" | "large" | "largest" | "max" | "down" => Some(Self::SizeDesc),
+                "asc" | "small" | "smallest" | "min" | "up" => Some(Self::SizeAsc),
+                _ => None,
+            },
+            "time" | "modified" | "mtime" | "date" | "mod" | "m" => match rest {
+                "desc" | "new" | "newest" | "latest" | "recent" | "down" => Some(Self::TimeDesc),
+                "asc" | "old" | "oldest" | "earliest" | "up" => Some(Self::TimeAsc),
+                _ => None,
+            },
+            "sort" => match rest {
+                "relevance" | "default" | "rel" => Some(Self::Relevance),
+                "time" | "mtime" | "date" | "new" | "newest" | "recent" | "time-desc"
+                | "mtime-desc" | "date-desc" => Some(Self::TimeDesc),
+                "time-asc" | "mtime-asc" | "date-asc" | "old" | "oldest" => Some(Self::TimeAsc),
+                "size" | "big" | "large" | "largest" | "size-desc" => Some(Self::SizeDesc),
+                "size-asc" | "small" | "smallest" => Some(Self::SizeAsc),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -50,10 +69,10 @@ impl SearchSort {
     pub const fn canonical_token(self) -> Option<&'static str> {
         match self {
             Self::Relevance => None,
-            Self::TimeDesc => Some("sort:time"),
-            Self::TimeAsc => Some("sort:time-asc"),
-            Self::SizeDesc => Some("sort:size"),
-            Self::SizeAsc => Some("sort:size-asc"),
+            Self::TimeDesc => Some("time:desc"),
+            Self::TimeAsc => Some("time:asc"),
+            Self::SizeDesc => Some("size:desc"),
+            Self::SizeAsc => Some("size:asc"),
         }
     }
 
@@ -850,21 +869,78 @@ mod tests {
                 "{tok}"
             );
         }
-        for tok in ["sort:size-asc", "sort:small", "sort:smallest"] {
+        for tok in [
+            "sort:size-asc",
+            "sort:small",
+            "sort:smallest",
+            "size:asc",
+            "s:asc",
+            "s:small",
+            "sz:min",
+            "size：asc",
+        ] {
             assert_eq!(
                 SearchSort::parse_token(tok),
                 Some(SearchSort::SizeAsc),
                 "{tok}"
             );
         }
-        assert_eq!(SearchSort::parse_token("sort:unknown"), None);
-        assert_eq!(SearchSort::parse_token("time"), None);
+        for tok in ["size:desc", "s:desc", "s:big", "sz:max", "size：desc"] {
+            assert_eq!(
+                SearchSort::parse_token(tok),
+                Some(SearchSort::SizeDesc),
+                "{tok}"
+            );
+        }
+        for tok in [
+            "time:desc",
+            "time:new",
+            "modified:desc",
+            "m:desc",
+            "m:new",
+            "date:latest",
+            "time：desc",
+        ] {
+            assert_eq!(
+                SearchSort::parse_token(tok),
+                Some(SearchSort::TimeDesc),
+                "{tok}"
+            );
+        }
+        for tok in [
+            "time:asc",
+            "time:old",
+            "modified:asc",
+            "m:asc",
+            "m:old",
+            "date:oldest",
+            "m：asc",
+        ] {
+            assert_eq!(
+                SearchSort::parse_token(tok),
+                Some(SearchSort::TimeAsc),
+                "{tok}"
+            );
+        }
+        // Filter values on size:/modified:/time: must NOT parse as sort tokens.
+        for non_sort in [
+            "sort:unknown",
+            "time",
+            "size:>10mb",
+            "s:<1mb",
+            "modified:7d",
+            "m:today",
+            "time:2026-01-01",
+            "c:\\users\\foo",
+        ] {
+            assert_eq!(SearchSort::parse_token(non_sort), None, "{non_sort}");
+        }
 
         assert_eq!(SearchSort::Relevance.canonical_token(), None);
-        assert_eq!(SearchSort::TimeDesc.canonical_token(), Some("sort:time"));
-        assert_eq!(SearchSort::TimeAsc.canonical_token(), Some("sort:time-asc"));
-        assert_eq!(SearchSort::SizeDesc.canonical_token(), Some("sort:size"));
-        assert_eq!(SearchSort::SizeAsc.canonical_token(), Some("sort:size-asc"));
+        assert_eq!(SearchSort::TimeDesc.canonical_token(), Some("time:desc"));
+        assert_eq!(SearchSort::TimeAsc.canonical_token(), Some("time:asc"));
+        assert_eq!(SearchSort::SizeDesc.canonical_token(), Some("size:desc"));
+        assert_eq!(SearchSort::SizeAsc.canonical_token(), Some("size:asc"));
 
         // NULLS LAST in BOTH Asc and Desc for time and size (including dirs and mtime<=0).
         assert_eq!(

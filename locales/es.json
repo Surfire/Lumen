@@ -1378,5 +1378,6 @@
   "clipboard.sort.aria": "Ordenar portapapeles",
   "clipboard.sort.default": "Predeterminado",
   "clipboard.sort.newest": "Más recientes",
-  "clipboard.sort.oldest": "Más antiguos"
+  "clipboard.sort.oldest": "Más antiguos",
+  "sort.menu_ellipsis": "Ordenar resultados…"
 }

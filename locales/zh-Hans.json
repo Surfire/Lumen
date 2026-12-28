@@ -1378,5 +1378,6 @@
   "clipboard.sort.aria": "剪贴板排序",
   "clipboard.sort.default": "默认",
   "clipboard.sort.newest": "最新优先",
-  "clipboard.sort.oldest": "最早优先"
+  "clipboard.sort.oldest": "最早优先",
+  "sort.menu_ellipsis": "排序方式…"
 }

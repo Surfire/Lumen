@@ -1378,5 +1378,6 @@
   "clipboard.sort.aria": "Trier le presse-papiers",
   "clipboard.sort.default": "Par défaut",
   "clipboard.sort.newest": "Plus récents",
-  "clipboard.sort.oldest": "Plus anciens"
+  "clipboard.sort.oldest": "Plus anciens",
+  "sort.menu_ellipsis": "Trier les résultats…"
 }

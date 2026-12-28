@@ -1049,18 +1049,14 @@ pub fn suggest_clipboard_filter_hints(
         "m" | "mo" | "mod" | "modi" | "modif" | "modifi" | "modifie" | "modified" | "mt"
         | "mti" | "mtim" | "mtime" | "ti" | "tim" | "time" | "da" | "dat" | "date" => {
             let label = if is_zh { "时间" } else { "Time" };
+            let newest = if is_zh { "最新" } else { "Newest" };
+            let oldest = if is_zh { "最早" } else { "Oldest" };
             return vec![
                 mk("time:".into(), label, format!("{prefix_base}time:"), true),
                 mk(
                     "time:today".into(),
                     "",
                     format!("{prefix_base}time:today "),
-                    false,
-                ),
-                mk(
-                    "time:yesterday".into(),
-                    "",
-                    format!("{prefix_base}time:yesterday "),
                     false,
                 ),
                 mk(
@@ -1073,6 +1069,18 @@ pub fn suggest_clipboard_filter_hints(
                     "time:30d".into(),
                     "",
                     format!("{prefix_base}time:30d "),
+                    false,
+                ),
+                mk(
+                    "time:desc".into(),
+                    newest,
+                    format!("{prefix_base}time:desc "),
+                    false,
+                ),
+                mk(
+                    "time:asc".into(),
+                    oldest,
+                    format!("{prefix_base}time:asc "),
                     false,
                 ),
             ];
@@ -1089,26 +1097,6 @@ pub fn suggest_clipboard_filter_hints(
                 ));
             }
             return hints;
-        }
-        "so" | "sor" | "sort" => {
-            let label = if is_zh { "排序" } else { "Sort" };
-            let newest = if is_zh { "最新优先" } else { "Newest" };
-            let oldest = if is_zh { "最早优先" } else { "Oldest" };
-            return vec![
-                mk("sort:".into(), label, format!("{prefix_base}sort:"), true),
-                mk(
-                    "sort:time".into(),
-                    newest,
-                    format!("{prefix_base}sort:time "),
-                    false,
-                ),
-                mk(
-                    "sort:time-asc".into(),
-                    oldest,
-                    format!("{prefix_base}sort:time-asc "),
-                    false,
-                ),
-            ];
         }
         "img" => {
             let label = if is_zh { "图片" } else { "Image" };
@@ -1187,12 +1175,38 @@ pub fn suggest_clipboard_filter_hints(
             .collect();
     }
 
+    if matches!(key, "time" | "modified" | "mtime" | "date" | "mod" | "m") {
+        let presets: &[(&str, &str)] = &[
+            ("today", ""),
+            ("yesterday", ""),
+            ("week", ""),
+            ("7d", ""),
+            ("30d", ""),
+            ("desc", if is_zh { "最新" } else { "Newest" }),
+            ("asc", if is_zh { "最早" } else { "Oldest" }),
+        ];
+        let matches: Vec<(&str, &str)> = presets
+            .iter()
+            .copied()
+            .filter(|(preset, _)| preset.starts_with(val) && *preset != val)
+            .collect();
+        return matches
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (preset, desc))| {
+                mk(
+                    format!("{raw_prefix}{preset}"),
+                    desc,
+                    format!("{prefix_base}{raw_prefix}{preset} "),
+                    idx == 0,
+                )
+            })
+            .collect();
+    }
+
     let presets: &[&str] = match key {
         "kind" | "type" | "k" | "t" => &["image", "text", "file", "pin"],
         "size" | "sz" | "s" => &[">100kb", ">1mb", "<10kb", "1kb..100kb"],
-        "time" | "modified" | "mtime" | "date" | "mod" | "m" => {
-            &["today", "yesterday", "week", "7d", "30d"]
-        }
         _ => return Vec::new(),
     };
 
@@ -2354,8 +2368,10 @@ mod tests {
         assert_eq!(h_m[0].desc, "时间");
 
         let h_time_colon = suggest_clipboard_filter_hints("time:", &apps, false);
-        assert_eq!(h_time_colon.len(), 5);
+        assert_eq!(h_time_colon.len(), 7);
         assert_eq!(h_time_colon[0].code, "time:today");
+        assert_eq!(h_time_colon[5].code, "time:desc");
+        assert_eq!(h_time_colon[6].code, "time:asc");
 
         let h_a = suggest_clipboard_filter_hints("a", &apps, true);
         assert_eq!(h_a[0].code, "app:");
@@ -2592,11 +2608,38 @@ mod tests {
         assert_eq!(fused[0].match_kind, ClipboardMatchKind::FileBody);
         assert_eq!(fused[0].excerpt.as_deref(), Some("file body excerpt"));
 
-        // Hints emit sort:time & sort:time-asc ONLY (no sort:size).
-        let hints_so = suggest_clipboard_filter_hints("so", &[], true);
-        let codes_so: Vec<&str> = hints_so.iter().map(|h| h.code.as_str()).collect();
-        assert_eq!(codes_so, vec!["sort:", "sort:time", "sort:time-asc"]);
+        // Reused `time:`/`m:` sort hints live alongside filter presets; bare `so` stays quiet,
+        // while explicit `sort:` remains silently supported for Everything/GitHub users.
+        assert!(suggest_clipboard_filter_hints("so", &[], true).is_empty());
 
+        let hints_time = suggest_clipboard_filter_hints("time", &[], true);
+        let codes_time: Vec<&str> = hints_time.iter().map(|h| h.code.as_str()).collect();
+        assert_eq!(
+            codes_time,
+            vec![
+                "time:",
+                "time:today",
+                "time:7d",
+                "time:30d",
+                "time:desc",
+                "time:asc"
+            ]
+        );
+        assert_eq!(hints_time[4].desc, "最新");
+        assert_eq!(hints_time[5].desc, "最早");
+
+        let hints_time_d = suggest_clipboard_filter_hints("invoice time:d", &[], false);
+        assert_eq!(hints_time_d.len(), 1);
+        assert_eq!(hints_time_d[0].code, "time:desc");
+        assert_eq!(hints_time_d[0].desc, "Newest");
+        assert_eq!(hints_time_d[0].replacement, "invoice time:desc ");
+
+        // Reused `time:7d time:asc` composes filter + sort cleanly on the same prefix.
+        let q_combo = parse_clipboard_query("invoice time:7d time:asc", ClipboardKindFilter::All);
+        assert_eq!(q_combo.sort, SearchSort::TimeAsc);
+        assert_eq!(q_combo.terms, vec!["invoice"]);
+
+        // Silent `sort:` colon completion still works if explicitly typed.
         let hints_colon = suggest_clipboard_filter_hints("invoice sort:", &[], false);
         let codes_colon: Vec<&str> = hints_colon.iter().map(|h| h.code.as_str()).collect();
         assert_eq!(codes_colon, vec!["sort:time", "sort:time-asc"]);

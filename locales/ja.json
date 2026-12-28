@@ -1378,5 +1378,6 @@
   "clipboard.sort.aria": "クリップボードの並び替え",
   "clipboard.sort.default": "デフォルト",
   "clipboard.sort.newest": "新しい順",
-  "clipboard.sort.oldest": "古い順"
+  "clipboard.sort.oldest": "古い順",
+  "sort.menu_ellipsis": "並び替え…"
 }

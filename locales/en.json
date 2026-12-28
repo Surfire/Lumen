@@ -1378,5 +1378,6 @@
   "clipboard.sort.aria": "Sort clipboard items",
   "clipboard.sort.default": "Default",
   "clipboard.sort.newest": "Newest",
-  "clipboard.sort.oldest": "Oldest"
+  "clipboard.sort.oldest": "Oldest",
+  "sort.menu_ellipsis": "Sort Results…"
 }

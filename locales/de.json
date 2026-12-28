@@ -1378,5 +1378,6 @@
   "clipboard.sort.aria": "Zwischenablage sortieren",
   "clipboard.sort.default": "Standard",
   "clipboard.sort.newest": "Neueste",
-  "clipboard.sort.oldest": "Älteste"
+  "clipboard.sort.oldest": "Älteste",
+  "sort.menu_ellipsis": "Sortieren…"
 }

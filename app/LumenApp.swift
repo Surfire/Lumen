@@ -471,6 +471,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             onSelectClipboardFilter: { [weak self] kind in
                 self?.selectClipboardFilter(kind)
             },
+            onSelectClipboardSort: { [weak self] sort in
+                self?.selectClipboardSort(sort)
+            },
+            onSelectFileSort: { [weak self] order in
+                self?.selectFileSortOrder(order)
+            },
             previewClipboard: { [weak self] item in
                 self?.previewClipboardItem(item)
             },
@@ -2150,6 +2156,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             model.clearDirectoryScope()
             updatePresentation()
             focusSearch()
+        } else if model.fileSortOrder.isExplicit {
+            panel.browsing = false
+            model.setFileSortOrder(.relevance)
+            updatePresentation()
+            focusSearch()
         } else {
             dismissSearch()
         }
@@ -2360,6 +2371,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 }
             })
         }
+        let activeClipSort = commands.clipboardEffectiveSort
+        let clipSortTitle: String
+        if activeClipSort != .relevance {
+            let activeLabel = clipboardSortMenuTitle(for: activeClipSort)
+            let label = model.tr("sort.label", fallbackChinese: "排序", fallbackEnglish: "Sort")
+            clipSortTitle = model.zh ? "\(label)：\(activeLabel)…" : "\(label): \(activeLabel)…"
+        } else {
+            clipSortTitle = model.tr("sort.menu_ellipsis", fallbackChinese: "排序方式…", fallbackEnglish: "Sort Results…")
+        }
+        items.append(.init(
+            id: "sort-clipboard",
+            title: clipSortTitle,
+            symbol: "arrow.up.arrow.down"
+        ) { [weak self] in
+            self?.showClipboardSortActions()
+        })
         showContextActions(items)
     }
 
@@ -2721,6 +2748,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                     self.model.resolve(hit, action: .open) { [weak self] url in
                         self?.pin(title: hit.name, target: .folder(url.path))
                     }
+                }
+            }
+            if !model.isImageSearch {
+                let activeSort = model.effectiveFileSortOrder
+                let sortTitle: String
+                if activeSort != .relevance {
+                    let activePill = fileSortPillTitle(for: activeSort)
+                    let label = model.tr("sort.label", fallbackChinese: "排序", fallbackEnglish: "Sort")
+                    sortTitle = model.zh ? "\(label)：\(activePill)…" : "\(label): \(activePill)…"
+                } else {
+                    sortTitle = model.tr("sort.menu_ellipsis", fallbackChinese: "排序方式…", fallbackEnglish: "Sort Results…")
+                }
+                localizedItem("sort-results", sortTitle, "arrow.up.arrow.down") { [weak self] in
+                    self?.showFileSortActions()
                 }
             }
         case .action(let action):
@@ -3610,6 +3651,91 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         updatePresentation()
     }
 
+    private func fileSortPillTitle(for order: SearchSortOrder) -> String {
+        switch order {
+        case .relevance: return model.tr("sort.label", fallbackChinese: "排序", fallbackEnglish: "Sort")
+        case .timeDesc: return model.tr("sort.pill.time_desc", fallbackChinese: "时间 ↓", fallbackEnglish: "Time ↓")
+        case .timeAsc: return model.tr("sort.pill.time_asc", fallbackChinese: "时间 ↑", fallbackEnglish: "Time ↑")
+        case .sizeDesc: return model.tr("sort.pill.size_desc", fallbackChinese: "大小 ↓", fallbackEnglish: "Size ↓")
+        case .sizeAsc: return model.tr("sort.pill.size_asc", fallbackChinese: "大小 ↑", fallbackEnglish: "Size ↑")
+        }
+    }
+
+    private func fileSortMenuTitle(for order: SearchSortOrder) -> String {
+        switch order {
+        case .relevance: return model.tr("sort.relevance", fallbackChinese: "相关度", fallbackEnglish: "Relevance")
+        case .timeDesc: return model.tr("sort.time_desc", fallbackChinese: "修改时间：最新", fallbackEnglish: "Modified: Newest")
+        case .timeAsc: return model.tr("sort.time_asc", fallbackChinese: "修改时间：最早", fallbackEnglish: "Modified: Oldest")
+        case .sizeDesc: return model.tr("sort.size_desc", fallbackChinese: "文件大小：从大到小", fallbackEnglish: "Size: Largest")
+        case .sizeAsc: return model.tr("sort.size_asc", fallbackChinese: "文件大小：从小到大", fallbackEnglish: "Size: Smallest")
+        }
+    }
+
+    private func clipboardSortMenuTitle(for order: SearchSortOrder) -> String {
+        switch order {
+        case .relevance: return model.tr("clipboard.sort.default", fallbackChinese: "默认", fallbackEnglish: "Default")
+        case .timeDesc: return model.tr("clipboard.sort.newest", fallbackChinese: "最新优先", fallbackEnglish: "Newest")
+        case .timeAsc: return model.tr("clipboard.sort.oldest", fallbackChinese: "最早优先", fallbackEnglish: "Oldest")
+        case .sizeDesc: return model.tr("sort.pill.size_desc", fallbackChinese: "大小 ↓", fallbackEnglish: "Size ↓")
+        case .sizeAsc: return model.tr("sort.pill.size_asc", fallbackChinese: "大小 ↑", fallbackEnglish: "Size ↑")
+        }
+    }
+
+    private func showFileSortActions() {
+        guard searchPresented, panelState.mode == .search, !model.isImageSearch else { return }
+        let activeSort = model.effectiveFileSortOrder
+        var submenu: [ContextActions.Item] = [
+            .init(
+                id: "sort-results-back",
+                title: model.tr("tray.back_c32ae9", fallbackChinese: "← 返回", fallbackEnglish: "← Back"),
+                symbol: "chevron.left"
+            ) { [weak self] in
+                self?.showSearchContextActions()
+            }
+        ]
+        for order in SearchSortOrder.allCases {
+            submenu.append(.init(
+                id: "sort-results:\(order.rawValue)",
+                title: fileSortMenuTitle(for: order),
+                symbol: activeSort == order ? "checkmark" : "arrow.up.arrow.down"
+            ) { [weak self] in
+                self?.selectFileSortOrder(order)
+            })
+        }
+        showContextActions(submenu) { [weak self] in
+            self?.showSearchContextActions()
+        }
+        updatePresentation()
+    }
+
+    private func showClipboardSortActions() {
+        guard searchPresented, commands.isClipboardCommand else { return }
+        let activeSort = commands.clipboardEffectiveSort
+        let options: [SearchSortOrder] = [.relevance, .timeDesc, .timeAsc]
+        var submenu: [ContextActions.Item] = [
+            .init(
+                id: "sort-clipboard-back",
+                title: model.tr("tray.back_c32ae9", fallbackChinese: "← 返回", fallbackEnglish: "← Back"),
+                symbol: "chevron.left"
+            ) { [weak self] in
+                self?.showClipboardActions()
+            }
+        ]
+        for order in options {
+            submenu.append(.init(
+                id: "sort-clipboard:\(order.rawValue)",
+                title: clipboardSortMenuTitle(for: order),
+                symbol: activeSort == order ? "checkmark" : "arrow.up.arrow.down"
+            ) { [weak self] in
+                self?.selectClipboardSort(order)
+            })
+        }
+        showContextActions(submenu) { [weak self] in
+            self?.showClipboardActions()
+        }
+        updatePresentation()
+    }
+
     private func launchAITool(_ tool: LauncherAITool, in dirURL: URL, recordHit hit: SearchHit?) {
         #if LUMEN_SMOKE
         if let smoke = self.smoke {
@@ -4330,10 +4456,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         return true
     }
 
+    func selectFileSortOrder(_ order: SearchSortOrder) {
+        guard panelState.mode == .search, !model.isImageSearch else { return }
+        model.setFileSortOrder(order)
+        if searchField.stringValue != model.query {
+            if let editor = searchField.currentEditor() as? NSTextView {
+                editor.string = model.query
+                editor.setSelectedRange(NSRange(location: model.query.utf16.count, length: 0))
+            }
+            searchField.stringValue = model.query
+            commands.update(.search, raw: model.query, catalog: catalog)
+        }
+        updatePresentation()
+        focusSearch()
+    }
+
     func selectClipboardFilter(_ kind: ClipboardFilterKind) {
         guard commands.isClipboardCommand else { return }
         commands.setClipboardFilterKind(kind, items: clipboard.items)
         scheduleEnrichedClipboardSearch()
+        updatePresentation()
+        focusSearch()
+    }
+
+    func selectClipboardSort(_ sort: SearchSortOrder) {
+        guard commands.isClipboardCommand else { return }
+        let raw = searchText
+        let cleaned = ClipboardItem.strippingSortTokens(from: raw)
+        commands.clipboardSortOrder = sort
+        if cleaned != raw {
+            if let editor = searchField.currentEditor() as? NSTextView {
+                editor.string = cleaned
+                editor.setSelectedRange(NSRange(location: cleaned.utf16.count, length: 0))
+            }
+            searchField.stringValue = cleaned
+            literalCommand = nil
+            searchFieldAction()
+            if commands.clipboardEffectiveSort != sort {
+                commands.setClipboardSortOrder(sort, items: clipboard.items)
+                scheduleEnrichedClipboardSearch()
+            }
+        } else {
+            commands.setClipboardSortOrder(sort, items: clipboard.items)
+            scheduleEnrichedClipboardSearch()
+        }
         updatePresentation()
         focusSearch()
     }

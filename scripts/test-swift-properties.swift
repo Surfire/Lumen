@@ -4883,6 +4883,9 @@ struct SwiftPropertyRunner {
         try await runAsyncSuite("v0.17.0 Clipboard Full-Body, OCR Persistence, Type Filter Chips, FFI Fusion & Atomic Vector Cleanup") {
             try await testV0170ClipboardSearchOCRFilterAndVectors()
         }
+        try await runAsyncSuite("v0.17.0-rc.3 File Search Time/Size Sorting, FFI v2 Metadata & Clipboard Time Sorting") {
+            try await testV0170Rc3FileAndClipboardSorting()
+        }
 
         print("ALL SWIFT PROPERTY SUITES PASSED: suites=\(gSuitesPassed) assertions=\(gChecksPassed)")
     }
@@ -8933,14 +8936,15 @@ private func testV0170ClipboardSearchOCRFilterAndVectors() async throws {
 
     func remainingVectorIDs() throws -> Set<String> {
         var vdb: OpaquePointer?
-        try propCheck(sqlite3_open_v2(vectorsDBPath, &vdb, SQLITE_OPEN_READONLY, nil) == SQLITE_OK,
-                      "failed to open vectors db read-only")
+        try propCheck(sqlite3_open_v2(vectorsDBPath, &vdb, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
+                      "failed to open vectors db")
         defer { sqlite3_close(vdb) }
         sqlite3_busy_timeout(vdb, 3000)
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
-        try propCheck(sqlite3_prepare_v2(vdb, "SELECT clip_id FROM clip_vector", -1, &stmt, nil) == SQLITE_OK,
-                      "failed to prepare vector count query")
+        let prepRC = sqlite3_prepare_v2(vdb, "SELECT clip_id FROM clip_vector", -1, &stmt, nil)
+        try propCheck(prepRC == SQLITE_OK,
+                      "failed to prepare vector count query (rc=\(prepRC), err=\(vdb.flatMap { sqlite3_errmsg($0) }.map { String(cString: $0) } ?? ""))")
         var out = Set<String>()
         while sqlite3_step(stmt) == SQLITE_ROW {
             if let c = sqlite3_column_text(stmt, 0) {
@@ -9241,6 +9245,9 @@ private func testV0170ClipboardSearchOCRFilterAndVectors() async throws {
     }
     try propCheck(sawTotalQueuedOrAttempted == 24 && ClipboardManager.maxPendingAutoOCRCount == 256,
                   "P0 regression: auto-OCR backfill must queue >16 images without dropping older clips (saw \(sawTotalQueuedOrAttempted)/24)")
+    // Stop startMgr before creating sweepMgr on the same directory so background Vision OCR
+    // workers from 7a never race with 7b/8 on `.vectors.sqlite`.
+    startMgr.stop()
 
     // 7b. `sweepExpiredItems()` reload path (simulating first Cmd+Space wake before `cb`) also schedules backfill.
     let sweepSuite = "io.github.surfire.lumen.clipsweep.\(UUID().uuidString)"
@@ -9269,6 +9276,14 @@ private func testV0170ClipboardSearchOCRFilterAndVectors() async throws {
 
     // 8. Regression P2 (#148): Post-OCR sensitive text detection atomically purges pre-OCR
     // `modality='image'` vector rows from `.vectors.sqlite`.
+    // Disable background auto-OCR on sweepMgr so synthetic PNG OCR tasks do not race with SQLite.
+    sweepMgr.indexingCapabilities = ClipboardIndexingCapabilities(
+        allowFileBody: false,
+        allowTextSemantic: false,
+        allowImageSemantic: false,
+        autoBackgroundOCR: false
+    )
+    sweepMgr.stop()
     guard let secretImgID = seededImageIDs.first else {
         throw TestFailure(message: "missing seeded image id")
     }
@@ -9300,13 +9315,15 @@ private func testV0170ClipboardSearchOCRFilterAndVectors() async throws {
     }
     func backfillRemainingVectorIDs() throws -> Set<String> {
         var vdb: OpaquePointer?
-        try propCheck(sqlite3_open_v2(backfillVectorsPath, &vdb, SQLITE_OPEN_READONLY, nil) == SQLITE_OK,
-                      "failed to open backfill vectors db read-only")
+        try propCheck(sqlite3_open_v2(backfillVectorsPath, &vdb, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
+                      "failed to open backfill vectors db")
         defer { sqlite3_close(vdb) }
+        sqlite3_busy_timeout(vdb, 3000)
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
-        try propCheck(sqlite3_prepare_v2(vdb, "SELECT clip_id FROM clip_vector", -1, &stmt, nil) == SQLITE_OK,
-                      "failed to prepare backfill vector query")
+        let prepRC = sqlite3_prepare_v2(vdb, "SELECT clip_id FROM clip_vector", -1, &stmt, nil)
+        try propCheck(prepRC == SQLITE_OK,
+                      "failed to prepare backfill vector query (rc=\(prepRC), err=\(vdb.flatMap { sqlite3_errmsg($0) }.map { String(cString: $0) } ?? ""))")
         var out = Set<String>()
         while sqlite3_step(stmt) == SQLITE_ROW {
             if let c = sqlite3_column_text(stmt, 0) { out.insert(String(cString: c)) }
@@ -9323,4 +9340,635 @@ private func testV0170ClipboardSearchOCRFilterAndVectors() async throws {
     }
     try propCheck(!(try backfillRemainingVectorIDs().contains(String(secretImgID))),
                   "P2 regression: sensitive OCR text must atomically delete pre-OCR modality='image' vector")
+}
+
+@MainActor
+private func testV0170Rc3FileAndClipboardSorting() async throws {
+    // 1. SearchSortOrder.parseToken (Scheme A reused size:/time:/modified: + silent sort: alias),
+    // canonicalToken, isValidModifiedFilter(time:), and LauncherFileQuery parsing / last-wins / replacingSortToken.
+    try propCheck(SearchSortOrder.parseToken("sort:time") == .timeDesc
+                  && SearchSortOrder.parseToken("sort:mtime") == .timeDesc
+                  && SearchSortOrder.parseToken("sort:date") == .timeDesc
+                  && SearchSortOrder.parseToken("sort:newest") == .timeDesc
+                  && SearchSortOrder.parseToken("sort:recent") == .timeDesc
+                  && SearchSortOrder.parseToken("sort:time-desc") == .timeDesc
+                  && SearchSortOrder.parseToken("SORT：TIME") == .timeDesc
+                  && SearchSortOrder.parseToken("time:desc") == .timeDesc
+                  && SearchSortOrder.parseToken("time:new") == .timeDesc
+                  && SearchSortOrder.parseToken("time:newest") == .timeDesc
+                  && SearchSortOrder.parseToken("time:latest") == .timeDesc
+                  && SearchSortOrder.parseToken("time:recent") == .timeDesc
+                  && SearchSortOrder.parseToken("time:down") == .timeDesc
+                  && SearchSortOrder.parseToken("modified:desc") == .timeDesc
+                  && SearchSortOrder.parseToken("mtime:desc") == .timeDesc
+                  && SearchSortOrder.parseToken("date:latest") == .timeDesc
+                  && SearchSortOrder.parseToken("mod:new") == .timeDesc
+                  && SearchSortOrder.parseToken("m:desc") == .timeDesc
+                  && SearchSortOrder.parseToken("m:new") == .timeDesc
+                  && SearchSortOrder.parseToken("time：desc") == .timeDesc,
+                  "SearchSortOrder.parseToken failed time_desc aliases")
+    try propCheck(SearchSortOrder.parseToken("sort:time-asc") == .timeAsc
+                  && SearchSortOrder.parseToken("sort:mtime-asc") == .timeAsc
+                  && SearchSortOrder.parseToken("sort:old") == .timeAsc
+                  && SearchSortOrder.parseToken("sort:oldest") == .timeAsc
+                  && SearchSortOrder.parseToken("time:asc") == .timeAsc
+                  && SearchSortOrder.parseToken("time:old") == .timeAsc
+                  && SearchSortOrder.parseToken("time:oldest") == .timeAsc
+                  && SearchSortOrder.parseToken("time:earliest") == .timeAsc
+                  && SearchSortOrder.parseToken("time:up") == .timeAsc
+                  && SearchSortOrder.parseToken("modified:asc") == .timeAsc
+                  && SearchSortOrder.parseToken("m:asc") == .timeAsc
+                  && SearchSortOrder.parseToken("m:old") == .timeAsc
+                  && SearchSortOrder.parseToken("m：asc") == .timeAsc,
+                  "SearchSortOrder.parseToken failed time_asc aliases")
+    try propCheck(SearchSortOrder.parseToken("sort:size") == .sizeDesc
+                  && SearchSortOrder.parseToken("sort:big") == .sizeDesc
+                  && SearchSortOrder.parseToken("sort:large") == .sizeDesc
+                  && SearchSortOrder.parseToken("sort:largest") == .sizeDesc
+                  && SearchSortOrder.parseToken("sort:size-desc") == .sizeDesc
+                  && SearchSortOrder.parseToken("size:desc") == .sizeDesc
+                  && SearchSortOrder.parseToken("size:big") == .sizeDesc
+                  && SearchSortOrder.parseToken("size:large") == .sizeDesc
+                  && SearchSortOrder.parseToken("size:largest") == .sizeDesc
+                  && SearchSortOrder.parseToken("size:max") == .sizeDesc
+                  && SearchSortOrder.parseToken("size:down") == .sizeDesc
+                  && SearchSortOrder.parseToken("sz:max") == .sizeDesc
+                  && SearchSortOrder.parseToken("s:desc") == .sizeDesc
+                  && SearchSortOrder.parseToken("s:big") == .sizeDesc
+                  && SearchSortOrder.parseToken("size：desc") == .sizeDesc,
+                  "SearchSortOrder.parseToken failed size_desc aliases")
+    try propCheck(SearchSortOrder.parseToken("sort:size-asc") == .sizeAsc
+                  && SearchSortOrder.parseToken("sort:small") == .sizeAsc
+                  && SearchSortOrder.parseToken("sort:smallest") == .sizeAsc
+                  && SearchSortOrder.parseToken("size:asc") == .sizeAsc
+                  && SearchSortOrder.parseToken("size:small") == .sizeAsc
+                  && SearchSortOrder.parseToken("size:smallest") == .sizeAsc
+                  && SearchSortOrder.parseToken("size:min") == .sizeAsc
+                  && SearchSortOrder.parseToken("size:up") == .sizeAsc
+                  && SearchSortOrder.parseToken("sz:min") == .sizeAsc
+                  && SearchSortOrder.parseToken("s:asc") == .sizeAsc
+                  && SearchSortOrder.parseToken("s:small") == .sizeAsc
+                  && SearchSortOrder.parseToken("s：asc") == .sizeAsc,
+                  "SearchSortOrder.parseToken failed size_asc aliases")
+    try propCheck(SearchSortOrder.parseToken("sort:relevance") == .relevance
+                  && SearchSortOrder.parseToken("sort:default") == .relevance
+                  && SearchSortOrder.parseToken("sort:rel") == .relevance
+                  && SearchSortOrder.parseToken("sort:bogus") == nil
+                  && SearchSortOrder.parseToken("\"sort:time\"") == nil
+                  && SearchSortOrder.parseToken("\"s:desc\"") == nil
+                  && SearchSortOrder.parseToken("size:>10mb") == nil
+                  && SearchSortOrder.parseToken("s:<1mb") == nil
+                  && SearchSortOrder.parseToken("modified:7d") == nil
+                  && SearchSortOrder.parseToken("m:today") == nil
+                  && SearchSortOrder.parseToken("time:today") == nil
+                  && SearchSortOrder.parseToken("time:7d") == nil
+                  && SearchSortOrder.parseToken("time:2026-01-01") == nil
+                  && SearchSortOrder.parseToken("s:") == nil
+                  && SearchSortOrder.parseToken("time:") == nil,
+                  "SearchSortOrder.parseToken failed relevance/filter-isolation/quoted cases")
+
+    try propCheck(SearchSortOrder.relevance.canonicalToken == nil
+                  && SearchSortOrder.timeDesc.canonicalToken == "time:desc"
+                  && SearchSortOrder.timeAsc.canonicalToken == "time:asc"
+                  && SearchSortOrder.sizeDesc.canonicalToken == "size:desc"
+                  && SearchSortOrder.sizeAsc.canonicalToken == "size:asc",
+                  "SearchSortOrder.canonicalToken mismatch")
+
+    let fqLastWins = LauncherFileQuery("time:desc report s:asc")
+    try propCheck(fqLastWins.sort == .sizeAsc
+                  && fqLastWins.words == "report"
+                  && fqLastWins.isFiltered
+                  && fqLastWins.engineQuery == "size:asc report",
+                  "LauncherFileQuery last-wins sort parsing failed: sort=\(String(describing: fqLastWins.sort)) words=\(fqLastWins.words) engine=\(fqLastWins.engineQuery)")
+
+    let fqComboSchemeA = LauncherFileQuery("report m:7d s:desc")
+    try propCheck(fqComboSchemeA.sort == .sizeDesc
+                  && fqComboSchemeA.words == "report"
+                  && fqComboSchemeA.isFiltered
+                  && fqComboSchemeA.engineQuery == "m:7d size:desc report",
+                  "Scheme A combo `report m:7d s:desc` failed: \(fqComboSchemeA.engineQuery)")
+
+    let fqTimeFilterAndSort = LauncherFileQuery("s:>10mb time:today time:desc")
+    try propCheck(fqTimeFilterAndSort.sort == .timeDesc
+                  && fqTimeFilterAndSort.words.isEmpty
+                  && fqTimeFilterAndSort.isFiltered
+                  && fqTimeFilterAndSort.engineQuery == "s:>10mb time:today time:desc",
+                  "Scheme A `time:` filter + sort combo failed: \(fqTimeFilterAndSort.engineQuery)")
+
+    let fqTimeISO = LauncherFileQuery("time:2026-01-01 time:7d notes")
+    try propCheck(fqTimeISO.sort == nil
+                  && fqTimeISO.words == "notes"
+                  && fqTimeISO.isFiltered
+                  && fqTimeISO.engineQuery == "time:2026-01-01 time:7d notes",
+                  "LauncherFileQuery `time:` modified filter parsing failed: \(fqTimeISO.engineQuery)")
+
+    let fqResetRel = LauncherFileQuery("s:desc report sort:relevance")
+    try propCheck(fqResetRel.sort == .relevance
+                  && fqResetRel.words == "report"
+                  && !fqResetRel.isFiltered
+                  && fqResetRel.engineQuery == "report"
+                  && fqResetRel.engineQuery(withFallbackSort: .timeDesc) == "report",
+                  "Explicit inline sort:relevance must override earlier sort and fallback sort")
+
+    let fqBareSize = LauncherFileQuery("s:desc")
+    try propCheck(fqBareSize.sort == .sizeDesc
+                  && fqBareSize.words.isEmpty
+                  && fqBareSize.isFiltered
+                  && fqBareSize.engineQuery == "size:desc",
+                  "Bare s:desc failed: words=\(fqBareSize.words) engine=\(fqBareSize.engineQuery)")
+
+    let fqFallback = LauncherFileQuery("quarterly report")
+    try propCheck(fqFallback.sort == nil
+                  && !fqFallback.isFiltered
+                  && fqFallback.engineQuery(withFallbackSort: .timeDesc) == "time:desc quarterly report"
+                  && fqFallback.engineQuery(withFallbackSort: .relevance) == "quarterly report",
+                  "engineQuery(withFallbackSort:) mismatch: \(fqFallback.engineQuery(withFallbackSort: .timeDesc))")
+
+    let fqQuoted = LauncherFileQuery("\"s:desc\" report")
+    try propCheck(fqQuoted.sort == nil && fqQuoted.words == "\"s:desc\" report" && !fqQuoted.isFiltered,
+                  "Quoted sort token must remain literal words")
+
+    try propCheck(LauncherFileQuery.replacingSortToken(in: "report m:7d s:>10mb time:today s:desc ext:pdf", with: nil) == "report m:7d s:>10mb time:today ext:pdf",
+                  "replacingSortToken must strip sort tokens while preserving size/modified/time filter ranges")
+    try propCheck(LauncherFileQuery.replacingSortToken(in: "time:desc report sort:size m:old", with: .timeAsc) == "report time:asc",
+                  "replacingSortToken replace failed")
+    try propCheck(LauncherFileQuery.replacingSortToken(in: "\"sort:time\" \"s:desc\" s:desc notes", with: nil) == "\"sort:time\" \"s:desc\" notes",
+                  "replacingSortToken must keep quoted sort literal intact")
+
+    // 2. QueryFilterHints suggestions for Scheme A reused size:/modified:/time: & quiet colon-only sort:.
+    try propCheck(QueryFilterHints.suggestions(for: "report so") == nil
+                  && QueryFilterHints.suggestions(for: "sort") == nil,
+                  "QueryFilterHints must stay quiet on bare `so`/`sort` without colon")
+    let sortColonHints = QueryFilterHints.suggestions(for: "report sort:") ?? []
+    try propCheck(sortColonHints.map(\.code) == ["sort:time", "sort:time-asc", "sort:size", "sort:size-asc"]
+                  && sortColonHints.first?.replacement == "report sort:time ",
+                  "QueryFilterHints quiet colon-only mismatch for `report sort:`: \(sortColonHints.map(\.code))")
+    let sortFullWidthHints = QueryFilterHints.suggestions(for: "sort：s") ?? []
+    try propCheck(sortFullWidthHints.map(\.code) == ["sort:size", "sort:size-asc"],
+                  "QueryFilterHints mismatch for full-width `sort：s`: \(sortFullWidthHints.map(\.code))")
+
+    let sizePrefixHints = QueryFilterHints.suggestions(for: "report s") ?? []
+    try propCheck(sizePrefixHints.first?.code == "size:"
+                  && sizePrefixHints.contains(where: { $0.code == "size:>10mb" })
+                  && sizePrefixHints.contains(where: { $0.code == "size:desc" && !$0.desc.isEmpty })
+                  && sizePrefixHints.contains(where: { $0.code == "size:asc" && !$0.desc.isEmpty }),
+                  "QueryFilterHints missing combined size filter+sort hints for `report s`: \(sizePrefixHints.map(\.code))")
+    let sizeColonHints = QueryFilterHints.suggestions(for: "s:") ?? []
+    try propCheck(sizeColonHints.map(\.code) == ["s:>10mb", "s:>100mb", "s:<1mb", "s:1mb..50mb", "s:desc", "s:asc"]
+                  && !(sizeColonHints.last?.desc.isEmpty ?? true),
+                  "QueryFilterHints mismatch for `s:`: \(sizeColonHints.map(\.code))")
+    let sizeDescComplete = QueryFilterHints.suggestions(for: "report s:d") ?? []
+    try propCheck(sizeDescComplete.map(\.code) == ["s:desc"]
+                  && sizeDescComplete.first?.replacement == "report s:desc ",
+                  "QueryFilterHints mismatch for `report s:d`: \(sizeDescComplete.map(\.code))")
+
+    let modPrefixHints = QueryFilterHints.suggestions(for: "report m") ?? []
+    try propCheck(modPrefixHints.first?.code == "modified:"
+                  && modPrefixHints.contains(where: { $0.code == "modified:today" })
+                  && modPrefixHints.contains(where: { $0.code == "modified:desc" && !$0.desc.isEmpty })
+                  && modPrefixHints.contains(where: { $0.code == "modified:asc" && !$0.desc.isEmpty }),
+                  "QueryFilterHints missing combined modified filter+sort hints for `report m`: \(modPrefixHints.map(\.code))")
+    let timePrefixHints = QueryFilterHints.suggestions(for: "report time") ?? []
+    try propCheck(timePrefixHints.map(\.code) == ["time:", "time:today", "time:7d", "time:30d", "time:desc", "time:asc"]
+                  && !(timePrefixHints.last?.desc.isEmpty ?? true),
+                  "QueryFilterHints mismatch for `report time`: \(timePrefixHints.map(\.code))")
+    let timeColonHints = QueryFilterHints.suggestions(for: "time:") ?? []
+    try propCheck(timeColonHints.map(\.code) == ["time:today", "time:yesterday", "time:week", "time:7d", "time:30d", "time:desc", "time:asc"]
+                  && !(timeColonHints.last?.desc.isEmpty ?? true),
+                  "QueryFilterHints mismatch for `time:`: \(timeColonHints.map(\.code))")
+    let modColonHints = QueryFilterHints.suggestions(for: "m：a") ?? []
+    try propCheck(modColonHints.map(\.code) == ["m:asc"] && modColonHints.first?.replacement == "m:asc ",
+                  "QueryFilterHints mismatch for full-width `m：a`: \(modColonHints.map(\.code))")
+
+    // Natural alias Tab hints: `s:b`/`s:sm`/`time:n`/`m:o` + bare `big`/`small`/`new`/`old`,
+    // hiding cleanly once complete (`s:big`, `s:small`, `time:new`, `m:old`) and staying quiet on `b`/`n`/`o`.
+    try propCheck(QueryFilterHints.suggestions(for: "report s:b")?.first?.replacement == "report s:big "
+                  && QueryFilterHints.suggestions(for: "report s:sm")?.first?.replacement == "report s:small "
+                  && QueryFilterHints.suggestions(for: "report time:n")?.first?.replacement == "report time:new "
+                  && QueryFilterHints.suggestions(for: "report m:o")?.first?.replacement == "report m:old ",
+                  "Colon alias Tab hints failed for s:b/s:sm/time:n/m:o")
+    try propCheck(QueryFilterHints.suggestions(for: "report big")?.first?.replacement == "report size:big "
+                  && QueryFilterHints.suggestions(for: "report small")?.first?.replacement == "report size:small "
+                  && QueryFilterHints.suggestions(for: "report new")?.first?.replacement == "report time:new "
+                  && QueryFilterHints.suggestions(for: "report old")?.first?.replacement == "report time:old ",
+                  "Bare word Tab hints failed for big/small/new/old")
+    try propCheck(QueryFilterHints.suggestions(for: "s:big") == nil
+                  && QueryFilterHints.suggestions(for: "s:small") == nil
+                  && QueryFilterHints.suggestions(for: "time:new") == nil
+                  && QueryFilterHints.suggestions(for: "m:old") == nil
+                  && QueryFilterHints.suggestions(for: "b") == nil
+                  && QueryFilterHints.suggestions(for: "n") == nil
+                  && QueryFilterHints.suggestions(for: "o") == nil,
+                  "Completed alias or single-letter b/n/o unexpectedly triggered hints")
+
+    // 3. SearchHit JSON + LumenBinHitRecord v2 binary round-trip + mergingEvidence.
+    let hitWithMeta = SearchHit(
+        path: "/tmp/a.pdf", name: "a.pdf", kind: "file", availability: "local",
+        matched_by: "name", snippet: nil, document_stamp: nil, pdf_page: nil,
+        mtime: 1_760_000_123, size_bytes: 987_654
+    )
+    let textHitWithMeta = SearchHit(
+        path: "/tmp/a.pdf", name: "a.pdf", kind: "file", availability: "local",
+        matched_by: "text", snippet: "quarterly summary", document_stamp: "s1", pdf_page: 2,
+        mtime: 1_760_000_999, size_bytes: 123_456
+    )
+    let hitWithoutMeta = SearchHit(
+        path: "/tmp/a.pdf", name: "a.pdf", kind: "file", availability: "local",
+        matched_by: "name", snippet: nil, document_stamp: nil, pdf_page: nil
+    )
+    let mergedKeep = hitWithMeta.mergingEvidence(from: textHitWithMeta)
+    let mergedFill = hitWithoutMeta.mergingEvidence(from: textHitWithMeta)
+    try propCheck(mergedKeep.mtime == 1_760_000_123 && mergedKeep.size_bytes == 987_654 && mergedKeep.snippet == "quarterly summary",
+                  "mergingEvidence must preserve existing name-hit mtime/size_bytes while attaching snippet")
+    try propCheck(mergedFill.mtime == 1_760_000_999 && mergedFill.size_bytes == 123_456,
+                  "mergingEvidence must adopt text-hit mtime/size_bytes when name-hit metadata is nil")
+
+    try propCheck(MemoryLayout<LumenBinHitRecord>.size == 88 && UInt16(LUMEN_BIN_VERSION) == 2,
+                  "LumenBinHitRecord v2 ABI mismatch: size=\(MemoryLayout<LumenBinHitRecord>.size) ver=\(LUMEN_BIN_VERSION)")
+    do {
+        var buf = Data()
+        let headerSize = MemoryLayout<LumenBinHitsHeader>.size
+        let recordSize = MemoryLayout<LumenBinHitRecord>.size
+        let arenaBase = headerSize + 2 * recordSize
+        var arena = Data()
+        func addStr(_ s: String) -> (UInt32, UInt32) {
+            let off = UInt32(arenaBase + arena.count)
+            let bytes = Data(s.utf8)
+            arena.append(bytes)
+            return (off, UInt32(bytes.count))
+        }
+        let p1 = addStr("/tmp/big.bin")
+        let n1 = addStr("big.bin")
+        let k1 = addStr("file")
+        let a1 = addStr("local")
+        let m1 = addStr("name")
+        let p2 = addStr("/tmp/folder")
+        let n2 = addStr("folder")
+        let k2 = addStr("directory")
+        var rec1 = LumenBinHitRecord()
+        rec1.path_off = p1.0; rec1.path_len = p1.1
+        rec1.name_off = n1.0; rec1.name_len = n1.1
+        rec1.kind_off = k1.0; rec1.kind_len = k1.1
+        rec1.availability_off = a1.0; rec1.availability_len = a1.1
+        rec1.matched_by_off = m1.0; rec1.matched_by_len = m1.1
+        rec1.flags = UInt32(LUMEN_HIT_FLAG_HAS_MTIME | LUMEN_HIT_FLAG_HAS_SIZE_BYTES)
+        rec1.mtime = 1_765_432_100
+        rec1.size_bytes = 5_242_880
+
+        var rec2 = LumenBinHitRecord()
+        rec2.path_off = p2.0; rec2.path_len = p2.1
+        rec2.name_off = n2.0; rec2.name_len = n2.1
+        rec2.kind_off = k2.0; rec2.kind_len = k2.1
+        rec2.availability_off = a1.0; rec2.availability_len = a1.1
+        rec2.matched_by_off = m1.0; rec2.matched_by_len = m1.1
+        rec2.flags = 0
+        rec2.mtime = 999
+        rec2.size_bytes = 999
+
+        var header = LumenBinHitsHeader()
+        header.magic = UInt32(LUMEN_BIN_MAGIC)
+        header.version = UInt16(LUMEN_BIN_VERSION)
+        header.flags = 0
+        header.hit_count = 2
+        header.total_bytes = UInt32(arenaBase + arena.count)
+
+        withUnsafeBytes(of: &header) { buf.append(contentsOf: $0) }
+        withUnsafeBytes(of: &rec1) { buf.append(contentsOf: $0) }
+        withUnsafeBytes(of: &rec2) { buf.append(contentsOf: $0) }
+        buf.append(arena)
+
+        let decoded = try buf.withUnsafeBytes { raw in
+            try CoreSearchWorker.decodeBinaryHits(from: raw, requiredBytes: buf.count)
+        }
+        try propCheck(decoded.count == 2
+                      && decoded[0].path == "/tmp/big.bin"
+                      && decoded[0].mtime == 1_765_432_100
+                      && decoded[0].size_bytes == 5_242_880
+                      && decoded[1].path == "/tmp/folder"
+                      && decoded[1].mtime == nil
+                      && decoded[1].size_bytes == nil,
+                      "LumenBinHitRecord v2 decode round-trip mismatch: \(decoded)")
+    }
+
+    // 4. Inline row metadata formatter (zero disk I/O).
+    var utcCal = Calendar(identifier: .gregorian)
+    utcCal.timeZone = TimeZone(secondsFromGMT: 0)!
+    let refDate = utcCal.date(from: DateComponents(year: 2026, month: 6, day: 15, hour: 14, minute: 30))!
+    let sameDayMtime = Int64(utcCal.date(from: DateComponents(year: 2026, month: 6, day: 15, hour: 9, minute: 5))!.timeIntervalSince1970)
+    let yesterdayMtime = Int64(utcCal.date(from: DateComponents(year: 2026, month: 6, day: 14, hour: 20, minute: 0))!.timeIntervalSince1970)
+    let sameYearMtime = Int64(utcCal.date(from: DateComponents(year: 2026, month: 3, day: 4, hour: 12, minute: 0))!.timeIntervalSince1970)
+    let prevYearMtime = Int64(utcCal.date(from: DateComponents(year: 2025, month: 11, day: 22, hour: 12, minute: 0))!.timeIntervalSince1970)
+    try propCheck(SearchWindow.formattedSortMtime(sameDayMtime, now: refDate, calendar: utcCal, chinese: false) == "09:05"
+                  && SearchWindow.formattedSortMtime(yesterdayMtime, now: refDate, calendar: utcCal, chinese: false) == "Yesterday"
+                  && SearchWindow.formattedSortMtime(yesterdayMtime, now: refDate, calendar: utcCal, chinese: true) == "昨天"
+                  && SearchWindow.formattedSortMtime(sameYearMtime, now: refDate, calendar: utcCal, chinese: false) == "03-04"
+                  && SearchWindow.formattedSortMtime(prevYearMtime, now: refDate, calendar: utcCal, chinese: false) == "2025-11-22",
+                  "formattedSortMtime buckets mismatch")
+    try propCheck(SearchWindow.formattedSortSize(512) == "512 B"
+                  && SearchWindow.formattedSortSize(1536) == "1.5 KB"
+                  && SearchWindow.formattedSortSize(2 * 1024 * 1024) == "2.0 MB",
+                  "formattedSortSize mismatch")
+    let dirHit = SearchHit(path: "/tmp/dir", name: "dir", kind: "directory", availability: "local",
+                           matched_by: "name", snippet: nil, document_stamp: nil, pdf_page: nil,
+                           mtime: sameDayMtime, size_bytes: 4096)
+    try propCheck(SearchWindow.fileSortMetadataText(for: dirHit, sort: .sizeDesc, now: refDate, calendar: utcCal, chinese: false) == nil
+                  && SearchWindow.fileSortMetadataText(for: hitWithMeta, sort: .relevance, now: refDate, calendar: utcCal, chinese: false) == nil
+                  && SearchWindow.fileSortMetadataText(for: hitWithMeta, sort: .sizeDesc, now: refDate, calendar: utcCal, chinese: false) != nil,
+                  "fileSortMetadataText guard for directory/relevance failed")
+
+    // 5. LauncherModel single-source-of-truth, ephemeral non-persistence, reset rules, and frecency-free explicit fusion.
+    let suite = "io.github.surfire.lumen.sorttest.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let tmpDir = try makeTempDirectory("sort-model")
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let engine = LauncherEngine(
+        executable: URL(fileURLWithPath: "/usr/bin/true"),
+        database: tmpDir.appendingPathComponent("missing.sqlite"),
+        syntheticRoot: tmpDir,
+        useCoreLibrary: false
+    )
+    let model = Launcher(engine: engine, defaults: defaults)
+    defer { model.close() }
+
+    // Effective sort: inline overrides UI pill; setFileSortOrder strips inline token and never persists to UserDefaults.
+    model.setQuery("report")
+    model.setFileSortOrder(.timeDesc)
+    try propCheck(model.fileSortOrder == .timeDesc && model.effectiveFileSortOrder == .timeDesc && model.query == "report",
+                  "setFileSortOrder(.timeDesc) state mismatch")
+    let persistedSortKeys = (defaults.persistentDomain(forName: suite) ?? [:]).keys.filter { $0.lowercased().contains("sort") }
+    try propCheck(persistedSortKeys.isEmpty, "fileSortOrder must NEVER persist to UserDefaults (found \(persistedSortKeys))")
+
+    model.setQuery("report sort:size")
+    try propCheck(model.fileSortOrder == .timeDesc && model.effectiveFileSortOrder == .sizeDesc,
+                  "Inline sort:size must override UI fileSortOrder")
+    model.setFileSortOrder(.timeAsc)
+    try propCheck(model.fileSortOrder == .timeAsc && model.effectiveFileSortOrder == .timeAsc && model.query == "report",
+                  "setFileSortOrder must strip conflicting inline sort: token (query='\(model.query)')")
+
+    // Auto-reset on empty query without scoped directory.
+    model.setQuery("")
+    try propCheck(model.fileSortOrder == .relevance && model.effectiveFileSortOrder == .relevance && !model.hasQuery,
+                  "Empty query without scoped dir must auto-reset fileSortOrder to .relevance")
+
+    // Scoped directory preserves UI sort across empty query, and resets when leaving scope with empty query.
+    model.pushDirectoryScope(tmpDir.path)
+    model.setFileSortOrder(.sizeDesc)
+    model.setQuery("abc")
+    model.setQuery("")
+    try propCheck(model.fileSortOrder == .sizeDesc && model.effectiveFileSortOrder == .sizeDesc,
+                  "Empty query inside scoped directory should keep fileSortOrder")
+    model.clearDirectoryScope()
+    try propCheck(model.fileSortOrder == .relevance && model.effectiveFileSortOrder == .relevance,
+                  "Leaving scoped directory with empty query must reset fileSortOrder")
+
+    // Auto-reset on panel hide (setSearchPresented(false)) and clear().
+    model.setSearchPresented(true)
+    model.setQuery("report")
+    model.setFileSortOrder(.sizeAsc)
+    model.setSearchPresented(false)
+    try propCheck(model.fileSortOrder == .relevance, "setSearchPresented(false) must reset fileSortOrder")
+
+    model.setFileSortOrder(.sizeDesc)
+    try propCheck(model.hasQuery, "Explicit UI sort on empty query must set hasQuery == true for global sorted search")
+    model.clear()
+    try propCheck(model.fileSortOrder == .relevance && !model.hasQuery, "clear() must reset fileSortOrder")
+
+    // Axiom 1: fuseLexicalHits with explicit sort preserves monotonic time/size order without frecency scrambling.
+    let smallOld = SearchHit(path: "/tmp/small_old.txt", name: "small_old.txt", kind: "file", availability: "local",
+                             matched_by: "name", snippet: nil, document_stamp: nil, pdf_page: nil,
+                             mtime: 1_700_000_100, size_bytes: 100)
+    let mediumNew = SearchHit(path: "/tmp/medium_new.txt", name: "medium_new.txt", kind: "file", availability: "local",
+                              matched_by: "text", snippet: "hit body", document_stamp: "d1", pdf_page: nil,
+                              mtime: 1_700_000_900, size_bytes: 5_000)
+    let hugeMid = SearchHit(path: "/tmp/huge_mid.txt", name: "huge_mid.txt", kind: "file", availability: "local",
+                            matched_by: "name", snippet: nil, document_stamp: nil, pdf_page: nil,
+                            mtime: 1_700_000_500, size_bytes: 9_000_000)
+    let folderNoSize = SearchHit(path: "/tmp/z_folder", name: "z_folder", kind: "directory", availability: "local",
+                                 matched_by: "name", snippet: nil, document_stamp: nil, pdf_page: nil,
+                                 mtime: 1_700_000_950, size_bytes: 99_999_999)
+    // Heavy frecency bias on smallOld must NOT scramble explicit sort orders.
+    let frecencyForTest = LauncherFrecency(defaults: defaults)
+    for _ in 0..<8 {
+        frecencyForTest.noteOpened(LauncherFrecency.fileID(smallOld.path), query: "report")
+    }
+    let modelWithFrecency = Launcher(engine: engine, defaults: defaults)
+    defer { modelWithFrecency.close() }
+
+    let fusedSizeDesc = modelWithFrecency.fuseLexicalHits(
+        nameHits: [smallOld, folderNoSize, hugeMid],
+        bodyHits: [mediumNew],
+        query: "report",
+        includeWeakPaths: true,
+        limit: 10,
+        sort: .sizeDesc
+    )
+    try propCheck(fusedSizeDesc.map(\.path) == [hugeMid.path, mediumNew.path, smallOld.path, folderNoSize.path],
+                  "Explicit size_desc fusion failed or scrambled by frecency (dirs must sort last): \(fusedSizeDesc.map(\.path))")
+
+    let fusedTimeDesc = modelWithFrecency.fuseLexicalHits(
+        nameHits: [smallOld, hugeMid, folderNoSize],
+        bodyHits: [mediumNew],
+        query: "report",
+        includeWeakPaths: true,
+        limit: 10,
+        sort: .timeDesc
+    )
+    try propCheck(fusedTimeDesc.map(\.path) == [folderNoSize.path, mediumNew.path, hugeMid.path, smallOld.path],
+                  "Explicit time_desc fusion failed: \(fusedTimeDesc.map(\.path))")
+
+    let fusedTimeAsc = modelWithFrecency.fuseLexicalHits(
+        nameHits: [folderNoSize, hugeMid, smallOld],
+        bodyHits: [mediumNew],
+        query: "report",
+        includeWeakPaths: true,
+        limit: 10,
+        sort: .timeAsc
+    )
+    try propCheck(fusedTimeAsc.map(\.path) == [smallOld.path, hugeMid.path, mediumNew.path, folderNoSize.path],
+                  "Explicit time_asc fusion failed: \(fusedTimeAsc.map(\.path))")
+
+    // Semantic / related excerpts must be suppressed for explicit inline sort queries.
+    try propCheck(!Launcher.qualifiesForRelatedExcerpts("time:desc 报销", directCount: 0)
+                  && !Launcher.qualifiesForRelatedExcerpts("s:desc 报销", directCount: 0)
+                  && !Launcher.qualifiesForRelatedExcerpts("sort:time 报销", directCount: 0),
+                  "Inline sort query must suppress semantic related excerpts")
+
+    // 6. Clipboard time/size sorting end-to-end through lumen_domain_clipboard_search_json & LauncherCommands.
+    let cOld = ClipboardItem(
+        id: 101, text: "alpha invoice one",
+        capturedAt: Date(timeIntervalSince1970: 1_700_000_100),
+        sourceBundleID: "com.apple.Notes", sourceAppName: "Notes",
+        pinned: false, byteSize: 500
+    )
+    let cMid = ClipboardItem(
+        id: 102, text: "alpha invoice medium payload " + String(repeating: "x", count: 200),
+        capturedAt: Date(timeIntervalSince1970: 1_700_000_500),
+        sourceBundleID: "com.apple.Safari", sourceAppName: "Safari",
+        pinned: false, byteSize: 5_000
+    )
+    let cNew = ClipboardItem(
+        id: 103, text: "alpha",
+        capturedAt: Date(timeIntervalSince1970: 1_700_000_900),
+        sourceBundleID: "com.apple.Terminal", sourceAppName: "Terminal",
+        pinned: true, byteSize: 50
+    )
+    let cFile = ClipboardItem(
+        id: 104, text: nil,
+        capturedAt: Date(timeIntervalSince1970: 1_700_000_700),
+        sourceBundleID: "com.apple.finder", sourceAppName: "Finder",
+        pinned: false, filePath: "/tmp/alpha_doc.pdf", byteSize: nil
+    )
+    let clipItems = [cNew, cFile, cMid, cOld]
+
+    // Parse & lexical FFI parity across ui_sort and inline sort: tokens.
+    let parsedUISort = ClipboardItem.parseQuery("alpha", uiFilter: .all, uiSort: .timeAsc)
+    try propCheck(parsedUISort.sort == .timeAsc && parsedUISort.explicit_sort == nil && parsedUISort.text == "alpha",
+                  "Clipboard parseQuery ui_sort failed: \(parsedUISort)")
+    let parsedOverride = ClipboardItem.parseQuery("sort:size alpha", uiFilter: .all, uiSort: .timeAsc)
+    try propCheck(parsedOverride.sort == .sizeDesc && parsedOverride.explicit_sort == .sizeDesc && parsedOverride.text == "alpha",
+                  "Clipboard inline sort:size must override ui_sort: \(parsedOverride)")
+
+    let lexTimeAscFFI = ClipboardItem.searchLexicalDomainFFI(clipItems, query: "alpha", uiFilter: .all, uiSort: .timeAsc)
+    let lexTimeAscLocal = ClipboardItem.searchLexical(clipItems, query: "alpha", uiFilter: .all, uiSort: .timeAsc)
+    try propCheck(lexTimeAscFFI != nil
+                  && lexTimeAscFFI?.items.map(\.id) == [101, 102, 104, 103]
+                  && lexTimeAscLocal.items.map(\.id) == [101, 102, 104, 103],
+                  "Clipboard ui_sort=time_asc order mismatch: ffi=\(lexTimeAscFFI?.items.map(\.id) ?? []) local=\(lexTimeAscLocal.items.map(\.id))")
+
+    let lexTimeDescFFI = ClipboardItem.searchLexicalDomainFFI(clipItems, query: "sort:time", uiFilter: .all, uiSort: .relevance)
+    let lexTimeDescLocal = ClipboardItem.searchLexical(clipItems, query: "sort:time", uiFilter: .all, uiSort: .relevance)
+    try propCheck(lexTimeDescFFI?.items.map(\.id) == [103, 104, 102, 101]
+                  && lexTimeDescLocal.items.map(\.id) == [103, 104, 102, 101],
+                  "Clipboard inline sort:time order mismatch: ffi=\(lexTimeDescFFI?.items.map(\.id) ?? []) local=\(lexTimeDescLocal.items.map(\.id))")
+
+    let lexSizeDescFFI = ClipboardItem.searchLexicalDomainFFI(clipItems, query: "sort:size alpha", uiFilter: .all, uiSort: .relevance)
+    let lexSizeDescLocal = ClipboardItem.searchLexical(clipItems, query: "sort:size alpha", uiFilter: .all, uiSort: .relevance)
+    try propCheck(lexSizeDescFFI?.items.map(\.id) == [102, 101, 103, 104]
+                  && lexSizeDescLocal.items.map(\.id) == [102, 101, 103, 104],
+                  "Clipboard inline sort:size must sort largest first with nil-size file clip last: ffi=\(lexSizeDescFFI?.items.map(\.id) ?? []) local=\(lexSizeDescLocal.items.map(\.id))")
+
+    // Clipboard hints drop bare `so`/`sort`, include time:desc / time:asc under `time:`/`m:`, and keep quiet `cb sort:`.
+    let cbSoHints = ClipboardItem.suggestFilterHints(for: "cb so", recentApps: [], chinese: false)
+    try propCheck(cbSoHints.isEmpty, "Clipboard suggestFilterHints must stay quiet on `cb so`: \(cbSoHints)")
+    let cbTimeHints = ClipboardItem.suggestFilterHints(for: "cb time:", recentApps: [], chinese: false)
+    try propCheck(cbTimeHints.contains(where: { $0.code == "time:desc" && $0.replacement == "cb time:desc " })
+                  && cbTimeHints.contains(where: { $0.code == "time:asc" && $0.replacement == "cb time:asc " }),
+                  "Clipboard suggestFilterHints for `cb time:` missing time:desc/asc: \(cbTimeHints)")
+    let cbSortHints = ClipboardItem.suggestFilterHints(for: "cb sort:", recentApps: [], chinese: false)
+    try propCheck(cbSortHints.map(\.code) == ["sort:time", "sort:time-asc"]
+                  && cbSortHints.first?.replacement == "cb sort:time ",
+                  "Clipboard suggestFilterHints for `cb sort:` mismatch: \(cbSortHints)")
+
+    // strippingSortTokens strips all Scheme A + sort: forms while preserving command prefix & filter ranges.
+    try propCheck(ClipboardItem.strippingSortTokens(from: "cb alpha sort:time-asc") == "cb alpha"
+                  && ClipboardItem.strippingSortTokens(from: "cb time:desc") == "cb "
+                  && ClipboardItem.strippingSortTokens(from: "cb time:7d m:old alpha") == "cb time:7d alpha"
+                  && ClipboardItem.strippingSortTokens(from: "clip s:desc size:>1mb notes") == "clip size:>1mb notes"
+                  && ClipboardItem.strippingSortTokens(from: "m:desc alpha") == "alpha",
+                  "ClipboardItem.strippingSortTokens failed")
+
+    // Clipboard FFI fuse with sort + meta + LauncherCommands integration & auto-reset.
+    let commands = LauncherCommands()
+    let catalog = LumenCommandCatalog()
+    commands.update(.clipboard("alpha"), raw: "cb alpha", catalog: catalog)
+    commands.setClipboardSortOrder(.timeAsc, items: clipItems)
+    try propCheck(commands.clipboardSortOrder == .timeAsc
+                  && commands.clipboardEffectiveSort == .timeAsc
+                  && commands.clipboardRows.map(\.id) == [101, 102, 104, 103],
+                  "LauncherCommands.setClipboardSortOrder(.timeAsc) mismatch: \(commands.clipboardRows.map(\.id))")
+
+    // Enriched semantic hit for oldest clip (id 101) + newer clip (id 103) fused under time_asc must preserve time_asc!
+    let cEnrichedOnly = ClipboardItem(
+        id: 105, text: "unrelated body",
+        capturedAt: Date(timeIntervalSince1970: 1_700_000_050),
+        sourceBundleID: nil, sourceAppName: nil, pinned: false, byteSize: 40
+    )
+    let allWithEnriched = clipItems + [cEnrichedOnly]
+    commands.updateClipboard(allWithEnriched, resetSelection: true)
+    commands.applyEnrichedClipboardHits([
+        ClipboardSearchHitDTO(id: "105", match_kind: .semanticText, score: 0.88, excerpt: "matched semantically")
+    ], items: allWithEnriched)
+    try propCheck(commands.clipboardRows.map(\.id) == [105, 101, 102, 104, 103],
+                  "applyEnrichedClipboardHits under time_asc must sort fused results monotonically via FFI meta: \(commands.clipboardRows.map(\.id))")
+
+    // Leaving clipboard mode back to normal search must reset clipboardSortOrder & clipboardEffectiveSort.
+    commands.update(.search, raw: "normal", catalog: catalog)
+    try propCheck(commands.clipboardSortOrder == .relevance && commands.clipboardEffectiveSort == .relevance,
+                  "Leaving clipboard mode must auto-reset clipboardSortOrder to .relevance")
+
+    // Reset interaction state (panel close path) also resets clipboardSortOrder.
+    commands.update(.clipboard("sort:time-asc"), raw: "cb sort:time-asc", catalog: catalog)
+    commands.updateClipboard(clipItems, resetSelection: true)
+    try propCheck(commands.clipboardEffectiveSort == .timeAsc && commands.clipboardRows.map(\.id) == [101, 102, 104, 103],
+                  "Inline cb sort:time-asc via LauncherCommands failed: \(commands.clipboardRows.map(\.id))")
+    commands.resetClipboardInteractionState()
+    try propCheck(commands.clipboardSortOrder == .relevance && commands.clipboardEffectiveSort == .relevance,
+                  "resetClipboardInteractionState must reset clipboardSortOrder")
+
+    // 7. End-to-end binary FFI v2 live index test: real `lumen index` -> `CoreSearchWorker` (lumen_session_search_bin v2)
+    // verifying live mtime/size_bytes decoding and real sort:size / sort:size-asc / sort:time / sort:time-asc ordering.
+    let lumenBin = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        .appendingPathComponent("target/release/lumen")
+    if FileManager.default.isExecutableFile(atPath: lumenBin.path) {
+        let e2eRoot = try makeTempDirectory("sort-ffi-v2-e2e")
+        defer { try? FileManager.default.removeItem(at: e2eRoot) }
+        let docsDir = e2eRoot.appendingPathComponent("docs", isDirectory: true)
+        try FileManager.default.createDirectory(at: docsDir, withIntermediateDirectories: true)
+        let dbURL = e2eRoot.appendingPathComponent("index.sqlite")
+
+        let smallFile = docsDir.appendingPathComponent("sortprobe_small.txt")
+        let medFile = docsDir.appendingPathComponent("sortprobe_med.txt")
+        let bigFile = docsDir.appendingPathComponent("sortprobe_big.txt")
+        try Data(repeating: 0x61, count: 64).write(to: smallFile)
+        try Data(repeating: 0x62, count: 4096).write(to: medFile)
+        try Data(repeating: 0x63, count: 65536).write(to: bigFile)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_710_000_000)], ofItemAtPath: smallFile.path)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_730_000_000)], ofItemAtPath: medFile.path)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_720_000_000)], ofItemAtPath: bigFile.path)
+
+        let idxProc = Process()
+        idxProc.executableURL = lumenBin
+        idxProc.arguments = ["index", "--db", dbURL.path, "--root", docsDir.path, "--allow", docsDir.path]
+        idxProc.standardOutput = Pipe()
+        idxProc.standardError = Pipe()
+        try idxProc.run()
+        idxProc.waitUntilExit()
+        try propCheck(idxProc.terminationStatus == 0, "lumen index failed for sort E2E test (exit \(idxProc.terminationStatus))")
+
+        let worker = CoreSearchWorker(label: "io.github.surfire.lumen.test.sortv2", database: dbURL, root: docsDir)
+        defer { worker.close() }
+
+        let sizeDescReply = try worker.request(SearchRequest(id: 1, query: "sort:size sortprobe", mode: "name", limit: 10, check_access: false))
+        let sizeDescHits = (sizeDescReply.hits ?? []).filter { $0.kind == "file" }
+        try propCheck(sizeDescHits.map(\.name) == ["sortprobe_big.txt", "sortprobe_med.txt", "sortprobe_small.txt"]
+                      && sizeDescHits[0].size_bytes == 65536
+                      && sizeDescHits[1].size_bytes == 4096
+                      && sizeDescHits[2].size_bytes == 64
+                      && sizeDescHits.allSatisfy { ($0.mtime ?? 0) > 0 },
+                      "Live FFI v2 sort:size mismatch: \(sizeDescHits.map { "\($0.name):\($0.size_bytes ?? 0):\($0.mtime ?? 0)" })")
+
+        let sizeAscReply = try worker.request(SearchRequest(id: 2, query: "sort:size-asc sortprobe", mode: "name", limit: 10, check_access: false))
+        let sizeAscHits = (sizeAscReply.hits ?? []).filter { $0.kind == "file" }
+        try propCheck(sizeAscHits.map(\.name) == ["sortprobe_small.txt", "sortprobe_med.txt", "sortprobe_big.txt"],
+                      "Live FFI v2 sort:size-asc mismatch: \(sizeAscHits.map(\.name))")
+
+        let timeDescReply = try worker.request(SearchRequest(id: 3, query: "sort:time sortprobe", mode: "name", limit: 10, check_access: false))
+        let timeDescHits = (timeDescReply.hits ?? []).filter { $0.kind == "file" }
+        try propCheck(timeDescHits.map(\.name) == ["sortprobe_med.txt", "sortprobe_big.txt", "sortprobe_small.txt"]
+                      && timeDescHits[0].mtime == 1_730_000_000
+                      && timeDescHits[1].mtime == 1_720_000_000
+                      && timeDescHits[2].mtime == 1_710_000_000,
+                      "Live FFI v2 sort:time mismatch: \(timeDescHits.map { "\($0.name):\($0.mtime ?? 0)" })")
+
+        let bareSizeReply = try worker.request(SearchRequest(id: 4, query: "s:desc", mode: "name", limit: 10, check_access: false))
+        let bareSizeFiles = (bareSizeReply.hits ?? []).filter { $0.kind == "file" }
+        try propCheck(bareSizeFiles.map(\.name) == ["sortprobe_big.txt", "sortprobe_med.txt", "sortprobe_small.txt"],
+                      "Live FFI v2 bare s:desc failed: \(bareSizeFiles.map(\.name))")
+
+        let schemeATimeReply = try worker.request(SearchRequest(id: 5, query: "time:desc sortprobe", mode: "name", limit: 10, check_access: false))
+        let schemeATimeHits = (schemeATimeReply.hits ?? []).filter { $0.kind == "file" }
+        try propCheck(schemeATimeHits.map(\.name) == ["sortprobe_med.txt", "sortprobe_big.txt", "sortprobe_small.txt"],
+                      "Live FFI v2 Scheme A time:desc failed: \(schemeATimeHits.map(\.name))")
+    }
 }

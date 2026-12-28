@@ -7,7 +7,9 @@
 //! 3. Priority-preserving fusion of lexical hits with enriched file-body and dense semantic
 //!    text/image hits (`fuse_clipboard_hits`).
 
+use crate::search_fusion::SearchSort;
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use unicode_normalization::UnicodeNormalization;
 
@@ -167,7 +169,7 @@ pub struct ClipboardFilterHint {
     pub primary: bool,
 }
 
-/// Parsed clipboard query combining UI filter state with any explicit inline filter tokens.
+/// Parsed clipboard query combining UI filter/sort state with any explicit inline tokens.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EffectiveClipboardQuery {
     pub filter: ClipboardKindFilter,
@@ -181,6 +183,10 @@ pub struct EffectiveClipboardQuery {
     pub time_filter: Option<ClipboardTimeRange>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_filter: Option<String>,
+    #[serde(default)]
+    pub sort: SearchSort,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explicit_sort: Option<SearchSort>,
 }
 
 /// Borrowed view of a clipboard entry for zero-allocation lexical scoring.
@@ -677,15 +683,16 @@ fn parse_app_filter_token(token: &str) -> Option<String> {
     (!folded.is_empty()).then_some(folded)
 }
 
-/// Parse a raw clipboard query string together with the active UI filter pill and optional
-/// reference clock (`now_ms` in Unix milliseconds, `tz_offset_secs` local UTC offset).
+/// Parse a raw clipboard query string together with the active UI filter pill, active UI sort,
+/// and optional reference clock (`now_ms` in Unix milliseconds, `tz_offset_secs` local UTC offset).
 ///
-/// Explicit inline filter tokens (`kind:`, `size:`, `time:`/`modified:`, `app:`, CJK prefixes,
+/// Explicit inline tokens (`kind:`, `size:`, `time:`/`modified:`, `app:`, `sort:`, CJK prefixes,
 /// bare single-word shortcuts, and leading `img <query>` / `图片 <query>` under `All`) override
-/// `ui_filter` or populate structured filter constraints.
-pub fn parse_clipboard_query_at(
+/// `ui_filter` / `ui_sort` or populate structured filter constraints.
+pub fn parse_clipboard_query_at_with_sort(
     raw: &str,
     ui_filter: ClipboardKindFilter,
+    ui_sort: SearchSort,
     now_ms: Option<u64>,
     tz_offset_secs: i32,
 ) -> EffectiveClipboardQuery {
@@ -699,6 +706,8 @@ pub fn parse_clipboard_query_at(
             size_filter: None,
             time_filter: None,
             app_filter: None,
+            sort: ui_sort,
+            explicit_sort: None,
         };
     }
 
@@ -714,6 +723,8 @@ pub fn parse_clipboard_query_at(
             size_filter: None,
             time_filter: None,
             app_filter: None,
+            sort: ui_sort,
+            explicit_sort: None,
         };
     }
 
@@ -721,6 +732,7 @@ pub fn parse_clipboard_query_at(
     let mut size_filter: Option<ClipboardSizeRange> = None;
     let mut time_filter: Option<ClipboardTimeRange> = None;
     let mut app_filter: Option<String> = None;
+    let mut explicit_sort: Option<SearchSort> = None;
     let mut kept_tokens: Vec<&str> = Vec::with_capacity(tokens.len());
 
     for token in &tokens {
@@ -751,6 +763,10 @@ pub fn parse_clipboard_query_at(
             app_filter = Some(app);
             continue;
         }
+        if let Some(sort) = SearchSort::parse_token(token) {
+            explicit_sort = Some(sort);
+            continue;
+        }
         kept_tokens.push(token);
     }
 
@@ -775,6 +791,7 @@ pub fn parse_clipboard_query_at(
         .map(|tok| fold_search_text(tok))
         .filter(|tok| !tok.is_empty())
         .collect();
+    let sort = explicit_sort.unwrap_or(ui_sort);
 
     EffectiveClipboardQuery {
         filter: explicit_filter.unwrap_or(ui_filter),
@@ -784,7 +801,44 @@ pub fn parse_clipboard_query_at(
         size_filter,
         time_filter,
         app_filter,
+        sort,
+        explicit_sort,
     }
+}
+
+/// Apply UI sort fallback onto an already-parsed [`EffectiveClipboardQuery`], keeping any
+/// explicit inline `sort:` token authoritative.
+#[inline]
+pub fn resolve_clipboard_query_with_sort(
+    parsed: &EffectiveClipboardQuery,
+    ui_filter: ClipboardKindFilter,
+    ui_sort: SearchSort,
+) -> EffectiveClipboardQuery {
+    let mut out = parsed.clone();
+    out.filter = parsed.explicit_filter.unwrap_or(ui_filter);
+    out.sort = parsed.explicit_sort.unwrap_or(ui_sort);
+    out
+}
+
+/// Parse a raw clipboard query string together with the active UI filter pill and optional
+/// reference clock (`now_ms` in Unix milliseconds, `tz_offset_secs` local UTC offset).
+///
+/// Explicit inline filter tokens (`kind:`, `size:`, `time:`/`modified:`, `app:`, `sort:`, CJK prefixes,
+/// bare single-word shortcuts, and leading `img <query>` / `图片 <query>` under `All`) override
+/// `ui_filter` or populate structured filter constraints.
+pub fn parse_clipboard_query_at(
+    raw: &str,
+    ui_filter: ClipboardKindFilter,
+    now_ms: Option<u64>,
+    tz_offset_secs: i32,
+) -> EffectiveClipboardQuery {
+    parse_clipboard_query_at_with_sort(
+        raw,
+        ui_filter,
+        SearchSort::Relevance,
+        now_ms,
+        tz_offset_secs,
+    )
 }
 
 /// Parse a raw clipboard query string together with the active UI filter pill.
@@ -995,18 +1049,14 @@ pub fn suggest_clipboard_filter_hints(
         "m" | "mo" | "mod" | "modi" | "modif" | "modifi" | "modifie" | "modified" | "mt"
         | "mti" | "mtim" | "mtime" | "ti" | "tim" | "time" | "da" | "dat" | "date" => {
             let label = if is_zh { "时间" } else { "Time" };
+            let newest = if is_zh { "最新" } else { "Newest" };
+            let oldest = if is_zh { "最早" } else { "Oldest" };
             return vec![
                 mk("time:".into(), label, format!("{prefix_base}time:"), true),
                 mk(
                     "time:today".into(),
                     "",
                     format!("{prefix_base}time:today "),
-                    false,
-                ),
-                mk(
-                    "time:yesterday".into(),
-                    "",
-                    format!("{prefix_base}time:yesterday "),
                     false,
                 ),
                 mk(
@@ -1019,6 +1069,18 @@ pub fn suggest_clipboard_filter_hints(
                     "time:30d".into(),
                     "",
                     format!("{prefix_base}time:30d "),
+                    false,
+                ),
+                mk(
+                    "time:desc".into(),
+                    newest,
+                    format!("{prefix_base}time:desc "),
+                    false,
+                ),
+                mk(
+                    "time:asc".into(),
+                    oldest,
+                    format!("{prefix_base}time:asc "),
                     false,
                 ),
             ];
@@ -1042,6 +1104,24 @@ pub fn suggest_clipboard_filter_hints(
                 "kind:image".into(),
                 label,
                 format!("{prefix_base}kind:image "),
+                true,
+            )];
+        }
+        "new" | "newest" => {
+            let label = if is_zh { "最新" } else { "Newest" };
+            return vec![mk(
+                "time:new".into(),
+                label,
+                format!("{prefix_base}time:new "),
+                true,
+            )];
+        }
+        "old" | "oldest" => {
+            let label = if is_zh { "最早" } else { "Oldest" };
+            return vec![mk(
+                "time:old".into(),
+                label,
+                format!("{prefix_base}time:old "),
                 true,
             )];
         }
@@ -1089,12 +1169,98 @@ pub fn suggest_clipboard_filter_hints(
             .collect();
     }
 
+    if key == "sort" {
+        let presets: &[(&str, &str)] = &[
+            ("time", if is_zh { "最新优先" } else { "Newest" }),
+            ("time-asc", if is_zh { "最早优先" } else { "Oldest" }),
+        ];
+        let matches: Vec<(&str, &str)> = presets
+            .iter()
+            .copied()
+            .filter(|(preset, _)| preset.starts_with(val) && *preset != val)
+            .collect();
+        return matches
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (preset, desc))| {
+                mk(
+                    format!("{raw_prefix}{preset}"),
+                    desc,
+                    format!("{prefix_base}{raw_prefix}{preset} "),
+                    idx == 0,
+                )
+            })
+            .collect();
+    }
+
+    if matches!(key, "time" | "modified" | "mtime" | "date" | "mod" | "m") {
+        if matches!(
+            val,
+            "today"
+                | "yesterday"
+                | "week"
+                | "month"
+                | "7d"
+                | "30d"
+                | "desc"
+                | "asc"
+                | "new"
+                | "old"
+                | "newest"
+                | "oldest"
+                | "latest"
+                | "recent"
+        ) {
+            return Vec::new();
+        }
+        let newest = if is_zh { "最新" } else { "Newest" };
+        let oldest = if is_zh { "最早" } else { "Oldest" };
+        let base_presets: &[(&str, &str)] = &[
+            ("today", ""),
+            ("yesterday", ""),
+            ("week", ""),
+            ("7d", ""),
+            ("30d", ""),
+            ("desc", newest),
+            ("asc", oldest),
+        ];
+        let alias_presets: &[(&str, &str)] = &[
+            ("new", newest),
+            ("old", oldest),
+            ("newest", newest),
+            ("oldest", oldest),
+            ("latest", newest),
+            ("recent", newest),
+        ];
+        let mut matches: Vec<(&str, &str)> = base_presets
+            .iter()
+            .copied()
+            .filter(|(preset, _)| preset.starts_with(val) && *preset != val)
+            .collect();
+        if !val.is_empty() {
+            for &(preset, desc) in alias_presets {
+                if preset.starts_with(val) && preset != val {
+                    matches.push((preset, desc));
+                }
+            }
+        }
+        return matches
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (preset, desc))| {
+                mk(
+                    format!("{raw_prefix}{preset}"),
+                    desc,
+                    format!("{prefix_base}{raw_prefix}{preset} "),
+                    idx == 0,
+                )
+            })
+            .collect();
+    }
+
     let presets: &[&str] = match key {
         "kind" | "type" | "k" | "t" => &["image", "text", "file", "pin"],
         "size" | "sz" | "s" => &[">100kb", ">1mb", "<10kb", "1kb..100kb"],
-        "time" | "modified" | "mtime" | "date" | "mod" | "m" => {
-            &["today", "yesterday", "week", "7d", "30d"]
-        }
         _ => return Vec::new(),
     };
 
@@ -1424,7 +1590,43 @@ fn score_lexical_item(
     None
 }
 
-/// Search clipboard candidates lexically, preserving original recency order within equal score tiers.
+#[inline]
+fn compare_clipboard_sort_meta(
+    sort: SearchSort,
+    a_time: Option<u64>,
+    a_size: Option<u64>,
+    b_time: Option<u64>,
+    b_size: Option<u64>,
+) -> Ordering {
+    let a_t = a_time.filter(|&t| t > 0);
+    let b_t = b_time.filter(|&t| t > 0);
+    match sort {
+        SearchSort::Relevance => Ordering::Equal,
+        SearchSort::TimeDesc => a_t
+            .is_none()
+            .cmp(&b_t.is_none())
+            .then_with(|| b_t.cmp(&a_t)),
+        SearchSort::TimeAsc => a_t
+            .is_none()
+            .cmp(&b_t.is_none())
+            .then_with(|| a_t.cmp(&b_t)),
+        SearchSort::SizeDesc => a_size
+            .is_none()
+            .cmp(&b_size.is_none())
+            .then_with(|| b_size.cmp(&a_size))
+            .then_with(|| a_t.is_none().cmp(&b_t.is_none()))
+            .then_with(|| b_t.cmp(&a_t)),
+        SearchSort::SizeAsc => a_size
+            .is_none()
+            .cmp(&b_size.is_none())
+            .then_with(|| a_size.cmp(&b_size))
+            .then_with(|| a_t.is_none().cmp(&b_t.is_none()))
+            .then_with(|| b_t.cmp(&a_t)),
+    }
+}
+
+/// Search clipboard candidates lexically, preserving original recency order within equal score tiers
+/// or sorting strictly by `query.sort` when an explicit sort order is active.
 pub fn search_clipboard_lexical(
     items: &[ClipboardLexicalCandidate],
     query: &EffectiveClipboardQuery,
@@ -1435,9 +1637,34 @@ pub fn search_clipboard_lexical(
     }
 
     if query.terms.is_empty() {
-        return items
+        if !query.sort.is_explicit() {
+            return items
+                .iter()
+                .filter(|item| {
+                    item_matches_effective_filters(
+                        item.kind,
+                        item.pinned,
+                        item.captured_at_ms,
+                        item.byte_size,
+                        item.source_app.as_deref(),
+                        item.source_bundle_id.as_deref(),
+                        query,
+                    )
+                })
+                .take(limit)
+                .map(|item| ClipboardSearchHit {
+                    id: item.id.clone(),
+                    match_kind: ClipboardMatchKind::Exact,
+                    score: 1.0,
+                    excerpt: None,
+                })
+                .collect();
+        }
+
+        let mut matched: Vec<(usize, &ClipboardLexicalCandidate)> = items
             .iter()
-            .filter(|item| {
+            .enumerate()
+            .filter(|(_, item)| {
                 item_matches_effective_filters(
                     item.kind,
                     item.pinned,
@@ -1448,8 +1675,21 @@ pub fn search_clipboard_lexical(
                     query,
                 )
             })
+            .collect();
+        matched.sort_by(|(idx_a, a), (idx_b, b)| {
+            compare_clipboard_sort_meta(
+                query.sort,
+                a.captured_at_ms,
+                a.byte_size,
+                b.captured_at_ms,
+                b.byte_size,
+            )
+            .then_with(|| idx_a.cmp(idx_b))
+        });
+        return matched
+            .into_iter()
             .take(limit)
-            .map(|item| ClipboardSearchHit {
+            .map(|(_, item)| ClipboardSearchHit {
                 id: item.id.clone(),
                 match_kind: ClipboardMatchKind::Exact,
                 score: 1.0,
@@ -1459,7 +1699,7 @@ pub fn search_clipboard_lexical(
     }
 
     let phrase = query.terms.join(" ");
-    let mut scored: Vec<(usize, ClipboardSearchHit)> = Vec::new();
+    let mut scored: Vec<(usize, Option<u64>, Option<u64>, ClipboardSearchHit)> = Vec::new();
 
     for (recency_idx, candidate) in items.iter().enumerate() {
         if !item_matches_effective_filters(
@@ -1475,18 +1715,34 @@ pub fn search_clipboard_lexical(
         }
         let view = candidate.as_item();
         if let Some(hit) = score_lexical_item(&view, &phrase, &query.terms) {
-            scored.push((recency_idx, hit));
+            scored.push((
+                recency_idx,
+                candidate.captured_at_ms,
+                candidate.byte_size,
+                hit,
+            ));
         }
     }
 
-    scored.sort_by(|(idx_a, hit_a), (idx_b, hit_b)| {
-        hit_b
-            .score
-            .total_cmp(&hit_a.score)
-            .then_with(|| idx_a.cmp(idx_b))
-    });
+    if query.sort.is_explicit() {
+        scored.sort_by(|(idx_a, t_a, s_a, _), (idx_b, t_b, s_b, _)| {
+            compare_clipboard_sort_meta(query.sort, *t_a, *s_a, *t_b, *s_b)
+                .then_with(|| idx_a.cmp(idx_b))
+        });
+    } else {
+        scored.sort_by(|(idx_a, _, _, hit_a), (idx_b, _, _, hit_b)| {
+            hit_b
+                .score
+                .total_cmp(&hit_a.score)
+                .then_with(|| idx_a.cmp(idx_b))
+        });
+    }
 
-    scored.into_iter().take(limit).map(|(_, hit)| hit).collect()
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, _, hit)| hit)
+        .collect()
 }
 
 /// Fuse lexical clipboard hits with enriched (`FileBody`, `SemanticText`, `SemanticImage`) hits.
@@ -1591,6 +1847,78 @@ pub fn fuse_clipboard_hits(
     }
 
     out
+}
+
+/// Fuse lexical and enriched clipboard hits, optionally sorting all deduplicated hits
+/// monotonically by `sort` using `meta_by_id` (`(captured_at_ms, byte_size)`).
+///
+/// - When `sort == SearchSort::Relevance`, delegates directly to [`fuse_clipboard_hits`].
+/// - When `sort.is_explicit()`, deduplicates `lexical` + `enriched` (preferring strong lexical >
+///   `FileBody` > `Semantic*` > `Fuzzy` for `match_kind`/excerpt on the same `id`), then sorts all
+///   deduplicated hits monotonically by `sort` (`0` timestamp / `None` size last), tie-breaking by
+///   match priority, score, and arrival order, and truncates to `limit`.
+pub fn fuse_clipboard_hits_sorted(
+    lexical: Vec<ClipboardSearchHit>,
+    enriched: Vec<ClipboardSearchHit>,
+    meta_by_id: &HashMap<String, (u64, Option<u64>)>,
+    sort: SearchSort,
+    limit: usize,
+) -> Vec<ClipboardSearchHit> {
+    if !sort.is_explicit() {
+        return fuse_clipboard_hits(lexical, enriched, limit);
+    }
+    if limit == 0 || (lexical.is_empty() && enriched.is_empty()) {
+        return Vec::new();
+    }
+
+    let mut by_id: HashMap<String, (usize, ClipboardSearchHit)> =
+        HashMap::with_capacity(lexical.len().saturating_add(enriched.len()));
+
+    for (order, hit) in lexical.into_iter().chain(enriched).enumerate() {
+        match by_id.get(&hit.id) {
+            Some((_, existing)) => {
+                let better = hit
+                    .match_kind
+                    .enriched_priority()
+                    .cmp(&existing.match_kind.enriched_priority())
+                    .then_with(|| hit.score.total_cmp(&existing.score))
+                    .is_gt();
+                if better {
+                    by_id.insert(hit.id.clone(), (order, hit));
+                }
+            }
+            None => {
+                by_id.insert(hit.id.clone(), (order, hit));
+            }
+        }
+    }
+
+    let mut combined: Vec<(usize, ClipboardSearchHit)> = by_id.into_values().collect();
+    combined.sort_by(|(ord_a, hit_a), (ord_b, hit_b)| {
+        let (a_t, a_s) = meta_by_id
+            .get(&hit_a.id)
+            .copied()
+            .map_or((None, None), |(t, s)| (Some(t), s));
+        let (b_t, b_s) = meta_by_id
+            .get(&hit_b.id)
+            .copied()
+            .map_or((None, None), |(t, s)| (Some(t), s));
+        compare_clipboard_sort_meta(sort, a_t, a_s, b_t, b_s)
+            .then_with(|| {
+                hit_b
+                    .match_kind
+                    .enriched_priority()
+                    .cmp(&hit_a.match_kind.enriched_priority())
+            })
+            .then_with(|| hit_b.score.total_cmp(&hit_a.score))
+            .then_with(|| ord_a.cmp(ord_b))
+    });
+
+    combined
+        .into_iter()
+        .take(limit)
+        .map(|(_, hit)| hit)
+        .collect()
 }
 
 #[cfg(test)]
@@ -2094,8 +2422,10 @@ mod tests {
         assert_eq!(h_m[0].desc, "时间");
 
         let h_time_colon = suggest_clipboard_filter_hints("time:", &apps, false);
-        assert_eq!(h_time_colon.len(), 5);
+        assert_eq!(h_time_colon.len(), 7);
         assert_eq!(h_time_colon[0].code, "time:today");
+        assert_eq!(h_time_colon[5].code, "time:desc");
+        assert_eq!(h_time_colon[6].code, "time:asc");
 
         let h_a = suggest_clipboard_filter_hints("a", &apps, true);
         assert_eq!(h_a[0].code, "app:");
@@ -2189,5 +2519,213 @@ mod tests {
             assert_eq!(q.explicit_filter, None);
             assert_eq!(q.text, "img tag");
         }
+    }
+
+    #[test]
+    fn clipboard_sort_tokens_ui_fallback_lexical_fusion_and_hints() {
+        // Inline sort parsing (last-wins, does not pollute terms, overrides ui_sort).
+        let q_inline = parse_clipboard_query_at_with_sort(
+            "invoice sort:time sort:time-asc",
+            ClipboardKindFilter::All,
+            SearchSort::TimeDesc,
+            None,
+            0,
+        );
+        assert_eq!(q_inline.sort, SearchSort::TimeAsc);
+        assert_eq!(q_inline.explicit_sort, Some(SearchSort::TimeAsc));
+        assert_eq!(q_inline.terms, vec!["invoice"]);
+
+        let q_ui = parse_clipboard_query_at_with_sort(
+            "invoice",
+            ClipboardKindFilter::All,
+            SearchSort::TimeAsc,
+            None,
+            0,
+        );
+        assert_eq!(q_ui.sort, SearchSort::TimeAsc);
+        assert_eq!(q_ui.explicit_sort, None);
+
+        let q_bare = parse_clipboard_query("sort:size-asc", ClipboardKindFilter::All);
+        assert_eq!(q_bare.sort, SearchSort::SizeAsc);
+        assert!(q_bare.terms.is_empty());
+
+        // Lexical sorting works for BOTH empty terms and keyword queries, with 0/None LAST.
+        let mut c1 = mk_text("c1", "invoice alpha", false);
+        c1.captured_at_ms = Some(3000);
+        c1.byte_size = Some(500);
+        let mut c2 = mk_text("c2", "invoice beta", false);
+        c2.captured_at_ms = Some(1000);
+        c2.byte_size = Some(2000);
+        let mut c3 = mk_text("c3", "invoice gamma", false);
+        c3.captured_at_ms = Some(0);
+        c3.byte_size = None;
+        let mut c4 = mk_text("c4", "invoice delta", false);
+        c4.captured_at_ms = Some(2000);
+        c4.byte_size = Some(100);
+        let items = vec![c1, c2, c3, c4];
+
+        let empty_oldest = search_clipboard_lexical(
+            &items,
+            &parse_clipboard_query("sort:time-asc", ClipboardKindFilter::All),
+            4,
+        );
+        assert_eq!(
+            empty_oldest
+                .iter()
+                .map(|h| h.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["c2", "c4", "c1", "c3"]
+        );
+
+        let kw_newest = search_clipboard_lexical(
+            &items,
+            &parse_clipboard_query("invoice sort:time", ClipboardKindFilter::All),
+            4,
+        );
+        assert_eq!(
+            kw_newest.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+            vec!["c1", "c4", "c2", "c3"]
+        );
+
+        let kw_size_desc = search_clipboard_lexical(
+            &items,
+            &parse_clipboard_query("invoice sort:size", ClipboardKindFilter::All),
+            4,
+        );
+        assert_eq!(
+            kw_size_desc
+                .iter()
+                .map(|h| h.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["c2", "c1", "c4", "c3"]
+        );
+
+        let kw_size_asc = search_clipboard_lexical(
+            &items,
+            &parse_clipboard_query("invoice sort:size-asc", ClipboardKindFilter::All),
+            4,
+        );
+        assert_eq!(
+            kw_size_asc
+                .iter()
+                .map(|h| h.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["c4", "c1", "c2", "c3"]
+        );
+
+        // fuse_clipboard_hits_sorted merges lexical + enriched monotonically and upgrades Fuzzy.
+        let lexical = vec![
+            ClipboardSearchHit {
+                id: "c1".into(),
+                match_kind: ClipboardMatchKind::Exact,
+                score: 1.0,
+                excerpt: None,
+            },
+            ClipboardSearchHit {
+                id: "c2".into(),
+                match_kind: ClipboardMatchKind::Fuzzy,
+                score: 0.4,
+                excerpt: None,
+            },
+        ];
+        let enriched = vec![
+            ClipboardSearchHit {
+                id: "c2".into(),
+                match_kind: ClipboardMatchKind::FileBody,
+                score: 0.9,
+                excerpt: Some("file body excerpt".into()),
+            },
+            ClipboardSearchHit {
+                id: "c4".into(),
+                match_kind: ClipboardMatchKind::SemanticText,
+                score: 0.85,
+                excerpt: None,
+            },
+            ClipboardSearchHit {
+                id: "c3".into(),
+                match_kind: ClipboardMatchKind::SemanticText,
+                score: 0.95,
+                excerpt: None,
+            },
+        ];
+        let mut meta = HashMap::new();
+        meta.insert("c1".into(), (3000, Some(500)));
+        meta.insert("c2".into(), (1000, Some(2000)));
+        meta.insert("c3".into(), (0, None));
+        meta.insert("c4".into(), (2000, Some(100)));
+
+        let fused = fuse_clipboard_hits_sorted(lexical, enriched, &meta, SearchSort::TimeAsc, 10);
+        assert_eq!(
+            fused.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+            vec!["c2", "c4", "c1", "c3"]
+        );
+        assert_eq!(fused[0].match_kind, ClipboardMatchKind::FileBody);
+        assert_eq!(fused[0].excerpt.as_deref(), Some("file body excerpt"));
+
+        // Reused `time:`/`m:` sort hints live alongside filter presets; bare `so` stays quiet,
+        // while explicit `sort:` remains silently supported for Everything/GitHub users.
+        assert!(suggest_clipboard_filter_hints("so", &[], true).is_empty());
+
+        let hints_time = suggest_clipboard_filter_hints("time", &[], true);
+        let codes_time: Vec<&str> = hints_time.iter().map(|h| h.code.as_str()).collect();
+        assert_eq!(
+            codes_time,
+            vec![
+                "time:",
+                "time:today",
+                "time:7d",
+                "time:30d",
+                "time:desc",
+                "time:asc"
+            ]
+        );
+        assert_eq!(hints_time[4].desc, "最新");
+        assert_eq!(hints_time[5].desc, "最早");
+
+        let hints_time_d = suggest_clipboard_filter_hints("invoice time:d", &[], false);
+        assert_eq!(hints_time_d.len(), 1);
+        assert_eq!(hints_time_d[0].code, "time:desc");
+        assert_eq!(hints_time_d[0].desc, "Newest");
+        assert_eq!(hints_time_d[0].replacement, "invoice time:desc ");
+
+        // Natural alias Tab completions: `time:n` -> `time:new`, `time:o` -> `time:old`,
+        // bare `new`/`old`, and complete `time:new`/`time:old` hide cleanly.
+        let hints_time_n = suggest_clipboard_filter_hints("invoice time:n", &[], true);
+        assert_eq!(hints_time_n[0].code, "time:new");
+        assert_eq!(hints_time_n[0].replacement, "invoice time:new ");
+        assert!(suggest_clipboard_filter_hints("invoice time:new", &[], true).is_empty());
+
+        let hints_time_o = suggest_clipboard_filter_hints("m:o", &[], false);
+        assert_eq!(hints_time_o[0].code, "m:old");
+        assert_eq!(hints_time_o[0].replacement, "m:old ");
+        assert!(suggest_clipboard_filter_hints("m:old", &[], false).is_empty());
+
+        let hints_bare_new = suggest_clipboard_filter_hints("invoice new", &[], true);
+        assert_eq!(hints_bare_new.len(), 1);
+        assert_eq!(hints_bare_new[0].code, "time:new");
+        assert_eq!(hints_bare_new[0].replacement, "invoice time:new ");
+
+        let hints_bare_old = suggest_clipboard_filter_hints("old", &[], false);
+        assert_eq!(hints_bare_old.len(), 1);
+        assert_eq!(hints_bare_old[0].code, "time:old");
+        assert_eq!(hints_bare_old[0].replacement, "time:old ");
+
+        // Reused `time:7d time:asc` composes filter + sort cleanly on the same prefix.
+        let q_combo = parse_clipboard_query("invoice time:7d time:asc", ClipboardKindFilter::All);
+        assert_eq!(q_combo.sort, SearchSort::TimeAsc);
+        assert_eq!(q_combo.terms, vec!["invoice"]);
+
+        // Silent `sort:` colon completion still works if explicitly typed.
+        let hints_colon = suggest_clipboard_filter_hints("invoice sort:", &[], false);
+        let codes_colon: Vec<&str> = hints_colon.iter().map(|h| h.code.as_str()).collect();
+        assert_eq!(codes_colon, vec!["sort:time", "sort:time-asc"]);
+        assert_eq!(hints_colon[0].desc, "Newest");
+        assert_eq!(hints_colon[1].desc, "Oldest");
+
+        let hints_fw = suggest_clipboard_filter_hints("sort：", &[], true);
+        let codes_fw: Vec<&str> = hints_fw.iter().map(|h| h.code.as_str()).collect();
+        assert_eq!(codes_fw, vec!["sort:time", "sort:time-asc"]);
+        assert_eq!(hints_fw[0].desc, "最新优先");
+        assert_eq!(hints_fw[1].desc, "最早优先");
     }
 }

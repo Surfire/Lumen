@@ -1469,6 +1469,8 @@ fn oracle_name_search(
             document_stamp: None,
             pdf_page: None,
             score: None,
+            mtime: None,
+            size_bytes: None,
         })
         .collect()
 }

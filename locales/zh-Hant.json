@@ -1363,5 +1363,21 @@
   "clipboard.ocr.copy_text": "複製文字",
   "clipboard.backfill.indexing": "語意索引 {indexed}/{total}…",
   "filter.hint_time": "時間",
-  "filter.hint_app": "來源 App"
+  "filter.hint_app": "來源 App",
+  "filter.hint_sort": "排序",
+  "sort.label": "排序",
+  "sort.relevance": "相關度",
+  "sort.time_desc": "修改時間：最新",
+  "sort.time_asc": "修改時間：最早",
+  "sort.size_desc": "檔案大小：由大到小",
+  "sort.size_asc": "檔案大小：由小到大",
+  "sort.pill.time_desc": "時間 ↓",
+  "sort.pill.time_asc": "時間 ↑",
+  "sort.pill.size_desc": "大小 ↓",
+  "sort.pill.size_asc": "大小 ↑",
+  "clipboard.sort.aria": "剪貼簿排序",
+  "clipboard.sort.default": "預設",
+  "clipboard.sort.newest": "最新優先",
+  "clipboard.sort.oldest": "最早優先",
+  "sort.menu_ellipsis": "排序方式…"
 }

@@ -329,6 +329,7 @@ pub(super) struct PendingSearch {
 pub(super) struct AsyncSearchJob {
     pub(super) generation: u64,
     pub(super) state: QueryState,
+    pub(super) file_sort: lumen_domain::SearchSort,
     pub(super) lane1_rows: Vec<ResultRow>,
     pub(super) settings: Arc<WinSettings>,
     pub(super) captured_context: Option<Arc<CapturedContext>>,
@@ -4559,6 +4560,7 @@ impl ShellRuntime {
                 HostEffect::ScheduleAsyncSearch {
                     generation,
                     state,
+                    file_sort,
                     lane1_rows,
                     settings,
                     captured_context,
@@ -4576,6 +4578,7 @@ impl ShellRuntime {
                     self.schedule_async_search(AsyncSearchJob {
                         generation,
                         state,
+                        file_sort,
                         lane1_rows,
                         settings,
                         captured_context,

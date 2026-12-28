@@ -14,6 +14,7 @@ struct ClipboardHistoryView: View {
     let select: (Int64) -> Void
     var onRowClick: ((Int64, Int, NSEvent.ModifierFlags) -> Void)? = nil
     var onSelectFilter: ((ClipboardFilterKind) -> Void)? = nil
+    var onSelectSort: ((SearchSortOrder) -> Void)? = nil
     let copy: () -> Void
     let openSettings: () -> Void
     /// Optional hook for opening a full-size preview of an image or file clip.
@@ -189,10 +190,70 @@ struct ClipboardHistoryView: View {
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
                 .accessibilityHidden(true)
+            clipboardSortPill
         }
         .padding(.horizontal, 16)
         .frame(height: 26)
         .padding(.bottom, 4)
+    }
+
+    private static let clipboardUISortOptions: [SearchSortOrder] = [.relevance, .timeDesc, .timeAsc]
+
+    private var clipboardSortPill: some View {
+        let activeSort = commands.clipboardEffectiveSort
+        let activeLocale: LumenLocale = chinese ? .zhHans : L10n.current
+        return Menu {
+            ForEach(Self.clipboardUISortOptions, id: \.self) { order in
+                Button {
+                    if let onSelectSort {
+                        onSelectSort(order)
+                    } else {
+                        commands.setClipboardSortOrder(order, items: clipboard.items)
+                    }
+                } label: {
+                    if activeSort == order {
+                        Label(clipboardSortLabel(for: order, locale: activeLocale), systemImage: "checkmark")
+                    } else {
+                        Text(clipboardSortLabel(for: order, locale: activeLocale))
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: "arrow.up.arrow.down")
+                    .font(.system(size: 9.5, weight: .semibold))
+                Text(clipboardSortLabel(for: activeSort, locale: activeLocale))
+                    .font(.system(size: density == .compact ? 10.5 : 11, weight: activeSort.isExplicit ? .semibold : .medium))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .foregroundStyle(activeSort.isExplicit ? LumenTheme.amber : LumenTheme.textSecondary)
+            .padding(.horizontal, density == .compact ? 6.5 : 8)
+            .padding(.vertical, 3)
+            .background(
+                activeSort.isExplicit ? LumenTheme.amber.opacity(0.16) : Color.primary.opacity(0.05),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(activeSort.isExplicit ? LumenTheme.amber.opacity(0.45) : Color.clear, lineWidth: 0.75)
+            )
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel(L10n.t("clipboard.sort.aria", locale: activeLocale))
+        .accessibilityIdentifier("clipboard-sort-menu")
+    }
+
+    private func clipboardSortLabel(for sort: SearchSortOrder, locale: LumenLocale) -> String {
+        switch sort {
+        case .relevance: return L10n.t("clipboard.sort.default", locale: locale)
+        case .timeDesc: return L10n.t("clipboard.sort.newest", locale: locale)
+        case .timeAsc: return L10n.t("clipboard.sort.oldest", locale: locale)
+        case .sizeDesc: return L10n.t("sort.pill.size_desc", locale: locale)
+        case .sizeAsc: return L10n.t("sort.pill.size_asc", locale: locale)
+        }
     }
 
     private func filterLabel(for kind: ClipboardFilterKind) -> String {

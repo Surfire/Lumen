@@ -1363,5 +1363,21 @@
   "clipboard.ocr.copy_text": "テキストをコピー",
   "clipboard.backfill.indexing": "インデックス中 {indexed}/{total}…",
   "filter.hint_time": "時間",
-  "filter.hint_app": "アプリ"
+  "filter.hint_app": "アプリ",
+  "filter.hint_sort": "並び替え",
+  "sort.label": "並び替え",
+  "sort.relevance": "関連度",
+  "sort.time_desc": "更新日時：新しい順",
+  "sort.time_asc": "更新日時：古い順",
+  "sort.size_desc": "サイズ：大きい順",
+  "sort.size_asc": "サイズ：小さい順",
+  "sort.pill.time_desc": "日時 ↓",
+  "sort.pill.time_asc": "日時 ↑",
+  "sort.pill.size_desc": "サイズ ↓",
+  "sort.pill.size_asc": "サイズ ↑",
+  "clipboard.sort.aria": "クリップボードの並び替え",
+  "clipboard.sort.default": "デフォルト",
+  "clipboard.sort.newest": "新しい順",
+  "clipboard.sort.oldest": "古い順",
+  "sort.menu_ellipsis": "並び替え…"
 }

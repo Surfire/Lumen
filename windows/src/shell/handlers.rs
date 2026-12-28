@@ -827,7 +827,12 @@ impl HostCore {
             let mut rows = if let Some(cache) = self.fayt_unindexed_cache.as_ref()
                 && crate::explorer_fayt::paths_equal_dir(&cache.root, Path::new(unindexed_folder))
             {
-                crate::explorer_fayt::score_fayt_entries(&cache.entries, &self.query, 40)
+                crate::explorer_fayt::score_fayt_entries_with_sort(
+                    &cache.entries,
+                    &self.query,
+                    self.file_sort,
+                    40,
+                )
             } else {
                 Vec::new()
             };
@@ -907,6 +912,7 @@ impl HostCore {
                 browser_tabs: Some(&self.browser_tabs),
                 now_ms: current_unix_ms(),
                 image_limit: self.image_search_limit,
+                file_sort: self.file_sort,
             },
         );
         self.search_diagnostic = diagnostic;
@@ -928,6 +934,7 @@ impl HostCore {
             && self.active_dialog.is_none()
             && self.query.trim().is_empty()
             && self.scope_stack.is_empty()
+            && !self.file_sort.is_explicit()
         {
             let recent_hits = if let Some(hits) = preloaded_recent {
                 hits.to_vec()
@@ -980,6 +987,8 @@ impl HostCore {
                     pdf_page: None,
                     has_preview: true,
                     highlight_ranges: Vec::new(),
+                    mtime: hit.mtime,
+                    size_bytes: hit.size_bytes,
                 });
             }
             disambiguate_file_subtitles(&mut rows);
@@ -1035,6 +1044,8 @@ impl HostCore {
                         pdf_page: None,
                         has_preview: false,
                         highlight_ranges: Vec::new(),
+                        mtime: None,
+                        size_bytes: None,
                     });
                 }
             }
@@ -1928,6 +1939,8 @@ impl HostCore {
         self.query.clear();
         self.scope_stack.clear();
         self.mode = None;
+        self.file_sort = lumen_domain::SearchSort::Relevance;
+        self.file_sort_menu_open = false;
         self.reset_clipboard_search_state();
         self.selected_index = 0;
         self.reset_image_search_pagination();
@@ -3629,9 +3642,10 @@ impl HostCore {
         let tail = self.clipboard_query_tail()?;
         let now_ms = current_unix_ms();
         let tz_offset_secs = crate::clipboard::local_tz_offset_secs();
-        let effective = lumen_domain::clipboard_search::parse_clipboard_query_at(
+        let effective = lumen_domain::clipboard_search::parse_clipboard_query_at_with_sort(
             tail,
             self.clipboard_filter,
+            self.clipboard_sort,
             Some(now_ms),
             tz_offset_secs,
         );

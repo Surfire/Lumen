@@ -476,6 +476,8 @@ fn bug_307442b_verify_cached_access_and_bounded_loopback_timeout() {
                 document_stamp: None,
                 pdf_page: None,
                 score: None,
+                mtime: None,
+                size_bytes: None,
             })
             .collect();
         if rng.gen_bool() {
@@ -489,6 +491,8 @@ fn bug_307442b_verify_cached_access_and_bounded_loopback_timeout() {
                 document_stamp: None,
                 pdf_page: None,
                 score: None,
+                mtime: None,
+                size_bytes: None,
             });
         }
         verify_cached_access(&mut batch);

@@ -743,6 +743,198 @@ pub fn build_open_in_ai_submenu_for_locale(
     items
 }
 
+fn sort_label_colon(locale: &str) -> &'static str {
+    match locale {
+        "zh-Hans" | "zh-Hant" | "ja" => "：",
+        "fr" => " : ",
+        _ => ": ",
+    }
+}
+
+/// Builds the top-level `Ctrl+K` context menu entry for file search sorting (`sort_menu`).
+pub fn build_file_sort_menu_entry_for_locale(
+    active_sort: lumen_domain::SearchSort,
+    locale: &str,
+) -> ContextActionItem {
+    let label = match active_sort {
+        lumen_domain::SearchSort::Relevance => {
+            crate::i18n::t(locale, "sort.menu_ellipsis").to_string()
+        }
+        lumen_domain::SearchSort::TimeDesc => format!(
+            "{}{}{}…",
+            crate::i18n::t(locale, "sort.label"),
+            sort_label_colon(locale),
+            crate::i18n::t(locale, "sort.pill.time_desc")
+        ),
+        lumen_domain::SearchSort::TimeAsc => format!(
+            "{}{}{}…",
+            crate::i18n::t(locale, "sort.label"),
+            sort_label_colon(locale),
+            crate::i18n::t(locale, "sort.pill.time_asc")
+        ),
+        lumen_domain::SearchSort::SizeDesc => format!(
+            "{}{}{}…",
+            crate::i18n::t(locale, "sort.label"),
+            sort_label_colon(locale),
+            crate::i18n::t(locale, "sort.pill.size_desc")
+        ),
+        lumen_domain::SearchSort::SizeAsc => format!(
+            "{}{}{}…",
+            crate::i18n::t(locale, "sort.label"),
+            sort_label_colon(locale),
+            crate::i18n::t(locale, "sort.pill.size_asc")
+        ),
+    };
+    ContextActionItem {
+        id: "sort_menu".to_string(),
+        label,
+        shortcut: None,
+        destructive: false,
+    }
+}
+
+/// Builds the secondary `Ctrl+K` sort submenu for file search localized across all 8 locales.
+pub fn build_file_sort_submenu_for_locale(
+    active_sort: lumen_domain::SearchSort,
+    locale: &str,
+) -> Vec<ContextActionItem> {
+    let mut items = vec![ContextActionItem {
+        id: "sort_back".to_string(),
+        label: crate::i18n::t(locale, "tray.back_c32ae9").to_string(),
+        shortcut: None,
+        destructive: false,
+    }];
+    let options = [
+        (
+            lumen_domain::SearchSort::Relevance,
+            "sort_set:relevance",
+            "sort.relevance",
+        ),
+        (
+            lumen_domain::SearchSort::TimeDesc,
+            "sort_set:time_desc",
+            "sort.time_desc",
+        ),
+        (
+            lumen_domain::SearchSort::TimeAsc,
+            "sort_set:time_asc",
+            "sort.time_asc",
+        ),
+        (
+            lumen_domain::SearchSort::SizeDesc,
+            "sort_set:size_desc",
+            "sort.size_desc",
+        ),
+        (
+            lumen_domain::SearchSort::SizeAsc,
+            "sort_set:size_asc",
+            "sort.size_asc",
+        ),
+    ];
+    for (sort, id, key) in options {
+        let base = crate::i18n::t(locale, key);
+        let label = if active_sort == sort {
+            format!("✓ {base}")
+        } else {
+            base.to_string()
+        };
+        items.push(ContextActionItem {
+            id: id.to_string(),
+            label,
+            shortcut: None,
+            destructive: false,
+        });
+    }
+    items
+}
+
+/// Builds the top-level `Ctrl+K` context menu entry for clipboard sorting (`clipboard_sort_menu`).
+pub fn build_clipboard_sort_menu_entry_for_locale(
+    active_sort: lumen_domain::SearchSort,
+    locale: &str,
+) -> ContextActionItem {
+    let label = match active_sort {
+        lumen_domain::SearchSort::Relevance => {
+            crate::i18n::t(locale, "sort.menu_ellipsis").to_string()
+        }
+        lumen_domain::SearchSort::TimeDesc => format!(
+            "{}{}{}…",
+            crate::i18n::t(locale, "sort.label"),
+            sort_label_colon(locale),
+            crate::i18n::t(locale, "clipboard.sort.newest")
+        ),
+        lumen_domain::SearchSort::TimeAsc => format!(
+            "{}{}{}…",
+            crate::i18n::t(locale, "sort.label"),
+            sort_label_colon(locale),
+            crate::i18n::t(locale, "clipboard.sort.oldest")
+        ),
+        lumen_domain::SearchSort::SizeDesc => format!(
+            "{}{}{}…",
+            crate::i18n::t(locale, "sort.label"),
+            sort_label_colon(locale),
+            crate::i18n::t(locale, "sort.pill.size_desc")
+        ),
+        lumen_domain::SearchSort::SizeAsc => format!(
+            "{}{}{}…",
+            crate::i18n::t(locale, "sort.label"),
+            sort_label_colon(locale),
+            crate::i18n::t(locale, "sort.pill.size_asc")
+        ),
+    };
+    ContextActionItem {
+        id: "clipboard_sort_menu".to_string(),
+        label,
+        shortcut: None,
+        destructive: false,
+    }
+}
+
+/// Builds the secondary `Ctrl+K` sort submenu for clipboard history localized across all 8 locales.
+pub fn build_clipboard_sort_submenu_for_locale(
+    active_sort: lumen_domain::SearchSort,
+    locale: &str,
+) -> Vec<ContextActionItem> {
+    let mut items = vec![ContextActionItem {
+        id: "sort_back".to_string(),
+        label: crate::i18n::t(locale, "tray.back_c32ae9").to_string(),
+        shortcut: None,
+        destructive: false,
+    }];
+    let options = [
+        (
+            lumen_domain::SearchSort::Relevance,
+            "clipboard_sort_set:relevance",
+            "clipboard.sort.default",
+        ),
+        (
+            lumen_domain::SearchSort::TimeDesc,
+            "clipboard_sort_set:time_desc",
+            "clipboard.sort.newest",
+        ),
+        (
+            lumen_domain::SearchSort::TimeAsc,
+            "clipboard_sort_set:time_asc",
+            "clipboard.sort.oldest",
+        ),
+    ];
+    for (sort, id, key) in options {
+        let base = crate::i18n::t(locale, key);
+        let label = if active_sort == sort {
+            format!("✓ {base}")
+        } else {
+            base.to_string()
+        };
+        items.push(ContextActionItem {
+            id: id.to_string(),
+            label,
+            shortcut: None,
+            destructive: false,
+        });
+    }
+    items
+}
+
 /// Dispatches primary (`Enter`) or alternate (`Ctrl+Enter`) activation for a `ResultRow`.
 pub fn activate_result(
     row: &ResultRow,
@@ -1697,6 +1889,8 @@ mod tests {
             pdf_page: None,
             has_preview: false,
             highlight_ranges: Vec::new(),
+            mtime: None,
+            size_bytes: None,
         }
     }
 

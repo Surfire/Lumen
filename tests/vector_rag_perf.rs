@@ -478,6 +478,8 @@ fn rag_hybrid_rrf_surfaces_semantic_hits_without_keyword_overlap_and_preserves_e
         document_stamp: None,
         pdf_page: None,
         score: Some(0.5),
+        mtime: None,
+        size_bytes: None,
     };
     let fused = fuse_hybrid_rrf(
         vec![mk_hit("/a.md", "content"), mk_hit("/b.md", "content")],

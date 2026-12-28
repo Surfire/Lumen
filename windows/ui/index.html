@@ -159,6 +159,12 @@
       </div>
       <div class="clipboard-filter-right">
         <span id="clipboard-indexing-status" class="clipboard-indexing-status" role="status" aria-live="polite" hidden></span>
+        <button id="clipboard-sort-btn" class="clipboard-sort-btn" type="button" aria-label="剪贴板排序" data-i18n-aria="clipboard.sort.aria">
+          <svg class="clipboard-sort-icon" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M5.2 3.2v9.6m0 0L3 10.6m2.2 2.2l2.2-2.2M10.8 12.8V3.2m0 0L8.6 5.4m2.2-2.2L13 5.4" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span id="clipboard-sort-label" class="clipboard-sort-label">默认</span>
+        </button>
         <span id="clipboard-filter-hint" class="clipboard-filter-hint"><kbd>Tab</kbd><span id="clipboard-filter-hint-label" data-i18n="clipboard.filter.tab_hint">切类型</span></span>
       </div>
     </div>
@@ -543,6 +549,29 @@
           <span class="legend-item"><kbd>Ctrl+K</kbd><span>动作</span></span>
         </div>
         <button id="clipboard-footer-delete-btn" class="panel-btn panel-btn--danger" type="button" hidden>删除 Del</button>
+        <div id="file-sort-control" class="file-sort-control" hidden>
+          <button
+            id="file-sort-btn"
+            class="file-sort-btn"
+            type="button"
+            aria-haspopup="menu"
+            aria-expanded="false"
+            aria-controls="file-sort-menu"
+            aria-label="排序"
+          >
+            <svg class="file-sort-icon" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M5.2 3.2v9.6m0 0L3 10.6m2.2 2.2l2.2-2.2M10.8 12.8V3.2m0 0L8.6 5.4m2.2-2.2L13 5.4" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span id="file-sort-label" class="file-sort-label">排序</span>
+          </button>
+          <div id="file-sort-menu" class="file-sort-menu" role="menu" aria-label="排序" hidden>
+            <button class="file-sort-option is-active" type="button" role="menuitemradio" data-sort="relevance" aria-checked="true">相关度</button>
+            <button class="file-sort-option" type="button" role="menuitemradio" data-sort="time_desc" aria-checked="false">修改时间：最新</button>
+            <button class="file-sort-option" type="button" role="menuitemradio" data-sort="time_asc" aria-checked="false">修改时间：最早</button>
+            <button class="file-sort-option" type="button" role="menuitemradio" data-sort="size_desc" aria-checked="false">文件大小：从大到小</button>
+            <button class="file-sort-option" type="button" role="menuitemradio" data-sort="size_asc" aria-checked="false">文件大小：从小到大</button>
+          </div>
+        </div>
         <button id="open-settings-btn" class="footer-settings-btn" type="button" title="设置 (Ctrl+,)" aria-label="设置 (Ctrl+,)" data-aria-zh="设置 (Ctrl+,)" data-aria-en="Settings (Ctrl+,)">
           <svg viewBox="0 0 16 16" aria-hidden="true">
             <path d="M8 2.4l1.1 1.6 1.9-.3.5 1.8 1.7.9-.7 1.8.7 1.8-1.7.9-.5 1.8-1.9-.3L8 13.6l-1.1-1.6-1.9.3-.5-1.8-1.7-.9.7-1.8-.7-1.8 1.7-.9.5-1.8 1.9.3L8 2.4Z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/>

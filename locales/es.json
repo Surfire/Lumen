@@ -1363,5 +1363,21 @@
   "clipboard.ocr.copy_text": "Copiar texto",
   "clipboard.backfill.indexing": "Indexando {indexed}/{total}…",
   "filter.hint_time": "Fecha",
-  "filter.hint_app": "App"
+  "filter.hint_app": "App",
+  "filter.hint_sort": "Ordenar",
+  "sort.label": "Ordenar",
+  "sort.relevance": "Relevancia",
+  "sort.time_desc": "Modificado: más reciente",
+  "sort.time_asc": "Modificado: más antiguo",
+  "sort.size_desc": "Tamaño: mayor",
+  "sort.size_asc": "Tamaño: menor",
+  "sort.pill.time_desc": "Fecha ↓",
+  "sort.pill.time_asc": "Fecha ↑",
+  "sort.pill.size_desc": "Tamaño ↓",
+  "sort.pill.size_asc": "Tamaño ↑",
+  "clipboard.sort.aria": "Ordenar portapapeles",
+  "clipboard.sort.default": "Predeterminado",
+  "clipboard.sort.newest": "Más recientes",
+  "clipboard.sort.oldest": "Más antiguos",
+  "sort.menu_ellipsis": "Ordenar resultados…"
 }

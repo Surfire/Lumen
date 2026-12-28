@@ -247,6 +247,15 @@ pub enum UiToHost {
     SetClipboardFilter {
         filter: String,
     },
+    SetFileSort {
+        sort: lumen_domain::SearchSort,
+    },
+    SetFileSortMenuOpen {
+        open: bool,
+    },
+    SetClipboardSort {
+        sort: lumen_domain::SearchSort,
+    },
     SetSelectionEnabled {
         enabled: bool,
     },
@@ -599,6 +608,12 @@ pub enum HostToUi {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         clipboard_indexing_status: Option<String>,
         #[serde(default)]
+        file_sort: lumen_domain::SearchSort,
+        #[serde(default)]
+        clipboard_sort: lumen_domain::SearchSort,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clipboard_explicit_sort: Option<lumen_domain::SearchSort>,
+        #[serde(default)]
         clipboard_migration_pending: bool,
         #[serde(default)]
         skip_clip_delete_confirmation: bool,
@@ -647,6 +662,12 @@ pub enum HostToUi {
         clipboard_recent_apps: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         clipboard_indexing_status: Option<String>,
+        #[serde(default)]
+        file_sort: lumen_domain::SearchSort,
+        #[serde(default)]
+        clipboard_sort: lumen_domain::SearchSort,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clipboard_explicit_sort: Option<lumen_domain::SearchSort>,
         #[serde(default)]
         query_gen: u64,
         #[serde(default)]
@@ -868,6 +889,10 @@ pub struct ResultRow {
     pub has_preview: bool,
     #[serde(default)]
     pub highlight_ranges: Vec<(usize, usize)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
 }
 
 /// Active secondary overlay rendered over or alongside the results list.
@@ -1795,6 +1820,8 @@ mod tests {
             pdf_page: None,
             has_preview,
             highlight_ranges: vec![(0, 6)],
+            mtime: None,
+            size_bytes: None,
         }
     }
 
@@ -2183,6 +2210,9 @@ mod tests {
             clipboard_explicit_filter: None,
             clipboard_recent_apps: Vec::new(),
             clipboard_indexing_status: None,
+            file_sort: lumen_domain::SearchSort::Relevance,
+            clipboard_sort: lumen_domain::SearchSort::Relevance,
+            clipboard_explicit_sort: None,
             clipboard_migration_pending: false,
             skip_clip_delete_confirmation: false,
             backdrop_active: false,
@@ -2975,6 +3005,9 @@ mod tests {
                 UiToHost::ClipboardMerge { .. } => "clipboard_merge",
                 UiToHost::ClipboardDeleteMany { .. } => "clipboard_delete_many",
                 UiToHost::SetClipboardFilter { .. } => "set_clipboard_filter",
+                UiToHost::SetFileSort { .. } => "set_file_sort",
+                UiToHost::SetFileSortMenuOpen { .. } => "set_file_sort_menu_open",
+                UiToHost::SetClipboardSort { .. } => "set_clipboard_sort",
                 UiToHost::SetSelectionEnabled { .. } => "set_selection_enabled",
                 UiToHost::SetBookmarksEnabled { .. } => "set_bookmarks_enabled",
                 UiToHost::SetBrowserTabsBlendEnabled { .. } => "set_browser_tabs_blend_enabled",
@@ -3136,6 +3169,13 @@ mod tests {
             UiToHost::SetClipboardFilter {
                 filter: "image".to_string(),
             },
+            UiToHost::SetFileSort {
+                sort: lumen_domain::SearchSort::SizeDesc,
+            },
+            UiToHost::SetFileSortMenuOpen { open: true },
+            UiToHost::SetClipboardSort {
+                sort: lumen_domain::SearchSort::TimeAsc,
+            },
             UiToHost::TestLocalOpenAiEmbedding {
                 url: "http://127.0.0.1:11434".to_string(),
                 model: "nomic".to_string(),
@@ -3163,6 +3203,9 @@ mod tests {
                 clipboard_explicit_filter: None,
                 clipboard_recent_apps: vec![],
                 clipboard_indexing_status: None,
+                file_sort: lumen_domain::SearchSort::Relevance,
+                clipboard_sort: lumen_domain::SearchSort::Relevance,
+                clipboard_explicit_sort: None,
                 query_gen: 1,
                 results_gen: 2,
                 force_query_sync: false,
@@ -3256,6 +3299,8 @@ mod tests {
             "clipboard_edit_text",
             "clipboard_merge",
             "clipboard_delete_many",
+            "set_file_sort",
+            "set_clipboard_sort",
             "set_selection_enabled",
             "set_bookmarks_enabled",
             "set_browser_tabs_blend_enabled",
@@ -3474,6 +3519,9 @@ mod tests {
             clipboard_explicit_filter: None,
             clipboard_recent_apps: vec![],
             clipboard_indexing_status: None,
+            file_sort: lumen_domain::SearchSort::Relevance,
+            clipboard_sort: lumen_domain::SearchSort::Relevance,
+            clipboard_explicit_sort: None,
             query_gen: 1,
             results_gen: 1,
             force_query_sync: false,
@@ -3502,6 +3550,9 @@ mod tests {
             clipboard_explicit_filter: None,
             clipboard_recent_apps: vec![],
             clipboard_indexing_status: None,
+            file_sort: lumen_domain::SearchSort::Relevance,
+            clipboard_sort: lumen_domain::SearchSort::Relevance,
+            clipboard_explicit_sort: None,
             query_gen: 2,
             results_gen: 3,
             force_query_sync: false,

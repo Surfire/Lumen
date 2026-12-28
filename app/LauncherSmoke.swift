@@ -1160,8 +1160,40 @@ final class LauncherSmoke {
         }
         try type("cb ", into: app)
         try key(kVK_Return, "\r", in: app, throughPanel: true, flags: [.shift])
-        try check(app.contextActions.items.map(\.id) == ["copy-clip", "pin-clip", "delete-clip", "save-as-snippet"],
-                  "Shift–Return did not show clipboard actions with Save as Snippet: \(app.contextActions.items.map(\.id))")
+        try check(app.contextActions.items.map(\.id) == ["copy-clip", "pin-clip", "delete-clip", "save-as-snippet", "sort-clipboard"],
+                  "Shift–Return did not show clipboard actions with Save as Snippet & Sort: \(app.contextActions.items.map(\.id))")
+        // Verify Cmd+K / Shift+Return clipboard sort submenu navigation (Back / ArrowLeft / execute keeps launcher open).
+        app.contextActions.run(4)
+        try check(app.contextActions.isOpen &&
+                  app.contextActions.items.map(\.id) == [
+                    "sort-clipboard-back",
+                    "sort-clipboard:relevance",
+                    "sort-clipboard:time_desc",
+                    "sort-clipboard:time_asc",
+                  ] &&
+                  app.contextActions.items[1].symbol == "checkmark",
+                  "sort-clipboard submenu items or active checkmark mismatch: \(app.contextActions.items.map { ($0.id, $0.symbol) })")
+        try key(kVK_LeftArrow, "", in: app, throughPanel: true)
+        try check(app.contextActions.isOpen &&
+                  app.contextActions.items.last?.id == "sort-clipboard",
+                  "ArrowLeft in sort-clipboard submenu did not return to parent clipboard actions")
+        app.contextActions.run(app.contextActions.items.firstIndex(where: { $0.id == "sort-clipboard" })!)
+        app.contextActions.run(3) // sort-clipboard:time_asc
+        try check(!app.contextActions.isOpen &&
+                  app.searchPresented &&
+                  app.commands.isClipboardCommand &&
+                  app.commands.clipboardEffectiveSort == .timeAsc,
+                  "Executing sort-clipboard:time_asc did not apply sort while keeping clipboard launcher open")
+        try key(kVK_Return, "\r", in: app, throughPanel: true, flags: [.shift])
+        try check(app.contextActions.items.last?.id == "sort-clipboard" &&
+                  (app.contextActions.items.last?.title.contains("最早") == true ||
+                   app.contextActions.items.last?.title.contains("Oldest") == true),
+                  "sort-clipboard menu title did not reflect active time_asc sort: \(app.contextActions.items.last?.title ?? "")")
+        app.contextActions.run(app.contextActions.items.firstIndex(where: { $0.id == "sort-clipboard" })!)
+        app.contextActions.run(1) // reset back to sort-clipboard:relevance
+        try check(app.commands.clipboardEffectiveSort == .relevance && !app.contextActions.isOpen,
+                  "Resetting clipboard sort back to relevance via submenu failed")
+        try key(kVK_Return, "\r", in: app, throughPanel: true, flags: [.shift])
         try key(kVK_DownArrow, "\u{f701}", in: app)
         try key(kVK_Return, "\r", in: app)
         try check(history.items.first?.pinned == true && app.searchPresented && !app.contextActions.isOpen,
@@ -6221,7 +6253,7 @@ final class LauncherSmoke {
         try key(kVK_ANSI_K, "k", in: app, throughPanel: true, flags: [.command])
         try check(app.contextActions.items.map(\.id) == [
             "open", "reveal", "preview", "quick-look",
-            "copy-name", "copy-path", "copy-file", "search-in-folder", "open-in-terminal", "open-in-ai", "open-with",
+            "copy-name", "copy-path", "copy-file", "search-in-folder", "open-in-terminal", "open-in-ai", "open-with", "sort-results",
         ],
                   "resident cloud Cmd+K actions were incomplete: \(app.contextActions.items.map(\.id))")
         try key(kVK_Escape, "\u{1b}", in: app, throughPanel: true)
@@ -10615,6 +10647,54 @@ final class LauncherSmoke {
                   "Backspace while context menu was open mutated search query: \(model.query)")
         try key(kVK_Escape, "\u{1b}", in: app, throughPanel: true)
         try check(!app.contextActions.isOpen, "Escape did not close context menu after Backspace test")
+        // Verify Cmd+K file sort submenu navigation (Back / ArrowLeft / Escape / execute keeps launcher open).
+        try key(kVK_ANSI_K, "k", in: app, throughPanel: true, flags: [.command])
+        guard let sortResultsIdx = app.contextActions.items.firstIndex(where: { $0.id == "sort-results" }) else {
+            throw Failure("missing sort-results Cmd+K action: \(app.contextActions.items.map(\.id))")
+        }
+        app.contextActions.run(sortResultsIdx)
+        try check(app.contextActions.isOpen &&
+                  app.contextActions.items.map(\.id) == [
+                    "sort-results-back",
+                    "sort-results:relevance",
+                    "sort-results:time_desc",
+                    "sort-results:time_asc",
+                    "sort-results:size_desc",
+                    "sort-results:size_asc",
+                  ] &&
+                  app.contextActions.items[1].symbol == "checkmark",
+                  "sort-results submenu items or active checkmark mismatch: \(app.contextActions.items.map { ($0.id, $0.symbol) })")
+        try key(kVK_LeftArrow, "", in: app, throughPanel: true)
+        try check(app.contextActions.isOpen &&
+                  app.contextActions.items.contains { $0.id == "sort-results" } &&
+                  model.query == queryBeforeSubmenuNav,
+                  "ArrowLeft in sort-results submenu did not return to parent context menu")
+        app.contextActions.run(app.contextActions.items.firstIndex(where: { $0.id == "sort-results" })!)
+        app.contextActions.run(4) // sort-results:size_desc
+        try check(!app.contextActions.isOpen &&
+                  app.searchPresented &&
+                  model.effectiveFileSortOrder == .sizeDesc,
+                  "Executing sort-results:size_desc did not apply sort while keeping launcher open")
+        try await until("space-doc reloaded after sort-results:size_desc") {
+            model.hits.contains { $0.path == spaceDocPath }
+        }
+        model.selectedID = spaceDocPath
+        try key(kVK_ANSI_K, "k", in: app, throughPanel: true, flags: [.command])
+        guard let activeSortItem = app.contextActions.items.first(where: { $0.id == "sort-results" }) else {
+            throw Failure("missing sort-results after selecting size_desc")
+        }
+        try check(activeSortItem.title.contains("↓"),
+                  "sort-results title did not reflect active size_desc pill: \(activeSortItem.title)")
+        app.contextActions.run(app.contextActions.items.firstIndex(where: { $0.id == "sort-results" })!)
+        try check(app.contextActions.items[4].symbol == "checkmark",
+                  "sort-results:size_desc did not show active checkmark")
+        app.contextActions.run(1) // reset back to sort-results:relevance
+        try check(model.effectiveFileSortOrder == .relevance && app.searchPresented && !app.contextActions.isOpen,
+                  "Resetting file sort back to relevance via sort-results submenu failed")
+        try await until("space-doc reloaded after resetting sort to relevance") {
+            model.hits.contains { $0.path == spaceDocPath }
+        }
+        model.selectedID = spaceDocPath
         try key(kVK_ANSI_K, "k", in: app, throughPanel: true, flags: [.command])
         let nextOpenInAIIdx = app.contextActions.items.firstIndex(where: { $0.id == "open-in-ai" })!
         app.contextActions.run(nextOpenInAIIdx)

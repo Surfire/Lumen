@@ -69,9 +69,7 @@ if [ "$RUST_TARGET" = "$HOST_RUST_TARGET" ]; then
 else
     RUST_LIB="target/$RUST_TARGET/$CARGO_PROFILE_DIR/liblumen.a"
 fi
-if [ ! -f "$RUST_LIB" ]; then
-    build_rust_lib
-fi
+build_rust_lib
 
 mkdir -p target
 BIN="target/lumen-swift-properties-$ARCH"

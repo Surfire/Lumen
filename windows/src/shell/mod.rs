@@ -23,8 +23,10 @@ pub use state::HostCore;
 
 #[allow(unused_imports)]
 use crate::actions::{
-    ActionOutcome, activate_result_localized, build_context_actions_for_locale_with_context,
-    build_context_actions_for_locale_with_pin, build_open_in_ai_submenu_for_locale,
+    ActionOutcome, activate_result_localized, build_clipboard_sort_menu_entry_for_locale,
+    build_clipboard_sort_submenu_for_locale, build_context_actions_for_locale_with_context,
+    build_context_actions_for_locale_with_pin, build_file_sort_menu_entry_for_locale,
+    build_file_sort_submenu_for_locale, build_open_in_ai_submenu_for_locale,
     execute_action_localized, extract_copy_name, format_copied_toast,
 };
 use crate::apps::AppCatalog;
@@ -77,8 +79,7 @@ use crate::scripts::{ScriptCatalog, ScriptEntry, ScriptMode};
 use crate::search::diagnose_search_state;
 use crate::search::{
     QueryState, SearchEvalOptions, SearchServices, disambiguate_file_subtitles, evaluate_search,
-    evaluate_search_with_diagnostics, frecency_key_for_row, plan_lane2_query,
-    resolve_translation_target_lang,
+    evaluate_search_with_diagnostics, frecency_key_for_row, resolve_translation_target_lang,
 };
 use crate::security::SecretStore;
 use crate::selection::{
@@ -299,6 +300,7 @@ pub enum HostEffect {
     ScheduleAsyncSearch {
         generation: u64,
         state: QueryState,
+        file_sort: lumen_domain::SearchSort,
         lane1_rows: Vec<ResultRow>,
         settings: Arc<WinSettings>,
         captured_context: Option<Arc<CapturedContext>>,
@@ -606,6 +608,34 @@ pub(super) fn clipboard_command_tail(raw: &str) -> Option<&str> {
         }
     }
     None
+}
+
+pub(super) fn strip_clipboard_query_sort_tokens(
+    query: &str,
+    direct_clipboard_mode: bool,
+) -> (String, bool) {
+    if direct_clipboard_mode {
+        return crate::search::strip_inline_sort_tokens(query);
+    }
+    let trimmed = query.trim();
+    let lower = trimmed.to_lowercase();
+    for prefix in ["cb", "clip", "剪贴板"] {
+        if lower.starts_with(prefix) {
+            let after = &trimmed[prefix.len()..];
+            if after.chars().next().is_some_and(char::is_whitespace) {
+                let raw_prefix = &trimmed[..prefix.len()];
+                let (cleaned_tail, changed) = crate::search::strip_inline_sort_tokens(after.trim());
+                if !changed {
+                    return (query.to_string(), false);
+                }
+                if cleaned_tail.is_empty() {
+                    return (format!("{raw_prefix} "), true);
+                }
+                return (format!("{raw_prefix} {cleaned_tail}"), true);
+            }
+        }
+    }
+    (query.to_string(), false)
 }
 
 pub(super) fn extract_script_argument(query: &str, entry: &ScriptEntry) -> Option<String> {

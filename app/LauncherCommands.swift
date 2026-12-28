@@ -443,6 +443,8 @@ final class LauncherCommands: ObservableObject {
     @Published private(set) var clipboardSelection: Int64?
     @Published var clipboardFilterKind: ClipboardFilterKind = .all
     @Published private(set) var clipboardEffectiveFilter: ClipboardFilterKind = .all
+    @Published var clipboardSortOrder: SearchSortOrder = .relevance
+    @Published private(set) var clipboardEffectiveSort: SearchSortOrder = .relevance
     @Published private(set) var clipboardEffectiveQueryText = ""
     @Published private(set) var clipboardEligibleForEnriched = false
     @Published private(set) var clipboardMatches: [Int64: ClipboardSearchMatch] = [:]
@@ -658,12 +660,16 @@ final class LauncherCommands: ObservableObject {
                 items,
                 query: query,
                 uiFilter: clipboardFilterKind,
+                uiSort: clipboardSortOrder,
                 limit: max(items.count, 1)
             )
             rows = outcome.items
             clipboardLexicalHits = outcome.hits
             if clipboardEffectiveFilter != outcome.effectiveQuery.filter {
                 clipboardEffectiveFilter = outcome.effectiveQuery.filter
+            }
+            if clipboardEffectiveSort != outcome.effectiveQuery.sort {
+                clipboardEffectiveSort = outcome.effectiveQuery.sort
             }
             if clipboardEffectiveQueryText != outcome.effectiveQuery.text {
                 clipboardEffectiveQueryText = outcome.effectiveQuery.text
@@ -679,6 +685,8 @@ final class LauncherCommands: ObservableObject {
             clipboardLexicalHits = []
             if clipboardFilterKind != .all { clipboardFilterKind = .all }
             if clipboardEffectiveFilter != .all { clipboardEffectiveFilter = .all }
+            if clipboardSortOrder != .relevance { clipboardSortOrder = .relevance }
+            if clipboardEffectiveSort != .relevance { clipboardEffectiveSort = .relevance }
             if !clipboardEffectiveQueryText.isEmpty { clipboardEffectiveQueryText = "" }
             if clipboardEligibleForEnriched { clipboardEligibleForEnriched = false }
             if !clipboardMatches.isEmpty { clipboardMatches = [:] }
@@ -688,6 +696,11 @@ final class LauncherCommands: ObservableObject {
 
     func setClipboardFilterKind(_ kind: ClipboardFilterKind, items: [ClipboardItem]) {
         if clipboardFilterKind != kind { clipboardFilterKind = kind }
+        updateClipboard(items, resetSelection: true)
+    }
+
+    func setClipboardSortOrder(_ sort: SearchSortOrder, items: [ClipboardItem]) {
+        if clipboardSortOrder != sort { clipboardSortOrder = sort }
         updateClipboard(items, resetSelection: true)
     }
 
@@ -704,9 +717,16 @@ final class LauncherCommands: ObservableObject {
         let wasAtTop = !clipboardMultiSelect
             && clipboardSelectedIDs.isEmpty
             && (clipboardSelection == nil || clipboardSelection == clipboardRows.first?.id)
+        let meta: [String: ClipboardFuseMetaDTO]? = clipboardEffectiveSort.isExplicit
+            ? Dictionary(uniqueKeysWithValues: items.map { item in
+                (String(item.id), ClipboardFuseMetaDTO(captured_at_ms: item.capturedAtMs, byte_size: item.byteSize))
+            })
+            : nil
         let fusedHits = ClipboardItem.fuseHits(
             lexical: clipboardLexicalHits,
             enriched: enrichedHits,
+            sort: clipboardEffectiveSort,
+            meta: meta,
             limit: max(items.count, 1)
         )
         let byID = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
@@ -901,6 +921,8 @@ final class LauncherCommands: ObservableObject {
         resetClipboardEditingAndMultiSelect()
         if clipboardFilterKind != .all { clipboardFilterKind = .all }
         if clipboardEffectiveFilter != .all { clipboardEffectiveFilter = .all }
+        if clipboardSortOrder != .relevance { clipboardSortOrder = .relevance }
+        if clipboardEffectiveSort != .relevance { clipboardEffectiveSort = .relevance }
         if !clipboardEffectiveQueryText.isEmpty { clipboardEffectiveQueryText = "" }
         if clipboardEligibleForEnriched { clipboardEligibleForEnriched = false }
         if !clipboardMatches.isEmpty { clipboardMatches = [:] }

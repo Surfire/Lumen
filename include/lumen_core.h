@@ -39,11 +39,11 @@ char *lumen_session_recent_json(LumenSessionHandle *handle, const char *request_
 /* Zero-copy binary search hot path (no JSON serialization, no per-keystroke CString).
  * Packed native-endian wire format written directly into caller-owned out_buf:
  *   [LumenBinHitsHeader (16 bytes)]
- *   [LumenBinHitRecord  (72 bytes) * hit_count]
+ *   [LumenBinHitRecord  (88 bytes) * hit_count]
  *   [UTF-8 string arena referenced by (offset, len) pairs relative to out_buf]
  */
 #define LUMEN_BIN_MAGIC 0x4E4D554Cu
-#define LUMEN_BIN_VERSION 1u
+#define LUMEN_BIN_VERSION 2u
 
 #define LUMEN_BIN_OK 0
 #define LUMEN_BIN_ERR_BUFFER_SMALL 1
@@ -58,6 +58,8 @@ char *lumen_session_recent_json(LumenSessionHandle *handle, const char *request_
 #define LUMEN_HIT_FLAG_HAS_DOCUMENT_STAMP (1u << 1)
 #define LUMEN_HIT_FLAG_HAS_PDF_PAGE (1u << 2)
 #define LUMEN_HIT_FLAG_HAS_SCORE (1u << 3)
+#define LUMEN_HIT_FLAG_HAS_MTIME (1u << 4)
+#define LUMEN_HIT_FLAG_HAS_SIZE_BYTES (1u << 5)
 
 typedef struct LumenBinHitsHeader {
     uint32_t magic;
@@ -85,6 +87,8 @@ typedef struct LumenBinHitRecord {
     uint32_t pdf_page;
     uint32_t flags;
     double score;
+    int64_t mtime;
+    uint64_t size_bytes;
 } LumenBinHitRecord;
 
 /* Execute an in-process name or text search and pack hits directly into caller's out_buf.
@@ -140,19 +144,22 @@ char *lumen_domain_window_layout_json(const char *request_json);
  * lumen-domain::clipboard_policy. NULL or invalid UTF-8 safely returns false. */
 bool lumen_is_sensitive_clipboard_text(const char *text);
 
-/* Pure-Rust clipboard query parsing (kind/size/time/app filters + leading `img <query>`),
+/* Pure-Rust clipboard query parsing (kind/size/time/app/sort filters + leading `img <query>`),
  * Tab filter hint suggestions, multi-field lexical search, and lexical+enriched fusion
  * via lumen-domain::clipboard_search (zero I/O, zero UI deps).
  * request_json:
  *   - {"op":"parse","query":str,"ui_filter"?:"all"|"text"|"image"|"file"|"pinned",
+ *      "ui_sort"?:"relevance"|"time_desc"|"time_asc"|"size_desc"|"size_asc",
  *      "now_ms"?:u64,"tz_offset_secs"?:i32}
  *     -> {"result":{...EffectiveClipboardQuery,"eligible_for_enriched":bool}}
- *   - {"op":"lexical","query":str,"ui_filter"?:str,"now_ms"?:u64,"tz_offset_secs"?:i32,
- *      "items":[ClipboardLexicalCandidate],"limit"?:usize}
+ *   - {"op":"lexical"|"search","query":str,"ui_filter"?:str,"ui_sort"?:str,
+ *      "now_ms"?:u64,"tz_offset_secs"?:i32,"items":[ClipboardLexicalCandidate],"limit"?:usize}
  *     (ClipboardLexicalCandidate accepts optional captured_at_ms, byte_size, source_bundle_id)
  *   - {"op":"hints","query":str,"recent_apps"?:[str],"is_zh"?:bool}
  *     -> {"result":{"hints":[{"code":str,"desc":str,"replacement":str,"primary":bool}]}}
- *   - {"op":"fuse","lexical":[ClipboardSearchHit],"enriched":[ClipboardSearchHit],"limit"?:usize}
+ *   - {"op":"fuse","lexical":[ClipboardSearchHit],"enriched":[ClipboardSearchHit],
+ *      "sort"?:"relevance"|"time_desc"|"time_asc"|"size_desc"|"size_asc",
+ *      "meta"?:{id:{"captured_at_ms":u64,"byte_size"?:u64}},"limit"?:usize}
  * Replies carry {"result":...} or {"error":str}. Free every reply with lumen_string_free. */
 char *lumen_domain_clipboard_search_json(const char *request_json);
 
@@ -240,10 +247,11 @@ char *lumen_domain_update_verify_json(
 );
 
 /* Fuse lexical name and body-text lanes via lumen-domain::search_fusion
- * (strong names -> body text -> optional weak path filler, with dedup & evidence merge).
- * request_json: {"name_hits":[{"key":str,"is_weak_path"?:bool}],
- *                "text_hits":[{"key":str,"is_weak_path"?:bool}],
- *                "include_weak_paths"?:bool,"limit":usize}.
+ * (strong names -> body text -> optional weak path filler, or monotonic explicit sort).
+ * request_json: {"name_hits":[{"key":str,"is_weak_path"?:bool,"mtime"?:i64,"size_bytes"?:u64,"is_dir"?:bool}],
+ *                "text_hits":[{"key":str,"is_weak_path"?:bool,"mtime"?:i64,"size_bytes"?:u64,"is_dir"?:bool}],
+ *                "include_weak_paths"?:bool,"limit":usize,
+ *                "sort"?:"relevance"|"time_desc"|"time_asc"|"size_desc"|"size_asc"}.
  * Reply carries {"result":{"items":[{"source":"name"|"text","index":usize,"merged_text_index"?:usize}],"strong_count":usize}}
  * or {"error":str}. Free every reply with lumen_string_free. */
 char *lumen_fuse_lexical_lanes_json(const char *request_json);

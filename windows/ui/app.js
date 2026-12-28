@@ -65,6 +65,8 @@
     clipboardFilterPills: document.getElementById("clipboard-filter-pills"),
     clipboardFilterHintLabel: document.getElementById("clipboard-filter-hint-label"),
     clipboardIndexingStatus: document.getElementById("clipboard-indexing-status"),
+    clipboardSortBtn: document.getElementById("clipboard-sort-btn"),
+    clipboardSortLabel: document.getElementById("clipboard-sort-label"),
     clipboardMultiBar: document.getElementById("clipboard-multi-bar"),
     clipboardMultiCount: document.getElementById("clipboard-multi-count"),
     clipboardMergeSep: document.getElementById("clipboard-merge-sep"),
@@ -224,6 +226,10 @@
     statusDot: document.getElementById("status-dot"),
     statusText: document.getElementById("status-text"),
     footerLegend: document.getElementById("footer-legend"),
+    fileSortControl: document.getElementById("file-sort-control"),
+    fileSortBtn: document.getElementById("file-sort-btn"),
+    fileSortLabel: document.getElementById("file-sort-label"),
+    fileSortMenu: document.getElementById("file-sort-menu"),
     openSettingsBtn: document.getElementById("open-settings-btn"),
   };
 
@@ -259,8 +265,12 @@
     capturedContext: null,
     pinnedSnippets: [],
     clipboardItems: [],
+    fileSort: "relevance",
+    fileSortMenuOpen: false,
     clipboardFilter: "all",
     clipboardExplicitFilter: null,
+    clipboardSort: "relevance",
+    clipboardExplicitSort: null,
     clipboardRecentApps: [],
     clipboardIndexingStatus: null,
     clipboardMigrationPending: false,
@@ -994,6 +1004,148 @@
   }
 
   const CLIPBOARD_FILTER_ORDER = ["all", "text", "image", "file", "pinned"];
+  const FILE_SORT_ORDER = ["relevance", "time_desc", "time_asc", "size_desc", "size_asc"];
+  const CLIPBOARD_UI_SORT_ORDER = ["relevance", "time_desc", "time_asc"];
+
+  function normalizeSearchSort(raw) {
+    const val = String(raw || "").trim().toLowerCase();
+    return FILE_SORT_ORDER.includes(val) ? val : "relevance";
+  }
+
+  function normalizeClipboardUiSort(raw) {
+    const val = normalizeSearchSort(raw);
+    return CLIPBOARD_UI_SORT_ORDER.includes(val) ? val : "relevance";
+  }
+
+  function formatFileSortSize(bytes) {
+    if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return "";
+    if (bytes < 1024) return `${Math.round(bytes)} B`;
+    const kb = bytes / 1024;
+    if (kb < 1024) return `${kb >= 100 ? Math.round(kb) : kb.toFixed(1).replace(/\.0$/, "")} KB`;
+    const mb = kb / 1024;
+    if (mb < 1024) return `${mb >= 100 ? Math.round(mb) : mb.toFixed(1).replace(/\.0$/, "")} MB`;
+    const gb = mb / 1024;
+    return `${gb >= 100 ? Math.round(gb) : gb.toFixed(1).replace(/\.0$/, "")} GB`;
+  }
+
+  function formatFileSortTime(mtimeSecs, nowMs) {
+    if (typeof mtimeSecs !== "number" || !Number.isFinite(mtimeSecs) || mtimeSecs <= 0) return "";
+    const d = new Date(mtimeSecs * 1000);
+    if (Number.isNaN(d.getTime())) return "";
+    const now = new Date(typeof nowMs === "number" ? nowMs : Date.now());
+    const pad2 = (n) => String(n).padStart(2, "0");
+    if (
+      d.getFullYear() === now.getFullYear() &&
+      d.getMonth() === now.getMonth() &&
+      d.getDate() === now.getDate()
+    ) {
+      return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+    }
+    if (d.getFullYear() === now.getFullYear()) {
+      return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+    }
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  }
+
+  function formatFileSortTimeFull(mtimeSecs) {
+    if (typeof mtimeSecs !== "number" || !Number.isFinite(mtimeSecs) || mtimeSecs <= 0) return "";
+    const d = new Date(mtimeSecs * 1000);
+    if (Number.isNaN(d.getTime())) return "";
+    const pad2 = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  }
+
+  function isDedicatedNonFileQuery(raw) {
+    const trimmed = String(raw || "").trim();
+    if (!trimmed || trimmed.startsWith("@")) return false;
+    if (trimmed === "?" || trimmed === "？") return true;
+    const lower = trimmed.toLowerCase();
+    const first = lower.split(/\s+/)[0] || "";
+    const hasSpace = /\s/.test(trimmed);
+    const hasColon = /^[a-z\u4e00-\u9fff]+[:：]/i.test(trimmed);
+    if (
+      [
+        "cb", "clip", "剪贴板",
+        "img", "图",
+        "tab", "tabs", "标签页",
+        "tr", "译", "翻译",
+        "qa", "问",
+        "win", "分屏", "窗口",
+        "sn", "短语",
+        "bm", "书签",
+        "dict", "define", "词典", "查词", "定义", "dingyi", "chaci",
+      ].includes(first)
+    ) {
+      return true;
+    }
+    if (hasColon && /^(?:img|图|tr|译|翻译|qa|问|cb|clip|剪贴板|tab|tabs|标签页|win|分屏|窗口)[:：]/i.test(trimmed)) {
+      return true;
+    }
+    if (hasSpace && ["g", "bd", "zh", "gh", "wiki", "map"].includes(first)) {
+      return true;
+    }
+    return false;
+  }
+
+  function isFileSortControlVisible() {
+    if (state.panelMode !== "search") return false;
+    if (
+      isContextMenuOpen() ||
+      isOnboardingVisible() ||
+      isAiStreamOpen() ||
+      isScriptOutputOpen() ||
+      isScriptArgPromptOpen()
+    ) {
+      return false;
+    }
+    const rawQuery = dom.searchInput ? dom.searchInput.value : state.query;
+    const trimmed = String(rawQuery || "").trim();
+    const effectiveSort = normalizeSearchSort(state.fileSort);
+    if (state.scopeStack.length === 0 && isDedicatedNonFileQuery(trimmed)) {
+      return false;
+    }
+    if (!trimmed && state.scopeStack.length === 0 && effectiveSort === "relevance") {
+      return false;
+    }
+    return true;
+  }
+
+  function setFileSortMenuOpen(open) {
+    const next = Boolean(open) && isFileSortControlVisible();
+    if (state.fileSortMenuOpen === next) return;
+    state.fileSortMenuOpen = next;
+    renderFooter();
+    postToHost({ type: "set_file_sort_menu_open", open: next });
+  }
+
+  function setFileSort(nextSort) {
+    const normalized = normalizeSearchSort(nextSort);
+    state.fileSort = normalized;
+    state.fileSortMenuOpen = false;
+    renderFooter();
+    renderResults();
+    postToHost({ type: "set_file_sort", sort: normalized });
+  }
+
+  function setClipboardSort(nextSort) {
+    const normalized = normalizeClipboardUiSort(nextSort);
+    state.clipboardSort = normalized;
+    state.clipboardExplicitSort = null;
+    renderClipboardFilterBar();
+    postToHost({ type: "set_clipboard_sort", sort: normalized });
+  }
+
+  function cycleClipboardSort() {
+    const current = normalizeSearchSort(
+      state.clipboardExplicitSort || state.clipboardSort
+    );
+    const idx = CLIPBOARD_UI_SORT_ORDER.indexOf(current);
+    const next =
+      idx < 0
+        ? "relevance"
+        : CLIPBOARD_UI_SORT_ORDER[(idx + 1) % CLIPBOARD_UI_SORT_ORDER.length];
+    setClipboardSort(next);
+  }
 
   function normalizeClipboardFilter(raw) {
     const val = String(raw || "").trim().toLowerCase();
@@ -1036,7 +1188,7 @@
     if (!dom.clipboardFilterBar) return "none";
     const visible = isClipboardFilterBarVisible();
     if (!visible) return "hidden";
-    return `${activeLocaleSig()}|${state.clipboardFilter || "all"}|${state.clipboardExplicitFilter || ""}|${state.clipboardIndexingStatus || ""}`;
+    return `${activeLocaleSig()}|${state.clipboardFilter || "all"}|${state.clipboardExplicitFilter || ""}|${state.clipboardSort || "relevance"}|${state.clipboardExplicitSort || ""}|${state.clipboardIndexingStatus || ""}`;
   }
 
   function renderClipboardFilterBar() {
@@ -1079,6 +1231,29 @@
         const statusText = state.clipboardIndexingStatus || "";
         dom.clipboardIndexingStatus.hidden = !statusText;
         dom.clipboardIndexingStatus.textContent = statusText;
+      }
+      if (dom.clipboardSortBtn) {
+        const effectiveSort = normalizeSearchSort(
+          state.clipboardExplicitSort || state.clipboardSort
+        );
+        const isExplicitSort = Boolean(state.clipboardExplicitSort);
+        const sortLabelMap = {
+          relevance: tKeyWithFallback("clipboard.sort.default", "默认", "Default"),
+          time_desc: tKeyWithFallback("clipboard.sort.newest", "最新优先", "Newest"),
+          time_asc: tKeyWithFallback("clipboard.sort.oldest", "最早优先", "Oldest"),
+          size_desc: tKeyWithFallback("sort.pill.size_desc", "大小 ↓", "Size ↓"),
+          size_asc: tKeyWithFallback("sort.pill.size_asc", "大小 ↑", "Size ↑"),
+        };
+        const ariaLabel = tKeyWithFallback("clipboard.sort.aria", "剪贴板排序", "Sort clipboard items");
+        const label = sortLabelMap[effectiveSort] || sortLabelMap.relevance;
+        dom.clipboardSortBtn.setAttribute("aria-label", `${ariaLabel}: ${label}`);
+        dom.clipboardSortBtn.title = `${ariaLabel}: ${label}`;
+        dom.clipboardSortBtn.dataset.sort = effectiveSort;
+        dom.clipboardSortBtn.classList.toggle("is-active", effectiveSort !== "relevance");
+        dom.clipboardSortBtn.classList.toggle("is-explicit", isExplicitSort);
+        if (dom.clipboardSortLabel) {
+          dom.clipboardSortLabel.textContent = label;
+        }
       }
 
       const container = dom.clipboardFilterPills || dom.clipboardFilterBar;
@@ -3693,6 +3868,37 @@
       }
     }
 
+    if (row.kind === "file") {
+      const activeSort = normalizeSearchSort(state.fileSort);
+      if (
+        (activeSort === "time_desc" || activeSort === "time_asc") &&
+        typeof row.mtime === "number" &&
+        row.mtime > 0
+      ) {
+        const timeText = formatFileSortTime(row.mtime);
+        if (timeText) {
+          const metaBadge = document.createElement("span");
+          metaBadge.className = "row-badge row-badge--sort-meta";
+          metaBadge.textContent = timeText;
+          metaBadge.title = formatFileSortTimeFull(row.mtime);
+          badges.appendChild(metaBadge);
+        }
+      } else if (
+        (activeSort === "size_desc" || activeSort === "size_asc") &&
+        typeof row.size_bytes === "number" &&
+        Number.isFinite(row.size_bytes) &&
+        row.size_bytes >= 0
+      ) {
+        const sizeText = formatFileSortSize(row.size_bytes);
+        if (sizeText) {
+          const metaBadge = document.createElement("span");
+          metaBadge.className = "row-badge row-badge--sort-meta";
+          metaBadge.textContent = sizeText;
+          badges.appendChild(metaBadge);
+        }
+      }
+    }
+
     if (row.availability === "placeholder") {
       const cloudBadge = document.createElement("span");
       cloudBadge.className = "row-badge row-badge--cloud";
@@ -4122,14 +4328,14 @@
             .join("\0")
         : "";
     const parts = new Array(count + 1);
-    parts[0] = `${activeLocaleSig()}|${activeKbSig()}|${state.panelMode}|${state.clipboardMultiSelect ? 1 : 0}|${clipMultiSig}|${clipExpiringSig}|${fileMultiSig}`;
+    parts[0] = `${activeLocaleSig()}|${activeKbSig()}|${state.panelMode}|${normalizeSearchSort(state.fileSort)}|${state.clipboardMultiSelect ? 1 : 0}|${clipMultiSig}|${clipExpiringSig}|${fileMultiSig}`;
     for (let i = 0; i < count; i++) {
       const r = rows[i];
       if (!r) {
         parts[i + 1] = "";
         continue;
       }
-      parts[i + 1] = `${r.id ?? ""}\x1f${r.kind ?? ""}\x1f${r.title ?? ""}\x1f${r.subtitle ?? ""}\x1f${r.path ?? ""}\x1f${r.availability ?? ""}\x1f${r.category_badge ?? ""}\x1f${r.icon_data_uri ?? ""}\x1f${r.symbol ?? ""}\x1f${r.has_preview ? 1 : 0}\x1f${r.snippet ?? ""}\x1f${r.pdf_page ?? ""}\x1f${serializeHighlightRanges(r.highlight_ranges)}`;
+      parts[i + 1] = `${r.id ?? ""}\x1f${r.kind ?? ""}\x1f${r.title ?? ""}\x1f${r.subtitle ?? ""}\x1f${r.path ?? ""}\x1f${r.availability ?? ""}\x1f${r.category_badge ?? ""}\x1f${r.icon_data_uri ?? ""}\x1f${r.symbol ?? ""}\x1f${r.has_preview ? 1 : 0}\x1f${r.snippet ?? ""}\x1f${r.pdf_page ?? ""}\x1f${r.mtime ?? ""}\x1f${r.size_bytes ?? ""}\x1f${serializeHighlightRanges(r.highlight_ranges)}`;
     }
     return parts.join("\x1e");
   }
@@ -6030,7 +6236,76 @@
     const hasResultsDiag =
       state.results.length > 0 && Boolean(state.searchDiagnostic && state.searchDiagnostic.title);
     const diagSig = hasResultsDiag ? JSON.stringify(state.searchDiagnostic) : "";
-    return `${activeLocaleSig()}|${activeKbSig()}|${noResultsPanel ? 1 : 0}|${emptyPanel ? 1 : 0}|${history ? 1 : 0}|${clipFooterDelVisible ? 1 : 0}|${fileDialogKind}|${diagSig}|${JSON.stringify(state.indexStatus || null)}`;
+    const fileSortVisible = isFileSortControlVisible();
+    const fileSortVal = normalizeSearchSort(state.fileSort);
+    return `${activeLocaleSig()}|${activeKbSig()}|${noResultsPanel ? 1 : 0}|${emptyPanel ? 1 : 0}|${history ? 1 : 0}|${clipFooterDelVisible ? 1 : 0}|${fileSortVisible ? 1 : 0}|${fileSortVal}|${state.fileSortMenuOpen ? 1 : 0}|${fileDialogKind}|${diagSig}|${JSON.stringify(state.indexStatus || null)}`;
+  }
+
+  function renderFileSortControl() {
+    if (!dom.fileSortControl || !dom.fileSortBtn) return;
+    const visible = isFileSortControlVisible();
+    dom.fileSortControl.hidden = !visible;
+    if (!visible) {
+      if (state.fileSortMenuOpen) {
+        state.fileSortMenuOpen = false;
+        postToHost({ type: "set_file_sort_menu_open", open: false });
+      }
+      dom.fileSortBtn.setAttribute("aria-expanded", "false");
+      if (dom.fileSortMenu) {
+        dom.fileSortMenu.hidden = true;
+      }
+      return;
+    }
+
+    const effective = normalizeSearchSort(state.fileSort);
+    const pillLabels = {
+      relevance: tKeyWithFallback("sort.label", "排序", "Sort"),
+      time_desc: tKeyWithFallback("sort.pill.time_desc", "时间 ↓", "Time ↓"),
+      time_asc: tKeyWithFallback("sort.pill.time_asc", "时间 ↑", "Time ↑"),
+      size_desc: tKeyWithFallback("sort.pill.size_desc", "大小 ↓", "Size ↓"),
+      size_asc: tKeyWithFallback("sort.pill.size_asc", "大小 ↑", "Size ↑"),
+    };
+    const optionLabels = {
+      relevance: tKeyWithFallback("sort.relevance", "相关度", "Relevance"),
+      time_desc: tKeyWithFallback("sort.time_desc", "修改时间：最新", "Modified: Newest"),
+      time_asc: tKeyWithFallback("sort.time_asc", "修改时间：最早", "Modified: Oldest"),
+      size_desc: tKeyWithFallback("sort.size_desc", "文件大小：从大到小", "Size: Largest"),
+      size_asc: tKeyWithFallback("sort.size_asc", "文件大小：从小到大", "Size: Smallest"),
+    };
+    const sortTitle = tKeyWithFallback("sort.label", "排序", "Sort");
+    const pillText = pillLabels[effective] || sortTitle;
+    const menuOpen = Boolean(state.fileSortMenuOpen);
+
+    dom.fileSortBtn.classList.toggle("is-active", effective !== "relevance");
+    dom.fileSortBtn.dataset.sort = effective;
+    dom.fileSortBtn.setAttribute("aria-expanded", menuOpen ? "true" : "false");
+    dom.fileSortBtn.setAttribute("aria-label", `${sortTitle}: ${optionLabels[effective] || pillText}`);
+    dom.fileSortBtn.title = `${sortTitle}: ${optionLabels[effective] || pillText}`;
+    if (dom.fileSortLabel) {
+      dom.fileSortLabel.textContent = pillText;
+    }
+
+    if (dom.fileSortMenu) {
+      dom.fileSortMenu.hidden = !menuOpen;
+      dom.fileSortMenu.setAttribute("aria-label", sortTitle);
+      const options =
+        typeof dom.fileSortMenu.querySelectorAll === "function"
+          ? dom.fileSortMenu.querySelectorAll(".file-sort-option")
+          : Array.isArray(dom.fileSortMenu.children)
+          ? dom.fileSortMenu.children
+          : [];
+      for (const opt of options) {
+        const key = normalizeSearchSort(
+          (opt.dataset && opt.dataset.sort) ||
+            (typeof opt.getAttribute === "function" && opt.getAttribute("data-sort")) ||
+            ""
+        );
+        const active = key === effective;
+        opt.textContent = optionLabels[key] || key;
+        opt.classList.toggle("is-active", active);
+        opt.setAttribute("aria-checked", active ? "true" : "false");
+      }
+    }
   }
 
   function renderFooter() {
@@ -6186,6 +6461,7 @@
         : t("设置", "Settings");
       dom.openSettingsBtn.title = settingsLabel;
       dom.openSettingsBtn.setAttribute("aria-label", settingsLabel);
+      renderFileSortControl();
     });
   }
 
@@ -6468,6 +6744,14 @@
       state.directClipboard = state.panelMode === "clipboard" && q === "";
     }
     state.clipboardItems = Array.isArray(msg.clipboard_items) ? msg.clipboard_items : [];
+    if (typeof msg.file_sort === "string" && msg.file_sort) {
+      state.fileSort = normalizeSearchSort(msg.file_sort);
+    } else if (forceSync || state.panelMode !== "search") {
+      state.fileSort = "relevance";
+    }
+    if (forceSync || state.panelMode !== "search") {
+      state.fileSortMenuOpen = false;
+    }
     if (state.panelMode === "clipboard") {
       if (typeof msg.clipboard_filter === "string" && msg.clipboard_filter) {
         state.clipboardFilter = normalizeClipboardFilter(msg.clipboard_filter);
@@ -6477,6 +6761,15 @@
       state.clipboardExplicitFilter =
         typeof msg.clipboard_explicit_filter === "string" && msg.clipboard_explicit_filter
           ? normalizeClipboardFilter(msg.clipboard_explicit_filter)
+          : null;
+      if (typeof msg.clipboard_sort === "string" && msg.clipboard_sort) {
+        state.clipboardSort = normalizeSearchSort(msg.clipboard_sort);
+      } else if (forceSync) {
+        state.clipboardSort = "relevance";
+      }
+      state.clipboardExplicitSort =
+        typeof msg.clipboard_explicit_sort === "string" && msg.clipboard_explicit_sort
+          ? normalizeSearchSort(msg.clipboard_explicit_sort)
           : null;
       state.clipboardRecentApps = Array.isArray(msg.clipboard_recent_apps)
         ? msg.clipboard_recent_apps
@@ -6490,6 +6783,8 @@
     } else {
       state.clipboardFilter = "all";
       state.clipboardExplicitFilter = null;
+      state.clipboardSort = "relevance";
+      state.clipboardExplicitSort = null;
       state.clipboardRecentApps = [];
       state.clipboardIndexingStatus = null;
     }
@@ -6811,8 +7106,12 @@
         state.contextMenuOpen = Boolean(msg.open);
         state.contextItems = Array.isArray(msg.items) ? msg.items : [];
         state.contextSelectedIndex = 0;
+        if (!state.contextMenuOpen && state.overlay && state.overlay.type === "context_menu") {
+          state.overlay = { type: "none" };
+        }
         renderHeaderControls();
         renderContextMenu();
+        renderFileSortControl();
         break;
 
       case "show_quick_tour":
@@ -6918,6 +7217,8 @@
     const labelSize = tKeyWithFallback("filter.hint_size", "大小", "Size");
     const labelTime = tKeyWithFallback("filter.hint_time", "时间", "Time");
     const labelApp = tKeyWithFallback("filter.hint_app", "来源应用", "App");
+    const labelNewest = tKeyWithFallback("clipboard.sort.newest", "最新优先", "Newest");
+    const labelOldest = tKeyWithFallback("clipboard.sort.oldest", "最早优先", "Oldest");
     const labelImage = tKeyWithFallback("clipboard.filter.image", "图片", "Image");
 
     if (["k", "ki", "kin", "kind", "t", "ty", "typ", "type"].includes(lower)) {
@@ -6948,9 +7249,10 @@
       return [
         { code: "time:", desc: labelTime, insert: `${prefixBase}time:`, primary: true },
         { code: "time:today", desc: "", insert: `${prefixBase}time:today ` },
-        { code: "time:yesterday", desc: "", insert: `${prefixBase}time:yesterday ` },
         { code: "time:7d", desc: "", insert: `${prefixBase}time:7d ` },
         { code: "time:30d", desc: "", insert: `${prefixBase}time:30d ` },
+        { code: "time:desc", desc: labelNewest, insert: `${prefixBase}time:desc ` },
+        { code: "time:asc", desc: labelOldest, insert: `${prefixBase}time:asc ` },
       ];
     }
     if (["a", "ap", "app"].includes(lower)) {
@@ -6969,6 +7271,16 @@
     if (lower === "img") {
       return [
         { code: "kind:image", desc: labelImage, insert: `${prefixBase}kind:image `, primary: true },
+      ];
+    }
+    if (lower === "new" || lower === "newest") {
+      return [
+        { code: "time:new", desc: labelNewest, insert: `${prefixBase}time:new `, primary: true },
+      ];
+    }
+    if (lower === "old" || lower === "oldest") {
+      return [
+        { code: "time:old", desc: labelOldest, insert: `${prefixBase}time:old `, primary: true },
       ];
     }
 
@@ -6998,13 +7310,64 @@
       }));
     }
 
+    if (key === "sort") {
+      const sortPresets = [
+        { v: "time", desc: labelNewest },
+        { v: "time-asc", desc: labelOldest },
+      ];
+      return sortPresets
+        .filter((p) => p.v.startsWith(val) && p.v !== val)
+        .map((p, idx) => ({
+          code: `${rawKey}${p.v}`,
+          desc: p.desc,
+          insert: `${prefixBase}${rawKey}${p.v} `,
+          primary: idx === 0,
+        }));
+    }
+
+    if (["time", "modified", "mtime", "date", "mod", "m"].includes(key)) {
+      if (
+        [
+          "today", "yesterday", "week", "month", "7d", "30d",
+          "desc", "asc", "new", "old", "newest", "oldest", "latest", "recent",
+        ].includes(val)
+      ) {
+        return [];
+      }
+      const timePresets = [
+        { v: "today", desc: "" },
+        { v: "yesterday", desc: "" },
+        { v: "week", desc: "" },
+        { v: "7d", desc: "" },
+        { v: "30d", desc: "" },
+        { v: "desc", desc: labelNewest },
+        { v: "asc", desc: labelOldest },
+      ];
+      if (val) {
+        timePresets.push(
+          { v: "new", desc: labelNewest },
+          { v: "old", desc: labelOldest },
+          { v: "newest", desc: labelNewest },
+          { v: "oldest", desc: labelOldest },
+          { v: "latest", desc: labelNewest },
+          { v: "recent", desc: labelNewest }
+        );
+      }
+      return timePresets
+        .filter((p) => p.v.startsWith(val) && p.v !== val)
+        .map((p, idx) => ({
+          code: `${rawKey}${p.v}`,
+          desc: p.desc,
+          insert: `${prefixBase}${rawKey}${p.v} `,
+          primary: idx === 0,
+        }));
+    }
+
     let presets = null;
     if (["kind", "type", "k", "t"].includes(key)) {
       presets = ["image", "text", "file", "pin"];
     } else if (["size", "sz", "s"].includes(key)) {
       presets = [">100kb", ">1mb", "<10kb", "1kb..100kb"];
-    } else if (["time", "modified", "mtime", "date", "mod", "m"].includes(key)) {
-      presets = ["today", "yesterday", "week", "7d", "30d"];
     }
     if (!presets) {
       return [];
@@ -7041,6 +7404,10 @@
     const labelMod = window.LumenI18n ? window.LumenI18n.tKey("filter.hint_modified") : t("修改时间", "Modified");
     const labelKind = window.LumenI18n ? window.LumenI18n.tKey("filter.hint_kind") : t("类型", "Kind");
     const labelExt = window.LumenI18n ? window.LumenI18n.tKey("filter.hint_ext") : t("扩展名", "Ext");
+    const labelSortTimeDesc = tKeyWithFallback("sort.pill.time_desc", "时间 ↓", "Time ↓");
+    const labelSortTimeAsc = tKeyWithFallback("sort.pill.time_asc", "时间 ↑", "Time ↑");
+    const labelSortSizeDesc = tKeyWithFallback("sort.pill.size_desc", "大小 ↓", "Size ↓");
+    const labelSortSizeAsc = tKeyWithFallback("sort.pill.size_asc", "大小 ↑", "Size ↑");
 
     if (["s", "si", "siz", "size", "sz"].includes(lower)) {
       return [
@@ -7048,15 +7415,28 @@
         { code: "size:>10mb", desc: "", insert: `${prefixBase}size:>10mb ` },
         { code: "size:>100mb", desc: "", insert: `${prefixBase}size:>100mb ` },
         { code: "size:<1mb", desc: "", insert: `${prefixBase}size:<1mb ` },
+        { code: "size:desc", desc: labelSortSizeDesc, insert: `${prefixBase}size:desc ` },
+        { code: "size:asc", desc: labelSortSizeAsc, insert: `${prefixBase}size:asc ` },
       ];
     }
     if (["m", "mo", "mod", "modi", "modif", "modifi", "modifie", "modified", "mt", "mti", "mtim", "mtime"].includes(lower)) {
       return [
         { code: "modified:", desc: `${labelMod} (m:)`, insert: `${prefixBase}modified:`, primary: true },
         { code: "modified:today", desc: "", insert: `${prefixBase}modified:today ` },
-        { code: "modified:week", desc: "", insert: `${prefixBase}modified:week ` },
         { code: "modified:7d", desc: "", insert: `${prefixBase}modified:7d ` },
         { code: "modified:30d", desc: "", insert: `${prefixBase}modified:30d ` },
+        { code: "modified:desc", desc: labelSortTimeDesc, insert: `${prefixBase}modified:desc ` },
+        { code: "modified:asc", desc: labelSortTimeAsc, insert: `${prefixBase}modified:asc ` },
+      ];
+    }
+    if (["ti", "tim", "time"].includes(lower)) {
+      return [
+        { code: "time:", desc: labelMod, insert: `${prefixBase}time:`, primary: true },
+        { code: "time:today", desc: "", insert: `${prefixBase}time:today ` },
+        { code: "time:7d", desc: "", insert: `${prefixBase}time:7d ` },
+        { code: "time:30d", desc: "", insert: `${prefixBase}time:30d ` },
+        { code: "time:desc", desc: labelSortTimeDesc, insert: `${prefixBase}time:desc ` },
+        { code: "time:asc", desc: labelSortTimeAsc, insert: `${prefixBase}time:asc ` },
       ];
     }
     if (["k", "ki", "kin", "kind"].includes(lower)) {
@@ -7077,17 +7457,126 @@
         { code: "ext:xlsx", desc: "", insert: `${prefixBase}ext:xlsx ` },
       ];
     }
-    const colonIdx = lower.indexOf(":");
+    if (lower === "big" || lower === "largest") {
+      return [
+        { code: "size:big", desc: labelSortSizeDesc, insert: `${prefixBase}size:big `, primary: true },
+      ];
+    }
+    if (lower === "small" || lower === "smallest") {
+      return [
+        { code: "size:small", desc: labelSortSizeAsc, insert: `${prefixBase}size:small `, primary: true },
+      ];
+    }
+    if (lower === "new" || lower === "newest") {
+      return [
+        { code: "time:new", desc: labelSortTimeDesc, insert: `${prefixBase}time:new `, primary: true },
+      ];
+    }
+    if (lower === "old" || lower === "oldest") {
+      return [
+        { code: "time:old", desc: labelSortTimeAsc, insert: `${prefixBase}time:old `, primary: true },
+      ];
+    }
+    const normalized = lower.replace(/：/g, ":");
+    const colonIdx = normalized.indexOf(":");
     if (colonIdx > 0) {
-      const key = lower.slice(0, colonIdx);
-      const val = lower.slice(colonIdx + 1);
-      const rawKey = token.slice(0, colonIdx + 1);
-      let presets = null;
+      const key = normalized.slice(0, colonIdx);
+      const val = normalized.slice(colonIdx + 1);
+      const rawKey = `${key}:`;
+      if (key === "sort") {
+        const sortPresets = [
+          { v: "time", desc: labelSortTimeDesc },
+          { v: "time-asc", desc: labelSortTimeAsc },
+          { v: "size", desc: labelSortSizeDesc },
+          { v: "size-asc", desc: labelSortSizeAsc },
+        ];
+        return sortPresets
+          .filter((p) => p.v.startsWith(val) && p.v !== val)
+          .map((p, idx) => ({
+            code: `${rawKey}${p.v}`,
+            desc: p.desc,
+            insert: `${prefixBase}${rawKey}${p.v} `,
+            primary: idx === 0,
+          }));
+      }
       if (key === "size" || key === "sz" || key === "s") {
-        presets = [">10mb", ">100mb", "<1mb", "1mb..50mb"];
-      } else if (key === "modified" || key === "mtime" || key === "date" || key === "mod" || key === "m") {
-        presets = ["today", "yesterday", "week", "7d", "30d"];
-      } else if (key === "kind") {
+        if (["desc", "asc", "big", "small", "large", "largest", "smallest", "max", "min"].includes(val)) {
+          return [];
+        }
+        const sizePresets = [
+          { v: ">10mb", desc: "" },
+          { v: ">100mb", desc: "" },
+          { v: "<1mb", desc: "" },
+          { v: "1mb..50mb", desc: "" },
+          { v: "desc", desc: labelSortSizeDesc },
+          { v: "asc", desc: labelSortSizeAsc },
+        ];
+        if (val) {
+          sizePresets.push(
+            { v: "big", desc: labelSortSizeDesc },
+            { v: "small", desc: labelSortSizeAsc },
+            { v: "large", desc: labelSortSizeDesc },
+            { v: "largest", desc: labelSortSizeDesc },
+            { v: "smallest", desc: labelSortSizeAsc },
+            { v: "max", desc: labelSortSizeDesc },
+            { v: "min", desc: labelSortSizeAsc }
+          );
+        }
+        return sizePresets
+          .filter((p) => p.v.startsWith(val) && p.v !== val)
+          .map((p, idx) => ({
+            code: `${rawKey}${p.v}`,
+            desc: p.desc,
+            insert: `${prefixBase}${rawKey}${p.v} `,
+            primary: idx === 0,
+          }));
+      }
+      if (
+        key === "modified" ||
+        key === "mtime" ||
+        key === "time" ||
+        key === "date" ||
+        key === "mod" ||
+        key === "m"
+      ) {
+        if (
+          [
+            "today", "yesterday", "week", "month", "7d", "30d",
+            "desc", "asc", "new", "old", "newest", "oldest", "latest", "recent",
+          ].includes(val)
+        ) {
+          return [];
+        }
+        const modPresets = [
+          { v: "today", desc: "" },
+          { v: "yesterday", desc: "" },
+          { v: "week", desc: "" },
+          { v: "7d", desc: "" },
+          { v: "30d", desc: "" },
+          { v: "desc", desc: labelSortTimeDesc },
+          { v: "asc", desc: labelSortTimeAsc },
+        ];
+        if (val) {
+          modPresets.push(
+            { v: "new", desc: labelSortTimeDesc },
+            { v: "old", desc: labelSortTimeAsc },
+            { v: "newest", desc: labelSortTimeDesc },
+            { v: "oldest", desc: labelSortTimeAsc },
+            { v: "latest", desc: labelSortTimeDesc },
+            { v: "recent", desc: labelSortTimeDesc }
+          );
+        }
+        return modPresets
+          .filter((p) => p.v.startsWith(val) && p.v !== val)
+          .map((p, idx) => ({
+            code: `${rawKey}${p.v}`,
+            desc: p.desc,
+            insert: `${prefixBase}${rawKey}${p.v} `,
+            primary: idx === 0,
+          }));
+      }
+      let presets = null;
+      if (key === "kind") {
         presets = ["folder", "doc", "image", "video", "code", "archive"];
       } else if (key === "ext") {
         presets = ["pdf", "md", "docx", "xlsx", "png"];
@@ -7251,6 +7740,10 @@
   }
 
   function handleEscape() {
+    if (state.fileSortMenuOpen) {
+      setFileSortMenuOpen(false);
+      return;
+    }
     if (isContextMenuOpen()) {
       const backId = activeContextSubmenuBackAction();
       if (backId) {
@@ -7297,6 +7790,10 @@
       state.navigatedSelection = false;
       emitQueryChanged();
       dom.searchInput.focus();
+      return;
+    }
+    if (state.panelMode === "search" && normalizeSearchSort(state.fileSort) !== "relevance") {
+      setFileSort("relevance");
       return;
     }
     if (state.selectedFilePaths.length > 0) {
@@ -8089,6 +8586,50 @@
       postToHost({ type: "clipboard_action", action: "clear_unpinned", id: null });
     });
   }
+
+  if (dom.clipboardSortBtn) {
+    dom.clipboardSortBtn.addEventListener("mousedown", (ev) => ev.preventDefault());
+    dom.clipboardSortBtn.addEventListener("click", () => {
+      cycleClipboardSort();
+    });
+  }
+
+  if (dom.fileSortBtn) {
+    dom.fileSortBtn.addEventListener("mousedown", (ev) => ev.preventDefault());
+    dom.fileSortBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      setFileSortMenuOpen(!state.fileSortMenuOpen);
+    });
+  }
+
+  if (dom.fileSortMenu) {
+    dom.fileSortMenu.addEventListener("mousedown", (ev) => ev.preventDefault());
+    dom.fileSortMenu.addEventListener("click", (ev) => {
+      const target = ev.target && typeof ev.target.closest === "function"
+        ? ev.target.closest(".file-sort-option")
+        : ev.target;
+      if (!target) return;
+      const chosen =
+        (target.dataset && target.dataset.sort) ||
+        (typeof target.getAttribute === "function" && target.getAttribute("data-sort")) ||
+        "";
+      if (chosen) {
+        setFileSort(chosen);
+      }
+    });
+  }
+
+  document.addEventListener("click", (ev) => {
+    if (!state.fileSortMenuOpen) return;
+    if (
+      dom.fileSortControl &&
+      typeof dom.fileSortControl.contains === "function" &&
+      dom.fileSortControl.contains(ev.target)
+    ) {
+      return;
+    }
+    setFileSortMenuOpen(false);
+  });
 
   dom.openSettingsBtn.addEventListener("click", () => {
     postToHost({ type: "open_settings", tab: null });
@@ -8990,6 +9531,16 @@
       renderClipboardFilterBar,
       setClipboardFilter,
       cycleClipboardFilter,
+      setClipboardSort,
+      cycleClipboardSort,
+      setFileSort,
+      setFileSortMenuOpen,
+      isFileSortControlVisible,
+      renderFooter,
+      renderFilterHints,
+      computeFilterSuggestions,
+      formatFileSortSize,
+      formatFileSortTime,
       renderClipboardMultiBar,
       renderBrowserTabDetailPane,
       renderQuickTourReturnBar,

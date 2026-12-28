@@ -16,7 +16,7 @@ use crate::scripts::execute_script_with_selected_paths;
 use crate::search::{
     apply_frecency_bonus, decorate_image_hit_row, fuse_lane2_lexical_rows, hit_to_row_with_options,
     image_settings_prompt_row, merge_semantic_hits_into_rows,
-    normalize_cmp_path as normalize_search_cmp_path, plan_lane2_query, score_for_hit,
+    normalize_cmp_path as normalize_search_cmp_path, plan_lane2_query_with_sort, score_for_hit,
 };
 use crate::security::ensure_private_dir;
 use crate::translation::{list_models_with_policy, test_provider_with_policy};
@@ -386,8 +386,9 @@ impl ShellRuntime {
                         continue;
                     }
 
-                    let Some(plan) = plan_lane2_query(
+                    let Some(plan) = plan_lane2_query_with_sort(
                         &job.state,
+                        job.file_sort,
                         &job.settings,
                         job.captured_context.as_deref(),
                     ) else {
@@ -551,6 +552,7 @@ impl ShellRuntime {
                             Some(&job.frecency),
                             job.now_ms,
                             24,
+                            plan.effective_sort,
                         );
                         merged_rows = fused.rows;
                         weak_path_keys = fused.weak_path_keys;

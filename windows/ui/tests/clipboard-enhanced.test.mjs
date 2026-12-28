@@ -1283,9 +1283,10 @@ test("v0.17.0-rc.2 clipboard Tab filter hints bar, dual-mode Tab, recent apps, a
   assert.deepEqual(visibleChipCodes(), [
     "time:",
     "time:today",
-    "time:yesterday",
     "time:7d",
     "time:30d",
+    "time:desc",
+    "time:asc",
   ]);
 
   typeQuery("cb a");

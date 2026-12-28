@@ -1363,5 +1363,21 @@
   "clipboard.ocr.copy_text": "复制文字",
   "clipboard.backfill.indexing": "语义索引 {indexed}/{total}…",
   "filter.hint_time": "时间",
-  "filter.hint_app": "来源应用"
+  "filter.hint_app": "来源应用",
+  "filter.hint_sort": "排序",
+  "sort.label": "排序",
+  "sort.relevance": "相关度",
+  "sort.time_desc": "修改时间：最新",
+  "sort.time_asc": "修改时间：最早",
+  "sort.size_desc": "文件大小：从大到小",
+  "sort.size_asc": "文件大小：从小到大",
+  "sort.pill.time_desc": "时间 ↓",
+  "sort.pill.time_asc": "时间 ↑",
+  "sort.pill.size_desc": "大小 ↓",
+  "sort.pill.size_asc": "大小 ↑",
+  "clipboard.sort.aria": "剪贴板排序",
+  "clipboard.sort.default": "默认",
+  "clipboard.sort.newest": "最新优先",
+  "clipboard.sort.oldest": "最早优先",
+  "sort.menu_ellipsis": "排序方式…"
 }

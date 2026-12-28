@@ -21,8 +21,10 @@ use crate::snippets::SnippetLibrary;
 use crate::translation;
 use crate::window_mgmt;
 use lumen::{Hit, Mode};
+use lumen_domain::SearchSort;
 use lumen_domain::search_fusion::{
-    LexicalFusionOptions, LexicalItem, fuse_lexical_lanes, is_weak_path_match, strong_lexical_count,
+    LexicalFusionOptions, LexicalItem, LexicalSortMeta, fuse_lexical_lanes,
+    fuse_lexical_lanes_sorted, is_weak_path_match, strong_lexical_count,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -82,6 +84,7 @@ pub struct SearchEvalOptions<'a> {
     pub browser_tabs: Option<&'a BrowserTabCache>,
     pub now_ms: u64,
     pub image_limit: usize,
+    pub file_sort: SearchSort,
 }
 
 struct SearchServicesOpt<'a> {
@@ -392,6 +395,7 @@ pub(crate) struct Lane2FilePlan {
     pub is_tab_query: Option<String>,
     pub allow_tab_blend: bool,
     pub scoped_mode: bool,
+    pub effective_sort: SearchSort,
 }
 
 /// Output of fusing Windows Lane 1 rows with background `Mode::Name` and `Mode::Text` hits.
@@ -409,7 +413,8 @@ pub(crate) struct Lane2LexicalFusion {
 }
 
 /// Fuse Windows Lane 1 rows with `Mode::Name` and `Mode::Text` file hits via the shared
-/// `lumen_domain::search_fusion::fuse_lexical_lanes` engine.
+/// `lumen_domain::search_fusion` engine (`fuse_lexical_lanes` for relevance, or
+/// `fuse_lexical_lanes_sorted` with zero frecency re-ranking for explicit time/size sorts).
 #[cfg_attr(not(windows), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fuse_lane2_lexical_rows(
@@ -422,6 +427,7 @@ pub(crate) fn fuse_lane2_lexical_rows(
     frecency: Option<&FrecencyStore>,
     now_ms: u64,
     limit: usize,
+    sort: SearchSort,
 ) -> Lane2LexicalFusion {
     if limit == 0 {
         return Lane2LexicalFusion {
@@ -440,6 +446,9 @@ pub(crate) fn fuse_lane2_lexical_rows(
     for row in lane1_rows {
         if let (Some(path), Some(icon)) = (row.path.as_deref(), row.icon_data_uri.as_ref()) {
             icon_by_key.insert(normalize_cmp_path(path), icon.clone());
+        }
+        if sort.is_explicit() {
+            continue;
         }
         if row.id == "ai:nl-suggest" {
             trailing_nl = Some(row);
@@ -462,77 +471,11 @@ pub(crate) fn fuse_lane2_lexical_rows(
         .saturating_sub(non_file_rows.len())
         .saturating_sub(nl_slots);
 
-    type RankedLexicalEntry = (i32, usize, LexicalItem<(ResultRow, bool)>);
-
-    let build_entry = |idx: usize, hit: Hit| -> Option<RankedLexicalEntry> {
-        let cmp = normalize_cmp_path(&hit.path);
-        if non_file_paths.contains(&cmp) {
-            return None;
-        }
-        let is_weak = is_weak_path_match(&hit.matched_by);
-        let base = score_for_hit(&hit);
-        let cached_icon = icon_by_key.get(&cmp).cloned();
-        let mut row = hit_to_row_with_options(
-            hit,
-            highlight_terms,
-            file_icons,
-            is_zh,
-            cached_icon.is_some(),
-        );
-        if row.icon_data_uri.is_none() {
-            row.icon_data_uri = cached_icon;
-        }
-        let score = apply_frecency_bonus(base, &row, frecency, now_ms);
-        Some((
-            score,
-            idx,
-            LexicalItem {
-                key: cmp,
-                is_weak_path: is_weak,
-                value: (row, is_weak),
-            },
-        ))
-    };
-
-    let mut strong_name_entries = Vec::new();
-    let mut weak_path_entries = Vec::new();
-    for (idx, hit) in name_hits.into_iter().enumerate() {
-        if let Some(entry) = build_entry(idx, hit) {
-            if entry.2.is_weak_path {
-                weak_path_entries.push(entry);
-            } else {
-                strong_name_entries.push(entry);
-            }
-        }
-    }
-    strong_name_entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    weak_path_entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let name_items: Vec<LexicalItem<(ResultRow, bool)>> = strong_name_entries
-        .into_iter()
-        .chain(weak_path_entries)
-        .map(|(_, _, item)| item)
-        .collect();
-
-    let mut text_entries: Vec<RankedLexicalEntry> = text_hits
-        .into_iter()
-        .enumerate()
-        .filter_map(|(idx, hit)| {
-            build_entry(idx, hit).map(|(score, i, mut item)| {
-                item.is_weak_path = false;
-                item.value.1 = false;
-                (score, i, item)
-            })
-        })
-        .collect();
-    text_entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let text_items: Vec<LexicalItem<(ResultRow, bool)>> =
-        text_entries.into_iter().map(|(_, _, item)| item).collect();
-
-    let fused_files = fuse_lexical_lanes(
-        name_items,
-        text_items,
-        LexicalFusionOptions::new(true, file_limit),
-        |(existing, _), (text_row, _)| {
+    let merge_row_evidence =
+        |(existing, existing_is_weak, existing_is_dir): &mut (ResultRow, bool, bool),
+         (text_row, _, text_is_dir): (ResultRow, bool, bool)| {
+            *existing_is_weak = false;
+            *existing_is_dir = *existing_is_dir && text_is_dir;
             if existing.snippet.is_none() && text_row.snippet.is_some() {
                 existing.snippet = text_row.snippet;
             }
@@ -545,12 +488,135 @@ pub(crate) fn fuse_lane2_lexical_rows(
             if existing.icon_data_uri.is_none() && text_row.icon_data_uri.is_some() {
                 existing.icon_data_uri = text_row.icon_data_uri;
             }
-        },
-    );
+            if existing.mtime.is_none() && text_row.mtime.is_some() {
+                existing.mtime = text_row.mtime;
+            }
+            if existing.size_bytes.is_none() && text_row.size_bytes.is_some() {
+                existing.size_bytes = text_row.size_bytes;
+            }
+        };
 
-    let strong_count = strong_lexical_count(&fused_files, |(_, is_weak)| *is_weak);
+    let fused_files: Vec<(ResultRow, bool, bool)> = if sort.is_explicit() {
+        let build_sorted_item =
+            |hit: Hit, force_direct: bool| -> LexicalItem<(ResultRow, bool, bool)> {
+                let cmp = normalize_cmp_path(&hit.path);
+                let is_dir = hit.kind == "directory";
+                let is_weak = !force_direct && is_weak_path_match(&hit.matched_by);
+                let cached_icon = icon_by_key.get(&cmp).cloned();
+                let mut row = hit_to_row_with_options(
+                    hit,
+                    highlight_terms,
+                    file_icons,
+                    is_zh,
+                    cached_icon.is_some(),
+                );
+                if row.icon_data_uri.is_none() {
+                    row.icon_data_uri = cached_icon;
+                }
+                LexicalItem {
+                    key: cmp,
+                    is_weak_path: is_weak,
+                    value: (row, is_weak, is_dir),
+                }
+            };
+        let name_items: Vec<LexicalItem<(ResultRow, bool, bool)>> = name_hits
+            .into_iter()
+            .map(|hit| build_sorted_item(hit, false))
+            .collect();
+        let text_items: Vec<LexicalItem<(ResultRow, bool, bool)>> = text_hits
+            .into_iter()
+            .map(|hit| build_sorted_item(hit, true))
+            .collect();
+        fuse_lexical_lanes_sorted(
+            name_items,
+            text_items,
+            LexicalFusionOptions::new(true, file_limit).with_sort(sort),
+            merge_row_evidence,
+            |(row, _, is_dir)| LexicalSortMeta {
+                mtime: row.mtime,
+                size_bytes: row.size_bytes,
+                is_dir: *is_dir,
+            },
+        )
+    } else {
+        type RankedLexicalEntry = (i32, usize, LexicalItem<(ResultRow, bool, bool)>);
+
+        let build_entry = |idx: usize, hit: Hit| -> Option<RankedLexicalEntry> {
+            let cmp = normalize_cmp_path(&hit.path);
+            if non_file_paths.contains(&cmp) {
+                return None;
+            }
+            let is_dir = hit.kind == "directory";
+            let is_weak = is_weak_path_match(&hit.matched_by);
+            let base = score_for_hit(&hit);
+            let cached_icon = icon_by_key.get(&cmp).cloned();
+            let mut row = hit_to_row_with_options(
+                hit,
+                highlight_terms,
+                file_icons,
+                is_zh,
+                cached_icon.is_some(),
+            );
+            if row.icon_data_uri.is_none() {
+                row.icon_data_uri = cached_icon;
+            }
+            let score = apply_frecency_bonus(base, &row, frecency, now_ms);
+            Some((
+                score,
+                idx,
+                LexicalItem {
+                    key: cmp,
+                    is_weak_path: is_weak,
+                    value: (row, is_weak, is_dir),
+                },
+            ))
+        };
+
+        let mut strong_name_entries = Vec::new();
+        let mut weak_path_entries = Vec::new();
+        for (idx, hit) in name_hits.into_iter().enumerate() {
+            if let Some(entry) = build_entry(idx, hit) {
+                if entry.2.is_weak_path {
+                    weak_path_entries.push(entry);
+                } else {
+                    strong_name_entries.push(entry);
+                }
+            }
+        }
+        strong_name_entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        weak_path_entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let name_items: Vec<LexicalItem<(ResultRow, bool, bool)>> = strong_name_entries
+            .into_iter()
+            .chain(weak_path_entries)
+            .map(|(_, _, item)| item)
+            .collect();
+
+        let mut text_entries: Vec<RankedLexicalEntry> = text_hits
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, hit)| {
+                build_entry(idx, hit).map(|(score, i, mut item)| {
+                    item.is_weak_path = false;
+                    item.value.1 = false;
+                    (score, i, item)
+                })
+            })
+            .collect();
+        text_entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let text_items: Vec<LexicalItem<(ResultRow, bool, bool)>> =
+            text_entries.into_iter().map(|(_, _, item)| item).collect();
+
+        fuse_lexical_lanes(
+            name_items,
+            text_items,
+            LexicalFusionOptions::new(true, file_limit),
+            merge_row_evidence,
+        )
+    };
+
+    let strong_count = strong_lexical_count(&fused_files, |(_, is_weak, _)| *is_weak);
     let mut weak_path_keys = HashSet::new();
-    for (row, is_weak) in &fused_files {
+    for (row, is_weak, _) in &fused_files {
         if *is_weak && let Some(path) = row.path.as_deref() {
             weak_path_keys.insert(normalize_cmp_path(path));
         }
@@ -558,7 +624,7 @@ pub(crate) fn fuse_lane2_lexical_rows(
 
     let mut rows = Vec::with_capacity(limit);
     rows.extend(non_file_rows);
-    rows.extend(fused_files.into_iter().map(|(row, _)| row));
+    rows.extend(fused_files.into_iter().map(|(row, _, _)| row));
     if let Some(nl) = trailing_nl {
         rows.push(nl);
     }
@@ -699,14 +765,24 @@ pub(crate) fn merge_semantic_hits_into_rows(
     changed
 }
 
+#[cfg(test)]
 pub(crate) fn plan_lane2_query(
     state: &QueryState,
     settings: &WinSettings,
     captured_context: Option<&CapturedContext>,
 ) -> Option<Lane2FilePlan> {
+    plan_lane2_query_with_sort(state, SearchSort::Relevance, settings, captured_context)
+}
+
+pub(crate) fn plan_lane2_query_with_sort(
+    state: &QueryState,
+    ui_sort: SearchSort,
+    settings: &WinSettings,
+    captured_context: Option<&CapturedContext>,
+) -> Option<Lane2FilePlan> {
     let raw_trimmed = state.query.trim();
     let active_scope = state.scope_stack.last().map(|c| c.path.as_str());
-    if raw_trimmed.is_empty() && active_scope.is_none() {
+    if raw_trimmed.is_empty() && active_scope.is_none() && !ui_sort.is_explicit() {
         return None;
     }
 
@@ -726,6 +802,7 @@ pub(crate) fn plan_lane2_query(
                 is_tab_query: None,
                 allow_tab_blend: false,
                 scoped_mode: false,
+                effective_sort: SearchSort::Relevance,
             });
         }
         return None;
@@ -742,6 +819,7 @@ pub(crate) fn plan_lane2_query(
             is_tab_query: Some(sub.to_string()),
             allow_tab_blend: false,
             scoped_mode: false,
+            effective_sort: SearchSort::Relevance,
         });
     }
     if active_scope.is_none()
@@ -761,7 +839,9 @@ pub(crate) fn plan_lane2_query(
 
     let scoped_mode = effective_scope.is_some();
     let file_query = ParsedFileQuery::parse(&effective_raw, effective_scope.as_deref());
-    let engine_query = file_query.engine_query();
+    let effective_sort = file_query.effective_sort(ui_sort);
+    let is_filtered_or_sorted = file_query.is_filtered() || effective_sort.is_explicit();
+    let engine_query = file_query.engine_query_with_sort(effective_sort);
     if engine_query.is_empty() {
         return None;
     }
@@ -780,14 +860,14 @@ pub(crate) fn plan_lane2_query(
         && text_word_chars >= 2;
     let allow_semantic = settings.gemma_semantic_enabled
         && !scoped_mode
-        && !file_query.is_filtered()
+        && !is_filtered_or_sorted
         && matches!(mode, Mode::All)
         && is_descriptive_semantic_query(&engine_query)
         && lumen::query_allows_semantic(&engine_query);
 
     let allow_tab_blend = settings.browser_tabs_blend_enabled
         && !scoped_mode
-        && !file_query.is_filtered()
+        && !is_filtered_or_sorted
         && matches!(mode, Mode::All)
         && raw_trimmed.chars().count() >= 2;
 
@@ -801,6 +881,7 @@ pub(crate) fn plan_lane2_query(
         is_tab_query: None,
         allow_tab_blend,
         scoped_mode,
+        effective_sort,
     })
 }
 
@@ -839,7 +920,7 @@ fn evaluate_search_core(
 
     let active_scope = state.scope_stack.last().map(|c| c.path.as_str());
 
-    if raw_trimmed.is_empty() && active_scope.is_none() {
+    if raw_trimmed.is_empty() && active_scope.is_none() && !options.file_sort.is_explicit() {
         return (
             build_home_pinned_rows(services, options.cached_icons_only, is_zh),
             None,
@@ -957,8 +1038,13 @@ fn evaluate_search_core(
 
     let scoped_mode = effective_scope.is_some();
 
-    // 3. Inline calculator, unit conversions, and 31-currency FX conversions (0ms).
-    let calc_row = if !raw_trimmed.is_empty() {
+    // 3. Normalize path/kind/ext/sort qualifiers before evaluating calc or invoking the engine.
+    let file_query = ParsedFileQuery::parse(&effective_raw, effective_scope.as_deref());
+    let effective_sort = file_query.effective_sort(options.file_sort);
+    let is_filtered_or_sorted = file_query.is_filtered() || effective_sort.is_explicit();
+
+    // 4. Inline calculator, unit conversions, and 31-currency FX conversions (0ms).
+    let calc_row = if !raw_trimmed.is_empty() && !effective_sort.is_explicit() {
         calc::evaluate_with_rates(raw_trimmed, services.currency_rates).map(|res| ResultRow {
             id: "calculation".to_string(),
             title: res.display.clone(),
@@ -975,19 +1061,20 @@ fn evaluate_search_core(
             pdf_page: None,
             has_preview: false,
             highlight_ranges: Vec::new(),
+            mtime: None,
+            size_bytes: None,
         })
     } else {
         None
     };
 
-    // 4. Normalize path/kind/ext qualifiers before invoking the lexical engine.
-    let file_query = ParsedFileQuery::parse(&effective_raw, effective_scope.as_deref());
-    let engine_query = file_query.engine_query();
+    let engine_query = file_query.engine_query_with_sort(effective_sort);
     let requested_mode = parse_mode(state.mode.as_deref());
+    let bare_explicit_sort = file_query.words.is_empty() && effective_sort.is_explicit();
     let mut engine_error: Option<String> = None;
     let hits = if engine_query.is_empty() {
         Vec::new()
-    } else if options.fast_lane_only {
+    } else if options.fast_lane_only || bare_explicit_sort {
         if requested_mode == Mode::Text {
             Vec::new()
         } else {
@@ -1015,48 +1102,115 @@ fn evaluate_search_core(
         }
     };
 
-    // Inside a directory scope or alias folder, keep focus on files/folders in that subtree
-    // (plus optional top calculation when user types math).
-    if scoped_mode {
-        let mut rows = Vec::new();
-        if let Some(calc) = calc_row {
-            rows.push(calc);
-        }
-        if let Some(folder_row) = alias_folder_row {
-            let folder_key = normalize_cmp_path(folder_row.path.as_deref().unwrap_or(""));
-            if !hits
-                .iter()
-                .any(|h| normalize_cmp_path(&h.path) == folder_key)
-            {
-                rows.push(folder_row);
-            }
-        }
-        let highlight_terms = file_query.highlight_terms();
-        let has_file_hits = !hits.is_empty();
-        let mut scoped_ranked: Vec<(i32, usize, ResultRow)> = hits
-            .into_iter()
-            .enumerate()
-            .map(|(idx, hit)| {
-                let base = score_for_hit(&hit);
+    let fuse_hits_explicit_sort =
+        |hits: Vec<Hit>, highlight_terms: &[String], limit: usize| -> Vec<ResultRow> {
+            let mut name_items = Vec::new();
+            let mut text_items = Vec::new();
+            for hit in hits {
+                let cmp = normalize_cmp_path(&hit.path);
+                let is_dir = hit.kind == "directory";
+                let is_text = hit.matched_by == "text";
+                let is_weak = !is_text && is_weak_path_match(&hit.matched_by);
                 let row = hit_to_row_with_options(
                     hit,
-                    &highlight_terms,
+                    highlight_terms,
                     services.file_icons,
                     is_zh,
                     options.cached_icons_only,
                 );
-                let score = apply_frecency_bonus(base, &row, options.frecency, options.now_ms);
-                (score, idx, row)
-            })
-            .collect();
-        if options.frecency.is_some() {
-            scoped_ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        }
-        for (_, _, row) in scoped_ranked {
-            if rows.len() >= MAX_RESULTS {
-                break;
+                let item = LexicalItem {
+                    key: cmp,
+                    is_weak_path: is_weak,
+                    value: (row, is_dir),
+                };
+                if is_text {
+                    text_items.push(item);
+                } else {
+                    name_items.push(item);
+                }
             }
-            rows.push(row);
+            fuse_lexical_lanes_sorted(
+                name_items,
+                text_items,
+                LexicalFusionOptions::new(true, limit).with_sort(effective_sort),
+                |(existing, existing_is_dir), (text_row, text_is_dir)| {
+                    *existing_is_dir = *existing_is_dir && text_is_dir;
+                    if existing.snippet.is_none() && text_row.snippet.is_some() {
+                        existing.snippet = text_row.snippet;
+                    }
+                    if existing.pdf_page.is_none() && text_row.pdf_page.is_some() {
+                        existing.pdf_page = text_row.pdf_page;
+                    }
+                    if !existing.has_preview && text_row.has_preview {
+                        existing.has_preview = true;
+                    }
+                    if existing.icon_data_uri.is_none() && text_row.icon_data_uri.is_some() {
+                        existing.icon_data_uri = text_row.icon_data_uri;
+                    }
+                    if existing.mtime.is_none() && text_row.mtime.is_some() {
+                        existing.mtime = text_row.mtime;
+                    }
+                    if existing.size_bytes.is_none() && text_row.size_bytes.is_some() {
+                        existing.size_bytes = text_row.size_bytes;
+                    }
+                },
+                |(row, is_dir)| LexicalSortMeta {
+                    mtime: row.mtime,
+                    size_bytes: row.size_bytes,
+                    is_dir: *is_dir,
+                },
+            )
+            .into_iter()
+            .map(|(row, _)| row)
+            .collect()
+        };
+
+    // Inside a directory scope or alias folder, keep focus on files/folders in that subtree
+    // (plus optional top calculation when user types math).
+    if scoped_mode {
+        let mut rows = Vec::new();
+        let highlight_terms = file_query.highlight_terms();
+        let has_file_hits = !hits.is_empty();
+        if effective_sort.is_explicit() {
+            rows.extend(fuse_hits_explicit_sort(hits, &highlight_terms, MAX_RESULTS));
+        } else {
+            if let Some(calc) = calc_row {
+                rows.push(calc);
+            }
+            if let Some(folder_row) = alias_folder_row {
+                let folder_key = normalize_cmp_path(folder_row.path.as_deref().unwrap_or(""));
+                if !hits
+                    .iter()
+                    .any(|h| normalize_cmp_path(&h.path) == folder_key)
+                {
+                    rows.push(folder_row);
+                }
+            }
+            let mut scoped_ranked: Vec<(i32, usize, ResultRow)> = hits
+                .into_iter()
+                .enumerate()
+                .map(|(idx, hit)| {
+                    let base = score_for_hit(&hit);
+                    let row = hit_to_row_with_options(
+                        hit,
+                        &highlight_terms,
+                        services.file_icons,
+                        is_zh,
+                        options.cached_icons_only,
+                    );
+                    let score = apply_frecency_bonus(base, &row, options.frecency, options.now_ms);
+                    (score, idx, row)
+                })
+                .collect();
+            if options.frecency.is_some() {
+                scoped_ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            }
+            for (_, _, row) in scoped_ranked {
+                if rows.len() >= MAX_RESULTS {
+                    break;
+                }
+                rows.push(row);
+            }
         }
         disambiguate_file_subtitles(&mut rows);
         let diagnostic = diagnose_search_state(
@@ -1069,17 +1223,35 @@ fn evaluate_search_core(
         return (rows, diagnostic);
     }
 
+    // Explicit file sort (time/size): suppress all non-file rows, frecency re-ranking,
+    // semantic expansion, AI suggestions, and web fallback so ordering is strictly monotonic.
+    if effective_sort.is_explicit() {
+        let highlight_terms = file_query.highlight_terms();
+        let mut out = fuse_hits_explicit_sort(hits, &highlight_terms, MAX_RESULTS);
+        disambiguate_file_subtitles(&mut out);
+        let has_file_hits = out.iter().any(|r| r.kind == ResultKind::File);
+        let cached_status = services.engine.cached_status();
+        let diagnostic = diagnose_search_state(
+            raw_trimmed,
+            engine_error.as_deref(),
+            &cached_status,
+            has_file_hits,
+            is_zh,
+        );
+        return (out, diagnostic);
+    }
+
     // 5. Unscoped unified ranking across System Actions, Snippets, Scripts, Apps, Bookmarks, and Files.
     let mut ranked: Vec<(i32, usize, ResultRow)> = Vec::new();
     let mut seq = 0usize;
 
     let app_filter_only = file_query.single_kind() == Some("app");
-    let allow_apps_and_actions = !file_query.is_filtered() || app_filter_only;
+    let allow_apps_and_actions = !is_filtered_or_sorted || app_filter_only;
     let highlight_terms = file_query.highlight_terms();
 
     let mut matched_app_paths = HashSet::new();
     if allow_apps_and_actions {
-        if !file_query.is_filtered() {
+        if !is_filtered_or_sorted {
             for (action_row, base_score) in match_system_actions(raw_trimmed, is_zh) {
                 let score =
                     apply_frecency_bonus(base_score, &action_row, options.frecency, options.now_ms);
@@ -1273,6 +1445,8 @@ fn evaluate_search_core(
             pdf_page: None,
             has_preview: false,
             highlight_ranges: Vec::new(),
+            mtime: None,
+            size_bytes: None,
         });
     }
     disambiguate_file_subtitles(&mut out);
@@ -1445,6 +1619,8 @@ fn build_home_pinned_rows(
             pdf_page: None,
             has_preview: false,
             highlight_ranges: Vec::new(),
+            mtime: None,
+            size_bytes: None,
         });
     }
     for link in services
@@ -1472,6 +1648,8 @@ fn build_home_pinned_rows(
             pdf_page: None,
             has_preview: false,
             highlight_ranges: Vec::new(),
+            mtime: None,
+            size_bytes: None,
         });
     }
     for app in &services.settings.pinned_apps {
@@ -1521,6 +1699,8 @@ fn build_home_pinned_rows(
             pdf_page: None,
             has_preview: false,
             highlight_ranges: Vec::new(),
+            mtime: None,
+            size_bytes: None,
         });
     }
     rows
@@ -1671,6 +1851,8 @@ fn build_alias_folder_row(
         pdf_page: None,
         has_preview: false,
         highlight_ranges: Vec::new(),
+        mtime: None,
+        size_bytes: None,
     }
 }
 
@@ -1760,6 +1942,8 @@ fn match_custom_quicklink_command(
         pdf_page: None,
         has_preview: false,
         highlight_ranges: hl_ranges,
+        mtime: None,
+        size_bytes: None,
     })
 }
 
@@ -1802,6 +1986,8 @@ fn blend_custom_quicklinks(
                 pdf_page: None,
                 has_preview: false,
                 highlight_ranges: Vec::new(),
+                mtime: None,
+                size_bytes: None,
             },
             score,
         ));
@@ -1955,6 +2141,8 @@ fn build_builtin_web_quicklink_row(
         pdf_page: None,
         has_preview: false,
         highlight_ranges: vec![(prefix_utf16, prefix_utf16 + payload_utf16)],
+        mtime: None,
+        size_bytes: None,
     })
 }
 
@@ -2142,6 +2330,8 @@ fn match_system_actions(query: &str, is_zh: bool) -> Vec<(ResultRow, i32)> {
                     pdf_page: None,
                     has_preview: false,
                     highlight_ranges,
+                    mtime: None,
+                    size_bytes: None,
                 },
                 best,
             ));
@@ -2328,6 +2518,8 @@ pub fn clipboard_item_to_row(item: ClipboardItemView, terms: &[String], is_zh: b
         pdf_page: None,
         has_preview: false,
         highlight_ranges,
+        mtime: None,
+        size_bytes: None,
     }
 }
 
@@ -2436,6 +2628,8 @@ fn snippet_to_row(snip: SnippetItemView, terms: &[String], is_zh: bool) -> Resul
         pdf_page: None,
         has_preview: false,
         highlight_ranges,
+        mtime: None,
+        size_bytes: None,
     }
 }
 
@@ -2462,6 +2656,8 @@ fn match_window_command(raw: &str, is_zh: bool) -> Option<Vec<ResultRow>> {
                 pdf_page: None,
                 has_preview: false,
                 highlight_ranges,
+                mtime: None,
+                size_bytes: None,
             }
         })
         .collect();
@@ -2592,6 +2788,8 @@ fn image_searching_prompt_row(is_zh: bool, query: &str) -> ResultRow {
         pdf_page: None,
         has_preview: false,
         highlight_ranges: Vec::new(),
+        mtime: None,
+        size_bytes: None,
     }
 }
 
@@ -2621,6 +2819,8 @@ fn image_warming_prompt_row(is_zh: bool, query: &str) -> ResultRow {
         pdf_page: None,
         has_preview: false,
         highlight_ranges: Vec::new(),
+        mtime: None,
+        size_bytes: None,
     }
 }
 
@@ -2675,6 +2875,8 @@ pub(crate) fn image_settings_prompt_row(
         pdf_page: None,
         has_preview: false,
         highlight_ranges: Vec::new(),
+        mtime: None,
+        size_bytes: None,
     }
 }
 
@@ -2799,6 +3001,8 @@ fn match_translation_command(
         pdf_page: None,
         has_preview: false,
         highlight_ranges: Vec::new(),
+        mtime: None,
+        size_bytes: None,
     })
 }
 
@@ -2856,6 +3060,8 @@ pub(crate) fn match_command_discovery_for_locale(
             pdf_page: None,
             has_preview: false,
             highlight_ranges: Vec::new(),
+            mtime: None,
+            size_bytes: None,
         });
     };
 
@@ -2907,6 +3113,8 @@ pub(crate) fn match_command_discovery_for_locale(
             pdf_page: None,
             has_preview: false,
             highlight_ranges: Vec::new(),
+            mtime: None,
+            size_bytes: None,
         });
     }
     for (alias, folder_path) in &settings.folder_aliases {
@@ -2928,6 +3136,8 @@ pub(crate) fn match_command_discovery_for_locale(
             pdf_page: None,
             has_preview: false,
             highlight_ranges: Vec::new(),
+            mtime: None,
+            size_bytes: None,
         });
     }
     rows.push(ResultRow {
@@ -2944,6 +3154,8 @@ pub(crate) fn match_command_discovery_for_locale(
         pdf_page: None,
         has_preview: false,
         highlight_ranges: Vec::new(),
+        mtime: None,
+        size_bytes: None,
     });
 
     // 2. Window Tiling (`palette.cat.window_tiling`)
@@ -3098,6 +3310,8 @@ pub(crate) fn match_command_discovery_for_locale(
             pdf_page: None,
             has_preview: false,
             highlight_ranges: Vec::new(),
+            mtime: None,
+            size_bytes: None,
         });
     }
 
@@ -3302,6 +3516,8 @@ fn match_qa_command(
         pdf_page: None,
         has_preview: false,
         highlight_ranges: Vec::new(),
+        mtime: None,
+        size_bytes: None,
     })
 }
 
@@ -3438,6 +3654,8 @@ fn dictionary_entry_to_row(entry: DictionaryEntry, terms: &[String], is_zh: bool
         pdf_page: None,
         has_preview: false,
         highlight_ranges,
+        mtime: None,
+        size_bytes: None,
     }
 }
 
@@ -3515,6 +3733,8 @@ fn bookmark_to_row(b: IndexedBookmark, terms: &[String], is_zh: bool) -> ResultR
         pdf_page: None,
         has_preview: false,
         highlight_ranges,
+        mtime: None,
+        size_bytes: None,
     }
 }
 
@@ -3567,6 +3787,8 @@ pub(crate) fn browser_tab_to_row(
         pdf_page: None,
         has_preview: false,
         highlight_ranges,
+        mtime: None,
+        size_bytes: None,
     }
 }
 
@@ -3590,6 +3812,8 @@ pub(crate) fn browser_tab_empty_row(locale: &str, is_zh: bool) -> ResultRow {
         pdf_page: None,
         has_preview: false,
         highlight_ranges: Vec::new(),
+        mtime: None,
+        size_bytes: None,
     }
 }
 
@@ -3616,6 +3840,8 @@ fn browser_tab_loading_row(is_zh: bool) -> ResultRow {
         pdf_page: None,
         has_preview: false,
         highlight_ranges: Vec::new(),
+        mtime: None,
+        size_bytes: None,
     }
 }
 
@@ -3803,6 +4029,8 @@ fn script_to_row(s: ScriptEntryView, terms: &[String], is_zh: bool) -> ResultRow
         pdf_page: None,
         has_preview: false,
         highlight_ranges,
+        mtime: None,
+        size_bytes: None,
     }
 }
 
@@ -3813,10 +4041,41 @@ struct ParsedFileQuery {
     paths: Vec<String>,
     extensions: Vec<String>,
     structured: Vec<String>,
+    sort: SearchSort,
+}
+
+/// Resolves the effective file [`SearchSort`] for a raw launcher query and UI sort state.
+pub(crate) fn effective_file_sort_for_query(
+    raw: &str,
+    scoped_directory: Option<&str>,
+    ui_sort: SearchSort,
+) -> SearchSort {
+    ParsedFileQuery::parse(raw.trim(), scoped_directory).effective_sort(ui_sort)
+}
+
+/// Strips any unquoted inline sort tokens (`size:desc`, `time:asc`, `sort:...`, etc.)
+/// recognized by [`SearchSort::parse_token`] from a file search query, returning
+/// `(cleaned_query, changed)`.
+pub(crate) fn strip_inline_sort_tokens(raw: &str) -> (String, bool) {
+    let tokens = tokenize_query(raw);
+    let mut kept = Vec::with_capacity(tokens.len());
+    let mut changed = false;
+    for token in tokens {
+        if SearchSort::parse_token(&token).is_some() {
+            changed = true;
+        } else {
+            kept.push(token);
+        }
+    }
+    if !changed {
+        return (raw.to_string(), false);
+    }
+    (kept.join(" "), true)
 }
 
 /// Returns `true` when the trailing search token should display inline structured-filter
-/// autocomplete chips (`size:`, `modified:`, `kind:`, `ext:`).
+/// autocomplete chips (`size:`, `modified:`, `time:`, `kind:`, `ext:`; plus quiet `sort:`
+/// completion only after an explicit colon).
 pub fn has_query_filter_hints(raw: &str) -> bool {
     if raw.is_empty() || raw.ends_with(char::is_whitespace) {
         return false;
@@ -3882,6 +4141,9 @@ pub fn has_query_filter_hints(raw: &str) -> bool {
             | "mti"
             | "mtim"
             | "mtime"
+            | "ti"
+            | "tim"
+            | "time"
             | "k"
             | "ki"
             | "kin"
@@ -3889,40 +4151,109 @@ pub fn has_query_filter_hints(raw: &str) -> bool {
             | "e"
             | "ex"
             | "ext"
+            | "big"
+            | "largest"
+            | "small"
+            | "smallest"
+            | "new"
+            | "newest"
+            | "old"
+            | "oldest"
     ) {
         return true;
     }
-    if let Some(val) = lower
+    let normalized = lower.replace('：', ":");
+    if let Some(val) = normalized
         .strip_prefix("size:")
-        .or_else(|| lower.strip_prefix("sz:"))
-        .or_else(|| lower.strip_prefix("s:"))
+        .or_else(|| normalized.strip_prefix("sz:"))
+        .or_else(|| normalized.strip_prefix("s:"))
     {
+        if matches!(
+            val,
+            "desc" | "asc" | "big" | "small" | "large" | "largest" | "smallest" | "max" | "min"
+        ) {
+            return false;
+        }
         return val.is_empty()
-            || [">10mb", ">100mb", "<1mb", "1mb..50mb"]
-                .iter()
-                .any(|p| p.starts_with(val) && *p != val);
+            || [
+                ">10mb",
+                ">100mb",
+                "<1mb",
+                "1mb..50mb",
+                "desc",
+                "asc",
+                "big",
+                "small",
+                "large",
+                "largest",
+                "smallest",
+                "max",
+                "min",
+            ]
+            .iter()
+            .any(|p| p.starts_with(val) && *p != val);
     }
-    if let Some(val) = lower
+    if let Some(val) = normalized
         .strip_prefix("modified:")
-        .or_else(|| lower.strip_prefix("mtime:"))
-        .or_else(|| lower.strip_prefix("date:"))
-        .or_else(|| lower.strip_prefix("mod:"))
-        .or_else(|| lower.strip_prefix("m:"))
+        .or_else(|| normalized.strip_prefix("mtime:"))
+        .or_else(|| normalized.strip_prefix("time:"))
+        .or_else(|| normalized.strip_prefix("date:"))
+        .or_else(|| normalized.strip_prefix("mod:"))
+        .or_else(|| normalized.strip_prefix("m:"))
     {
+        if matches!(
+            val,
+            "today"
+                | "yesterday"
+                | "week"
+                | "month"
+                | "7d"
+                | "30d"
+                | "desc"
+                | "asc"
+                | "new"
+                | "old"
+                | "newest"
+                | "oldest"
+                | "latest"
+                | "recent"
+        ) {
+            return false;
+        }
         return val.is_empty()
-            || ["today", "yesterday", "week", "7d", "30d"]
-                .iter()
-                .any(|p| p.starts_with(val) && *p != val);
+            || [
+                "today",
+                "yesterday",
+                "week",
+                "7d",
+                "30d",
+                "desc",
+                "asc",
+                "new",
+                "old",
+                "newest",
+                "oldest",
+                "latest",
+                "recent",
+            ]
+            .iter()
+            .any(|p| p.starts_with(val) && *p != val);
     }
-    if let Some(val) = lower.strip_prefix("kind:") {
+    if let Some(val) = normalized.strip_prefix("kind:") {
         return val.is_empty()
             || ["folder", "doc", "image", "video", "code", "archive"]
                 .iter()
                 .any(|p| p.starts_with(val) && *p != val);
     }
-    if let Some(val) = lower.strip_prefix("ext:") {
+    if let Some(val) = normalized.strip_prefix("ext:") {
         return val.is_empty()
             || ["pdf", "md", "docx", "xlsx", "png"]
+                .iter()
+                .any(|p| p.starts_with(val) && *p != val);
+    }
+    if let Some(val) = normalized.strip_prefix("sort:") {
+        return val.is_empty()
+            || ["time", "time-asc", "size", "size-asc"]
                 .iter()
                 .any(|p| p.starts_with(val) && *p != val);
     }
@@ -3952,6 +4283,7 @@ fn is_structured_filter_token(lower: &str) -> bool {
     if let Some(raw) = lower
         .strip_prefix("modified:")
         .or_else(|| lower.strip_prefix("mtime:"))
+        .or_else(|| lower.strip_prefix("time:"))
         .or_else(|| lower.strip_prefix("date:"))
         .or_else(|| lower.strip_prefix("mod:"))
         .or_else(|| lower.strip_prefix("m:"))
@@ -4012,6 +4344,8 @@ impl ParsedFileQuery {
                 } else {
                     words.push(token);
                 }
+            } else if let Some(parsed_sort) = SearchSort::parse_token(&token) {
+                parsed.sort = parsed_sort;
             } else if is_structured_filter_token(&lower) {
                 parsed.structured.push(lower);
             } else {
@@ -4027,6 +4361,15 @@ impl ParsedFileQuery {
             || !self.paths.is_empty()
             || !self.extensions.is_empty()
             || !self.structured.is_empty()
+            || self.sort.is_explicit()
+    }
+
+    fn effective_sort(&self, ui_sort: SearchSort) -> SearchSort {
+        if self.sort.is_explicit() {
+            self.sort
+        } else {
+            ui_sort
+        }
     }
 
     fn single_kind(&self) -> Option<&str> {
@@ -4038,15 +4381,23 @@ impl ParsedFileQuery {
         }
     }
 
-    fn engine_query(&self) -> String {
+    fn engine_query_with_sort(&self, effective_sort: SearchSort) -> String {
         let mut tokens: Vec<String> = self.paths.iter().map(|p| format_engine_path(p)).collect();
         tokens.extend(self.kinds.iter().map(|k| format!("kind:{k}")));
         tokens.extend(self.extensions.iter().cloned());
         tokens.extend(self.structured.iter().cloned());
+        if let Some(sort_tok) = effective_sort.canonical_token() {
+            tokens.push(sort_tok.to_string());
+        }
         if !self.words.is_empty() {
             tokens.push(self.words.clone());
         }
         tokens.join(" ")
+    }
+
+    #[cfg(test)]
+    fn engine_query(&self) -> String {
+        self.engine_query_with_sort(self.sort)
     }
 
     fn highlight_terms(&self) -> Vec<String> {
@@ -4149,6 +4500,8 @@ fn app_to_row(
         pdf_page: None,
         has_preview: false,
         highlight_ranges,
+        mtime: None,
+        size_bytes: None,
     }
 }
 
@@ -4198,6 +4551,8 @@ pub(crate) fn hit_to_row_with_options(
         pdf_page: hit.pdf_page,
         has_preview,
         highlight_ranges,
+        mtime: hit.mtime,
+        size_bytes: hit.size_bytes,
     }
 }
 
@@ -4814,6 +5169,8 @@ mod tests {
             document_stamp: None,
             pdf_page: None,
             score: Some(1.0),
+            mtime: None,
+            size_bytes: None,
         };
         let placeholder_row = hit_to_row(fake_placeholder_hit, &[], &file_icons);
         let alias_row =
@@ -5941,6 +6298,8 @@ mod tests {
             pdf_page: None,
             has_preview: false,
             highlight_ranges: Vec::new(),
+            mtime: None,
+            size_bytes: None,
         });
 
         let name_hits = engine.search("青松月报", Mode::Name, MAX_RESULTS).unwrap();
@@ -5958,6 +6317,7 @@ mod tests {
             None,
             0,
             MAX_RESULTS,
+            SearchSort::Relevance,
         );
 
         assert_eq!(fused.rows.len(), MAX_RESULTS);
@@ -6025,6 +6385,8 @@ mod tests {
             document_stamp: None,
             pdf_page: None,
             score: Some(0.82),
+            mtime: None,
+            size_bytes: None,
         };
 
         let changed = merge_semantic_hits_into_rows(
@@ -6073,6 +6435,8 @@ mod tests {
             document_stamp: None,
             pdf_page: None,
             score: Some(0.75),
+            mtime: None,
+            size_bytes: None,
         };
         let changed_when_full = merge_semantic_hits_into_rows(
             vec![extra_sem],
@@ -6133,6 +6497,8 @@ mod tests {
             document_stamp: None,
             pdf_page,
             score: None,
+            mtime: None,
+            size_bytes: None,
         };
         let mut rows = vec![
             hit_to_row_with_options(
@@ -6515,6 +6881,7 @@ mod tests {
             None,
             0,
             MAX_RESULTS,
+            SearchSort::Relevance,
         );
         assert_eq!(fused_empty.rows.len(), 1);
         assert!(is_web_fallback_row(&fused_empty.rows[0]));
@@ -6529,6 +6896,8 @@ mod tests {
             pdf_page: None,
             availability: "local".to_string(),
             document_stamp: None,
+            mtime: None,
+            size_bytes: None,
         };
         let fused_with_hit = fuse_lane2_lexical_rows(
             vec![fallback_row],
@@ -6540,6 +6909,7 @@ mod tests {
             None,
             0,
             MAX_RESULTS,
+            SearchSort::Relevance,
         );
         assert_eq!(fused_with_hit.rows.len(), 1);
         assert_eq!(fused_with_hit.rows[0].kind, ResultKind::File);
@@ -6584,6 +6954,8 @@ mod tests {
             pdf_page: None,
             availability: "local".to_string(),
             document_stamp: None,
+            mtime: None,
+            size_bytes: None,
         };
         let mut row = hit_to_row_with_options(hit, &[], &file_icons, true, true);
         assert!(!row.has_preview);
@@ -6603,6 +6975,8 @@ mod tests {
             pdf_page: None,
             availability: "placeholder".to_string(),
             document_stamp: None,
+            mtime: None,
+            size_bytes: None,
         };
         let mut placeholder_row =
             hit_to_row_with_options(placeholder_hit, &[], &file_icons, false, true);
@@ -6867,6 +7241,431 @@ mod tests {
         )
         .expect("lane2 plan");
         assert!(!plan_off.allow_tab_blend);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parsed_file_query_sort_tokens_last_wins_and_filter_hints() {
+        let q1 = ParsedFileQuery::parse("report sort:time", None);
+        assert_eq!(q1.words, "report");
+        assert_eq!(q1.sort, SearchSort::TimeDesc);
+        assert!(q1.is_filtered());
+        assert_eq!(q1.engine_query(), "time:desc report");
+
+        // Last-wins across multiple sort tokens and full-width colon.
+        let q2 = ParsedFileQuery::parse("report sort:time sort：size-asc", None);
+        assert_eq!(q2.words, "report");
+        assert_eq!(q2.sort, SearchSort::SizeAsc);
+        assert!(q2.is_filtered());
+        assert_eq!(q2.engine_query(), "size:asc report");
+
+        // Explicit sort:relevance overrides earlier sort token back to Relevance.
+        let q3 = ParsedFileQuery::parse("report sort:size sort:relevance", None);
+        assert_eq!(q3.words, "report");
+        assert_eq!(q3.sort, SearchSort::Relevance);
+        assert!(!q3.is_filtered());
+        assert_eq!(q3.engine_query(), "report");
+
+        // Scheme A reused filter prefixes compose cleanly with structured filters.
+        let q_combo_1 = ParsedFileQuery::parse("m:7d s:desc", None);
+        assert!(q_combo_1.words.is_empty());
+        assert_eq!(q_combo_1.structured, vec!["m:7d"]);
+        assert_eq!(q_combo_1.sort, SearchSort::SizeDesc);
+        assert!(q_combo_1.is_filtered());
+        assert_eq!(q_combo_1.engine_query(), "m:7d size:desc");
+
+        let q_combo_2 = ParsedFileQuery::parse("s:>10mb time:desc", None);
+        assert!(q_combo_2.words.is_empty());
+        assert_eq!(q_combo_2.structured, vec!["s:>10mb"]);
+        assert_eq!(q_combo_2.sort, SearchSort::TimeDesc);
+        assert!(q_combo_2.is_filtered());
+        assert_eq!(q_combo_2.engine_query(), "s:>10mb time:desc");
+
+        let q_time_filter = ParsedFileQuery::parse("time:today", None);
+        assert!(q_time_filter.words.is_empty());
+        assert_eq!(q_time_filter.structured, vec!["time:today"]);
+        assert_eq!(q_time_filter.sort, SearchSort::Relevance);
+        assert!(q_time_filter.is_filtered());
+        assert_eq!(q_time_filter.engine_query(), "time:today");
+
+        let q_time_date = ParsedFileQuery::parse("report time:2026-01-01", None);
+        assert_eq!(q_time_date.words, "report");
+        assert_eq!(q_time_date.structured, vec!["time:2026-01-01"]);
+        assert_eq!(q_time_date.sort, SearchSort::Relevance);
+        assert!(q_time_date.is_filtered());
+
+        // UI sort fallback applies when inline sort is absent, but inline explicit sort wins.
+        let q_plain = ParsedFileQuery::parse("report", None);
+        assert_eq!(
+            q_plain.effective_sort(SearchSort::SizeDesc),
+            SearchSort::SizeDesc
+        );
+        assert_eq!(
+            q_plain.engine_query_with_sort(SearchSort::SizeDesc),
+            "size:desc report"
+        );
+        assert_eq!(
+            q1.effective_sort(SearchSort::SizeDesc),
+            SearchSort::TimeDesc
+        );
+
+        // Bare sort token produces non-empty engine query without words.
+        let q_bare = ParsedFileQuery::parse("s:desc", None);
+        assert!(q_bare.words.is_empty());
+        assert_eq!(q_bare.sort, SearchSort::SizeDesc);
+        assert!(q_bare.is_filtered());
+        assert_eq!(q_bare.engine_query(), "size:desc");
+
+        // Strip inline sort tokens strips ONLY sort tokens and preserves filter tokens & quoted literals.
+        assert_eq!(
+            strip_inline_sort_tokens("report sort:time ext:pdf"),
+            ("report ext:pdf".to_string(), true)
+        );
+        assert_eq!(
+            strip_inline_sort_tokens("m:7d s:desc"),
+            ("m:7d".to_string(), true)
+        );
+        assert_eq!(
+            strip_inline_sort_tokens("s:>10mb time:desc"),
+            ("s:>10mb".to_string(), true)
+        );
+        assert_eq!(
+            strip_inline_sort_tokens("time:today report"),
+            ("time:today report".to_string(), false)
+        );
+        assert_eq!(
+            strip_inline_sort_tokens("\"sort:time\" report"),
+            ("\"sort:time\" report".to_string(), false)
+        );
+
+        // Filter hints for HWND height expansion (Scheme A + quiet `sort:` colon fallback).
+        for raw in [
+            "ti",
+            "tim",
+            "time",
+            "time:",
+            "time：",
+            "time:d",
+            "time:a",
+            "time:t",
+            "m:d",
+            "m:a",
+            "s:d",
+            "s:a",
+            "size:d",
+            "size:a",
+            "report s:d",
+            "report time:d",
+            "sort:",
+            "sort：",
+            "report sort:t",
+            "sort:s",
+            "sort:time",
+        ] {
+            assert!(
+                has_query_filter_hints(raw),
+                "expected filter hints for `{raw}`"
+            );
+        }
+        for raw in [
+            "so",
+            "sor",
+            "sort",
+            "report sort",
+            "size:desc",
+            "size:asc",
+            "s:desc",
+            "time:desc",
+            "time:asc",
+            "m:desc",
+            "time:today",
+            "sort:time-asc",
+            "sort:size-asc",
+            "cb sort:",
+            "img sort:",
+        ] {
+            assert!(
+                !has_query_filter_hints(raw),
+                "did not expect filter hints for `{raw}`"
+            );
+        }
+    }
+
+    #[test]
+    fn fuse_lane2_lexical_rows_explicit_sort_skips_frecency_and_enforces_nulls_last() {
+        let root = unique_temp_dir("lumen-win-sort-lane2");
+        let mut frecency = FrecencyStore::load(root.join("frecency.json"));
+        let now_ms = 1_760_000_000_000u64;
+        let file_icons = FileIconCache::new();
+
+        let mk_hit = |path: &str,
+                      name: &str,
+                      kind: &str,
+                      matched_by: &str,
+                      mtime: Option<i64>,
+                      size_bytes: Option<u64>,
+                      snippet: Option<&str>| Hit {
+            path: path.to_string(),
+            name: name.to_string(),
+            kind: kind.to_string(),
+            availability: "local".to_string(),
+            matched_by: matched_by.to_string(),
+            snippet: snippet.map(str::to_string),
+            document_stamp: None,
+            pdf_page: snippet.map(|_| 2),
+            score: Some(1.0),
+            mtime,
+            size_bytes,
+        };
+
+        // Boost oldest/smallest file heavily in frecency; explicit sort MUST ignore frecency!
+        for _ in 0..8 {
+            frecency.record_activation("file:c:\\docs\\old_small.txt", now_ms);
+        }
+
+        let name_hits = vec![
+            mk_hit(
+                r"C:\Docs\old_small.txt",
+                "old_small.txt",
+                "file",
+                "name",
+                Some(100),
+                Some(50),
+                None,
+            ),
+            mk_hit(
+                r"C:\Docs\folder_dir",
+                "folder_dir",
+                "directory",
+                "name",
+                Some(900),
+                None,
+                None,
+            ),
+            mk_hit(
+                r"C:\Docs\no_meta.txt",
+                "no_meta.txt",
+                "file",
+                "name",
+                None,
+                None,
+                None,
+            ),
+            mk_hit(
+                r"C:\Docs\sub\weak_newest.txt",
+                "weak_newest.txt",
+                "file",
+                "path",
+                Some(9999),
+                Some(9999),
+                None,
+            ),
+        ];
+        let text_hits = vec![
+            mk_hit(
+                r"C:\Docs\mid_large.txt",
+                "mid_large.txt",
+                "file",
+                "text",
+                Some(500),
+                Some(5000),
+                Some("body hit"),
+            ),
+            // Dual-matched file enriches snippet + pdf_page without duplicating.
+            mk_hit(
+                r"C:\Docs\old_small.txt",
+                "old_small.txt",
+                "file",
+                "text",
+                Some(100),
+                Some(50),
+                Some("small body"),
+            ),
+        ];
+
+        // TimeDesc: direct hits sorted by mtime DESC (folder_dir 900 -> mid_large 500 -> old_small 100 -> no_meta None),
+        // weak path trailing after direct bucket.
+        let fused_time = fuse_lane2_lexical_rows(
+            Vec::new(),
+            name_hits.clone(),
+            text_hits.clone(),
+            &["docs".to_string()],
+            &file_icons,
+            false,
+            Some(&frecency),
+            now_ms,
+            MAX_RESULTS,
+            SearchSort::TimeDesc,
+        );
+        let time_titles: Vec<&str> = fused_time.rows.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(
+            time_titles,
+            vec![
+                "folder_dir",
+                "mid_large.txt",
+                "old_small.txt",
+                "no_meta.txt",
+                "weak_newest.txt"
+            ]
+        );
+        let old_row = fused_time
+            .rows
+            .iter()
+            .find(|r| r.title == "old_small.txt")
+            .unwrap();
+        assert_eq!(old_row.snippet.as_deref(), Some("small body"));
+        assert_eq!(old_row.pdf_page, Some(2));
+        assert_eq!(old_row.mtime, Some(100));
+        assert_eq!(old_row.size_bytes, Some(50));
+
+        // SizeDesc: direct files sorted by size DESC (mid_large 5000 -> old_small 50),
+        // then directories & None sizes LAST (NULLS LAST), then weak path trailing.
+        let fused_size = fuse_lane2_lexical_rows(
+            Vec::new(),
+            name_hits,
+            text_hits,
+            &["docs".to_string()],
+            &file_icons,
+            false,
+            Some(&frecency),
+            now_ms,
+            MAX_RESULTS,
+            SearchSort::SizeDesc,
+        );
+        let size_titles: Vec<&str> = fused_size.rows.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(size_titles[0], "mid_large.txt");
+        assert_eq!(size_titles[1], "old_small.txt");
+        assert_eq!(size_titles.last().copied(), Some("weak_newest.txt"));
+        assert!(size_titles[2..4].contains(&"folder_dir"));
+        assert!(size_titles[2..4].contains(&"no_meta.txt"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn explicit_file_sort_runs_bare_query_suppresses_non_files_and_populates_row_metadata() {
+        let root = unique_temp_dir("lumen-win-sort-e2e");
+        let docs = root.join("Docs");
+        fs::create_dir_all(&docs).unwrap();
+        let big = docs.join("alpha-huge.txt");
+        let small = docs.join("alpha-tiny.txt");
+        fs::write(&big, "x".repeat(8192)).unwrap();
+        fs::write(&small, "x".repeat(32)).unwrap();
+        let db = root.join("index.sqlite");
+        let scope = Scope {
+            roots: vec![docs.clone()],
+            documents: true,
+            ..Scope::default()
+        };
+        scan(&db, &scope).unwrap();
+        let engine = EngineHandle::open(&db).unwrap();
+
+        let apps = sample_apps();
+        let settings = WinSettings {
+            gemma_semantic_enabled: true,
+            browser_tabs_blend_enabled: true,
+            ..WinSettings::default()
+        };
+        let file_icons = FileIconCache::new();
+        let rates = CurrencyRateSnapshot::fallback();
+        let snippets = SnippetLibrary::load(root.join("snippets.json")).unwrap();
+        let clipboard = ClipboardHistoryStore::load(root.join("cb.json"), 50).unwrap();
+        let bookmarks = BookmarkLibrary::new(true);
+        let scripts = ScriptCatalog::default();
+        let services = SearchServices {
+            engine: &engine,
+            apps: &apps,
+            file_icons: &file_icons,
+            settings: &settings,
+            currency_rates: &rates,
+            snippets: &snippets,
+            clipboard: &clipboard,
+            bookmarks: &bookmarks,
+            scripts: &scripts,
+            captured_context: None,
+            resolved_locale: Some("en"),
+        };
+
+        // 1. Bare `sort:size` returns indexed files ordered largest-first with size_bytes & mtime populated.
+        let bare_rows = evaluate_search_with_options(
+            &QueryState {
+                query: "sort:size".to_string(),
+                ..Default::default()
+            },
+            &services,
+            SearchEvalOptions::default(),
+        );
+        assert!(!bare_rows.is_empty());
+        assert!(bare_rows.iter().all(|r| r.kind == ResultKind::File));
+        let huge_idx = bare_rows
+            .iter()
+            .position(|r| r.title == "alpha-huge.txt")
+            .unwrap();
+        let tiny_idx = bare_rows
+            .iter()
+            .position(|r| r.title == "alpha-tiny.txt")
+            .unwrap();
+        assert!(
+            huge_idx < tiny_idx,
+            "SizeDesc must rank 8KB file before 32B file"
+        );
+        assert_eq!(bare_rows[huge_idx].size_bytes, Some(8192));
+        assert!(bare_rows[huge_idx].mtime.is_some());
+
+        // 2. Bare empty query with UI `file_sort: SizeAsc` also executes global file search (smallest first).
+        let ui_asc_rows = evaluate_search_with_options(
+            &QueryState::default(),
+            &services,
+            SearchEvalOptions {
+                file_sort: SearchSort::SizeAsc,
+                ..Default::default()
+            },
+        );
+        let tiny_asc = ui_asc_rows
+            .iter()
+            .position(|r| r.title == "alpha-tiny.txt")
+            .unwrap();
+        let huge_asc = ui_asc_rows
+            .iter()
+            .position(|r| r.title == "alpha-huge.txt")
+            .unwrap();
+        assert!(
+            tiny_asc < huge_asc,
+            "SizeAsc must rank 32B file before 8KB file"
+        );
+
+        // 3. Explicit sort suppresses calc, apps, AI suggest, and web fallback.
+        let calc_suppressed = evaluate_search_with_options(
+            &QueryState {
+                query: "2+2".to_string(),
+                ..Default::default()
+            },
+            &services,
+            SearchEvalOptions {
+                file_sort: SearchSort::TimeDesc,
+                ..Default::default()
+            },
+        );
+        assert!(calc_suppressed.iter().all(|r| r.kind == ResultKind::File));
+
+        // 4. Lane 2 plan skips Mode::Text for bare `sort:size` and disables semantic & tab blend.
+        let bare_plan = plan_lane2_query_with_sort(
+            &QueryState {
+                query: "sort:size".to_string(),
+                ..Default::default()
+            },
+            SearchSort::Relevance,
+            &settings,
+            None,
+        )
+        .expect("bare sort:size produces Lane 2 plan");
+        assert_eq!(bare_plan.engine_query, "size:desc");
+        assert_eq!(bare_plan.effective_sort, SearchSort::SizeDesc);
+        assert!(bare_plan.allow_name);
+        assert!(!bare_plan.allow_text);
+        assert!(!bare_plan.allow_semantic);
+        assert!(!bare_plan.allow_tab_blend);
 
         let _ = fs::remove_dir_all(&root);
     }

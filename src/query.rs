@@ -38,6 +38,7 @@ pub(super) struct Terms {
     pub paths: Vec<String>,
     pub modified: Option<NumRange<i64>>,
     pub size: Option<NumRange<u64>>,
+    pub sort: lumen_domain::SearchSort,
     pub conflicting: bool,
     quoted: bool,
 }
@@ -58,6 +59,7 @@ impl Terms {
             && path_prefix(query).is_none()
             && parse_modified_filter_at(query, now_epoch).is_none()
             && parse_size_filter(query).is_none()
+            && lumen_domain::SearchSort::parse_token(query).is_none()
             && pinyin::legacy(query).is_none()
         {
             return None;
@@ -101,6 +103,7 @@ impl Terms {
                     && path_prefix(word).is_none()
                     && parse_modified_filter_at(word, now_epoch).is_none()
                     && parse_size_filter(word).is_none()
+                    && lumen_domain::SearchSort::parse_token(word).is_none()
                     && explicit_extension(word).is_none()
                     && !common_extension(word))
         });
@@ -131,6 +134,10 @@ impl Terms {
                 } else {
                     terms.size = Some(range);
                 }
+                continue;
+            }
+            if !quoted && let Some(sort) = lumen_domain::SearchSort::parse_token(&word) {
+                terms.sort = sort;
                 continue;
             }
             let ext = if quoted {
@@ -165,6 +172,7 @@ impl Terms {
             && self.paths.is_empty()
             && self.modified.is_none()
             && self.size.is_none()
+            && !self.sort.is_explicit()
     }
 
     pub(super) fn permits_semantic(&self) -> bool {
@@ -173,6 +181,7 @@ impl Terms {
             && self.paths.is_empty()
             && self.modified.is_none()
             && self.size.is_none()
+            && !self.sort.is_explicit()
             && !self.quoted
     }
 
@@ -283,6 +292,7 @@ pub(super) fn parse_modified_filter_at(word: &str, now_epoch: i64) -> Option<Num
     let raw = word
         .strip_prefix("modified:")
         .or_else(|| word.strip_prefix("mtime:"))
+        .or_else(|| word.strip_prefix("time:"))
         .or_else(|| word.strip_prefix("date:"))
         .or_else(|| word.strip_prefix("mod:"))
         .or_else(|| word.strip_prefix("m:"))?;
@@ -788,7 +798,7 @@ pub(super) fn search(
     let hits = match mode {
         Mode::Name => name_hits,
         Mode::Text => text_hits,
-        Mode::All => crate::fuse_lexical_hits(name_hits, text_hits, limit),
+        Mode::All => crate::fuse_lexical_hits(name_hits, text_hits, terms.sort, limit),
         Mode::Semantic => Vec::new(),
     };
     if let Some(tx) = tx {
@@ -933,10 +943,63 @@ fn find_names_with_sep(
     } else {
         field_rank.clone()
     };
-    let mtime_order = if name_fast::has_mtime(conn)? {
-        "i.mtime DESC,"
+    let has_mtime = name_fast::has_mtime(conn)?;
+    let has_item_size = name_fast::has_item_size(conn)?;
+    let mtime_select = if has_mtime { "i.mtime" } else { "0" };
+    let (size_select, size_join) = if has_item_size {
+        ("s.bytes", "LEFT JOIN item_size s ON s.id=i.id")
     } else {
-        ""
+        ("NULL", "")
+    };
+    let order_by = match terms.sort {
+        lumen_domain::SearchSort::Relevance => {
+            let mtime_order = if has_mtime { "i.mtime DESC," } else { "" };
+            format!("(best>=4),worst,best,total,{mtime_order}length(i.display),i.path")
+        }
+        lumen_domain::SearchSort::TimeDesc => {
+            if has_mtime {
+                "(best>=4),CASE WHEN i.mtime>0 THEN 0 ELSE 1 END,i.mtime DESC,length(i.display),i.path"
+                    .to_owned()
+            } else {
+                "(best>=4),length(i.display),i.path".to_owned()
+            }
+        }
+        lumen_domain::SearchSort::TimeAsc => {
+            if has_mtime {
+                "(best>=4),CASE WHEN i.mtime>0 THEN 0 ELSE 1 END,i.mtime ASC,length(i.display),i.path"
+                    .to_owned()
+            } else {
+                "(best>=4),length(i.display),i.path".to_owned()
+            }
+        }
+        lumen_domain::SearchSort::SizeDesc => {
+            let mtime_tie = if has_mtime {
+                "CASE WHEN i.mtime>0 THEN 0 ELSE 1 END,i.mtime DESC,"
+            } else {
+                ""
+            };
+            if has_item_size {
+                format!(
+                    "(best>=4),CASE WHEN i.kind='file' AND s.bytes IS NOT NULL THEN 0 ELSE 1 END,CASE WHEN i.kind='file' THEN s.bytes END DESC,{mtime_tie}length(i.display),i.path"
+                )
+            } else {
+                format!("(best>=4),{mtime_tie}length(i.display),i.path")
+            }
+        }
+        lumen_domain::SearchSort::SizeAsc => {
+            let mtime_tie = if has_mtime {
+                "CASE WHEN i.mtime>0 THEN 0 ELSE 1 END,i.mtime DESC,"
+            } else {
+                ""
+            };
+            if has_item_size {
+                format!(
+                    "(best>=4),CASE WHEN i.kind='file' AND s.bytes IS NOT NULL THEN 0 ELSE 1 END,CASE WHEN i.kind='file' THEN s.bytes END ASC,{mtime_tie}length(i.display),i.path"
+                )
+            } else {
+                format!("(best>=4),{mtime_tie}length(i.display),i.path")
+            }
+        }
     };
     let filters = terms.filters_for_conn(conn, windows_sep)?;
     let paths = serde_json::to_string(&terms.paths)?;
@@ -944,11 +1007,13 @@ fn find_names_with_sep(
         "SELECT i.path,i.display,i.kind,i.availability,
                 coalesce((SELECT max({field_rank}) FROM json_each(?1) t),0) AS worst,
                 coalesce((SELECT min({leaf_rank}) FROM json_each(?1) t),0) AS best,
-                coalesce((SELECT sum({field_rank}) FROM json_each(?1) t),0) AS total
-         FROM {from}
+                coalesce((SELECT sum({field_rank}) FROM json_each(?1) t),0) AS total,
+                {mtime_select},
+                {size_select}
+         FROM {from} {size_join}
          WHERE ?3 IS NOT NULL AND ?5 IS NOT NULL AND i.availability<>'unverified' AND {SUFFIX_FILTER}
            {filters} AND NOT EXISTS (SELECT 1 FROM json_each(?1) t WHERE {field_rank}=5)
-         ORDER BY (best>=4),worst,best,total,{mtime_order}length(i.display),i.path LIMIT ?4"
+         ORDER BY {order_by} LIMIT ?4"
     );
     let mut stmt = conn.prepare_cached(&sql)?;
     let rows = stmt.query_map(
@@ -963,7 +1028,11 @@ fn find_names_with_sep(
             } else {
                 "name"
             };
-            row_hit(row, reason)
+            let mut hit = row_hit(row, reason)?;
+            let mtime: i64 = row.get(7)?;
+            let size_bytes: Option<i64> = row.get(8)?;
+            crate::apply_hit_meta(&mut hit, mtime, size_bytes);
+            Ok(hit)
         },
     )?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1029,14 +1098,67 @@ fn find_text(conn: &Connection, terms: &Terms, words: &str, limit: usize) -> Res
             None,
         )
     };
+    let has_mtime = name_fast::has_mtime(conn)?;
+    let has_item_size = name_fast::has_item_size(conn)?;
+    let mtime_select = if has_mtime { "i.mtime" } else { "0" };
+    let (size_select, size_join) = if has_item_size {
+        ("s.bytes", "LEFT JOIN item_size s ON s.id=i.id")
+    } else {
+        ("NULL", "")
+    };
+    let order_by = match terms.sort {
+        lumen_domain::SearchSort::Relevance => order.to_owned(),
+        lumen_domain::SearchSort::TimeDesc => {
+            if has_mtime {
+                "CASE WHEN i.mtime>0 THEN 0 ELSE 1 END,i.mtime DESC,i.path".to_owned()
+            } else {
+                "i.path".to_owned()
+            }
+        }
+        lumen_domain::SearchSort::TimeAsc => {
+            if has_mtime {
+                "CASE WHEN i.mtime>0 THEN 0 ELSE 1 END,i.mtime ASC,i.path".to_owned()
+            } else {
+                "i.path".to_owned()
+            }
+        }
+        lumen_domain::SearchSort::SizeDesc => {
+            let mtime_tie = if has_mtime {
+                "CASE WHEN i.mtime>0 THEN 0 ELSE 1 END,i.mtime DESC,"
+            } else {
+                ""
+            };
+            if has_item_size {
+                format!(
+                    "CASE WHEN i.kind='file' AND s.bytes IS NOT NULL THEN 0 ELSE 1 END,CASE WHEN i.kind='file' THEN s.bytes END DESC,{mtime_tie}i.path"
+                )
+            } else {
+                format!("{mtime_tie}i.path")
+            }
+        }
+        lumen_domain::SearchSort::SizeAsc => {
+            let mtime_tie = if has_mtime {
+                "CASE WHEN i.mtime>0 THEN 0 ELSE 1 END,i.mtime DESC,"
+            } else {
+                ""
+            };
+            if has_item_size {
+                format!(
+                    "CASE WHEN i.kind='file' AND s.bytes IS NOT NULL THEN 0 ELSE 1 END,CASE WHEN i.kind='file' THEN s.bytes END ASC,{mtime_tie}i.path"
+                )
+            } else {
+                format!("{mtime_tie}i.path")
+            }
+        }
+    };
     let filters = terms.filters_for_conn(conn, cfg!(windows))?;
     let paths = serde_json::to_string(&terms.paths)?;
     let sql = format!(
-        "SELECT i.path,i.display,i.kind,i.availability,d.body,{stamp} AS document_stamp,d.id
-         FROM {from} {state_join}
+        "SELECT i.path,i.display,i.kind,i.availability,d.body,{stamp} AS document_stamp,d.id,{mtime_select},{size_select}
+         FROM {from} {state_join} {size_join}
          WHERE ?3 IS NOT NULL AND ?5 IS NOT NULL{gram_clause} AND i.availability<>'unverified' AND {SUFFIX_FILTER}
            {filters} AND NOT EXISTS (SELECT 1 FROM json_each(?1) t WHERE instr(d.normalized,t.value)=0)
-         ORDER BY {order} LIMIT ?4"
+         ORDER BY {order_by} LIMIT ?4"
     );
     type PendingPdfRow = (Hit, Option<(i64, String)>);
     let mut stmt = conn.prepare_cached(&sql)?;
@@ -1044,6 +1166,9 @@ fn find_text(conn: &Connection, terms: &Terms, words: &str, limit: usize) -> Res
         let mut hit = row_hit(row, "text")?;
         let text: String = row.get(4)?;
         hit.document_stamp = read_document_stamp(row)?;
+        let mtime: i64 = row.get(7)?;
+        let size_bytes: Option<i64> = row.get(8)?;
+        crate::apply_hit_meta(&mut hit, mtime, size_bytes);
         let is_stamped_pdf = hit.document_stamp.is_some()
             && crate::index::DocumentKind::for_path(std::path::Path::new(&hit.path))
                 == Some(crate::index::DocumentKind::Pdf);
@@ -1524,6 +1649,286 @@ mod tests {
 
         let recent = session.recent_files(5)?;
         assert!(!recent.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn search_sort_global_topk_nulls_last_bare_last_wins_and_mode_all_parity() -> Result<()> {
+        // 1. Token parsing: bare sort, last-wins, quoted literal, disables semantic.
+        let bare = Terms::parse("sort:size").unwrap();
+        assert_eq!(bare.sort, lumen_domain::SearchSort::SizeDesc);
+        assert!(bare.words.is_empty());
+        assert!(!bare.is_empty());
+        assert!(!bare.permits_semantic());
+        assert!(!allows_semantic("report sort:time"));
+        assert!(!allows_semantic("sort:size"));
+
+        let last_wins = Terms::parse("report sort:time sort:size").unwrap();
+        assert_eq!(last_wins.sort, lumen_domain::SearchSort::SizeDesc);
+        assert_eq!(last_wins.words, vec!["report"]);
+        assert!(!last_wins.conflicting);
+
+        let quoted = Terms::parse("\"sort:size\"").unwrap();
+        assert_eq!(quoted.sort, lumen_domain::SearchSort::Relevance);
+        assert_eq!(quoted.words, vec!["sort:size"]);
+
+        // 2. Global Top-K truthfulness + strict NULLS LAST across BOTH SoA NameIndex and SQLite.
+        let dir = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-query-sort-topk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let db = dir.join("index.sqlite");
+        let (writer, _) = crate::open_write(&db, false)?;
+
+        let mut next_id = 1_i64;
+        let mut insert_item = |path: &str,
+                               display: &str,
+                               kind: &str,
+                               mtime: i64,
+                               size_bytes: Option<i64>|
+         -> Result<i64> {
+            let id = next_id;
+            next_id += 1;
+            writer.execute(
+                "INSERT INTO item VALUES(?1,?2,?3,?4,'local',?5,'','',?6,?7)",
+                params![id, path, display, kind, norm(display), norm(path), mtime],
+            )?;
+            if let Some(bytes) = size_bytes {
+                writer.execute(
+                    "INSERT INTO item_size(id, bytes) VALUES(?1, ?2)",
+                    params![id, bytes],
+                )?;
+            }
+            Ok(id)
+        };
+
+        // Insert 85 prefix-matching files (`report_00.txt` .. `report_84.txt`) with moderate size/mtime,
+        // PLUS one buried substring match (`zzzz_middle_report_champion.bin`) that ranks well outside
+        // relevance Top-10 yet is BOTH largest and newest!
+        for i in 0..85 {
+            let name = format!("report_{i:02}.txt");
+            let path = format!("/scope/{name}");
+            insert_item(
+                &path,
+                &name,
+                "file",
+                1_700_000_000 + i64::from(i) * 10,
+                Some(2_000 + i64::from(i) * 100),
+            )?;
+        }
+        let champion_id = insert_item(
+            "/scope/zzzz_middle_report_champion.bin",
+            "zzzz_middle_report_champion.bin",
+            "file",
+            1_700_999_999,
+            Some(500_000_000),
+        )?;
+        let _oldest_smallest_id = insert_item(
+            "/scope/zzzz_middle_report_tiny_old.txt",
+            "zzzz_middle_report_tiny_old.txt",
+            "file",
+            1_600_000_001,
+            Some(12),
+        )?;
+        // Edge-case NULLS LAST rows: directory, unknown-size file, and mtime == 0 file.
+        insert_item(
+            "/scope/report_dir",
+            "report_dir",
+            "directory",
+            1_700_500_000,
+            None,
+        )?;
+        insert_item(
+            "/scope/report_unknown_size.txt",
+            "report_unknown_size.txt",
+            "file",
+            1_700_400_000,
+            None,
+        )?;
+        insert_item(
+            "/scope/report_zero_mtime.txt",
+            "report_zero_mtime.txt",
+            "file",
+            0,
+            Some(4_096),
+        )?;
+
+        // Mode::All test rows: a body-only doc that is HUGE and NEW, plus a weak-path name hit
+        // that also matches in document body (must promote to direct!).
+        let huge_body_id = insert_item(
+            "/scope/notes_archive.md",
+            "notes_archive.md",
+            "file",
+            1_700_999_998,
+            Some(400_000_000),
+        )?;
+        let promoted_weak_id = insert_item(
+            "/scope/report/nested_summary.md",
+            "nested_summary.md",
+            "file",
+            1_700_999_997,
+            Some(300_000_000),
+        )?;
+        for (doc_id, body) in [
+            (champion_id, "champion report body"),
+            (huge_body_id, "quarterly report summary inside body"),
+            (promoted_weak_id, "nested report body match"),
+        ] {
+            writer.execute(
+                "INSERT INTO document(id, body, normalized) VALUES(?1, ?2, ?3)",
+                params![doc_id, body, norm(body)],
+            )?;
+        }
+        writer.execute_batch(
+            "INSERT INTO name_fts(rowid,name,full,initials,searchable_path)
+             SELECT id,name,full,initials,searchable_path FROM item;
+             INSERT INTO content_fts(content_fts) VALUES('rebuild');",
+        )?;
+        drop(writer);
+
+        let reader = crate::open_read(&db)?;
+        let (_, soa) = name_fast::SoaNameIndex::load(
+            &db,
+            &std::sync::atomic::AtomicBool::new(false),
+            64 << 20,
+        )?
+        .unwrap();
+
+        // Confirm champion is outside relevance Top-10.
+        let rel_soa = soa.search("report", None, 10);
+        assert!(
+            !rel_soa
+                .iter()
+                .any(|h| h.name == "zzzz_middle_report_champion.bin"),
+            "champion should rank outside relevance Top-10"
+        );
+
+        // Global Top-K truthfulness for BOTH `sort:size` and `sort:time` (limit=10) in SoA and SQLite.
+        for q in [
+            "report sort:size",
+            "report sort:time",
+            "sort:size",
+            "sort:time",
+        ] {
+            let nq = norm(q);
+            let t = Terms::parse(&nq).unwrap();
+            let sql_hits = search(&reader, &t, Mode::Name, 10, None)?;
+            let soa_hits = soa.search_with_fuzzy(&nq, Some(&t), 10);
+            assert_eq!(sql_hits.len(), 10, "sql len for {q}");
+            assert_eq!(soa_hits.len(), 10, "soa len for {q}");
+            assert_eq!(
+                sql_hits[0].name, "zzzz_middle_report_champion.bin",
+                "sql #1 mismatch for {q}"
+            );
+            assert_eq!(
+                soa_hits[0].name, "zzzz_middle_report_champion.bin",
+                "soa #1 mismatch for {q}"
+            );
+            assert_eq!(sql_hits[0].mtime, Some(1_700_999_999));
+            assert_eq!(soa_hits[0].mtime, Some(1_700_999_999));
+            assert!(sql_hits[0].size_bytes.is_some());
+            assert!(soa_hits[0].size_bytes.is_some());
+        }
+
+        // Ascending sorts return smallest / oldest first (NOT null/0/dir!) in BOTH SoA and SQLite.
+        for q in ["report sort:size-asc", "report sort:time-asc"] {
+            let nq = norm(q);
+            let t = Terms::parse(&nq).unwrap();
+            let sql_hits = search(&reader, &t, Mode::Name, 10, None)?;
+            let soa_hits = soa.search_with_fuzzy(&nq, Some(&t), 10);
+            assert_eq!(
+                sql_hits[0].name, "zzzz_middle_report_tiny_old.txt",
+                "sql asc #1 mismatch for {q}"
+            );
+            assert_eq!(
+                soa_hits[0].name, "zzzz_middle_report_tiny_old.txt",
+                "soa asc #1 mismatch for {q}"
+            );
+        }
+
+        // Strict NULLS LAST across ALL 4 sort modes on a small subset where every candidate is returned.
+        for (q, last_expected) in [
+            (
+                "report_ sort:size",
+                &["report_dir", "report_unknown_size.txt"][..],
+            ),
+            (
+                "report_ sort:size-asc",
+                &["report_dir", "report_unknown_size.txt"][..],
+            ),
+            ("report_ sort:time", &["report_zero_mtime.txt"][..]),
+            ("report_ sort:time-asc", &["report_zero_mtime.txt"][..]),
+        ] {
+            let nq = norm(q);
+            let t = Terms::parse(&nq).unwrap();
+            let sql_hits = search(&reader, &t, Mode::Name, 100, None)?;
+            let soa_hits = soa.search_with_fuzzy(&nq, Some(&t), 100);
+            let sql_tail: Vec<&str> = sql_hits[sql_hits.len() - last_expected.len()..]
+                .iter()
+                .map(|h| h.name.as_str())
+                .collect();
+            let soa_tail: Vec<&str> = soa_hits[soa_hits.len() - last_expected.len()..]
+                .iter()
+                .map(|h| h.name.as_str())
+                .collect();
+            assert_eq!(sql_tail, last_expected, "sql NULLS LAST failed for {q}");
+            assert_eq!(soa_tail, last_expected, "soa NULLS LAST failed for {q}");
+        }
+
+        // Mode::All monotonic merge: name + text merge by size DESC, preserving snippet and
+        // promoting weak-path + body hit (`nested_summary.md`) to direct!
+        let q_all = norm("report sort:size");
+        let t_all = Terms::parse(&q_all).unwrap();
+        let all_hits = search(&reader, &t_all, Mode::All, 5, None)?;
+        let all_names: Vec<&str> = all_hits.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(
+            &all_names[..3],
+            &[
+                "zzzz_middle_report_champion.bin",
+                "notes_archive.md",
+                "nested_summary.md"
+            ]
+        );
+        assert!(
+            all_hits[0]
+                .snippet
+                .as_deref()
+                .is_some_and(|s| s.contains("champion"))
+        );
+        assert!(
+            all_hits[1]
+                .snippet
+                .as_deref()
+                .is_some_and(|s| s.contains("quarterly"))
+        );
+        assert_eq!(all_hits[2].matched_by, "text");
+        assert!(
+            all_hits[2]
+                .snippet
+                .as_deref()
+                .is_some_and(|s| s.contains("nested"))
+        );
+
+        // Scheme A reused filter prefixes compose orthogonally with filter ranges on the same prefix.
+        let combo_a = Terms::parse_at(&norm("report m:7d s:desc"), 1_760_000_000).unwrap();
+        assert_eq!(combo_a.words, vec!["report"]);
+        assert!(combo_a.modified.is_some());
+        assert!(combo_a.size.is_none());
+        assert_eq!(combo_a.sort, lumen_domain::SearchSort::SizeDesc);
+
+        let combo_b =
+            Terms::parse_at(&norm("s:>10mb time:desc time:today"), 1_760_000_000).unwrap();
+        assert!(combo_b.words.is_empty());
+        assert!(combo_b.size.is_some());
+        assert!(combo_b.modified.is_some());
+        assert_eq!(combo_b.sort, lumen_domain::SearchSort::TimeDesc);
+
+        let bare_reused = Terms::parse_at(&norm("s:desc"), 1_760_000_000).unwrap();
+        assert!(!bare_reused.is_empty());
+        assert_eq!(bare_reused.sort, lumen_domain::SearchSort::SizeDesc);
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

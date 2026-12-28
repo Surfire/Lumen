@@ -27,6 +27,8 @@ struct SearchHit: Decodable, Equatable, Identifiable {
     let snippet: String?
     let document_stamp: String?
     let pdf_page: Int?
+    let mtime: Int64?
+    let size_bytes: UInt64?
 
     init(
         path: String,
@@ -36,7 +38,9 @@ struct SearchHit: Decodable, Equatable, Identifiable {
         matched_by: String,
         snippet: String?,
         document_stamp: String?,
-        pdf_page: Int?
+        pdf_page: Int?,
+        mtime: Int64? = nil,
+        size_bytes: UInt64? = nil
     ) {
         self.path = path
         self.name = name
@@ -46,6 +50,8 @@ struct SearchHit: Decodable, Equatable, Identifiable {
         self.snippet = snippet
         self.document_stamp = document_stamp
         self.pdf_page = pdf_page
+        self.mtime = mtime
+        self.size_bytes = size_bytes
     }
 
     var id: String { path }
@@ -67,7 +73,9 @@ struct SearchHit: Decodable, Equatable, Identifiable {
             matched_by: matched_by,
             snippet: snippet ?? textHit.snippet,
             document_stamp: document_stamp ?? textHit.document_stamp,
-            pdf_page: pdf_page ?? textHit.pdf_page
+            pdf_page: pdf_page ?? textHit.pdf_page,
+            mtime: mtime ?? textHit.mtime,
+            size_bytes: size_bytes ?? textHit.size_bytes
         )
     }
 
@@ -1462,6 +1470,9 @@ struct LexicalFusionOrder: Decodable, Equatable {
 private struct LexicalFusionKeyInput: Encodable {
     let key: String
     let is_weak_path: Bool
+    let mtime: Int64?
+    let size_bytes: UInt64?
+    let is_dir: Bool
 }
 
 private struct LexicalFusionRequest: Encodable {
@@ -1469,6 +1480,7 @@ private struct LexicalFusionRequest: Encodable {
     let text_hits: [LexicalFusionKeyInput]
     let include_weak_paths: Bool
     let limit: Int
+    let sort: SearchSortOrder
 }
 
 private struct LexicalFusionReply: Decodable {
@@ -1481,20 +1493,34 @@ extension LauncherEngine {
         nameHits: [SearchHit],
         textHits: [SearchHit],
         includeWeakPaths: Bool,
-        limit: Int
+        limit: Int,
+        sort: SearchSortOrder = .relevance
     ) -> LexicalFusionOrder? {
         guard limit > 0, (!nameHits.isEmpty || !textHits.isEmpty) else {
             return LexicalFusionOrder(items: [], strong_count: 0)
         }
         let request = LexicalFusionRequest(
             name_hits: nameHits.map {
-                LexicalFusionKeyInput(key: $0.path, is_weak_path: $0.matched_by == "path")
+                LexicalFusionKeyInput(
+                    key: $0.path,
+                    is_weak_path: $0.matched_by == "path",
+                    mtime: $0.mtime,
+                    size_bytes: $0.size_bytes,
+                    is_dir: $0.kind == "directory"
+                )
             },
             text_hits: textHits.map {
-                LexicalFusionKeyInput(key: $0.path, is_weak_path: false)
+                LexicalFusionKeyInput(
+                    key: $0.path,
+                    is_weak_path: false,
+                    mtime: $0.mtime,
+                    size_bytes: $0.size_bytes,
+                    is_dir: $0.kind == "directory"
+                )
             },
             include_weak_paths: includeWeakPaths,
-            limit: limit
+            limit: limit,
+            sort: sort
         )
         guard let reply: LexicalFusionReply = try? CoreFFI.decodeReply(request, call: { ptr in
             lumen_fuse_lexical_lanes_json(ptr)
@@ -1961,71 +1987,83 @@ final class CoreSearchWorker: @unchecked Sendable {
     }
 
     private func decodeBinaryHits(requiredBytes: Int) throws -> [SearchHit] {
+        try binBuffer.withUnsafeBytes { raw in
+            try Self.decodeBinaryHits(from: raw, requiredBytes: requiredBytes)
+        }
+    }
+
+    static func decodeBinaryHits(from raw: UnsafeRawBufferPointer, requiredBytes: Int) throws -> [SearchHit] {
         let headerSize = MemoryLayout<LumenBinHitsHeader>.size
         let recordSize = MemoryLayout<LumenBinHitRecord>.size
-        guard requiredBytes >= headerSize, requiredBytes <= binBuffer.count else {
+        guard requiredBytes >= headerSize, requiredBytes <= raw.count else {
             throw SearchFailure("Truncated binary search reply")
         }
-        return try binBuffer.withUnsafeBytes { raw in
-            let header = raw.loadUnaligned(fromByteOffset: 0, as: LumenBinHitsHeader.self)
-            guard header.magic == UInt32(LUMEN_BIN_MAGIC),
-                  header.version == UInt16(LUMEN_BIN_VERSION) else {
-                throw SearchFailure("Invalid binary search header")
-            }
-            let totalBytes = Int(header.total_bytes)
-            let hitCount = Int(header.hit_count)
-            guard totalBytes >= headerSize,
-                  totalBytes <= requiredBytes,
-                  hitCount >= 0 else {
-                throw SearchFailure("Invalid binary search payload bounds")
-            }
-            let (recordsBytes, overflow) = hitCount.multipliedReportingOverflow(by: recordSize)
-            guard !overflow, recordsBytes <= totalBytes - headerSize else {
-                throw SearchFailure("Invalid binary search record table bounds")
-            }
-
-            func readUTF8(offset: UInt32, length: UInt32) throws -> String {
-                let start = Int(offset)
-                let len = Int(length)
-                guard start >= 0, len >= 0, start <= totalBytes, len <= totalBytes - start else {
-                    throw SearchFailure("Invalid binary search string slice")
-                }
-                guard len > 0 else { return "" }
-                return String(decoding: raw[start..<(start + len)], as: UTF8.self)
-            }
-
-            var hits: [SearchHit] = []
-            hits.reserveCapacity(hitCount)
-            for idx in 0..<hitCount {
-                let recOff = headerSize + idx * recordSize
-                let rec = raw.loadUnaligned(fromByteOffset: recOff, as: LumenBinHitRecord.self)
-                let path = try readUTF8(offset: rec.path_off, length: rec.path_len)
-                let name = try readUTF8(offset: rec.name_off, length: rec.name_len)
-                let kind = try readUTF8(offset: rec.kind_off, length: rec.kind_len)
-                let availability = try readUTF8(offset: rec.availability_off, length: rec.availability_len)
-                let matchedBy = try readUTF8(offset: rec.matched_by_off, length: rec.matched_by_len)
-                let snippet: String? = (rec.flags & UInt32(LUMEN_HIT_FLAG_HAS_SNIPPET)) != 0
-                    ? try readUTF8(offset: rec.snippet_off, length: rec.snippet_len)
-                    : nil
-                let documentStamp: String? = (rec.flags & UInt32(LUMEN_HIT_FLAG_HAS_DOCUMENT_STAMP)) != 0
-                    ? try readUTF8(offset: rec.document_stamp_off, length: rec.document_stamp_len)
-                    : nil
-                let pdfPage: Int? = (rec.flags & UInt32(LUMEN_HIT_FLAG_HAS_PDF_PAGE)) != 0
-                    ? Int(rec.pdf_page)
-                    : nil
-                hits.append(SearchHit(
-                    path: path,
-                    name: name,
-                    kind: kind,
-                    availability: availability,
-                    matched_by: matchedBy,
-                    snippet: snippet,
-                    document_stamp: documentStamp,
-                    pdf_page: pdfPage
-                ))
-            }
-            return hits
+        let header = raw.loadUnaligned(fromByteOffset: 0, as: LumenBinHitsHeader.self)
+        guard header.magic == UInt32(LUMEN_BIN_MAGIC),
+              header.version == UInt16(LUMEN_BIN_VERSION) else {
+            throw SearchFailure("Invalid binary search header")
         }
+        let totalBytes = Int(header.total_bytes)
+        let hitCount = Int(header.hit_count)
+        guard totalBytes >= headerSize,
+              totalBytes <= requiredBytes,
+              hitCount >= 0 else {
+            throw SearchFailure("Invalid binary search payload bounds")
+        }
+        let (recordsBytes, overflow) = hitCount.multipliedReportingOverflow(by: recordSize)
+        guard !overflow, recordsBytes <= totalBytes - headerSize else {
+            throw SearchFailure("Invalid binary search record table bounds")
+        }
+
+        func readUTF8(offset: UInt32, length: UInt32) throws -> String {
+            let start = Int(offset)
+            let len = Int(length)
+            guard start >= 0, len >= 0, start <= totalBytes, len <= totalBytes - start else {
+                throw SearchFailure("Invalid binary search string slice")
+            }
+            guard len > 0 else { return "" }
+            return String(decoding: raw[start..<(start + len)], as: UTF8.self)
+        }
+
+        var hits: [SearchHit] = []
+        hits.reserveCapacity(hitCount)
+        for idx in 0..<hitCount {
+            let recOff = headerSize + idx * recordSize
+            let rec = raw.loadUnaligned(fromByteOffset: recOff, as: LumenBinHitRecord.self)
+            let path = try readUTF8(offset: rec.path_off, length: rec.path_len)
+            let name = try readUTF8(offset: rec.name_off, length: rec.name_len)
+            let kind = try readUTF8(offset: rec.kind_off, length: rec.kind_len)
+            let availability = try readUTF8(offset: rec.availability_off, length: rec.availability_len)
+            let matchedBy = try readUTF8(offset: rec.matched_by_off, length: rec.matched_by_len)
+            let snippet: String? = (rec.flags & UInt32(LUMEN_HIT_FLAG_HAS_SNIPPET)) != 0
+                ? try readUTF8(offset: rec.snippet_off, length: rec.snippet_len)
+                : nil
+            let documentStamp: String? = (rec.flags & UInt32(LUMEN_HIT_FLAG_HAS_DOCUMENT_STAMP)) != 0
+                ? try readUTF8(offset: rec.document_stamp_off, length: rec.document_stamp_len)
+                : nil
+            let pdfPage: Int? = (rec.flags & UInt32(LUMEN_HIT_FLAG_HAS_PDF_PAGE)) != 0
+                ? Int(rec.pdf_page)
+                : nil
+            let mtime: Int64? = (rec.flags & UInt32(LUMEN_HIT_FLAG_HAS_MTIME)) != 0
+                ? rec.mtime
+                : nil
+            let sizeBytes: UInt64? = (rec.flags & UInt32(LUMEN_HIT_FLAG_HAS_SIZE_BYTES)) != 0
+                ? rec.size_bytes
+                : nil
+            hits.append(SearchHit(
+                path: path,
+                name: name,
+                kind: kind,
+                availability: availability,
+                matched_by: matchedBy,
+                snippet: snippet,
+                document_stamp: documentStamp,
+                pdf_page: pdfPage,
+                mtime: mtime,
+                size_bytes: sizeBytes
+            ))
+        }
+        return hits
     }
 
     func requestStatus(_ request: SearchRequest) throws -> Data {

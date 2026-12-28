@@ -749,6 +749,22 @@ impl HostCore {
                 effects.push(HostEffect::ResizePanel);
                 effects
             }
+            UiToHost::SetFileSort { sort } => self.apply_file_sort(sort),
+            UiToHost::SetFileSortMenuOpen { open } => {
+                let next = open
+                    && !self.ai_card_open
+                    && !self.script_card_open
+                    && !self.script_arg_prompt_open
+                    && !self.is_clipboard_panel_mode()
+                    && matches!(self.overlay, OverlayState::None);
+                if self.file_sort_menu_open == next {
+                    Vec::new()
+                } else {
+                    self.file_sort_menu_open = next;
+                    vec![HostEffect::ResizePanel]
+                }
+            }
+            UiToHost::SetClipboardSort { sort } => self.apply_clipboard_sort(sort),
             UiToHost::SetClipboardSensitiveTtl { ttl_secs } => {
                 let normalized =
                     lumen_domain::clipboard_policy::normalize_sensitive_ttl_secs(ttl_secs);
@@ -2029,11 +2045,18 @@ impl HostCore {
         let search_gen = self.next_search_gen();
         if self.is_clipboard_panel_mode() {
             self.invalidate_clipboard_enriched_hits();
-        } else if self.clipboard_filter != lumen_domain::clipboard_search::ClipboardKindFilter::All
-            || !self.clipboard_enriched_hits.is_empty()
-        {
-            self.reset_clipboard_search_state();
+        } else {
+            if self.clipboard_filter != lumen_domain::clipboard_search::ClipboardKindFilter::All
+                || self.clipboard_sort != lumen_domain::SearchSort::Relevance
+                || !self.clipboard_enriched_hits.is_empty()
+            {
+                self.reset_clipboard_search_state();
+            }
+            if self.query.trim().is_empty() && self.scope_stack.is_empty() {
+                self.file_sort = lumen_domain::SearchSort::Relevance;
+            }
         }
+        self.file_sort_menu_open = false;
         self.refresh_results_with_options(true, true);
         self.selected_index = 0;
 
@@ -2096,14 +2119,20 @@ impl HostCore {
                     ResultKind::File | ResultKind::QuickSwitchFolder | ResultKind::App
                 )
         });
-        let has_lane2_work =
-            plan_lane2_query(&state, &self.settings, self.captured_context.as_deref()).is_some();
+        let has_lane2_work = crate::search::plan_lane2_query_with_sort(
+            &state,
+            self.file_sort,
+            &self.settings,
+            self.captured_context.as_deref(),
+        )
+        .is_some();
         if !has_missing_icons && !has_lane2_work {
             return None;
         }
         Some(HostEffect::ScheduleAsyncSearch {
             generation,
             state,
+            file_sort: self.file_sort,
             lane1_rows: self.results.clone(),
             settings: Arc::clone(&self.settings),
             captured_context: self.captured_context.as_ref().map(Arc::clone),
@@ -2445,6 +2474,24 @@ impl HostCore {
                 },
             );
         }
+        if row.kind == ResultKind::File
+            && self.active_dialog.is_none()
+            && !crate::search::is_raw_image_command(
+                self.query.trim(),
+                !self.scope_stack.is_empty(),
+                self.mode.as_deref(),
+            )
+        {
+            items.push(build_file_sort_menu_entry_for_locale(
+                self.effective_file_sort(),
+                self.locale(),
+            ));
+        } else if row.kind == ResultKind::ClipboardItem {
+            items.push(build_clipboard_sort_menu_entry_for_locale(
+                self.effective_clipboard_sort(),
+                self.locale(),
+            ));
+        }
         if items.is_empty() {
             self.context_menu_dialog = None;
             return Vec::new();
@@ -2457,6 +2504,61 @@ impl HostCore {
             self.state_update_effect(),
             HostEffect::ResizePanel,
         ]
+    }
+
+    pub(super) fn apply_file_sort(&mut self, sort: lumen_domain::SearchSort) -> Vec<HostEffect> {
+        self.file_sort = sort;
+        self.file_sort_menu_open = false;
+        let (cleaned_query, query_changed) = crate::search::strip_inline_sort_tokens(&self.query);
+        if query_changed {
+            self.query = cleaned_query;
+        }
+        self.selected_index = 0;
+        let search_gen = self.next_search_gen();
+        self.refresh_results_with_options(true, true);
+        let mut effects = Vec::new();
+        if matches!(self.overlay, OverlayState::InlinePreview { .. }) {
+            effects.extend(self.refresh_inline_preview_for_selection());
+        } else {
+            self.cancel_preview_render();
+        }
+        if let Some(async_effect) = self.build_schedule_async_search_effect(search_gen) {
+            effects.push(async_effect);
+        }
+        effects.push(self.results_update_effect_with_sync(query_changed));
+        effects.push(HostEffect::ResizePanel);
+        effects
+    }
+
+    pub(super) fn apply_clipboard_sort(
+        &mut self,
+        sort: lumen_domain::SearchSort,
+    ) -> Vec<HostEffect> {
+        let ui_sort = match sort {
+            lumen_domain::SearchSort::Relevance
+            | lumen_domain::SearchSort::TimeDesc
+            | lumen_domain::SearchSort::TimeAsc => sort,
+            lumen_domain::SearchSort::SizeDesc | lumen_domain::SearchSort::SizeAsc => {
+                lumen_domain::SearchSort::Relevance
+            }
+        };
+        self.clipboard_sort = ui_sort;
+        let direct_mode = self.mode.as_deref() == Some("clipboard");
+        let (cleaned_query, query_changed) =
+            strip_clipboard_query_sort_tokens(&self.query, direct_mode);
+        if query_changed {
+            self.query = cleaned_query;
+        }
+        self.invalidate_clipboard_enriched_hits();
+        self.selected_index = 0;
+        self.refresh_results_with_options(true, true);
+        let mut effects = Vec::new();
+        if let Some(enriched) = self.build_schedule_clipboard_enriched_search_effect() {
+            effects.push(enriched);
+        }
+        effects.push(self.results_update_effect_with_sync(query_changed));
+        effects.push(HostEffect::ResizePanel);
+        effects
     }
 
     pub(super) fn handle_run_context_action(
@@ -2475,7 +2577,31 @@ impl HostCore {
                 HostEffect::ResizePanel,
             ];
         }
-        if action_id == "open_in_ai_back" {
+        if action_id == "sort_menu" {
+            let items =
+                build_file_sort_submenu_for_locale(self.effective_file_sort(), self.locale());
+            self.overlay = OverlayState::ContextMenu { count: items.len() };
+            self.context_items = items.clone();
+            return vec![
+                HostEffect::SendToUi(HostToUi::ContextMenuUpdate { open: true, items }),
+                self.state_update_effect(),
+                HostEffect::ResizePanel,
+            ];
+        }
+        if action_id == "clipboard_sort_menu" {
+            let items = build_clipboard_sort_submenu_for_locale(
+                self.effective_clipboard_sort(),
+                self.locale(),
+            );
+            self.overlay = OverlayState::ContextMenu { count: items.len() };
+            self.context_items = items.clone();
+            return vec![
+                HostEffect::SendToUi(HostToUi::ContextMenuUpdate { open: true, items }),
+                self.state_update_effect(),
+                HostEffect::ResizePanel,
+            ];
+        }
+        if action_id == "open_in_ai_back" || action_id == "sort_back" {
             return self.open_context_menu_for_index(self.selected_index);
         }
 
@@ -2486,6 +2612,17 @@ impl HostCore {
             open: false,
             items: Vec::new(),
         })];
+
+        if let Some(sort_raw) = action_id.strip_prefix("sort_set:") {
+            let sort = parse_sort_action_arg(sort_raw).unwrap_or_default();
+            effects.extend(self.apply_file_sort(sort));
+            return effects;
+        }
+        if let Some(sort_raw) = action_id.strip_prefix("clipboard_sort_set:") {
+            let sort = parse_sort_action_arg(sort_raw).unwrap_or_default();
+            effects.extend(self.apply_clipboard_sort(sort));
+            return effects;
+        }
 
         if action_id == "locate_in_explorer" {
             self.record_frecency_key(&path);
@@ -2991,6 +3128,10 @@ impl HostCore {
         self.cancel_preview_render();
         self.selected_index = 0;
         self.reset_image_search_pagination();
+        if self.query.trim().is_empty() && self.scope_stack.is_empty() {
+            self.file_sort = lumen_domain::SearchSort::Relevance;
+        }
+        self.file_sort_menu_open = false;
         let search_gen = self.next_search_gen();
         self.refresh_results_with_options(true, true);
         let mut effects = Vec::new();
@@ -3837,6 +3978,17 @@ impl AgentFileSearch {
             query: self.query,
             hits,
         }
+    }
+}
+
+fn parse_sort_action_arg(raw: &str) -> Option<lumen_domain::SearchSort> {
+    match raw {
+        "relevance" => Some(lumen_domain::SearchSort::Relevance),
+        "time_desc" => Some(lumen_domain::SearchSort::TimeDesc),
+        "time_asc" => Some(lumen_domain::SearchSort::TimeAsc),
+        "size_desc" => Some(lumen_domain::SearchSort::SizeDesc),
+        "size_asc" => Some(lumen_domain::SearchSort::SizeAsc),
+        _ => None,
     }
 }
 

@@ -644,7 +644,7 @@ fn expand_windows_path_variants(clean: &str, variants: &mut Vec<String>) {
     push_unique_variant(variants, back.clone());
     push_unique_variant(variants, clean.replace('\\', "/"));
 
-    if back.len() > 8 && back[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+    if back.len() > 8 && back.as_bytes()[..8].eq_ignore_ascii_case(br"\\?\UNC\") {
         let rest = &back[8..];
         push_unique_variant(variants, format!(r"\\{rest}"));
         push_unique_variant(variants, format!(r"\\?\UNC\{rest}"));
@@ -1729,5 +1729,23 @@ mod tests {
 
         let from_plain_unc = expand(r"\\fileserver\team\spec.docx");
         assert!(from_plain_unc.contains(&r"\\?\UNC\fileserver\team\spec.docx".to_string()));
+
+        // Regression: CJK Windows paths where byte offset 8 falls inside a multi-byte UTF-8 scalar
+        // must never panic and must still emit verbatim, drive-case, and UNC variants cleanly.
+        let cjk_invoice = expand(r"C:\发票.pdf");
+        assert!(cjk_invoice.contains(&r"c:\发票.pdf".to_string()));
+        assert!(cjk_invoice.contains(&r"\\?\C:\发票.pdf".to_string()));
+
+        let cjk_verbatim = expand(r"\\?\C:\发票.pdf");
+        assert!(cjk_verbatim.contains(&r"C:\发票.pdf".to_string()));
+        assert!(cjk_verbatim.contains(&r"c:\发票.pdf".to_string()));
+
+        let cjk_short = expand(r"C:\发.pdf");
+        assert!(cjk_short.contains(&r"\\?\C:\发.pdf".to_string()));
+        assert!(cjk_short.contains(&r"c:\发.pdf".to_string()));
+
+        let cjk_unc = expand(r"\\?\UNC\服务器\共享\发票.pdf");
+        assert!(cjk_unc.contains(&r"\\服务器\共享\发票.pdf".to_string()));
+        assert!(cjk_unc.contains(&"//服务器/共享/发票.pdf".to_string()));
     }
 }

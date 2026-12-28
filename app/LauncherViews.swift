@@ -56,7 +56,16 @@ struct SearchWindow: View {
     static let footerHeight: CGFloat = PanelGeometry.footerHeight
     static let maximumVisibleRows = PanelGeometry.maximumVisibleRows
 
-    private static func rowHeight(_ hit: SearchHit) -> CGFloat { hit.hasPreview ? PanelGeometry.previewRowHeight : PanelGeometry.standardRowHeight }
+    private var layoutMetrics: PanelLayoutMetrics { model.panelLayoutMetrics }
+    private func rowHeight(_ hit: SearchHit) -> CGFloat {
+        hit.hasPreview ? layoutMetrics.previewRowHeight : layoutMetrics.rowHeight
+    }
+    private var inlinePreviewColumnWidth: CGFloat {
+        if model.panelDensity == .standard && model.panelCustomWidth == nil {
+            return 550
+        }
+        return min(550, max(360, floor(layoutMetrics.previewWidth * 0.56)))
+    }
 
     private var showsResults: Bool { model.showsResults }
 
@@ -173,6 +182,7 @@ struct SearchWindow: View {
                 contextRows
             case (.clipboard, _):
                 ClipboardHistoryView(commands: commands, clipboard: clipboard, chinese: model.zh,
+                                     density: model.panelDensity,
                                      select: selectClipboard, onRowClick: onClipboardRowClick,
                                      copy: activateCommand, openSettings: showSettings,
                                      onOpenPreview: previewClipboard, onOpenSnippets: openSnippets,
@@ -338,7 +348,7 @@ struct SearchWindow: View {
             }
         }
         .padding(12)
-        .frame(width: 550)
+        .frame(width: inlinePreviewColumnWidth)
     }
 
     private func footer(for state: PanelState) -> some View {
@@ -391,7 +401,7 @@ struct SearchWindow: View {
         .font(.system(size: 11, weight: .medium))
         .foregroundStyle(.secondary)
         .padding(.horizontal, 15)
-        .frame(height: Self.footerHeight)
+        .frame(height: layoutMetrics.footerHeight)
         .background(.primary.opacity(0.035))
         .overlay(alignment: .top) { Divider() }
     }
@@ -625,7 +635,7 @@ struct SearchWindow: View {
         let selection = model.selectedID
         let disambiguatedParents = model.disambiguatedParents
         let installedAITools = LauncherAITools.cachedInstalled()
-        let showScrollIndicators = model.visibleResults.count > Self.maximumVisibleRows
+        let showScrollIndicators = model.visibleResults.count > layoutMetrics.max_visible_rows
         return ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 0) {
@@ -756,7 +766,7 @@ struct SearchWindow: View {
         }()
         let highlight = LauncherHighlight(filterQuery)
         let selection = commands.windowSelection
-        let showScrollIndicators = commands.windowRows.count > Self.maximumVisibleRows
+        let showScrollIndicators = commands.windowRows.count > layoutMetrics.max_visible_rows
         return ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 0) {
@@ -845,7 +855,7 @@ struct SearchWindow: View {
             }
         }
         .padding(.horizontal, 8)
-        .frame(height: 44)
+        .frame(height: layoutMetrics.rowHeight)
         .modifier(ResultRowChrome(selected: selected))
         .overlay { ActionRowClickView { selectRow(.browserTab(tab), $0 == 2) }.accessibilityHidden(true) }
         .accessibilityElement(children: .combine)
@@ -854,7 +864,7 @@ struct SearchWindow: View {
     }
 
     private var contextRows: some View {
-        let showScrollIndicators = contextActions.items.count > Self.maximumVisibleRows
+        let showScrollIndicators = contextActions.items.count > layoutMetrics.max_visible_rows
         return ScrollView {
             LazyVStack(spacing: 0) {
                 ForEach(Array(contextActions.items.enumerated()), id: \.element.id) { index, item in
@@ -863,7 +873,7 @@ struct SearchWindow: View {
                     } label: {
                         Label(item.title, systemImage: item.symbol)
                             .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 10)
-                            .frame(height: 44)
+                            .frame(height: layoutMetrics.rowHeight)
                             .modifier(ResultRowChrome(selected: contextActions.selected == index))
                     }
                     .buttonStyle(.plain)
@@ -927,7 +937,7 @@ struct SearchWindow: View {
             .fixedSize()
         }
         .padding(.horizontal, 8)
-        .frame(height: 44)
+        .frame(height: layoutMetrics.rowHeight)
         .modifier(ResultRowChrome(selected: selected))
         .overlay { ActionRowClickView { selectRow(.snippet(snippet), $0 == 2) }.accessibilityHidden(true) }
         .contextMenu {
@@ -971,7 +981,7 @@ struct SearchWindow: View {
             }
         }
         .padding(.horizontal, 8)
-        .frame(height: 44)
+        .frame(height: layoutMetrics.rowHeight)
         .modifier(ResultRowChrome(selected: selected))
         .overlay { ActionRowClickView { selectRow(result, $0 == 2) }.accessibilityHidden(true) }
         .contextMenu {
@@ -1064,7 +1074,7 @@ struct SearchWindow: View {
             category
         }
         .padding(.horizontal, 8)
-        .frame(height: 44)
+        .frame(height: layoutMetrics.rowHeight)
         .modifier(ResultRowChrome(selected: selected))
         .overlay { ActionRowClickView { selectRow(.action(action), $0 == 2) }.accessibilityHidden(true) }
         .accessibilityElement(children: .combine)
@@ -1217,7 +1227,7 @@ struct SearchWindow: View {
             }
         }
         .padding(.horizontal, 8)
-        .frame(height: Self.rowHeight(hit))
+        .frame(height: rowHeight(hit))
         .modifier(ResultRowChrome(selected: selected))
         .onTapGesture {
             let flags = (NSApp.currentEvent?.modifierFlags ?? NSEvent.modifierFlags)
@@ -2178,7 +2188,7 @@ private struct BrowserTabsResultsListView<RowContent: View>: View {
         if commands.browserTabRows.isEmpty {
             emptyOrAuthorizationView
         } else {
-            let showScrollIndicators = commands.browserTabRows.count > SearchWindow.maximumVisibleRows
+            let showScrollIndicators = commands.browserTabRows.count > model.panelLayoutMetrics.max_visible_rows
             HStack(spacing: 0) {
                 ScrollViewReader { proxy in
                     ScrollView {

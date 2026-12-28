@@ -234,7 +234,12 @@ final class Launcher: ObservableObject {
         }
     }
 
+    static let panelDensityDefaultsKey = "panelDensity"
+    static let panelCustomWidthDefaultsKey = "panelCustomWidth"
+
     @Published var appearanceMode: AppearanceMode
+    @Published var panelDensity: PanelDensity
+    @Published var panelCustomWidth: Int?
     @Published var fileDefaultAction: FileDefaultAction
     @Published var textEmbeddingBackend: TextEmbeddingBackendConfig
     @Published var allowLanHttp: Bool
@@ -274,6 +279,27 @@ final class Launcher: ObservableObject {
         guard appearanceMode != mode else { return }
         appearanceMode = mode
         defaults?.set(mode.rawValue, forKey: "appearance")
+    }
+
+    var panelLayoutMetrics: PanelLayoutMetrics {
+        PanelGeometry.metrics(density: panelDensity, customWidth: panelCustomWidth)
+    }
+
+    func setPanelDensity(_ density: PanelDensity) {
+        guard panelDensity != density else { return }
+        panelDensity = density
+        defaults?.set(density.rawValue, forKey: Self.panelDensityDefaultsKey)
+    }
+
+    func setPanelCustomWidth(_ width: Int?) {
+        let clamped = PanelGeometry.clampCustomWidth(width)
+        guard panelCustomWidth != clamped else { return }
+        panelCustomWidth = clamped
+        if let clamped {
+            defaults?.set(clamped, forKey: Self.panelCustomWidthDefaultsKey)
+        } else {
+            defaults?.removeObject(forKey: Self.panelCustomWidthDefaultsKey)
+        }
     }
 
     func setFileDefaultAction(_ action: FileDefaultAction) {
@@ -830,6 +856,12 @@ final class Launcher: ObservableObject {
             L10n.setCurrent(initialResolved)
         }
         appearanceMode = defaults?.string(forKey: "appearance").flatMap(AppearanceMode.init(rawValue:)) ?? .system
+        panelDensity = PanelDensity.parse(defaults?.string(forKey: Self.panelDensityDefaultsKey))
+        if let rawWidth = defaults?.object(forKey: Self.panelCustomWidthDefaultsKey) as? Int {
+            panelCustomWidth = PanelGeometry.clampCustomWidth(rawWidth)
+        } else {
+            panelCustomWidth = nil
+        }
         fileDefaultAction = defaults?.string(forKey: "fileDefaultAction").flatMap(FileDefaultAction.init(rawValue:)) ?? .open
         showRecentFiles = defaults?.bool(forKey: "showRecentFiles") ?? false
         browserTabsBlendEnabled = BrowserTabService.defaultBlendEnabled(in: defaults)

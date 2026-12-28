@@ -120,6 +120,8 @@ final class TranslationPanelModel: ObservableObject {
     @Published private(set) var status: Status?
     @Published private var discovered: [String] = []
     private var discoveredEndpoint: TranslationEndpoint?
+    @Published var translationStyle: TranslationStyle
+    @Published var customTranslationPrompt: String
 
     // Opt-in Agent Web Search & Fetch configuration (#155)
     @Published private(set) var webSearchSettings: AgentWebSearchSettings
@@ -127,6 +129,8 @@ final class TranslationPanelModel: ObservableObject {
     @Published private(set) var webSearchStatus: Status?
 
     private static let preferenceKey = "translation.preferences.v1"
+    static let translationStyleKey = "translation.style.v1"
+    static let customTranslationPromptKey = "translation.customPrompt.v1"
     private let defaults: UserDefaults?
     private let client: TranslationClient
     private var work: Task<Void, Never>?
@@ -156,7 +160,32 @@ final class TranslationPanelModel: ObservableObject {
         source = saved?.source ?? .automatic
         let storedTarget = saved?.target ?? .simplifiedChinese
         target = storedTarget == .automatic ? .simplifiedChinese : storedTarget
+        translationStyle = TranslationStyle.parse(defaults?.string(forKey: Self.translationStyleKey))
+        customTranslationPrompt = TranslationClient.normalizeCustomPrompt(defaults?.string(forKey: Self.customTranslationPromptKey)) ?? ""
         webSearchSettings = AgentWebSearchSettings.load(from: defaults)
+    }
+
+    func setTranslationStyle(_ style: TranslationStyle) {
+        guard translationStyle != style else { return }
+        translationStyle = style
+        defaults?.set(style.rawValue, forKey: Self.translationStyleKey)
+    }
+
+    func setCustomTranslationPrompt(_ raw: String) {
+        let capped = String(raw.unicodeScalars.prefix(TranslationClient.maxCustomPromptChars))
+        if customTranslationPrompt != capped {
+            customTranslationPrompt = capped
+        }
+        if let normalized = TranslationClient.normalizeCustomPrompt(capped) {
+            defaults?.set(normalized, forKey: Self.customTranslationPromptKey)
+        } else {
+            defaults?.removeObject(forKey: Self.customTranslationPromptKey)
+        }
+    }
+
+    func resetCustomTranslationPrompt() {
+        customTranslationPrompt = ""
+        defaults?.removeObject(forKey: Self.customTranslationPromptKey)
     }
 
     var needsMiraAuthKeyHighlight: Bool {
@@ -529,11 +558,14 @@ final class TranslationPanelModel: ObservableObject {
     func translate() {
         guard canTranslate, let command, let provider else { return }
         let allowLan = allowLanHttp
+        let style = translationStyle
+        let customPrompt = TranslationClient.normalizeCustomPrompt(customTranslationPrompt)
         output = ""
         copied = false
         start(.translating) { [client] model in
             let result = try await client.translate(command.text, source: command.source, target: command.target,
-                                                    provider: provider, allowLanHttp: allowLan) { [weak model] delta in
+                                                    provider: provider, style: style, customPrompt: customPrompt,
+                                                    allowLanHttp: allowLan) { [weak model] delta in
                 guard !Task.isCancelled, let model, model.command == command else { return }
                 model.output += delta
             }

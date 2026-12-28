@@ -48,10 +48,16 @@ class Handler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         auth = self.headers.get("Authorization")
         messages = body.get("messages", [])
+        sys_prompt = messages[0]["content"] if len(messages) == 2 else ""
+        temp = body.get("temperature")
         if (len(messages) != 2 or messages[0]["role"] != "system"
-                or "English into Simplified Chinese" not in messages[0]["content"]
-                or messages[1] != {"role": "user", "content": "A synthetic sentence."}
-                or set(body) != {"model", "messages", "stream"} or body["stream"] is not True):
+                or "English into Simplified Chinese" not in sys_prompt
+                or "Output ONLY the translated text itself" not in sys_prompt
+                or "<source_text>" not in sys_prompt
+                or messages[1] != {"role": "user", "content": "<source_text>\nA synthetic sentence.\n</source_text>"}
+                or set(body) != {"model", "messages", "stream", "temperature"}
+                or body["stream"] is not True
+                or not isinstance(temp, (int, float)) or abs(temp - 0.2) > 1e-4):
             self.reply(400, {})
             return
         cases = {
@@ -84,15 +90,22 @@ class StreamingHandler(Handler):
         assert system["role"] == "system" and user["role"] == "user"
         verb = "qa" if ("You are Lumen AI" in system["content"] or "You have no live sources" in system["content"]) else "tr"
         if verb == "tr":
-            assert set(request) == {"messages", "model", "stream"}
+            assert set(request) == {"messages", "model", "stream", "temperature"}, request
+            assert abs(request["temperature"] - 0.2) < 1e-4, request["temperature"]
             assert "English into Simplified Chinese" in system["content"]
+            assert "Output ONLY the translated text itself" in system["content"]
+            assert "<source_text>" in system["content"]
+            raw_user = user["content"]
+            assert raw_user.startswith("<source_text>\n") and raw_user.endswith("\n</source_text>"), raw_user
+            mode = raw_user[len("<source_text>\n"):-len("\n</source_text>")]
         else:
             assert {"tools", "tool_choice"} <= set(request)
-        mode = user["content"]
+            mode = user["content"]
         case = f"{verb}-{mode}"
         self.server.requests.append(case)
         if mode in ("json", "mislabeled"):
-            body = b' \r\n {"choices":[{"message":{"content":"JSON fallback"},"finish_reason":"stop"}]}'
+            content = "<think>internal reasoning</think>\n\nJSON fallback" if (verb == "tr" and mode == "json") else "JSON fallback"
+            body = b' \r\n ' + json.dumps({"choices": [{"message": {"content": content}, "finish_reason": "stop"}]}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json" if mode == "json" else "text/event-stream")
             self.send_header("Content-Length", str(len(body)))
@@ -110,6 +123,12 @@ class StreamingHandler(Handler):
                 # The BOM after a blank line is not a stream prefix; ignore this field.
                 self.wfile.write(b'\r\n\xef\xbb\xbfdata: {"choices":[{"delta":{"content":"unexpected"}}]}\r\n\r\n')
             self.wfile.write(b': fixture heartbeat\r\ndata: {"choices":[]}\r\n\r\n')
+            if verb == "tr" and mode == "finish":
+                # Verify reasoning_content deltas and chunked <think>...</think> blocks are stripped cleanly.
+                self.wfile.write(b'data: {"choices":[{"delta":{"reasoning_content":"hidden chain of thought"},"finish_reason":null}]}\r\n\r\n')
+                self.wfile.write(b'data: {"choices":[{"delta":{"content":"<thi"},"finish_reason":null}]}\r\n\r\n')
+                self.wfile.write(b'data: {"choices":[{"delta":{"content":"nk>plan translation</th"},"finish_reason":null}]}\r\n\r\n')
+                self.wfile.write(b'data: {"choices":[{"delta":{"content":"ink>\\n\\n"},"finish_reason":null}]}\r\n\r\n')
             self.wfile.write(b'data: {"choices":\r\n')
             prefix = 'data: '
         first = (prefix + '[{"delta":{"content":"第一段 🦌"},"finish_reason":null}]}\r\n\r\n').encode()
@@ -120,7 +139,8 @@ class StreamingHandler(Handler):
         if mode in ("finish", "bom"):
             self.wait_for_marker(root / f"release-{case}")
             finish = "length" if verb == "tr" else None
-            chunk = {"choices": [{"delta": {"content": " / second chunk"}, "finish_reason": finish}]}
+            tail_text = " / second chunk</source_text>" if (verb == "tr" and mode == "finish") else " / second chunk"
+            chunk = {"choices": [{"delta": {"content": tail_text}, "finish_reason": finish}]}
             self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
             if verb == "qa":
                 self.wfile.write(b"data: [DONE]\n\n")

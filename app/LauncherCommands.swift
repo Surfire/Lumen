@@ -121,7 +121,123 @@ struct PanelState: Equatable {
     }
 }
 
+enum PanelDensity: String, CaseIterable, Codable, Equatable, Hashable, Sendable {
+    case standard
+    case compact
+
+    static func parse(_ raw: String?) -> PanelDensity {
+        switch raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "compact", "small", "dense": return .compact
+        default: return .standard
+        }
+    }
+}
+
+struct PanelLayoutMetrics: Equatable, Decodable, Sendable {
+    let density: PanelDensity
+    let custom_width: Int?
+    let default_width: Int
+    let preview_width: Int
+    let clipboard_width: Int
+    let clipboard_body_height: Int
+    let clipboard_preview_pane_width: Int
+    let browser_tabs_width: Int
+    let browser_tabs_body_height: Int
+    let header_height: Int
+    let footer_height: Int
+    let row_height: Int
+    let preview_row_height: Int
+    let clipboard_row_height: Int
+    let clipboard_image_row_height: Int
+    let section_header_height: Int
+    let max_visible_rows: Int
+    let empty_height: Int
+    let diagnostic_empty_height: Int
+    let inline_preview_min_height: Int
+    let banner_height: Int
+
+    var defaultWidth: CGFloat { CGFloat(default_width) }
+    var previewWidth: CGFloat { CGFloat(preview_width) }
+    var clipboardWidth: CGFloat { CGFloat(clipboard_width) }
+    var clipboardBodyHeight: CGFloat { CGFloat(clipboard_body_height) }
+    var clipboardPreviewPaneWidth: CGFloat { CGFloat(clipboard_preview_pane_width) }
+    var browserTabsWidth: CGFloat { CGFloat(browser_tabs_width) }
+    var browserTabsBodyHeight: CGFloat { CGFloat(browser_tabs_body_height) }
+    var headerHeight: CGFloat { CGFloat(header_height) }
+    var footerHeight: CGFloat { CGFloat(footer_height) }
+    var rowHeight: CGFloat { CGFloat(row_height) }
+    var previewRowHeight: CGFloat { CGFloat(preview_row_height) }
+    var clipboardRowHeight: CGFloat { CGFloat(clipboard_row_height) }
+    var clipboardImageRowHeight: CGFloat { CGFloat(clipboard_image_row_height) }
+    var emptyHeight: CGFloat { CGFloat(empty_height) }
+    var inlinePreviewMinHeight: CGFloat { CGFloat(inline_preview_min_height) }
+
+    static func fallback(density: PanelDensity, customWidth: Int?) -> PanelLayoutMetrics {
+        let clamped = PanelGeometry.clampCustomWidth(customWidth)
+        switch density {
+        case .standard:
+            let defaultW = clamped ?? 680
+            let previewW: Int = clamped != nil ? min(max(defaultW + 280, 820), 1040) : 960
+            let clipboardW = max(defaultW, 680)
+            let browserTabsW = max(defaultW + 140, 820)
+            return PanelLayoutMetrics(
+                density: .standard,
+                custom_width: clamped,
+                default_width: defaultW,
+                preview_width: previewW,
+                clipboard_width: clipboardW,
+                clipboard_body_height: 320,
+                clipboard_preview_pane_width: 330,
+                browser_tabs_width: browserTabsW,
+                browser_tabs_body_height: 336,
+                header_height: 56,
+                footer_height: 28,
+                row_height: 44,
+                preview_row_height: 60,
+                clipboard_row_height: 36,
+                clipboard_image_row_height: 42,
+                section_header_height: 26,
+                max_visible_rows: 8,
+                empty_height: 72,
+                diagnostic_empty_height: 76,
+                inline_preview_min_height: 420,
+                banner_height: 34
+            )
+        case .compact:
+            let defaultW = clamped ?? 560
+            let previewW: Int = clamped != nil ? min(max(defaultW + 220, 740), 980) : 780
+            let clipboardW = max(defaultW, 580)
+            let browserTabsW = max(defaultW + 120, 680)
+            return PanelLayoutMetrics(
+                density: .compact,
+                custom_width: clamped,
+                default_width: defaultW,
+                preview_width: previewW,
+                clipboard_width: clipboardW,
+                clipboard_body_height: 260,
+                clipboard_preview_pane_width: 260,
+                browser_tabs_width: browserTabsW,
+                browser_tabs_body_height: 280,
+                header_height: 46,
+                footer_height: 24,
+                row_height: 36,
+                preview_row_height: 50,
+                clipboard_row_height: 30,
+                clipboard_image_row_height: 36,
+                section_header_height: 24,
+                max_visible_rows: 6,
+                empty_height: 64,
+                diagnostic_empty_height: 68,
+                inline_preview_min_height: 360,
+                banner_height: 30
+            )
+        }
+    }
+}
+
 enum PanelGeometry {
+    static let minCustomWidth = 520
+    static let maxCustomWidth = 820
     static let defaultWidth: CGFloat = 680
     static let browserTabsSplitWidth: CGFloat = 820
     static let browserTabsSplitHeight: CGFloat = 336
@@ -134,9 +250,89 @@ enum PanelGeometry {
     static let emptyResultsHeight: CGFloat = 72
     static let inlinePreviewMinimumHeight: CGFloat = 420
 
-    static func rowHeight(for result: LauncherResult) -> CGFloat {
-        if case .file(let hit) = result, hit.hasPreview { return previewRowHeight }
-        return standardRowHeight
+    private struct MetricsCacheKey: Hashable {
+        let density: PanelDensity
+        let customWidth: Int?
+    }
+
+    private struct FFIReply: Decodable {
+        struct ResultBody: Decodable {
+            let metrics: PanelLayoutMetrics
+        }
+        let result: ResultBody?
+    }
+
+    private static let cacheLock = NSLock()
+    private static var metricsCache: [MetricsCacheKey: PanelLayoutMetrics] = [:]
+
+    static func clampCustomWidth(_ width: Int?) -> Int? {
+        guard let width, width > 0 else { return nil }
+        return min(max(width, minCustomWidth), maxCustomWidth)
+    }
+
+    static func metrics(density: PanelDensity = .standard, customWidth: Int? = nil) -> PanelLayoutMetrics {
+        let clamped = clampCustomWidth(customWidth)
+        let key = MetricsCacheKey(density: density, customWidth: clamped)
+        cacheLock.lock()
+        if let cached = metricsCache[key] {
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
+
+        let resolved = resolveMetricsViaFFI(density: density, customWidth: clamped)
+            ?? PanelLayoutMetrics.fallback(density: density, customWidth: clamped)
+
+        cacheLock.lock()
+        if metricsCache.count > 64 {
+            metricsCache.removeAll(keepingCapacity: true)
+        }
+        metricsCache[key] = resolved
+        cacheLock.unlock()
+        return resolved
+    }
+
+    private static func resolveMetricsViaFFI(density: PanelDensity, customWidth: Int?) -> PanelLayoutMetrics? {
+        var req: [String: Any] = [
+            "platform": "macos",
+            "density": density.rawValue,
+        ]
+        if let customWidth {
+            req["custom_width"] = customWidth
+        }
+        guard var data = try? JSONSerialization.data(withJSONObject: req) else { return nil }
+        data.append(0)
+        let replyJSON: String? = data.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: CChar.self).baseAddress,
+                  let ptr = lumen_domain_panel_layout_json(base) else { return nil }
+            defer { lumen_string_free(ptr) }
+            return String(cString: ptr)
+        }
+        guard let replyData = replyJSON?.data(using: .utf8),
+              let envelope = try? JSONDecoder().decode(FFIReply.self, from: replyData) else {
+            return nil
+        }
+        return envelope.result?.metrics
+    }
+
+    /// Decision rule for Right-Arrow (`→`) opening the Context Action Menu (#174).
+    static func shouldOpenContextMenuOnRightArrow(
+        isContextMenuOpen: Bool,
+        hasMarkedText: Bool,
+        selectedRange: NSRange,
+        utf16Length: Int,
+        isBrowsing: Bool,
+        hasEligibleTarget: Bool
+    ) -> Bool {
+        guard !isContextMenuOpen, !hasMarkedText, hasEligibleTarget else { return false }
+        let caretAtEnd = selectedRange.length == 0 && selectedRange.location == utf16Length
+        return caretAtEnd || isBrowsing
+    }
+
+    static func rowHeight(for result: LauncherResult, density: PanelDensity = .standard, customWidth: Int? = nil) -> CGFloat {
+        let m = metrics(density: density, customWidth: customWidth)
+        if case .file(let hit) = result, hit.hasPreview { return m.previewRowHeight }
+        return m.rowHeight
     }
 
     @MainActor
@@ -150,21 +346,26 @@ enum PanelGeometry {
         hasContextQuickActions: Bool? = nil,
         hasMultiSelectBar: Bool = false,
         hasFilterHintBar: Bool = false,
-        hasExpandedCommandCard: Bool = false
+        hasExpandedCommandCard: Bool = false,
+        density: PanelDensity = .standard,
+        customWidth: Int? = nil
     ) -> CGSize {
+        let m = metrics(density: density, customWidth: customWidth)
         let width: CGFloat
         if state.overlay.isInlinePreview {
-            width = previewWidth
+            width = m.previewWidth
+        } else if state.mode == .clipboard {
+            width = m.clipboardWidth
         } else if state.mode == .browserTabs, case .none = state.overlay, !rows.isEmpty {
-            width = browserTabsSplitWidth
+            width = m.browserTabsWidth
         } else {
-            width = defaultWidth
+            width = m.defaultWidth
         }
 
         let showsContextQuickActions = hasContextQuickActions
             ?? (hasContextBanner && state.mode == .search && state.overlay == .none)
 
-        let shell = headerHeight + footerHeight
+        let shell = m.headerHeight + m.footerHeight
             + (needsAccessibility ? WindowAccessibilityBanner.launcherHeight : 0)
             + (hasFileDialogBanner ? FileDialogBanner.launcherHeight : 0)
             + (hasContextBanner ? SelectionContextBanner.launcherHeight : 0)
@@ -182,39 +383,39 @@ enum PanelGeometry {
             bodyHeight = 162
         case .commandCard:
             bodyHeight = state.overlay.isInlinePreview
-                ? inlinePreviewMinimumHeight
+                ? m.inlinePreviewMinHeight
                 : (hasExpandedCommandCard ? 260 : 162)
         case .definition:
             bodyHeight = 220
         case .clipboard:
             if case .contextMenu(let count) = state.overlay {
-                bodyHeight = CGFloat(min(count, maximumVisibleRows)) * standardRowHeight
+                bodyHeight = CGFloat(min(count, m.max_visible_rows)) * m.rowHeight
             } else {
-                bodyHeight = ClipboardHistoryView.height
+                bodyHeight = m.clipboardBodyHeight
             }
         case .window:
-            bodyHeight = CGFloat(min(max(rows.count, 1), maximumVisibleRows)) * standardRowHeight
+            bodyHeight = CGFloat(min(max(rows.count, 1), m.max_visible_rows)) * m.rowHeight
         case .browserTabs:
             if case .contextMenu(let count) = state.overlay {
-                bodyHeight = CGFloat(min(count, maximumVisibleRows)) * standardRowHeight
+                bodyHeight = CGFloat(min(count, m.max_visible_rows)) * m.rowHeight
             } else if rows.isEmpty {
-                bodyHeight = emptyResultsHeight
+                bodyHeight = m.emptyHeight
             } else {
-                bodyHeight = browserTabsSplitHeight
+                bodyHeight = m.browserTabsBodyHeight
             }
         case .search:
             if case .contextMenu(let count) = state.overlay {
-                bodyHeight = CGFloat(min(count, maximumVisibleRows)) * standardRowHeight
+                bodyHeight = CGFloat(min(count, m.max_visible_rows)) * m.rowHeight
             } else if !showsResults {
                 bodyHeight = 0
             } else if rows.isEmpty {
-                bodyHeight = emptyResultsHeight
+                bodyHeight = m.emptyHeight
             } else {
-                let visibleHeight = rows.prefix(maximumVisibleRows).reduce(CGFloat(0)) { total, row in
-                    total + rowHeight(for: row)
+                let visibleHeight = rows.prefix(m.max_visible_rows).reduce(CGFloat(0)) { total, row in
+                    total + rowHeight(for: row, density: density, customWidth: customWidth)
                 }
                 if state.overlay.isInlinePreview {
-                    bodyHeight = max(visibleHeight, inlinePreviewMinimumHeight)
+                    bodyHeight = max(visibleHeight, m.inlinePreviewMinHeight)
                 } else {
                     bodyHeight = visibleHeight
                 }

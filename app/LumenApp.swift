@@ -189,6 +189,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     private var searchFieldLeadingAfterScope: NSLayoutConstraint?
     private var searchFieldTrailingDefault: NSLayoutConstraint?
     private var searchFieldTrailingBeforeAlias: NSLayoutConstraint?
+    private var searchFieldTopConstraint: NSLayoutConstraint?
+    private var resultsTopConstraint: NSLayoutConstraint?
     private(set) var settings: NSPanel?
     private lazy var updateSettings = UpdateSettings(defaults: defaults ?? .standard)
     private lazy var geometryController = PanelGeometryController(defaults: defaults)
@@ -260,7 +262,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }()
 
     private(set) lazy var panel: SearchPanel = {
-        let panel = SearchPanel(contentRect: NSRect(x: 0, y: 0, width: 680, height: 84),
+        let initialMetrics = model.panelLayoutMetrics
+        let panel = SearchPanel(contentRect: NSRect(x: 0, y: 0, width: initialMetrics.defaultWidth, height: initialMetrics.headerHeight + initialMetrics.footerHeight),
                                 styleMask: [.borderless, .nonactivatingPanel],
                                 backing: .buffered, defer: false)
         panel.title = "Lumen"
@@ -284,6 +287,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         panel.onAnswerPage = { [weak self] delta in self?.commands.pageAnswer(delta) ?? false }
         panel.onNavigate = { [weak self] nav in self?.handleListNavigation(nav) ?? false }
         panel.onLeftArrow = { [weak self] in self?.handleContextMenuLeftArrow() ?? false }
+        panel.onRightArrow = { [weak self] in self?.handleRightArrowKey() ?? false }
         panel.onSettings = { [weak self] in self?.showSearchSettings() }
         panel.onClipboardDeleteKey = { [weak self] event in
             guard let self else { return false }
@@ -508,7 +512,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         self.scopeChipHost = scopeChip
         panel.isHeaderResetClick = { [weak self, weak close] point in
             guard let self else { return false }
-            let inHeader = point.y >= self.panel.frame.height - PanelGeometry.headerHeight
+            let inHeader = point.y >= self.panel.frame.height - self.model.panelLayoutMetrics.headerHeight
             guard inHeader else { return false }
             let inField = self.searchField.bounds.contains(self.searchField.convert(point, from: nil))
             let inClose = close.map { !$0.isHidden && $0.bounds.contains($0.convert(point, from: nil)) } ?? false
@@ -545,8 +549,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         self.searchFieldTrailingDefault = trailingDefault
         self.searchFieldTrailingBeforeAlias = trailingBeforeAlias
 
+        let headerTopInset = max(4, (initialMetrics.headerHeight - 32) / 2)
+        let fieldTop = searchField.topAnchor.constraint(equalTo: content.topAnchor, constant: headerTopInset)
+        let resTop = results.topAnchor.constraint(equalTo: content.topAnchor, constant: initialMetrics.headerHeight)
+        self.searchFieldTopConstraint = fieldTop
+        self.resultsTopConstraint = resTop
+
         NSLayoutConstraint.activate([
-            searchField.topAnchor.constraint(equalTo: content.topAnchor, constant: 12),
+            fieldTop,
             icon.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
             icon.centerYAnchor.constraint(equalTo: searchField.centerYAnchor),
             icon.widthAnchor.constraint(equalToConstant: 22),
@@ -562,7 +572,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             close.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
             close.widthAnchor.constraint(equalToConstant: 22),
             close.heightAnchor.constraint(equalToConstant: 25),
-            results.topAnchor.constraint(equalTo: content.topAnchor, constant: 56),
+            resTop,
             results.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             results.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             results.bottomAnchor.constraint(equalTo: content.bottomAnchor)
@@ -672,6 +682,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         NSApp.appearance = model.appearanceMode.nsAppearance
         model.$appearanceMode.dropFirst().sink { mode in
             NSApp.appearance = mode.nsAppearance
+        }.store(in: &cancellables)
+        model.$panelDensity.dropFirst().sink { [weak self] _ in
+            DispatchQueue.main.async { [weak self] in self?.handlePanelLayoutConfigChanged() }
+        }.store(in: &cancellables)
+        model.$panelCustomWidth.dropFirst().sink { [weak self] _ in
+            DispatchQueue.main.async { [weak self] in self?.handlePanelLayoutConfigChanged() }
         }.store(in: &cancellables)
         model.$language.dropFirst().sink { [weak self] _ in
             DispatchQueue.main.async { [weak self] in self?.updateLanguage() }
@@ -1452,9 +1468,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             },
             afterOrderOut: { [weak self] in
                 if let self {
+                    let metrics = self.model.panelLayoutMetrics
                     self.geometryController.resetHiddenPanelToCompactSize(
-                        CGSize(width: PanelGeometry.defaultWidth,
-                               height: PanelGeometry.headerHeight + PanelGeometry.footerHeight),
+                        CGSize(width: metrics.defaultWidth,
+                               height: metrics.headerHeight + metrics.footerHeight),
                         on: self.panel
                     )
                 }
@@ -1690,6 +1707,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             return false
         case #selector(NSResponder.moveRight(_:)):
             if contextActions.isOpen { return true }
+            if PanelGeometry.shouldOpenContextMenuOnRightArrow(
+                isContextMenuOpen: false,
+                hasMarkedText: textView.hasMarkedText(),
+                selectedRange: textView.selectedRange(),
+                utf16Length: (textView.string as NSString).length,
+                isBrowsing: panel.browsing,
+                hasEligibleTarget: hasRightArrowContextMenuTarget()
+            ), openContextActionsForRightArrow() {
+                return true
+            }
             panel.browsing = false
             return false
         case #selector(NSResponder.insertTab(_:)):
@@ -2303,8 +2330,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
 
     private func handleContextMenuLeftArrow() -> Bool {
         guard contextActions.isOpen else { return false }
-        _ = navigateContextActionsBack()
+        if !navigateContextActionsBack() {
+            contextActions.close()
+            updatePresentation()
+        }
         return true
+    }
+
+    private func hasRightArrowContextMenuTarget() -> Bool {
+        guard !commands.isEditingClipboard else { return false }
+        switch panelState.mode {
+        case .search:
+            return model.selectedResult != nil
+        case .clipboard:
+            return commands.selectedClipboardItem != nil || !commands.selectedClips.isEmpty
+        case .browserTabs:
+            return commands.selectedBrowserTab != nil
+        case .scriptOutput, .translation, .imageSetup, .window, .commandCard, .definition:
+            return false
+        }
+    }
+
+    @discardableResult
+    private func openContextActionsForRightArrow() -> Bool {
+        guard !contextActions.isOpen, hasRightArrowContextMenuTarget() else { return false }
+        switch panelState.mode {
+        case .search:
+            showSearchContextActions()
+        case .clipboard:
+            showClipboardActions()
+        case .browserTabs:
+            showBrowserTabContextActions()
+        case .scriptOutput, .translation, .imageSetup, .window, .commandCard, .definition:
+            return false
+        }
+        guard contextActions.isOpen else { return false }
+        updatePresentation()
+        return true
+    }
+
+    private func handleRightArrowKey() -> Bool {
+        if contextActions.isOpen { return true }
+        guard hasRightArrowContextMenuTarget() else { return false }
+        if let editor = searchField.currentEditor() as? NSTextView, panel.firstResponder === editor {
+            guard PanelGeometry.shouldOpenContextMenuOnRightArrow(
+                isContextMenuOpen: false,
+                hasMarkedText: editor.hasMarkedText(),
+                selectedRange: editor.selectedRange(),
+                utf16Length: (editor.string as NSString).length,
+                isBrowsing: panel.browsing,
+                hasEligibleTarget: true
+            ) else {
+                return false
+            }
+            return openContextActionsForRightArrow()
+        }
+        guard panel.browsing else { return false }
+        return openContextActionsForRightArrow()
     }
 
     private func toggleContextActions() {
@@ -4678,8 +4760,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     private func updateSearchPresentation() {
         searchPresentationScheduled = false
         guard searchPresented else { return }
+        applyPanelLayoutConstraints()
         updateHeaderScopeUI()
-        let pinnedApps = model.visibleResults.prefix(SearchWindow.maximumVisibleRows).compactMap { row -> ActionMatch? in
+        let layoutMetrics = model.panelLayoutMetrics
+        let pinnedApps = model.visibleResults.prefix(layoutMetrics.max_visible_rows).compactMap { row -> ActionMatch? in
             guard case .shortcut(let shortcut) = row, let action = model.application(for: shortcut) else { return nil }
             return ActionMatch(action: action, score: 0)
         }
@@ -4717,9 +4801,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             hasContextQuickActions: hasContextQuickActions,
             hasMultiSelectBar: hasMultiSelectBar,
             hasFilterHintBar: hasFilterHintBar,
-            hasExpandedCommandCard: hasExpandedCommandCard
+            hasExpandedCommandCard: hasExpandedCommandCard,
+            density: model.panelDensity,
+            customWidth: model.panelCustomWidth
         )
         geometryController.applyTargetSize(target, to: panel, instant: isSmokeRun)
+    }
+
+    private func applyPanelLayoutConstraints() {
+        let metrics = model.panelLayoutMetrics
+        let headerTopInset = max(4, (metrics.headerHeight - 32) / 2)
+        if searchFieldTopConstraint?.constant != headerTopInset {
+            searchFieldTopConstraint?.constant = headerTopInset
+        }
+        if resultsTopConstraint?.constant != metrics.headerHeight {
+            resultsTopConstraint?.constant = metrics.headerHeight
+        }
+    }
+
+    private func handlePanelLayoutConfigChanged() {
+        applyPanelLayoutConstraints()
+        if searchPresented {
+            updateSearchPresentation()
+        } else {
+            let metrics = model.panelLayoutMetrics
+            geometryController.resetHiddenPanelToCompactSize(
+                CGSize(width: metrics.defaultWidth,
+                       height: metrics.headerHeight + metrics.footerHeight),
+                on: panel
+            )
+        }
     }
 
     private func updatePresentation() {
@@ -4906,6 +5017,7 @@ final class SearchPanel: NSPanel {
     var onAnswerPage: ((Int) -> Bool)?
     var onNavigate: ((PanelListNavigation) -> Bool)?
     var onLeftArrow: (() -> Bool)?
+    var onRightArrow: (() -> Bool)?
     var onSettings: (() -> Void)?
     var onPasteAndReturn: ((Bool) -> Bool)?
     var onCommandReturn: (() -> Bool)?
@@ -5005,6 +5117,7 @@ final class SearchPanel: NSPanel {
                 if event.keyCode == kVK_DownArrow, onNavigate?(.step(1)) == true { return }
                 if event.keyCode == kVK_UpArrow, onNavigate?(.step(-1)) == true { return }
                 if event.keyCode == kVK_LeftArrow, onLeftArrow?() == true { return }
+                if event.keyCode == kVK_RightArrow, onRightArrow?() == true { return }
                 if event.keyCode == kVK_PageDown, onAnswerPage?(1) == true || onNavigate?(.page(1)) == true { return }
                 if event.keyCode == kVK_PageUp, onAnswerPage?(-1) == true || onNavigate?(.page(-1)) == true { return }
                 if event.keyCode == kVK_Home, onNavigate?(.home) == true { return }

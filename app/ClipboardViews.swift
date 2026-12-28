@@ -10,6 +10,7 @@ struct ClipboardHistoryView: View {
     @ObservedObject var commands: LauncherCommands
     @ObservedObject var clipboard: ClipboardManager
     let chinese: Bool
+    var density: PanelDensity = .standard
     let select: (Int64) -> Void
     var onRowClick: ((Int64, Int, NSEvent.ModifierFlags) -> Void)? = nil
     let copy: () -> Void
@@ -22,6 +23,10 @@ struct ClipboardHistoryView: View {
     var onExtractImageOCR: ((ClipboardItem) async -> ClipboardImageOCR.Outcome)? = nil
     var onDragDropSucceeded: () -> Void = {}
     @State private var mergeTask: Task<Void, Never>?
+
+    private var layoutMetrics: PanelLayoutMetrics {
+        PanelGeometry.metrics(density: density)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -101,7 +106,7 @@ struct ClipboardHistoryView: View {
                             }
                         }
                         .padding(12)
-                        .frame(width: 330)
+                        .frame(width: layoutMetrics.clipboardPreviewPaneWidth)
                     } else if let item = selection.first ?? commands.selectedClipboardItem {
                         ClipboardItemPreview(item: item, commands: commands, clipboard: clipboard, chinese: chinese,
                                              select: select, copy: copy,
@@ -110,7 +115,7 @@ struct ClipboardHistoryView: View {
                                              onExtractImageOCR: onExtractImageOCR,
                                              onDragDropSucceeded: onDragDropSucceeded)
                             .id(item.id)
-                            .frame(width: 330)
+                            .frame(width: layoutMetrics.clipboardPreviewPaneWidth)
                     }
                 }
                 if commands.clipboardMultiSelect || commands.selectedClips.count > 1 {
@@ -141,7 +146,10 @@ struct ClipboardHistoryView: View {
                         let selected = commands.effectiveSelectedClipIDs.contains(item.id)
                         let focused = commands.clipboardSelection == item.id
                         let order = commands.clipboardMultiSelect ? commands.selectionOrder(for: item.id) : nil
-                        HStack(spacing: 9) {
+                        let sourceIcon = clipboard.sourceAppIcon(forBundleID: item.sourceBundleID)
+                        let sourceTooltip = item.sourceAppName ?? item.sourceBundleID ?? t("未知来源", "Unknown source")
+                        let rowHeight = item.isImage ? layoutMetrics.clipboardImageRowHeight : layoutMetrics.clipboardRowHeight
+                        HStack(spacing: density == .compact ? 7 : 9) {
                             if commands.clipboardMultiSelect {
                                 if let order {
                                     Text("\(order)")
@@ -159,16 +167,63 @@ struct ClipboardHistoryView: View {
                                 }
                             }
                             if let path = item.filePath {
-                                Image(nsImage: Self.typeIcon(path))
-                                    .resizable().frame(width: 20, height: 20).accessibilityHidden(true)
+                                if let sourceIcon {
+                                    Image(nsImage: sourceIcon)
+                                        .resizable()
+                                        .interpolation(.high)
+                                        .frame(width: 20, height: 20)
+                                        .help(sourceTooltip)
+                                        .accessibilityHidden(true)
+                                } else {
+                                    Image(nsImage: Self.typeIcon(path))
+                                        .resizable()
+                                        .frame(width: 20, height: 20)
+                                        .help(sourceTooltip)
+                                        .accessibilityHidden(true)
+                                }
                                 VStack(alignment: .leading, spacing: 0) {
                                     Text(verbatim: (path as NSString).lastPathComponent).lineLimit(1)
                                     Text(t("文件", "File")).font(.caption2).foregroundStyle(.secondary)
                                 }
+                            } else if item.isImage {
+                                if let sourceIcon {
+                                    Image(nsImage: sourceIcon)
+                                        .resizable()
+                                        .interpolation(.high)
+                                        .frame(width: 20, height: 20)
+                                        .help(sourceTooltip)
+                                        .accessibilityHidden(true)
+                                } else {
+                                    Image(systemName: "photo")
+                                        .frame(width: 20)
+                                        .foregroundStyle(.secondary)
+                                        .help(sourceTooltip)
+                                        .accessibilityHidden(true)
+                                }
+                                ClipboardRowThumbnail(
+                                    clipboard: clipboard,
+                                    id: item.id,
+                                    width: density == .compact ? 28 : 32,
+                                    height: density == .compact ? 20 : 22
+                                )
+                                Text(verbatim: imageRowLabel(for: item))
+                                    .lineLimit(1)
                             } else {
-                                Image(systemName: item.text == nil ? "photo" : "text.alignleft")
-                                    .frame(width: 20).foregroundStyle(.secondary).accessibilityHidden(true)
-                                Text(verbatim: item.text.map { String($0.drop(while: \.isWhitespace).prefix(120)) } ?? t("图片", "Image"))
+                                if let sourceIcon {
+                                    Image(nsImage: sourceIcon)
+                                        .resizable()
+                                        .interpolation(.high)
+                                        .frame(width: 20, height: 20)
+                                        .help(sourceTooltip)
+                                        .accessibilityHidden(true)
+                                } else {
+                                    Image(systemName: "text.alignleft")
+                                        .frame(width: 20)
+                                        .foregroundStyle(.secondary)
+                                        .help(sourceTooltip)
+                                        .accessibilityHidden(true)
+                                }
+                                Text(verbatim: item.text.map { String($0.drop(while: \.isWhitespace).prefix(120)) } ?? "")
                                     .lineLimit(1)
                             }
                             Spacer(minLength: 0)
@@ -182,7 +237,7 @@ struct ClipboardHistoryView: View {
                             }
                             if item.pinned { Image(systemName: "pin.fill").foregroundStyle(.secondary) }
                         }
-                        .padding(.horizontal, 8).frame(height: 34)
+                        .padding(.horizontal, 8).frame(height: rowHeight)
                         .background(
                             (order != nil || selected)
                                 ? LumenTheme.amber.opacity(order != nil ? 0.22 : 0.17)
@@ -317,7 +372,52 @@ struct ClipboardHistoryView: View {
         }
     }
 
+    private func imageRowLabel(for item: ClipboardItem) -> String {
+        if let appName = item.sourceAppName?.trimmingCharacters(in: .whitespacesAndNewlines), !appName.isEmpty {
+            return t("图片 · \(appName)", "Image · \(appName)")
+        }
+        return t("图片", "Image")
+    }
+
     private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en, chinese: chinese) }
+}
+
+@MainActor
+private struct ClipboardRowThumbnail: View {
+    let clipboard: ClipboardManager
+    let id: Int64
+    let width: CGFloat
+    let height: CGFloat
+    @State private var thumbnail: NSImage?
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .fill(LumenTheme.wellBackground)
+            if let thumbnail {
+                Image(nsImage: thumbnail)
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFill()
+                    .frame(width: width, height: height)
+                    .clipped()
+            } else {
+                Image(systemName: "photo")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(width: width, height: height)
+        .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .strokeBorder(LumenTheme.cardBorder, lineWidth: 0.75)
+        )
+        .accessibilityHidden(true)
+        .task(id: id) {
+            thumbnail = await clipboard.loadThumbnail(id: id)
+        }
+    }
 }
 
 @MainActor
@@ -434,9 +534,18 @@ private struct ClipboardItemPreview: View {
                 Text(item.capturedAt, format: .dateTime.month().day().hour().minute())
                     .font(.caption).foregroundStyle(.secondary)
             }
-            Text(verbatim: item.sourceAppName ?? item.sourceBundleID ?? t("未知来源", "Unknown source"))
-                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                .help(item.sourceBundleID ?? "")
+            HStack(spacing: 5) {
+                if let sourceIcon = clipboard.sourceAppIcon(forBundleID: item.sourceBundleID) {
+                    Image(nsImage: sourceIcon)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 16, height: 16)
+                        .accessibilityHidden(true)
+                }
+                Text(verbatim: item.sourceAppName ?? item.sourceBundleID ?? t("未知来源", "Unknown source"))
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            .help(item.sourceBundleID ?? "")
             if isEditing {
                 VStack(alignment: .leading, spacing: 6) {
                     TextEditor(text: $commands.editingClipboardDraft)

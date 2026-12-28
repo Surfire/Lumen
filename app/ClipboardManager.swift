@@ -71,6 +71,11 @@ final class ClipboardManager: ObservableObject {
     static let feedbackSoundEnabledKey = "clipboard.feedbackSoundEnabled"
     static let feedbackHUDEnabledKey = "clipboard.feedbackHUDEnabled"
     private static let thumbnailCacheLimit = 32
+    private static let sourceAppIconCacheLimit = 128
+    private enum CachedSourceAppIcon {
+        case image(NSImage)
+        case missing
+    }
     private static let imageTypes: [NSPasteboard.PasteboardType] = [
         .png, .tiff,
         NSPasteboard.PasteboardType(UTType.jpeg.identifier),
@@ -166,17 +171,24 @@ final class ClipboardManager: ObservableObject {
     private(set) var clearGeneration: UInt64 = 0
     private var thumbnailCache: [Int64: NSImage] = [:]
     private var thumbnailOrder: [Int64] = []
+    private var sourceAppIconCache: [String: CachedSourceAppIcon] = [:]
+    private var sourceAppIconOrder: [String] = []
+    private let sourceAppIconResolver: ((String) -> NSImage?)?
+
+    var sourceAppIconCacheCount: Int { sourceAppIconCache.count }
 
     init(defaults: UserDefaults, pasteboard: NSPasteboard, directory: URL = ClipboardStore.defaultDirectory,
          automaticPolling: Bool = true, sessionCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
          isConsoleSessionActive: @escaping () -> Bool = ClipboardManager.isOnConsole,
-         frontmostApplicationProvider: (@MainActor () -> (bundleID: String?, appName: String?))? = nil) {
+         frontmostApplicationProvider: (@MainActor () -> (bundleID: String?, appName: String?))? = nil,
+         sourceAppIconResolver: ((String) -> NSImage?)? = nil) {
         self.isConsoleSessionActive = isConsoleSessionActive
         self.frontmostApplicationProvider = frontmostApplicationProvider ?? Self.currentFrontmostApplication
+        self.sourceAppIconResolver = sourceAppIconResolver
         self.defaults = defaults
         confirmDeletion = !defaults.bool(forKey: Self.skipDeleteKey)
         feedbackSoundEnabled = defaults.object(forKey: Self.feedbackSoundEnabledKey) as? Bool ?? true
-        feedbackHUDEnabled = defaults.object(forKey: Self.feedbackHUDEnabledKey) as? Bool ?? true
+        feedbackHUDEnabled = defaults.object(forKey: Self.feedbackHUDEnabledKey) as? Bool ?? false
         self.pasteboard = pasteboard
         self.automaticPolling = automaticPolling
         self.sessionCenter = sessionCenter
@@ -666,6 +678,42 @@ final class ClipboardManager: ObservableObject {
         return image
     }
     #endif
+
+    func sourceAppIcon(forBundleID rawBundleID: String?) -> NSImage? {
+        guard let rawBundleID else { return nil }
+        let trimmed = rawBundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let cacheKey = trimmed.lowercased()
+        if let cached = sourceAppIconCache[cacheKey] {
+            touchSourceAppIconOrder(key: cacheKey)
+            switch cached {
+            case .image(let image): return image
+            case .missing: return nil
+            }
+        }
+        let resolved: NSImage?
+        if let resolver = sourceAppIconResolver {
+            resolved = resolver(trimmed)
+        } else if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: trimmed) {
+            resolved = NSWorkspace.shared.icon(forFile: appURL.path)
+        } else {
+            resolved = nil
+        }
+        sourceAppIconCache[cacheKey] = resolved.map(CachedSourceAppIcon.image) ?? .missing
+        touchSourceAppIconOrder(key: cacheKey)
+        while sourceAppIconOrder.count > Self.sourceAppIconCacheLimit {
+            let oldest = sourceAppIconOrder.removeFirst()
+            sourceAppIconCache.removeValue(forKey: oldest)
+        }
+        return resolved
+    }
+
+    private func touchSourceAppIconOrder(key: String) {
+        if let index = sourceAppIconOrder.firstIndex(of: key) {
+            sourceAppIconOrder.remove(at: index)
+        }
+        sourceAppIconOrder.append(key)
+    }
 
     func loadThumbnail(id: Int64) async -> NSImage? {
         if let cached = thumbnailCache[id] {

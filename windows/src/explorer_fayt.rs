@@ -55,6 +55,8 @@ pub fn is_fayt_disallowed_ancestor_class(class: &str) -> bool {
             class,
             "Microsoft.UI.Content.DesktopChildSiteBridge"
                 | "Windows.UI.Input.InputSite.WindowClass"
+                | "InputSiteWindowClass"
+                | "DesktopWindowXamlSource"
                 | "Xaml_WindowedPopupClass"
         )
 }
@@ -1123,6 +1125,8 @@ mod tests {
         for xaml in [
             "Microsoft.UI.Content.DesktopChildSiteBridge",
             "Windows.UI.Input.InputSite.WindowClass",
+            "InputSiteWindowClass",
+            "DesktopWindowXamlSource",
             "Xaml_WindowedPopupClass",
             "SearchEditBoxWrapperClass",
             "Address Band Root",

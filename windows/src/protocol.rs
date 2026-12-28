@@ -194,7 +194,7 @@ pub enum UiToHost {
     SetClipboardFeedback {
         #[serde(default = "default_true_flag")]
         sound: bool,
-        #[serde(default = "default_true_flag")]
+        #[serde(default)]
         hud: bool,
     },
     SetClipboardIgnoredApps {
@@ -407,6 +407,22 @@ pub enum UiToHost {
     SetExplorerQuicklookEnabled {
         enabled: bool,
     },
+    SetExplorerFaytEnabled {
+        enabled: bool,
+    },
+    SetPanelLayout {
+        density: lumen_domain::panel_layout::PanelDensity,
+        #[serde(default)]
+        custom_width: Option<u16>,
+    },
+    SetTranslationPromptConfig {
+        style: lumen_domain::translation_prompt::TranslationStyle,
+        #[serde(default)]
+        custom_prompt: String,
+    },
+    AddFolderToIndex {
+        path: String,
+    },
     SetIndexingPaused {
         paused: bool,
     },
@@ -595,6 +611,10 @@ pub enum HostToUi {
         has_more_images: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         preserve_scroll: bool,
+        #[serde(default = "default_windows_panel_layout")]
+        panel_layout: lumen_domain::panel_layout::PanelLayoutMetrics,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fayt_unindexed_folder: Option<String>,
     },
     /// Lightweight hot-path search results update avoiding cloning `captured_context`,
     /// `pinned_snippets`, and static shell chrome on every keystroke.
@@ -620,6 +640,8 @@ pub enum HostToUi {
         has_more_images: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         preserve_scroll: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fayt_unindexed_folder: Option<String>,
     },
     InlinePreviewUpdate {
         state: PreviewUiState,
@@ -1063,6 +1085,8 @@ pub struct ClipboardItemView {
     pub file_path: Option<String>,
     #[serde(default)]
     pub source_app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_app_icon: Option<String>,
     #[serde(default)]
     pub pinned: bool,
     #[serde(default)]
@@ -1177,6 +1201,14 @@ pub struct FileDiagnosisView {
 
 fn default_true_flag() -> bool {
     true
+}
+
+pub fn default_windows_panel_layout() -> lumen_domain::panel_layout::PanelLayoutMetrics {
+    lumen_domain::panel_layout::PanelLayoutMetrics::for_platform(
+        lumen_domain::keybindings::Platform::Windows,
+        lumen_domain::panel_layout::PanelDensity::Standard,
+        None,
+    )
 }
 
 /// Configurable file-name and content indexing scope.
@@ -1394,7 +1426,7 @@ pub struct SettingsSnapshot {
     pub skip_clip_delete_confirmation: bool,
     #[serde(default = "default_true_flag")]
     pub clipboard_feedback_sound: bool,
-    #[serde(default = "default_true_flag")]
+    #[serde(default)]
     pub clipboard_feedback_hud: bool,
     pub clipboard_limit: usize,
     #[serde(default = "default_clipboard_sensitive_ttl_secs")]
@@ -1411,6 +1443,10 @@ pub struct SettingsSnapshot {
     #[serde(default = "default_true_flag")]
     pub explorer_quicklook_enabled: bool,
     #[serde(default)]
+    pub explorer_fayt_enabled: bool,
+    #[serde(default = "default_windows_panel_layout")]
+    pub panel_layout: lumen_domain::panel_layout::PanelLayoutMetrics,
+    #[serde(default)]
     pub show_recent_files: bool,
     pub snippets: Vec<SnippetItemView>,
     #[serde(default)]
@@ -1423,6 +1459,10 @@ pub struct SettingsSnapshot {
     pub external_volumes: Vec<ExternalVolumeView>,
     pub ai_providers: Vec<TranslationProviderView>,
     pub translation_target_lang: String,
+    #[serde(default)]
+    pub translation_style: lumen_domain::translation_prompt::TranslationStyle,
+    #[serde(default)]
+    pub translation_custom_prompt: String,
     #[serde(default)]
     pub web_search_enabled: bool,
     #[serde(default)]
@@ -1502,7 +1542,7 @@ impl Default for SettingsSnapshot {
             clipboard_migration_pending: false,
             skip_clip_delete_confirmation: false,
             clipboard_feedback_sound: true,
-            clipboard_feedback_hud: true,
+            clipboard_feedback_hud: false,
             clipboard_limit: 0,
             clipboard_sensitive_ttl_secs: default_clipboard_sensitive_ttl_secs(),
             clipboard_ignored_apps: Vec::new(),
@@ -1513,6 +1553,8 @@ impl Default for SettingsSnapshot {
             currency_auto_refresh: false,
             currency_updated_at: None,
             explorer_quicklook_enabled: true,
+            explorer_fayt_enabled: false,
+            panel_layout: default_windows_panel_layout(),
             show_recent_files: false,
             snippets: Vec::new(),
             pending_snippet_prefill: None,
@@ -1523,6 +1565,8 @@ impl Default for SettingsSnapshot {
             external_volumes: Vec::new(),
             ai_providers: Vec::new(),
             translation_target_lang: String::new(),
+            translation_style: lumen_domain::translation_prompt::TranslationStyle::Standard,
+            translation_custom_prompt: String::new(),
             web_search_enabled: false,
             web_search_provider: String::new(),
             web_search_base_url: String::new(),
@@ -1622,56 +1666,82 @@ impl PanelGeometry {
     pub const INLINE_PREVIEW_MIN_HEIGHT: i32 = 420;
     pub const BANNER_HEIGHT: i32 = 34;
 
-    /// Returns the expected logical height for a single result row.
+    /// Returns the expected logical height for a single result row under `Standard` metrics.
     pub fn row_height(row: &ResultRow) -> i32 {
+        Self::row_height_with_metrics(row, &default_windows_panel_layout())
+    }
+
+    /// Returns the expected logical height for a single result row using `metrics`.
+    pub fn row_height_with_metrics(
+        row: &ResultRow,
+        metrics: &lumen_domain::panel_layout::PanelLayoutMetrics,
+    ) -> i32 {
         let base = if row.has_preview {
-            Self::PREVIEW_ROW_HEIGHT
+            metrics.preview_row_height
         } else {
-            Self::ROW_HEIGHT
+            metrics.row_height
         };
         if row.command_section_header().is_some() {
-            base + Self::SECTION_HEADER_HEIGHT
+            base + metrics.section_header_height
         } else {
             base
         }
     }
 
-    /// Computes logical `(width, height)` for the launcher window from the visible rows and overlay.
+    /// Computes logical `(width, height)` for the launcher window from the visible rows and overlay
+    /// using the default Windows `Standard` density metrics.
     pub fn compute_size(
         visible_rows: &[ResultRow],
         overlay: &OverlayState,
         has_banner: bool,
         empty_query: bool,
     ) -> (i32, i32) {
+        Self::compute_size_with_metrics(
+            visible_rows,
+            overlay,
+            has_banner,
+            empty_query,
+            &default_windows_panel_layout(),
+        )
+    }
+
+    /// Computes logical `(width, height)` for the launcher window using `metrics` (`#175`).
+    pub fn compute_size_with_metrics(
+        visible_rows: &[ResultRow],
+        overlay: &OverlayState,
+        has_banner: bool,
+        empty_query: bool,
+        metrics: &lumen_domain::panel_layout::PanelLayoutMetrics,
+    ) -> (i32, i32) {
         let width = match overlay {
-            OverlayState::InlinePreview { .. } => Self::PREVIEW_WIDTH,
-            OverlayState::None | OverlayState::ContextMenu { .. } => Self::DEFAULT_WIDTH,
+            OverlayState::InlinePreview { .. } => metrics.preview_width,
+            OverlayState::None | OverlayState::ContextMenu { .. } => metrics.default_width,
         };
 
-        let shell = Self::HEADER_HEIGHT
-            + Self::FOOTER_HEIGHT
-            + if has_banner { Self::BANNER_HEIGHT } else { 0 };
+        let shell = metrics.header_height
+            + metrics.footer_height
+            + if has_banner { metrics.banner_height } else { 0 };
 
         let body = match overlay {
             OverlayState::ContextMenu { count } => {
-                ((*count).min(Self::MAX_VISIBLE_ROWS) as i32) * Self::ROW_HEIGHT
+                ((*count).min(metrics.max_visible_rows) as i32) * metrics.row_height
             }
             OverlayState::InlinePreview { .. } => {
                 let rows_height: i32 = visible_rows
                     .iter()
-                    .take(Self::MAX_VISIBLE_ROWS)
-                    .map(Self::row_height)
+                    .take(metrics.max_visible_rows)
+                    .map(|r| Self::row_height_with_metrics(r, metrics))
                     .sum();
-                rows_height.max(Self::INLINE_PREVIEW_MIN_HEIGHT)
+                rows_height.max(metrics.inline_preview_min_height)
             }
             OverlayState::None => {
                 if visible_rows.is_empty() {
-                    if empty_query { 0 } else { Self::EMPTY_HEIGHT }
+                    if empty_query { 0 } else { metrics.empty_height }
                 } else {
                     visible_rows
                         .iter()
-                        .take(Self::MAX_VISIBLE_ROWS)
-                        .map(Self::row_height)
+                        .take(metrics.max_visible_rows)
+                        .map(|r| Self::row_height_with_metrics(r, metrics))
                         .sum()
                 }
             }
@@ -2096,6 +2166,8 @@ mod tests {
             wake_id: None,
             has_more_images: false,
             preserve_scroll: false,
+            panel_layout: default_windows_panel_layout(),
+            fayt_unindexed_folder: None,
         };
 
         let preview_states = vec![
@@ -2176,7 +2248,7 @@ mod tests {
             clipboard_migration_pending: false,
             skip_clip_delete_confirmation: false,
             clipboard_feedback_sound: true,
-            clipboard_feedback_hud: true,
+            clipboard_feedback_hud: false,
             clipboard_limit: 250,
             clipboard_sensitive_ttl_secs: 90,
             clipboard_ignored_apps: vec!["1password".to_string()],
@@ -2187,6 +2259,7 @@ mod tests {
                 text: Some("Hello".to_string()),
                 file_path: None,
                 source_app: Some("Code".to_string()),
+                source_app_icon: Some("https://lumen-local.invalid/icon/code".to_string()),
                 pinned: true,
                 alias: Some("hello".to_string()),
                 captured_at: 1_760_000_123,
@@ -2245,6 +2318,8 @@ mod tests {
                 active: true,
             }],
             translation_target_lang: "simplified_chinese".to_string(),
+            translation_style: lumen_domain::translation_prompt::TranslationStyle::Standard,
+            translation_custom_prompt: String::new(),
             scripts_enabled: true,
             scripts_folder: Some(r"C:\Users\alice\.lumen\scripts".to_string()),
             scripts: vec![ScriptEntryView {
@@ -2324,6 +2399,8 @@ mod tests {
                 artifact_kind: None,
             },
             explorer_quicklook_enabled: true,
+            explorer_fayt_enabled: false,
+            panel_layout: default_windows_panel_layout(),
             show_recent_files: false,
             pending_snippet_prefill: None,
             last_update_check_at: Some(1_760_000_300),
@@ -2915,6 +2992,10 @@ mod tests {
                 UiToHost::OpenReleasesPage => "open_releases_page",
                 UiToHost::LaunchVerifiedUpdate => "launch_verified_update",
                 UiToHost::SetExplorerQuicklookEnabled { .. } => "set_explorer_quicklook_enabled",
+                UiToHost::SetExplorerFaytEnabled { .. } => "set_explorer_fayt_enabled",
+                UiToHost::SetPanelLayout { .. } => "set_panel_layout",
+                UiToHost::SetTranslationPromptConfig { .. } => "set_translation_prompt_config",
+                UiToHost::AddFolderToIndex { .. } => "add_folder_to_index",
                 UiToHost::SetIndexingPaused { .. } => "set_indexing_paused",
                 UiToHost::SetFileIndexingEnabled { .. } => "set_file_indexing_enabled",
                 UiToHost::SetAllowHeavyOnBattery { .. } => "set_allow_heavy_on_battery",
@@ -3048,6 +3129,7 @@ mod tests {
                 search_diagnostic: None,
                 has_more_images: false,
                 preserve_scroll: false,
+                fayt_unindexed_folder: None,
             },
             HostToUi::SelectionUpdate { selected_index: 0 },
             HostToUi::IconsPatched { icons: vec![] },
@@ -3185,6 +3267,10 @@ mod tests {
             "open_releases_page",
             "launch_verified_update",
             "set_explorer_quicklook_enabled",
+            "set_explorer_fayt_enabled",
+            "set_panel_layout",
+            "set_translation_prompt_config",
+            "add_folder_to_index",
             "set_indexing_paused",
             "restart_watcher",
             "request_content_scope_preview",
@@ -3276,11 +3362,11 @@ mod tests {
         }
 
         // Legacy SettingsSnapshot JSON without clipboard_hotkey_status deserializes to None,
-        // and clipboard_feedback_sound / clipboard_feedback_hud default to true.
+        // clipboard_feedback_sound defaults to true, and clipboard_feedback_hud defaults to false.
         let legacy_snap: SettingsSnapshot = serde_json::from_str("{}").unwrap();
         assert_eq!(legacy_snap.clipboard_hotkey_status, None);
         assert!(legacy_snap.clipboard_feedback_sound);
-        assert!(legacy_snap.clipboard_feedback_hud);
+        assert!(!legacy_snap.clipboard_feedback_hud);
 
         let bare_feedback: UiToHost =
             serde_json::from_str(r#"{"type":"set_clipboard_feedback"}"#).unwrap();
@@ -3288,7 +3374,7 @@ mod tests {
             bare_feedback,
             UiToHost::SetClipboardFeedback {
                 sound: true,
-                hud: true
+                hud: false
             }
         );
     }
@@ -3350,6 +3436,7 @@ mod tests {
             search_diagnostic: None,
             has_more_images: false,
             preserve_scroll: false,
+            fayt_unindexed_folder: None,
         };
         let default_json = serde_json::to_string(&default_results).unwrap();
         assert!(!default_json.contains("has_more_images"));
@@ -3373,6 +3460,7 @@ mod tests {
             search_diagnostic: None,
             has_more_images: true,
             preserve_scroll: true,
+            fayt_unindexed_folder: None,
         };
         let expanded_val = serde_json::to_value(&expanded_results).unwrap();
         assert_eq!(expanded_val["has_more_images"], serde_json::json!(true));

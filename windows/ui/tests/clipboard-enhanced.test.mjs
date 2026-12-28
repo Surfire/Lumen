@@ -974,3 +974,69 @@ test("clipboard image and files rows emit start_file_drag (single & multi-select
     ],
   });
 });
+
+test("clipboard rows render leading source app icon + inline image thumbnail and 16px detail source icon (#173)", () => {
+  const { sandbox, runScript } = createAppSandbox();
+  runScript("i18n.js");
+  runScript("keybindings.js");
+  runScript("app.js");
+  const app = sandbox.window.__LUMEN_TEST__.app;
+
+  const textItem = {
+    id: "clip-src-text",
+    kind: "text",
+    preview: "hello from VS Code",
+    text: "hello from VS Code",
+    source_app: "Code",
+    source_app_icon: "https://lumen-local.invalid/icon/code-exe",
+    pinned: false,
+    captured_at: 1760000000000,
+    paths: [],
+  };
+  const imgItem = {
+    id: "clip-src-img",
+    kind: "image",
+    preview: "Image",
+    file_path: "C:\\Users\\alice\\AppData\\Local\\Lumen\\clipboard-media\\clip-src-img.png",
+    image_data_uri: "https://lumen-local.invalid/res/cb-clip-src-img",
+    source_app: "SnippingTool",
+    source_app_icon: "https://lumen-local.invalid/icon/snippingtool-exe",
+    pinned: false,
+    captured_at: 1760000001000,
+    paths: [],
+  };
+
+  app.handleHostMessage(makeClipboardStateUpdate([textItem, imgItem], 0, { locale: "en-US" }));
+
+  const rows = app.dom.resultsList.querySelectorAll(".result-row");
+  assert.equal(rows.length, 2);
+
+  // Text row has leading source app icon with tooltip and no inline image thumbnail.
+  const textIconWrap = rows[0].querySelector(".row-icon--cb-source");
+  assert.ok(textIconWrap);
+  assert.equal(textIconWrap.title, "Code");
+  const textSrcImg = textIconWrap.querySelector(".row-icon-img--cb-source");
+  assert.ok(textSrcImg);
+  assert.equal(textSrcImg.src, "https://lumen-local.invalid/icon/code-exe");
+  assert.equal(rows[0].querySelector(".cb-row-inline-thumb"), null);
+
+  // Detail preview header shows 16px source app icon beside source label.
+  assert.equal(app.dom.clipboardDetailSourceIcon.hidden, false);
+  assert.equal(
+    app.dom.clipboardDetailSourceIcon.src,
+    "https://lumen-local.invalid/icon/code-exe"
+  );
+  assert.equal(app.dom.clipboardDetailSource.textContent, "Code");
+
+  // Image row renders BOTH leading source app icon AND compact rounded inline image thumbnail.
+  const imgIconWrap = rows[1].querySelector(".row-icon--cb-source");
+  assert.ok(imgIconWrap);
+  assert.equal(imgIconWrap.title, "SnippingTool");
+  assert.equal(
+    imgIconWrap.querySelector(".row-icon-img--cb-source").src,
+    "https://lumen-local.invalid/icon/snippingtool-exe"
+  );
+  const inlineThumb = rows[1].querySelector(".cb-row-inline-thumb-img");
+  assert.ok(inlineThumb);
+  assert.equal(inlineThumb.src, "https://lumen-local.invalid/res/cb-clip-src-img");
+});

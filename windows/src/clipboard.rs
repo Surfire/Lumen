@@ -276,6 +276,8 @@ pub struct ClipboardHistoryItem {
     pub sha256: Option<String>,
     #[serde(default)]
     pub source_app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_app_path: Option<String>,
     #[serde(default)]
     pub pinned: bool,
     #[serde(default)]
@@ -376,6 +378,7 @@ impl ClipboardHistoryItem {
             image_data_uri: self.image_data_uri.clone(),
             paths: self.paths.clone(),
             source_app: self.source_app.clone(),
+            source_app_icon: None,
             pinned: self.pinned,
             alias: self.alias.clone(),
             captured_at: self.captured_at_ms,
@@ -558,6 +561,19 @@ impl ClipboardHistoryStore {
         source_app: Option<String>,
         sensitive_ttl_secs: u64,
     ) -> ClipboardRecordOutcome {
+        self.record_text_with_source_path(text, now_ms, source_app, None, sensitive_ttl_secs)
+    }
+
+    /// Variant of [`Self::record_text_with_ttl`] that also persists the originating executable
+    /// path (`source_app_path`) for zero-base64 virtual icon resolution (`#173`).
+    pub fn record_text_with_source_path(
+        &mut self,
+        text: &str,
+        now_ms: u64,
+        source_app: Option<String>,
+        source_app_path: Option<String>,
+        sensitive_ttl_secs: u64,
+    ) -> ClipboardRecordOutcome {
         let Some(bounded) = bounded_non_empty_text(text, MAX_ITEM_TEXT_BYTES) else {
             return ClipboardRecordOutcome::Skipped;
         };
@@ -566,6 +582,9 @@ impl ClipboardHistoryStore {
         let computed_expiry = (normalized_ttl > 0
             && lumen_domain::clipboard_policy::is_sensitive_expiring_text(&bounded))
         .then(|| now_ms.saturating_add(normalized_ttl.saturating_mul(1_000)));
+        let clean_source_path = source_app_path
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty());
 
         if let Some(existing_idx) = self
             .items
@@ -578,8 +597,16 @@ impl ClipboardHistoryStore {
                 } else {
                     computed_expiry
                 };
+                let mut mutated = false;
                 if self.items[0].expires_at_ms != desired_expiry {
                     self.items[0].expires_at_ms = desired_expiry;
+                    mutated = true;
+                }
+                if self.items[0].source_app_path.is_none() && clean_source_path.is_some() {
+                    self.items[0].source_app_path = clean_source_path;
+                    mutated = true;
+                }
+                if mutated {
                     return ClipboardRecordOutcome::Recorded(self.items[0].clone());
                 }
                 return ClipboardRecordOutcome::AlreadyTop(self.items[0].clone());
@@ -588,6 +615,9 @@ impl ClipboardHistoryStore {
             item.captured_at_ms = now_ms;
             if source_app.is_some() {
                 item.source_app = source_app;
+            }
+            if clean_source_path.is_some() {
+                item.source_app_path = clean_source_path;
             }
             item.expires_at_ms = if item.pinned { None } else { computed_expiry };
             self.items.insert(0, item.clone());
@@ -610,6 +640,7 @@ impl ClipboardHistoryStore {
             paths: Vec::new(),
             sha256: None,
             source_app,
+            source_app_path: clean_source_path,
             pinned: false,
             alias: None,
             captured_at_ms: now_ms,
@@ -644,6 +675,18 @@ impl ClipboardHistoryStore {
         source_app: Option<String>,
         now_ms: u64,
     ) -> ClipboardRecordOutcome {
+        self.record_image_with_source_path(png_bytes, thumbnail_data_uri, source_app, None, now_ms)
+    }
+
+    /// Variant of [`Self::record_image_with_outcome`] that also persists `source_app_path` (`#173`).
+    pub fn record_image_with_source_path(
+        &mut self,
+        png_bytes: &[u8],
+        thumbnail_data_uri: Option<String>,
+        source_app: Option<String>,
+        source_app_path: Option<String>,
+        now_ms: u64,
+    ) -> ClipboardRecordOutcome {
         if png_bytes.is_empty()
             || png_bytes.len() > MAX_IMAGE_PNG_BYTES
             || !png_bytes.starts_with(PNG_MAGIC)
@@ -651,6 +694,9 @@ impl ClipboardHistoryStore {
             return ClipboardRecordOutcome::Skipped;
         }
         let thumbnail_data_uri = thumbnail_data_uri.filter(|s| !s.trim().is_empty());
+        let clean_source_path = source_app_path
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty());
         let mut hasher = Sha256::new();
         hasher.update(png_bytes);
         let digest = hasher.finalize_hex();
@@ -663,6 +709,10 @@ impl ClipboardHistoryStore {
                 .as_deref()
                 .is_some_and(|p| Path::new(p).is_file());
             if existing_idx == 0 && existing_media_ok {
+                if self.items[0].source_app_path.is_none() && clean_source_path.is_some() {
+                    self.items[0].source_app_path = clean_source_path;
+                    return ClipboardRecordOutcome::Recorded(self.items[0].clone());
+                }
                 return ClipboardRecordOutcome::AlreadyTop(self.items[0].clone());
             }
             let mut item = self.items.remove(existing_idx);
@@ -680,6 +730,9 @@ impl ClipboardHistoryStore {
             item.captured_at_ms = now_ms;
             if source_app.is_some() {
                 item.source_app = source_app;
+            }
+            if clean_source_path.is_some() {
+                item.source_app_path = clean_source_path;
             }
             if item.image_data_uri.is_none() && thumbnail_data_uri.is_some() {
                 item.image_data_uri = thumbnail_data_uri;
@@ -709,6 +762,7 @@ impl ClipboardHistoryStore {
             paths: Vec::new(),
             sha256: Some(digest),
             source_app,
+            source_app_path: clean_source_path,
             pinned: false,
             alias: None,
             captured_at_ms: now_ms,
@@ -739,6 +793,17 @@ impl ClipboardHistoryStore {
         source_app: Option<String>,
         now_ms: u64,
     ) -> ClipboardRecordOutcome {
+        self.record_files_with_source_path(paths, source_app, None, now_ms)
+    }
+
+    /// Variant of [`Self::record_files_with_outcome`] that also persists `source_app_path` (`#173`).
+    pub fn record_files_with_source_path(
+        &mut self,
+        paths: Vec<String>,
+        source_app: Option<String>,
+        source_app_path: Option<String>,
+        now_ms: u64,
+    ) -> ClipboardRecordOutcome {
         let mut seen = HashSet::new();
         let mut sanitized = Vec::new();
         for raw in paths {
@@ -756,6 +821,9 @@ impl ClipboardHistoryStore {
         if sanitized.is_empty() {
             return ClipboardRecordOutcome::Skipped;
         }
+        let clean_source_path = source_app_path
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty());
 
         if let Some(existing_idx) = self
             .items
@@ -763,12 +831,19 @@ impl ClipboardHistoryStore {
             .position(|item| item.kind == "files" && item.paths == sanitized)
         {
             if existing_idx == 0 {
+                if self.items[0].source_app_path.is_none() && clean_source_path.is_some() {
+                    self.items[0].source_app_path = clean_source_path;
+                    return ClipboardRecordOutcome::Recorded(self.items[0].clone());
+                }
                 return ClipboardRecordOutcome::AlreadyTop(self.items[0].clone());
             }
             let mut item = self.items.remove(existing_idx);
             item.captured_at_ms = now_ms;
             if source_app.is_some() {
                 item.source_app = source_app;
+            }
+            if clean_source_path.is_some() {
+                item.source_app_path = clean_source_path;
             }
             self.items.insert(0, item.clone());
             return ClipboardRecordOutcome::Recorded(item);
@@ -790,6 +865,7 @@ impl ClipboardHistoryStore {
             paths: sanitized,
             sha256: None,
             source_app,
+            source_app_path: clean_source_path,
             pinned: false,
             alias: None,
             captured_at_ms: now_ms,

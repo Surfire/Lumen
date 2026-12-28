@@ -83,6 +83,16 @@
   --lumen-motion-fast: 140ms;
   --lumen-motion-panel: 200ms;
   --lumen-ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+
+  /* Launcher & Clipboard Density Layout Tokens (#175) */
+  --lumen-header-h: 56px;
+  --lumen-footer-h: 28px;
+  --lumen-row-h: 44px;
+  --lumen-preview-row-h: 60px;
+  --lumen-cb-row-h: 44px;
+  --lumen-cb-img-row-h: 48px;
+  --lumen-cb-list-max-w: 360px;
+  --lumen-section-h: 26px;
 }
 
 @media (prefers-color-scheme: dark) {

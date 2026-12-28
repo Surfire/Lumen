@@ -2149,6 +2149,26 @@ impl EngineHandle {
         view
     }
 
+    /// Returns `true` when `folder` is covered by the active indexed scope (`roots` / `allow`
+    /// and not under `deny`). Used by Explorer Find-As-You-Type (`#174`) to choose between
+    /// instant indexed search and a bounded unindexed local folder walk.
+    pub fn is_path_in_indexed_scope(&self, folder: &Path) -> bool {
+        if !self.file_indexing_enabled() {
+            return false;
+        }
+        let view = self.cached_scope_view();
+        let deny: Vec<PathBuf> = view.deny.iter().map(PathBuf::from).collect();
+        if path_is_covered_by(&deny, folder) {
+            return false;
+        }
+        let allow: Vec<PathBuf> = view.allow.iter().map(PathBuf::from).collect();
+        if !allow.is_empty() {
+            return path_is_covered_by(&allow, folder);
+        }
+        let roots: Vec<PathBuf> = view.roots.iter().map(PathBuf::from).collect();
+        path_is_covered_by(&roots, folder)
+    }
+
     /// Updates the index scope and triggers a background reindex using `lumen` APIs.
     pub fn apply_scope_and_reindex<F>(&self, scope: IndexScopeView, on_event: F) -> Result<()>
     where

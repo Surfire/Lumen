@@ -1322,8 +1322,9 @@ impl HostCore {
             }
             UiToHost::SetExplorerQuicklookEnabled { enabled } => {
                 self.settings_mut().explorer_quicklook_enabled = enabled;
+                let hook_needed = enabled || self.settings.explorer_fayt_enabled;
                 let mut effects = self.persist_settings();
-                effects.push(HostEffect::SyncQuickLookHook(enabled));
+                effects.push(HostEffect::SyncQuickLookHook(hook_needed));
                 effects.push(self.settings_snapshot_effect());
                 effects.push(toast_info(if enabled {
                     self.t(
@@ -1336,6 +1337,75 @@ impl HostCore {
                         "Disabled Explorer Quick Look",
                     )
                 }));
+                effects
+            }
+            UiToHost::SetExplorerFaytEnabled { enabled } => {
+                self.settings_mut().explorer_fayt_enabled = enabled;
+                let hook_needed = self.settings.explorer_quicklook_enabled || enabled;
+                let mut effects = self.persist_settings();
+                effects.push(HostEffect::SyncQuickLookHook(hook_needed));
+                effects.push(self.settings_snapshot_effect());
+                effects.push(toast_info(if enabled {
+                    self.t(
+                        "已启用资源管理器直接打字搜索",
+                        "Enabled Explorer Find-As-You-Type",
+                    )
+                } else {
+                    self.t(
+                        "已禁用资源管理器直接打字搜索",
+                        "Disabled Explorer Find-As-You-Type",
+                    )
+                }));
+                effects
+            }
+            UiToHost::SetPanelLayout {
+                density,
+                custom_width,
+            } => {
+                self.settings_mut().set_panel_layout(density, custom_width);
+                let mut effects = self.persist_settings();
+                effects.push(self.state_update_effect());
+                effects.push(HostEffect::ResizePanel);
+                effects.push(self.settings_snapshot_effect());
+                effects
+            }
+            UiToHost::SetTranslationPromptConfig {
+                style,
+                custom_prompt,
+            } => {
+                self.settings_mut()
+                    .set_translation_prompt_config(style, &custom_prompt);
+                let mut effects = self.persist_settings();
+                effects.push(self.settings_snapshot_effect());
+                effects.push(toast_info(self.t(
+                    "已更新翻译风格与提示词",
+                    "Updated translation style and prompt",
+                )));
+                effects
+            }
+            UiToHost::AddFolderToIndex { path } => {
+                let trimmed = path.trim();
+                if trimmed.is_empty() {
+                    return Vec::new();
+                }
+                let mut scope = self.engine.cached_scope_view();
+                let already_present = scope.roots.iter().any(|existing| {
+                    crate::explorer_fayt::paths_equal_dir(Path::new(existing), Path::new(trimmed))
+                });
+                if !already_present {
+                    scope.roots.push(trimmed.to_string());
+                }
+                self.fayt_unindexed_folder = None;
+                self.fayt_unindexed_cache = None;
+                let mut effects = vec![
+                    HostEffect::ApplyIndexScope(scope),
+                    self.state_update_effect(),
+                    HostEffect::ResizePanel,
+                    self.settings_snapshot_effect(),
+                ];
+                effects.push(toast_info(
+                    self.t("已将该目录加入索引范围", "Added folder to index scope"),
+                ));
                 effects
             }
             UiToHost::SetIndexingPaused { paused } => {
@@ -1872,6 +1942,16 @@ impl HostCore {
         self.query = query;
         self.scope_stack = scope_stack;
         self.mode = mode;
+        if let Some(origin) = self.explorer_fayt_origin.as_ref()
+            && !self.scope_stack.iter().any(|s| {
+                crate::explorer_fayt::paths_equal_dir(Path::new(&s.path), &origin.folder_path)
+            })
+        {
+            self.explorer_fayt_origin = None;
+            self.fayt_unindexed_folder = None;
+            self.fayt_unindexed_cache = None;
+            self.fayt_walk_cancel.store(true, Ordering::Release);
+        }
         self.reset_image_search_pagination();
         self.ai_card_open = false;
         self.script_card_open = false;
@@ -2270,6 +2350,27 @@ impl HostCore {
             dialog_is_primary,
         );
         self.apply_dynamic_context_action_shortcuts(&mut items);
+        if self.explorer_fayt_origin.is_some()
+            && matches!(row.kind, ResultKind::File | ResultKind::QuickSwitchFolder)
+            && row.path.is_some()
+        {
+            for item in &mut items {
+                if item.shortcut.as_deref() == Some("Enter") {
+                    item.shortcut = None;
+                }
+            }
+            items.insert(
+                0,
+                ContextActionItem {
+                    id: "locate_in_explorer".to_string(),
+                    label: self
+                        .t("在当前资源管理器中定位", "Locate in Explorer")
+                        .to_string(),
+                    shortcut: Some("Enter".to_string()),
+                    destructive: false,
+                },
+            );
+        }
         if items.is_empty() {
             self.context_menu_dialog = None;
             return Vec::new();
@@ -2311,6 +2412,24 @@ impl HostCore {
             open: false,
             items: Vec::new(),
         })];
+
+        if action_id == "locate_in_explorer" {
+            self.record_frecency_key(&path);
+            let origin = self.explorer_fayt_origin.clone();
+            self.dismiss_transient_state();
+            if let Some(origin) = origin {
+                effects.push(HostEffect::LocateInExplorer { origin, path });
+            } else {
+                effects.push(HostEffect::PerformShellAction {
+                    action_id: "reveal".to_string(),
+                    path,
+                });
+            }
+            effects.push(HostEffect::HideFloatingPreview);
+            effects.push(HostEffect::HidePanel);
+            effects.push(self.state_update_effect());
+            return effects;
+        }
 
         if action_id == "fill_active_dialog" {
             // Never retarget a delayed action to a different visible dialog.
@@ -2791,6 +2910,10 @@ impl HostCore {
         if self.scope_stack.pop().is_none() {
             return Vec::new();
         }
+        self.explorer_fayt_origin = None;
+        self.fayt_unindexed_folder = None;
+        self.fayt_unindexed_cache = None;
+        self.fayt_walk_cancel.store(true, Ordering::Release);
         self.cancel_preview_render();
         self.selected_index = 0;
         self.reset_image_search_pagination();
@@ -2804,6 +2927,134 @@ impl HostCore {
         effects.push(self.state_update_effect());
         effects.push(HostEffect::ResizePanel);
         effects
+    }
+
+    /// Activates Listary-style Windows File Explorer Find-As-You-Type (`#174`).
+    ///
+    /// - Valid local folder in indexed scope -> pushes `scope_stack` and searches index (1–5ms).
+    /// - Valid local folder NOT in indexed scope -> pushes `scope_stack`, sets `fayt_unindexed_folder`,
+    ///   and starts a bounded cancellable background walk (`max_depth=4`, `max_entries=5000`, `200ms`).
+    /// - Virtual folder (`This PC` / `Home` / `Recycle Bin`, `folder_path == None`) -> graceful
+    ///   fallback waking unscoped search seeded with `initial_text`.
+    pub fn activate_explorer_fayt(
+        &mut self,
+        hwnd: isize,
+        tab_hwnd: isize,
+        folder_path: Option<PathBuf>,
+        initial_text: String,
+    ) -> Vec<HostEffect> {
+        self.cancel_preview_hydration();
+        self.cancel_preview_render();
+        self.cancel_ai_prompt();
+        self.fayt_walk_cancel.store(true, Ordering::Release);
+        self.mode = None;
+        self.overlay = OverlayState::None;
+        self.context_items.clear();
+        self.context_menu_dialog = None;
+        self.preview_state = PreviewUiState::Hidden;
+        self.ai_card_open = false;
+        self.script_card_open = false;
+        self.script_arg_prompt_open = false;
+        self.quick_tour_open = false;
+        self.active_dialog = None;
+        self.captured_context = None;
+        self.selected_index = 0;
+        self.reset_image_search_pagination();
+        self.scope_stack.clear();
+        self.explorer_fayt_origin = None;
+        self.fayt_unindexed_folder = None;
+        self.query = initial_text;
+        self.pending_force_query_sync.store(true, Ordering::Release);
+
+        let mut effects = Vec::new();
+        if let Some(folder) = folder_path {
+            let folder_str = folder.to_string_lossy().into_owned();
+            let folder_name = folder_display_name(&folder_str);
+            self.scope_stack.push(ScopeBreadcrumb {
+                path: folder_str.clone(),
+                name: folder_name,
+            });
+            self.explorer_fayt_origin = Some(crate::explorer_fayt::ExplorerFaytOrigin {
+                hwnd,
+                tab_hwnd,
+                folder_path: folder.clone(),
+            });
+
+            if !self.engine.is_path_in_indexed_scope(&folder) {
+                self.fayt_unindexed_folder = Some(folder_str);
+                let cache_valid = self
+                    .fayt_unindexed_cache
+                    .as_ref()
+                    .is_some_and(|c| crate::explorer_fayt::paths_equal_dir(&c.root, &folder));
+                if !cache_valid {
+                    self.fayt_unindexed_cache = None;
+                    self.fayt_walk_gen = self.fayt_walk_gen.wrapping_add(1).max(1);
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    self.fayt_walk_cancel = Arc::clone(&cancel);
+                    effects.push(HostEffect::WalkFaytFolder {
+                        generation: self.fayt_walk_gen,
+                        folder,
+                        cancel,
+                    });
+                }
+            } else {
+                self.fayt_unindexed_cache = None;
+            }
+        } else {
+            self.fayt_unindexed_cache = None;
+        }
+
+        let search_gen = self.next_search_gen();
+        self.refresh_results_with_options(true, true);
+        if self.fayt_unindexed_folder.is_none()
+            && let Some(async_effect) = self.build_schedule_async_search_effect(search_gen)
+        {
+            effects.push(async_effect);
+        }
+        effects.push(self.state_update_effect());
+        effects.push(HostEffect::ResizePanel);
+        effects
+    }
+
+    /// Appends rapid follow-up burst characters captured while Explorer still held foreground.
+    pub fn append_explorer_fayt_burst(&mut self, extra: &str) -> Vec<HostEffect> {
+        if extra.is_empty() {
+            return Vec::new();
+        }
+        self.query.push_str(extra);
+        self.pending_force_query_sync.store(true, Ordering::Release);
+        let search_gen = self.next_search_gen();
+        self.refresh_results_with_options(true, true);
+        self.selected_index = 0;
+        let mut effects = Vec::new();
+        if self.fayt_unindexed_folder.is_none()
+            && let Some(async_effect) = self.build_schedule_async_search_effect(search_gen)
+        {
+            effects.push(async_effect);
+        }
+        effects.push(self.state_update_effect());
+        effects.push(HostEffect::ResizePanel);
+        effects
+    }
+
+    /// Applies completed bounded background walk entries for an unindexed FAYT folder.
+    pub fn handle_fayt_walk_completed(
+        &mut self,
+        generation: u64,
+        walk: crate::explorer_fayt::FaytWalkResult,
+    ) -> Vec<HostEffect> {
+        if generation != self.fayt_walk_gen {
+            return Vec::new();
+        }
+        let Some(active_unindexed) = self.fayt_unindexed_folder.as_deref() else {
+            return Vec::new();
+        };
+        if !crate::explorer_fayt::paths_equal_dir(&walk.root, Path::new(active_unindexed)) {
+            return Vec::new();
+        }
+        self.fayt_unindexed_cache = Some(walk);
+        self.refresh_results_with_options(false, true);
+        vec![self.results_update_effect(), HostEffect::ResizePanel]
     }
 
     pub(super) fn handle_close_inline_preview(&mut self) -> Vec<HostEffect> {

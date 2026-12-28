@@ -8059,3 +8059,217 @@ fn start_file_drag_supports_multi_file_ai_images_and_clipboard_files_and_pngs() 
         vec![expected_clip_img, expected_file_a, expected_file_b]
     );
 }
+
+#[test]
+fn v17_clipboard_source_app_icon_uses_virtual_url_without_base64_bloat() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let dir = &temp.0;
+    let engine = EngineHandle::open(&dir.join("index.db")).unwrap();
+    let settings_path = dir.join("settings.json");
+
+    // 1x1 transparent PNG data URI registered on an AppEntry in AppCatalog.
+    let tiny_png_uri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=".to_string();
+    let apps = AppCatalog::new(vec![crate::apps::AppEntry {
+        id: "app:code".to_string(),
+        name: "Code".to_string(),
+        launch_path: PathBuf::from(
+            r"C:\Users\alice\AppData\Local\Programs\Microsoft VS Code\Code.exe",
+        ),
+        subtitle: "Visual Studio Code".to_string(),
+        keywords: vec!["vscode".to_string()],
+        icon_data_uri: Some(tiny_png_uri),
+        is_uwp: false,
+    }]);
+
+    let mut core = HostCore::new(
+        engine,
+        apps,
+        WinSettings {
+            onboarding_completed: true,
+            clipboard_enabled: true,
+            ..WinSettings::default()
+        },
+        settings_path,
+        Box::new(SmokeMockDialog::default()),
+        false,
+        "zh-CN".to_string(),
+    );
+
+    let outcome = core.record_system_clipboard_change_with_source_path(
+        777,
+        false,
+        Some("copied snippet from VS Code".to_string()),
+        Some("Code".to_string()),
+        Some(r"C:\Users\alice\AppData\Local\Programs\Microsoft VS Code\Code.exe".to_string()),
+    );
+    assert!(outcome.did_mutate());
+
+    let _ = core.open_clipboard_history();
+    let HostToUi::StateUpdate {
+        panel_mode,
+        clipboard_items,
+        ..
+    } = core.state_update_message()
+    else {
+        panic!("expected StateUpdate");
+    };
+    assert_eq!(panel_mode, "clipboard");
+    assert_eq!(clipboard_items.len(), 1);
+    let icon_url = clipboard_items[0]
+        .source_app_icon
+        .as_deref()
+        .expect("clipboard item must resolve source_app_icon");
+    assert!(
+        icon_url.starts_with("https://lumen-local.invalid/icon/"),
+        "source_app_icon must use virtual URL (zero base64 IPC bloat), got {icon_url}"
+    );
+}
+
+#[test]
+fn v17_compact_panel_layout_and_hidpi_clamping_shrink_footprint_without_clipping() {
+    use lumen_domain::panel_layout::PanelDensity;
+
+    let temp = create_smoke_temp_dir().unwrap();
+    let dir = &temp.0;
+    let engine = EngineHandle::open(&dir.join("index.db")).unwrap();
+    let settings_path = dir.join("settings.json");
+    let mut core = HostCore::new(
+        engine,
+        AppCatalog::default(),
+        WinSettings {
+            onboarding_completed: true,
+            ..WinSettings::default()
+        },
+        settings_path.clone(),
+        Box::new(SmokeMockDialog::default()),
+        false,
+        "en-US".to_string(),
+    );
+
+    let std_empty = core.current_logical_size();
+    assert_eq!(std_empty, (680, 84));
+
+    let effects = core.handle_ui_message(UiToHost::SetPanelLayout {
+        density: PanelDensity::Compact,
+        custom_width: Some(600),
+    });
+    assert!(effects.iter().any(|e| matches!(e, HostEffect::ResizePanel)));
+    let cmp_empty = core.current_logical_size();
+    assert_eq!(cmp_empty, (600, 70)); // 46 header + 24 footer
+
+    let reloaded = WinSettings::load(&settings_path).unwrap();
+    assert_eq!(reloaded.panel_density, PanelDensity::Compact);
+    assert_eq!(reloaded.panel_custom_width, Some(600));
+
+    // HiDPI 1920x1080 @ 200% (192 DPI -> 960x540 DIP): clamp to <=92% width & <=85% height.
+    let (_, _, phys_w, phys_h) = compute_panel_window_rect((0, 0, 1920, 1080), (960, 504), 192);
+    assert!(phys_w <= (1920 * 92) / 100 + 2);
+    assert!(phys_h <= (1080 * 85) / 100 + 2);
+}
+
+#[test]
+fn v17_explorer_fayt_unindexed_walk_virtual_fallback_locate_menu_and_unified_hook() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let dir = &temp.0;
+    let unindexed_folder = dir.join("ScratchDownloads");
+    fs::create_dir_all(&unindexed_folder).unwrap();
+    let target_file = unindexed_folder.join("财务报表2026.xlsx");
+    fs::write(&target_file, b"demo").unwrap();
+
+    let engine = EngineHandle::open(&dir.join("index.db")).unwrap();
+    let settings_path = dir.join("settings.json");
+    let mut core = HostCore::new(
+        engine,
+        AppCatalog::default(),
+        WinSettings {
+            onboarding_completed: true,
+            explorer_quicklook_enabled: false,
+            explorer_fayt_enabled: false,
+            ..WinSettings::default()
+        },
+        settings_path,
+        Box::new(SmokeMockDialog::default()),
+        false,
+        "zh-CN".to_string(),
+    );
+
+    // Enabling FAYT while QuickLook is OFF installs the unified hook (`SyncQuickLookHook(true)`).
+    let enable_effects = core.handle_ui_message(UiToHost::SetExplorerFaytEnabled { enabled: true });
+    assert!(
+        enable_effects
+            .iter()
+            .any(|e| matches!(e, HostEffect::SyncQuickLookHook(true)))
+    );
+
+    // Activating FAYT on an unindexed local folder schedules a bounded walk and sets unindexed banner.
+    let effects =
+        core.activate_explorer_fayt(101, 202, Some(unindexed_folder.clone()), "cwbb".to_string());
+    let walk_gen = effects
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::WalkFaytFolder {
+                generation, folder, ..
+            } => {
+                assert_eq!(folder, &unindexed_folder);
+                Some(*generation)
+            }
+            _ => None,
+        })
+        .expect("unindexed FAYT folder must emit WalkFaytFolder");
+
+    let walk_res = crate::explorer_fayt::walk_unindexed_folder(
+        &unindexed_folder,
+        &AtomicBool::new(false),
+        crate::explorer_fayt::FAYT_WALK_MAX_DEPTH,
+        crate::explorer_fayt::FAYT_WALK_MAX_ENTRIES,
+        Duration::from_secs(2),
+    );
+    let _ = core.handle_fayt_walk_completed(walk_gen, walk_res);
+    assert_eq!(core.results.len(), 1);
+    assert_eq!(core.results[0].title, "财务报表2026.xlsx");
+
+    // Context menu promotes `locate_in_explorer` to #1 with `Enter` shortcut.
+    let menu_effects = core.handle_ui_message(UiToHost::ToggleContextMenu);
+    let items = menu_effects
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::SendToUi(HostToUi::ContextMenuUpdate { open: true, items }) => {
+                Some(items.clone())
+            }
+            _ => None,
+        })
+        .expect("context menu must open");
+    assert_eq!(items[0].id, "locate_in_explorer");
+    assert_eq!(items[0].shortcut.as_deref(), Some("Enter"));
+
+    // Running `locate_in_explorer` emits HostEffect::LocateInExplorer + HidePanel.
+    let run_effects = core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: "locate_in_explorer".to_string(),
+        path: target_file.to_string_lossy().into_owned(),
+    });
+    assert!(run_effects.iter().any(|e| matches!(
+        e,
+        HostEffect::LocateInExplorer { origin, .. }
+            if origin.hwnd == 101 && origin.tab_hwnd == 202
+    )));
+    assert!(
+        run_effects
+            .iter()
+            .any(|e| matches!(e, HostEffect::HidePanel))
+    );
+
+    // Virtual folder (None) falls back cleanly to unscoped search seeded with typed text.
+    let _ = core.activate_explorer_fayt(101, 202, None, "calc".to_string());
+    assert!(core.scope_stack.is_empty());
+    assert_eq!(core.query, "calc");
+    assert!(core.fayt_unindexed_folder.is_none());
+
+    // Disabling FAYT when QuickLook is also OFF uninstalls the unified hook (`SyncQuickLookHook(false)`).
+    let disable_effects =
+        core.handle_ui_message(UiToHost::SetExplorerFaytEnabled { enabled: false });
+    assert!(
+        disable_effects
+            .iter()
+            .any(|e| matches!(e, HostEffect::SyncQuickLookHook(false)))
+    );
+}

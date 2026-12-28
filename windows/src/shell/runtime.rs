@@ -27,9 +27,9 @@ use std::sync::Condvar;
 use std::sync::atomic::{AtomicIsize, AtomicU8};
 use std::sync::mpsc::{self, Receiver, Sender};
 use windows::Win32::Foundation::{
-    COLORREF, CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, HANDLE, HINSTANCE,
-    HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, POINT, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
-    WPARAM,
+    BOOL, COLORREF, CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, HANDLE,
+    HINSTANCE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, POINT, RECT, RPC_E_CHANGED_MODE,
+    S_FALSE, S_OK, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMSBT_TRANSIENTWINDOW, DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -80,21 +80,21 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CREATESTRUCTW, CreateWindowExW, DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE,
     DBT_DEVNODES_CHANGED, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    EDD_GET_DEVICE_INTERFACE_NAME, EVENT_SYSTEM_FOREGROUND, FindWindowW, GA_ROOT, GW_HWNDNEXT,
-    GWL_EXSTYLE, GWLP_USERDATA, GetAncestor, GetClassNameW, GetClientRect, GetCursorPos,
-    GetForegroundWindow, GetMessageW, GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowLongW,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HTCAPTION,
-    HWND_TOPMOST, IDC_ARROW, IDOK, IsChild, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    KillTimer, LoadCursorW, MB_ICONERROR, MB_ICONINFORMATION, MB_OKCANCEL, MSG, MessageBoxW,
-    OBJID_WINDOW, PostMessageW, PostQuitMessage, RegisterClassExW, SPI_SETWORKAREA, SW_HIDE,
-    SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
-    WA_ACTIVE, WA_CLICKACTIVE, WA_INACTIVE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
-    WM_ACTIVATE, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DEVICECHANGE,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY,
-    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONUP, WM_MOVE, WM_NCCREATE,
-    WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETFOCUS,
-    WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN,
+    EDD_GET_DEVICE_INTERFACE_NAME, EVENT_SYSTEM_FOREGROUND, EnumChildWindows, FindWindowW, GA_ROOT,
+    GW_HWNDNEXT, GWL_EXSTYLE, GWLP_USERDATA, GetAncestor, GetClassNameW, GetClientRect,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetTopWindow, GetWindow, GetWindowLongPtrW,
+    GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    HTCAPTION, HWND_TOPMOST, IDC_ARROW, IDOK, IsChild, IsIconic, IsWindow, IsWindowVisible,
+    IsZoomed, KillTimer, LoadCursorW, MB_ICONERROR, MB_ICONINFORMATION, MB_OKCANCEL, MSG,
+    MessageBoxW, OBJID_WINDOW, PostMessageW, PostQuitMessage, RegisterClassExW, SPI_SETWORKAREA,
+    SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    TranslateMessage, WA_ACTIVE, WA_CLICKACTIVE, WA_INACTIVE, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND,
+    WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND,
+    WM_HOTKEY, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONUP, WM_MOVE,
+    WM_NCCREATE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP,
+    WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
@@ -134,6 +134,7 @@ const WM_APP_AUX_WINDOW_HIDDEN: u32 = WM_APP + 15;
 const WM_APP_SUSPEND_RESULT: u32 = WM_APP + 16;
 const WM_APP_LOW_MEMORY: u32 = WM_APP + 17;
 const WM_APP_QUICKLOOK_NAV: u32 = WM_APP + 18;
+const WM_APP_EXPLORER_FAYT: u32 = WM_APP + 19;
 
 const MAIN_CLASS_NAME: PCWSTR = w!("LumenWinLauncherHost");
 const MAIN_WINDOW_TITLE: PCWSTR = w!("Lumen");
@@ -441,6 +442,10 @@ pub(super) enum AuxHostEvent {
     BrowserTabCopyResolved {
         text: String,
         toast: String,
+    },
+    FaytWalkCompleted {
+        generation: u64,
+        result: crate::explorer_fayt::FaytWalkResult,
     },
     ActionError(String),
 }
@@ -901,53 +906,99 @@ pub(super) fn post_suspend_result(hwnd_raw: isize, succeeded: bool) {
     }
 }
 
-fn foreground_app_name() -> Option<String> {
+fn query_process_image_path(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let _guard = HandleGuard(handle);
+    let mut buf = [0u16; 512];
+    let mut size = buf.len() as u32;
+    unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_FORMAT(0),
+            PWSTR(buf.as_mut_ptr()),
+            &mut size,
+        )
+    }
+    .ok()?;
+    let exe_path = String::from_utf16_lossy(&buf[..size as usize]);
+    (!exe_path.trim().is_empty()).then_some(exe_path)
+}
+
+fn find_uwp_child_pid(host_hwnd: HWND, host_pid: u32) -> Option<u32> {
+    unsafe extern "system" fn enum_uwp_child(child: HWND, lparam: LPARAM) -> BOOL {
+        let state = unsafe { &mut *(lparam.0 as *mut (u32, u32)) };
+        let mut class_buf = [0u16; 64];
+        let len = unsafe { GetClassNameW(child, &mut class_buf) };
+        if len > 0
+            && String::from_utf16_lossy(&class_buf[..len as usize]) == "Windows.UI.Core.CoreWindow"
+        {
+            let mut child_pid = 0u32;
+            unsafe {
+                GetWindowThreadProcessId(child, Some(&mut child_pid));
+            }
+            if child_pid != 0 && child_pid != state.0 {
+                state.1 = child_pid;
+                return BOOL(0);
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut state = (host_pid, 0u32);
+    let _ = unsafe {
+        EnumChildWindows(
+            Some(host_hwnd),
+            Some(enum_uwp_child),
+            LPARAM((&mut state as *mut (u32, u32)) as isize),
+        )
+    };
+    (state.1 != 0).then_some(state.1)
+}
+
+fn foreground_app_info() -> (Option<String>, Option<String>) {
     let hwnd = unsafe { GetForegroundWindow() };
     if hwnd.0.is_null() {
-        return None;
+        return (None, None);
     }
     let mut pid = 0u32;
     unsafe {
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
     }
-    if pid != 0
-        && let Ok(handle) = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
-    {
-        let _guard = HandleGuard(handle);
-        let mut buf = [0u16; 512];
-        let mut size = buf.len() as u32;
-        if unsafe {
-            QueryFullProcessImageNameW(
-                handle,
-                PROCESS_NAME_FORMAT(0),
-                PWSTR(buf.as_mut_ptr()),
-                &mut size,
-            )
-        }
-        .is_ok()
+    if let Some(mut exe_path) = query_process_image_path(pid) {
+        let is_uwp_host = Path::new(&exe_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("ApplicationFrameHost.exe"));
+        if is_uwp_host
+            && let Some(uwp_pid) = find_uwp_child_pid(hwnd, pid)
+            && let Some(uwp_path) = query_process_image_path(uwp_pid)
         {
-            let exe_path = String::from_utf16_lossy(&buf[..size as usize]);
-            if let Some(stem) = Path::new(&exe_path)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .filter(|s| !s.is_empty())
-            {
-                return Some(stem.to_string());
-            }
+            exe_path = uwp_path;
+        }
+        let app_name = Path::new(&exe_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if app_name.is_some() {
+            return (app_name, Some(exe_path));
         }
     }
     let len = unsafe { GetWindowTextLengthW(hwnd) };
     if len <= 0 {
-        return None;
+        return (None, None);
     }
     let mut buf = vec![0u16; len as usize + 1];
     let copied = unsafe { GetWindowTextW(hwnd, &mut buf) };
     if copied <= 0 {
-        return None;
+        return (None, None);
     }
     let title = String::from_utf16_lossy(&buf[..copied as usize]);
     let trimmed = title.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
+    ((!trimmed.is_empty()).then(|| trimmed.to_string()), None)
 }
 
 fn keyboard_input(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
@@ -2644,6 +2695,7 @@ impl ShellRuntime {
 
     fn hide_panel(&self) {
         self.cancel_focus_retry_timer();
+        quicklook::clear_fayt_burst();
         self.last_shown_at.set(None);
         let was_visible = self
             .main_hwnd()
@@ -2935,38 +2987,41 @@ impl ShellRuntime {
             &clipboard_ignored_apps,
         );
         let has_payload = capture.payload.is_some();
-        let source_app = if has_payload {
-            foreground_app_name()
+        let (source_app, source_app_path) = if has_payload {
+            foreground_app_info()
         } else {
-            None
+            (None, None)
         };
         let Ok(mut core) = self.core.try_borrow_mut() else {
             return;
         };
         let outcome = match capture.payload {
             Some(CapturedClipboardPayload::Text(text)) => core
-                .record_system_clipboard_change_with_outcome(
+                .record_system_clipboard_change_with_source_path(
                     seq,
                     capture.sensitive,
                     Some(text),
                     source_app,
+                    source_app_path,
                 ),
             Some(CapturedClipboardPayload::Image {
                 png_bytes,
                 thumbnail_data_uri,
-            }) => core.record_system_clipboard_image_with_outcome(
+            }) => core.record_system_clipboard_image_with_source_path(
                 seq,
                 capture.sensitive,
                 png_bytes,
                 thumbnail_data_uri,
                 source_app,
+                source_app_path,
             ),
             Some(CapturedClipboardPayload::Files(paths)) => core
-                .record_system_clipboard_files_with_outcome(
+                .record_system_clipboard_files_with_source_path(
                     seq,
                     capture.sensitive,
                     paths,
                     source_app,
+                    source_app_path,
                 ),
             None => {
                 core.record_system_clipboard_change_with_outcome(seq, capture.sensitive, None, None)
@@ -2998,7 +3053,14 @@ impl ShellRuntime {
     }
 
     fn sync_quicklook_hook(&self, enabled: bool) {
-        if enabled {
+        let (ql_enabled, fayt_enabled) = {
+            let core = self.core.borrow();
+            let s = core.settings();
+            (s.explorer_quicklook_enabled, s.explorer_fayt_enabled)
+        };
+        let should_install = enabled && (ql_enabled || fayt_enabled);
+        crate::quicklook::set_hook_features(ql_enabled, fayt_enabled, WM_APP_EXPLORER_FAYT);
+        if should_install {
             if self.quicklook_hook.borrow().is_installed() {
                 return;
             }
@@ -3013,9 +3075,9 @@ impl ShellRuntime {
             {
                 let is_zh = self.core.borrow().is_zh();
                 let msg = if is_zh {
-                    format!("启用资源管理器空格快速预览失败：{err}")
+                    format!("启用资源管理器快捷监听失败：{err}")
                 } else {
-                    format!("Failed to enable Explorer Quick Look hook: {err}")
+                    format!("Failed to enable Explorer keyboard hook: {err}")
                 };
                 if self.main_webview.borrow().is_some() {
                     self.send_toast(msg, true);
@@ -3026,6 +3088,85 @@ impl ShellRuntime {
         } else {
             self.quicklook_hook.borrow_mut().uninstall();
         }
+    }
+
+    fn handle_explorer_fayt_trigger(self: &Rc<Self>, fg_hwnd: isize, tab_hwnd: isize) {
+        let burst = crate::quicklook::take_fayt_burst(fg_hwnd, tab_hwnd);
+        if burst.is_empty() {
+            return;
+        }
+        let panel_visible = self
+            .main_hwnd()
+            .is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() });
+        let already_same_origin = panel_visible
+            && self
+                .core
+                .borrow()
+                .explorer_fayt_origin
+                .as_ref()
+                .is_some_and(|origin| origin.hwnd == fg_hwnd && origin.tab_hwnd == tab_hwnd);
+        if already_same_origin {
+            let effects = self.core.borrow_mut().append_explorer_fayt_burst(&burst);
+            self.execute_effects(effects);
+            return;
+        }
+
+        let folder = crate::explorer_fayt::resolve_explorer_tab_folder(fg_hwnd, tab_hwnd);
+        if !panel_visible {
+            self.show_panel();
+        }
+        let effects = self
+            .core
+            .borrow_mut()
+            .activate_explorer_fayt(fg_hwnd, tab_hwnd, folder, burst);
+        self.execute_effects(effects);
+    }
+
+    fn spawn_fayt_folder_walk(&self, generation: u64, folder: PathBuf, cancel: Arc<AtomicBool>) {
+        let tx = self.aux_tx.clone();
+        let hwnd_raw = self.hwnd.get();
+        let stop = Arc::clone(&self.shutdown_flag);
+        let _ = std::thread::Builder::new()
+            .name("lumen-win-fayt-walk".to_string())
+            .spawn(move || {
+                if stop.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                let result = crate::explorer_fayt::walk_unindexed_folder(
+                    &folder,
+                    &cancel,
+                    crate::explorer_fayt::FAYT_WALK_MAX_DEPTH,
+                    crate::explorer_fayt::FAYT_WALK_MAX_ENTRIES,
+                    Duration::from_millis(crate::explorer_fayt::FAYT_WALK_TIME_BUDGET_MS),
+                );
+                if !stop.load(Ordering::Acquire) && !cancel.load(Ordering::Acquire) {
+                    let _ = tx.send(AuxHostEvent::FaytWalkCompleted { generation, result });
+                    post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
+                }
+            });
+    }
+
+    fn spawn_locate_in_explorer(
+        &self,
+        origin: crate::explorer_fayt::ExplorerFaytOrigin,
+        path: String,
+    ) {
+        let tx = self.aux_tx.clone();
+        let hwnd_raw = self.hwnd.get();
+        let _ = std::thread::Builder::new()
+            .name("lumen-win-fayt-locate".to_string())
+            .spawn(move || {
+                let target = PathBuf::from(&path);
+                let handled = crate::explorer_fayt::locate_in_explorer_origin(&origin, &target)
+                    .unwrap_or(false);
+                if !handled {
+                    let fallback_action = if target.is_dir() { "open" } else { "reveal" };
+                    if let Err(err) = perform_deferred_shell_action(fallback_action, &path) {
+                        let _ = tx.send(AuxHostEvent::ActionError(err.to_string()));
+                        post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
+                    }
+                }
+            });
     }
 
     fn show_floating_preview(self: &Rc<Self>, state: PreviewUiState) {
@@ -3968,6 +4109,13 @@ impl ShellRuntime {
                 AuxHostEvent::BrowserTabCopyResolved { text, toast } => {
                     self.copy_text_with_toast(&text, Some(toast));
                 }
+                AuxHostEvent::FaytWalkCompleted { generation, result } => {
+                    let effects = self
+                        .core
+                        .borrow_mut()
+                        .handle_fayt_walk_completed(generation, result);
+                    self.execute_effects(effects);
+                }
                 AuxHostEvent::ActionError(err) => {
                     self.send_toast(err, true);
                 }
@@ -4012,6 +4160,14 @@ impl ShellRuntime {
                     self.set_panel_keybinding_recording(active);
                 }
                 HostEffect::SyncQuickLookHook(enabled) => self.sync_quicklook_hook(enabled),
+                HostEffect::WalkFaytFolder {
+                    generation,
+                    folder,
+                    cancel,
+                } => self.spawn_fayt_folder_walk(generation, folder, cancel),
+                HostEffect::LocateInExplorer { origin, path } => {
+                    self.spawn_locate_in_explorer(origin, path);
+                }
                 HostEffect::PerformShellAction { action_id, path } => {
                     self.spawn_deferred_shell_action(action_id, path);
                 }
@@ -5072,7 +5228,12 @@ pub fn run_desktop_shell(start_hidden: bool) -> Result<()> {
     }
     let initial_clip_expiry = runtime.core.borrow().next_clipboard_expiry_ms();
     runtime.arm_clipboard_expiry_timer(initial_clip_expiry);
-    if runtime.core.borrow().settings().explorer_quicklook_enabled {
+    let hook_needed = {
+        let core = runtime.core.borrow();
+        let s = core.settings();
+        s.explorer_quicklook_enabled || s.explorer_fayt_enabled
+    };
+    if hook_needed {
         runtime.sync_quicklook_hook(true);
     }
 
@@ -5385,6 +5546,12 @@ fn handle_main_message(
                     .handle_ui_message(UiToHost::NavigateFloatingPreview { delta });
                 runtime.execute_effects(effects);
             }
+            LRESULT(0)
+        }
+        WM_APP_EXPLORER_FAYT => {
+            let fg_hwnd = wparam.0 as isize;
+            let tab_hwnd = lparam.0;
+            runtime.handle_explorer_fayt_trigger(fg_hwnd, tab_hwnd);
             LRESULT(0)
         }
         WM_APP_WEB_MESSAGE => {

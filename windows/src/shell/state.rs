@@ -119,6 +119,11 @@ pub struct HostCore {
     pub(super) search_diagnostic: Option<crate::protocol::SearchDiagnostic>,
     pub(super) diagnostics: lumen_domain::diagnostics::DiagnosticRingBuffer,
     pub(super) pending_async_replies: Arc<Mutex<Vec<PendingAsyncUiReply>>>,
+    pub(super) explorer_fayt_origin: Option<crate::explorer_fayt::ExplorerFaytOrigin>,
+    pub(super) fayt_unindexed_cache: Option<crate::explorer_fayt::FaytWalkResult>,
+    pub(super) fayt_unindexed_folder: Option<String>,
+    pub(super) fayt_walk_gen: u64,
+    pub(super) fayt_walk_cancel: Arc<AtomicBool>,
 }
 
 impl HostCore {
@@ -365,6 +370,11 @@ impl HostCore {
             search_diagnostic: None,
             diagnostics: lumen_domain::diagnostics::DiagnosticRingBuffer::new(),
             pending_async_replies: Arc::new(Mutex::new(Vec::new())),
+            explorer_fayt_origin: None,
+            fayt_unindexed_cache: None,
+            fayt_unindexed_folder: None,
+            fayt_walk_gen: 0,
+            fayt_walk_cancel: Arc::new(AtomicBool::new(false)),
         };
         core.record_diagnostic(
             "INFO",
@@ -1071,6 +1081,17 @@ impl HostCore {
         text: Option<String>,
         source_app: Option<String>,
     ) -> crate::clipboard::ClipboardRecordOutcome {
+        self.record_system_clipboard_change_with_source_path(seq, sensitive, text, source_app, None)
+    }
+
+    pub fn record_system_clipboard_change_with_source_path(
+        &mut self,
+        seq: u32,
+        sensitive: bool,
+        text: Option<String>,
+        source_app: Option<String>,
+        source_app_path: Option<String>,
+    ) -> crate::clipboard::ClipboardRecordOutcome {
         if let Ok(mut tracker) = self.clipboard_tracker.lock() {
             tracker.record_system_change(seq, sensitive, Instant::now());
         }
@@ -1082,9 +1103,13 @@ impl HostCore {
             && !raw.trim().is_empty()
         {
             let ttl_secs = self.settings.clipboard_sensitive_ttl_secs;
-            let outcome = self
-                .clipboard
-                .record_text_with_ttl(&raw, now_ms, source_app, ttl_secs);
+            let outcome = self.clipboard.record_text_with_source_path(
+                &raw,
+                now_ms,
+                source_app,
+                source_app_path,
+                ttl_secs,
+            );
             if outcome.did_mutate() || purged > 0 {
                 self.schedule_clipboard_save();
             }
@@ -1121,16 +1146,36 @@ impl HostCore {
         thumbnail_data_uri: Option<String>,
         source_app: Option<String>,
     ) -> crate::clipboard::ClipboardRecordOutcome {
+        self.record_system_clipboard_image_with_source_path(
+            seq,
+            sensitive,
+            png_bytes,
+            thumbnail_data_uri,
+            source_app,
+            None,
+        )
+    }
+
+    pub fn record_system_clipboard_image_with_source_path(
+        &mut self,
+        seq: u32,
+        sensitive: bool,
+        png_bytes: Vec<u8>,
+        thumbnail_data_uri: Option<String>,
+        source_app: Option<String>,
+        source_app_path: Option<String>,
+    ) -> crate::clipboard::ClipboardRecordOutcome {
         if let Ok(mut tracker) = self.clipboard_tracker.lock() {
             tracker.record_system_change(seq, sensitive, Instant::now());
         }
         let now_ms = current_unix_ms();
         let purged = self.clipboard.purge_expired(now_ms);
         if self.settings.clipboard_enabled && !sensitive && !png_bytes.is_empty() {
-            let outcome = self.clipboard.record_image_with_outcome(
+            let outcome = self.clipboard.record_image_with_source_path(
                 &png_bytes,
                 thumbnail_data_uri,
                 source_app,
+                source_app_path,
                 now_ms,
             );
             if outcome.did_mutate() || purged > 0 {
@@ -1161,15 +1206,29 @@ impl HostCore {
         paths: Vec<String>,
         source_app: Option<String>,
     ) -> crate::clipboard::ClipboardRecordOutcome {
+        self.record_system_clipboard_files_with_source_path(seq, sensitive, paths, source_app, None)
+    }
+
+    pub fn record_system_clipboard_files_with_source_path(
+        &mut self,
+        seq: u32,
+        sensitive: bool,
+        paths: Vec<String>,
+        source_app: Option<String>,
+        source_app_path: Option<String>,
+    ) -> crate::clipboard::ClipboardRecordOutcome {
         if let Ok(mut tracker) = self.clipboard_tracker.lock() {
             tracker.record_system_change(seq, sensitive, Instant::now());
         }
         let now_ms = current_unix_ms();
         let purged = self.clipboard.purge_expired(now_ms);
         if self.settings.clipboard_enabled && !sensitive && !paths.is_empty() {
-            let outcome = self
-                .clipboard
-                .record_files_with_outcome(paths, source_app, now_ms);
+            let outcome = self.clipboard.record_files_with_source_path(
+                paths,
+                source_app,
+                source_app_path,
+                now_ms,
+            );
             if outcome.did_mutate() || purged > 0 {
                 self.schedule_clipboard_save();
             }
@@ -1577,31 +1636,39 @@ impl HostCore {
 
     /// Computes logical `(width, height)` for the current launcher panel state.
     pub fn current_logical_size(&self) -> (i32, i32) {
+        let metrics = self.settings.panel_layout_metrics();
         let has_banner = self.file_dialog_banner().is_some();
         let empty_query = self.query.trim().is_empty() && self.scope_stack.is_empty();
-        let (mut w, mut h) =
-            PanelGeometry::compute_size(&self.results, &self.overlay, has_banner, empty_query);
+        let (mut w, mut h) = PanelGeometry::compute_size_with_metrics(
+            &self.results,
+            &self.overlay,
+            has_banner,
+            empty_query,
+            &metrics,
+        );
         if !empty_query
             && self.results.is_empty()
             && self.search_diagnostic.is_some()
             && matches!(self.overlay, OverlayState::None)
         {
-            h += PanelGeometry::DIAGNOSTIC_EMPTY_HEIGHT - PanelGeometry::EMPTY_HEIGHT;
+            h += metrics.diagnostic_empty_height - metrics.empty_height;
         }
         let migration_banner_h = if self.settings.clipboard_migration_pending {
             40
         } else {
             0
         };
-        let shell_chrome = PanelGeometry::HEADER_HEIGHT
-            + PanelGeometry::FOOTER_HEIGHT
-            + if has_banner {
-                PanelGeometry::BANNER_HEIGHT
-            } else {
-                0
-            }
-            + migration_banner_h;
-        h += migration_banner_h;
+        let fayt_banner_h = if self.fayt_unindexed_folder.is_some() {
+            32
+        } else {
+            0
+        };
+        let shell_chrome = metrics.header_height
+            + metrics.footer_height
+            + if has_banner { metrics.banner_height } else { 0 }
+            + migration_banner_h
+            + fayt_banner_h;
+        h += migration_banner_h + fayt_banner_h;
         let showing_context_quick_actions = self.captured_context.is_some()
             && empty_query
             && !self.ai_card_open
@@ -1643,14 +1710,14 @@ impl HostCore {
             && !self.results.is_empty()
             && matches!(self.overlay, OverlayState::None)
         {
-            w = w.max(760);
+            w = w.max(metrics.clipboard_width);
             let cb_min_h = shell_chrome
                 + if self.captured_context.is_some() {
                     32
                 } else {
                     0
                 }
-                + 340;
+                + metrics.clipboard_body_height;
             h = h.max(cb_min_h);
         }
         if self.script_arg_prompt_open {
@@ -1675,6 +1742,54 @@ impl HostCore {
             h = h.max(card_min_h);
         }
         (w, h)
+    }
+
+    pub(super) fn resolve_clipboard_source_app_icon(
+        &self,
+        source_app: Option<&str>,
+        source_app_path: Option<&str>,
+    ) -> Option<String> {
+        if let Some(exe_path) = source_app_path.map(str::trim).filter(|p| !p.is_empty()) {
+            if let Some(url) =
+                self.file_icons
+                    .icon_url_for_path(exe_path, false, false, &self.preview_registry)
+            {
+                return Some(url);
+            }
+            let target_lower = exe_path.to_ascii_lowercase();
+            if let Some(entry) = self
+                .apps
+                .entries()
+                .iter()
+                .find(|e| e.launch_path.to_string_lossy().to_ascii_lowercase() == target_lower)
+                && let Some(url) = self.apps.icon_url_for(entry, &self.preview_registry)
+            {
+                return Some(url);
+            }
+        }
+        let app_name = source_app.map(str::trim).filter(|s| !s.is_empty())?;
+        let target_lower = app_name.to_ascii_lowercase();
+        if let Some(entry) = self.apps.entries().iter().find(|e| {
+            e.name.eq_ignore_ascii_case(app_name)
+                || e.launch_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|stem| stem.to_ascii_lowercase() == target_lower)
+        }) {
+            if let Some(url) = self.apps.icon_url_for(entry, &self.preview_registry) {
+                return Some(url);
+            }
+            let lp = entry.launch_path.to_string_lossy();
+            if !lp.is_empty() {
+                return self.file_icons.icon_url_for_path(
+                    &lp,
+                    false,
+                    false,
+                    &self.preview_registry,
+                );
+            }
+        }
+        None
     }
 
     pub(super) fn enrich_clipboard_view_image_url(
@@ -1776,8 +1891,18 @@ impl HostCore {
             for (idx, item) in clipboard_items.iter_mut().enumerate() {
                 let near_head = idx < 12;
                 let near_sel = idx.abs_diff(selected) <= 4;
-                if (near_head || near_sel) && matches!(item.kind.as_str(), "image" | "files") {
-                    self.enrich_clipboard_view_image_url(item);
+                if near_head || near_sel {
+                    if matches!(item.kind.as_str(), "image" | "files") {
+                        self.enrich_clipboard_view_image_url(item);
+                    }
+                    let stored_path = self
+                        .clipboard
+                        .items
+                        .iter()
+                        .find(|stored| stored.id == item.id)
+                        .and_then(|stored| stored.source_app_path.as_deref());
+                    item.source_app_icon = self
+                        .resolve_clipboard_source_app_icon(item.source_app.as_deref(), stored_path);
                 }
             }
         }
@@ -1822,6 +1947,7 @@ impl HostCore {
             search_diagnostic: self.search_diagnostic.clone(),
             has_more_images: self.has_more_images,
             preserve_scroll,
+            fayt_unindexed_folder: self.fayt_unindexed_folder.clone(),
         }
     }
 
@@ -1871,6 +1997,8 @@ impl HostCore {
             wake_id,
             has_more_images: self.has_more_images,
             preserve_scroll,
+            panel_layout: self.settings.panel_layout_metrics(),
+            fayt_unindexed_folder: self.fayt_unindexed_folder.clone(),
         }
     }
 
@@ -2062,6 +2190,8 @@ impl HostCore {
             currency_auto_refresh: self.settings.currency_auto_refresh,
             currency_updated_at: self.currency_store.updated_at(),
             explorer_quicklook_enabled: self.settings.explorer_quicklook_enabled,
+            explorer_fayt_enabled: self.settings.explorer_fayt_enabled,
+            panel_layout: self.settings.panel_layout_metrics(),
             show_recent_files: self.settings.show_recent_files,
             snippets: self.snippets.all_views(),
             pending_snippet_prefill: self.pending_snippet_prefill.clone(),
@@ -2072,6 +2202,8 @@ impl HostCore {
             external_volumes: self.cached_external_volumes.clone().unwrap_or_default(),
             ai_providers,
             translation_target_lang: self.settings.translation_target_lang.clone(),
+            translation_style: self.settings.translation_style,
+            translation_custom_prompt: self.settings.translation_custom_prompt.clone(),
             web_search_enabled: self.settings.web_search_enabled,
             web_search_provider: self.settings.web_search_provider.clone(),
             web_search_base_url: self.settings.web_search_base_url.clone(),
@@ -2445,7 +2577,7 @@ mod tests {
 
         let initial_snap = core.settings_snapshot();
         assert!(initial_snap.clipboard_feedback_sound);
-        assert!(initial_snap.clipboard_feedback_hud);
+        assert!(!initial_snap.clipboard_feedback_hud);
 
         let effects = core.handle_ui_message(UiToHost::SetClipboardFeedback {
             sound: false,

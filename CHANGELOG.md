@@ -1,5 +1,18 @@
 # 更新记录
 
+## 0.17.0-rc.3（build 100）
+
+> Pre-release 候选版本：文件搜索全局 Top-K 按时间与按大小排序（复用 `size:`/`s:` 与 `modified:`/`m:`/`time:` 零新前缀学习成本、兼容 `big`/`small`/`new`/`old` 冒号与裸词 `Tab` 补全）、双端底部极简排序胶囊与 `⌘K` / `Ctrl+K`「排序方式…」二级菜单、索引直出零水合行内时间/大小展示，以及剪贴板关键词搜索按时间排序。
+
+- **文件搜索全局 Top-K 按修改时间 / 文件大小排序（macOS / Windows / 共享核心）**：
+  - 共享 `lumen-domain::SearchSort` 与 Rust 核心搜索引擎（`NameIndex` mmap 内存索引、SQLite 回退、`Mode::All` 正文归并及外接磁盘 sidecar）在 `LIMIT` 截断前完成全局 Top-K 排序，严格执行双向 `NULLS LAST`（目录、`SIZE_UNKNOWN` 与未知时间永不抢占首位），显式排序时关闭拼写容错噪声并保持直接命中优于弱父路径命中，零 Schema 变更、零新索引、零 `stat()` 与零云占位符水合。
+  - 零拷贝二进制 FFI 升级 `LUMEN_BIN_VERSION = 2`（88 字节定长 `LumenBinHitRecord`），直接透传索引内的 `mtime` 与 `size_bytes`；双端在显式排序时跳过 `frecency` 与非文件混排噪声，按排序键单调归并文件名与正文命中（保留摘要与 PDF 页码），并在结果行右侧以等宽数字展示修改时间或文件大小。
+- **零新前缀复用语法、`Tab` 补全与双端 UI / 动作菜单切换（macOS / Windows）**：
+  - 复用已有 `size:`/`s:`（`:desc`/`:asc`/`:big`/`:small`/`:large`/`:max`/`:min`）与 `modified:`/`m:`/`time:`（`:desc`/`:asc`/`:new`/`:old`/`:latest`/`:recent`，主搜索同步支持 `time:` 时间筛选与剪贴板统一），可与范围条件自由组合（如 `m:7d s:desc`、`s:>10mb time:desc`、`ext:pdf big`），并静默兼容 `sort:time` / `sort:size`。
+  - 现有 `FilterHintBar` 直接并排提示筛选与排序，支持 `s:b`/`s:sm`/`time:n`/`m:o` 以及裸词 `big`/`small`/`new`/`old` 的 `Tab` 一键补全；双端底部栏新增零增高临时排序胶囊（关闭窗口或清空搜索框自动复位，绝不写入持久设置；Windows 弹出菜单自动适配 HWND 高度防裁切），并在 `⌘K` / `Ctrl+K` 动作菜单新增「排序方式…」二级菜单（含勾选状态与 `←`/`Esc` 返回）；Windows 资源管理器未索引目录 FAYT 同步支持排序与时间/大小展示。
+- **剪贴板按时间排序（macOS / Windows / 共享核心）**：
+  - 剪贴板列表筛选条右侧新增紧凑「默认 / 最新 / 最早」排序切换，并在剪贴板 `⌘K` / `Ctrl+K` 动作菜单提供「排序方式…」二级菜单；支持 `cb time:desc` / `time:asc` / `time:new` / `time:old` 与裸词 `new`/`old` `Tab` 补全（手动 `cb s:desc` 同步兼容），且异步文件正文与语义召回结果均按所选排序单调归并。
+
 ## 0.17.0-rc.2（build 99）
 
 > Pre-release 候选版本：剪贴板对齐文件搜索同款 `Tab` 结构化筛选补全（`kind:` / `size:` / `time:` / `app:`）、中文单字以文搜图（`img 人`）与 EmbeddingGemma 2 余弦阈值精标、存量历史自动后台 OCR/向量回填与 Retina 大图 512px 预处理，以及剪贴板退格键/删除键分离（`Backspace` 专注改搜索框、`Del` / `⌘⌫` 删除条目）。

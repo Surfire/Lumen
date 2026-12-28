@@ -21,8 +21,8 @@ use lumen_domain::{
     clipboard_policy::is_sensitive_expiring_text,
     clipboard_search::{
         ClipboardItemKind, ClipboardKindFilter, ClipboardMatchKind, ClipboardSearchHit,
-        DEFAULT_EXCERPT_MAX_CHARS, build_match_excerpt, fold_search_text, item_matches_filter,
-        matches_all_terms, parse_clipboard_query,
+        DEFAULT_EXCERPT_MAX_CHARS, build_match_excerpt, contains_cjk, fold_search_text,
+        item_matches_effective_filters, matches_all_terms, parse_clipboard_query_at,
     },
 };
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
@@ -99,6 +99,40 @@ pub struct LiveClipRef {
     pub file_paths: Vec<String>,
     #[serde(default)]
     pub sensitive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byte_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_bundle_id: Option<String>,
+}
+
+/// Candidate `(id, digest)` entry for [`clipboard_vector_status`] backfill checks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardVectorCandidate {
+    pub id: String,
+    pub digest: String,
+}
+
+/// Read-only vector coverage & missing-ID report for zero-redundant background backfill.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardVectorStatus {
+    pub indexed_text_count: usize,
+    pub indexed_image_count: usize,
+    pub missing_text_ids: Vec<String>,
+    pub missing_image_ids: Vec<String>,
+}
+
+/// Selects how [`clipboard_vector_status`] matches cached text embeddings in `clip_vector`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TextModelMatcher<'a> {
+    /// Match exact `clip_vector.model_id` (e.g. `crate::GEMMA_MODEL_ID` or full canonical ID).
+    Exact(&'a str),
+    /// Match local OpenAI embeddings by canonical model prefix (`openai-local:<sanitized>@`)
+    /// with zero HTTP probes.
+    LocalOpenAiModel(&'a str),
 }
 
 /// Request payload for [`search_clipboard_enriched`].
@@ -117,6 +151,10 @@ pub struct ClipboardEnrichedRequest {
     pub allow_image_semantic: bool,
     #[serde(default = "default_enriched_limit")]
     pub limit: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub now_ms: Option<u64>,
+    #[serde(default)]
+    pub tz_offset_secs: i32,
 }
 
 const fn default_true() -> bool {
@@ -131,6 +169,12 @@ fn unix_timestamp_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
+}
+
+fn unix_timestamp_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
@@ -294,6 +338,114 @@ fn existing_digests(
         map.insert(row.get::<_, String>(0)?, row.get::<_, String>(1)?);
     }
     Ok(map)
+}
+
+fn existing_text_digests(
+    conn: &Connection,
+    matcher: &TextModelMatcher<'_>,
+) -> Result<HashMap<String, HashSet<String>>> {
+    let mut map: HashMap<String, HashSet<String>> = HashMap::new();
+    match matcher {
+        TextModelMatcher::Exact(model_id) => {
+            let mut stmt = conn.prepare_cached(
+                "SELECT clip_id, digest FROM clip_vector WHERE model_id = ?1 AND modality = 'text'",
+            )?;
+            let mut rows = stmt.query(params![model_id])?;
+            while let Some(row) = rows.next()? {
+                map.entry(row.get::<_, String>(0)?)
+                    .or_default()
+                    .insert(row.get::<_, String>(1)?);
+            }
+        }
+        TextModelMatcher::LocalOpenAiModel(model_name) => {
+            let prefix = crate::local_openai::canonical_model_prefix(model_name);
+            let mut stmt = conn.prepare_cached(
+                "SELECT clip_id, digest
+                 FROM clip_vector
+                 WHERE modality = 'text' AND substr(model_id, 1, length(?1)) = ?1",
+            )?;
+            let mut rows = stmt.query(params![prefix])?;
+            while let Some(row) = rows.next()? {
+                map.entry(row.get::<_, String>(0)?)
+                    .or_default()
+                    .insert(row.get::<_, String>(1)?);
+            }
+        }
+    }
+    Ok(map)
+}
+
+fn dedup_vector_candidates(
+    candidates: &[ClipboardVectorCandidate],
+) -> Vec<&ClipboardVectorCandidate> {
+    let mut seen: HashSet<&str> = HashSet::with_capacity(candidates.len());
+    let mut out = Vec::with_capacity(candidates.len());
+    for cand in candidates {
+        let id = cand.id.trim();
+        let digest = cand.digest.trim();
+        if id.is_empty() || digest.is_empty() || !seen.insert(id) {
+            continue;
+        }
+        out.push(cand);
+    }
+    out
+}
+
+/// Inspect `clipboard-vectors.sqlite` strictly read-only (never creating a missing DB file) to
+/// count already-indexed text/image candidates and list missing IDs in the caller's original
+/// recency order (newest first).
+pub fn clipboard_vector_status(
+    vectors_db: &Path,
+    text_candidates: &[ClipboardVectorCandidate],
+    image_candidates: &[ClipboardVectorCandidate],
+    text_model: Option<TextModelMatcher<'_>>,
+    check_images: bool,
+) -> Result<ClipboardVectorStatus> {
+    let clean_text = dedup_vector_candidates(text_candidates);
+    let clean_images = if check_images {
+        dedup_vector_candidates(image_candidates)
+    } else {
+        Vec::new()
+    };
+
+    let Some(conn) = open_vectors_read(vectors_db)? else {
+        return Ok(ClipboardVectorStatus {
+            indexed_text_count: 0,
+            indexed_image_count: 0,
+            missing_text_ids: clean_text.into_iter().map(|c| c.id.clone()).collect(),
+            missing_image_ids: clean_images.into_iter().map(|c| c.id.clone()).collect(),
+        });
+    };
+
+    let mut status = ClipboardVectorStatus::default();
+
+    if !clean_text.is_empty() {
+        let matcher = text_model.unwrap_or(TextModelMatcher::Exact(crate::GEMMA_MODEL_ID));
+        let stored = existing_text_digests(&conn, &matcher)?;
+        for cand in clean_text {
+            let hit = stored
+                .get(&cand.id)
+                .is_some_and(|digests| digests.contains(&cand.digest));
+            if hit {
+                status.indexed_text_count += 1;
+            } else {
+                status.missing_text_ids.push(cand.id.clone());
+            }
+        }
+    }
+
+    if check_images && !clean_images.is_empty() {
+        let stored_images = existing_digests(&conn, crate::IMAGE_MODEL_ID, "image")?;
+        for cand in clean_images {
+            if stored_images.get(&cand.id).map(String::as_str) == Some(cand.digest.as_str()) {
+                status.indexed_image_count += 1;
+            } else {
+                status.missing_image_ids.push(cand.id.clone());
+            }
+        }
+    }
+
+    Ok(status)
 }
 
 fn upsert_clip_vectors(
@@ -839,7 +991,13 @@ pub fn search_clipboard_enriched(
     session: Option<&GemmaSearchSession>,
     request: &ClipboardEnrichedRequest,
 ) -> Result<Vec<ClipboardSearchHit>> {
-    let effective = parse_clipboard_query(&request.query, request.ui_filter);
+    let now_ms = request.now_ms.unwrap_or_else(unix_timestamp_ms);
+    let effective = parse_clipboard_query_at(
+        &request.query,
+        request.ui_filter,
+        Some(now_ms),
+        request.tz_offset_secs,
+    );
     if effective.terms.is_empty() || request.limit == 0 || request.live_clips.is_empty() {
         return Ok(Vec::new());
     }
@@ -847,7 +1005,17 @@ pub fn search_clipboard_enriched(
     let mut eligible_by_id: HashMap<&str, &LiveClipRef> = HashMap::new();
     let mut file_path_to_clips: HashMap<String, Vec<&str>> = HashMap::new();
     for clip in &request.live_clips {
-        if clip.sensitive || !item_matches_filter(clip.kind, clip.pinned, effective.filter) {
+        if clip.sensitive
+            || !item_matches_effective_filters(
+                clip.kind,
+                clip.pinned,
+                clip.captured_at_ms,
+                clip.byte_size,
+                clip.source_app.as_deref(),
+                clip.source_bundle_id.as_deref(),
+                &effective,
+            )
+        {
             continue;
         }
         eligible_by_id.insert(clip.id.as_str(), clip);
@@ -927,14 +1095,19 @@ pub fn search_clipboard_enriched(
     }
 
     // Step 2: Text + Image semantic scoring reusing active GemmaSearchSession.
+    // Decouple text and image semantic gates so single-CJK image queries (e.g. `"img 人"`)
+    // always invoke `image_query("人")` (`"人的照片"`) even when text semantic is disabled.
+    let run_text_semantic =
+        request.allow_text_semantic && crate::query_allows_semantic(&effective.text);
+    let run_image_semantic = request.allow_image_semantic
+        && (crate::query_allows_semantic(&effective.text) || contains_cjk(&effective.text));
     if let Some(session) = session
-        && (request.allow_text_semantic || request.allow_image_semantic)
-        && crate::query_allows_semantic(&effective.text)
+        && (run_text_semantic || run_image_semantic)
     {
         let vectors_conn = open_vectors_read(vectors_db)?;
         let mut reusable_gemma_vec: Option<Vec<f32>> = None;
 
-        if request.allow_text_semantic
+        if run_text_semantic
             && let Some(encoded) = session.encode_clipboard_text_query(&effective.text)?
             && let Some(norm_query) = l2_normalize(&encoded.vector)
         {
@@ -985,7 +1158,7 @@ pub fn search_clipboard_enriched(
             }
         }
 
-        if request.allow_image_semantic {
+        if run_image_semantic {
             let trimmed_query = effective.text.trim();
             let img_prompt = crate::image_search::image_query(trimmed_query);
             let norm_img_query = if img_prompt.as_ref() == trimmed_query
@@ -1398,6 +1571,10 @@ mod tests {
                     digest: "dl".into(),
                     file_paths: vec![local_path],
                     sensitive: false,
+                    captured_at_ms: None,
+                    byte_size: None,
+                    source_app: None,
+                    source_bundle_id: None,
                 },
                 LiveClipRef {
                     id: "clip_cloud".into(),
@@ -1406,6 +1583,10 @@ mod tests {
                     digest: "dc".into(),
                     file_paths: vec![cloud_path],
                     sensitive: false,
+                    captured_at_ms: None,
+                    byte_size: None,
+                    source_app: None,
+                    source_bundle_id: None,
                 },
                 LiveClipRef {
                     id: "clip_unindexed".into(),
@@ -1414,12 +1595,18 @@ mod tests {
                     digest: "du".into(),
                     file_paths: vec!["/nonexistent/unindexed.txt".into()],
                     sensitive: false,
+                    captured_at_ms: None,
+                    byte_size: None,
+                    source_app: None,
+                    source_bundle_id: None,
                 },
             ],
             allow_file_body: true,
             allow_text_semantic: false,
             allow_image_semantic: false,
             limit: 10,
+            now_ms: None,
+            tz_offset_secs: 0,
         };
 
         let hits = search_clipboard_enriched(Some(&index_db), &vectors_db, None, &req).unwrap();
@@ -1581,6 +1768,10 @@ mod tests {
                     digest: "dg1".into(),
                     file_paths: Vec::new(),
                     sensitive: false,
+                    captured_at_ms: None,
+                    byte_size: None,
+                    source_app: None,
+                    source_bundle_id: None,
                 },
                 LiveClipRef {
                     id: "c_gemma_miss".into(),
@@ -1589,6 +1780,10 @@ mod tests {
                     digest: "dg2".into(),
                     file_paths: Vec::new(),
                     sensitive: false,
+                    captured_at_ms: None,
+                    byte_size: None,
+                    source_app: None,
+                    source_bundle_id: None,
                 },
                 LiveClipRef {
                     id: "c_openai_384".into(),
@@ -1597,6 +1792,10 @@ mod tests {
                     digest: "do1".into(),
                     file_paths: Vec::new(),
                     sensitive: false,
+                    captured_at_ms: None,
+                    byte_size: None,
+                    source_app: None,
+                    source_bundle_id: None,
                 },
                 LiveClipRef {
                     id: "c_clip_img".into(),
@@ -1605,6 +1804,10 @@ mod tests {
                     digest: "di1".into(),
                     file_paths: Vec::new(),
                     sensitive: false,
+                    captured_at_ms: None,
+                    byte_size: None,
+                    source_app: None,
+                    source_bundle_id: None,
                 },
                 LiveClipRef {
                     id: "c_file_img".into(),
@@ -1613,6 +1816,10 @@ mod tests {
                     digest: "dfi1".into(),
                     file_paths: vec![img_path],
                     sensitive: false,
+                    captured_at_ms: None,
+                    byte_size: None,
+                    source_app: None,
+                    source_bundle_id: None,
                 },
                 LiveClipRef {
                     id: "c_file_doc".into(),
@@ -1621,6 +1828,10 @@ mod tests {
                     digest: "dfd1".into(),
                     file_paths: vec![doc_path],
                     sensitive: false,
+                    captured_at_ms: None,
+                    byte_size: None,
+                    source_app: None,
+                    source_bundle_id: None,
                 },
                 LiveClipRef {
                     id: "c_file_cloud".into(),
@@ -1629,12 +1840,18 @@ mod tests {
                     digest: "dfc1".into(),
                     file_paths: vec![cloud_doc_path],
                     sensitive: false,
+                    captured_at_ms: None,
+                    byte_size: None,
+                    source_app: None,
+                    source_bundle_id: None,
                 },
             ],
             allow_file_body: false,
             allow_text_semantic: true,
             allow_image_semantic: true,
             limit: 10,
+            now_ms: None,
+            tz_offset_secs: 0,
         };
 
         let hits =
@@ -1748,5 +1965,334 @@ mod tests {
         let cjk_unc = expand(r"\\?\UNC\服务器\共享\发票.pdf");
         assert!(cjk_unc.contains(&r"\\服务器\共享\发票.pdf".to_string()));
         assert!(cjk_unc.contains(&"//服务器/共享/发票.pdf".to_string()));
+    }
+
+    #[test]
+    fn single_cjk_img_query_scores_image_vectors_and_applies_structured_filters() {
+        assert_eq!(crate::image_search::image_query("人").as_ref(), "人的照片");
+
+        let tmp = TempDir::new("cjk-img-filters");
+        let docs_dir = tmp.0.join("docs");
+        fs::create_dir_all(&docs_dir).unwrap();
+        let img_file = docs_dir.join("portrait.png");
+        fs::write(&img_file, b"not-read-during-query").unwrap();
+
+        let index_db = tmp.0.join("index.sqlite");
+        crate::scan(
+            &index_db,
+            &crate::Scope {
+                roots: vec![docs_dir.clone()],
+                documents: true,
+                content_roots: Some(vec![docs_dir.clone()]),
+                ..crate::Scope::default()
+            },
+        )
+        .unwrap();
+        let img_path = fs::canonicalize(&img_file)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        {
+            let conn = Connection::open(&index_db).unwrap();
+            let packed = pack(&unit_vec(crate::gemma::DIMENSIONS, 0));
+            conn.execute(
+                "INSERT INTO image_embedding SELECT id, ?1, 'stamp', ?2 FROM item WHERE path = ?3",
+                params![crate::IMAGE_MODEL_ID, packed, img_path],
+            )
+            .unwrap();
+        }
+
+        let vectors_db = tmp.0.join("clipboard-vectors.sqlite");
+        index_clipboard_images_with_encoder(
+            &vectors_db,
+            &[
+                ClipboardImageInput {
+                    id: "clip_img_match".into(),
+                    digest: "di1".into(),
+                    png_bytes: vec![0x89, b'P', b'N', b'G'],
+                    image_path: None,
+                },
+                ClipboardImageInput {
+                    id: "clip_img_filtered_out".into(),
+                    digest: "di2".into(),
+                    png_bytes: vec![0x89, b'P', b'N', b'G'],
+                    image_path: None,
+                },
+            ],
+            8,
+            |_| {
+                Ok(vec![
+                    Some(unit_vec(crate::gemma::DIMENSIONS, 0)),
+                    Some(unit_vec(crate::gemma::DIMENSIONS, 0)),
+                ])
+            },
+        )
+        .unwrap();
+
+        let session = GemmaSearchSession::open_image_fixture_for_test(&index_db, || {
+            unit_vec(crate::gemma::DIMENSIONS, 0)
+        })
+        .unwrap();
+
+        let now_ms: u64 = 1_775_044_800_000;
+        let day_ms: u64 = 86_400_000;
+        let clips = vec![
+            LiveClipRef {
+                id: "clip_img_match".into(),
+                kind: ClipboardItemKind::Image,
+                pinned: false,
+                digest: "di1".into(),
+                file_paths: Vec::new(),
+                sensitive: false,
+                captured_at_ms: Some(now_ms - day_ms),
+                byte_size: Some(200 * 1024),
+                source_app: Some("WeChat".into()),
+                source_bundle_id: Some("com.tencent.xinWeChat".into()),
+            },
+            LiveClipRef {
+                id: "clip_img_filtered_out".into(),
+                kind: ClipboardItemKind::Image,
+                pinned: false,
+                digest: "di2".into(),
+                file_paths: Vec::new(),
+                sensitive: false,
+                captured_at_ms: Some(now_ms - 20 * day_ms),
+                byte_size: Some(10 * 1024),
+                source_app: Some("Safari".into()),
+                source_bundle_id: Some("com.apple.Safari".into()),
+            },
+            LiveClipRef {
+                id: "clip_file_img".into(),
+                kind: ClipboardItemKind::File,
+                pinned: false,
+                digest: "dfi1".into(),
+                file_paths: vec![img_path],
+                sensitive: false,
+                captured_at_ms: Some(now_ms - day_ms),
+                byte_size: Some(500 * 1024),
+                source_app: Some("Finder".into()),
+                source_bundle_id: Some("com.apple.finder".into()),
+            },
+        ];
+
+        // 1. `"img 人"` parses as Image filter + `"人"`, scores clip_vector(modality='image')
+        // even when allow_text_semantic is false.
+        let req_img_only = ClipboardEnrichedRequest {
+            query: "img 人".into(),
+            ui_filter: ClipboardKindFilter::All,
+            live_clips: clips.clone(),
+            allow_file_body: false,
+            allow_text_semantic: false,
+            allow_image_semantic: true,
+            limit: 10,
+            now_ms: Some(now_ms),
+            tz_offset_secs: 0,
+        };
+        let hits_img =
+            search_clipboard_enriched(Some(&index_db), &vectors_db, Some(&session), &req_img_only)
+                .unwrap();
+        let ids_img: HashSet<&str> = hits_img.iter().map(|h| h.id.as_str()).collect();
+        assert!(ids_img.contains("clip_img_match"));
+        assert!(ids_img.contains("clip_img_filtered_out"));
+        assert!(!ids_img.contains("clip_file_img")); // File excluded by `img` kind filter
+
+        // 2. Plain single-CJK `"人"` under All scores BOTH clipboard image AND indexed image file.
+        let req_all = ClipboardEnrichedRequest {
+            query: "人".into(),
+            ui_filter: ClipboardKindFilter::All,
+            live_clips: clips.clone(),
+            allow_file_body: false,
+            allow_text_semantic: false,
+            allow_image_semantic: true,
+            limit: 10,
+            now_ms: Some(now_ms),
+            tz_offset_secs: 0,
+        };
+        let hits_all =
+            search_clipboard_enriched(Some(&index_db), &vectors_db, Some(&session), &req_all)
+                .unwrap();
+        let ids_all: HashSet<&str> = hits_all.iter().map(|h| h.id.as_str()).collect();
+        assert!(ids_all.contains("clip_img_match"));
+        assert!(ids_all.contains("clip_file_img"));
+        assert!(
+            hits_all
+                .iter()
+                .all(|h| h.match_kind == ClipboardMatchKind::SemanticImage)
+        );
+
+        // 3. Structured `size:`, `time:`, `app:` filters narrow enriched semantic hits.
+        let req_filtered = ClipboardEnrichedRequest {
+            query: "img size:>100kb time:7d app:wechat 人".into(),
+            ui_filter: ClipboardKindFilter::All,
+            live_clips: clips,
+            allow_file_body: false,
+            allow_text_semantic: false,
+            allow_image_semantic: true,
+            limit: 10,
+            now_ms: Some(now_ms),
+            tz_offset_secs: 0,
+        };
+        let hits_filtered =
+            search_clipboard_enriched(Some(&index_db), &vectors_db, Some(&session), &req_filtered)
+                .unwrap();
+        assert_eq!(hits_filtered.len(), 1);
+        assert_eq!(hits_filtered[0].id, "clip_img_match");
+        assert_eq!(
+            hits_filtered[0].match_kind,
+            ClipboardMatchKind::SemanticImage
+        );
+    }
+
+    #[test]
+    fn clipboard_vector_status_is_readonly_preserves_recency_and_matches_openai_prefix() {
+        let tmp = TempDir::new("vector-status");
+        let db = tmp.0.join("clipboard-vectors.sqlite");
+
+        let text_cands = vec![
+            ClipboardVectorCandidate {
+                id: "t_newest".into(),
+                digest: "d_new".into(),
+            },
+            ClipboardVectorCandidate {
+                id: "t_mid".into(),
+                digest: "d_mid".into(),
+            },
+            ClipboardVectorCandidate {
+                id: "t_oldest".into(),
+                digest: "d_old".into(),
+            },
+        ];
+        let img_cands = vec![
+            ClipboardVectorCandidate {
+                id: "i_newest".into(),
+                digest: "di_new".into(),
+            },
+            ClipboardVectorCandidate {
+                id: "i_oldest".into(),
+                digest: "di_old".into(),
+            },
+        ];
+
+        // 1. Missing DB: strictly read-only (never creates DB file) and returns all missing in order.
+        let s0 = clipboard_vector_status(&db, &text_cands, &img_cands, None, true).unwrap();
+        assert!(!db.exists(), "status must never create missing DB file");
+        assert_eq!(s0.indexed_text_count, 0);
+        assert_eq!(s0.indexed_image_count, 0);
+        assert_eq!(s0.missing_text_ids, vec!["t_newest", "t_mid", "t_oldest"]);
+        assert_eq!(s0.missing_image_ids, vec!["i_newest", "i_oldest"]);
+
+        // 2. Partially index Gemma text (`t_mid`) and image (`i_oldest`).
+        index_clipboard_texts_with_encoder(
+            &db,
+            &[ClipboardTextInput {
+                id: "t_mid".into(),
+                digest: "d_mid".into(),
+                text: "middle note".into(),
+                sensitive: false,
+            }],
+            crate::GEMMA_MODEL_ID,
+            crate::gemma::DIMENSIONS,
+            16,
+            |_| Ok(vec![Some(unit_vec(crate::gemma::DIMENSIONS, 0))]),
+        )
+        .unwrap();
+        index_clipboard_images_with_encoder(
+            &db,
+            &[ClipboardImageInput {
+                id: "i_oldest".into(),
+                digest: "di_old".into(),
+                png_bytes: vec![0x89, b'P', b'N', b'G'],
+                image_path: None,
+            }],
+            8,
+            |_| Ok(vec![Some(unit_vec(crate::gemma::DIMENSIONS, 0))]),
+        )
+        .unwrap();
+
+        let s1 = clipboard_vector_status(&db, &text_cands, &img_cands, None, true).unwrap();
+        assert_eq!(s1.indexed_text_count, 1);
+        assert_eq!(s1.indexed_image_count, 1);
+        assert_eq!(s1.missing_text_ids, vec!["t_newest", "t_oldest"]);
+        assert_eq!(s1.missing_image_ids, vec!["i_newest"]);
+
+        // `check_images = false` skips image lookup cleanly.
+        let s_no_img = clipboard_vector_status(&db, &text_cands, &img_cands, None, false).unwrap();
+        assert_eq!(s_no_img.indexed_image_count, 0);
+        assert!(s_no_img.missing_image_ids.is_empty());
+
+        // 3. Index remaining Gemma texts + image -> 0 missing.
+        index_clipboard_texts_with_encoder(
+            &db,
+            &[
+                ClipboardTextInput {
+                    id: "t_newest".into(),
+                    digest: "d_new".into(),
+                    text: "newest note".into(),
+                    sensitive: false,
+                },
+                ClipboardTextInput {
+                    id: "t_oldest".into(),
+                    digest: "d_old".into(),
+                    text: "oldest note".into(),
+                    sensitive: false,
+                },
+            ],
+            crate::GEMMA_MODEL_ID,
+            crate::gemma::DIMENSIONS,
+            16,
+            |_| {
+                Ok(vec![
+                    Some(unit_vec(crate::gemma::DIMENSIONS, 0)),
+                    Some(unit_vec(crate::gemma::DIMENSIONS, 1)),
+                ])
+            },
+        )
+        .unwrap();
+        index_clipboard_images_with_encoder(
+            &db,
+            &[ClipboardImageInput {
+                id: "i_newest".into(),
+                digest: "di_new".into(),
+                png_bytes: vec![0x89, b'P', b'N', b'G'],
+                image_path: None,
+            }],
+            8,
+            |_| Ok(vec![Some(unit_vec(crate::gemma::DIMENSIONS, 0))]),
+        )
+        .unwrap();
+
+        let s2 = clipboard_vector_status(&db, &text_cands, &img_cands, None, true).unwrap();
+        assert_eq!(s2.indexed_text_count, 3);
+        assert_eq!(s2.indexed_image_count, 2);
+        assert!(s2.missing_text_ids.is_empty());
+        assert!(s2.missing_image_ids.is_empty());
+
+        // 4. LocalOpenAiModel prefix matching resolves dims-suffixed canonical IDs with zero HTTP probes.
+        let openai_model_id = crate::local_openai::canonical_model_id("bge-m3", 1024);
+        index_clipboard_texts_with_encoder(
+            &db,
+            &[ClipboardTextInput {
+                id: "t_newest".into(),
+                digest: "d_new".into(),
+                text: "newest note".into(),
+                sensitive: false,
+            }],
+            &openai_model_id,
+            1024,
+            16,
+            |_| Ok(vec![Some(unit_vec(1024, 0))]),
+        )
+        .unwrap();
+
+        let s_openai = clipboard_vector_status(
+            &db,
+            &text_cands,
+            &img_cands,
+            Some(TextModelMatcher::LocalOpenAiModel("bge-m3")),
+            false,
+        )
+        .unwrap();
+        assert_eq!(s_openai.indexed_text_count, 1);
+        assert_eq!(s_openai.missing_text_ids, vec!["t_mid", "t_oldest"]);
     }
 }

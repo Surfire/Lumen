@@ -71,7 +71,103 @@ impl ClipboardMatchKind {
     }
 }
 
-/// Parsed clipboard query combining UI filter state with any explicit inline filter token.
+/// Byte-size range filter (inclusive bounds) for clipboard search
+/// (`size:>100kb`, `size:1kb..100kb`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardSizeRange {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+}
+
+impl ClipboardSizeRange {
+    #[inline]
+    pub const fn intersect(self, other: Self) -> Self {
+        let min_bytes = match (self.min_bytes, other.min_bytes) {
+            (Some(a), Some(b)) => Some(if a >= b { a } else { b }),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let max_bytes = match (self.max_bytes, other.max_bytes) {
+            (Some(a), Some(b)) => Some(if a <= b { a } else { b }),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        Self {
+            min_bytes,
+            max_bytes,
+        }
+    }
+
+    #[inline]
+    pub const fn matches(self, bytes: u64) -> bool {
+        let min_ok = match self.min_bytes {
+            Some(lo) => bytes >= lo,
+            None => true,
+        };
+        let max_ok = match self.max_bytes {
+            Some(hi) => bytes <= hi,
+            None => true,
+        };
+        min_ok && max_ok
+    }
+}
+
+/// Timestamp range filter in Unix milliseconds (inclusive bounds) for clipboard search
+/// (`time:today`, `time:7d`, `modified:2026-01-01..2026-02-01`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardTimeRange {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_ms: Option<u64>,
+}
+
+impl ClipboardTimeRange {
+    #[inline]
+    pub const fn intersect(self, other: Self) -> Self {
+        let min_ms = match (self.min_ms, other.min_ms) {
+            (Some(a), Some(b)) => Some(if a >= b { a } else { b }),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let max_ms = match (self.max_ms, other.max_ms) {
+            (Some(a), Some(b)) => Some(if a <= b { a } else { b }),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        Self { min_ms, max_ms }
+    }
+
+    #[inline]
+    pub const fn matches(self, ts_ms: u64) -> bool {
+        let min_ok = match self.min_ms {
+            Some(lo) => ts_ms >= lo,
+            None => true,
+        };
+        let max_ok = match self.max_ms {
+            Some(hi) => ts_ms <= hi,
+            None => true,
+        };
+        min_ok && max_ok
+    }
+}
+
+/// Inline Tab-completion filter hint chip for clipboard search.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardFilterHint {
+    pub code: String,
+    pub desc: String,
+    pub replacement: String,
+    pub primary: bool,
+}
+
+/// Parsed clipboard query combining UI filter state with any explicit inline filter tokens.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EffectiveClipboardQuery {
     pub filter: ClipboardKindFilter,
@@ -79,6 +175,12 @@ pub struct EffectiveClipboardQuery {
     pub explicit_filter: Option<ClipboardKindFilter>,
     pub text: String,
     pub terms: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_filter: Option<ClipboardSizeRange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_filter: Option<ClipboardTimeRange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_filter: Option<String>,
 }
 
 /// Borrowed view of a clipboard entry for zero-allocation lexical scoring.
@@ -111,6 +213,12 @@ pub struct ClipboardLexicalCandidate {
     pub source_app: Option<String>,
     #[serde(default)]
     pub file_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byte_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_bundle_id: Option<String>,
 }
 
 impl ClipboardLexicalCandidate {
@@ -182,6 +290,26 @@ fn fold_char_into(ch: char, out: &mut String) {
     }
 }
 
+fn is_windows_drive_prefix(word: &str) -> bool {
+    let bytes = word.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+}
+
+fn split_filter_colon(token: &str) -> Option<(&str, &str)> {
+    if is_windows_drive_prefix(token) {
+        return None;
+    }
+    let idx = token.find([':', '：'])?;
+    if idx == 0 {
+        return None;
+    }
+    let sep_len = token[idx..].chars().next()?.len_utf8();
+    Some((&token[..idx], &token[idx + sep_len..]))
+}
+
 fn parse_bare_single_word_filter(token: &str) -> Option<ClipboardKindFilter> {
     match token.to_ascii_lowercase().as_str() {
         "图片" | "image" | "img" => Some(ClipboardKindFilter::Image),
@@ -192,17 +320,22 @@ fn parse_bare_single_word_filter(token: &str) -> Option<ClipboardKindFilter> {
     }
 }
 
-fn parse_structured_filter_token(token: &str) -> Option<(ClipboardKindFilter, Option<&str>)> {
-    let lower_ascii = token.to_ascii_lowercase();
-    match lower_ascii.as_str() {
-        "type:text" | "t:text" => return Some((ClipboardKindFilter::Text, None)),
-        "type:img" | "type:image" | "t:img" | "t:image" => {
-            return Some((ClipboardKindFilter::Image, None));
+fn parse_structured_kind_filter_token(token: &str) -> Option<(ClipboardKindFilter, Option<&str>)> {
+    if let Some((raw_key, raw_val)) = split_filter_colon(token) {
+        let key_lower = raw_key.to_ascii_lowercase();
+        if matches!(key_lower.as_str(), "kind" | "k" | "type" | "t") {
+            let kind = match raw_val.to_ascii_lowercase().as_str() {
+                "all" | "全部" => Some(ClipboardKindFilter::All),
+                "text" | "文本" | "文字" => Some(ClipboardKindFilter::Text),
+                "img" | "image" | "图片" | "图" => Some(ClipboardKindFilter::Image),
+                "file" | "files" | "文件" => Some(ClipboardKindFilter::File),
+                "pin" | "pinned" | "置顶" => Some(ClipboardKindFilter::Pinned),
+                _ => None,
+            };
+            if let Some(filter) = kind {
+                return Some((filter, None));
+            }
         }
-        "type:file" | "type:files" | "t:file" => return Some((ClipboardKindFilter::File, None)),
-        "type:pin" | "type:pinned" | "t:pin" => return Some((ClipboardKindFilter::Pinned, None)),
-        "type:all" | "t:all" => return Some((ClipboardKindFilter::All, None)),
-        _ => {}
     }
 
     // CJK prefix forms accept both ASCII `:` and fullwidth `：` and preserve any keyword
@@ -239,10 +372,323 @@ fn parse_structured_filter_token(token: &str) -> Option<(ClipboardKindFilter, Op
     None
 }
 
-/// Parse a raw clipboard query string together with the active UI filter pill.
+fn parse_byte_size(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let split = lower
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(lower.len());
+    let num_str = &lower[..split];
+    let unit_str = lower[split..].trim();
+    if num_str.is_empty() || num_str == "." {
+        return None;
+    }
+    let val: f64 = num_str.parse().ok()?;
+    if !val.is_finite() || val < 0.0 {
+        return None;
+    }
+    let mult: f64 = match unit_str {
+        "" | "b" => 1.0,
+        "k" | "kb" | "kib" => 1024.0,
+        "m" | "mb" | "mib" => 1024.0 * 1024.0,
+        "g" | "gb" | "gib" => 1024.0 * 1024.0 * 1024.0,
+        "t" | "tb" | "tib" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    let bytes = (val * mult).round();
+    if !bytes.is_finite() || bytes < 0.0 || bytes > (u64::MAX as f64) {
+        return None;
+    }
+    Some(bytes as u64)
+}
+
+fn parse_size_filter_token(token: &str) -> Option<ClipboardSizeRange> {
+    let (raw_key, raw_val) = split_filter_colon(token)?;
+    let key_lower = raw_key.to_ascii_lowercase();
+    if !matches!(key_lower.as_str(), "size" | "sz" | "s") {
+        return None;
+    }
+    let raw = raw_val.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some((left, right)) = raw.split_once("..") {
+        let min_bytes = if left.is_empty() {
+            None
+        } else {
+            Some(parse_byte_size(left)?)
+        };
+        let max_bytes = if right.is_empty() {
+            None
+        } else {
+            Some(parse_byte_size(right)?)
+        };
+        if min_bytes.is_none() && max_bytes.is_none() {
+            return None;
+        }
+        return Some(ClipboardSizeRange {
+            min_bytes,
+            max_bytes,
+        });
+    }
+    if let Some(rest) = raw.strip_prefix(">=") {
+        return Some(ClipboardSizeRange {
+            min_bytes: Some(parse_byte_size(rest)?),
+            max_bytes: None,
+        });
+    }
+    if let Some(rest) = raw.strip_prefix("<=") {
+        return Some(ClipboardSizeRange {
+            min_bytes: None,
+            max_bytes: Some(parse_byte_size(rest)?),
+        });
+    }
+    if let Some(rest) = raw.strip_prefix('>') {
+        return Some(ClipboardSizeRange {
+            min_bytes: Some(parse_byte_size(rest)?.saturating_add(1)),
+            max_bytes: None,
+        });
+    }
+    if let Some(rest) = raw.strip_prefix('<') {
+        let bound = parse_byte_size(rest)?;
+        if bound == 0 {
+            // Strictly less than 0 bytes is unsatisfiable.
+            return Some(ClipboardSizeRange {
+                min_bytes: Some(1),
+                max_bytes: Some(0),
+            });
+        }
+        return Some(ClipboardSizeRange {
+            min_bytes: None,
+            max_bytes: Some(bound - 1),
+        });
+    }
+    let exact = parse_byte_size(raw.strip_prefix('=').unwrap_or(raw))?;
+    Some(ClipboardSizeRange {
+        min_bytes: Some(exact),
+        max_bytes: Some(exact),
+    })
+}
+
+const DAY_MS: u64 = 86_400_000;
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let is_leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+            if is_leap { 29 } else { 28 }
+        }
+        _ => 0,
+    }
+}
+
+/// Howard Hinnant's civil-to-days formula converted to local-day midnight in UTC milliseconds.
+fn parse_iso_date_start_ms(raw: &str, tz_offset_secs: i32) -> Option<u64> {
+    let mut parts = raw.split('-');
+    let y: i64 = parts.next()?.parse().ok()?;
+    let m: u32 = parts.next()?.parse().ok()?;
+    let d: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some()
+        || !(1970..=2100).contains(&y)
+        || !(1..=12).contains(&m)
+        || d == 0
+        || d > days_in_month(y, m)
+    {
+        return None;
+    }
+    let y_adj = if m <= 2 { y - 1 } else { y };
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = (y_adj - era * 400) as u32;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + i64::from(doe) - 719_468;
+    let tz_ms = i128::from(tz_offset_secs.clamp(-86_400, 86_400)) * 1_000;
+    let utc_ms = i128::from(days) * i128::from(DAY_MS) - tz_ms;
+    Some(utc_ms.max(0) as u64)
+}
+
+enum ParsedTimeToken {
+    Range(ClipboardTimeRange),
+    UnresolvedRelative,
+}
+
+fn start_of_local_day_utc_ms(now_ms: u64, tz_offset_secs: i32) -> u64 {
+    let tz_ms = i128::from(tz_offset_secs.clamp(-86_400, 86_400)) * 1_000;
+    let day_ms = i128::from(DAY_MS);
+    let local_ms = i128::from(now_ms) + tz_ms;
+    let local_day_start = local_ms.div_euclid(day_ms) * day_ms;
+    (local_day_start - tz_ms).max(0) as u64
+}
+
+fn parse_time_filter_token(
+    token: &str,
+    now_ms: Option<u64>,
+    tz_offset_secs: i32,
+) -> Option<ParsedTimeToken> {
+    let (raw_key, raw_val) = split_filter_colon(token)?;
+    let key_lower = raw_key.to_ascii_lowercase();
+    if !matches!(
+        key_lower.as_str(),
+        "modified" | "mtime" | "date" | "time" | "mod" | "m"
+    ) {
+        return None;
+    }
+    let raw = raw_val.trim().to_ascii_lowercase();
+    if raw.is_empty() {
+        return None;
+    }
+
+    match raw.as_str() {
+        "today" => {
+            return Some(match now_ms {
+                Some(now) => ParsedTimeToken::Range(ClipboardTimeRange {
+                    min_ms: Some(start_of_local_day_utc_ms(now, tz_offset_secs)),
+                    max_ms: None,
+                }),
+                None => ParsedTimeToken::UnresolvedRelative,
+            });
+        }
+        "yesterday" => {
+            return Some(match now_ms {
+                Some(now) => {
+                    let start_today = start_of_local_day_utc_ms(now, tz_offset_secs);
+                    ParsedTimeToken::Range(ClipboardTimeRange {
+                        min_ms: Some(start_today.saturating_sub(DAY_MS)),
+                        max_ms: Some(start_today.saturating_sub(1)),
+                    })
+                }
+                None => ParsedTimeToken::UnresolvedRelative,
+            });
+        }
+        "week" => {
+            return Some(match now_ms {
+                Some(now) => ParsedTimeToken::Range(ClipboardTimeRange {
+                    min_ms: Some(now.saturating_sub(7 * DAY_MS)),
+                    max_ms: None,
+                }),
+                None => ParsedTimeToken::UnresolvedRelative,
+            });
+        }
+        "month" => {
+            return Some(match now_ms {
+                Some(now) => ParsedTimeToken::Range(ClipboardTimeRange {
+                    min_ms: Some(now.saturating_sub(30 * DAY_MS)),
+                    max_ms: None,
+                }),
+                None => ParsedTimeToken::UnresolvedRelative,
+            });
+        }
+        _ => {}
+    }
+
+    if let Some((left, right)) = raw.split_once("..") {
+        let min_ms = if left.is_empty() {
+            None
+        } else {
+            Some(parse_iso_date_start_ms(left, tz_offset_secs)?)
+        };
+        let max_ms = if right.is_empty() {
+            None
+        } else {
+            Some(parse_iso_date_start_ms(right, tz_offset_secs)?.saturating_add(DAY_MS - 1))
+        };
+        if min_ms.is_none() && max_ms.is_none() {
+            return None;
+        }
+        return Some(ParsedTimeToken::Range(ClipboardTimeRange {
+            min_ms,
+            max_ms,
+        }));
+    }
+    if let Some(rest) = raw.strip_prefix(">=") {
+        return Some(ParsedTimeToken::Range(ClipboardTimeRange {
+            min_ms: Some(parse_iso_date_start_ms(rest, tz_offset_secs)?),
+            max_ms: None,
+        }));
+    }
+    if let Some(rest) = raw.strip_prefix("<=") {
+        return Some(ParsedTimeToken::Range(ClipboardTimeRange {
+            min_ms: None,
+            max_ms: Some(parse_iso_date_start_ms(rest, tz_offset_secs)?.saturating_add(DAY_MS - 1)),
+        }));
+    }
+    if let Some(rest) = raw.strip_prefix('>') {
+        return Some(ParsedTimeToken::Range(ClipboardTimeRange {
+            min_ms: Some(parse_iso_date_start_ms(rest, tz_offset_secs)?.saturating_add(DAY_MS)),
+            max_ms: None,
+        }));
+    }
+    if let Some(rest) = raw.strip_prefix('<') {
+        let day_start = parse_iso_date_start_ms(rest, tz_offset_secs)?;
+        if day_start == 0 {
+            return Some(ParsedTimeToken::Range(ClipboardTimeRange {
+                min_ms: Some(1),
+                max_ms: Some(0),
+            }));
+        }
+        return Some(ParsedTimeToken::Range(ClipboardTimeRange {
+            min_ms: None,
+            max_ms: Some(day_start - 1),
+        }));
+    }
+    if let Some(day_start) = parse_iso_date_start_ms(&raw, tz_offset_secs) {
+        return Some(ParsedTimeToken::Range(ClipboardTimeRange {
+            min_ms: Some(day_start),
+            max_ms: Some(day_start.saturating_add(DAY_MS - 1)),
+        }));
+    }
+
+    // Relative window: e.g. 24h, 7d, 2w, 3m, 1y
+    let unit = raw.as_bytes().last().copied()?;
+    let count: u64 = raw[..raw.len() - 1].parse().ok()?;
+    if count == 0 || count > 10_000 {
+        return None;
+    }
+    let unit_ms: u64 = match unit {
+        b'h' => 3_600_000,
+        b'd' => DAY_MS,
+        b'w' => 7 * DAY_MS,
+        b'm' => 30 * DAY_MS,
+        b'y' => 365 * DAY_MS,
+        _ => return None,
+    };
+    Some(match now_ms {
+        Some(now) => ParsedTimeToken::Range(ClipboardTimeRange {
+            min_ms: Some(now.saturating_sub(count.saturating_mul(unit_ms))),
+            max_ms: None,
+        }),
+        None => ParsedTimeToken::UnresolvedRelative,
+    })
+}
+
+fn parse_app_filter_token(token: &str) -> Option<String> {
+    let (raw_key, raw_val) = split_filter_colon(token)?;
+    let key_lower = raw_key.to_ascii_lowercase();
+    if key_lower != "app" && raw_key != "应用" {
+        return None;
+    }
+    let folded = fold_search_text(raw_val.trim());
+    (!folded.is_empty()).then_some(folded)
+}
+
+/// Parse a raw clipboard query string together with the active UI filter pill and optional
+/// reference clock (`now_ms` in Unix milliseconds, `tz_offset_secs` local UTC offset).
 ///
-/// Explicit inline filter tokens override `ui_filter`; otherwise `ui_filter` applies.
-pub fn parse_clipboard_query(raw: &str, ui_filter: ClipboardKindFilter) -> EffectiveClipboardQuery {
+/// Explicit inline filter tokens (`kind:`, `size:`, `time:`/`modified:`, `app:`, CJK prefixes,
+/// bare single-word shortcuts, and leading `img <query>` / `图片 <query>` under `All`) override
+/// `ui_filter` or populate structured filter constraints.
+pub fn parse_clipboard_query_at(
+    raw: &str,
+    ui_filter: ClipboardKindFilter,
+    now_ms: Option<u64>,
+    tz_offset_secs: i32,
+) -> EffectiveClipboardQuery {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return EffectiveClipboardQuery {
@@ -250,6 +696,9 @@ pub fn parse_clipboard_query(raw: &str, ui_filter: ClipboardKindFilter) -> Effec
             explicit_filter: None,
             text: String::new(),
             terms: Vec::new(),
+            size_filter: None,
+            time_filter: None,
+            app_filter: None,
         };
     }
 
@@ -262,21 +711,59 @@ pub fn parse_clipboard_query(raw: &str, ui_filter: ClipboardKindFilter) -> Effec
             explicit_filter: Some(bare),
             text: String::new(),
             terms: Vec::new(),
+            size_filter: None,
+            time_filter: None,
+            app_filter: None,
         };
     }
 
     let mut explicit_filter: Option<ClipboardKindFilter> = None;
+    let mut size_filter: Option<ClipboardSizeRange> = None;
+    let mut time_filter: Option<ClipboardTimeRange> = None;
+    let mut app_filter: Option<String> = None;
     let mut kept_tokens: Vec<&str> = Vec::with_capacity(tokens.len());
 
-    for token in tokens {
-        if let Some((filter, remainder)) = parse_structured_filter_token(token) {
+    for token in &tokens {
+        if let Some((filter, remainder)) = parse_structured_kind_filter_token(token) {
             explicit_filter = Some(filter);
             if let Some(rest) = remainder {
                 kept_tokens.push(rest);
             }
-        } else {
-            kept_tokens.push(token);
+            continue;
         }
+        if let Some(range) = parse_size_filter_token(token) {
+            size_filter = Some(match size_filter {
+                Some(prev) => prev.intersect(range),
+                None => range,
+            });
+            continue;
+        }
+        if let Some(parsed_time) = parse_time_filter_token(token, now_ms, tz_offset_secs) {
+            if let ParsedTimeToken::Range(range) = parsed_time {
+                time_filter = Some(match time_filter {
+                    Some(prev) => prev.intersect(range),
+                    None => range,
+                });
+            }
+            continue;
+        }
+        if let Some(app) = parse_app_filter_token(token) {
+            app_filter = Some(app);
+            continue;
+        }
+        kept_tokens.push(token);
+    }
+
+    // Natural shorthand `img <query>` / `图片 <query>` when browsing `All` without another
+    // explicit kind filter. Preserves literal `img` when the user already narrowed to Text/File/Pinned.
+    if tokens.len() >= 2
+        && ui_filter == ClipboardKindFilter::All
+        && explicit_filter.is_none()
+        && (tokens[0].eq_ignore_ascii_case("img") || tokens[0] == "图片")
+        && kept_tokens.first().copied() == Some(tokens[0])
+    {
+        kept_tokens.remove(0);
+        explicit_filter = Some(ClipboardKindFilter::Image);
     }
 
     let text = kept_tokens.join(" ");
@@ -291,7 +778,54 @@ pub fn parse_clipboard_query(raw: &str, ui_filter: ClipboardKindFilter) -> Effec
         explicit_filter,
         text,
         terms,
+        size_filter,
+        time_filter,
+        app_filter,
     }
+}
+
+/// Parse a raw clipboard query string together with the active UI filter pill.
+///
+/// Explicit inline filter tokens override `ui_filter`; otherwise `ui_filter` applies.
+pub fn parse_clipboard_query(raw: &str, ui_filter: ClipboardKindFilter) -> EffectiveClipboardQuery {
+    parse_clipboard_query_at(raw, ui_filter, None, 0)
+}
+
+/// Returns `true` when `text` contains at least one CJK / Kana / Hangul character.
+pub fn contains_cjk(text: &str) -> bool {
+    text.chars().any(|ch| {
+        matches!(
+            ch,
+            '\u{3400}'..='\u{4DBF}' // CJK Unified Ideographs Extension A
+                | '\u{4E00}'..='\u{9FFF}' // CJK Unified Ideographs
+                | '\u{F900}'..='\u{FAFF}' // CJK Compatibility Ideographs
+                | '\u{3040}'..='\u{309F}' // Hiragana
+                | '\u{30A0}'..='\u{30FF}' // Katakana
+                | '\u{AC00}'..='\u{D7AF}' // Hangul Syllables
+                | '\u{20000}'..='\u{2A6DF}' // CJK Unified Ideographs Extension B
+        )
+    })
+}
+
+/// Returns `true` when `query` is eligible for enriched search (file-body lookup and/or
+/// text/image semantic scoring).
+///
+/// Single CJK characters (e.g. `"人"`, `"猫"`, `"车"`) trigger enriched search immediately,
+/// while single ASCII letters wait for a second character.
+pub fn query_eligible_for_enriched_search(
+    query: &EffectiveClipboardQuery,
+    allow_file_body: bool,
+    allow_text_semantic: bool,
+    allow_image_semantic: bool,
+) -> bool {
+    if !(allow_file_body || allow_text_semantic || allow_image_semantic) {
+        return false;
+    }
+    let trimmed = query.text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed.chars().count() >= 2 || contains_cjk(trimmed)
 }
 
 /// Returns `true` when a clipboard item matches the requested [`ClipboardKindFilter`].
@@ -308,6 +842,276 @@ pub const fn item_matches_filter(
         ClipboardKindFilter::File => matches!(kind, ClipboardItemKind::File),
         ClipboardKindFilter::Pinned => pinned,
     }
+}
+
+/// Returns `true` when a clipboard item satisfies all structured filters in `query`
+/// (`kind`/`pinned`, `size:`, `time:`/`modified:`, and `app:`).
+pub fn item_matches_effective_filters(
+    kind: ClipboardItemKind,
+    pinned: bool,
+    captured_at_ms: Option<u64>,
+    byte_size: Option<u64>,
+    source_app: Option<&str>,
+    source_bundle_id: Option<&str>,
+    query: &EffectiveClipboardQuery,
+) -> bool {
+    if !item_matches_filter(kind, pinned, query.filter) {
+        return false;
+    }
+    if let Some(size_range) = query.size_filter {
+        let Some(bytes) = byte_size else {
+            return false;
+        };
+        if !size_range.matches(bytes) {
+            return false;
+        }
+    }
+    if let Some(time_range) = query.time_filter {
+        let Some(ts_ms) = captured_at_ms else {
+            return false;
+        };
+        if !time_range.matches(ts_ms) {
+            return false;
+        }
+    }
+    if let Some(app_needle) = query.app_filter.as_deref() {
+        let matched_app = source_app.is_some_and(|s| fold_search_text(s).contains(app_needle))
+            || source_bundle_id.is_some_and(|s| fold_search_text(s).contains(app_needle));
+        if !matched_app {
+            return false;
+        }
+    }
+    true
+}
+
+fn clean_recent_app_tokens(recent_apps: &[String]) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for raw in recent_apps {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed
+                .chars()
+                .any(|c| c.is_whitespace() || c == ':' || c == '：')
+        {
+            continue;
+        }
+        let folded = fold_search_text(trimmed);
+        if !folded.is_empty() && seen.insert(folded) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
+}
+
+/// Generate shared inline Tab-completion filter hints for clipboard search, mirroring
+/// `QueryFilterHints.suggestions` in the main file launcher.
+pub fn suggest_clipboard_filter_hints(
+    raw: &str,
+    recent_apps: &[String],
+    is_zh: bool,
+) -> Vec<ClipboardFilterHint> {
+    if raw.is_empty() || raw.chars().last().is_some_and(char::is_whitespace) {
+        return Vec::new();
+    }
+    let (prefix_base, token) = match raw.rfind(char::is_whitespace) {
+        Some(idx) => {
+            let ws_len = raw[idx..].chars().next().map_or(1, char::len_utf8);
+            let split_at = idx + ws_len;
+            (&raw[..split_at], &raw[split_at..])
+        }
+        None => ("", raw),
+    };
+    let lower = token.to_lowercase();
+    if lower.is_empty() {
+        return Vec::new();
+    }
+
+    let mk = |code: String, desc: &str, replacement: String, primary: bool| ClipboardFilterHint {
+        code,
+        desc: desc.to_owned(),
+        replacement,
+        primary,
+    };
+
+    match lower.as_str() {
+        "k" | "ki" | "kin" | "kind" | "t" | "ty" | "typ" | "type" => {
+            let label = if is_zh { "类型" } else { "Type" };
+            return vec![
+                mk("kind:".into(), label, format!("{prefix_base}kind:"), true),
+                mk(
+                    "kind:image".into(),
+                    "",
+                    format!("{prefix_base}kind:image "),
+                    false,
+                ),
+                mk(
+                    "kind:text".into(),
+                    "",
+                    format!("{prefix_base}kind:text "),
+                    false,
+                ),
+                mk(
+                    "kind:file".into(),
+                    "",
+                    format!("{prefix_base}kind:file "),
+                    false,
+                ),
+                mk(
+                    "kind:pin".into(),
+                    "",
+                    format!("{prefix_base}kind:pin "),
+                    false,
+                ),
+            ];
+        }
+        "s" | "si" | "siz" | "size" | "sz" => {
+            let label = if is_zh { "大小" } else { "Size" };
+            return vec![
+                mk("size:".into(), label, format!("{prefix_base}size:"), true),
+                mk(
+                    "size:>100kb".into(),
+                    "",
+                    format!("{prefix_base}size:>100kb "),
+                    false,
+                ),
+                mk(
+                    "size:>1mb".into(),
+                    "",
+                    format!("{prefix_base}size:>1mb "),
+                    false,
+                ),
+                mk(
+                    "size:<10kb".into(),
+                    "",
+                    format!("{prefix_base}size:<10kb "),
+                    false,
+                ),
+            ];
+        }
+        "m" | "mo" | "mod" | "modi" | "modif" | "modifi" | "modifie" | "modified" | "mt"
+        | "mti" | "mtim" | "mtime" | "ti" | "tim" | "time" | "da" | "dat" | "date" => {
+            let label = if is_zh { "时间" } else { "Time" };
+            return vec![
+                mk("time:".into(), label, format!("{prefix_base}time:"), true),
+                mk(
+                    "time:today".into(),
+                    "",
+                    format!("{prefix_base}time:today "),
+                    false,
+                ),
+                mk(
+                    "time:yesterday".into(),
+                    "",
+                    format!("{prefix_base}time:yesterday "),
+                    false,
+                ),
+                mk(
+                    "time:7d".into(),
+                    "",
+                    format!("{prefix_base}time:7d "),
+                    false,
+                ),
+                mk(
+                    "time:30d".into(),
+                    "",
+                    format!("{prefix_base}time:30d "),
+                    false,
+                ),
+            ];
+        }
+        "a" | "ap" | "app" => {
+            let label = if is_zh { "来源应用" } else { "App" };
+            let mut hints = vec![mk("app:".into(), label, format!("{prefix_base}app:"), true)];
+            for app in clean_recent_app_tokens(recent_apps).into_iter().take(3) {
+                hints.push(mk(
+                    format!("app:{app}"),
+                    "",
+                    format!("{prefix_base}app:{app} "),
+                    false,
+                ));
+            }
+            return hints;
+        }
+        "img" => {
+            let label = if is_zh { "图片" } else { "Image" };
+            return vec![mk(
+                "kind:image".into(),
+                label,
+                format!("{prefix_base}kind:image "),
+                true,
+            )];
+        }
+        _ => {}
+    }
+
+    let normalized = lower.replace('：', ":");
+    let Some((key, val)) = normalized.split_once(':') else {
+        return Vec::new();
+    };
+    if key.is_empty() {
+        return Vec::new();
+    }
+
+    // CJK colon prefixes let the user type their search term directly after the colon.
+    if matches!(
+        key,
+        "图片" | "图" | "文本" | "文字" | "文件" | "置顶" | "全部"
+    ) {
+        return Vec::new();
+    }
+
+    let raw_prefix = format!("{key}:");
+    if key == "app" {
+        let val_folded = fold_search_text(val);
+        let matches: Vec<String> = clean_recent_app_tokens(recent_apps)
+            .into_iter()
+            .filter(|app| {
+                let app_folded = fold_search_text(app);
+                app_folded.starts_with(&val_folded) && app_folded != val_folded
+            })
+            .take(5)
+            .collect();
+        return matches
+            .into_iter()
+            .enumerate()
+            .map(|(idx, app)| {
+                mk(
+                    format!("{raw_prefix}{app}"),
+                    "",
+                    format!("{prefix_base}{raw_prefix}{app} "),
+                    idx == 0,
+                )
+            })
+            .collect();
+    }
+
+    let presets: &[&str] = match key {
+        "kind" | "type" | "k" | "t" => &["image", "text", "file", "pin"],
+        "size" | "sz" | "s" => &[">100kb", ">1mb", "<10kb", "1kb..100kb"],
+        "time" | "modified" | "mtime" | "date" | "mod" | "m" => {
+            &["today", "yesterday", "week", "7d", "30d"]
+        }
+        _ => return Vec::new(),
+    };
+
+    let matches: Vec<&str> = presets
+        .iter()
+        .copied()
+        .filter(|preset| preset.starts_with(val) && *preset != val)
+        .collect();
+    matches
+        .into_iter()
+        .enumerate()
+        .map(|(idx, preset)| {
+            mk(
+                format!("{raw_prefix}{preset}"),
+                "",
+                format!("{prefix_base}{raw_prefix}{preset} "),
+                idx == 0,
+            )
+        })
+        .collect()
 }
 
 /// Returns `true` if `haystack` contains every folded term in `terms` (case/diacritic-insensitive).
@@ -630,7 +1434,17 @@ pub fn search_clipboard_lexical(
     if query.terms.is_empty() {
         return items
             .iter()
-            .filter(|item| item_matches_filter(item.kind, item.pinned, query.filter))
+            .filter(|item| {
+                item_matches_effective_filters(
+                    item.kind,
+                    item.pinned,
+                    item.captured_at_ms,
+                    item.byte_size,
+                    item.source_app.as_deref(),
+                    item.source_bundle_id.as_deref(),
+                    query,
+                )
+            })
             .take(limit)
             .map(|item| ClipboardSearchHit {
                 id: item.id.clone(),
@@ -645,7 +1459,15 @@ pub fn search_clipboard_lexical(
     let mut scored: Vec<(usize, ClipboardSearchHit)> = Vec::new();
 
     for (recency_idx, candidate) in items.iter().enumerate() {
-        if !item_matches_filter(candidate.kind, candidate.pinned, query.filter) {
+        if !item_matches_effective_filters(
+            candidate.kind,
+            candidate.pinned,
+            candidate.captured_at_ms,
+            candidate.byte_size,
+            candidate.source_app.as_deref(),
+            candidate.source_bundle_id.as_deref(),
+            query,
+        ) {
             continue;
         }
         let view = candidate.as_item();
@@ -782,6 +1604,9 @@ mod tests {
             alias: None,
             source_app: None,
             file_paths: Vec::new(),
+            captured_at_ms: None,
+            byte_size: None,
+            source_bundle_id: None,
         }
     }
 
@@ -850,6 +1675,9 @@ mod tests {
                 alias: Some("Cafe Budget".into()),
                 source_app: Some("Notes".into()),
                 file_paths: Vec::new(),
+                captured_at_ms: None,
+                byte_size: None,
+                source_bundle_id: None,
             },
             ClipboardLexicalCandidate {
                 id: "c_long".into(),
@@ -860,6 +1688,9 @@ mod tests {
                 alias: None,
                 source_app: Some("Safari".into()),
                 file_paths: Vec::new(),
+                captured_at_ms: None,
+                byte_size: None,
+                source_bundle_id: None,
             },
             ClipboardLexicalCandidate {
                 id: "c_img_ocr".into(),
@@ -870,6 +1701,9 @@ mod tests {
                 alias: None,
                 source_app: Some("Preview".into()),
                 file_paths: Vec::new(),
+                captured_at_ms: None,
+                byte_size: None,
+                source_bundle_id: None,
             },
             ClipboardLexicalCandidate {
                 id: "c_file".into(),
@@ -880,6 +1714,9 @@ mod tests {
                 alias: None,
                 source_app: Some("Finder".into()),
                 file_paths: vec!["/Users/alice/Documents/cafe_budget_2026.pdf".into()],
+                captured_at_ms: None,
+                byte_size: None,
+                source_bundle_id: None,
             },
         ];
 
@@ -1011,5 +1848,318 @@ mod tests {
             Some("matched file body excerpt")
         );
         assert_eq!(fused[5].match_kind, ClipboardMatchKind::Fuzzy);
+    }
+
+    #[test]
+    fn parse_clipboard_query_at_handles_leading_img_and_all_structured_filters() {
+        // 2026-04-01T12:00:00Z
+        let now_ms: u64 = 1_775_044_800_000;
+
+        // Leading `img <query>` under All consumes `img` as Image filter.
+        let q_img_han =
+            parse_clipboard_query_at("img 人", ClipboardKindFilter::All, Some(now_ms), 0);
+        assert_eq!(q_img_han.filter, ClipboardKindFilter::Image);
+        assert_eq!(q_img_han.explicit_filter, Some(ClipboardKindFilter::Image));
+        assert_eq!(q_img_han.text, "人");
+        assert_eq!(q_img_han.terms, vec!["人"]);
+
+        // Leading `图片 <query>` under All also consumes `图片` as Image filter.
+        let q_zh_img =
+            parse_clipboard_query_at("图片 人", ClipboardKindFilter::All, Some(now_ms), 0);
+        assert_eq!(q_zh_img.filter, ClipboardKindFilter::Image);
+        assert_eq!(q_zh_img.explicit_filter, Some(ClipboardKindFilter::Image));
+        assert_eq!(q_zh_img.text, "人");
+        assert_eq!(q_zh_img.terms, vec!["人"]);
+
+        // Under Text tab, `img src` must NOT hijack code search.
+        let q_code =
+            parse_clipboard_query_at("img src", ClipboardKindFilter::Text, Some(now_ms), 0);
+        assert_eq!(q_code.filter, ClipboardKindFilter::Text);
+        assert_eq!(q_code.explicit_filter, None);
+        assert_eq!(q_code.text, "img src");
+        assert_eq!(q_code.terms, vec!["img", "src"]);
+
+        // Combined kind + size + time + app + search keyword.
+        let q_all = parse_clipboard_query_at(
+            "kind:image size:>100kb time:7d app:wechat 发票",
+            ClipboardKindFilter::All,
+            Some(now_ms),
+            0,
+        );
+        assert_eq!(q_all.filter, ClipboardKindFilter::Image);
+        assert_eq!(q_all.explicit_filter, Some(ClipboardKindFilter::Image));
+        assert_eq!(
+            q_all.size_filter,
+            Some(ClipboardSizeRange {
+                min_bytes: Some(100 * 1024 + 1),
+                max_bytes: None,
+            })
+        );
+        assert_eq!(
+            q_all.time_filter,
+            Some(ClipboardTimeRange {
+                min_ms: Some(now_ms - 7 * DAY_MS),
+                max_ms: None,
+            })
+        );
+        assert_eq!(q_all.app_filter.as_deref(), Some("wechat"));
+        assert_eq!(q_all.text, "发票");
+        assert_eq!(q_all.terms, vec!["发票"]);
+
+        // Fullwidth colons, intersecting size ranges, local timezone `today`, and ISO date range.
+        // 2026-03-31T17:00:00Z is 2026-04-01T01:00:00+08:00.
+        let utc_17_ms: u64 = 1_774_976_400_000;
+        let q_tz = parse_clipboard_query_at(
+            "kind：file size：>=1kb size:<=100kb time：today 应用：微信",
+            ClipboardKindFilter::All,
+            Some(utc_17_ms),
+            8 * 3600,
+        );
+        assert_eq!(q_tz.filter, ClipboardKindFilter::File);
+        assert_eq!(
+            q_tz.size_filter,
+            Some(ClipboardSizeRange {
+                min_bytes: Some(1024),
+                max_bytes: Some(100 * 1024),
+            })
+        );
+        // 2026-04-01T00:00:00+08:00 == 2026-03-31T16:00:00Z == utc_17_ms - 3_600_000.
+        assert_eq!(
+            q_tz.time_filter,
+            Some(ClipboardTimeRange {
+                min_ms: Some(utc_17_ms - 3_600_000),
+                max_ms: None,
+            })
+        );
+        assert_eq!(q_tz.app_filter.as_deref(), Some("微信"));
+
+        // Invalid filter values and Windows drive paths stay literal search terms.
+        let q_literal = parse_clipboard_query_at(
+            "size:bogus time:never s:\\notes\\a.txt https://example.com",
+            ClipboardKindFilter::All,
+            Some(now_ms),
+            0,
+        );
+        assert_eq!(q_literal.size_filter, None);
+        assert_eq!(q_literal.time_filter, None);
+        assert_eq!(q_literal.terms.len(), 4);
+
+        // ISO dates resolve even when now_ms is None; relative `time:7d` still strips cleanly.
+        let q_iso = parse_clipboard_query(
+            "modified:2026-03-01..2026-03-02 time:7d budget",
+            ClipboardKindFilter::All,
+        );
+        assert_eq!(q_iso.text, "budget");
+        let range = q_iso.time_filter.expect("ISO date range");
+        assert_eq!(
+            range.max_ms.unwrap() - range.min_ms.unwrap(),
+            2 * DAY_MS - 1
+        );
+    }
+
+    #[test]
+    fn lexical_search_applies_size_time_and_app_filters() {
+        let now_ms: u64 = 1_775_044_800_000;
+        let items = vec![
+            ClipboardLexicalCandidate {
+                id: "match_all".into(),
+                kind: ClipboardItemKind::Image,
+                pinned: false,
+                text: None,
+                ocr_text: Some("增值税电子普通发票".into()),
+                alias: None,
+                source_app: Some("WeChat".into()),
+                file_paths: Vec::new(),
+                captured_at_ms: Some(now_ms - 2 * DAY_MS),
+                byte_size: Some(250 * 1024),
+                source_bundle_id: Some("com.tencent.xinWeChat".into()),
+            },
+            ClipboardLexicalCandidate {
+                id: "too_small".into(),
+                kind: ClipboardItemKind::Image,
+                pinned: false,
+                text: None,
+                ocr_text: Some("增值税电子普通发票".into()),
+                alias: None,
+                source_app: Some("WeChat".into()),
+                file_paths: Vec::new(),
+                captured_at_ms: Some(now_ms - DAY_MS),
+                byte_size: Some(50 * 1024),
+                source_bundle_id: Some("com.tencent.xinWeChat".into()),
+            },
+            ClipboardLexicalCandidate {
+                id: "too_old".into(),
+                kind: ClipboardItemKind::Image,
+                pinned: false,
+                text: None,
+                ocr_text: Some("增值税电子普通发票".into()),
+                alias: None,
+                source_app: Some("WeChat".into()),
+                file_paths: Vec::new(),
+                captured_at_ms: Some(now_ms - 15 * DAY_MS),
+                byte_size: Some(300 * 1024),
+                source_bundle_id: Some("com.tencent.xinWeChat".into()),
+            },
+            ClipboardLexicalCandidate {
+                id: "wrong_app".into(),
+                kind: ClipboardItemKind::Image,
+                pinned: false,
+                text: None,
+                ocr_text: Some("增值税电子普通发票".into()),
+                alias: None,
+                source_app: Some("Safari".into()),
+                file_paths: Vec::new(),
+                captured_at_ms: Some(now_ms - DAY_MS),
+                byte_size: Some(300 * 1024),
+                source_bundle_id: Some("com.apple.Safari".into()),
+            },
+            ClipboardLexicalCandidate {
+                id: "bundle_only".into(),
+                kind: ClipboardItemKind::Text,
+                pinned: false,
+                text: Some("bundle id test".into()),
+                ocr_text: None,
+                alias: None,
+                source_app: None,
+                file_paths: Vec::new(),
+                captured_at_ms: Some(now_ms - 1000),
+                byte_size: Some(2048),
+                source_bundle_id: Some("com.tencent.xinWeChat".into()),
+            },
+        ];
+
+        let q = parse_clipboard_query_at(
+            "kind:image size:>100kb time:7d app:wechat 发票",
+            ClipboardKindFilter::All,
+            Some(now_ms),
+            0,
+        );
+        let hits = search_clipboard_lexical(&items, &q, 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "match_all");
+        assert_eq!(hits[0].match_kind, ClipboardMatchKind::Ocr);
+
+        // Filter-only query matches bundle ID as well as source_app.
+        let q_bundle = parse_clipboard_query_at(
+            "app:xinwechat size:1kb..5kb",
+            ClipboardKindFilter::All,
+            Some(now_ms),
+            0,
+        );
+        let bundle_hits = search_clipboard_lexical(&items, &q_bundle, 10);
+        assert_eq!(bundle_hits.len(), 1);
+        assert_eq!(bundle_hits[0].id, "bundle_only");
+    }
+
+    #[test]
+    fn suggest_clipboard_filter_hints_matches_prefixes_colons_and_hides_when_complete() {
+        let apps = vec![
+            "WeChat".to_string(),
+            "Safari".to_string(),
+            "wechat".to_string(),
+            "Google Chrome".to_string(),
+            "Notes".to_string(),
+        ];
+
+        let h_k = suggest_clipboard_filter_hints("k", &apps, true);
+        assert_eq!(h_k[0].code, "kind:");
+        assert_eq!(h_k[0].desc, "类型");
+        assert!(h_k[0].primary);
+        assert_eq!(h_k[1].replacement, "kind:image ");
+
+        let h_kind_colon = suggest_clipboard_filter_hints("cb kind:", &apps, false);
+        assert_eq!(h_kind_colon.len(), 4);
+        assert_eq!(h_kind_colon[0].code, "kind:image");
+        assert_eq!(h_kind_colon[0].replacement, "cb kind:image ");
+        assert!(h_kind_colon[0].primary);
+
+        let h_kind_im = suggest_clipboard_filter_hints("kind:im", &apps, false);
+        assert_eq!(h_kind_im.len(), 1);
+        assert_eq!(h_kind_im[0].code, "kind:image");
+        assert_eq!(h_kind_im[0].replacement, "kind:image ");
+
+        let h_s = suggest_clipboard_filter_hints("s", &apps, false);
+        assert_eq!(h_s[0].code, "size:");
+        assert_eq!(h_s[0].desc, "Size");
+
+        let h_size_colon = suggest_clipboard_filter_hints("size:", &apps, false);
+        assert_eq!(h_size_colon.len(), 4);
+        assert_eq!(h_size_colon[0].code, "size:>100kb");
+
+        let h_m = suggest_clipboard_filter_hints("m", &apps, true);
+        assert_eq!(h_m[0].code, "time:");
+        assert_eq!(h_m[0].desc, "时间");
+
+        let h_time_colon = suggest_clipboard_filter_hints("time:", &apps, false);
+        assert_eq!(h_time_colon.len(), 5);
+        assert_eq!(h_time_colon[0].code, "time:today");
+
+        let h_a = suggest_clipboard_filter_hints("a", &apps, true);
+        assert_eq!(h_a[0].code, "app:");
+        assert_eq!(h_a[0].desc, "来源应用");
+        // Deduplicated and excludes whitespace-containing `"Google Chrome"`.
+        let app_codes: Vec<&str> = h_a.iter().skip(1).map(|h| h.code.as_str()).collect();
+        assert_eq!(app_codes, vec!["app:WeChat", "app:Safari", "app:Notes"]);
+
+        let h_app_colon = suggest_clipboard_filter_hints("app:", &apps, false);
+        assert_eq!(h_app_colon.len(), 3);
+        assert_eq!(h_app_colon[0].code, "app:WeChat");
+
+        let h_app_we = suggest_clipboard_filter_hints("app:we", &apps, false);
+        assert_eq!(h_app_we.len(), 1);
+        assert_eq!(h_app_we[0].code, "app:WeChat");
+        assert_eq!(h_app_we[0].replacement, "app:WeChat ");
+
+        let h_img = suggest_clipboard_filter_hints("img", &apps, true);
+        assert_eq!(h_img.len(), 1);
+        assert_eq!(h_img[0].code, "kind:image");
+        assert_eq!(h_img[0].desc, "图片");
+        assert_eq!(h_img[0].replacement, "kind:image ");
+        assert!(h_img[0].primary);
+
+        // Completed tokens, trailing space, and CJK colon prefixes return empty.
+        assert!(suggest_clipboard_filter_hints("kind:image", &apps, false).is_empty());
+        assert!(suggest_clipboard_filter_hints("size:>100kb", &apps, false).is_empty());
+        assert!(suggest_clipboard_filter_hints("time:today", &apps, false).is_empty());
+        assert!(suggest_clipboard_filter_hints("app:wechat", &apps, false).is_empty());
+        assert!(suggest_clipboard_filter_hints("kind: ", &apps, false).is_empty());
+        assert!(suggest_clipboard_filter_hints("图片:人", &apps, true).is_empty());
+    }
+
+    #[test]
+    fn single_cjk_query_is_eligible_for_enriched_search_while_single_ascii_is_not() {
+        let q_han = parse_clipboard_query("img 人", ClipboardKindFilter::All);
+        assert!(contains_cjk(&q_han.text));
+        assert!(query_eligible_for_enriched_search(
+            &q_han, false, false, true
+        ));
+        assert!(!query_eligible_for_enriched_search(
+            &q_han, false, false, false
+        ));
+
+        let q_ascii_one = parse_clipboard_query("a", ClipboardKindFilter::All);
+        assert!(!contains_cjk(&q_ascii_one.text));
+        assert!(!query_eligible_for_enriched_search(
+            &q_ascii_one,
+            true,
+            true,
+            true
+        ));
+
+        let q_ascii_two = parse_clipboard_query("ab", ClipboardKindFilter::All);
+        assert!(query_eligible_for_enriched_search(
+            &q_ascii_two,
+            true,
+            true,
+            true
+        ));
+
+        let q_filter_only = parse_clipboard_query("kind:image", ClipboardKindFilter::All);
+        assert!(!query_eligible_for_enriched_search(
+            &q_filter_only,
+            true,
+            true,
+            true
+        ));
     }
 }

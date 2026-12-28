@@ -140,11 +140,18 @@ char *lumen_domain_window_layout_json(const char *request_json);
  * lumen-domain::clipboard_policy. NULL or invalid UTF-8 safely returns false. */
 bool lumen_is_sensitive_clipboard_text(const char *text);
 
-/* Pure-Rust clipboard query parsing, multi-field lexical search, and lexical+enriched fusion
+/* Pure-Rust clipboard query parsing (kind/size/time/app filters + leading `img <query>`),
+ * Tab filter hint suggestions, multi-field lexical search, and lexical+enriched fusion
  * via lumen-domain::clipboard_search (zero I/O, zero UI deps).
  * request_json:
- *   - {"op":"parse","query":str,"ui_filter"?:"all"|"text"|"image"|"file"|"pinned"}
- *   - {"op":"lexical","query":str,"ui_filter"?:str,"items":[ClipboardLexicalCandidate],"limit"?:usize}
+ *   - {"op":"parse","query":str,"ui_filter"?:"all"|"text"|"image"|"file"|"pinned",
+ *      "now_ms"?:u64,"tz_offset_secs"?:i32}
+ *     -> {"result":{...EffectiveClipboardQuery,"eligible_for_enriched":bool}}
+ *   - {"op":"lexical","query":str,"ui_filter"?:str,"now_ms"?:u64,"tz_offset_secs"?:i32,
+ *      "items":[ClipboardLexicalCandidate],"limit"?:usize}
+ *     (ClipboardLexicalCandidate accepts optional captured_at_ms, byte_size, source_bundle_id)
+ *   - {"op":"hints","query":str,"recent_apps"?:[str],"is_zh"?:bool}
+ *     -> {"result":{"hints":[{"code":str,"desc":str,"replacement":str,"primary":bool}]}}
  *   - {"op":"fuse","lexical":[ClipboardSearchHit],"enriched":[ClipboardSearchHit],"limit"?:usize}
  * Replies carry {"result":...} or {"error":str}. Free every reply with lumen_string_free. */
 char *lumen_domain_clipboard_search_json(const char *request_json);
@@ -158,7 +165,15 @@ char *lumen_domain_clipboard_search_json(const char *request_json);
  *      "openai_model"?:str,"allow_lan_http"?:bool,"max_batch"?:usize,
  *      "ids"?:[str],"texts"?:[{"id":str,"digest":str,"text":str,"sensitive"?:bool}],
  *      "images"?:[{"id":str,"digest":str,"png_b64"?:str,"image_path"?:str}]}
- * Replies carry {"result":{"processed":usize}} or {"error":str}. Free with lumen_string_free. */
+ *     -> {"result":{"processed":usize}}
+ *   - {"op":"status","vectors_db_path":str,"gemma_home"?:str,"openai_model"?:str,
+ *      "text_model_id"?:str,"check_images"?:bool,
+ *      "text_candidates"?:[{"id":str,"digest":str}],
+ *      "image_candidates"?:[{"id":str,"digest":str}]}
+ *     -> {"result":{"indexed_text_count":usize,"indexed_image_count":usize,
+ *                   "missing_text_ids":[str],"missing_image_ids":[str]}}
+ *     (Strictly read-only: never creates an empty DB file when vectors_db_path is absent.)
+ * Replies carry {"result":...} or {"error":str}. Free with lumen_string_free. */
 char *lumen_clipboard_index_json(const char *request_json);
 
 /* Score and rank open browser tabs against query via lumen-domain::browser_tabs.
@@ -331,7 +346,9 @@ char *lumen_semantic_search_json(LumenSemanticHandle *handle, const char *reques
  * Request JSON: {"id":u64,"query":str,"ui_filter"?:str,"index_db_path"?:str,
  *                "vectors_db_path":str,"live_clips":[LiveClipRef],
  *                "allow_file_body"?:bool,"allow_text_semantic"?:bool,
- *                "allow_image_semantic"?:bool,"limit"?:usize}.
+ *                "allow_image_semantic"?:bool,"limit"?:usize,
+ *                "now_ms"?:u64,"tz_offset_secs"?:i32}.
+ * (LiveClipRef accepts optional captured_at_ms, byte_size, source_app, source_bundle_id.)
  * Replies carry {"id":u64,"hits":[ClipboardSearchHit]} or {"id"?:u64,"error":str}.
  * Free every reply with lumen_string_free. */
 char *lumen_semantic_clipboard_search_json(LumenSemanticHandle *handle, const char *request_json);

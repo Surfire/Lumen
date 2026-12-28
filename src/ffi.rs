@@ -1665,6 +1665,12 @@ pub unsafe extern "C" fn lumen_fuse_lexical_lanes_json(request_json: *const c_ch
     })
 }
 
+fn current_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
 #[derive(Deserialize)]
 struct DomainClipboardSearchRequest {
     op: String,
@@ -1672,6 +1678,14 @@ struct DomainClipboardSearchRequest {
     query: Option<String>,
     #[serde(default)]
     ui_filter: lumen_domain::clipboard_search::ClipboardKindFilter,
+    #[serde(default)]
+    now_ms: Option<u64>,
+    #[serde(default)]
+    tz_offset_secs: Option<i32>,
+    #[serde(default)]
+    recent_apps: Option<Vec<String>>,
+    #[serde(default)]
+    is_zh: Option<bool>,
     #[serde(default)]
     items: Option<Vec<lumen_domain::clipboard_search::ClipboardLexicalCandidate>>,
     #[serde(default)]
@@ -1693,15 +1707,37 @@ pub unsafe extern "C" fn lumen_domain_clipboard_search_json(
         match req.op.as_str() {
             "parse" => {
                 let query = req.query.as_deref().unwrap_or("");
-                let parsed =
-                    lumen_domain::clipboard_search::parse_clipboard_query(query, req.ui_filter);
-                Ok(serde_json::to_value(parsed)?)
+                let now_ms = req.now_ms.unwrap_or_else(current_unix_ms);
+                let tz_offset_secs = req.tz_offset_secs.unwrap_or(0);
+                let parsed = lumen_domain::clipboard_search::parse_clipboard_query_at(
+                    query,
+                    req.ui_filter,
+                    Some(now_ms),
+                    tz_offset_secs,
+                );
+                let eligible = lumen_domain::clipboard_search::query_eligible_for_enriched_search(
+                    &parsed, true, true, true,
+                );
+                let mut val = serde_json::to_value(parsed)?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert(
+                        "eligible_for_enriched".to_owned(),
+                        serde_json::Value::Bool(eligible),
+                    );
+                }
+                Ok(val)
             }
             "lexical" => {
                 let query = req.query.as_deref().unwrap_or("");
                 let items = req.items.unwrap_or_default();
-                let effective =
-                    lumen_domain::clipboard_search::parse_clipboard_query(query, req.ui_filter);
+                let now_ms = req.now_ms.unwrap_or_else(current_unix_ms);
+                let tz_offset_secs = req.tz_offset_secs.unwrap_or(0);
+                let effective = lumen_domain::clipboard_search::parse_clipboard_query_at(
+                    query,
+                    req.ui_filter,
+                    Some(now_ms),
+                    tz_offset_secs,
+                );
                 let hits = lumen_domain::clipboard_search::search_clipboard_lexical(
                     &items, &effective, limit,
                 );
@@ -1709,6 +1745,17 @@ pub unsafe extern "C" fn lumen_domain_clipboard_search_json(
                     "effective_query": effective,
                     "hits": hits,
                 }))
+            }
+            "hints" => {
+                let query = req.query.as_deref().unwrap_or("");
+                let recent_apps = req.recent_apps.unwrap_or_default();
+                let is_zh = req.is_zh.unwrap_or(false);
+                let hints = lumen_domain::clipboard_search::suggest_clipboard_filter_hints(
+                    query,
+                    &recent_apps,
+                    is_zh,
+                );
+                Ok(serde_json::json!({ "hints": hints }))
             }
             "fuse" => {
                 let lexical = req.lexical.unwrap_or_default();
@@ -1741,6 +1788,10 @@ struct SemanticClipboardSearchRequest {
     allow_image_semantic: Option<bool>,
     #[serde(default)]
     limit: Option<usize>,
+    #[serde(default)]
+    now_ms: Option<u64>,
+    #[serde(default)]
+    tz_offset_secs: Option<i32>,
 }
 
 #[unsafe(no_mangle)]
@@ -1804,6 +1855,8 @@ pub unsafe extern "C" fn lumen_semantic_clipboard_search_json(
             allow_text_semantic: allow_text_semantic && gemma_session.is_some(),
             allow_image_semantic: allow_image_semantic && gemma_session.is_some(),
             limit: req.limit.unwrap_or(50),
+            now_ms: req.now_ms,
+            tz_offset_secs: req.tz_offset_secs.unwrap_or(0),
         };
 
         let hits = crate::clipboard_index::search_clipboard_enriched(
@@ -1839,6 +1892,10 @@ struct ClipboardIndexFfiRequest {
     #[serde(default)]
     openai_model: Option<String>,
     #[serde(default)]
+    text_model_id: Option<String>,
+    #[serde(default)]
+    check_images: Option<bool>,
+    #[serde(default)]
     allow_lan_http: bool,
     #[serde(default)]
     max_batch: Option<usize>,
@@ -1848,6 +1905,10 @@ struct ClipboardIndexFfiRequest {
     texts: Option<Vec<crate::clipboard_index::ClipboardTextInput>>,
     #[serde(default)]
     images: Option<Vec<ClipboardImageFfiInput>>,
+    #[serde(default)]
+    text_candidates: Option<Vec<crate::clipboard_index::ClipboardVectorCandidate>>,
+    #[serde(default)]
+    image_candidates: Option<Vec<crate::clipboard_index::ClipboardVectorCandidate>>,
 }
 
 #[unsafe(no_mangle)]
@@ -1859,6 +1920,40 @@ pub unsafe extern "C" fn lumen_clipboard_index_json(request_json: *const c_char)
             "vectors_db_path must not be empty"
         );
         let vectors_db = Path::new(&req.vectors_db_path);
+        if req.op == "status" {
+            let text_candidates = req.text_candidates.unwrap_or_default();
+            let image_candidates = req.image_candidates.unwrap_or_default();
+            let check_images = req.check_images.unwrap_or(!image_candidates.is_empty());
+            let text_model = if let Some(explicit) = req
+                .text_model_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(crate::clipboard_index::TextModelMatcher::Exact(explicit))
+            } else if let Some(openai_model) = req
+                .openai_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(crate::clipboard_index::TextModelMatcher::LocalOpenAiModel(
+                    openai_model,
+                ))
+            } else {
+                Some(crate::clipboard_index::TextModelMatcher::Exact(
+                    crate::GEMMA_MODEL_ID,
+                ))
+            };
+            let status = crate::clipboard_index::clipboard_vector_status(
+                vectors_db,
+                &text_candidates,
+                &image_candidates,
+                text_model,
+                check_images,
+            )?;
+            return Ok(serde_json::to_value(status)?);
+        }
         let processed = match req.op.as_str() {
             "index_texts" => {
                 let texts = req.texts.unwrap_or_default();
@@ -5009,6 +5104,142 @@ mod tests {
             assert_eq!(warm_res["id"], json!(43));
             assert_eq!(warm_res["hits"][0]["id"], json!("clip_file_1"));
             assert_eq!(warm_res["hits"][0]["match_kind"], json!("file_body"));
+
+            // 5. New v0.17.0-rc.2 FFI ops: parse (img 人 + kind/size/time/app), hints, lexical filters, status.
+            let now_ms: u64 = 1_775_044_800_000;
+            let day_ms: u64 = 86_400_000;
+
+            let parse_img_req = cjson(&json!({
+                "op": "parse",
+                "query": "img 人",
+                "ui_filter": "all",
+                "now_ms": now_ms
+            }));
+            let parse_img_res = reply(lumen_domain_clipboard_search_json(parse_img_req.as_ptr()));
+            assert_eq!(parse_img_res["result"]["filter"], json!("image"));
+            assert_eq!(parse_img_res["result"]["explicit_filter"], json!("image"));
+            assert_eq!(parse_img_res["result"]["text"], json!("人"));
+            assert_eq!(
+                parse_img_res["result"]["eligible_for_enriched"],
+                json!(true)
+            );
+
+            let parse_full_req = cjson(&json!({
+                "op": "parse",
+                "query": "kind:image size:>100kb time:7d app:wechat 发票",
+                "ui_filter": "all",
+                "now_ms": now_ms,
+                "tz_offset_secs": 0
+            }));
+            let parse_full_res = reply(lumen_domain_clipboard_search_json(parse_full_req.as_ptr()));
+            assert_eq!(parse_full_res["result"]["filter"], json!("image"));
+            assert_eq!(
+                parse_full_res["result"]["size_filter"]["min_bytes"],
+                json!(100 * 1024 + 1)
+            );
+            assert_eq!(
+                parse_full_res["result"]["time_filter"]["min_ms"],
+                json!(now_ms - 7 * day_ms)
+            );
+            assert_eq!(parse_full_res["result"]["app_filter"], json!("wechat"));
+            assert_eq!(parse_full_res["result"]["text"], json!("发票"));
+
+            let parse_ascii_one = cjson(&json!({
+                "op": "parse",
+                "query": "a",
+                "ui_filter": "all"
+            }));
+            let parse_ascii_res =
+                reply(lumen_domain_clipboard_search_json(parse_ascii_one.as_ptr()));
+            assert_eq!(
+                parse_ascii_res["result"]["eligible_for_enriched"],
+                json!(false)
+            );
+
+            // op: "hints"
+            let hints_req = cjson(&json!({
+                "op": "hints",
+                "query": "app:we",
+                "recent_apps": ["WeChat", "Safari"],
+                "is_zh": true
+            }));
+            let hints_res = reply(lumen_domain_clipboard_search_json(hints_req.as_ptr()));
+            let hints_arr = hints_res["result"]["hints"].as_array().unwrap();
+            assert_eq!(hints_arr.len(), 1);
+            assert_eq!(hints_arr[0]["code"], json!("app:WeChat"));
+            assert_eq!(hints_arr[0]["replacement"], json!("app:WeChat "));
+            assert_eq!(hints_arr[0]["primary"], json!(true));
+
+            let hints_done_req = cjson(&json!({
+                "op": "hints",
+                "query": "kind:image",
+                "recent_apps": [],
+                "is_zh": false
+            }));
+            let hints_done_res = reply(lumen_domain_clipboard_search_json(hints_done_req.as_ptr()));
+            assert!(
+                hints_done_res["result"]["hints"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+
+            // op: "lexical" with size/time/app metadata
+            let lex_filtered_req = cjson(&json!({
+                "op": "lexical",
+                "query": "size:>100kb time:7d app:wechat 发票",
+                "now_ms": now_ms,
+                "items": [
+                    {
+                        "id": "hit_1",
+                        "kind": "image",
+                        "ocr_text": "发票明细",
+                        "captured_at_ms": now_ms - day_ms,
+                        "byte_size": 200 * 1024,
+                        "source_app": "WeChat"
+                    },
+                    {
+                        "id": "miss_small",
+                        "kind": "image",
+                        "ocr_text": "发票明细",
+                        "captured_at_ms": now_ms - day_ms,
+                        "byte_size": 1024,
+                        "source_app": "WeChat"
+                    }
+                ],
+                "limit": 10
+            }));
+            let lex_filtered_res = reply(lumen_domain_clipboard_search_json(
+                lex_filtered_req.as_ptr(),
+            ));
+            let lex_hits = lex_filtered_res["result"]["hits"].as_array().unwrap();
+            assert_eq!(lex_hits.len(), 1);
+            assert_eq!(lex_hits[0]["id"], json!("hit_1"));
+
+            // op: "status" on absent DB must not create DB file and returns missing IDs in order.
+            let fresh_vectors_db = fixture.0.join("fresh-status.sqlite");
+            let status_req = cjson(&json!({
+                "op": "status",
+                "vectors_db_path": fresh_vectors_db.to_str().unwrap(),
+                "check_images": true,
+                "text_candidates": [
+                    { "id": "t2", "digest": "d2" },
+                    { "id": "t1", "digest": "d1" }
+                ],
+                "image_candidates": [
+                    { "id": "i1", "digest": "di1" }
+                ]
+            }));
+            let status_res = reply(lumen_clipboard_index_json(status_req.as_ptr()));
+            assert!(!fresh_vectors_db.exists());
+            assert_eq!(status_res["result"]["indexed_text_count"], json!(0));
+            assert_eq!(status_res["result"]["indexed_image_count"], json!(0));
+            assert_eq!(
+                status_res["result"]["missing_text_ids"],
+                json!(["t2", "t1"])
+            );
+            assert_eq!(status_res["result"]["missing_image_ids"], json!(["i1"]));
+
             lumen_semantic_close(handle);
         }
     }

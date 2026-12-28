@@ -8781,7 +8781,75 @@ private func testV0170ClipboardSearchOCRFilterAndVectors() async throws {
                   commands.clipboardMatches[imgItem.id]?.matchKind == .semanticImage,
                   "Enriched match badges missing after fusion")
 
+    // Regression P1 (#122): When lexical search only returns a weak `.fuzzy` hit at row 0,
+    // an enriched `.fileBody` / `.semanticText` hit promoted to row 0 MUST take selection
+    // when the user was at row 0, whereas explicit navigation below row 0 MUST stay preserved.
+    let fuzzyOnlyClip = ClipboardItem(
+        id: 7001,
+        text: "q_u_a_r_t_e_r_l_y",
+        capturedAt: now.addingTimeInterval(10),
+        sourceBundleID: nil,
+        sourceAppName: nil,
+        pinned: false
+    )
+    let secondFuzzyClip = ClipboardItem(
+        id: 7002,
+        text: "q__u__a__r__t__e__r__l__y",
+        capturedAt: now.addingTimeInterval(9),
+        sourceBundleID: nil,
+        sourceAppName: nil,
+        pinned: false
+    )
+    let enrichedTopClip = ClipboardItem(
+        id: 7003,
+        text: nil,
+        capturedAt: now.addingTimeInterval(8),
+        sourceBundleID: "com.apple.finder",
+        sourceAppName: "Finder",
+        pinned: false,
+        filePath: "/Users/demo/Docs/report.pdf"
+    )
+    let promoItems = [fuzzyOnlyClip, secondFuzzyClip, enrichedTopClip]
+    commands.setClipboardFilterKind(.all, items: promoItems)
+    commands.update(.clipboard("quarterly"), raw: "cb quarterly", catalog: catalog)
+    commands.updateClipboard(promoItems, resetSelection: true)
+    try propCheck(commands.clipboardRows.map(\.id) == [7001, 7002] &&
+                  commands.clipboardMatches[7001]?.matchKind == .fuzzy &&
+                  commands.clipboardSelection == 7001,
+                  "Expected fuzzy-only lexical hits before enriched promotion: \(commands.clipboardRows.map(\.id))")
+    let topPromotionHits = [
+        ClipboardSearchHitDTO(id: "7003", match_kind: .fileBody, score: 0.92,
+                              excerpt: "…quarterly earnings summary…"),
+    ]
+    commands.applyEnrichedClipboardHits(topPromotionHits, items: promoItems)
+    try propCheck(commands.clipboardRows.map(\.id) == [7003, 7001, 7002] &&
+                  commands.clipboardSelection == 7003,
+                  "P1 regression: enriched row-0 promotion must move selection off demoted weak fuzzy hit (got \(String(describing: commands.clipboardSelection)))")
+
+    // When user explicitly navigated to row 1 (secondFuzzyClip = 7002), enriched fusion preserves that selection.
+    commands.updateClipboard(promoItems, resetSelection: true)
+    commands.chooseClipboard(7002)
+    try propCheck(commands.clipboardSelection == 7002, "Expected explicit selection on row 1 (7002)")
+    commands.applyEnrichedClipboardHits(topPromotionHits, items: promoItems)
+    try propCheck(commands.clipboardRows.map(\.id) == [7003, 7001, 7002] &&
+                  commands.clipboardSelection == 7002,
+                  "P1 regression: explicit selection below row 0 must be preserved after enriched fusion (got \(String(describing: commands.clipboardSelection)))")
+
+    // Regression P2 (#122): Leaving clipboard mode back to normal search resets `clipboardFilterKind` to `.all`,
+    // including via direct `updateClipboard` in non-clipboard resolution.
+    commands.setClipboardFilterKind(.image, items: allItems)
+    try propCheck(commands.clipboardFilterKind == .image, "Expected .image filter before leaving clipboard mode")
+    commands.update(.search, raw: "hello", catalog: catalog)
+    try propCheck(commands.clipboardFilterKind == .all && commands.clipboardEffectiveFilter == .all,
+                  "P2 regression: leaving clipboard mode via update(.search) must reset clipboardFilterKind")
+    commands.clipboardFilterKind = .pinned
+    commands.updateClipboard(allItems)
+    try propCheck(commands.clipboardFilterKind == .all && commands.clipboardEffectiveFilter == .all,
+                  "P2 regression: updateClipboard in non-clipboard mode must reset clipboardFilterKind to .all")
+
     // Reset on panel close / leaving clipboard mode.
+    commands.update(.clipboard(""), raw: "cb ", catalog: catalog)
+    commands.setClipboardFilterKind(.file, items: allItems)
     commands.resetClipboardInteractionState()
     try propCheck(commands.clipboardFilterKind == .all &&
                   commands.clipboardEffectiveFilter == .all &&

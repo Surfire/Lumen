@@ -673,6 +673,7 @@ final class LauncherCommands: ObservableObject {
         } else {
             rows = []
             clipboardLexicalHits = []
+            if clipboardFilterKind != .all { clipboardFilterKind = .all }
             if clipboardEffectiveFilter != .all { clipboardEffectiveFilter = .all }
             if !clipboardEffectiveQueryText.isEmpty { clipboardEffectiveQueryText = "" }
             if !clipboardMatches.isEmpty { clipboardMatches = [:] }
@@ -690,10 +691,14 @@ final class LauncherCommands: ObservableObject {
     }
 
     /// Fuses async enriched hits (file-body, text semantic, image semantic) onto the current
-    /// lexical results via `lumen_domain_clipboard_search_json` (`op: "fuse"`), preserving
-    /// the current selection if it remains visible.
+    /// lexical results via `lumen_domain_clipboard_search_json` (`op: "fuse"`).
+    /// Moves selection to row 0 when the user was still on the default top hit (e.g. a demoted
+    /// weak `Fuzzy` row), while preserving explicit selection when the user navigated below row 0.
     func applyEnrichedClipboardHits(_ enrichedHits: [ClipboardSearchHitDTO], items: [ClipboardItem]) {
         guard isClipboardCommand, !enrichedHits.isEmpty else { return }
+        let wasAtTop = !clipboardMultiSelect
+            && clipboardSelectedIDs.isEmpty
+            && (clipboardSelection == nil || clipboardSelection == clipboardRows.first?.id)
         let fusedHits = ClipboardItem.fuseHits(
             lexical: clipboardLexicalHits,
             enriched: enrichedHits,
@@ -713,7 +718,7 @@ final class LauncherCommands: ObservableObject {
             )
         }
         if clipboardMatches != nextMatches { clipboardMatches = nextMatches }
-        applyClipboardRows(rows, resetSelection: false)
+        applyClipboardRows(rows, resetSelection: wasAtTop)
     }
 
     private func applyClipboardRows(_ rows: [ClipboardItem], resetSelection: Bool) {

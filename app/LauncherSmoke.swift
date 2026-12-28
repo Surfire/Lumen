@@ -12022,6 +12022,13 @@ final class LauncherSmoke {
         try key(kVK_Tab, "\t", in: app, throughPanel: true, flags: [.shift])
         try check(app.commands.clipboardFilterKind == .text,
                   "Shift+Tab in clipboard mode did not cycle .image -> .text (got \(app.commands.clipboardFilterKind))")
+        // Backspacing `cb ` back to normal search without closing panel must reset clipboardFilterKind to .all.
+        try type("normal", into: app)
+        try check(!app.commands.isClipboardCommand && app.commands.clipboardFilterKind == .all,
+                  "Leaving clipboard mode back to normal search did not reset clipboardFilterKind (got \(app.commands.clipboardFilterKind))")
+        try type("cb ", into: app)
+        try check(app.commands.isClipboardCommand && app.commands.clipboardFilterKind == .all,
+                  "Re-entering clipboard mode after normal search kept stale clipboardFilterKind (got \(app.commands.clipboardFilterKind))")
         // Inline `图片:发票` overrides UI filter `.text` and matches an image clip via persisted `ocr_text`.
         let ocrSmokePNG = Data(Self.minimalPNG())
         if let ocrImg = try clipMgr.store.upsertImage(

@@ -545,15 +545,32 @@ fn merge_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     merged
 }
 
+/// Strips the Win32 extended-length verbatim drive prefix (`\\?\C:\...` -> `C:\...`)
+/// while preserving UNC paths (`\\server\share`, `\\?\UNC\...`) so they remain rejected.
+pub fn strip_win_verbatim_prefix(raw: &str) -> &str {
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\'
+        {
+            return rest;
+        }
+    }
+    raw
+}
+
 /// Validates that `path` is a verified local directory (rooted drive on Windows, existing dir,
 /// non-symlink, non-placeholder; resident OneDrive `IO_REPARSE_TAG_CLOUD*` folders are allowed
 /// via `crate::preview::metadata_is_cloud_placeholder_or_disallowed` with zero hydration).
-/// Virtual shell paths (`This PC`, `Home`, `Recycle Bin`, `::{...}`) fail cleanly and return `false`.
+/// Virtual shell paths (`This PC`, `Home`, `Recycle Bin`, `::{...}`) and UNC shares
+/// fail cleanly and return `false`.
 pub fn is_verified_local_directory(path: &Path) -> bool {
     let Some(s) = path.to_str() else {
         return false;
     };
-    let trimmed = s.trim();
+    let trimmed = strip_win_verbatim_prefix(s.trim());
     if trimmed.is_empty() || trimmed.starts_with("::") || trimmed.starts_with(r"\\") {
         return false;
     }
@@ -564,8 +581,9 @@ pub fn is_verified_local_directory(path: &Path) -> bool {
 /// trailing-separator-insensitive on Windows).
 pub fn paths_equal_dir(a: &Path, b: &Path) -> bool {
     let norm = |p: &Path| {
-        let s = p.to_string_lossy().replace('/', "\\");
-        let trimmed = s.trim_end_matches('\\');
+        let raw = p.to_string_lossy();
+        let stripped = strip_win_verbatim_prefix(raw.trim()).replace('/', "\\");
+        let trimmed = stripped.trim_end_matches('\\');
         if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
             format!("{}\\", trimmed.to_ascii_lowercase())
         } else {
@@ -1176,6 +1194,20 @@ mod tests {
         assert!(is_fayt_skipped_win_attrs_with_tag(
             0x10 | WIN_ATTR_REPARSE_POINT,
             Some(0xA000_0003), // IO_REPARSE_TAG_MOUNT_POINT
+        ));
+
+        // Verbatim local drive prefix (`\\?\C:\...`) normalizes cleanly while UNC stays rejected.
+        assert_eq!(
+            strip_win_verbatim_prefix(r"\\?\C:\Projects\Lumen"),
+            r"C:\Projects\Lumen"
+        );
+        assert_eq!(
+            strip_win_verbatim_prefix(r"\\?\UNC\server\share"),
+            r"\\?\UNC\server\share"
+        );
+        assert!(paths_equal_dir(
+            Path::new(r"\\?\C:\Projects\Lumen\"),
+            Path::new(r"c:/projects/lumen")
         ));
     }
 

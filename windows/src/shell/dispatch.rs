@@ -1384,7 +1384,7 @@ impl HostCore {
                 effects
             }
             UiToHost::AddFolderToIndex { path } => {
-                let trimmed = path.trim();
+                let trimmed = crate::explorer_fayt::strip_win_verbatim_prefix(path.trim());
                 if trimmed.is_empty() {
                     return Vec::new();
                 }

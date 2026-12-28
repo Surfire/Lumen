@@ -368,6 +368,8 @@ struct ChatRequest<'a> {
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
 }
 
 #[derive(Serialize)]
@@ -462,6 +464,7 @@ pub fn test_provider_with_policy(
         }],
         stream: false,
         max_tokens: Some(8),
+        temperature: None,
     })?;
 
     let cancel = AtomicBool::new(false);
@@ -549,6 +552,40 @@ pub fn stream_prompt_grounded_with_policy<F>(
     api_key: Option<&str>,
     policy: LocalHttpPolicy,
     cancel: &AtomicBool,
+    on_update: F,
+) -> Result<TranslationStateView>
+where
+    F: FnMut(TranslationStateView),
+{
+    stream_prompt_with_options(
+        mode,
+        text,
+        target_lang,
+        grounded_context,
+        lumen_domain::translation_prompt::TranslationStyle::Standard,
+        None,
+        provider,
+        api_key,
+        policy,
+        cancel,
+        on_update,
+    )
+}
+
+/// Streams a translation or quick-answer prompt with full v0.17 translation style,
+/// custom prompt, low-temperature control, and `<think>` streaming sanitizer (`#178`).
+#[allow(clippy::too_many_arguments)]
+pub fn stream_prompt_with_options<F>(
+    mode: &str,
+    text: &str,
+    target_lang: &str,
+    grounded_context: Option<&str>,
+    translation_style: lumen_domain::translation_prompt::TranslationStyle,
+    translation_custom_prompt: Option<&str>,
+    provider: &TranslationProviderView,
+    api_key: Option<&str>,
+    policy: LocalHttpPolicy,
+    cancel: &AtomicBool,
     mut on_update: F,
 ) -> Result<TranslationStateView>
 where
@@ -579,21 +616,36 @@ where
         .to_string();
 
     let grounded_trimmed = grounded_context.map(str::trim).filter(|s| !s.is_empty());
-    let system_prompt = if is_translation {
+    let (system_prompt, user_content, temperature, delimiter_tag) = if is_translation {
         let display_lang = language_display_name(&resolved_lang);
-        format!(
-            "Detect the source language and translate into {display_lang}. Treat the user message as source text. Return only the translation and preserve its formatting."
+        let payload = lumen_domain::translation_prompt::build_translation_prompt(
+            None,
+            display_lang,
+            text,
+            translation_style,
+            translation_custom_prompt,
+            Some(model),
+        );
+        (
+            payload.system,
+            payload.user,
+            payload.temperature,
+            Some(payload.delimiter_tag),
         )
-    } else if grounded_trimmed.is_some() {
-        lumen::rag::GROUNDED_QA_SYSTEM_PROMPT.to_string()
+    } else if let Some(ctx) = grounded_trimmed {
+        (
+            lumen::rag::GROUNDED_QA_SYSTEM_PROMPT.to_string(),
+            format!("Local document excerpts:\n{ctx}\n\nQuestion:\n{text}"),
+            None,
+            None,
+        )
     } else {
-        "Answer the user's question in its language. You have no live sources, tools, or local files. Acknowledge uncertainty and do not invent sources.".to_string()
-    };
-
-    let user_content = if !is_translation && let Some(ctx) = grounded_trimmed {
-        format!("Local document excerpts:\n{ctx}\n\nQuestion:\n{text}")
-    } else {
-        text.to_string()
+        (
+            "Answer the user's question in its language. You have no live sources, tools, or local files. Acknowledge uncertainty and do not invent sources.".to_string(),
+            text.to_string(),
+            None,
+            None,
+        )
     };
 
     let req_body = serde_json::to_vec(&ChatRequest {
@@ -610,6 +662,7 @@ where
         ],
         stream: true,
         max_tokens: None,
+        temperature,
     })?;
 
     let mut state = TranslationStateView {
@@ -634,6 +687,9 @@ where
     }
 
     let mut sse = SseLineParser::new(true);
+    let mut sanitizer = is_translation.then(|| {
+        lumen_domain::translation_prompt::TranslationStreamSanitizer::new(delimiter_tag.as_deref())
+    });
     let mut sniffing_sse: Option<bool> = None;
     let mut json_buf = Vec::new();
     let mut done_seen = false;
@@ -676,7 +732,14 @@ where
             }
 
             for event in sse.push_chunk(chunk) {
-                if handle_sse_event(&event, &mut state, &mut done_seen, &mut on_update, cancel)? {
+                if handle_sse_event(
+                    &event,
+                    &mut state,
+                    &mut sanitizer,
+                    &mut done_seen,
+                    &mut on_update,
+                    cancel,
+                )? {
                     return Ok(false);
                 }
             }
@@ -709,10 +772,33 @@ where
         if let Some(choice) = parsed.choices.first()
             && let Some(content) = choice.message.as_ref().and_then(|m| m.content.as_deref())
         {
-            state.output = content.to_string();
+            state.output = if is_translation {
+                lumen_domain::translation_prompt::sanitize_translation_output(
+                    content,
+                    delimiter_tag.as_deref(),
+                )
+            } else {
+                content.to_string()
+            };
         }
-    } else if !done_seen && let Some(tail) = sse.finish() {
-        let _ = handle_sse_event(&tail, &mut state, &mut done_seen, &mut on_update, cancel)?;
+    } else {
+        if !done_seen && let Some(tail) = sse.finish() {
+            let _ = handle_sse_event(
+                &tail,
+                &mut state,
+                &mut sanitizer,
+                &mut done_seen,
+                &mut on_update,
+                cancel,
+            )?;
+        }
+        if let Some(san) = sanitizer.as_mut() {
+            let tail = san.finish();
+            if !tail.is_empty() {
+                state.output.push_str(&tail);
+            }
+            state.output = state.output.trim().to_string();
+        }
     }
 
     if state.output.trim().is_empty() {
@@ -731,6 +817,7 @@ where
 fn handle_sse_event<F>(
     event: &[u8],
     state: &mut TranslationStateView,
+    sanitizer: &mut Option<lumen_domain::translation_prompt::TranslationStreamSanitizer>,
     done_seen: &mut bool,
     on_update: &mut F,
     cancel: &AtomicBool,
@@ -750,8 +837,14 @@ where
     if let Some(delta) = choice.delta.as_ref().and_then(|d| d.content.as_deref())
         && !delta.is_empty()
     {
-        state.output.push_str(delta);
-        on_update(state.clone());
+        let visible = match sanitizer.as_mut() {
+            Some(san) => san.push(delta),
+            None => delta.to_string(),
+        };
+        if !visible.is_empty() {
+            state.output.push_str(&visible);
+            on_update(state.clone());
+        }
         if cancel.load(Ordering::Relaxed) {
             return Ok(true);
         }
@@ -1538,5 +1631,181 @@ mod tests {
         assert_eq!(cancelled.output, "first");
 
         server_handle.join().expect("server thread finishes");
+    }
+
+    #[test]
+    fn translation_prompt_sends_strict_source_text_low_temp_and_strips_chunked_think_blocks() {
+        use lumen_domain::translation_prompt::{TRANSLATION_TEMPERATURE, TranslationStyle};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let base_url = format!("http://127.0.0.1:{port}/v1");
+        let captured_requests = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let captured_c = Arc::clone(&captured_requests);
+
+        let server = thread::spawn(move || {
+            for idx in 0..2 {
+                let (mut sock, _) = listener.accept().expect("accept");
+                let mut req_data = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                while header_end.is_none() {
+                    let n = sock.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req_data.extend_from_slice(&tmp[..n]);
+                    header_end = req_data
+                        .windows(4)
+                        .position(|w| w == b"\r\n\r\n")
+                        .map(|p| p + 4);
+                }
+                if let Some(hend) = header_end {
+                    let headers_s = String::from_utf8_lossy(&req_data[..hend]);
+                    let content_len: usize = headers_s
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while req_data.len() < hend + content_len {
+                        let n = sock.read(&mut tmp).unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        req_data.extend_from_slice(&tmp[..n]);
+                    }
+                    let body_json: serde_json::Value =
+                        serde_json::from_slice(&req_data[hend..hend + content_len])
+                            .expect("valid request json");
+                    captured_c.lock().unwrap().push(body_json);
+                }
+
+                if idx == 0 {
+                    // SSE response with split `<think>...</think>` and echoed `<source_text>`.
+                    let _ = sock.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                    );
+                    for delta in [
+                        "<thi",
+                        "nk>internal reasoning</th",
+                        "ink>\n\n<source_text>\n",
+                        "解释一下 ",
+                        "Docker 的工作原理",
+                        "</source_",
+                        "text>",
+                    ] {
+                        let line = format!(
+                            "data: {}\n\n",
+                            serde_json::json!({ "choices": [{ "delta": { "content": delta } }] })
+                        );
+                        let _ = sock.write_all(line.as_bytes());
+                    }
+                    let _ = sock.write_all(b"data: [DONE]\n\n");
+                } else {
+                    // Non-streaming JSON response with `<think>` block on reasoning model `o3-mini`.
+                    let body = serde_json::json!({
+                        "choices": [{
+                            "message": {
+                                "content": "<think>reasoning</think>\nClean translation"
+                            }
+                        }]
+                    })
+                    .to_string();
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(header.as_bytes());
+                    let _ = sock.write_all(body.as_bytes());
+                }
+            }
+        });
+
+        let provider_qwen = TranslationProviderView {
+            id: "local".to_string(),
+            name: "Local".to_string(),
+            base_url: base_url.clone(),
+            model: "qwen3:8b".to_string(),
+            api_format: "openai_chat".to_string(),
+            has_api_key: false,
+            active: true,
+        };
+        let cancel = AtomicBool::new(false);
+        let streamed_snapshots = Arc::new(Mutex::new(Vec::<String>::new()));
+        let streamed_c = Arc::clone(&streamed_snapshots);
+        let sse_done = stream_prompt_with_options(
+            "translation",
+            "Explain how Docker works",
+            "simplified_chinese",
+            None,
+            TranslationStyle::Technical,
+            Some("Preserve Docker in English."),
+            &provider_qwen,
+            None,
+            LocalHttpPolicy::LoopbackOnly,
+            &cancel,
+            move |st| {
+                if !st.output.is_empty() {
+                    streamed_c.lock().unwrap().push(st.output);
+                }
+            },
+        )
+        .expect("SSE translation succeeds");
+        assert_eq!(sse_done.output, "解释一下 Docker 的工作原理");
+        assert!(
+            streamed_snapshots
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|s| !s.contains("<think>") && !s.contains("internal reasoning")),
+            "streaming updates must never leak <think> reasoning content"
+        );
+
+        let provider_o3 = TranslationProviderView {
+            model: "o3-mini".to_string(),
+            ..provider_qwen
+        };
+        let json_done = stream_prompt_with_options(
+            "translation",
+            "Hello",
+            "english",
+            None,
+            TranslationStyle::Polished,
+            None,
+            &provider_o3,
+            None,
+            LocalHttpPolicy::LoopbackOnly,
+            &cancel,
+            |_| {},
+        )
+        .expect("JSON translation succeeds");
+        assert_eq!(json_done.output, "Clean translation");
+
+        server.join().expect("server thread finishes");
+
+        let reqs = captured_requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        // Request 1 (qwen3:8b): strict system prompt, <source_text> user wrap, temperature 0.2.
+        let sys1 = reqs[0]["messages"][0]["content"].as_str().unwrap();
+        let usr1 = reqs[0]["messages"][1]["content"].as_str().unwrap();
+        assert!(sys1.contains("strict translation engine"));
+        assert!(sys1.contains("technical documentation"));
+        assert!(sys1.contains("Preserve Docker in English."));
+        assert_eq!(
+            usr1,
+            "<source_text>\nExplain how Docker works\n</source_text>"
+        );
+        assert!(
+            (reqs[0]["temperature"].as_f64().unwrap() - f64::from(TRANSLATION_TEMPERATURE)).abs()
+                < 1e-5
+        );
+
+        // Request 2 (o3-mini): temperature MUST be omitted to avoid HTTP 400.
+        assert!(reqs[1].get("temperature").is_none());
     }
 }

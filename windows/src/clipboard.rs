@@ -4,8 +4,14 @@ use crate::gemma_runtime::Sha256;
 use crate::protocol::ClipboardItemView;
 use crate::security::write_private_atomic;
 use anyhow::{Context, Result};
+use lumen::clipboard_index::LiveClipRef;
+use lumen_domain::clipboard_policy::is_sensitive_expiring_text;
+use lumen_domain::clipboard_search::{
+    ClipboardItemKind, ClipboardKindFilter, ClipboardLexicalCandidate, ClipboardMatchKind,
+    ClipboardSearchHit, EffectiveClipboardQuery, parse_clipboard_query, search_clipboard_lexical,
+};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -276,6 +282,8 @@ pub struct ClipboardHistoryItem {
     pub sha256: Option<String>,
     #[serde(default)]
     pub source_app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_app_path: Option<String>,
     #[serde(default)]
     pub pinned: bool,
     #[serde(default)]
@@ -286,6 +294,43 @@ pub struct ClipboardHistoryItem {
     pub last_pasted_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_text: Option<String>,
+}
+
+/// Converts a [`ClipboardKindFilter`] to its canonical wire string (`"all" | "text" | "image" | "file" | "pinned"`).
+pub const fn clipboard_kind_filter_as_str(filter: ClipboardKindFilter) -> &'static str {
+    match filter {
+        ClipboardKindFilter::All => "all",
+        ClipboardKindFilter::Text => "text",
+        ClipboardKindFilter::Image => "image",
+        ClipboardKindFilter::File => "file",
+        ClipboardKindFilter::Pinned => "pinned",
+    }
+}
+
+/// Parses a wire string into [`ClipboardKindFilter`], defaulting unknown values to `All`.
+pub fn parse_clipboard_kind_filter(raw: &str) -> ClipboardKindFilter {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "text" => ClipboardKindFilter::Text,
+        "image" | "img" => ClipboardKindFilter::Image,
+        "file" | "files" => ClipboardKindFilter::File,
+        "pinned" | "pin" => ClipboardKindFilter::Pinned,
+        _ => ClipboardKindFilter::All,
+    }
+}
+
+/// Converts a [`ClipboardMatchKind`] to its canonical wire string.
+pub const fn clipboard_match_kind_as_str(kind: ClipboardMatchKind) -> &'static str {
+    match kind {
+        ClipboardMatchKind::Exact => "exact",
+        ClipboardMatchKind::Body => "body",
+        ClipboardMatchKind::Ocr => "ocr",
+        ClipboardMatchKind::FileBody => "file_body",
+        ClipboardMatchKind::SemanticText => "semantic_text",
+        ClipboardMatchKind::SemanticImage => "semantic_image",
+        ClipboardMatchKind::Fuzzy => "fuzzy",
+    }
 }
 
 fn default_text_kind() -> String {
@@ -353,8 +398,146 @@ impl ClipboardHistoryItem {
             && self.last_pasted_ms.unwrap_or(self.captured_at_ms) < before_ms
     }
 
+    /// Maps this item's stored `kind` string to the shared domain [`ClipboardItemKind`].
+    pub fn domain_kind(&self) -> ClipboardItemKind {
+        match self.kind.as_str() {
+            "image" => ClipboardItemKind::Image,
+            "files" => ClipboardItemKind::File,
+            _ => ClipboardItemKind::Text,
+        }
+    }
+
+    /// Returns a deterministic SHA-256 hex digest representing this item's searchable content.
+    pub fn content_digest(&self) -> String {
+        if let Some(sha) = self.sha256.as_deref().filter(|s| !s.is_empty())
+            && self.ocr_text.is_none()
+        {
+            return sha.to_string();
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(self.kind.as_bytes());
+        hasher.update(b"\0");
+        if let Some(text) = &self.text {
+            hasher.update(text.as_bytes());
+        }
+        hasher.update(b"\0");
+        if let Some(ocr) = &self.ocr_text {
+            hasher.update(ocr.as_bytes());
+        }
+        hasher.update(b"\0");
+        if let Some(sha) = &self.sha256 {
+            hasher.update(sha.as_bytes());
+        }
+        hasher.update(b"\0");
+        for path in &self.paths {
+            hasher.update(path.as_bytes());
+            hasher.update(b"\n");
+        }
+        hasher.finalize_hex()
+    }
+
+    /// Returns a deterministic `(digest, trimmed_text)` pair for embedding this item's searchable
+    /// text (body or OCR).
+    pub fn text_embed_digest(&self) -> Option<(String, String)> {
+        let raw = self
+            .text
+            .as_deref()
+            .or(self.ocr_text.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let mut hasher = Sha256::new();
+        hasher.update(b"text\0");
+        hasher.update(raw.as_bytes());
+        Some((hasher.finalize_hex(), raw.to_string()))
+    }
+
+    /// Returns `true` when this item is sensitive (either auto-expiring or matching secret/OTP policy).
+    pub fn is_sensitive_for_indexing(&self) -> bool {
+        self.expires_at_ms.is_some()
+            || self.text.as_deref().is_some_and(is_sensitive_expiring_text)
+            || self
+                .ocr_text
+                .as_deref()
+                .is_some_and(is_sensitive_expiring_text)
+    }
+
+    /// Converts this stored entry to a shared-domain lexical search candidate.
+    pub fn to_lexical_candidate(&self) -> ClipboardLexicalCandidate {
+        let file_paths = if !self.paths.is_empty() {
+            self.paths.clone()
+        } else if self.kind == "files" {
+            self.file_path.iter().cloned().collect()
+        } else {
+            Vec::new()
+        };
+        ClipboardLexicalCandidate {
+            id: self.id.clone(),
+            kind: self.domain_kind(),
+            pinned: self.pinned,
+            text: self.text.clone(),
+            ocr_text: self.ocr_text.clone(),
+            alias: self.alias.clone(),
+            source_app: self.source_app.clone(),
+            file_paths,
+        }
+    }
+
+    /// Returns the canonical vector-cache digest matching `LiveClipRef.digest` for text, OCR, and
+    /// image embeddings of this clipboard entry.
+    ///
+    /// For legacy image items missing a non-empty `sha256`, hashes stable image identity
+    /// (`kind` + `id` + `file_path`, strictly excluding `ocr_text`) so populating `ocr_text`
+    /// never invalidates a cached `modality = "image"` vector.
+    pub fn vector_digest(&self) -> String {
+        if self.kind == "image" {
+            if let Some(sha) = self.sha256.as_deref().filter(|s| !s.is_empty()) {
+                return sha.to_string();
+            }
+            let mut hasher = Sha256::new();
+            hasher.update(b"image\0");
+            hasher.update(self.id.as_bytes());
+            hasher.update(b"\0");
+            if let Some(path) = &self.file_path {
+                hasher.update(path.as_bytes());
+            }
+            hasher.finalize_hex()
+        } else if let Some((text_digest, _)) = self.text_embed_digest() {
+            text_digest
+        } else {
+            self.content_digest()
+        }
+    }
+
+    /// Converts this stored entry to a lightweight [`LiveClipRef`] for enriched vector/file-body search.
+    pub fn to_live_clip_ref(&self) -> LiveClipRef {
+        let file_paths = if !self.paths.is_empty() {
+            self.paths.clone()
+        } else if self.kind == "files" {
+            self.file_path.iter().cloned().collect()
+        } else {
+            Vec::new()
+        };
+        LiveClipRef {
+            id: self.id.clone(),
+            kind: self.domain_kind(),
+            pinned: self.pinned,
+            digest: self.vector_digest(),
+            file_paths,
+            sensitive: self.is_sensitive_for_indexing(),
+        }
+    }
+
     /// Converts this stored entry to its UI-facing view model.
     pub fn to_view(&self) -> ClipboardItemView {
+        self.to_view_with_match(None, None)
+    }
+
+    /// Converts this stored entry to its UI-facing view model with optional search match metadata.
+    pub fn to_view_with_match(
+        &self,
+        match_kind: Option<ClipboardMatchKind>,
+        match_excerpt: Option<String>,
+    ) -> ClipboardItemView {
         let preview = if let Some(text) = &self.text {
             collapse_preview(text, 120)
         } else if self.kind == "files" {
@@ -376,6 +559,7 @@ impl ClipboardHistoryItem {
             image_data_uri: self.image_data_uri.clone(),
             paths: self.paths.clone(),
             source_app: self.source_app.clone(),
+            source_app_icon: None,
             pinned: self.pinned,
             alias: self.alias.clone(),
             captured_at: self.captured_at_ms,
@@ -384,6 +568,9 @@ impl ClipboardHistoryItem {
             } else {
                 self.expires_at_ms
             },
+            ocr_text: self.ocr_text.clone(),
+            match_kind: match_kind.map(|k| clipboard_match_kind_as_str(k).to_string()),
+            match_excerpt,
         }
     }
 
@@ -558,6 +745,19 @@ impl ClipboardHistoryStore {
         source_app: Option<String>,
         sensitive_ttl_secs: u64,
     ) -> ClipboardRecordOutcome {
+        self.record_text_with_source_path(text, now_ms, source_app, None, sensitive_ttl_secs)
+    }
+
+    /// Variant of [`Self::record_text_with_ttl`] that also persists the originating executable
+    /// path (`source_app_path`) for zero-base64 virtual icon resolution (`#173`).
+    pub fn record_text_with_source_path(
+        &mut self,
+        text: &str,
+        now_ms: u64,
+        source_app: Option<String>,
+        source_app_path: Option<String>,
+        sensitive_ttl_secs: u64,
+    ) -> ClipboardRecordOutcome {
         let Some(bounded) = bounded_non_empty_text(text, MAX_ITEM_TEXT_BYTES) else {
             return ClipboardRecordOutcome::Skipped;
         };
@@ -566,6 +766,9 @@ impl ClipboardHistoryStore {
         let computed_expiry = (normalized_ttl > 0
             && lumen_domain::clipboard_policy::is_sensitive_expiring_text(&bounded))
         .then(|| now_ms.saturating_add(normalized_ttl.saturating_mul(1_000)));
+        let clean_source_path = source_app_path
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty());
 
         if let Some(existing_idx) = self
             .items
@@ -578,8 +781,16 @@ impl ClipboardHistoryStore {
                 } else {
                     computed_expiry
                 };
+                let mut mutated = false;
                 if self.items[0].expires_at_ms != desired_expiry {
                     self.items[0].expires_at_ms = desired_expiry;
+                    mutated = true;
+                }
+                if self.items[0].source_app_path.is_none() && clean_source_path.is_some() {
+                    self.items[0].source_app_path = clean_source_path;
+                    mutated = true;
+                }
+                if mutated {
                     return ClipboardRecordOutcome::Recorded(self.items[0].clone());
                 }
                 return ClipboardRecordOutcome::AlreadyTop(self.items[0].clone());
@@ -588,6 +799,9 @@ impl ClipboardHistoryStore {
             item.captured_at_ms = now_ms;
             if source_app.is_some() {
                 item.source_app = source_app;
+            }
+            if clean_source_path.is_some() {
+                item.source_app_path = clean_source_path;
             }
             item.expires_at_ms = if item.pinned { None } else { computed_expiry };
             self.items.insert(0, item.clone());
@@ -610,11 +824,13 @@ impl ClipboardHistoryStore {
             paths: Vec::new(),
             sha256: None,
             source_app,
+            source_app_path: clean_source_path,
             pinned: false,
             alias: None,
             captured_at_ms: now_ms,
             last_pasted_ms: None,
             expires_at_ms: computed_expiry,
+            ocr_text: None,
         };
         self.items.insert(0, item.clone());
         self.prune_unpinned_to_limit();
@@ -644,6 +860,18 @@ impl ClipboardHistoryStore {
         source_app: Option<String>,
         now_ms: u64,
     ) -> ClipboardRecordOutcome {
+        self.record_image_with_source_path(png_bytes, thumbnail_data_uri, source_app, None, now_ms)
+    }
+
+    /// Variant of [`Self::record_image_with_outcome`] that also persists `source_app_path` (`#173`).
+    pub fn record_image_with_source_path(
+        &mut self,
+        png_bytes: &[u8],
+        thumbnail_data_uri: Option<String>,
+        source_app: Option<String>,
+        source_app_path: Option<String>,
+        now_ms: u64,
+    ) -> ClipboardRecordOutcome {
         if png_bytes.is_empty()
             || png_bytes.len() > MAX_IMAGE_PNG_BYTES
             || !png_bytes.starts_with(PNG_MAGIC)
@@ -651,6 +879,9 @@ impl ClipboardHistoryStore {
             return ClipboardRecordOutcome::Skipped;
         }
         let thumbnail_data_uri = thumbnail_data_uri.filter(|s| !s.trim().is_empty());
+        let clean_source_path = source_app_path
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty());
         let mut hasher = Sha256::new();
         hasher.update(png_bytes);
         let digest = hasher.finalize_hex();
@@ -663,6 +894,10 @@ impl ClipboardHistoryStore {
                 .as_deref()
                 .is_some_and(|p| Path::new(p).is_file());
             if existing_idx == 0 && existing_media_ok {
+                if self.items[0].source_app_path.is_none() && clean_source_path.is_some() {
+                    self.items[0].source_app_path = clean_source_path;
+                    return ClipboardRecordOutcome::Recorded(self.items[0].clone());
+                }
                 return ClipboardRecordOutcome::AlreadyTop(self.items[0].clone());
             }
             let mut item = self.items.remove(existing_idx);
@@ -680,6 +915,9 @@ impl ClipboardHistoryStore {
             item.captured_at_ms = now_ms;
             if source_app.is_some() {
                 item.source_app = source_app;
+            }
+            if clean_source_path.is_some() {
+                item.source_app_path = clean_source_path;
             }
             if item.image_data_uri.is_none() && thumbnail_data_uri.is_some() {
                 item.image_data_uri = thumbnail_data_uri;
@@ -709,11 +947,13 @@ impl ClipboardHistoryStore {
             paths: Vec::new(),
             sha256: Some(digest),
             source_app,
+            source_app_path: clean_source_path,
             pinned: false,
             alias: None,
             captured_at_ms: now_ms,
             last_pasted_ms: None,
             expires_at_ms: None,
+            ocr_text: None,
         };
         self.items.insert(0, item.clone());
         self.prune_unpinned_to_limit();
@@ -739,6 +979,17 @@ impl ClipboardHistoryStore {
         source_app: Option<String>,
         now_ms: u64,
     ) -> ClipboardRecordOutcome {
+        self.record_files_with_source_path(paths, source_app, None, now_ms)
+    }
+
+    /// Variant of [`Self::record_files_with_outcome`] that also persists `source_app_path` (`#173`).
+    pub fn record_files_with_source_path(
+        &mut self,
+        paths: Vec<String>,
+        source_app: Option<String>,
+        source_app_path: Option<String>,
+        now_ms: u64,
+    ) -> ClipboardRecordOutcome {
         let mut seen = HashSet::new();
         let mut sanitized = Vec::new();
         for raw in paths {
@@ -756,6 +1007,9 @@ impl ClipboardHistoryStore {
         if sanitized.is_empty() {
             return ClipboardRecordOutcome::Skipped;
         }
+        let clean_source_path = source_app_path
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty());
 
         if let Some(existing_idx) = self
             .items
@@ -763,12 +1017,19 @@ impl ClipboardHistoryStore {
             .position(|item| item.kind == "files" && item.paths == sanitized)
         {
             if existing_idx == 0 {
+                if self.items[0].source_app_path.is_none() && clean_source_path.is_some() {
+                    self.items[0].source_app_path = clean_source_path;
+                    return ClipboardRecordOutcome::Recorded(self.items[0].clone());
+                }
                 return ClipboardRecordOutcome::AlreadyTop(self.items[0].clone());
             }
             let mut item = self.items.remove(existing_idx);
             item.captured_at_ms = now_ms;
             if source_app.is_some() {
                 item.source_app = source_app;
+            }
+            if clean_source_path.is_some() {
+                item.source_app_path = clean_source_path;
             }
             self.items.insert(0, item.clone());
             return ClipboardRecordOutcome::Recorded(item);
@@ -790,11 +1051,13 @@ impl ClipboardHistoryStore {
             paths: sanitized,
             sha256: None,
             source_app,
+            source_app_path: clean_source_path,
             pinned: false,
             alias: None,
             captured_at_ms: now_ms,
             last_pasted_ms: None,
             expires_at_ms: None,
+            ocr_text: None,
         };
         self.items.insert(0, item.clone());
         self.prune_unpinned_to_limit();
@@ -978,97 +1241,97 @@ impl ClipboardHistoryStore {
         count
     }
 
-    /// Searches stored history items case-insensitively across text, alias, source app,
-    /// file path, and copied file lists, ranking substring hits before fuzzy matches while
-    /// preserving recency.
-    pub fn search(&self, query: &str, limit: usize) -> Vec<ClipboardItemView> {
-        if limit == 0 {
+    /// Updates `ocr_text` for the entry matching `id` in memory (UTF-8 bounded to
+    /// `MAX_ITEM_TEXT_BYTES`). Returns `true` when the item exists and its `ocr_text` changed.
+    pub fn set_ocr_text_in_memory(&mut self, id: &str, ocr_text: Option<String>) -> bool {
+        let Some(item) = self.items.iter_mut().find(|item| item.id == id) else {
+            return false;
+        };
+        let normalized = ocr_text.and_then(|raw| bounded_non_empty_text(&raw, MAX_ITEM_TEXT_BYTES));
+        if item.ocr_text == normalized {
+            return false;
+        }
+        item.ocr_text = normalized;
+        true
+    }
+
+    /// Updates `ocr_text` for the entry matching `id` (UTF-8 bounded to `MAX_ITEM_TEXT_BYTES`)
+    /// and atomically persists `clipboard-history.json`. Returns `true` when updated.
+    pub fn set_ocr_text(&mut self, id: &str, ocr_text: Option<String>) -> bool {
+        if !self.set_ocr_text_in_memory(id, ocr_text) {
+            return false;
+        }
+        let _ = self.save();
+        true
+    }
+
+    /// Searches stored history items with explicit type filtering and structured query parsing
+    /// via [`lumen_domain::clipboard_search`], returning raw lexical hits for downstream fusion.
+    pub fn search_lexical_hits(
+        &self,
+        query: &str,
+        filter: ClipboardKindFilter,
+        limit: usize,
+    ) -> (EffectiveClipboardQuery, Vec<ClipboardSearchHit>) {
+        let effective = parse_clipboard_query(query, filter);
+        if limit == 0 || self.items.is_empty() {
+            return (effective, Vec::new());
+        }
+        let candidates: Vec<ClipboardLexicalCandidate> = self
+            .items
+            .iter()
+            .map(ClipboardHistoryItem::to_lexical_candidate)
+            .collect();
+        let hits = search_clipboard_lexical(&candidates, &effective, limit);
+        (effective, hits)
+    }
+
+    /// Hydrates ranked [`ClipboardSearchHit`]s into UI-facing [`ClipboardItemView`]s,
+    /// attaching `match_kind` and `match_excerpt` whenever `has_terms` is `true`.
+    pub fn hydrate_hits(
+        &self,
+        hits: &[ClipboardSearchHit],
+        has_terms: bool,
+    ) -> Vec<ClipboardItemView> {
+        if hits.is_empty() {
             return Vec::new();
         }
-        let needle = query.trim().to_lowercase();
-        if matches!(needle.as_str(), "图片" | "image") {
-            return self
-                .items
-                .iter()
-                .filter(|item| item.kind == "image")
-                .take(limit)
-                .map(ClipboardHistoryItem::to_view)
-                .collect();
-        }
-        if needle.is_empty() {
-            return self
-                .items
-                .iter()
-                .take(limit)
-                .map(ClipboardHistoryItem::to_view)
-                .collect();
-        }
+        let by_id: HashMap<&str, &ClipboardHistoryItem> = self
+            .items
+            .iter()
+            .map(|item| (item.id.as_str(), item))
+            .collect();
+        hits.iter()
+            .filter_map(|hit| {
+                let item = by_id.get(hit.id.as_str())?;
+                Some(if has_terms {
+                    item.to_view_with_match(Some(hit.match_kind), hit.excerpt.clone())
+                } else {
+                    item.to_view()
+                })
+            })
+            .collect()
+    }
 
-        let mut substring_hits = Vec::new();
-        let mut fuzzy_hits = Vec::new();
-        for item in &self.items {
-            let mut is_substring = false;
-            let mut is_fuzzy = false;
-            let mut match_field = |field: &str| {
-                let lower = field.to_lowercase();
-                if lower.contains(&needle) {
-                    is_substring = true;
-                    return true;
-                }
-                if !is_fuzzy && is_subsequence(&needle, &lower) {
-                    is_fuzzy = true;
-                }
-                false
-            };
+    /// Searches stored history items using [`lumen_domain::clipboard_search`] across text,
+    /// `ocr_text`, alias, source app, file path, and copied file lists, honoring `filter` and
+    /// inline filter tokens (`type:img`, `图片:发票`, bare `文件`, etc.).
+    pub fn search_with_filter(
+        &self,
+        query: &str,
+        filter: ClipboardKindFilter,
+        limit: usize,
+    ) -> (EffectiveClipboardQuery, Vec<ClipboardItemView>) {
+        let (effective, hits) = self.search_lexical_hits(query, filter, limit);
+        let has_terms = !effective.terms.is_empty();
+        let views = self.hydrate_hits(&hits, has_terms);
+        (effective, views)
+    }
 
-            let fields: [Option<&str>; 4] = if item.kind == "image" {
-                [
-                    item.alias.as_deref(),
-                    item.source_app.as_deref(),
-                    Some("image"),
-                    Some("png"),
-                ]
-            } else {
-                [
-                    item.text.as_deref(),
-                    item.alias.as_deref(),
-                    item.source_app.as_deref(),
-                    item.file_path.as_deref(),
-                ]
-            };
-
-            let mut matched = false;
-            for field in fields.into_iter().flatten() {
-                if match_field(field) {
-                    matched = true;
-                    break;
-                }
-            }
-            if !matched {
-                for path in &item.paths {
-                    if match_field(path) {
-                        break;
-                    }
-                }
-            }
-
-            if is_substring {
-                substring_hits.push(item.to_view());
-                if substring_hits.len() >= limit {
-                    break;
-                }
-            } else if is_fuzzy {
-                fuzzy_hits.push(item.to_view());
-            }
-        }
-
-        if substring_hits.len() >= limit {
-            substring_hits.truncate(limit);
-            return substring_hits;
-        }
-        let remaining = limit - substring_hits.len();
-        substring_hits.extend(fuzzy_hits.into_iter().take(remaining));
-        substring_hits
+    /// Searches stored history items via [`Self::search_with_filter`] with [`ClipboardKindFilter::All`].
+    pub fn search(&self, query: &str, limit: usize) -> Vec<ClipboardItemView> {
+        self.search_with_filter(query, ClipboardKindFilter::All, limit)
+            .1
     }
 
     /// Returns stored item for `id`, if present.
@@ -1298,23 +1561,6 @@ impl Drop for ClipboardAsyncWriter {
             let _ = handle.join();
         }
     }
-}
-
-fn is_subsequence(needle: &str, haystack: &str) -> bool {
-    let mut n_chars = needle.chars();
-    let Some(mut target) = n_chars.next() else {
-        return true;
-    };
-    for ch in haystack.chars() {
-        if ch == target {
-            if let Some(next) = n_chars.next() {
-                target = next;
-            } else {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -3993,6 +4239,155 @@ mod tests {
             .unwrap();
         assert_eq!(pdf_file_clip.resolve_ocr_image_path(), None);
         assert_eq!(normal.resolve_ocr_image_path(), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v0170_clipboard_search_with_filter_ocr_text_and_full_body_excerpt() {
+        let dir = std::env::temp_dir().join(format!(
+            "lumen-win-cb-search-filter-ocr-{}",
+            ITEM_ID_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("clipboard-history.json");
+        let mut store = ClipboardHistoryStore::load(&path, 50).unwrap();
+
+        let long_body = format!(
+            "{} quarterly revenue reconciliation invoice report {}",
+            "Introductory boilerplate context words ".repeat(4),
+            "trailing archive commentary notes ".repeat(4)
+        );
+        let text_clip = store
+            .record_text_with_source(&long_body, 1_000, Some("Word".into()))
+            .unwrap();
+        store.toggle_pin(&text_clip.id);
+
+        let png = encode_png_rgba(2, 2, &[42; 16]).unwrap();
+        let img_clip = store
+            .record_image(&png, None, Some("SnippingTool".into()), 2_000)
+            .unwrap();
+        // Persist OCR text via set_ocr_text and verify disk reload + UTF-8 safety.
+        assert!(store.set_ocr_text(
+            &img_clip.id,
+            Some("发票抬头：深光科技 金额 2026 元".to_string())
+        ));
+        assert!(!store.set_ocr_text(
+            &img_clip.id,
+            Some("发票抬头：深光科技 金额 2026 元".to_string())
+        ));
+        let reloaded = ClipboardHistoryStore::load(&path, 50).unwrap();
+        assert_eq!(
+            reloaded
+                .get_item(&img_clip.id)
+                .and_then(|it| it.ocr_text.as_deref()),
+            Some("发票抬头：深光科技 金额 2026 元")
+        );
+
+        let file_clip = store
+            .record_files(
+                vec![r"C:\Finance\q4-budget.xlsx".to_string()],
+                Some("explorer".into()),
+                3_000,
+            )
+            .unwrap();
+
+        // 1. UI type filter chips filter cleanly across text / image / file / pinned.
+        let (_, only_text) = store.search_with_filter("", ClipboardKindFilter::Text, 20);
+        assert_eq!(only_text.len(), 1);
+        assert_eq!(only_text[0].id, text_clip.id);
+        assert_eq!(only_text[0].match_kind, None);
+
+        let (_, only_img) = store.search_with_filter("", ClipboardKindFilter::Image, 20);
+        assert_eq!(only_img.len(), 1);
+        assert_eq!(only_img[0].id, img_clip.id);
+        assert_eq!(
+            only_img[0].ocr_text.as_deref(),
+            Some("发票抬头：深光科技 金额 2026 元")
+        );
+
+        let (_, only_file) = store.search_with_filter("", ClipboardKindFilter::File, 20);
+        assert_eq!(only_file.len(), 1);
+        assert_eq!(only_file[0].id, file_clip.id);
+
+        let (_, only_pinned) = store.search_with_filter("", ClipboardKindFilter::Pinned, 20);
+        assert_eq!(only_pinned.len(), 1);
+        assert_eq!(only_pinned[0].id, text_clip.id);
+
+        // 2. Inline structured tokens override UI filter (`type:img`, `图片:发票`, bare `文件`).
+        let (eff_img_prefix, ocr_hits) =
+            store.search_with_filter("图片:发票 2026", ClipboardKindFilter::Text, 20);
+        assert_eq!(eff_img_prefix.filter, ClipboardKindFilter::Image);
+        assert_eq!(
+            eff_img_prefix.explicit_filter,
+            Some(ClipboardKindFilter::Image)
+        );
+        assert_eq!(ocr_hits.len(), 1);
+        assert_eq!(ocr_hits[0].id, img_clip.id);
+        assert_eq!(ocr_hits[0].match_kind.as_deref(), Some("ocr"));
+        assert!(
+            ocr_hits[0]
+                .match_excerpt
+                .as_deref()
+                .is_some_and(|ex| ex.contains("发票"))
+        );
+
+        let (eff_type_img, type_img_hits) =
+            store.search_with_filter("type:img 深光", ClipboardKindFilter::File, 20);
+        assert_eq!(eff_type_img.filter, ClipboardKindFilter::Image);
+        assert_eq!(type_img_hits.len(), 1);
+        assert_eq!(type_img_hits[0].id, img_clip.id);
+
+        let (eff_bare_file, bare_file_hits) =
+            store.search_with_filter("文件", ClipboardKindFilter::All, 20);
+        assert_eq!(eff_bare_file.filter, ClipboardKindFilter::File);
+        assert_eq!(bare_file_hits.len(), 1);
+        assert_eq!(bare_file_hits[0].id, file_clip.id);
+
+        // 3. Multi-token full-body match on long text emits `body` + centered excerpt.
+        let (_, body_hits) =
+            store.search_with_filter("quarterly invoice", ClipboardKindFilter::All, 20);
+        assert_eq!(body_hits.len(), 1);
+        assert_eq!(body_hits[0].id, text_clip.id);
+        assert_eq!(body_hits[0].match_kind.as_deref(), Some("body"));
+        assert!(
+            body_hits[0]
+                .match_excerpt
+                .as_deref()
+                .is_some_and(|ex| ex.contains("quarterly") && ex.contains("invoice"))
+        );
+
+        // 4. Regression: legacy image items with sha256=None or Some("") keep a non-empty,
+        //    OCR-invariant vector_digest so background OCR never invalidates cached image vectors.
+        for legacy_sha in [None, Some(String::new())] {
+            let mut legacy_img = ClipboardHistoryItem {
+                id: "clip-legacy-img".to_string(),
+                kind: "image".to_string(),
+                text: None,
+                file_path: Some(r"C:\Lumen\clipboard-media\clip-legacy-img.png".to_string()),
+                image_data_uri: None,
+                paths: Vec::new(),
+                sha256: legacy_sha,
+                source_app: Some("SnippingTool".to_string()),
+                source_app_path: None,
+                pinned: false,
+                alias: None,
+                captured_at_ms: 4_000,
+                last_pasted_ms: None,
+                expires_at_ms: None,
+                ocr_text: None,
+            };
+            let before_digest = legacy_img.vector_digest();
+            assert!(!before_digest.is_empty());
+            legacy_img.ocr_text = Some("Recognized diagram text".to_string());
+            assert_eq!(
+                legacy_img.vector_digest(),
+                before_digest,
+                "populating ocr_text on legacy image must not mutate vector_digest"
+            );
+            assert_eq!(legacy_img.to_live_clip_ref().digest, before_digest);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -811,6 +811,73 @@ impl HostCore {
         if !self.is_active_image_search_query() {
             self.reset_image_search_pagination();
         }
+        // When Explorer Find-As-You-Type is active on an unindexed local folder, serve
+        // results directly from the bounded in-memory walk cache (zero cloud hydration).
+        if let Some(unindexed_folder) = self.fayt_unindexed_folder.as_deref()
+            && self.scope_stack.last().is_some_and(|scope| {
+                crate::explorer_fayt::paths_equal_dir(
+                    Path::new(&scope.path),
+                    Path::new(unindexed_folder),
+                )
+            })
+        {
+            self.search_diagnostic = None;
+            self.has_more_images = false;
+            self.recent_files_pending_in_show = false;
+            let mut rows = if let Some(cache) = self.fayt_unindexed_cache.as_ref()
+                && crate::explorer_fayt::paths_equal_dir(&cache.root, Path::new(unindexed_folder))
+            {
+                crate::explorer_fayt::score_fayt_entries(&cache.entries, &self.query, 40)
+            } else {
+                Vec::new()
+            };
+            for row in &mut rows {
+                if let Some(path) = row.path.as_deref() {
+                    let is_dir = row.symbol.as_deref() == Some("folder");
+                    row.icon_data_uri = if cached_icons_only {
+                        self.file_icons.cached_icon_url_for_path(
+                            path,
+                            is_dir,
+                            false,
+                            &self.preview_registry,
+                        )
+                    } else {
+                        self.file_icons.icon_url_for_path(
+                            path,
+                            is_dir,
+                            false,
+                            &self.preview_registry,
+                        )
+                    };
+                }
+            }
+            self.results = rows;
+            if self.results.is_empty() {
+                self.selected_index = 0;
+            } else if self.selected_index >= self.results.len() {
+                self.selected_index = self.results.len() - 1;
+            }
+            self.bump_results_gen();
+            return;
+        }
+        if let Some(tail) = self.clipboard_query_tail().map(str::to_string) {
+            self.search_diagnostic = None;
+            self.has_more_images = false;
+            self.recent_files_pending_in_show = false;
+            let is_zh = self.is_zh();
+            let (effective, views) = self.compute_clipboard_views(&tail);
+            self.results = views
+                .into_iter()
+                .map(|item| crate::search::clipboard_item_to_row(item, &effective.terms, is_zh))
+                .collect();
+            if self.results.is_empty() {
+                self.selected_index = 0;
+            } else if self.selected_index >= self.results.len() {
+                self.selected_index = self.results.len() - 1;
+            }
+            self.bump_results_gen();
+            return;
+        }
         let state = QueryState {
             query: self.query.clone(),
             scope_stack: self.scope_stack.clone(),
@@ -1861,6 +1928,7 @@ impl HostCore {
         self.query.clear();
         self.scope_stack.clear();
         self.mode = None;
+        self.reset_clipboard_search_state();
         self.selected_index = 0;
         self.reset_image_search_pagination();
         self.results.clear();
@@ -1885,6 +1953,10 @@ impl HostCore {
         self.dialog_dismissed_in_show = false;
         self.cold_selection_retried_in_show = false;
         self.quick_tour_open = false;
+        self.explorer_fayt_origin = None;
+        self.fayt_unindexed_folder = None;
+        self.fayt_unindexed_cache = None;
+        self.fayt_walk_cancel.store(true, Ordering::Release);
     }
 
     pub(super) fn activate_snippet_by_id(&mut self, id: &str) -> Vec<HostEffect> {
@@ -1999,6 +2071,7 @@ impl HostCore {
                 vec![toast_error(message)]
             };
         }
+        self.prune_clipboard_vectors_to_live();
         self.refresh_results();
         let mut effects = vec![self.state_update_effect(), self.settings_snapshot_effect()];
         if let Some(count) = cleanup_count {
@@ -2204,6 +2277,7 @@ impl HostCore {
             }
             "clear_all" => {
                 self.clipboard.clear_all();
+                self.clear_all_clipboard_vectors();
                 self.mark_clipboard_consumed_or_stripped();
                 if matches!(
                     self.captured_context.as_deref(),
@@ -2227,6 +2301,7 @@ impl HostCore {
             }
             "clear" | "clear_unpinned" => {
                 self.clipboard.clear_unpinned();
+                self.prune_clipboard_vectors_to_live();
                 if let Err(err) = self.save_clipboard_and_flush() {
                     return vec![toast_error(if self.is_zh() {
                         format!("保存剪贴板历史失败：{err}")
@@ -2262,15 +2337,37 @@ impl HostCore {
                         format!("Failed to save clipboard: {err}")
                     })];
                 }
+                self.prune_clipboard_vectors_to_live();
                 self.refresh_results();
                 if let Some(pos) = self.results.iter().position(|r| r.id == updated.id) {
                     self.selected_index = pos;
                 }
-                vec![
+                let mut effects = vec![
                     self.state_update_effect(),
                     self.settings_snapshot_effect(),
                     toast_info(self.t("已保存剪贴板修改", "Saved clipboard edit")),
-                ]
+                ];
+                if updated.is_sensitive_for_indexing() {
+                    self.delete_clipboard_vectors_for_ids(std::slice::from_ref(&updated.id));
+                } else {
+                    let (_, allow_text_semantic, _, _) = self.clipboard_capabilities();
+                    if allow_text_semantic
+                        && let Some(new_text) = updated.text.clone()
+                        && !new_text.trim().is_empty()
+                    {
+                        let digest = updated.vector_digest();
+                        effects.push(HostEffect::IndexClipboardTexts {
+                            vectors_db: self.clipboard_vectors_db_path(),
+                            items: vec![lumen::clipboard_index::ClipboardTextInput {
+                                id: updated.id,
+                                digest,
+                                text: new_text,
+                                sensitive: false,
+                            }],
+                        });
+                    }
+                }
+                effects
             }
             Ok(None) => vec![toast_error(
                 self.t("未找到该剪贴板条目", "Clipboard entry not found"),
@@ -2308,11 +2405,29 @@ impl HostCore {
                 format!("Failed to save clipboard: {err}")
             })];
         }
+        self.prune_clipboard_vectors_to_live();
         self.refresh_results();
         if let Some(pos) = self.results.iter().position(|r| r.id == merged.id) {
             self.selected_index = pos;
         }
         let mut effects = vec![self.state_update_effect(), self.settings_snapshot_effect()];
+        if !merged.is_sensitive_for_indexing() {
+            let (_, allow_text_semantic, _, _) = self.clipboard_capabilities();
+            if allow_text_semantic
+                && let Some(merged_text) = merged.text.clone()
+                && !merged_text.trim().is_empty()
+            {
+                effects.push(HostEffect::IndexClipboardTexts {
+                    vectors_db: self.clipboard_vectors_db_path(),
+                    items: vec![lumen::clipboard_index::ClipboardTextInput {
+                        id: merged.id.clone(),
+                        digest: merged.vector_digest(),
+                        text: merged_text,
+                        sensitive: false,
+                    }],
+                });
+            }
+        }
         if copy_after {
             self.mark_clipboard_consumed_or_stripped();
             effects.push(HostEffect::CopyText {
@@ -2335,6 +2450,7 @@ impl HostCore {
         if removed == 0 {
             return Vec::new();
         }
+        self.delete_clipboard_vectors_for_ids(ids);
         if let Err(err) = self.save_clipboard_and_flush() {
             return vec![toast_error(if self.is_zh() {
                 format!("保存剪贴板历史失败：{err}")
@@ -3491,31 +3607,138 @@ impl HostCore {
         }
     }
 
-    /// Resolves pure `HostEffect`s when an on-demand offline clipboard OCR task finishes.
-    pub fn handle_clipboard_ocr_completed(
-        &self,
-        result: Result<String, String>,
+    /// Builds a debounced asynchronous enriched clipboard search effect when the active clipboard
+    /// query has at least 2 characters and at least one enrichment capability is auto-enabled.
+    pub(super) fn build_schedule_clipboard_enriched_search_effect(&self) -> Option<HostEffect> {
+        if !self.settings.clipboard_enabled || !self.is_clipboard_panel_mode() {
+            return None;
+        }
+        let tail = self.clipboard_query_tail()?;
+        let effective =
+            lumen_domain::clipboard_search::parse_clipboard_query(tail, self.clipboard_filter);
+        if effective.text.chars().count() < 2 {
+            return None;
+        }
+        let (allow_file_body, allow_text_semantic, allow_image_semantic, _) =
+            self.clipboard_capabilities();
+        if !allow_file_body && !allow_text_semantic && !allow_image_semantic {
+            return None;
+        }
+        let live_clips = self
+            .clipboard
+            .items
+            .iter()
+            .map(crate::clipboard::ClipboardHistoryItem::to_live_clip_ref)
+            .collect();
+        Some(HostEffect::ScheduleClipboardEnrichedSearch {
+            generation: self.clipboard_enriched_query_gen,
+            vectors_db: self.clipboard_vectors_db_path(),
+            request: lumen::clipboard_index::ClipboardEnrichedRequest {
+                query: tail.to_string(),
+                ui_filter: self.clipboard_filter,
+                live_clips,
+                allow_file_body,
+                allow_text_semantic,
+                allow_image_semantic,
+                limit: self.settings.clipboard_limit.clamp(1, 200),
+            },
+        })
+    }
+
+    /// Applies asynchronous enriched clipboard search hits for `generation`, dropping stale replies
+    /// while preserving the currently selected clip if still present after fusion.
+    pub fn handle_clipboard_enriched_search_completed(
+        &mut self,
+        generation: u64,
+        hits: Vec<lumen_domain::clipboard_search::ClipboardSearchHit>,
     ) -> Vec<HostEffect> {
-        let locale = self.locale();
+        if generation != self.clipboard_enriched_query_gen || !self.is_clipboard_panel_mode() {
+            return Vec::new();
+        }
+        let prev_selected_id = self.results.get(self.selected_index).map(|r| r.id.clone());
+        self.clipboard_enriched_hits = hits;
+        self.refresh_results_with_options(true, true);
+        if self.selected_index > 0
+            && let Some(prev_id) = prev_selected_id
+            && let Some(relocated) = self.results.iter().position(|r| r.id == prev_id)
+        {
+            self.selected_index = relocated;
+        }
+        vec![self.results_update_effect(), HostEffect::ResizePanel]
+    }
+
+    /// Resolves `HostEffect`s when an offline clipboard OCR task finishes (either user-initiated
+    /// manual OCR with `silent == false`, or auto-background OCR with `silent == true`).
+    pub fn handle_clipboard_ocr_completed(
+        &mut self,
+        clip_id: &str,
+        result: Result<String, String>,
+        silent: bool,
+    ) -> Vec<HostEffect> {
+        let locale = self.locale().to_string();
         match result {
             Ok(raw_text) => {
                 let trimmed = raw_text.trim();
                 if trimmed.is_empty() {
-                    vec![toast_info(
-                        crate::i18n::t(locale, "clipboard.ocr.empty").to_string(),
-                    )]
-                } else {
-                    vec![HostEffect::CopyText {
+                    if silent {
+                        return Vec::new();
+                    }
+                    return vec![toast_info(
+                        crate::i18n::t(&locale, "clipboard.ocr.empty").to_string(),
+                    )];
+                }
+                let persisted = self
+                    .clipboard
+                    .set_ocr_text_in_memory(clip_id, Some(trimmed.to_string()));
+                if persisted {
+                    let _ = self.save_clipboard_and_flush();
+                }
+
+                let mut effects = Vec::new();
+                if !silent {
+                    effects.push(HostEffect::CopyText {
                         text: trimmed.to_string(),
                         toast_message: Some(
-                            crate::i18n::t(locale, "clipboard.ocr.success").to_string(),
+                            crate::i18n::t(&locale, "clipboard.ocr.success").to_string(),
                         ),
-                    }]
+                    });
+                }
+
+                if self.is_clipboard_panel_mode() {
+                    self.refresh_results_with_options(true, true);
+                    effects.push(self.results_update_effect());
+                    effects.push(HostEffect::ResizePanel);
+                }
+
+                // Enqueue background text vectorization for OCR text, strictly skipping secrets/OTPs.
+                if !lumen_domain::clipboard_policy::is_sensitive_expiring_text(trimmed) {
+                    let (_, allow_text_semantic, _, _) = self.clipboard_capabilities();
+                    if allow_text_semantic
+                        && let Some(item) = self.clipboard.get_item(clip_id)
+                        && !item.is_sensitive_for_indexing()
+                    {
+                        effects.push(HostEffect::IndexClipboardTexts {
+                            vectors_db: self.clipboard_vectors_db_path(),
+                            items: vec![lumen::clipboard_index::ClipboardTextInput {
+                                id: item.id.clone(),
+                                digest: item.vector_digest(),
+                                text: trimmed.to_string(),
+                                sensitive: false,
+                            }],
+                        });
+                    }
+                }
+                effects
+            }
+            Err(_) => {
+                if silent {
+                    Vec::new()
+                } else {
+                    vec![toast_error(
+                        crate::i18n::t(&locale, "clipboard.ocr.failed").to_string(),
+                    )]
                 }
             }
-            Err(_) => vec![toast_error(
-                crate::i18n::t(locale, "clipboard.ocr.failed").to_string(),
-            )],
         }
     }
 }

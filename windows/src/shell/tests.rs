@@ -7774,7 +7774,8 @@ fn rc2_host_core_tiling_hotkeys_browser_tabs_clipboard_ocr_ttl_and_quick_tour() 
             if clip_id == &clip_img.id && image_path.exists()
     )));
 
-    let ok_ocr = core.handle_clipboard_ocr_completed(Ok("Invoice #4096".to_string()));
+    let ok_ocr =
+        core.handle_clipboard_ocr_completed(&clip_img.id, Ok("Invoice #4096".to_string()), false);
     assert!(ok_ocr.iter().any(|e| matches!(
         e,
         HostEffect::CopyText {
@@ -7782,8 +7783,15 @@ fn rc2_host_core_tiling_hotkeys_browser_tabs_clipboard_ocr_ttl_and_quick_tour() 
             toast_message: Some(_)
         } if text == "Invoice #4096"
     )));
+    assert_eq!(
+        core.clipboard
+            .get_item(&clip_img.id)
+            .and_then(|item| item.ocr_text.as_deref()),
+        Some("Invoice #4096")
+    );
 
-    let empty_ocr = core.handle_clipboard_ocr_completed(Ok("   \n ".to_string()));
+    let empty_ocr =
+        core.handle_clipboard_ocr_completed(&clip_img.id, Ok("   \n ".to_string()), false);
     assert!(
         !empty_ocr
             .iter()
@@ -7797,7 +7805,11 @@ fn rc2_host_core_tiling_hotkeys_browser_tabs_clipboard_ocr_ttl_and_quick_tour() 
         })
     )));
 
-    let failed_ocr = core.handle_clipboard_ocr_completed(Err("ocr engine unavailable".to_string()));
+    let failed_ocr = core.handle_clipboard_ocr_completed(
+        &clip_img.id,
+        Err("ocr engine unavailable".to_string()),
+        false,
+    );
     assert!(failed_ocr.iter().any(|e| matches!(
         e,
         HostEffect::SendToUi(HostToUi::Toast { is_error: true, .. })
@@ -8058,4 +8070,751 @@ fn start_file_drag_supports_multi_file_ai_images_and_clipboard_files_and_pngs() 
         dragged_multi_clips,
         vec![expected_clip_img, expected_file_a, expected_file_b]
     );
+}
+
+#[test]
+fn v17_clipboard_source_app_icon_uses_virtual_url_without_base64_bloat() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let dir = &temp.0;
+    let engine = EngineHandle::open(&dir.join("index.db")).unwrap();
+    let settings_path = dir.join("settings.json");
+
+    // 1x1 transparent PNG data URI registered on an AppEntry in AppCatalog.
+    let tiny_png_uri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=".to_string();
+    let apps = AppCatalog::new(vec![crate::apps::AppEntry {
+        id: "app:code".to_string(),
+        name: "Code".to_string(),
+        launch_path: PathBuf::from(
+            r"C:\Users\alice\AppData\Local\Programs\Microsoft VS Code\Code.exe",
+        ),
+        subtitle: "Visual Studio Code".to_string(),
+        keywords: vec!["vscode".to_string()],
+        icon_data_uri: Some(tiny_png_uri),
+        is_uwp: false,
+    }]);
+
+    let mut core = HostCore::new(
+        engine,
+        apps,
+        WinSettings {
+            onboarding_completed: true,
+            clipboard_enabled: true,
+            ..WinSettings::default()
+        },
+        settings_path,
+        Box::new(SmokeMockDialog::default()),
+        false,
+        "zh-CN".to_string(),
+    );
+
+    let outcome = core.record_system_clipboard_change_with_source_path(
+        777,
+        false,
+        Some("copied snippet from VS Code".to_string()),
+        Some("Code".to_string()),
+        Some(r"C:\Users\alice\AppData\Local\Programs\Microsoft VS Code\Code.exe".to_string()),
+    );
+    assert!(outcome.did_mutate());
+
+    let _ = core.open_clipboard_history();
+    let HostToUi::StateUpdate {
+        panel_mode,
+        clipboard_items,
+        ..
+    } = core.state_update_message()
+    else {
+        panic!("expected StateUpdate");
+    };
+    assert_eq!(panel_mode, "clipboard");
+    assert_eq!(clipboard_items.len(), 1);
+    let icon_url = clipboard_items[0]
+        .source_app_icon
+        .as_deref()
+        .expect("clipboard item must resolve source_app_icon");
+    assert!(
+        icon_url.starts_with("https://lumen-local.invalid/icon/"),
+        "source_app_icon must use virtual URL (zero base64 IPC bloat), got {icon_url}"
+    );
+}
+
+#[test]
+fn v17_compact_panel_layout_and_hidpi_clamping_shrink_footprint_without_clipping() {
+    use lumen_domain::panel_layout::PanelDensity;
+
+    let temp = create_smoke_temp_dir().unwrap();
+    let dir = &temp.0;
+    let engine = EngineHandle::open(&dir.join("index.db")).unwrap();
+    let settings_path = dir.join("settings.json");
+    let mut core = HostCore::new(
+        engine,
+        AppCatalog::default(),
+        WinSettings {
+            onboarding_completed: true,
+            ..WinSettings::default()
+        },
+        settings_path.clone(),
+        Box::new(SmokeMockDialog::default()),
+        false,
+        "en-US".to_string(),
+    );
+
+    let std_empty = core.current_logical_size();
+    assert_eq!(std_empty, (680, 84));
+
+    let effects = core.handle_ui_message(UiToHost::SetPanelLayout {
+        density: PanelDensity::Compact,
+        custom_width: Some(600),
+    });
+    assert!(effects.iter().any(|e| matches!(e, HostEffect::ResizePanel)));
+    let cmp_empty = core.current_logical_size();
+    assert_eq!(cmp_empty, (600, 70)); // 46 header + 24 footer
+
+    let reloaded = WinSettings::load(&settings_path).unwrap();
+    assert_eq!(reloaded.panel_density, PanelDensity::Compact);
+    assert_eq!(reloaded.panel_custom_width, Some(600));
+
+    // HiDPI 1920x1080 @ 200% (192 DPI -> 960x540 DIP): clamp to <=92% width & <=85% height.
+    let (_, _, phys_w, phys_h) = compute_panel_window_rect((0, 0, 1920, 1080), (960, 504), 192);
+    assert!(phys_w <= (1920 * 92) / 100 + 2);
+    assert!(phys_h <= (1080 * 85) / 100 + 2);
+}
+
+#[test]
+fn v17_explorer_fayt_unindexed_walk_virtual_fallback_locate_menu_and_unified_hook() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let dir = &temp.0;
+    let unindexed_folder = dir.join("ScratchDownloads");
+    fs::create_dir_all(&unindexed_folder).unwrap();
+    let target_file = unindexed_folder.join("财务报表2026.xlsx");
+    fs::write(&target_file, b"demo").unwrap();
+
+    let engine = EngineHandle::open(&dir.join("index.db")).unwrap();
+    let settings_path = dir.join("settings.json");
+    let mut core = HostCore::new(
+        engine,
+        AppCatalog::default(),
+        WinSettings {
+            onboarding_completed: true,
+            explorer_quicklook_enabled: false,
+            explorer_fayt_enabled: false,
+            ..WinSettings::default()
+        },
+        settings_path,
+        Box::new(SmokeMockDialog::default()),
+        false,
+        "zh-CN".to_string(),
+    );
+
+    // Enabling FAYT while QuickLook is OFF installs the unified hook (`SyncQuickLookHook(true)`).
+    let enable_effects = core.handle_ui_message(UiToHost::SetExplorerFaytEnabled { enabled: true });
+    assert!(
+        enable_effects
+            .iter()
+            .any(|e| matches!(e, HostEffect::SyncQuickLookHook(true)))
+    );
+
+    // Activating FAYT on an unindexed local folder schedules a bounded walk and sets unindexed banner.
+    let effects =
+        core.activate_explorer_fayt(101, 202, Some(unindexed_folder.clone()), "cwbb".to_string());
+    let walk_gen = effects
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::WalkFaytFolder {
+                generation, folder, ..
+            } => {
+                assert_eq!(folder, &unindexed_folder);
+                Some(*generation)
+            }
+            _ => None,
+        })
+        .expect("unindexed FAYT folder must emit WalkFaytFolder");
+
+    let walk_res = crate::explorer_fayt::walk_unindexed_folder(
+        &unindexed_folder,
+        &AtomicBool::new(false),
+        crate::explorer_fayt::FAYT_WALK_MAX_DEPTH,
+        crate::explorer_fayt::FAYT_WALK_MAX_ENTRIES,
+        Duration::from_secs(2),
+    );
+    let _ = core.handle_fayt_walk_completed(walk_gen, walk_res);
+    assert_eq!(core.results.len(), 1);
+    assert_eq!(core.results[0].title, "财务报表2026.xlsx");
+
+    // Context menu promotes `locate_in_explorer` to #1 with `Enter` shortcut.
+    let menu_effects = core.handle_ui_message(UiToHost::ToggleContextMenu);
+    let items = menu_effects
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::SendToUi(HostToUi::ContextMenuUpdate { open: true, items }) => {
+                Some(items.clone())
+            }
+            _ => None,
+        })
+        .expect("context menu must open");
+    assert_eq!(items[0].id, "locate_in_explorer");
+    assert_eq!(items[0].shortcut.as_deref(), Some("Enter"));
+
+    // Running `locate_in_explorer` emits HostEffect::LocateInExplorer + HidePanel.
+    let run_effects = core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: "locate_in_explorer".to_string(),
+        path: target_file.to_string_lossy().into_owned(),
+    });
+    assert!(run_effects.iter().any(|e| matches!(
+        e,
+        HostEffect::LocateInExplorer { origin, .. }
+            if origin.hwnd == 101 && origin.tab_hwnd == 202
+    )));
+    assert!(
+        run_effects
+            .iter()
+            .any(|e| matches!(e, HostEffect::HidePanel))
+    );
+
+    // Virtual folder (None) falls back cleanly to unscoped search seeded with typed text.
+    let _ = core.activate_explorer_fayt(101, 202, None, "calc".to_string());
+    assert!(core.scope_stack.is_empty());
+    assert_eq!(core.query, "calc");
+    assert!(core.fayt_unindexed_folder.is_none());
+
+    // Disabling FAYT when QuickLook is also OFF uninstalls the unified hook (`SyncQuickLookHook(false)`).
+    let disable_effects =
+        core.handle_ui_message(UiToHost::SetExplorerFaytEnabled { enabled: false });
+    assert!(
+        disable_effects
+            .iter()
+            .any(|e| matches!(e, HostEffect::SyncQuickLookHook(false)))
+    );
+}
+
+#[test]
+fn v17_clipboard_source_app_icons_resolve_past_index_11_and_add_folder_preserves_cache() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let dir = &temp.0;
+    let settings_path = dir.join("settings.json");
+    let unindexed_folder = dir.join("project_alpha");
+    fs::create_dir_all(&unindexed_folder).unwrap();
+    fs::write(unindexed_folder.join("readme.md"), b"hello").unwrap();
+
+    let engine = EngineHandle::open(&dir.join("index.db")).unwrap();
+    let tiny_png_uri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=".to_string();
+    let apps = AppCatalog::new(vec![crate::apps::AppEntry {
+        id: "app:code".to_string(),
+        name: "Code".to_string(),
+        launch_path: PathBuf::from(r"C:\Apps\Code.exe"),
+        subtitle: "Visual Studio Code".to_string(),
+        keywords: vec!["vscode".to_string()],
+        icon_data_uri: Some(tiny_png_uri),
+        is_uwp: false,
+    }]);
+    let mut core = HostCore::new(
+        engine,
+        apps,
+        WinSettings {
+            clipboard_enabled: true,
+            onboarding_completed: true,
+            ..WinSettings::default()
+        },
+        settings_path,
+        Box::new(SmokeMockDialog::default()),
+        false,
+        "zh-CN".to_string(),
+    );
+
+    // Record 18 text clips so indices >= 12 exist.
+    for i in 0..18 {
+        let _ = core.record_system_clipboard_change_with_source_path(
+            900 + i as u32,
+            false,
+            Some(format!("clip-entry-{i}")),
+            Some("Code".to_string()),
+            Some(r"C:\Apps\Code.exe".to_string()),
+        );
+    }
+    let _ = core.open_clipboard_history();
+    let HostToUi::StateUpdate {
+        clipboard_items, ..
+    } = core.state_update_message()
+    else {
+        panic!("expected StateUpdate");
+    };
+    assert_eq!(clipboard_items.len(), 18);
+    assert!(
+        clipboard_items[15]
+            .source_app_icon
+            .as_deref()
+            .is_some_and(|u| u.starts_with("https://lumen-local.invalid/icon/")),
+        "clipboard items past index 11 must resolve virtual source_app_icon URLs"
+    );
+
+    // Activate FAYT on an unindexed folder, seed cache, and run AddFolderToIndex:
+    // verify `show_generation` bumped, `context_stripped_in_show` set, and cache preserved during async reindex.
+    let before_gen = core.show_generation;
+    let effects =
+        core.activate_explorer_fayt(77, 88, Some(unindexed_folder.clone()), "read".to_string());
+    assert!(core.show_generation > before_gen);
+    assert!(core.context_stripped_in_show);
+    let walk_gen = effects
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::WalkFaytFolder { generation, .. } => Some(*generation),
+            _ => None,
+        })
+        .unwrap();
+    let walk_res = crate::explorer_fayt::walk_unindexed_folder(
+        &unindexed_folder,
+        &AtomicBool::new(false),
+        crate::explorer_fayt::FAYT_WALK_MAX_DEPTH,
+        crate::explorer_fayt::FAYT_WALK_MAX_ENTRIES,
+        Duration::from_secs(2),
+    );
+    let _ = core.handle_fayt_walk_completed(walk_gen, walk_res);
+    assert!(core.fayt_unindexed_cache.is_some());
+
+    let add_effects = core.handle_ui_message(UiToHost::AddFolderToIndex {
+        path: unindexed_folder.to_string_lossy().into_owned(),
+    });
+    assert!(
+        add_effects
+            .iter()
+            .any(|e| matches!(e, HostEffect::ApplyIndexScope(_))),
+        "valid local directory must emit ApplyIndexScope"
+    );
+    assert!(
+        core.fayt_unindexed_folder.is_none(),
+        "unindexed banner should dismiss once accepted"
+    );
+    assert!(
+        core.fayt_unindexed_cache.is_some(),
+        "fayt_unindexed_cache must stay alive until background reindex completes"
+    );
+}
+
+#[test]
+fn v0170_clipboard_filter_ocr_vector_cleanup_and_zero_hydration_file_body_search() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let dir = &temp.0;
+    let index_db = dir.join("index.sqlite");
+    let engine = EngineHandle::open(&index_db).unwrap();
+    let settings = WinSettings {
+        clipboard_enabled: true,
+        file_indexing_enabled: true,
+        gemma_semantic_enabled: true,
+        embedding_backend: "local_openai".to_string(),
+        local_openai_url: "http://127.0.0.1:11434".to_string(),
+        local_openai_model: "nomic-embed-text".to_string(),
+        ..WinSettings::default()
+    };
+    let settings_path = dir.join("settings.json");
+
+    let mut core = HostCore::new(
+        engine.clone(),
+        AppCatalog::default(),
+        settings,
+        settings_path,
+        Box::new(SmokeMockDialog::default()),
+        false,
+        "zh-CN".to_string(),
+    );
+
+    // 1. Seed text, image, file, and pinned clips + real indexed local vs cloud placeholder docs.
+    let docs_dir = dir.join("docs");
+    fs::create_dir_all(&docs_dir).unwrap();
+    let local_indexed_path = docs_dir.join("local-contract.txt");
+    let cloud_placeholder_path = docs_dir.join("cloud-contract.txt");
+    fs::write(
+        &local_indexed_path,
+        "Confidential settlement clause aurora-9917 approved",
+    )
+    .unwrap();
+    fs::write(
+        &cloud_placeholder_path,
+        "Cloud placeholder aurora-9917 must never match",
+    )
+    .unwrap();
+    lumen::scan(
+        &index_db,
+        &lumen::Scope {
+            roots: vec![docs_dir.clone()],
+            documents: true,
+            content_roots: Some(vec![docs_dir.clone()]),
+            ..lumen::Scope::default()
+        },
+    )
+    .unwrap();
+    lumen::index_content(&index_db, 50).unwrap();
+    let local_indexed_abs = fs::canonicalize(&local_indexed_path)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let cloud_placeholder_abs = fs::canonicalize(&cloud_placeholder_path)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    {
+        let conn = rusqlite::Connection::open(&index_db).unwrap();
+        conn.execute(
+            "UPDATE item SET availability = 'placeholder' WHERE path = ?1",
+            rusqlite::params![&cloud_placeholder_abs],
+        )
+        .unwrap();
+    }
+    // Remove both files from disk BEFORE searching to prove ZERO disk reads / ZERO cloud hydration!
+    fs::remove_file(&local_indexed_path).unwrap();
+    fs::remove_file(&cloud_placeholder_path).unwrap();
+
+    let text_item = core
+        .clipboard
+        .record_text_with_source("Hello roadmap summary", 10_000, Some("Code".into()))
+        .unwrap();
+    let png = crate::clipboard::encode_png_rgba(2, 2, &[88; 16]).unwrap();
+    let img_item = core
+        .clipboard
+        .record_image(&png, None, Some("SnippingTool".into()), 20_000)
+        .unwrap();
+    let local_file_clip = core
+        .clipboard
+        .record_files(vec![local_indexed_abs], Some("explorer".into()), 30_000)
+        .unwrap();
+    let cloud_file_clip = core
+        .clipboard
+        .record_files(vec![cloud_placeholder_abs], Some("explorer".into()), 31_000)
+        .unwrap();
+    core.clipboard.toggle_pin(&text_item.id);
+
+    // 2. Open clipboard mode and test SetClipboardFilter + reset on hide/exit.
+    let _ = core.open_clipboard_history();
+    let filter_effects = core.handle_ui_message(UiToHost::SetClipboardFilter {
+        filter: "image".to_string(),
+    });
+    let img_update = filter_effects.iter().find_map(|e| match e {
+        HostEffect::SendToUi(HostToUi::ResultsUpdate {
+            clipboard_items,
+            clipboard_filter,
+            clipboard_explicit_filter,
+            ..
+        }) => Some((clipboard_items, clipboard_filter, clipboard_explicit_filter)),
+        _ => None,
+    });
+    let (items, eff_filter, explicit_filter) = img_update.expect("ResultsUpdate after filter");
+    assert_eq!(eff_filter.as_deref(), Some("image"));
+    assert_eq!(explicit_filter.as_deref(), None);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].id, img_item.id);
+
+    // Switching to Pinned shows only pinned entry.
+    let pin_effects = core.handle_ui_message(UiToHost::SetClipboardFilter {
+        filter: "pinned".to_string(),
+    });
+    let pin_items = pin_effects
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::SendToUi(HostToUi::ResultsUpdate {
+                clipboard_items, ..
+            }) => Some(clipboard_items),
+            _ => None,
+        })
+        .expect("ResultsUpdate for pinned");
+    assert_eq!(pin_items.len(), 1);
+    assert_eq!(pin_items[0].id, text_item.id);
+
+    // Closing panel resets clipboard_filter back to All.
+    let _ = core.handle_ui_message(UiToHost::ClosePanel);
+    assert_eq!(
+        core.clipboard_filter,
+        lumen_domain::clipboard_search::ClipboardKindFilter::All
+    );
+
+    // Leaving clipboard mode via QueryChanged also resets clipboard_filter back to All.
+    let _ = core.open_clipboard_history();
+    let _ = core.handle_ui_message(UiToHost::SetClipboardFilter {
+        filter: "file".to_string(),
+    });
+    assert_eq!(
+        core.clipboard_filter,
+        lumen_domain::clipboard_search::ClipboardKindFilter::File
+    );
+    let _ = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "normal query".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+        query_gen: 2,
+    });
+    assert_eq!(
+        core.clipboard_filter,
+        lumen_domain::clipboard_search::ClipboardKindFilter::All
+    );
+
+    // 3. Auto-background OCR planned on non-sensitive image capture; sensitive text skipped from vectorization.
+    let bg_img_effects = core.plan_clipboard_capture_effects(
+        &crate::clipboard::ClipboardRecordOutcome::Recorded(img_item.clone()),
+        false,
+    );
+    assert!(bg_img_effects.iter().any(|e| matches!(
+        e,
+        HostEffect::RunBackgroundClipboardOcr { clip_id, .. } if clip_id == &img_item.id
+    )));
+
+    let secret_outcome = core.record_system_clipboard_change_with_outcome(
+        91,
+        false,
+        Some("OPENAI_API_KEY=sk-1234567890abcdefghijklmnop".to_string()),
+        Some("Terminal".into()),
+    );
+    let secret_effects = core.plan_clipboard_capture_effects(&secret_outcome, false);
+    assert!(
+        !secret_effects
+            .iter()
+            .any(|e| matches!(e, HostEffect::IndexClipboardTexts { .. })),
+        "sensitive secret clips must NEVER enqueue vector indexing"
+    );
+
+    // 4. Silent background OCR stores ocr_text without CopyText/Toast, refreshes clipboard mode,
+    //    and skips sensitive OCR text from vector indexing while indexing safe OCR text.
+    let _ = core.open_clipboard_history();
+    let silent_secret_ocr = core.handle_clipboard_ocr_completed(
+        &img_item.id,
+        Ok("您的验证码 654321，请勿泄露".to_string()),
+        true,
+    );
+    assert!(!silent_secret_ocr.iter().any(|e| matches!(
+        e,
+        HostEffect::CopyText { .. }
+            | HostEffect::IndexClipboardTexts { .. }
+            | HostEffect::SendToUi(HostToUi::Toast { .. })
+    )));
+
+    let silent_safe_ocr = core.handle_clipboard_ocr_completed(
+        &img_item.id,
+        Ok("Invoice 2026 Q4 Architecture Diagram".to_string()),
+        true,
+    );
+    assert!(!silent_safe_ocr.iter().any(|e| matches!(
+        e,
+        HostEffect::CopyText { .. } | HostEffect::SendToUi(HostToUi::Toast { .. })
+    )));
+    assert!(silent_safe_ocr.iter().any(|e| matches!(
+        e,
+        HostEffect::IndexClipboardTexts { items, .. }
+            if items.len() == 1 && items[0].id == img_item.id && items[0].text.contains("Invoice 2026")
+    )));
+    assert_eq!(
+        core.clipboard
+            .get_item(&img_item.id)
+            .and_then(|it| it.ocr_text.as_deref()),
+        Some("Invoice 2026 Q4 Architecture Diagram")
+    );
+
+    // 5. Enriched file-body search hits local indexed doc in SQLite and NEVER hydrates cloud placeholder.
+    let query_effects = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "aurora-9917".to_string(),
+        scope_stack: Vec::new(),
+        mode: Some("clipboard".to_string()),
+        query_gen: 3,
+    });
+    let (enr_gen, enr_vdb, mut enr_req) = query_effects
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::ScheduleClipboardEnrichedSearch {
+                generation,
+                vectors_db,
+                request,
+            } => Some((*generation, vectors_db.clone(), request.clone())),
+            _ => None,
+        })
+        .expect("clipboard query >= 2 chars must emit ScheduleClipboardEnrichedSearch");
+
+    // Disable semantic flags so we strictly verify file-body path spawns ZERO model sessions.
+    enr_req.allow_text_semantic = false;
+    enr_req.allow_image_semantic = false;
+    let hits = engine
+        .search_clipboard_enriched(&enr_vdb, &enr_req)
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, local_file_clip.id);
+    assert_eq!(
+        hits[0].match_kind,
+        lumen_domain::clipboard_search::ClipboardMatchKind::FileBody
+    );
+    assert!(
+        hits[0]
+            .excerpt
+            .as_deref()
+            .is_some_and(|e| e.contains("aurora-9917"))
+    );
+    assert!(!hits.iter().any(|h| h.id == cloud_file_clip.id));
+    assert!(!local_indexed_path.exists());
+    assert!(!cloud_placeholder_path.exists());
+
+    // Stale generation is ignored; active generation fuses into ResultsUpdate with match_kind & excerpt!
+    assert!(
+        core.handle_clipboard_enriched_search_completed(enr_gen.saturating_sub(1), hits.clone())
+            .is_empty()
+    );
+    let fused_effects = core.handle_clipboard_enriched_search_completed(enr_gen, hits);
+    let fused_items = fused_effects
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::SendToUi(HostToUi::ResultsUpdate {
+                clipboard_items, ..
+            }) => Some(clipboard_items),
+            _ => None,
+        })
+        .expect("fused ResultsUpdate");
+    assert_eq!(fused_items.len(), 1);
+    assert_eq!(fused_items[0].id, local_file_clip.id);
+    assert_eq!(fused_items[0].match_kind.as_deref(), Some("file_body"));
+    assert!(
+        fused_items[0]
+            .match_excerpt
+            .as_deref()
+            .is_some_and(|e| e.contains("aurora-9917"))
+    );
+
+    // 6. Atomic vector cleanup on delete, batch delete, expiry sweep, and clear_all.
+    let vdb = core.clipboard_vectors_db_path();
+    let expiring_clip = match core.clipboard.record_text_with_ttl(
+        "Your OTP is 492817",
+        50_000,
+        Some("Edge".into()),
+        60,
+    ) {
+        crate::clipboard::ClipboardRecordOutcome::Recorded(it) => it,
+        other => panic!("expected Recorded expiring clip, got {other:?}"),
+    };
+    {
+        crate::security::write_private_atomic(&vdb, &[]).unwrap();
+        let conn = rusqlite::Connection::open(&vdb).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS clip_vector (
+                clip_id TEXT NOT NULL,
+                digest TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                modality TEXT NOT NULL,
+                dims INTEGER NOT NULL,
+                vector BLOB NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (clip_id, model_id, modality)
+            );",
+        )
+        .unwrap();
+        for id in [
+            text_item.id.as_str(),
+            img_item.id.as_str(),
+            local_file_clip.id.as_str(),
+            expiring_clip.id.as_str(),
+        ] {
+            conn.execute(
+                "INSERT INTO clip_vector(clip_id, digest, model_id, modality, dims, vector, updated_at)
+                 VALUES (?1, 'd', 'gemma', 'text', 2, X'00000000', 1)",
+                rusqlite::params![id],
+            )
+            .unwrap();
+        }
+    }
+    let count_vec_id = |target_id: &str| -> i64 {
+        let conn = rusqlite::Connection::open(&vdb).unwrap();
+        conn.query_row(
+            "SELECT COUNT(*) FROM clip_vector WHERE clip_id = ?1",
+            rusqlite::params![target_id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+
+    // Expiry sweep prunes expiring_clip's vector.
+    assert_eq!(core.sweep_expired_clipboard_items(110_001), 1);
+    assert_eq!(count_vec_id(&expiring_clip.id), 0);
+    assert_eq!(count_vec_id(&img_item.id), 1);
+
+    // Single delete prunes img_item's vector.
+    let _ = core.handle_ui_message(UiToHost::ClipboardAction {
+        action: "delete".to_string(),
+        id: Some(img_item.id.clone()),
+    });
+    assert_eq!(count_vec_id(&img_item.id), 0);
+    assert_eq!(count_vec_id(&local_file_clip.id), 1);
+
+    // Batch delete prunes local_file_clip's vector.
+    let _ = core.handle_ui_message(UiToHost::ClipboardDeleteMany {
+        ids: vec![local_file_clip.id.clone()],
+    });
+    assert_eq!(count_vec_id(&local_file_clip.id), 0);
+    assert_eq!(count_vec_id(&text_item.id), 1);
+
+    // clear_all wipes all remaining vectors (including pinned).
+    let _ = core.handle_ui_message(UiToHost::ClipboardAction {
+        action: "clear_all".to_string(),
+        id: None,
+    });
+    assert_eq!(count_vec_id(&text_item.id), 0);
+
+    // 7. Regression: edit deduplication & merge capacity eviction prune orphaned vectors cleanly.
+    let edit_a = core
+        .clipboard
+        .record_text_with_source("unique target text", 200_000, Some("Notepad".into()))
+        .unwrap();
+    let edit_b = core
+        .clipboard
+        .record_text_with_source("draft before dedup", 200_001, Some("Notepad".into()))
+        .unwrap();
+    {
+        let conn = rusqlite::Connection::open(&vdb).unwrap();
+        for id in [edit_a.id.as_str(), edit_b.id.as_str()] {
+            conn.execute(
+                "INSERT INTO clip_vector(clip_id, digest, model_id, modality, dims, vector, updated_at)
+                 VALUES (?1, 'd', 'gemma', 'text', 2, X'00000000', 1)",
+                rusqlite::params![id],
+            )
+            .unwrap();
+        }
+    }
+    // Editing edit_b to match edit_a removes duplicate edit_a and must prune edit_a's vector.
+    let _ = core.handle_ui_message(UiToHost::ClipboardEditText {
+        id: edit_b.id.clone(),
+        text: "unique target text".to_string(),
+    });
+    assert_eq!(count_vec_id(&edit_a.id), 0);
+    assert_eq!(count_vec_id(&edit_b.id), 1);
+
+    // Fill store to max_items (20) so merging two texts evicts the oldest unpinned clip and prunes its vector.
+    core.clipboard.clear_all();
+    core.clipboard.set_limit(20);
+    let mut seeded_ids = Vec::new();
+    for i in 0..20 {
+        let item = core
+            .clipboard
+            .record_text_with_source(
+                &format!("capacity-item-{i}"),
+                300_000 + i as u64,
+                Some("Code".into()),
+            )
+            .unwrap();
+        seeded_ids.push(item.id);
+    }
+    let oldest_id = seeded_ids[0].clone();
+    let newest_a = seeded_ids[19].clone();
+    let newest_b = seeded_ids[18].clone();
+    {
+        let conn = rusqlite::Connection::open(&vdb).unwrap();
+        for id in [oldest_id.as_str(), newest_a.as_str()] {
+            conn.execute(
+                "INSERT INTO clip_vector(clip_id, digest, model_id, modality, dims, vector, updated_at)
+                 VALUES (?1, 'd', 'gemma', 'text', 2, X'00000000', 1)",
+                rusqlite::params![id],
+            )
+            .unwrap();
+        }
+    }
+    let _ = core.handle_ui_message(UiToHost::ClipboardMerge {
+        ids: vec![newest_a.clone(), newest_b],
+        separator: "\n".to_string(),
+        copy_after: false,
+    });
+    assert!(core.clipboard.get_item(&oldest_id).is_none());
+    assert_eq!(
+        count_vec_id(&oldest_id),
+        0,
+        "merge capacity eviction must prune the evicted clip's vector"
+    );
+    assert_eq!(count_vec_id(&newest_a), 1);
 }

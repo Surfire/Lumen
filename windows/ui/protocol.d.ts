@@ -390,6 +390,10 @@ export type UiToHost =
   | { type: "ask_agent_with_files"; paths: string[]; prompt?: string | null }
   | { type: "complete_onboarding"; content_folders?: string[]; ai_preset?: string | null }
   | { type: "open_quick_tour" }
+  | { type: "set_explorer_fayt_enabled"; enabled: boolean }
+  | { type: "set_panel_layout"; density: "standard" | "compact"; custom_width?: number | null }
+  | { type: "set_translation_prompt_config"; style: "standard" | "technical" | "polished"; custom_prompt?: string }
+  | { type: "add_folder_to_index"; path: string }
   | { type: "load_more_images"; query?: string | null };
 
 /** Messages pushed from Native Rust host -> WebView2 UI (`HostToUi`). */
@@ -423,6 +427,8 @@ export type HostToUi =
       wake_id?: number | null;
       has_more_images?: boolean;
       preserve_scroll?: boolean;
+      panel_layout?: PanelLayoutMetrics;
+      fayt_unindexed_folder?: string | null;
     }
   | {
       type: "results_update";
@@ -438,6 +444,7 @@ export type HostToUi =
       force_query_sync?: boolean;
       has_more_images?: boolean;
       preserve_scroll?: boolean;
+      fayt_unindexed_folder?: string | null;
     }
   | { type: "clip_count"; request_id: number; count: number }
   | { type: "inline_preview_update"; state: PreviewUiState }

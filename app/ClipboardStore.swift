@@ -84,6 +84,73 @@ enum ClipboardTemplateExpander: Sendable {
     }
 }
 
+enum ClipboardFilterKind: String, CaseIterable, Equatable, Hashable, Sendable, Codable {
+    case all
+    case text
+    case image
+    case file
+    case pinned
+
+    func stepped(_ delta: Int) -> ClipboardFilterKind {
+        let cases = Self.allCases
+        guard !cases.isEmpty, let index = cases.firstIndex(of: self) else { return .all }
+        let count = cases.count
+        return cases[((index + delta) % count + count) % count]
+    }
+}
+
+enum ClipboardMatchKind: String, Equatable, Hashable, Sendable, Codable {
+    case exact
+    case body
+    case ocr
+    case fileBody = "file_body"
+    case semanticText = "semantic_text"
+    case semanticImage = "semantic_image"
+    case fuzzy
+
+    var showsBadge: Bool {
+        switch self {
+        case .body, .ocr, .fileBody, .semanticText, .semanticImage:
+            return true
+        case .exact, .fuzzy:
+            return false
+        }
+    }
+}
+
+struct ClipboardSearchMatch: Equatable, Hashable, Sendable {
+    let matchKind: ClipboardMatchKind
+    let score: Double
+    let excerpt: String?
+
+    init(matchKind: ClipboardMatchKind, score: Double = 1.0, excerpt: String? = nil) {
+        self.matchKind = matchKind
+        self.score = score
+        self.excerpt = excerpt
+    }
+}
+
+struct EffectiveClipboardQuery: Equatable, Decodable, Sendable {
+    let filter: ClipboardFilterKind
+    let explicit_filter: ClipboardFilterKind?
+    let text: String
+    let terms: [String]
+}
+
+struct ClipboardSearchHitDTO: Equatable, Codable, Sendable {
+    let id: String
+    let match_kind: ClipboardMatchKind
+    let score: Double
+    let excerpt: String?
+}
+
+struct ClipboardLexicalSearchOutcome: Equatable, Sendable {
+    let effectiveQuery: EffectiveClipboardQuery
+    let items: [ClipboardItem]
+    let hits: [ClipboardSearchHitDTO]
+    let matchesByID: [Int64: ClipboardSearchMatch]
+}
+
 struct ClipboardItem: Identifiable, Equatable, Sendable {
     let id: Int64
     let text: String?    // nil for images; image bytes are read only when needed
@@ -96,11 +163,63 @@ struct ClipboardItem: Identifiable, Equatable, Sendable {
     let alias: String?
     /// Optional auto-expiry timestamp for unpinned sensitive clips (`#168`).
     let expiresAt: Date?
+    /// Persisted offline Vision OCR text for image clips (`v0.17.0`).
+    let ocrText: String?
+    /// Lowercase hex-encoded SHA-256 content digest persisted in `clips.digest`.
+    let contentDigest: String
 
     var isFile: Bool { filePath != nil }
     var isImage: Bool { text == nil && filePath == nil }
     var hasAlias: Bool { alias?.isEmpty == false }
     var isExpiringSensitive: Bool { !pinned && expiresAt != nil }
+    var kindRawValue: String { isFile ? "file" : (isImage ? "image" : "text") }
+
+    /// Stable non-empty lowercase hex digest for `LiveClipRef.digest` across restarts.
+    var contentDigestHex: String {
+        if !contentDigest.isEmpty { return contentDigest }
+        let domainByte: UInt8 = isFile ? 2 : (isImage ? 1 : 0)
+        let rawPayload: String = filePath ?? text ?? ocrText ?? "clip:\(id)"
+        var data = Data([domainByte])
+        data.append(contentsOf: SHA256.hash(data: Data(rawPayload.utf8)))
+        return ClipboardStore.hexString(data)
+    }
+
+    private struct PreparedTerm {
+        let bytes: [UInt8]
+        let lowMask: UInt64
+        let highMask: UInt64
+        let nonAsciiMask: UInt64
+        let scalarRanges: [Range<Int>]
+        let allIdenticalBytes: Bool
+        let kmpLPS: [Int]
+
+        init(_ folded: String) {
+            let b = Array(folded.utf8)
+            bytes = b
+            (lowMask, highMask, nonAsciiMask) = SearchField.presenceMask(b)
+            var ranges: [Range<Int>] = []
+            ranges.reserveCapacity(folded.unicodeScalars.count)
+            var offset = 0
+            for scalar in folded.unicodeScalars {
+                let end = offset + scalar.utf8.count
+                ranges.append(offset..<end)
+                offset = end
+            }
+            scalarRanges = ranges
+            let first = b.first ?? 0
+            allIdenticalBytes = !b.isEmpty && b.allSatisfy { $0 == first }
+            var lps = [Int](repeating: 0, count: b.count)
+            var prefix = 0
+            if b.count > 1 {
+                for index in 1..<b.count {
+                    while prefix > 0 && b[index] != b[prefix] { prefix = lps[prefix - 1] }
+                    if b[index] == b[prefix] { prefix += 1 }
+                    lps[index] = prefix
+                }
+            }
+            kmpLPS = lps
+        }
+    }
 
     private struct SearchField: Equatable, Sendable {
         let bytes: [UInt8]
@@ -160,7 +279,7 @@ struct ClipboardItem: Identifiable, Equatable, Sendable {
             let n = haystack.count
             let m = needle.count
             let lastStart = n - m
-            guard startOffset <= lastStart, let hBase = haystack.baseAddress, let nBase = needle.baseAddress else { return false }
+            guard m > 0, startOffset <= lastStart, let hBase = haystack.baseAddress, let nBase = needle.baseAddress else { return false }
             if m == 1 { return memchr(hBase + startOffset, Int32(nBase[0]), n - startOffset) != nil }
 
             if allIdenticalBytes {
@@ -178,7 +297,6 @@ struct ClipboardItem: Identifiable, Equatable, Sendable {
                     var next = end + 1
                     while next - runStart < m && next < n && hBase[next] == byte { next += 1 }
                     if next - runStart == m { return true }
-                    // No start through the mismatch at `next` can work. Never revisit these bytes.
                     pos = next + 1
                 }
                 return false
@@ -193,7 +311,6 @@ struct ClipboardItem: Identifiable, Equatable, Sendable {
             let v3 = SIMD16<UInt8>(repeating: nBase[off3])
             var pos = startOffset
             var verifications = 0
-            // Every lane is a valid start, so even the last-byte load stays in bounds.
             while pos <= lastStart - 15 {
                 var mask = (load16(hBase + pos) .== v0) .& (load16(hBase + pos + off3) .== v3)
                 if any(mask) {
@@ -204,7 +321,6 @@ struct ClipboardItem: Identifiable, Equatable, Sendable {
                             if m <= 4 || memcmp(hBase + candidate, nBase, m) == 0 { return true }
                             verifications &+= 1
                             if verifications >= 32 {
-                                // Earlier starts have already been ruled out, including this candidate.
                                 return kmpPure(hBase, n, nBase, m, lps, start: candidate + 1)
                             }
                         }
@@ -224,44 +340,94 @@ struct ClipboardItem: Identifiable, Equatable, Sendable {
             return false
         }
 
-        func match(needle: UnsafeBufferPointer<UInt8>, scalarRanges: [Range<Int>],
-                   allIdenticalBytes: Bool, lps: [Int], checkFuzzy: Bool) -> SearchMatch? {
-            bytes.withUnsafeBufferPointer { field in
-                guard field.count >= needle.count, let base = field.baseAddress, let query = needle.baseAddress else { return nil }
-                var firstMatchOffset = 0
-                if checkFuzzy {
+        @inline(__always)
+        func contains(_ term: PreparedTerm) -> Bool {
+            if (lowMask & term.lowMask) != term.lowMask ||
+                (highMask & term.highMask) != term.highMask ||
+                (nonAsciiMask & term.nonAsciiMask) != term.nonAsciiMask {
+                return false
+            }
+            return term.bytes.withUnsafeBufferPointer { needle in
+                bytes.withUnsafeBufferPointer { field in
+                    guard field.count >= needle.count else { return false }
+                    return Self.containsSubstring(
+                        haystack: field,
+                        needle: needle,
+                        allIdenticalBytes: term.allIdenticalBytes,
+                        lps: term.kmpLPS,
+                        startOffset: 0
+                    )
+                }
+            }
+        }
+
+        @inline(__always)
+        func matchesFuzzy(_ term: PreparedTerm) -> Bool {
+            if (lowMask & term.lowMask) != term.lowMask ||
+                (highMask & term.highMask) != term.highMask ||
+                (nonAsciiMask & term.nonAsciiMask) != term.nonAsciiMask {
+                return false
+            }
+            return term.bytes.withUnsafeBufferPointer { needle in
+                bytes.withUnsafeBufferPointer { field in
+                    guard field.count >= needle.count,
+                          let base = field.baseAddress,
+                          let query = needle.baseAddress else { return false }
                     var offset = 0
-                    for scalar in scalarRanges {
+                    for scalar in term.scalarRanges {
                         let scalarStart = query + scalar.lowerBound
                         let lastStart = field.count - scalar.count
-                        // A valid UTF-8 scalar's first byte cannot be a continuation byte.
                         while true {
                             guard offset <= lastStart,
-                                  let found = memchr(base + offset, Int32(scalarStart.pointee), lastStart - offset + 1) else { return nil }
+                                  let found = memchr(base + offset, Int32(scalarStart.pointee), lastStart - offset + 1) else {
+                                return false
+                            }
                             offset = UnsafeRawPointer(base).distance(to: UnsafeRawPointer(found))
                             if scalar.count == 1 || memcmp(found, scalarStart, scalar.count) == 0 { break }
                             offset += 1
                         }
-                        if scalar.lowerBound == 0 { firstMatchOffset = offset }
                         offset += scalar.count
                     }
-                    if offset - firstMatchOffset == needle.count { return .substring }
+                    return true
                 }
-
-                if Self.containsSubstring(haystack: field, needle: needle, allIdenticalBytes: allIdenticalBytes,
-                                          lps: lps, startOffset: firstMatchOffset) {
-                    return .substring
-                }
-                return checkFuzzy ? .fuzzy : nil
             }
         }
     }
 
-    private enum SearchMatch { case substring, fuzzy }
-    private let searchableFields: [SearchField]
+    private struct SearchIndex: Equatable, Sendable {
+        let aliasField: SearchField?
+        let fileNameField: SearchField?
+        let filePathField: SearchField?
+        let textField: SearchField?
+        let textScalarCount: Int
+        let sourceFields: [SearchField]
+        let ocrField: SearchField?
+
+        init(text: String?, ocrText: String?, alias: String?,
+             sourceAppName: String?, sourceBundleID: String?, filePath: String?) {
+            self.aliasField = alias.map(SearchField.init)
+            if let filePath {
+                self.fileNameField = SearchField((filePath as NSString).lastPathComponent)
+                self.filePathField = SearchField(filePath)
+            } else {
+                self.fileNameField = nil
+                self.filePathField = nil
+            }
+            self.textField = text.map(SearchField.init)
+            self.textScalarCount = text?.unicodeScalars.count ?? 0
+            self.sourceFields = [sourceAppName, sourceBundleID].compactMap {
+                guard let value = $0, !value.isEmpty else { return nil }
+                return SearchField(value)
+            }
+            self.ocrField = ocrText.map(SearchField.init)
+        }
+    }
+
+    private let searchIndex: SearchIndex
 
     init(id: Int64, text: String?, capturedAt: Date, sourceBundleID: String?, sourceAppName: String?, pinned: Bool,
-         filePath: String? = nil, alias: String? = nil, expiresAt: Date? = nil) {
+         filePath: String? = nil, alias: String? = nil, expiresAt: Date? = nil,
+         ocrText: String? = nil, contentDigest: String = "") {
         self.id = id
         self.text = text
         self.capturedAt = capturedAt
@@ -272,12 +438,22 @@ struct ClipboardItem: Identifiable, Equatable, Sendable {
         let nonEmptyAlias = alias.flatMap { $0.isEmpty ? nil : $0 }
         self.alias = nonEmptyAlias
         self.expiresAt = pinned ? nil : expiresAt
-        let fileFields = filePath.map { [($0 as NSString).lastPathComponent, $0] } ?? []
-        searchableFields = ([text, nonEmptyAlias, sourceAppName, sourceBundleID] + fileFields).compactMap { $0.map(SearchField.init) }
+        let normalizedOCR = ocrText.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+        self.ocrText = normalizedOCR
+        self.contentDigest = contentDigest
+        self.searchIndex = SearchIndex(
+            text: text,
+            ocrText: normalizedOCR,
+            alias: nonEmptyAlias,
+            sourceAppName: sourceAppName,
+            sourceBundleID: sourceBundleID,
+            filePath: filePath
+        )
     }
 
     private init(id: Int64, text: String?, capturedAt: Date, sourceBundleID: String?, sourceAppName: String?,
-                 pinned: Bool, filePath: String?, alias: String?, expiresAt: Date?, searchableFields: [SearchField]) {
+                 pinned: Bool, filePath: String?, alias: String?, expiresAt: Date?,
+                 ocrText: String?, contentDigest: String, searchIndex: SearchIndex) {
         self.id = id
         self.text = text
         self.capturedAt = capturedAt
@@ -287,79 +463,373 @@ struct ClipboardItem: Identifiable, Equatable, Sendable {
         self.filePath = filePath
         self.alias = alias
         self.expiresAt = pinned ? nil : expiresAt
-        self.searchableFields = searchableFields
+        self.ocrText = ocrText
+        self.contentDigest = contentDigest
+        self.searchIndex = searchIndex
     }
 
     func withPinned(_ pinned: Bool) -> ClipboardItem {
         ClipboardItem(id: id, text: text, capturedAt: capturedAt, sourceBundleID: sourceBundleID,
                       sourceAppName: sourceAppName, pinned: pinned, filePath: filePath, alias: alias,
-                      expiresAt: pinned ? nil : expiresAt,
-                      searchableFields: searchableFields)
+                      expiresAt: pinned ? nil : expiresAt, ocrText: ocrText, contentDigest: contentDigest,
+                      searchIndex: searchIndex)
     }
 
     func withMetadata(pinned: Bool, alias: String?) -> ClipboardItem {
         ClipboardItem(id: id, text: text, capturedAt: capturedAt, sourceBundleID: sourceBundleID,
                       sourceAppName: sourceAppName, pinned: pinned, filePath: filePath, alias: alias,
-                      expiresAt: pinned ? nil : expiresAt)
+                      expiresAt: pinned ? nil : expiresAt, ocrText: ocrText, contentDigest: contentDigest)
+    }
+
+    func withOCRText(_ text: String?) -> ClipboardItem {
+        ClipboardItem(id: id, text: self.text, capturedAt: capturedAt, sourceBundleID: sourceBundleID,
+                      sourceAppName: sourceAppName, pinned: pinned, filePath: filePath, alias: alias,
+                      expiresAt: expiresAt, ocrText: text, contentDigest: contentDigest)
+    }
+
+    func matchesFilter(_ filter: ClipboardFilterKind) -> Bool {
+        switch filter {
+        case .all: return true
+        case .text: return !isFile && !isImage
+        case .image: return isImage
+        case .file: return isFile
+        case .pinned: return pinned
+        }
     }
 
     private static func fold(_ value: String) -> String {
-        value.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
-            .precomposedStringWithCanonicalMapping
+        if value.utf8.allSatisfy({ $0 < 128 }) {
+            return value.lowercased()
+        }
+        return value.precomposedStringWithCompatibilityMapping
+            .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+            .precomposedStringWithCompatibilityMapping
     }
 
-    // Visit each item once, keeping recency order within each matching tier.
-    static func filtered(_ items: [ClipboardItem], for query: String) -> [ClipboardItem] {
-        guard !query.isEmpty else { return items }
-        let folded = fold(query)
-        if ["图片", "image"].contains(folded.trimmingCharacters(in: .whitespacesAndNewlines)) {
-            return items.filter(\.isImage)
-        }
-        guard !folded.isEmpty else { return [] }
-        let needleBytes = Array(folded.utf8)
-        let (needLow, needHigh, needNonAscii) = SearchField.presenceMask(needleBytes)
-        var scalarRanges: [Range<Int>] = []
-        var offset = 0
-        for scalar in folded.unicodeScalars {
-            let end = offset + scalar.utf8.count
-            scalarRanges.append(offset..<end)
-            offset = end
-        }
+    private static let longTextExcerptThreshold = 100
+    private static let defaultExcerptMaxChars = 120
 
-        let firstByte = needleBytes[0]
-        let allIdenticalBytes = needleBytes.allSatisfy { $0 == firstByte }
-
-        var kmpLPS = [Int](repeating: 0, count: needleBytes.count)
-        var prefix = 0
-        for index in 1..<needleBytes.count {
-            while prefix > 0 && needleBytes[index] != needleBytes[prefix] { prefix = kmpLPS[prefix - 1] }
-            if needleBytes[index] == needleBytes[prefix] { prefix += 1 }
-            kmpLPS[index] = prefix
-        }
-
-        return needleBytes.withUnsafeBufferPointer { needle in
-            var substrings: [ClipboardItem] = []
-            var fuzzy: [ClipboardItem] = []
-            for item in items {
-                var bestMatch: SearchMatch?
-                for field in item.searchableFields {
-                    if (field.lowMask & needLow) != needLow || (field.highMask & needHigh) != needHigh ||
-                        (field.nonAsciiMask & needNonAscii) != needNonAscii { continue }
-                    // After a fuzzy hit, later fields can still promote the item to a substring hit.
-                    if let match = field.match(needle: needle, scalarRanges: scalarRanges, allIdenticalBytes: allIdenticalBytes,
-                                               lps: kmpLPS, checkFuzzy: bestMatch == nil) {
-                        bestMatch = match
-                        if match == .substring { break }
-                    }
+    private static func buildMatchExcerpt(_ raw: String, terms: [String], maxChars: Int = defaultExcerptMaxChars) -> String? {
+        guard maxChars > 0 else { return nil }
+        var compact = ""
+        compact.reserveCapacity(min(raw.count, 4096))
+        var prevWS = true
+        for ch in raw {
+            if ch.isWhitespace {
+                if !prevWS {
+                    compact.append(" ")
+                    prevWS = true
                 }
-                switch bestMatch {
-                case .substring: substrings.append(item)
-                case .fuzzy: fuzzy.append(item)
-                case nil: break
-                }
+            } else {
+                compact.append(ch)
+                prevWS = false
             }
-            return substrings + fuzzy
         }
+        if compact.last == " " { compact.removeLast() }
+        guard !compact.isEmpty else { return nil }
+        let chars = Array(compact)
+        if chars.count <= maxChars { return compact }
+
+        let phrase = terms.joined(separator: " ")
+        let matchCharStart: Int
+        let matchCharEnd: Int
+        if compact.utf8.allSatisfy({ $0 < 128 }) {
+            let folded = compact.lowercased()
+            func findAsciiRange(of needle: String) -> (Int, Int)? {
+                guard !needle.isEmpty, let range = folded.range(of: needle) else { return nil }
+                let start = folded.utf8.distance(from: folded.startIndex, to: range.lowerBound)
+                let end = folded.utf8.distance(from: folded.startIndex, to: range.upperBound)
+                return (start, end)
+            }
+            if let span = findAsciiRange(of: phrase) ?? terms.compactMap(findAsciiRange(of:)).min(by: { $0.0 < $1.0 }) {
+                matchCharStart = min(span.0, chars.count)
+                matchCharEnd = min(span.1, chars.count)
+            } else {
+                matchCharStart = 0
+                matchCharEnd = 0
+            }
+        } else {
+            var folded = ""
+            folded.reserveCapacity(compact.count)
+            var offsetToChar: [Int] = []
+            offsetToChar.reserveCapacity(compact.count)
+            for (ci, ch) in chars.enumerated() {
+                let piece = fold(String(ch))
+                folded.append(piece)
+                for _ in piece.utf8 { offsetToChar.append(ci) }
+            }
+            func findByteRange(of needle: String) -> (Int, Int)? {
+                guard !needle.isEmpty, let range = folded.range(of: needle) else { return nil }
+                let start = folded.utf8.distance(from: folded.startIndex, to: range.lowerBound)
+                let end = folded.utf8.distance(from: folded.startIndex, to: range.upperBound)
+                return (start, end)
+            }
+            if let span = findByteRange(of: phrase) ?? terms.compactMap(findByteRange(of:)).min(by: { $0.0 < $1.0 }),
+               span.0 < offsetToChar.count {
+                matchCharStart = offsetToChar[span.0]
+                let endByte = min(max(span.1 - 1, span.0), offsetToChar.count - 1)
+                matchCharEnd = offsetToChar[endByte] + 1
+            } else {
+                matchCharStart = 0
+                matchCharEnd = 0
+            }
+        }
+
+        let matchLen = max(0, matchCharEnd - matchCharStart)
+        var winStart = matchLen >= maxChars ? matchCharStart : max(0, matchCharStart - (maxChars - matchLen) / 3)
+        var winEnd = min(chars.count, winStart + maxChars)
+        if winEnd == chars.count {
+            winStart = max(0, chars.count - maxChars)
+        }
+        if winStart > 0 {
+            let probeEnd = min(winEnd, winStart + 12)
+            if let rel = chars[winStart..<probeEnd].firstIndex(where: \.isWhitespace), rel < matchCharStart {
+                winStart = rel + 1
+                winEnd = min(chars.count, winStart + maxChars)
+            }
+        }
+        var out = ""
+        out.reserveCapacity(maxChars + 4)
+        if winStart > 0 { out.append("…") }
+        out.append(String(chars[winStart..<winEnd]).trimmingCharacters(in: .whitespaces))
+        if winEnd < chars.count { out.append("…") }
+        return out
+    }
+
+    private struct ParseRequestDTO: Encodable {
+        let op = "parse"
+        let query: String
+        let ui_filter: ClipboardFilterKind
+    }
+
+    private struct ParseReplyDTO: Decodable {
+        let result: EffectiveClipboardQuery?
+    }
+
+    private struct FuseRequestDTO: Encodable {
+        let op = "fuse"
+        let lexical: [ClipboardSearchHitDTO]
+        let enriched: [ClipboardSearchHitDTO]
+        let limit: Int
+    }
+
+    private struct FuseResultDTO: Decodable {
+        let hits: [ClipboardSearchHitDTO]
+    }
+
+    private struct FuseReplyDTO: Decodable {
+        let result: FuseResultDTO?
+    }
+
+    private static func callDomainSearch<Request: Encodable, Reply: Decodable>(_ request: Request) -> Reply? {
+        guard var bytes = try? JSONEncoder().encode(request) else { return nil }
+        bytes.append(0)
+        let output: UnsafeMutablePointer<CChar>? = bytes.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: CChar.self).baseAddress else { return nil }
+            return lumen_domain_clipboard_search_json(base)
+        }
+        guard let output else { return nil }
+        defer { lumen_string_free(output) }
+        let data = Data(bytesNoCopy: output, count: strlen(output), deallocator: .none)
+        return try? JSONDecoder().decode(Reply.self, from: data)
+    }
+
+    /// Parses clipboard query & inline/bare type filters via shared Rust `lumen_domain_clipboard_search_json`.
+    static func parseQuery(_ query: String, uiFilter: ClipboardFilterKind = .all) -> EffectiveClipboardQuery {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return EffectiveClipboardQuery(filter: uiFilter, explicit_filter: nil, text: "", terms: [])
+        }
+        if let reply: ParseReplyDTO = callDomainSearch(ParseRequestDTO(query: query, ui_filter: uiFilter)),
+           let parsed = reply.result {
+            return parsed
+        }
+        return EffectiveClipboardQuery(filter: uiFilter, explicit_filter: nil, text: trimmed, terms: [fold(trimmed)])
+    }
+
+    private func scoreLexical(
+        phraseTerm: PreparedTerm,
+        preparedTerms: [PreparedTerm],
+        rawTerms: [String]
+    ) -> ClipboardSearchHitDTO? {
+        let idx = searchIndex
+
+        // Tier 1: Exact contiguous phrase hit (1:1 with lumen_domain::clipboard_search::score_lexical_item).
+        if idx.aliasField?.contains(phraseTerm) == true || idx.fileNameField?.contains(phraseTerm) == true {
+            return ClipboardSearchHitDTO(id: String(id), match_kind: .exact, score: 1.0, excerpt: nil)
+        }
+        if let rawText = text, idx.textField?.contains(phraseTerm) == true {
+            let isLong = idx.textScalarCount > Self.longTextExcerptThreshold
+            return ClipboardSearchHitDTO(
+                id: String(id),
+                match_kind: isLong ? .body : .exact,
+                score: isLong ? 0.90 : 0.95,
+                excerpt: isLong ? Self.buildMatchExcerpt(rawText, terms: rawTerms) : nil
+            )
+        }
+        if idx.sourceFields.contains(where: { $0.contains(phraseTerm) }) || idx.filePathField?.contains(phraseTerm) == true {
+            return ClipboardSearchHitDTO(id: String(id), match_kind: .exact, score: 0.88, excerpt: nil)
+        }
+        if let rawOCR = ocrText, idx.ocrField?.contains(phraseTerm) == true {
+            return ClipboardSearchHitDTO(
+                id: String(id),
+                match_kind: .ocr,
+                score: 0.85,
+                excerpt: Self.buildMatchExcerpt(rawOCR, terms: rawTerms)
+            )
+        }
+
+        // Tier 2: Multi-token AND match across the union of searchable fields.
+        if preparedTerms.count > 1 {
+            var allMatched = true
+            var neededOCR = false
+            var matchedText = false
+            for term in preparedTerms {
+                if idx.textField?.contains(term) == true {
+                    matchedText = true
+                    continue
+                }
+                if idx.aliasField?.contains(term) == true
+                    || idx.fileNameField?.contains(term) == true
+                    || idx.filePathField?.contains(term) == true
+                    || idx.sourceFields.contains(where: { $0.contains(term) })
+                {
+                    continue
+                }
+                if idx.ocrField?.contains(term) == true {
+                    neededOCR = true
+                    continue
+                }
+                allMatched = false
+                break
+            }
+            if allMatched {
+                if neededOCR {
+                    return ClipboardSearchHitDTO(
+                        id: String(id),
+                        match_kind: .ocr,
+                        score: 0.72,
+                        excerpt: ocrText.flatMap { Self.buildMatchExcerpt($0, terms: rawTerms) }
+                    )
+                }
+                if matchedText, let rawText = text, idx.textScalarCount > Self.longTextExcerptThreshold {
+                    return ClipboardSearchHitDTO(
+                        id: String(id),
+                        match_kind: .body,
+                        score: 0.75,
+                        excerpt: Self.buildMatchExcerpt(rawText, terms: rawTerms)
+                    )
+                }
+                return ClipboardSearchHitDTO(id: String(id), match_kind: .exact, score: 0.78, excerpt: nil)
+            }
+        }
+
+        // Tier 3: Single-token subsequence fuzzy fallback (char len >= 2).
+        if preparedTerms.count == 1 && preparedTerms[0].scalarRanges.count >= 2 {
+            let needle = preparedTerms[0]
+            let fuzzyHit = idx.aliasField?.matchesFuzzy(needle) == true
+                || idx.fileNameField?.matchesFuzzy(needle) == true
+                || idx.sourceFields.contains(where: { $0.matchesFuzzy(needle) })
+                || idx.textField?.matchesFuzzy(needle) == true
+                || idx.ocrField?.matchesFuzzy(needle) == true
+            if fuzzyHit {
+                return ClipboardSearchHitDTO(id: String(id), match_kind: .fuzzy, score: 0.40, excerpt: nil)
+            }
+        }
+
+        return nil
+    }
+
+    static func searchLexical(
+        _ items: [ClipboardItem],
+        query: String,
+        uiFilter: ClipboardFilterKind = .all,
+        limit: Int = 500
+    ) -> ClipboardLexicalSearchOutcome {
+        let effective = parseQuery(query, uiFilter: uiFilter)
+        let effectiveLimit = max(limit, 0)
+        guard effectiveLimit > 0, !items.isEmpty else {
+            return ClipboardLexicalSearchOutcome(effectiveQuery: effective, items: [], hits: [], matchesByID: [:])
+        }
+
+        let foldedTerms = effective.text
+            .split(whereSeparator: \.isWhitespace)
+            .map { fold(String($0)) }
+            .filter { !$0.isEmpty }
+        if foldedTerms.isEmpty {
+            let matched = Array(items.filter { $0.matchesFilter(effective.filter) }.prefix(effectiveLimit))
+            let hits = matched.map {
+                ClipboardSearchHitDTO(id: String($0.id), match_kind: .exact, score: 1.0, excerpt: nil)
+            }
+            return ClipboardLexicalSearchOutcome(
+                effectiveQuery: effective,
+                items: matched,
+                hits: hits,
+                matchesByID: [:]
+            )
+        }
+
+        let phrase = foldedTerms.joined(separator: " ")
+        let phraseTerm = PreparedTerm(phrase)
+        let preparedTerms = foldedTerms.count == 1 ? [phraseTerm] : foldedTerms.map(PreparedTerm.init)
+
+        var scored: [(recencyIdx: Int, item: ClipboardItem, hit: ClipboardSearchHitDTO)] = []
+        scored.reserveCapacity(min(items.count, effectiveLimit))
+        for (idx, item) in items.enumerated() {
+            guard item.matchesFilter(effective.filter) else { continue }
+            if let hit = item.scoreLexical(phraseTerm: phraseTerm, preparedTerms: preparedTerms, rawTerms: foldedTerms) {
+                scored.append((idx, item, hit))
+            }
+        }
+
+        scored.sort { lhs, rhs in
+            if lhs.hit.score != rhs.hit.score { return lhs.hit.score > rhs.hit.score }
+            return lhs.recencyIdx < rhs.recencyIdx
+        }
+
+        let capped = scored.prefix(effectiveLimit)
+        var matchedItems: [ClipboardItem] = []
+        var hits: [ClipboardSearchHitDTO] = []
+        var matchesByID: [Int64: ClipboardSearchMatch] = [:]
+        matchedItems.reserveCapacity(capped.count)
+        hits.reserveCapacity(capped.count)
+        matchesByID.reserveCapacity(capped.count)
+
+        for entry in capped {
+            matchedItems.append(entry.item)
+            hits.append(entry.hit)
+            matchesByID[entry.item.id] = ClipboardSearchMatch(
+                matchKind: entry.hit.match_kind,
+                score: entry.hit.score,
+                excerpt: entry.hit.excerpt
+            )
+        }
+        return ClipboardLexicalSearchOutcome(
+            effectiveQuery: effective,
+            items: matchedItems,
+            hits: hits,
+            matchesByID: matchesByID
+        )
+    }
+
+    static func fuseHits(
+        lexical: [ClipboardSearchHitDTO],
+        enriched: [ClipboardSearchHitDTO],
+        limit: Int = 500
+    ) -> [ClipboardSearchHitDTO] {
+        guard limit > 0, !lexical.isEmpty || !enriched.isEmpty else { return [] }
+        if let reply: FuseReplyDTO = callDomainSearch(
+            FuseRequestDTO(lexical: lexical, enriched: enriched, limit: limit)
+        ), let result = reply.result {
+            return result.hits
+        }
+        return Array(lexical.prefix(limit))
+    }
+
+    /// Filter and rank clipboard items via `lumen_domain_clipboard_search_json` query parsing
+    /// and pre-computed SIMD/KMP lexical scoring matching `lumen_domain::clipboard_search` 1:1.
+    static func filtered(_ items: [ClipboardItem], for query: String, filter: ClipboardFilterKind = .all) -> [ClipboardItem] {
+        searchLexical(items, query: query, uiFilter: filter, limit: max(items.count, 1)).items
     }
 }
 
@@ -424,8 +894,11 @@ final class ClipboardStore: @unchecked Sendable {
         return url
     }
     private static let databaseName = ".history.sqlite"
+    static let vectorsDatabaseName = ".vectors.sqlite"
+    static let vectorsDatabaseURL = defaultDirectory.appendingPathComponent(vectorsDatabaseName)
 
     let directory: URL
+    var vectorsDatabaseURL: URL { directory.appendingPathComponent(Self.vectorsDatabaseName) }
     private let lock = NSLock()
     private var connection: OpaquePointer?
     private var limit: Int
@@ -479,10 +952,23 @@ final class ClipboardStore: @unchecked Sendable {
         return bounded.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : bounded
     }
 
+    static func hexString(_ data: Data?) -> String {
+        guard let data, !data.isEmpty else { return "" }
+        let hexChars: [UInt8] = Array("0123456789abcdef".utf8)
+        var out = [UInt8]()
+        out.reserveCapacity(data.count * 2)
+        for byte in data {
+            out.append(hexChars[Int(byte >> 4)])
+            out.append(hexChars[Int(byte & 0x0f)])
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
     private func selectItemsLocked(_ db: OpaquePointer, whereClause: String = "", orderBy: String) throws -> [ClipboardItem] {
         typealias RawRow = (id: Int64, text: String?, capturedAt: Date, bundleID: String?, appName: String?,
-                            pinned: Bool, filePath: String?, alias: String?, expiresAt: Date?)
-        let sql = "SELECT id, text, captured, bundle_id, app_name, pinned, file_path, alias, expires_at FROM clips \(whereClause) ORDER BY \(orderBy)"
+                            pinned: Bool, filePath: String?, alias: String?, expiresAt: Date?,
+                            ocrText: String?, contentDigest: String)
+        let sql = "SELECT id, text, captured, bundle_id, app_name, pinned, file_path, alias, expires_at, ocr_text, digest FROM clips \(whereClause) ORDER BY \(orderBy)"
         let rows: [RawRow] = try statement(db, sql) { row in
             var records: [RawRow] = []
             while try next(row) {
@@ -493,14 +979,16 @@ final class ClipboardStore: @unchecked Sendable {
                 records.append((sqlite3_column_int64(row, 0), text(row, 1),
                                 Date(timeIntervalSince1970: sqlite3_column_double(row, 2)),
                                 text(row, 3), text(row, 4), isPinned,
-                                text(row, 6), text(row, 7), isPinned ? nil : rawExpires))
+                                text(row, 6), text(row, 7), isPinned ? nil : rawExpires,
+                                text(row, 9), Self.hexString(data(row, 10))))
             }
             return records
         }
         return rows.map {
             ClipboardItem(id: $0.id, text: $0.text, capturedAt: $0.capturedAt,
                           sourceBundleID: $0.bundleID, sourceAppName: $0.appName, pinned: $0.pinned,
-                          filePath: $0.filePath, alias: $0.alias, expiresAt: $0.expiresAt)
+                          filePath: $0.filePath, alias: $0.alias, expiresAt: $0.expiresAt,
+                          ocrText: $0.ocrText, contentDigest: $0.contentDigest)
         }
     }
 
@@ -574,19 +1062,20 @@ final class ClipboardStore: @unchecked Sendable {
         let persistedExpiresAt = expiresAt?.timeIntervalSince1970
         let storedExpiresAt = persistedExpiresAt.map(Date.init(timeIntervalSince1970:))
         let digest = Self.contentDigest(domainByte: filePath != nil ? 2 : (image == nil ? 0 : 1), bytes: bytes)
-        let committed: (id: Int64, pinned: Bool, alias: String?, expiresAt: Date?, evicted: Set<Int64>)? = try lock.withLock {
+        let digestHex = Self.hexString(digest)
+        let committed: (id: Int64, pinned: Bool, alias: String?, expiresAt: Date?, ocrText: String?, evicted: Set<Int64>)? = try lock.withLock {
             guard let db = try databaseLocked(create: true) else { throw StoreError.unavailable }
             return try transaction(db) {
                 let expiredEvicted = try purgeExpiredLocked(db, nowTimestamp: persistedTimestamp)
                 let existing = try statement(db, """
-                    SELECT id, pinned, alias, recency = (SELECT MAX(recency) FROM clips), expires_at
+                    SELECT id, pinned, alias, recency = (SELECT MAX(recency) FROM clips), expires_at, ocr_text
                     FROM clips WHERE digest = ? ORDER BY recency DESC LIMIT 1
-                    """) { row -> (id: Int64, pinned: Bool, alias: String?, newest: Bool, expiresAt: Double?)? in
+                    """) { row -> (id: Int64, pinned: Bool, alias: String?, newest: Bool, expiresAt: Double?, ocrText: String?)? in
                     try bind(digest, to: row, at: 1)
                     guard try next(row) else { return nil }
                     let exp = sqlite3_column_type(row, 4) == SQLITE_NULL ? nil : sqlite3_column_double(row, 4)
                     return (sqlite3_column_int64(row, 0), sqlite3_column_int(row, 1) != 0,
-                            self.text(row, 2), sqlite3_column_int(row, 3) != 0, exp)
+                            self.text(row, 2), sqlite3_column_int(row, 3) != 0, exp, self.text(row, 5))
                 }
                 if let existing {
                     let effectiveExp = existing.pinned ? nil : persistedExpiresAt
@@ -611,7 +1100,7 @@ final class ClipboardStore: @unchecked Sendable {
                         _ = try next(row)
                     }
                     return (existing.id, existing.pinned, existing.alias,
-                            existing.pinned ? nil : storedExpiresAt, expiredEvicted)
+                            existing.pinned ? nil : storedExpiresAt, existing.ocrText, expiredEvicted)
                 }
                 try statement(db, """
                     INSERT INTO clips (text, image, thumbnail, captured, bundle_id, app_name, digest, file_path, expires_at, recency)
@@ -638,13 +1127,14 @@ final class ClipboardStore: @unchecked Sendable {
                 let id = sqlite3_last_insert_rowid(db)
                 var evicted = try pruneLocked(db, limit: limit)
                 evicted.formUnion(expiredEvicted)
-                return (id, false, nil, storedExpiresAt, evicted)
+                return (id, false, nil, storedExpiresAt, nil, evicted)
             }
         }
         guard let committed else { return nil }
         let item = ClipboardItem(id: committed.id, text: text, capturedAt: storedCapturedAt,
                                  sourceBundleID: bundleID, sourceAppName: appName, pinned: committed.pinned,
-                                 filePath: filePath, alias: committed.alias, expiresAt: committed.expiresAt)
+                                 filePath: filePath, alias: committed.alias, expiresAt: committed.expiresAt,
+                                 ocrText: committed.ocrText, contentDigest: digestHex)
         return UpsertResult(item: item, evictedIDs: committed.evicted)
     }
 
@@ -878,7 +1368,8 @@ final class ClipboardStore: @unchecked Sendable {
                     let evicted = try pruneLocked(db, limit: limit)
                     let item = ClipboardItem(id: existing.id, text: bounded, capturedAt: storedCapturedAt,
                                              sourceBundleID: existing.bundleID, sourceAppName: existing.appName,
-                                             pinned: pinned, filePath: nil, alias: resolvedAlias)
+                                             pinned: pinned, filePath: nil, alias: resolvedAlias,
+                                             contentDigest: Self.hexString(digest))
                     return UpsertResult(item: item, evictedIDs: evicted)
                 }
                 try statement(db, """
@@ -899,7 +1390,8 @@ final class ClipboardStore: @unchecked Sendable {
                 let evicted = try pruneLocked(db, limit: limit)
                 let item = ClipboardItem(id: id, text: bounded, capturedAt: storedCapturedAt,
                                          sourceBundleID: nil, sourceAppName: nil,
-                                         pinned: pinned, filePath: nil, alias: resolvedAlias)
+                                         pinned: pinned, filePath: nil, alias: resolvedAlias,
+                                         contentDigest: Self.hexString(digest))
                 return UpsertResult(item: item, evictedIDs: evicted)
             }
         }
@@ -960,7 +1452,8 @@ final class ClipboardStore: @unchecked Sendable {
                 if let duplicateID { evicted.insert(duplicateID) }
                 let item = ClipboardItem(id: id, text: bounded, capturedAt: existing.capturedAt,
                                          sourceBundleID: existing.bundleID, sourceAppName: existing.appName,
-                                         pinned: pinned, filePath: nil, alias: resolvedAlias)
+                                         pinned: pinned, filePath: nil, alias: resolvedAlias,
+                                         contentDigest: Self.hexString(digest))
                 return UpsertResult(item: item, evictedIDs: evicted)
             }
         }
@@ -1049,8 +1542,28 @@ final class ClipboardStore: @unchecked Sendable {
                 evicted.formUnion(removedIDs)
                 let item = ClipboardItem(id: id, text: bounded, capturedAt: existing.capturedAt,
                                          sourceBundleID: existing.bundleID, sourceAppName: existing.appName,
-                                         pinned: mergedPinned, filePath: nil, alias: mergedAlias)
+                                         pinned: mergedPinned, filePath: nil, alias: mergedAlias,
+                                         contentDigest: Self.hexString(digest))
                 return UpsertResult(item: item, evictedIDs: evicted)
+            }
+        }
+    }
+
+    /// Atomically persists or clears normalized bounded OCR text for an image clip (`v0.17.0`).
+    func updateOCRText(id: Int64, text: String?) throws -> Bool {
+        let normalized = text.flatMap { Self.boundedText($0) }
+        return try lock.withLock {
+            guard let db = try databaseLocked() else { return false }
+            return try transaction(db) {
+                try statement(db, """
+                    UPDATE clips SET ocr_text = ?1
+                    WHERE id = ?2 AND text IS NULL AND file_path IS NULL
+                    """) { row in
+                    try bind(normalized, to: row, at: 1)
+                    try requireOK(sqlite3_bind_int64(row, 2, id))
+                    _ = try next(row)
+                }
+                return sqlite3_changes(db) != 0
             }
         }
     }
@@ -1092,16 +1605,23 @@ final class ClipboardStore: @unchecked Sendable {
         return try lock.withLock {
             guard let db = try databaseLocked() else { return nil }
             let existing: ClipboardItem? = try statement(db, """
-                SELECT id, text, captured, bundle_id, app_name, pinned, file_path, alias
+                SELECT id, text, captured, bundle_id, app_name, pinned, file_path, alias, expires_at, ocr_text, digest
                 FROM clips WHERE digest = ?1 ORDER BY recency DESC LIMIT 1
                 """) { row in
                 try bind(digest, to: row, at: 1)
                 guard try next(row) else { return nil }
+                let isPinned = sqlite3_column_int(row, 5) != 0
+                let rawExpires: Date? = sqlite3_column_type(row, 8) == SQLITE_NULL
+                    ? nil
+                    : Date(timeIntervalSince1970: sqlite3_column_double(row, 8))
                 return ClipboardItem(id: sqlite3_column_int64(row, 0), text: self.text(row, 1),
                                      capturedAt: Date(timeIntervalSince1970: sqlite3_column_double(row, 2)),
                                      sourceBundleID: self.text(row, 3), sourceAppName: self.text(row, 4),
-                                     pinned: sqlite3_column_int(row, 5) != 0,
-                                     filePath: self.text(row, 6), alias: self.text(row, 7))
+                                     pinned: isPinned,
+                                     filePath: self.text(row, 6), alias: self.text(row, 7),
+                                     expiresAt: isPinned ? nil : rawExpires,
+                                     ocrText: self.text(row, 9),
+                                     contentDigest: Self.hexString(self.data(row, 10)))
             }
             return existing.map { UpsertResult(item: $0, evictedIDs: []) }
         }
@@ -1259,6 +1779,7 @@ final class ClipboardStore: @unchecked Sendable {
             try addAliasColumnIfNeeded(db)
             try addColumnIfNeeded(db, named: "last_pasted", definition: "REAL")
             try addColumnIfNeeded(db, named: "expires_at", definition: "REAL")
+            try addColumnIfNeeded(db, named: "ocr_text", definition: "TEXT")
             connection = db
             return db
         } catch {

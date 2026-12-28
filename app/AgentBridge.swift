@@ -66,6 +66,18 @@ final class LumenMiraDiscoveryFFIBridge: NSObject, LumenMiraDiscoveryFFIProvidin
     }
 }
 
+@objc(LumenTranslationPromptFFIBridge)
+final class LumenTranslationPromptFFIBridge: NSObject, LumenTranslationPromptFFIProviding {
+    @objc static func buildOrSanitizeJSON(_ requestJSON: NSString) -> NSString? {
+        let raw = requestJSON as String
+        guard let ptr = raw.withCString({ lumen_domain_translation_prompt_json($0) }) else {
+            return nil
+        }
+        defer { lumen_string_free(ptr) }
+        return String(cString: ptr) as NSString
+    }
+}
+
 struct AgentSessionSummary: Codable, Equatable, Identifiable, Sendable {
     let id: String
     let title: String
@@ -591,6 +603,7 @@ final class AgentBridge: @unchecked Sendable {
         scriptsDir: String? = nil
     ) {
         _ = LumenMiraDiscoveryFFIBridge.self
+        _ = LumenTranslationPromptFFIBridge.self
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support", isDirectory: true)
         let defaultHome = appSupport.appendingPathComponent("Lumen/agent", isDirectory: true)

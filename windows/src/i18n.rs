@@ -223,6 +223,70 @@ impl AppLocale {
     }
 }
 
+struct ExtraTranslation {
+    en: &'static str,
+    zh_hans: &'static str,
+    zh_hant: &'static str,
+    ja: &'static str,
+    ko: &'static str,
+    fr: &'static str,
+    de: &'static str,
+    es: &'static str,
+}
+
+const V17_EXTRA_TRANSLATIONS: &[ExtraTranslation] = &[
+    ExtraTranslation {
+        en: "Locate in Explorer",
+        zh_hans: "在当前资源管理器中定位",
+        zh_hant: "在目前檔案總管中定位",
+        ja: "現在のエクスプローラーで位置を表示",
+        ko: "현재 탐색기에서 위치 찾기",
+        fr: "Localiser dans l'Explorateur",
+        de: "Im aktuellen Explorer anzeigen",
+        es: "Ubicar en el Explorador",
+    },
+    ExtraTranslation {
+        en: "Enabled Explorer Find-As-You-Type",
+        zh_hans: "已启用资源管理器直接打字搜索",
+        zh_hant: "已啟用檔案總管直接打字搜尋",
+        ja: "エクスプローラー直接入力検索を有効にしました",
+        ko: "탐색기 입력 즉시 검색을 활성화했습니다",
+        fr: "Recherche directe dans l'Explorateur activée",
+        de: "Explorer-Direktsuche aktiviert",
+        es: "Búsqueda al escribir en el Explorador activada",
+    },
+    ExtraTranslation {
+        en: "Disabled Explorer Find-As-You-Type",
+        zh_hans: "已禁用资源管理器直接打字搜索",
+        zh_hant: "已停用檔案總管直接打字搜尋",
+        ja: "エクスプローラー直接入力検索を無効にしました",
+        ko: "탐색기 입력 즉시 검색을 비활성화했습니다",
+        fr: "Recherche directe dans l'Explorateur désactivée",
+        de: "Explorer-Direktsuche deaktiviert",
+        es: "Búsqueda al escribir en el Explorador desactivada",
+    },
+    ExtraTranslation {
+        en: "Updated translation style and prompt",
+        zh_hans: "已更新翻译风格与提示词",
+        zh_hant: "已更新翻譯風格與提示詞",
+        ja: "翻訳スタイルとプロンプトを更新しました",
+        ko: "번역 스타일과 프롬프트를 업데이트했습니다",
+        fr: "Style et prompt de traduction mis à jour",
+        de: "Übersetzungsstil und Prompt aktualisiert",
+        es: "Estilo y prompt de traducción actualizados",
+    },
+    ExtraTranslation {
+        en: "Added folder to index scope",
+        zh_hans: "已将该目录加入索引范围",
+        zh_hant: "已將此資料夾加入索引範圍",
+        ja: "フォルダをインデックス対象に追加しました",
+        ko: "폴더를 인덱스 범위에 추가했습니다",
+        fr: "Dossier ajouté à la portée d'indexation",
+        de: "Ordner zum Indexbereich hinzugefügt",
+        es: "Carpeta añadida al alcance del índice",
+    },
+];
+
 struct LocaleCatalog {
     by_key: HashMap<String, String>,
     by_en: HashMap<String, String>,
@@ -247,12 +311,27 @@ fn store() -> &'static CatalogStore {
             };
             let mut by_en = HashMap::new();
             if locale != AppLocale::En {
-                by_en.reserve(en_map.len());
+                by_en.reserve(en_map.len() + V17_EXTRA_TRANSLATIONS.len());
                 for (key, en_val) in &en_map {
                     if let Some(localized) = by_key.get(key)
                         && !localized.is_empty()
                     {
                         by_en.insert(en_val.clone(), localized.clone());
+                    }
+                }
+                for entry in V17_EXTRA_TRANSLATIONS {
+                    let localized = match locale {
+                        AppLocale::ZhHans => entry.zh_hans,
+                        AppLocale::ZhHant => entry.zh_hant,
+                        AppLocale::Ja => entry.ja,
+                        AppLocale::Ko => entry.ko,
+                        AppLocale::Fr => entry.fr,
+                        AppLocale::De => entry.de,
+                        AppLocale::Es => entry.es,
+                        AppLocale::En => entry.en,
+                    };
+                    if !localized.is_empty() {
+                        by_en.insert(entry.en.to_string(), localized.to_string());
                     }
                 }
             }

@@ -1346,5 +1346,19 @@
   "onboarding.tour_reopen_btn": "Open 30s Quick Tour",
   "onboarding.tour_card1_title": "Find & Preview Anything in Milliseconds",
   "onboarding.tour_card2_title": "Split Windows, Switch Tabs & Paste Smartly",
-  "onboarding.tour_card3_title": "Offline AI Search, Q&A & Command Palette"
+  "onboarding.tour_card3_title": "Offline AI Search, Q&A & Command Palette",
+  "clipboard.filter.aria": "Clipboard type filter",
+  "clipboard.filter.all": "All",
+  "clipboard.filter.text": "Text",
+  "clipboard.filter.image": "Image",
+  "clipboard.filter.file": "File",
+  "clipboard.filter.pinned": "Pinned",
+  "clipboard.filter.tab_hint": "Switch Type",
+  "clipboard.match.body": "Body",
+  "clipboard.match.ocr": "OCR",
+  "clipboard.match.file_body": "File",
+  "clipboard.match.semantic_text": "Semantic",
+  "clipboard.match.semantic_image": "Visual",
+  "clipboard.ocr.recognized_title": "Recognized Text (OCR)",
+  "clipboard.ocr.copy_text": "Copy Text"
 }

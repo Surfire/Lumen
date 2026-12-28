@@ -10,8 +10,10 @@ struct ClipboardHistoryView: View {
     @ObservedObject var commands: LauncherCommands
     @ObservedObject var clipboard: ClipboardManager
     let chinese: Bool
+    var density: PanelDensity = .standard
     let select: (Int64) -> Void
     var onRowClick: ((Int64, Int, NSEvent.ModifierFlags) -> Void)? = nil
+    var onSelectFilter: ((ClipboardFilterKind) -> Void)? = nil
     let copy: () -> Void
     let openSettings: () -> Void
     /// Optional hook for opening a full-size preview of an image or file clip.
@@ -22,6 +24,10 @@ struct ClipboardHistoryView: View {
     var onExtractImageOCR: ((ClipboardItem) async -> ClipboardImageOCR.Outcome)? = nil
     var onDragDropSucceeded: () -> Void = {}
     @State private var mergeTask: Task<Void, Never>?
+
+    private var layoutMetrics: PanelLayoutMetrics {
+        PanelGeometry.metrics(density: density)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -49,7 +55,8 @@ struct ClipboardHistoryView: View {
                     .buttonStyle(.borderless)
                 }
             }
-            .padding(.horizontal, 16).padding(.vertical, 9)
+            .padding(.horizontal, 16).padding(.top, 7).padding(.bottom, 5)
+            filterBar
             if clipboard.failed {
                 Text(t("无法访问剪贴板历史。", "Could not access clipboard history."))
                     .font(.callout).foregroundStyle(.secondary).padding(.horizontal, 16)
@@ -101,7 +108,7 @@ struct ClipboardHistoryView: View {
                             }
                         }
                         .padding(12)
-                        .frame(width: 330)
+                        .frame(width: layoutMetrics.clipboardPreviewPaneWidth)
                     } else if let item = selection.first ?? commands.selectedClipboardItem {
                         ClipboardItemPreview(item: item, commands: commands, clipboard: clipboard, chinese: chinese,
                                              select: select, copy: copy,
@@ -110,7 +117,7 @@ struct ClipboardHistoryView: View {
                                              onExtractImageOCR: onExtractImageOCR,
                                              onDragDropSucceeded: onDragDropSucceeded)
                             .id(item.id)
-                            .frame(width: 330)
+                            .frame(width: layoutMetrics.clipboardPreviewPaneWidth)
                     }
                 }
                 if commands.clipboardMultiSelect || commands.selectedClips.count > 1 {
@@ -123,6 +130,61 @@ struct ClipboardHistoryView: View {
             mergeTask?.cancel()
             mergeTask = nil
             commands.setMergingClipboard(false)
+        }
+    }
+
+    private var filterBar: some View {
+        let activeFilter = commands.clipboardEffectiveFilter
+        return HStack(spacing: density == .compact ? 5 : 6) {
+            ForEach(ClipboardFilterKind.allCases, id: \.self) { kind in
+                let active = activeFilter == kind
+                Button {
+                    if let onSelectFilter {
+                        onSelectFilter(kind)
+                    } else {
+                        commands.setClipboardFilterKind(kind, items: clipboard.items)
+                    }
+                } label: {
+                    Text(filterLabel(for: kind))
+                        .font(.system(size: density == .compact ? 11 : 11.5, weight: active ? .semibold : .medium))
+                        .foregroundStyle(active ? LumenTheme.amber : LumenTheme.textSecondary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, density == .compact ? 7 : 9)
+                        .padding(.vertical, 3)
+                        .background(
+                            active ? LumenTheme.amber.opacity(0.16) : Color.primary.opacity(0.05),
+                            in: Capsule()
+                        )
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(active ? LumenTheme.amber.opacity(0.45) : Color.clear, lineWidth: 0.75)
+                        )
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(active ? .isSelected : [])
+                .accessibilityIdentifier("clipboard-filter-\(kind.rawValue)")
+            }
+            Spacer(minLength: 4)
+            Text(t("Tab 切换", "Tab"))
+                .font(.system(size: 10, weight: .regular, design: .monospaced))
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .accessibilityHidden(true)
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 26)
+        .padding(.bottom, 4)
+    }
+
+    private func filterLabel(for kind: ClipboardFilterKind) -> String {
+        switch kind {
+        case .all: return t("全部", "All")
+        case .text: return t("文本", "Text")
+        case .image: return t("图片", "Image")
+        case .file: return t("文件", "File")
+        case .pinned: return t("置顶", "Pinned")
         }
     }
 
@@ -141,7 +203,14 @@ struct ClipboardHistoryView: View {
                         let selected = commands.effectiveSelectedClipIDs.contains(item.id)
                         let focused = commands.clipboardSelection == item.id
                         let order = commands.clipboardMultiSelect ? commands.selectionOrder(for: item.id) : nil
-                        HStack(spacing: 9) {
+                        let sourceIcon = clipboard.sourceAppIcon(forBundleID: item.sourceBundleID)
+                        let sourceTooltip = item.sourceAppName ?? item.sourceBundleID ?? t("未知来源", "Unknown source")
+                        let match = commands.clipboardMatches[item.id]
+                        let matchExcerpt = match?.excerpt?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let hasExcerpt = matchExcerpt?.isEmpty == false
+                        let baseRowHeight = item.isImage ? layoutMetrics.clipboardImageRowHeight : layoutMetrics.clipboardRowHeight
+                        let rowHeight = hasExcerpt ? max(baseRowHeight, density == .compact ? 42 : 46) : baseRowHeight
+                        HStack(spacing: density == .compact ? 7 : 9) {
                             if commands.clipboardMultiSelect {
                                 if let order {
                                     Text("\(order)")
@@ -159,19 +228,90 @@ struct ClipboardHistoryView: View {
                                 }
                             }
                             if let path = item.filePath {
-                                Image(nsImage: Self.typeIcon(path))
-                                    .resizable().frame(width: 20, height: 20).accessibilityHidden(true)
+                                if let sourceIcon {
+                                    Image(nsImage: sourceIcon)
+                                        .resizable()
+                                        .interpolation(.high)
+                                        .frame(width: 20, height: 20)
+                                        .help(sourceTooltip)
+                                        .accessibilityHidden(true)
+                                } else {
+                                    Image(nsImage: Self.typeIcon(path))
+                                        .resizable()
+                                        .frame(width: 20, height: 20)
+                                        .help(sourceTooltip)
+                                        .accessibilityHidden(true)
+                                }
                                 VStack(alignment: .leading, spacing: 0) {
                                     Text(verbatim: (path as NSString).lastPathComponent).lineLimit(1)
-                                    Text(t("文件", "File")).font(.caption2).foregroundStyle(.secondary)
+                                    if let matchExcerpt, !matchExcerpt.isEmpty {
+                                        Text(verbatim: matchExcerpt).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                                    } else {
+                                        Text(t("文件", "File")).font(.caption2).foregroundStyle(.secondary)
+                                    }
+                                }
+                            } else if item.isImage {
+                                if let sourceIcon {
+                                    Image(nsImage: sourceIcon)
+                                        .resizable()
+                                        .interpolation(.high)
+                                        .frame(width: 20, height: 20)
+                                        .help(sourceTooltip)
+                                        .accessibilityHidden(true)
+                                } else {
+                                    Image(systemName: "photo")
+                                        .frame(width: 20)
+                                        .foregroundStyle(.secondary)
+                                        .help(sourceTooltip)
+                                        .accessibilityHidden(true)
+                                }
+                                ClipboardRowThumbnail(
+                                    clipboard: clipboard,
+                                    id: item.id,
+                                    width: density == .compact ? 28 : 32,
+                                    height: density == .compact ? 20 : 22
+                                )
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(verbatim: imageRowLabel(for: item))
+                                        .lineLimit(1)
+                                    if let matchExcerpt, !matchExcerpt.isEmpty {
+                                        Text(verbatim: matchExcerpt)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
                                 }
                             } else {
-                                Image(systemName: item.text == nil ? "photo" : "text.alignleft")
-                                    .frame(width: 20).foregroundStyle(.secondary).accessibilityHidden(true)
-                                Text(verbatim: item.text.map { String($0.drop(while: \.isWhitespace).prefix(120)) } ?? t("图片", "Image"))
-                                    .lineLimit(1)
+                                if let sourceIcon {
+                                    Image(nsImage: sourceIcon)
+                                        .resizable()
+                                        .interpolation(.high)
+                                        .frame(width: 20, height: 20)
+                                        .help(sourceTooltip)
+                                        .accessibilityHidden(true)
+                                } else {
+                                    Image(systemName: "text.alignleft")
+                                        .frame(width: 20)
+                                        .foregroundStyle(.secondary)
+                                        .help(sourceTooltip)
+                                        .accessibilityHidden(true)
+                                }
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(verbatim: item.text.map { String($0.drop(while: \.isWhitespace).prefix(120)) } ?? "")
+                                        .lineLimit(1)
+                                    if let matchExcerpt, !matchExcerpt.isEmpty {
+                                        Text(verbatim: matchExcerpt)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                }
                             }
                             Spacer(minLength: 0)
+                            if let match, match.matchKind.showsBadge {
+                                ClipboardMatchBadge(kind: match.matchKind, chinese: chinese)
+                                    .layoutPriority(1)
+                            }
                             if item.isExpiringSensitive {
                                 ClipboardExpiringBadge(chinese: chinese)
                                     .layoutPriority(1)
@@ -182,7 +322,7 @@ struct ClipboardHistoryView: View {
                             }
                             if item.pinned { Image(systemName: "pin.fill").foregroundStyle(.secondary) }
                         }
-                        .padding(.horizontal, 8).frame(height: 34)
+                        .padding(.horizontal, 8).frame(height: rowHeight)
                         .background(
                             (order != nil || selected)
                                 ? LumenTheme.amber.opacity(order != nil ? 0.22 : 0.17)
@@ -317,7 +457,52 @@ struct ClipboardHistoryView: View {
         }
     }
 
+    private func imageRowLabel(for item: ClipboardItem) -> String {
+        if let appName = item.sourceAppName?.trimmingCharacters(in: .whitespacesAndNewlines), !appName.isEmpty {
+            return t("图片 · \(appName)", "Image · \(appName)")
+        }
+        return t("图片", "Image")
+    }
+
     private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en, chinese: chinese) }
+}
+
+@MainActor
+private struct ClipboardRowThumbnail: View {
+    let clipboard: ClipboardManager
+    let id: Int64
+    let width: CGFloat
+    let height: CGFloat
+    @State private var thumbnail: NSImage?
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .fill(LumenTheme.wellBackground)
+            if let thumbnail {
+                Image(nsImage: thumbnail)
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFill()
+                    .frame(width: width, height: height)
+                    .clipped()
+            } else {
+                Image(systemName: "photo")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(width: width, height: height)
+        .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .strokeBorder(LumenTheme.cardBorder, lineWidth: 0.75)
+        )
+        .accessibilityHidden(true)
+        .task(id: id) {
+            thumbnail = await clipboard.loadThumbnail(id: id)
+        }
+    }
 }
 
 @MainActor
@@ -394,6 +579,45 @@ private struct ClipboardExpiringBadge: View {
     }
 }
 
+private struct ClipboardMatchBadge: View {
+    let kind: ClipboardMatchKind
+    let chinese: Bool
+
+    private var title: String {
+        switch kind {
+        case .body: return L10n.pick("正文", "Body", chinese: chinese)
+        case .ocr: return L10n.pick("图内文字", "OCR", chinese: chinese)
+        case .fileBody: return L10n.pick("文件正文", "File", chinese: chinese)
+        case .semanticText: return L10n.pick("语义", "Semantic", chinese: chinese)
+        case .semanticImage: return L10n.pick("搜图", "Visual", chinese: chinese)
+        case .exact, .fuzzy: return ""
+        }
+    }
+
+    private var tint: Color {
+        switch kind {
+        case .body: return LumenTheme.textSecondary
+        case .ocr: return LumenTheme.amber
+        case .fileBody: return Color.accentColor
+        case .semanticText: return Color.purple
+        case .semanticImage: return Color.teal
+        case .exact, .fuzzy: return LumenTheme.textSecondary
+        }
+    }
+
+    var body: some View {
+        Text(verbatim: title)
+            .font(.system(size: 9.5, weight: .medium))
+            .foregroundStyle(tint)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 5.5)
+            .padding(.vertical, 1.5)
+            .background(tint.opacity(0.12), in: Capsule())
+            .accessibilityIdentifier("clipboard-match-badge-\(kind.rawValue)")
+    }
+}
+
 @MainActor
 private struct ClipboardItemPreview: View {
     let item: ClipboardItem
@@ -415,6 +639,7 @@ private struct ClipboardItemPreview: View {
     @State private var ocrRunning = false
     @State private var ocrFeedbackText: String?
     @State private var ocrFeedbackIsError = false
+    @State private var ocrSectionExpanded = true
     @FocusState private var isEditorFocused: Bool
 
     private var isEditableText: Bool { item.text != nil && item.filePath == nil }
@@ -434,9 +659,34 @@ private struct ClipboardItemPreview: View {
                 Text(item.capturedAt, format: .dateTime.month().day().hour().minute())
                     .font(.caption).foregroundStyle(.secondary)
             }
-            Text(verbatim: item.sourceAppName ?? item.sourceBundleID ?? t("未知来源", "Unknown source"))
-                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                .help(item.sourceBundleID ?? "")
+            HStack(spacing: 5) {
+                if let sourceIcon = clipboard.sourceAppIcon(forBundleID: item.sourceBundleID) {
+                    Image(nsImage: sourceIcon)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 16, height: 16)
+                        .accessibilityHidden(true)
+                }
+                Text(verbatim: item.sourceAppName ?? item.sourceBundleID ?? t("未知来源", "Unknown source"))
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            .help(item.sourceBundleID ?? "")
+            if let match = commands.clipboardMatches[item.id],
+               match.matchKind.showsBadge,
+               let excerpt = match.excerpt?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !excerpt.isEmpty {
+                HStack(alignment: .top, spacing: 6) {
+                    ClipboardMatchBadge(kind: match.matchKind, chinese: chinese)
+                    Text(verbatim: excerpt)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(LumenTheme.wellBackground, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
             if isEditing {
                 VStack(alignment: .leading, spacing: 6) {
                     TextEditor(text: $commands.editingClipboardDraft)
@@ -500,6 +750,49 @@ private struct ClipboardItemPreview: View {
                             .foregroundStyle(ocrFeedbackIsError ? LumenTheme.amber : LumenTheme.green)
                             .lineLimit(1)
                             .accessibilityIdentifier("clipboard-ocr-status")
+                    }
+                    if let persistedOCR = item.ocrText?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !persistedOCR.isEmpty {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 4) {
+                                Button {
+                                    ocrSectionExpanded.toggle()
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: ocrSectionExpanded ? "chevron.down" : "chevron.right")
+                                            .font(.system(size: 9, weight: .semibold))
+                                        Text(t("图内文字", "Recognized Text"))
+                                            .font(.system(size: 10.5, weight: .medium))
+                                    }
+                                    .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                Spacer(minLength: 4)
+                                Button(t("复制文字", "Copy Text")) {
+                                    if ClipboardManager.writeInternalString(persistedOCR, to: clipboard.pasteboard) {
+                                        ocrFeedbackIsError = false
+                                        ocrFeedbackText = L10n.t("clipboard.ocr.success", locale: chinese ? .zhHans : L10n.current)
+                                    }
+                                }
+                                .buttonStyle(.borderless)
+                                .font(.system(size: 10.5))
+                                .accessibilityIdentifier("clipboard-image-ocr-copy")
+                            }
+                            if ocrSectionExpanded {
+                                ScrollView {
+                                    Text(verbatim: persistedOCR)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(LumenTheme.textSecondary)
+                                        .textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .frame(maxHeight: 62)
+                            }
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 5)
+                        .background(LumenTheme.wellBackground, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .accessibilityIdentifier("clipboard-image-ocr-preview")
                     }
                 }
                 .contentShape(Rectangle())

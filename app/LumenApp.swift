@@ -89,6 +89,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     private var clipboardCopyToken: UInt64 = 0
     private var clipboardEditSaveTask: Task<Void, Never>?
     private var clipboardEditSaveToken: UInt64 = 0
+    private var clipboardEnrichedSearchTask: Task<Void, Never>?
+    private var clipboardEnrichedSearchGeneration: UInt64 = 0
     private var statusItem: NSStatusItem?
     private var statusSymbol: String?
     private(set) var statusMenu: NSMenu?
@@ -189,6 +191,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     private var searchFieldLeadingAfterScope: NSLayoutConstraint?
     private var searchFieldTrailingDefault: NSLayoutConstraint?
     private var searchFieldTrailingBeforeAlias: NSLayoutConstraint?
+    private var searchFieldTopConstraint: NSLayoutConstraint?
+    private var resultsTopConstraint: NSLayoutConstraint?
     private(set) var settings: NSPanel?
     private lazy var updateSettings = UpdateSettings(defaults: defaults ?? .standard)
     private lazy var geometryController = PanelGeometryController(defaults: defaults)
@@ -260,7 +264,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }()
 
     private(set) lazy var panel: SearchPanel = {
-        let panel = SearchPanel(contentRect: NSRect(x: 0, y: 0, width: 680, height: 84),
+        let initialMetrics = model.panelLayoutMetrics
+        let panel = SearchPanel(contentRect: NSRect(x: 0, y: 0, width: initialMetrics.defaultWidth, height: initialMetrics.headerHeight + initialMetrics.footerHeight),
                                 styleMask: [.borderless, .nonactivatingPanel],
                                 backing: .buffered, defer: false)
         panel.title = "Lumen"
@@ -284,6 +289,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         panel.onAnswerPage = { [weak self] delta in self?.commands.pageAnswer(delta) ?? false }
         panel.onNavigate = { [weak self] nav in self?.handleListNavigation(nav) ?? false }
         panel.onLeftArrow = { [weak self] in self?.handleContextMenuLeftArrow() ?? false }
+        panel.onRightArrow = { [weak self] in self?.handleRightArrowKey() ?? false }
         panel.onSettings = { [weak self] in self?.showSearchSettings() }
         panel.onClipboardDeleteKey = { [weak self] event in
             guard let self else { return false }
@@ -363,6 +369,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             self.handleTabCompletion(in: self.searchField.currentEditor() as? NSTextView)
             return true
         }
+        panel.onShiftTab = { [weak self] in
+            guard let self else { return false }
+            return self.handleShiftTabNavigation()
+        }
         panel.onSpace = { [weak self] in
             guard let self else { return false }
             let state = self.panelState
@@ -440,6 +450,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 self.commands.chooseClipboard(id, toggle: toggle, extend: extend)
                 self.focusSearch()
             },
+            onSelectClipboardFilter: { [weak self] kind in
+                self?.selectClipboardFilter(kind)
+            },
             previewClipboard: { [weak self] item in
                 self?.previewClipboardItem(item)
             },
@@ -508,7 +521,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         self.scopeChipHost = scopeChip
         panel.isHeaderResetClick = { [weak self, weak close] point in
             guard let self else { return false }
-            let inHeader = point.y >= self.panel.frame.height - PanelGeometry.headerHeight
+            let inHeader = point.y >= self.panel.frame.height - self.model.panelLayoutMetrics.headerHeight
             guard inHeader else { return false }
             let inField = self.searchField.bounds.contains(self.searchField.convert(point, from: nil))
             let inClose = close.map { !$0.isHidden && $0.bounds.contains($0.convert(point, from: nil)) } ?? false
@@ -545,8 +558,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         self.searchFieldTrailingDefault = trailingDefault
         self.searchFieldTrailingBeforeAlias = trailingBeforeAlias
 
+        let headerTopInset = max(4, (initialMetrics.headerHeight - 32) / 2)
+        let fieldTop = searchField.topAnchor.constraint(equalTo: content.topAnchor, constant: headerTopInset)
+        let resTop = results.topAnchor.constraint(equalTo: content.topAnchor, constant: initialMetrics.headerHeight)
+        self.searchFieldTopConstraint = fieldTop
+        self.resultsTopConstraint = resTop
+
         NSLayoutConstraint.activate([
-            searchField.topAnchor.constraint(equalTo: content.topAnchor, constant: 12),
+            fieldTop,
             icon.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
             icon.centerYAnchor.constraint(equalTo: searchField.centerYAnchor),
             icon.widthAnchor.constraint(equalToConstant: 22),
@@ -562,7 +581,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             close.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
             close.widthAnchor.constraint(equalToConstant: 22),
             close.heightAnchor.constraint(equalToConstant: 25),
-            results.topAnchor.constraint(equalTo: content.topAnchor, constant: 56),
+            resTop,
             results.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             results.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             results.bottomAnchor.constraint(equalTo: content.bottomAnchor)
@@ -673,6 +692,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         model.$appearanceMode.dropFirst().sink { mode in
             NSApp.appearance = mode.nsAppearance
         }.store(in: &cancellables)
+        model.$panelDensity.dropFirst().sink { [weak self] _ in
+            DispatchQueue.main.async { [weak self] in self?.handlePanelLayoutConfigChanged() }
+        }.store(in: &cancellables)
+        model.$panelCustomWidth.dropFirst().sink { [weak self] _ in
+            DispatchQueue.main.async { [weak self] in self?.handlePanelLayoutConfigChanged() }
+        }.store(in: &cancellables)
         model.$language.dropFirst().sink { [weak self] _ in
             DispatchQueue.main.async { [weak self] in self?.updateLanguage() }
         }.store(in: &cancellables)
@@ -684,6 +709,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }
         model.indexStatus.objectWillChange.sink { [weak self] _ in
             self?.scheduleStatusMenuUpdate()
+            DispatchQueue.main.async { [weak self] in self?.syncClipboardIndexingCapabilities() }
+        }.store(in: &cancellables)
+        model.$textEmbeddingBackend.dropFirst().sink { [weak self] _ in
+            DispatchQueue.main.async { [weak self] in self?.syncClipboardIndexingCapabilities() }
+        }.store(in: &cancellables)
+        imageSearch.objectWillChange.sink { [weak self] _ in
+            DispatchQueue.main.async { [weak self] in self?.syncClipboardIndexingCapabilities() }
+        }.store(in: &cancellables)
+        powerMonitor.$isLowPowerMode.removeDuplicates().dropFirst().sink { [weak self] _ in
+            DispatchQueue.main.async { [weak self] in self?.syncClipboardIndexingCapabilities() }
         }.store(in: &cancellables)
         model.$selectedID.removeDuplicates().dropFirst().sink { [weak self] _ in
             DispatchQueue.main.async { [weak self] in
@@ -750,9 +785,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.commands.isClipboardCommand else { return }
                 self.commands.updateClipboard(self.clipboard.items)
+                self.scheduleEnrichedClipboardSearch()
                 self.updatePresentation()
             }
         }.store(in: &cancellables)
+        syncClipboardIndexingCapabilities()
         let sharesGeneralPasteboard = clipboard.pasteboard === selectionContextPasteboard
         if sharesGeneralPasteboard {
             clipboard.onPasteboardChanged = { [weak self] pasteboard in
@@ -1426,6 +1463,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         if commands.visibleExecution != nil { commands.cancelExecution() }
         commands.update(.search, raw: "", catalog: catalog)
         commands.matchExecutables([], in: model, resetSelection: true)
+        cancelEnrichedClipboardSearch()
         commands.resetClipboardInteractionState()
         commands.updateClipboard([])
         literalCommand = nil
@@ -1452,9 +1490,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             },
             afterOrderOut: { [weak self] in
                 if let self {
+                    let metrics = self.model.panelLayoutMetrics
                     self.geometryController.resetHiddenPanelToCompactSize(
-                        CGSize(width: PanelGeometry.defaultWidth,
-                               height: PanelGeometry.headerHeight + PanelGeometry.footerHeight),
+                        CGSize(width: metrics.defaultWidth,
+                               height: metrics.headerHeight + metrics.footerHeight),
                         on: self.panel
                     )
                 }
@@ -1561,6 +1600,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         if previousCommand != next {
             if commands.isClipboardCommand { clipboard.loadHistory() }
             commands.updateClipboard(clipboard.items, resetSelection: true)
+            if commands.isClipboardCommand {
+                scheduleEnrichedClipboardSearch()
+            } else {
+                cancelEnrichedClipboardSearch()
+            }
         }
         model.applyImageOrSearchCommand(
             next,
@@ -1690,10 +1734,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             return false
         case #selector(NSResponder.moveRight(_:)):
             if contextActions.isOpen { return true }
+            if PanelGeometry.shouldOpenContextMenuOnRightArrow(
+                isContextMenuOpen: false,
+                hasMarkedText: textView.hasMarkedText(),
+                selectedRange: textView.selectedRange(),
+                utf16Length: (textView.string as NSString).length,
+                isBrowsing: panel.browsing,
+                hasEligibleTarget: hasRightArrowContextMenuTarget()
+            ), openContextActionsForRightArrow() {
+                return true
+            }
             panel.browsing = false
             return false
         case #selector(NSResponder.insertTab(_:)):
             handleTabCompletion(in: textView)
+        case #selector(NSResponder.insertBacktab(_:)):
+            _ = handleShiftTabNavigation()
         case #selector(NSResponder.deleteBackward(_:)):
             if contextActions.isOpen { return true }
             guard searchText.isEmpty, panelState.mode == .search, model.popDirectoryScope() else { return false }
@@ -1781,6 +1837,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }
         if case .contextMenu = state.overlay { return }
         let raw = textView?.string ?? searchText
+        if state.mode == .clipboard {
+            guard !commands.isEditingClipboard else { return }
+            let trimmed = raw.lowercased()
+            if !browsingHistory && (trimmed == "cb" || trimmed == "clip") && !raw.contains(where: \.isWhitespace) {
+                applyFilterHintCompletion(trimmed + " ")
+                return
+            }
+            cycleClipboardFilter(delta: 1)
+            return
+        }
         if case .translation(let command) = state.mode {
             if !raw.isEmpty, command.text.isEmpty,
                !raw.contains(where: { $0.isWhitespace || $0 == "/" || $0 == "\\" }) {
@@ -2303,8 +2369,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
 
     private func handleContextMenuLeftArrow() -> Bool {
         guard contextActions.isOpen else { return false }
-        _ = navigateContextActionsBack()
+        if !navigateContextActionsBack() {
+            contextActions.close()
+            updatePresentation()
+        }
         return true
+    }
+
+    private func hasRightArrowContextMenuTarget() -> Bool {
+        guard !commands.isEditingClipboard else { return false }
+        switch panelState.mode {
+        case .search:
+            return model.selectedResult != nil
+        case .clipboard:
+            return commands.selectedClipboardItem != nil || !commands.selectedClips.isEmpty
+        case .browserTabs:
+            return commands.selectedBrowserTab != nil
+        case .scriptOutput, .translation, .imageSetup, .window, .commandCard, .definition:
+            return false
+        }
+    }
+
+    @discardableResult
+    private func openContextActionsForRightArrow() -> Bool {
+        guard !contextActions.isOpen, hasRightArrowContextMenuTarget() else { return false }
+        switch panelState.mode {
+        case .search:
+            showSearchContextActions()
+        case .clipboard:
+            showClipboardActions()
+        case .browserTabs:
+            showBrowserTabContextActions()
+        case .scriptOutput, .translation, .imageSetup, .window, .commandCard, .definition:
+            return false
+        }
+        guard contextActions.isOpen else { return false }
+        updatePresentation()
+        return true
+    }
+
+    private func handleRightArrowKey() -> Bool {
+        if contextActions.isOpen { return true }
+        guard hasRightArrowContextMenuTarget() else { return false }
+        if let editor = searchField.currentEditor() as? NSTextView, panel.firstResponder === editor {
+            guard PanelGeometry.shouldOpenContextMenuOnRightArrow(
+                isContextMenuOpen: false,
+                hasMarkedText: editor.hasMarkedText(),
+                selectedRange: editor.selectedRange(),
+                utf16Length: (editor.string as NSString).length,
+                isBrowsing: panel.browsing,
+                hasEligibleTarget: true
+            ) else {
+                return false
+            }
+            return openContextActionsForRightArrow()
+        }
+        guard panel.browsing else { return false }
+        return openContextActionsForRightArrow()
     }
 
     private func toggleContextActions() {
@@ -4151,6 +4272,114 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         return true
     }
 
+    private func handleShiftTabNavigation() -> Bool {
+        guard searchPresented,
+              commands.isClipboardCommand,
+              !contextActions.isOpen,
+              !commands.isEditingClipboard else { return false }
+        cycleClipboardFilter(delta: -1)
+        return true
+    }
+
+    func selectClipboardFilter(_ kind: ClipboardFilterKind) {
+        guard commands.isClipboardCommand else { return }
+        commands.setClipboardFilterKind(kind, items: clipboard.items)
+        scheduleEnrichedClipboardSearch()
+        updatePresentation()
+        focusSearch()
+    }
+
+    func cycleClipboardFilter(delta: Int) {
+        guard commands.isClipboardCommand else { return }
+        commands.cycleClipboardFilterKind(delta: delta, items: clipboard.items)
+        scheduleEnrichedClipboardSearch()
+        updatePresentation()
+        focusSearch()
+    }
+
+    func syncClipboardIndexingCapabilities() {
+        let docsEnabled = model.gemmaCoverage?.documents_enabled
+        let allowFileBody = docsEnabled != false
+        let validOpenAI = model.textEmbeddingBackend.mode == .localOpenAI
+            && model.textEmbeddingBackend.isValidLocalOpenAI(allowLanHttp: engine.allowLanHttp)
+        let allowTextSemantic = (model.localModelState == .ready || validOpenAI)
+            && docsEnabled == true
+            && !model.indexStatus.embeddingPaused
+        let readyProjector = imageSearch.readyProjector
+        let allowImageSemantic = readyProjector != nil
+        let autoBackgroundOCR = docsEnabled == true || allowImageSemantic
+
+        clipboard.indexingCapabilities = ClipboardIndexingCapabilities(
+            allowFileBody: allowFileBody,
+            allowTextSemantic: allowTextSemantic,
+            allowImageSemantic: allowImageSemantic,
+            autoBackgroundOCR: autoBackgroundOCR,
+            gemmaHome: engine.installedGemmaHome?.path,
+            projectorPath: readyProjector?.path,
+            openAIURL: validOpenAI ? model.textEmbeddingBackend.trimmedBaseURL : nil,
+            openAIModel: validOpenAI ? model.textEmbeddingBackend.trimmedModel : nil,
+            allowLanHttp: validOpenAI && engine.allowLanHttp,
+            isLowPowerMode: powerMonitor.isLowPowerMode
+        )
+    }
+
+    private func cancelEnrichedClipboardSearch() {
+        clipboardEnrichedSearchGeneration &+= 1
+        clipboardEnrichedSearchTask?.cancel()
+        clipboardEnrichedSearchTask = nil
+    }
+
+    private func scheduleEnrichedClipboardSearch() {
+        cancelEnrichedClipboardSearch()
+        guard searchPresented,
+              commands.isClipboardCommand,
+              case .clipboard(let rawQuery) = commands.resolution else { return }
+        let effectiveText = commands.clipboardEffectiveQueryText
+        guard effectiveText.count >= 2, !clipboard.items.isEmpty else { return }
+        let caps = clipboard.indexingCapabilities
+        guard caps.allowFileBody || caps.allowTextSemantic || caps.allowImageSemantic else { return }
+
+        let generation = clipboardEnrichedSearchGeneration
+        let clearGeneration = clipboard.clearGeneration
+        let uiFilter = commands.clipboardFilterKind
+        let liveClips = clipboard.liveClipRefs()
+        let vectorsDBPath = clipboard.store.vectorsDatabaseURL.path
+        let allowFileBody = caps.allowFileBody
+        let allowTextSemantic = caps.allowTextSemantic
+        let allowImageSemantic = caps.allowImageSemantic
+        let limit = max(clipboard.items.count, 50)
+
+        clipboardEnrichedSearchTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(120))
+            guard let self,
+                  !Task.isCancelled,
+                  self.clipboardEnrichedSearchGeneration == generation,
+                  self.clipboard.clearGeneration == clearGeneration,
+                  self.searchPresented,
+                  self.commands.isClipboardCommand else { return }
+            let hits = await self.engine.searchClipboardEnriched(
+                query: rawQuery,
+                uiFilter: uiFilter,
+                vectorsDBPath: vectorsDBPath,
+                liveClips: liveClips,
+                allowFileBody: allowFileBody,
+                allowTextSemantic: allowTextSemantic,
+                allowImageSemantic: allowImageSemantic,
+                limit: limit
+            )
+            guard !Task.isCancelled,
+                  self.clipboardEnrichedSearchGeneration == generation,
+                  self.clipboard.clearGeneration == clearGeneration,
+                  self.searchPresented,
+                  self.commands.isClipboardCommand else { return }
+            self.clipboardEnrichedSearchTask = nil
+            if !hits.isEmpty {
+                self.commands.applyEnrichedClipboardHits(hits, items: self.clipboard.items)
+                self.updatePresentation()
+            }
+        }
+    }
+
     @objc func toggleClipboardSearch() {
         if searchPresented && commands.isClipboardCommand {
             dismissSearch()
@@ -4170,6 +4399,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         clipboard.loadHistory()
         setSearchFieldAndRoute("")
         commands.updateClipboard(clipboard.items, resetSelection: true)
+        scheduleEnrichedClipboardSearch()
         updatePresentation()
     }
 
@@ -4678,8 +4908,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     private func updateSearchPresentation() {
         searchPresentationScheduled = false
         guard searchPresented else { return }
+        applyPanelLayoutConstraints()
         updateHeaderScopeUI()
-        let pinnedApps = model.visibleResults.prefix(SearchWindow.maximumVisibleRows).compactMap { row -> ActionMatch? in
+        let layoutMetrics = model.panelLayoutMetrics
+        let pinnedApps = model.visibleResults.prefix(layoutMetrics.max_visible_rows).compactMap { row -> ActionMatch? in
             guard case .shortcut(let shortcut) = row, let action = model.application(for: shortcut) else { return nil }
             return ActionMatch(action: action, score: 0)
         }
@@ -4717,9 +4949,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             hasContextQuickActions: hasContextQuickActions,
             hasMultiSelectBar: hasMultiSelectBar,
             hasFilterHintBar: hasFilterHintBar,
-            hasExpandedCommandCard: hasExpandedCommandCard
+            hasExpandedCommandCard: hasExpandedCommandCard,
+            density: model.panelDensity,
+            customWidth: model.panelCustomWidth
         )
         geometryController.applyTargetSize(target, to: panel, instant: isSmokeRun)
+    }
+
+    private func applyPanelLayoutConstraints() {
+        let metrics = model.panelLayoutMetrics
+        let headerTopInset = max(4, (metrics.headerHeight - 32) / 2)
+        if searchFieldTopConstraint?.constant != headerTopInset {
+            searchFieldTopConstraint?.constant = headerTopInset
+        }
+        if resultsTopConstraint?.constant != metrics.headerHeight {
+            resultsTopConstraint?.constant = metrics.headerHeight
+        }
+    }
+
+    private func handlePanelLayoutConfigChanged() {
+        applyPanelLayoutConstraints()
+        if searchPresented {
+            updateSearchPresentation()
+        } else {
+            let metrics = model.panelLayoutMetrics
+            geometryController.resetHiddenPanelToCompactSize(
+                CGSize(width: metrics.defaultWidth,
+                       height: metrics.headerHeight + metrics.footerHeight),
+                on: panel
+            )
+        }
     }
 
     private func updatePresentation() {
@@ -4897,6 +5156,7 @@ final class SearchPanel: NSPanel {
     var isHeaderResetClick: ((NSPoint) -> Bool)?
     var onResetPosition: (() -> Void)?
     var onTab: (() -> Bool)?
+    var onShiftTab: (() -> Bool)?
     var onClipboardDeleteKey: ((NSEvent) -> Bool)?
     var onSpace: (() -> Bool)?
     var onCancel: (() -> Void)?
@@ -4906,6 +5166,7 @@ final class SearchPanel: NSPanel {
     var onAnswerPage: ((Int) -> Bool)?
     var onNavigate: ((PanelListNavigation) -> Bool)?
     var onLeftArrow: (() -> Bool)?
+    var onRightArrow: (() -> Bool)?
     var onSettings: (() -> Void)?
     var onPasteAndReturn: ((Bool) -> Bool)?
     var onCommandReturn: (() -> Bool)?
@@ -4937,6 +5198,7 @@ final class SearchPanel: NSPanel {
            (event.keyCode == kVK_Return || event.keyCode == kVK_ANSI_KeypadEnter),
            onPasteAndReturn?(event.isARepeat) == true { return true }
         if modifiers == [.shift] {
+            if event.keyCode == kVK_Tab, onShiftTab?() == true { return true }
             if event.keyCode == kVK_DownArrow, onShiftNavigate?(1) == true { return true }
             if event.keyCode == kVK_UpArrow, onShiftNavigate?(-1) == true { return true }
         }
@@ -5005,6 +5267,7 @@ final class SearchPanel: NSPanel {
                 if event.keyCode == kVK_DownArrow, onNavigate?(.step(1)) == true { return }
                 if event.keyCode == kVK_UpArrow, onNavigate?(.step(-1)) == true { return }
                 if event.keyCode == kVK_LeftArrow, onLeftArrow?() == true { return }
+                if event.keyCode == kVK_RightArrow, onRightArrow?() == true { return }
                 if event.keyCode == kVK_PageDown, onAnswerPage?(1) == true || onNavigate?(.page(1)) == true { return }
                 if event.keyCode == kVK_PageUp, onAnswerPage?(-1) == true || onNavigate?(.page(-1)) == true { return }
                 if event.keyCode == kVK_Home, onNavigate?(.home) == true { return }

@@ -1346,5 +1346,19 @@
   "onboarding.tour_reopen_btn": "30초 기능 둘러보기 열기",
   "onboarding.tour_card1_title": "밀리초 단위의 초고속 검색 및 즉시 미리보기",
   "onboarding.tour_card2_title": "창 분할, 탭 전환 및 스마트 클립보드",
-  "onboarding.tour_card3_title": "오프라인 AI 검색, Q&A 및 명령 팔레트"
+  "onboarding.tour_card3_title": "오프라인 AI 검색, Q&A 및 명령 팔레트",
+  "clipboard.filter.aria": "클립보드 유형 필터",
+  "clipboard.filter.all": "전체",
+  "clipboard.filter.text": "텍스트",
+  "clipboard.filter.image": "이미지",
+  "clipboard.filter.file": "파일",
+  "clipboard.filter.pinned": "고정됨",
+  "clipboard.filter.tab_hint": "유형 전환",
+  "clipboard.match.body": "본문",
+  "clipboard.match.ocr": "이미지 텍스트",
+  "clipboard.match.file_body": "파일 본문",
+  "clipboard.match.semantic_text": "의미",
+  "clipboard.match.semantic_image": "시각",
+  "clipboard.ocr.recognized_title": "인식된 텍스트 (OCR)",
+  "clipboard.ocr.copy_text": "텍스트 복사"
 }

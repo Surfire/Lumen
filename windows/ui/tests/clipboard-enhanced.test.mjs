@@ -272,6 +272,18 @@ function createAppSandbox() {
         }
         el.value = "\n";
       }
+      if (id === "clipboard-filter-pills") {
+        for (const filter of ["all", "text", "image", "file", "pinned"]) {
+          const pill = createFakeNode("BUTTON", `clipboard-filter-${filter}`);
+          pill.className = "clipboard-filter-pill" + (filter === "all" ? " is-active" : "");
+          pill.dataset.filter = filter;
+          pill.setAttribute("role", "tab");
+          pill.setAttribute("data-filter", filter);
+          pill.setAttribute("aria-selected", filter === "all" ? "true" : "false");
+          el.appendChild(pill);
+          byId.set(pill.id, pill);
+        }
+      }
       body.appendChild(el);
       byId.set(id, el);
     }
@@ -973,4 +985,232 @@ test("clipboard image and files rows emit start_file_drag (single & multi-select
       "C:\\Docs\\chart.png",
     ],
   });
+});
+
+test("clipboard rows render leading source app icon + inline image thumbnail and 16px detail source icon (#173)", () => {
+  const { sandbox, runScript } = createAppSandbox();
+  runScript("i18n.js");
+  runScript("keybindings.js");
+  runScript("app.js");
+  const app = sandbox.window.__LUMEN_TEST__.app;
+
+  const textItem = {
+    id: "clip-src-text",
+    kind: "text",
+    preview: "hello from VS Code",
+    text: "hello from VS Code",
+    source_app: "Code",
+    source_app_icon: "https://lumen-local.invalid/icon/code-exe",
+    pinned: false,
+    captured_at: 1760000000000,
+    paths: [],
+  };
+  const imgItem = {
+    id: "clip-src-img",
+    kind: "image",
+    preview: "Image",
+    file_path: "C:\\Users\\alice\\AppData\\Local\\Lumen\\clipboard-media\\clip-src-img.png",
+    image_data_uri: "https://lumen-local.invalid/res/cb-clip-src-img",
+    source_app: "SnippingTool",
+    source_app_icon: "https://lumen-local.invalid/icon/snippingtool-exe",
+    pinned: false,
+    captured_at: 1760000001000,
+    paths: [],
+  };
+
+  app.handleHostMessage(makeClipboardStateUpdate([textItem, imgItem], 0, { locale: "en-US" }));
+
+  const rows = app.dom.resultsList.querySelectorAll(".result-row");
+  assert.equal(rows.length, 2);
+
+  // Text row has leading source app icon with tooltip and no inline image thumbnail.
+  const textIconWrap = rows[0].querySelector(".row-icon--cb-source");
+  assert.ok(textIconWrap);
+  assert.equal(textIconWrap.title, "Code");
+  const textSrcImg = textIconWrap.querySelector(".row-icon-img--cb-source");
+  assert.ok(textSrcImg);
+  assert.equal(textSrcImg.src, "https://lumen-local.invalid/icon/code-exe");
+  assert.equal(rows[0].querySelector(".cb-row-inline-thumb"), null);
+
+  // Detail preview header shows 16px source app icon beside source label.
+  assert.equal(app.dom.clipboardDetailSourceIcon.hidden, false);
+  assert.equal(
+    app.dom.clipboardDetailSourceIcon.src,
+    "https://lumen-local.invalid/icon/code-exe"
+  );
+  assert.equal(app.dom.clipboardDetailSource.textContent, "Code");
+
+  // Image row renders BOTH leading source app icon AND compact rounded inline image thumbnail.
+  const imgIconWrap = rows[1].querySelector(".row-icon--cb-source");
+  assert.ok(imgIconWrap);
+  assert.equal(imgIconWrap.title, "SnippingTool");
+  assert.equal(
+    imgIconWrap.querySelector(".row-icon-img--cb-source").src,
+    "https://lumen-local.invalid/icon/snippingtool-exe"
+  );
+  const inlineThumb = rows[1].querySelector(".cb-row-inline-thumb-img");
+  assert.ok(inlineThumb);
+  assert.equal(inlineThumb.src, "https://lumen-local.invalid/res/cb-clip-src-img");
+});
+
+test("v0.17.0 clipboard filter bar visibility, pill click, Tab/Shift+Tab cycling, match badges, and OCR detail block", () => {
+  const { sandbox, postedMessages, runScript } = createAppSandbox();
+  runScript("i18n.js");
+  runScript("keybindings.js");
+  runScript("app.js");
+  const app = sandbox.window.__LUMEN_TEST__.app;
+  // Mount pills inside filter bar so delegated click & querySelectorAll match index.html structure.
+  app.dom.clipboardFilterBar.appendChild(app.dom.clipboardFilterPills);
+
+  // 1. Filter bar stays hidden in normal search mode.
+  app.handleHostMessage({
+    type: "state_update",
+    query: "budget",
+    scope_stack: [],
+    results: [],
+    selected_index: 0,
+    panel_mode: "search",
+    overlay: { type: "none" },
+    file_dialog_banner: null,
+    quick_switch_folders: [],
+    hotkey_status: { active: true, shortcut: "Alt+Space", conflict: null },
+    default_file_action: "open",
+    dark_mode: false,
+    locale: "zh-CN",
+    index_status: { ready: true, indexing: false, total_items: 1, message: null },
+    clipboard_items: [],
+    force_query_sync: true,
+    query_gen: 1,
+    results_gen: 1,
+  });
+  assert.equal(app.dom.clipboardFilterBar.hidden, true);
+
+  // 2. Entering clipboard mode shows filter bar with localized labels and active pill.
+  const bodyItem = {
+    id: "clip-body-1",
+    kind: "text",
+    preview: "Long contract summary…",
+    text: "Long contract summary containing aurora settlement terms",
+    source_app: "Word",
+    pinned: false,
+    captured_at: 1760000000000,
+    paths: [],
+    match_kind: "body",
+    match_excerpt: "…containing aurora settlement terms…",
+  };
+  const ocrImgItem = {
+    id: "clip-ocr-2",
+    kind: "image",
+    preview: "Image",
+    file_path: "C:\\Users\\alice\\AppData\\Local\\Lumen\\clipboard-media\\clip-ocr-2.png",
+    image_data_uri: "https://lumen-local.invalid/res/cb-clip-ocr-2",
+    source_app: "SnippingTool",
+    pinned: false,
+    captured_at: 1760000001000,
+    paths: [],
+    ocr_text: "发票号码 2026-8848",
+    match_kind: "ocr",
+    match_excerpt: "发票号码 2026-8848",
+  };
+  const semanticItem = {
+    id: "clip-sem-3",
+    kind: "text",
+    preview: "Architecture review notes",
+    text: "Architecture review notes",
+    source_app: "Notion",
+    pinned: true,
+    captured_at: 1760000002000,
+    paths: [],
+    match_kind: "semantic_text",
+  };
+
+  app.handleHostMessage(
+    Object.assign(makeClipboardStateUpdate([bodyItem, ocrImgItem, semanticItem], 0, { locale: "zh-CN" }), {
+      clipboard_filter: "all",
+    })
+  );
+  assert.equal(app.dom.clipboardFilterBar.hidden, false);
+  const pills = app.dom.clipboardFilterPills.querySelectorAll(".clipboard-filter-pill");
+  assert.equal(pills.length, 5);
+  assert.equal(pills[0].getAttribute("aria-selected"), "true");
+  assert.equal(pills[0].textContent, "全部");
+  assert.equal(pills[2].textContent, "图片");
+
+  // 3. Match-source badges & excerpt render on rows.
+  const rows = app.dom.resultsList.querySelectorAll(".result-row");
+  assert.equal(rows.length, 3);
+  assert.equal(rows[0].querySelector(".row-badge--match-body").textContent, "正文");
+  assert.equal(
+    rows[0].querySelector(".row-snippet--clipboard").textContent,
+    "…containing aurora settlement terms…"
+  );
+  assert.equal(rows[1].querySelector(".row-badge--match-ocr").textContent, "图内文字");
+  assert.equal(rows[2].querySelector(".row-badge--match-semantic").textContent, "语义");
+
+  // 4. Detail pane shows excerpt on row 0 and OCR recognized text block + copy button on image row 1.
+  assert.equal(app.dom.clipboardDetailMatchExcerpt.hidden, false);
+  assert.equal(
+    app.dom.clipboardDetailMatchExcerpt.textContent,
+    "…containing aurora settlement terms…"
+  );
+  assert.equal(app.dom.clipboardDetailOcrBlock.hidden, true);
+
+  app.handleHostMessage({ type: "selection_update", selected_index: 1 });
+  assert.equal(app.dom.clipboardDetailOcrBlock.hidden, false);
+  assert.equal(app.dom.clipboardDetailOcrText.textContent, "发票号码 2026-8848");
+  postedMessages.length = 0;
+  app.dom.clipboardDetailOcrCopyBtn.dispatchEvent({ type: "click" });
+  assert.deepEqual(postedMessages[postedMessages.length - 1], {
+    type: "copy_text",
+    text: "发票号码 2026-8848",
+  });
+
+  // 5. Clicking a filter pill sends set_clipboard_filter and updates aria-selected.
+  postedMessages.length = 0;
+  app.dom.clipboardFilterBar.dispatchEvent({ type: "click", target: pills[2] });
+  assert.deepEqual(postedMessages[postedMessages.length - 1], {
+    type: "set_clipboard_filter",
+    filter: "image",
+  });
+  assert.equal(pills[2].getAttribute("aria-selected"), "true");
+  assert.equal(pills[0].getAttribute("aria-selected"), "false");
+
+  // 6. Tab cycles forward (image -> file -> pinned -> all) and Shift+Tab reverses (all -> pinned).
+  postedMessages.length = 0;
+  sandbox.document.dispatchDocEvent("keydown", { key: "Tab", shiftKey: false });
+  assert.deepEqual(postedMessages[postedMessages.length - 1], {
+    type: "set_clipboard_filter",
+    filter: "file",
+  });
+  sandbox.document.dispatchDocEvent("keydown", { key: "Tab", shiftKey: false });
+  assert.deepEqual(postedMessages[postedMessages.length - 1], {
+    type: "set_clipboard_filter",
+    filter: "pinned",
+  });
+  sandbox.document.dispatchDocEvent("keydown", { key: "Tab", shiftKey: false });
+  assert.deepEqual(postedMessages[postedMessages.length - 1], {
+    type: "set_clipboard_filter",
+    filter: "all",
+  });
+  sandbox.document.dispatchDocEvent("keydown", { key: "Tab", shiftKey: true });
+  assert.deepEqual(postedMessages[postedMessages.length - 1], {
+    type: "set_clipboard_filter",
+    filter: "pinned",
+  });
+
+  // 7. Filter bar remains visible even when a filter returns 0 results so user is never trapped.
+  app.handleHostMessage({
+    type: "results_update",
+    query: "",
+    scope_stack: [],
+    results: [],
+    selected_index: 0,
+    panel_mode: "clipboard",
+    clipboard_items: [],
+    clipboard_filter: "image",
+    query_gen: 1,
+    results_gen: 5,
+  });
+  assert.equal(app.dom.clipboardFilterBar.hidden, false);
+  assert.equal(pills[2].getAttribute("aria-selected"), "true");
 });

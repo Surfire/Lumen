@@ -136,6 +136,35 @@ pub fn set_quicklook_nav_message(nav_msg: u32) {
     let _ = nav_msg;
 }
 
+/// Configures feature flags and FAYT wakeup message on the unified Explorer keyboard hook.
+/// The hook is installed iff `quicklook_enabled || fayt_enabled` (zero hook when both are off).
+pub fn set_hook_features(quicklook_enabled: bool, fayt_enabled: bool, fayt_msg: u32) {
+    #[cfg(windows)]
+    win32::set_hook_features(quicklook_enabled, fayt_enabled, fayt_msg);
+    #[cfg(not(windows))]
+    let _ = (quicklook_enabled, fayt_enabled, fayt_msg);
+}
+
+/// Drains buffered Find-As-You-Type burst characters captured for `(fg_hwnd, tab_hwnd)` while
+/// the launcher window wakes up.
+pub fn take_fayt_burst(fg_hwnd: isize, tab_hwnd: isize) -> String {
+    #[cfg(windows)]
+    {
+        win32::take_fayt_burst(fg_hwnd, tab_hwnd)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (fg_hwnd, tab_hwnd);
+        String::new()
+    }
+}
+
+/// Clears any pending Find-As-You-Type burst buffer (called on dismiss or focus change).
+pub fn clear_fayt_burst() {
+    #[cfg(windows)]
+    win32::clear_fayt_burst();
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug)]
 struct SpaceInterceptGuard {
@@ -320,11 +349,41 @@ mod win32 {
     static HOOK_TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
     static HOOK_TRIGGER_MSG: AtomicU32 = AtomicU32::new(0);
     static HOOK_NAV_MSG: AtomicU32 = AtomicU32::new(0);
+    static HOOK_FAYT_MSG: AtomicU32 = AtomicU32::new(0);
+    static QUICKLOOK_ENABLED: AtomicBool = AtomicBool::new(true);
+    static FAYT_ENABLED: AtomicBool = AtomicBool::new(false);
     static FLOATING_PREVIEW_HWND: AtomicIsize = AtomicIsize::new(0);
     static FLOATING_PREVIEW_OWNER_HWND: AtomicIsize = AtomicIsize::new(0);
     static FLOATING_PREVIEW_FROM_EXPLORER: AtomicBool = AtomicBool::new(false);
     static HOOK_EPOCH: OnceLock<Instant> = OnceLock::new();
     static INTERCEPTED_SPACE: SpaceInterceptGuard = SpaceInterceptGuard::new();
+
+    thread_local! {
+        static FAYT_BURST: std::cell::RefCell<crate::explorer_fayt::TypeaheadBuffer> =
+            const { std::cell::RefCell::new(crate::explorer_fayt::TypeaheadBuffer::new()) };
+    }
+
+    pub(super) fn set_hook_features(quicklook_enabled: bool, fayt_enabled: bool, fayt_msg: u32) {
+        QUICKLOOK_ENABLED.store(quicklook_enabled, Ordering::Release);
+        FAYT_ENABLED.store(fayt_enabled, Ordering::Release);
+        if fayt_msg != 0 {
+            HOOK_FAYT_MSG.store(fayt_msg, Ordering::Release);
+        }
+        if !fayt_enabled {
+            clear_fayt_burst();
+        }
+    }
+
+    pub(super) fn take_fayt_burst(fg_hwnd: isize, tab_hwnd: isize) -> String {
+        FAYT_BURST.with(|cell| {
+            cell.borrow_mut()
+                .take_for((fg_hwnd, tab_hwnd), Instant::now())
+        })
+    }
+
+    pub(super) fn clear_fayt_burst() {
+        FAYT_BURST.with(|cell| cell.borrow_mut().clear());
+    }
 
     pub(super) fn set_floating_preview_state(
         floating_hwnd: isize,
@@ -365,6 +424,7 @@ mod win32 {
 
     pub(super) fn uninstall_hook(raw_hook: isize) {
         cancel_probe();
+        clear_fayt_burst();
         if raw_hook != 0 {
             let _ = unsafe { UnhookWindowsHookEx(HHOOK(raw_hook as *mut core::ffi::c_void)) };
         }
@@ -372,6 +432,7 @@ mod win32 {
         HOOK_TARGET_HWND.store(0, Ordering::Release);
         HOOK_TRIGGER_MSG.store(0, Ordering::Release);
         HOOK_NAV_MSG.store(0, Ordering::Release);
+        HOOK_FAYT_MSG.store(0, Ordering::Release);
         FLOATING_PREVIEW_HWND.store(0, Ordering::Release);
         FLOATING_PREVIEW_OWNER_HWND.store(0, Ordering::Release);
         FLOATING_PREVIEW_FROM_EXPLORER.store(false, Ordering::Release);
@@ -490,6 +551,22 @@ mod win32 {
         false
     }
 
+    fn has_fayt_disallowed_explorer_ancestor(fg_hwnd: HWND, focus_hwnd: HWND) -> bool {
+        let mut cur = focus_hwnd;
+        for _ in 0..12 {
+            let parent = unsafe { GetAncestor(cur, GA_PARENT) };
+            if parent.is_invalid() || parent == fg_hwnd {
+                break;
+            }
+            let parent_class = window_class_name(parent);
+            if crate::explorer_fayt::is_fayt_disallowed_ancestor_class(&parent_class) {
+                return true;
+            }
+            cur = parent;
+        }
+        false
+    }
+
     pub(crate) fn current_owner(hwnd: isize) -> Option<ProbeOwner> {
         let target = HWND(hwnd as *mut _);
         let mut pid = 0;
@@ -520,13 +597,14 @@ mod win32 {
     }
 
     #[inline]
-    fn any_modifier_down() -> bool {
+    fn modifier_state() -> (bool, bool, bool, bool) {
         unsafe {
-            GetAsyncKeyState(VK_CONTROL.0 as i32) < 0
-                || GetAsyncKeyState(VK_MENU.0 as i32) < 0
-                || GetAsyncKeyState(VK_SHIFT.0 as i32) < 0
-                || GetAsyncKeyState(VK_LWIN.0 as i32) < 0
-                || GetAsyncKeyState(VK_RWIN.0 as i32) < 0
+            let ctrl = GetAsyncKeyState(VK_CONTROL.0 as i32) < 0;
+            let alt = GetAsyncKeyState(VK_MENU.0 as i32) < 0;
+            let shift = GetAsyncKeyState(VK_SHIFT.0 as i32) < 0;
+            let win =
+                GetAsyncKeyState(VK_LWIN.0 as i32) < 0 || GetAsyncKeyState(VK_RWIN.0 as i32) < 0;
+            (ctrl, alt, win, shift)
         }
     }
 
@@ -550,7 +628,82 @@ mod win32 {
             return unsafe { CallNextHookEx(hook, ncode, wparam, lparam) };
         }
 
-        if msg != WM_KEYDOWN || any_modifier_down() {
+        if msg != WM_KEYDOWN {
+            return unsafe { CallNextHookEx(hook, ncode, wparam, lparam) };
+        }
+
+        let (ctrl, alt, win, shift) = modifier_state();
+        if ctrl || alt || win {
+            return unsafe { CallNextHookEx(hook, ncode, wparam, lparam) };
+        }
+
+        let preview_open = FLOATING_PREVIEW_FROM_EXPLORER.load(Ordering::Acquire);
+
+        // Explorer Find-As-You-Type (Listary-style) branch: printable A-Z/0-9 only,
+        // strict Explorer file-list allowlist + Win11 XAML/caret/menu/UIPI guards.
+        if FAYT_ENABLED.load(Ordering::Acquire)
+            && !preview_open
+            && let Some(ch) = crate::explorer_fayt::classify_fayt_key(
+                kb.vkCode, kb.flags.0, ctrl, alt, win, shift,
+            )
+        {
+            let target_raw = HOOK_TARGET_HWND.load(Ordering::Acquire);
+            let fayt_msg = HOOK_FAYT_MSG.load(Ordering::Acquire);
+            if target_raw != 0 && fayt_msg != 0 {
+                let fg_hwnd = unsafe { GetForegroundWindow() };
+                if !fg_hwnd.is_invalid() {
+                    let fg_class = window_class_name(fg_hwnd);
+                    if is_explorer_window_class(&fg_class)
+                        && crate::explorer_fayt::is_explorer_uipi_accessible(fg_hwnd.0 as isize)
+                        && let Some(gui) = query_active_gui_thread_info(fg_hwnd, &fg_class)
+                    {
+                        let in_menu_mode = gui.flags.contains(GUI_INMENUMODE)
+                            || gui.flags.contains(GUI_POPUPMENUMODE)
+                            || gui.flags.contains(GUI_SYSTEMMENUMODE)
+                            || !gui.hwndMenuOwner.is_invalid();
+                        let has_caret = !gui.hwndCaret.is_invalid();
+                        let focus_class = if gui.hwndFocus.is_invalid() {
+                            String::new()
+                        } else {
+                            window_class_name(gui.hwndFocus)
+                        };
+                        let disallowed_ancestor = !gui.hwndFocus.is_invalid()
+                            && has_fayt_disallowed_explorer_ancestor(fg_hwnd, gui.hwndFocus);
+                        if crate::explorer_fayt::is_fayt_focus_eligible(
+                            &fg_class,
+                            &focus_class,
+                            in_menu_mode,
+                            has_caret,
+                            disallowed_ancestor,
+                        ) {
+                            let tab = focused_explorer_tab_hwnd(fg_hwnd, gui.hwndFocus)
+                                .or_else(|| active_explorer_tab_hwnd(fg_hwnd))
+                                .map_or(0, |h| h.0 as isize);
+                            let fg_raw = fg_hwnd.0 as isize;
+                            let accepted = FAYT_BURST.with(|cell| {
+                                cell.borrow_mut().push((fg_raw, tab), ch, Instant::now())
+                            });
+                            if accepted
+                                && unsafe {
+                                    PostMessageW(
+                                        Some(HWND(target_raw as *mut core::ffi::c_void)),
+                                        fayt_msg,
+                                        WPARAM(fg_raw as usize),
+                                        LPARAM(tab),
+                                    )
+                                }
+                                .is_ok()
+                            {
+                                return LRESULT(1);
+                            }
+                        }
+                    }
+                }
+            }
+            return unsafe { CallNextHookEx(hook, ncode, wparam, lparam) };
+        }
+
+        if shift || !QUICKLOOK_ENABLED.load(Ordering::Acquire) {
             return unsafe { CallNextHookEx(hook, ncode, wparam, lparam) };
         }
 
@@ -567,7 +720,6 @@ mod win32 {
             return unsafe { CallNextHookEx(hook, ncode, wparam, lparam) };
         }
 
-        let preview_open = FLOATING_PREVIEW_FROM_EXPLORER.load(Ordering::Acquire);
         if is_escape && !preview_open {
             // Escape during the STA query cancels this preview but still belongs to Explorer.
             cancel_probe();

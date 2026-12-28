@@ -1346,5 +1346,19 @@
   "onboarding.tour_reopen_btn": "開啟 30 秒功能導覽",
   "onboarding.tour_card1_title": "毫秒級全域搜尋與即時預覽",
   "onboarding.tour_card2_title": "智慧分割視窗、切換分頁與高效剪貼簿",
-  "onboarding.tour_card3_title": "離線搜圖、目錄問答與命令面板"
+  "onboarding.tour_card3_title": "離線搜圖、目錄問答與命令面板",
+  "clipboard.filter.aria": "剪貼簿類型篩選",
+  "clipboard.filter.all": "全部",
+  "clipboard.filter.text": "文字",
+  "clipboard.filter.image": "圖片",
+  "clipboard.filter.file": "檔案",
+  "clipboard.filter.pinned": "置頂",
+  "clipboard.filter.tab_hint": "切類型",
+  "clipboard.match.body": "正文",
+  "clipboard.match.ocr": "圖內文字",
+  "clipboard.match.file_body": "檔案正文",
+  "clipboard.match.semantic_text": "語意",
+  "clipboard.match.semantic_image": "搜圖",
+  "clipboard.ocr.recognized_title": "辨識文字（離線 OCR）",
+  "clipboard.ocr.copy_text": "複製文字"
 }

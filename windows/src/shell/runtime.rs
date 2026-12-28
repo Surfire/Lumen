@@ -80,24 +80,24 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CREATESTRUCTW, CreateWindowExW, DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE,
     DBT_DEVNODES_CHANGED, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    EDD_GET_DEVICE_INTERFACE_NAME, EVENT_SYSTEM_FOREGROUND, FindWindowW, GA_ROOT, GW_HWNDNEXT,
-    GWL_EXSTYLE, GWLP_USERDATA, GetAncestor, GetClassNameW, GetClientRect, GetCursorPos,
-    GetForegroundWindow, GetMessageW, GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowLongW,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HTCAPTION,
-    HWND_TOPMOST, IDC_ARROW, IDOK, IsChild, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    KillTimer, LoadCursorW, MB_ICONERROR, MB_ICONINFORMATION, MB_OKCANCEL, MSG, MessageBoxW,
-    OBJID_WINDOW, PostMessageW, PostQuitMessage, RegisterClassExW, SPI_SETWORKAREA, SW_HIDE,
-    SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
-    WA_ACTIVE, WA_CLICKACTIVE, WA_INACTIVE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
-    WM_ACTIVATE, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DEVICECHANGE,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY,
-    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONUP, WM_MOVE, WM_NCCREATE,
-    WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETFOCUS,
-    WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN,
+    EDD_GET_DEVICE_INTERFACE_NAME, EVENT_SYSTEM_FOREGROUND, EnumChildWindows, FindWindowW, GA_ROOT,
+    GW_HWNDNEXT, GWL_EXSTYLE, GWLP_USERDATA, GetAncestor, GetClassNameW, GetClientRect,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetTopWindow, GetWindow, GetWindowLongPtrW,
+    GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    HTCAPTION, HWND_TOPMOST, IDC_ARROW, IDOK, IsChild, IsIconic, IsWindow, IsWindowVisible,
+    IsZoomed, KillTimer, LoadCursorW, MB_ICONERROR, MB_ICONINFORMATION, MB_OKCANCEL, MSG,
+    MessageBoxW, OBJID_WINDOW, PostMessageW, PostQuitMessage, RegisterClassExW, SPI_SETWORKAREA,
+    SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    TranslateMessage, WA_ACTIVE, WA_CLICKACTIVE, WA_INACTIVE, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND,
+    WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND,
+    WM_HOTKEY, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONUP, WM_MOVE,
+    WM_NCCREATE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP,
+    WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
-use windows::core::{HSTRING, PCWSTR, PWSTR, w};
+use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR, w};
 
 const TRAY_NIN_SELECT: u32 = 0x0400;
 const WM_POWERBROADCAST: u32 = 0x0218;
@@ -134,6 +134,7 @@ const WM_APP_AUX_WINDOW_HIDDEN: u32 = WM_APP + 15;
 const WM_APP_SUSPEND_RESULT: u32 = WM_APP + 16;
 const WM_APP_LOW_MEMORY: u32 = WM_APP + 17;
 const WM_APP_QUICKLOOK_NAV: u32 = WM_APP + 18;
+const WM_APP_EXPLORER_FAYT: u32 = WM_APP + 19;
 
 const MAIN_CLASS_NAME: PCWSTR = w!("LumenWinLauncherHost");
 const MAIN_WINDOW_TITLE: PCWSTR = w!("Lumen");
@@ -350,6 +351,17 @@ pub(super) struct PreviewRenderJob {
     pub(super) debounce_ms: u64,
 }
 
+pub(super) struct ClipboardEnrichedJob {
+    pub(super) generation: u64,
+    pub(super) vectors_db: PathBuf,
+    pub(super) request: lumen::clipboard_index::ClipboardEnrichedRequest,
+}
+
+pub(super) type ClipboardBgOcrQueue = (
+    Mutex<std::collections::VecDeque<(String, PathBuf)>>,
+    Condvar,
+);
+
 pub(super) struct AiStreamMsg {
     pub(super) generation: u64,
     pub(super) state: TranslationStateView,
@@ -438,9 +450,21 @@ pub(super) enum AuxHostEvent {
         clip_id: String,
         result: std::result::Result<String, String>,
     },
+    BackgroundClipboardOcrFinished {
+        clip_id: String,
+        result: std::result::Result<String, String>,
+    },
+    ClipboardEnrichedSearchFinished {
+        generation: u64,
+        hits: Vec<lumen_domain::clipboard_search::ClipboardSearchHit>,
+    },
     BrowserTabCopyResolved {
         text: String,
         toast: String,
+    },
+    FaytWalkCompleted {
+        generation: u64,
+        result: crate::explorer_fayt::FaytWalkResult,
     },
     ActionError(String),
 }
@@ -901,53 +925,99 @@ pub(super) fn post_suspend_result(hwnd_raw: isize, succeeded: bool) {
     }
 }
 
-fn foreground_app_name() -> Option<String> {
+fn query_process_image_path(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let _guard = HandleGuard(handle);
+    let mut buf = [0u16; 512];
+    let mut size = buf.len() as u32;
+    unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_FORMAT(0),
+            PWSTR(buf.as_mut_ptr()),
+            &mut size,
+        )
+    }
+    .ok()?;
+    let exe_path = String::from_utf16_lossy(&buf[..size as usize]);
+    (!exe_path.trim().is_empty()).then_some(exe_path)
+}
+
+fn find_uwp_child_pid(host_hwnd: HWND, host_pid: u32) -> Option<u32> {
+    unsafe extern "system" fn enum_uwp_child(child: HWND, lparam: LPARAM) -> BOOL {
+        let state = unsafe { &mut *(lparam.0 as *mut (u32, u32)) };
+        let mut class_buf = [0u16; 64];
+        let len = unsafe { GetClassNameW(child, &mut class_buf) };
+        if len > 0
+            && String::from_utf16_lossy(&class_buf[..len as usize]) == "Windows.UI.Core.CoreWindow"
+        {
+            let mut child_pid = 0u32;
+            unsafe {
+                GetWindowThreadProcessId(child, Some(&mut child_pid));
+            }
+            if child_pid != 0 && child_pid != state.0 {
+                state.1 = child_pid;
+                return BOOL(0);
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut state = (host_pid, 0u32);
+    let _ = unsafe {
+        EnumChildWindows(
+            Some(host_hwnd),
+            Some(enum_uwp_child),
+            LPARAM((&mut state as *mut (u32, u32)) as isize),
+        )
+    };
+    (state.1 != 0).then_some(state.1)
+}
+
+fn foreground_app_info() -> (Option<String>, Option<String>) {
     let hwnd = unsafe { GetForegroundWindow() };
     if hwnd.0.is_null() {
-        return None;
+        return (None, None);
     }
     let mut pid = 0u32;
     unsafe {
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
     }
-    if pid != 0
-        && let Ok(handle) = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
-    {
-        let _guard = HandleGuard(handle);
-        let mut buf = [0u16; 512];
-        let mut size = buf.len() as u32;
-        if unsafe {
-            QueryFullProcessImageNameW(
-                handle,
-                PROCESS_NAME_FORMAT(0),
-                PWSTR(buf.as_mut_ptr()),
-                &mut size,
-            )
-        }
-        .is_ok()
+    if let Some(mut exe_path) = query_process_image_path(pid) {
+        let is_uwp_host = Path::new(&exe_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("ApplicationFrameHost.exe"));
+        if is_uwp_host
+            && let Some(uwp_pid) = find_uwp_child_pid(hwnd, pid)
+            && let Some(uwp_path) = query_process_image_path(uwp_pid)
         {
-            let exe_path = String::from_utf16_lossy(&buf[..size as usize]);
-            if let Some(stem) = Path::new(&exe_path)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .filter(|s| !s.is_empty())
-            {
-                return Some(stem.to_string());
-            }
+            exe_path = uwp_path;
+        }
+        let app_name = Path::new(&exe_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if app_name.is_some() {
+            return (app_name, Some(exe_path));
         }
     }
     let len = unsafe { GetWindowTextLengthW(hwnd) };
     if len <= 0 {
-        return None;
+        return (None, None);
     }
     let mut buf = vec![0u16; len as usize + 1];
     let copied = unsafe { GetWindowTextW(hwnd, &mut buf) };
     if copied <= 0 {
-        return None;
+        return (None, None);
     }
     let title = String::from_utf16_lossy(&buf[..copied as usize]);
     let trimmed = title.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
+    ((!trimmed.is_empty()).then(|| trimmed.to_string()), None)
 }
 
 fn keyboard_input(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
@@ -1069,6 +1139,14 @@ unsafe extern "system" fn foreground_win_event_proc(
     LAST_EXTERNAL_HWND.store(target.0 as isize, Ordering::Release);
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct PendingFaytWake {
+    pub(super) fg_hwnd: isize,
+    pub(super) tab_hwnd: isize,
+    pub(super) folder: Option<PathBuf>,
+    pub(super) text: String,
+}
+
 pub(super) struct ShellRuntime {
     pub(super) hwnd: Cell<isize>,
     pub(super) floating_hwnd: Cell<isize>,
@@ -1083,6 +1161,7 @@ pub(super) struct ShellRuntime {
     pub(super) webview_idle: RefCell<crate::webview::WebViewIdleLifecycle>,
     pub(super) low_memory_watcher: RefCell<Option<LowMemoryWatcher>>,
     pub(super) pending_wake_id: Cell<Option<u64>>,
+    pub(super) pending_fayt: RefCell<Option<PendingFaytWake>>,
     pub(super) settings_window: SettingsWindow,
     pub(super) agent_window: AgentWindow,
     pub(super) agent_rx: Receiver<AgentUiMsg>,
@@ -1108,6 +1187,11 @@ pub(super) struct ShellRuntime {
     pub(super) search_tx: Sender<SearchWorkerEvent>,
     pub(super) pending_search: Arc<(Mutex<PendingSearch>, Condvar)>,
     pub(super) pending_preview_render: Arc<(Mutex<Option<PreviewRenderJob>>, Condvar)>,
+    pub(super) pending_clipboard_enriched: Arc<(Mutex<Option<ClipboardEnrichedJob>>, Condvar)>,
+    pub(super) clipboard_enriched_gen: Arc<AtomicU64>,
+    pub(super) clipboard_enriched_worker_started: Cell<bool>,
+    pub(super) pending_clipboard_bg_ocr: Arc<ClipboardBgOcrQueue>,
+    pub(super) clipboard_bg_ocr_worker_started: Cell<bool>,
     pub(super) show_probe_rx: Receiver<ShowProbeResult>,
     pub(super) show_probe_tx: Sender<ShowProbeResult>,
     pub(super) pending_show_probe: Arc<(Mutex<ShowProbeQueue>, Condvar)>,
@@ -1365,6 +1449,10 @@ impl ShellRuntime {
             }
             crate::webview::AsyncInitCompletion::ShowReady { wake_kind } => {
                 let wake_id = self.pending_wake_id.take();
+                if let Some(pending) = self.pending_fayt.borrow_mut().take() {
+                    self.show_fayt_panel_ready(wake_id, None, pending);
+                    return;
+                }
                 match wake_kind {
                     crate::webview::WakeTriggerKind::Search => {
                         self.show_panel_ready(wake_id, None);
@@ -1380,6 +1468,10 @@ impl ShellRuntime {
             } => {
                 let wake_id = self.pending_wake_id.take();
                 if allow_controlled_retry && self.ensure_main_webview().is_ok() {
+                    if let Some(pending) = self.pending_fayt.borrow_mut().take() {
+                        self.show_fayt_panel_ready(wake_id, None, pending);
+                        return;
+                    }
                     match wake_kind {
                         crate::webview::WakeTriggerKind::Search => {
                             self.show_panel_ready(wake_id, None);
@@ -1390,6 +1482,7 @@ impl ShellRuntime {
                     }
                     return;
                 }
+                let _ = self.pending_fayt.borrow_mut().take();
                 if let Some(wake_id) = wake_id {
                     self.core
                         .borrow_mut()
@@ -2468,6 +2561,7 @@ impl ShellRuntime {
 
     fn show_panel_with_t0(self: &Rc<Self>, t0: Instant) {
         quicklook::cancel_probe();
+        let _ = self.pending_fayt.borrow_mut().take();
         if self.main_hwnd().is_none() {
             return;
         }
@@ -2644,6 +2738,8 @@ impl ShellRuntime {
 
     fn hide_panel(&self) {
         self.cancel_focus_retry_timer();
+        quicklook::clear_fayt_burst();
+        let _ = self.pending_fayt.borrow_mut().take();
         self.last_shown_at.set(None);
         let was_visible = self
             .main_hwnd()
@@ -2710,6 +2806,7 @@ impl ShellRuntime {
     }
 
     fn show_clipboard_panel_with_t0(self: &Rc<Self>, already_visible: bool, t0: Instant) {
+        let _ = self.pending_fayt.borrow_mut().take();
         if self.main_hwnd().is_none() {
             return;
         }
@@ -2935,46 +3032,77 @@ impl ShellRuntime {
             &clipboard_ignored_apps,
         );
         let has_payload = capture.payload.is_some();
-        let source_app = if has_payload {
-            foreground_app_name()
+        let (source_app, source_app_path) = if has_payload {
+            foreground_app_info()
         } else {
-            None
+            (None, None)
         };
         let Ok(mut core) = self.core.try_borrow_mut() else {
             return;
         };
         let outcome = match capture.payload {
             Some(CapturedClipboardPayload::Text(text)) => core
-                .record_system_clipboard_change_with_outcome(
+                .record_system_clipboard_change_with_source_path(
                     seq,
                     capture.sensitive,
                     Some(text),
                     source_app,
+                    source_app_path,
                 ),
             Some(CapturedClipboardPayload::Image {
                 png_bytes,
                 thumbnail_data_uri,
-            }) => core.record_system_clipboard_image_with_outcome(
+            }) => core.record_system_clipboard_image_with_source_path(
                 seq,
                 capture.sensitive,
                 png_bytes,
                 thumbnail_data_uri,
                 source_app,
+                source_app_path,
             ),
             Some(CapturedClipboardPayload::Files(paths)) => core
-                .record_system_clipboard_files_with_outcome(
+                .record_system_clipboard_files_with_source_path(
                     seq,
                     capture.sensitive,
                     paths,
                     source_app,
+                    source_app_path,
                 ),
             None => {
                 core.record_system_clipboard_change_with_outcome(seq, capture.sensitive, None, None)
             }
         };
+        let bg_effects = core.plan_clipboard_capture_effects(&outcome, capture.sensitive);
         let next_expiry = core.next_clipboard_expiry_ms();
         drop(core);
         self.arm_clipboard_expiry_timer(next_expiry);
+        for effect in bg_effects {
+            match effect {
+                HostEffect::RunBackgroundClipboardOcr {
+                    clip_id,
+                    image_path,
+                } => self.enqueue_background_clipboard_ocr(clip_id, image_path),
+                HostEffect::IndexClipboardTexts { vectors_db, items } => {
+                    let engine = self.core.borrow().engine().clone();
+                    let _ = std::thread::Builder::new()
+                        .name("lumen-win-clip-embed-text".to_string())
+                        .spawn(move || {
+                            let _ =
+                                engine.index_clipboard_texts_background(&vectors_db, &items, 16);
+                        });
+                }
+                HostEffect::IndexClipboardImages { vectors_db, items } => {
+                    let engine = self.core.borrow().engine().clone();
+                    let _ = std::thread::Builder::new()
+                        .name("lumen-win-clip-embed-img".to_string())
+                        .spawn(move || {
+                            let _ =
+                                engine.index_clipboard_images_background(&vectors_db, &items, 4);
+                        });
+                }
+                _ => {}
+            }
+        }
         if clipboard_enabled
             && !capture.sensitive
             && !capture.skipped_for_remote_bridge
@@ -2998,7 +3126,14 @@ impl ShellRuntime {
     }
 
     fn sync_quicklook_hook(&self, enabled: bool) {
-        if enabled {
+        let (ql_enabled, fayt_enabled) = {
+            let core = self.core.borrow();
+            let s = core.settings();
+            (s.explorer_quicklook_enabled, s.explorer_fayt_enabled)
+        };
+        let should_install = enabled && (ql_enabled || fayt_enabled);
+        crate::quicklook::set_hook_features(ql_enabled, fayt_enabled, WM_APP_EXPLORER_FAYT);
+        if should_install {
             if self.quicklook_hook.borrow().is_installed() {
                 return;
             }
@@ -3013,19 +3148,270 @@ impl ShellRuntime {
             {
                 let is_zh = self.core.borrow().is_zh();
                 let msg = if is_zh {
-                    format!("启用资源管理器空格快速预览失败：{err}")
+                    format!("启用资源管理器快捷监听失败：{err}")
                 } else {
-                    format!("Failed to enable Explorer Quick Look hook: {err}")
+                    format!("Failed to enable Explorer keyboard hook: {err}")
                 };
                 if self.main_webview.borrow().is_some() {
                     self.send_toast(msg, true);
                 }
             } else {
+                crate::quicklook::set_hook_features(ql_enabled, fayt_enabled, WM_APP_EXPLORER_FAYT);
                 crate::quicklook::set_quicklook_nav_message(WM_APP_QUICKLOOK_NAV);
             }
         } else {
             self.quicklook_hook.borrow_mut().uninstall();
         }
+    }
+
+    fn show_fayt_panel_ready(
+        self: &Rc<Self>,
+        existing_wake_id: Option<u64>,
+        t0_opt: Option<Instant>,
+        pending: PendingFaytWake,
+    ) {
+        let Some(hwnd) = self.main_hwnd() else {
+            return;
+        };
+        let main_exists = self.main_webview.borrow().is_some();
+        let wake_mode = self.webview_idle.borrow().classify_wake_start(main_exists);
+        let wake = self.webview_idle.borrow_mut().on_main_shown();
+        if wake.cancel_idle_timer {
+            self.cancel_idle_timer();
+        }
+        self.cancel_prewarm_timer();
+        if let Some(watcher) = self.low_memory_watcher.borrow_mut().as_mut() {
+            watcher.rearm_if_normal();
+        }
+        if let Err(err) = self.ensure_main_webview() {
+            let _ = self.webview_idle.borrow_mut().on_main_hidden();
+            if let Some(wake_id) = existing_wake_id {
+                self.core
+                    .borrow_mut()
+                    .wake_telemetry_mut()
+                    .cancel_pending(Some(wake_id));
+            }
+            let is_zh = self.core.borrow().is_zh();
+            show_fatal_error_dialog(Some(hwnd), is_zh, &err);
+            return;
+        }
+        if wake.resume_main
+            && let Some(wv) = self.main_webview.borrow().as_ref()
+        {
+            let _ = wv.resume();
+        }
+        let wake_id = existing_wake_id.unwrap_or_else(|| {
+            let t0 = t0_opt.unwrap_or_else(Instant::now);
+            self.core.borrow_mut().wake_telemetry_mut().begin_wake(
+                wake_mode,
+                crate::webview::WakeTriggerKind::Search,
+                t0,
+            )
+        });
+        let dom_ready = self.webview_idle.borrow().is_main_dom_ready();
+        let effects = {
+            let mut core = self.core.borrow_mut();
+            if dom_ready {
+                core.set_pending_wake_id(Some(wake_id));
+            } else {
+                self.pending_wake_id.set(Some(wake_id));
+            }
+            core.activate_explorer_fayt(
+                pending.fg_hwnd,
+                pending.tab_hwnd,
+                pending.folder,
+                pending.text,
+            )
+        };
+        self.reposition_and_resize_main();
+        let effects: Vec<HostEffect> = effects
+            .into_iter()
+            .filter(|e| !matches!(e, HostEffect::ResizePanel))
+            .collect();
+        self.execute_effects(effects);
+        self.core
+            .borrow_mut()
+            .wake_telemetry_mut()
+            .record_host_state_sent(wake_id, Instant::now());
+        if let Some(wv) = self.main_webview.borrow().as_ref() {
+            let _ = wv.set_visible(true);
+        }
+        self.last_shown_at.set(Some(Instant::now()));
+        let used_fg_fallback = {
+            let _fg_guard = CellFlagGuard::enter(&self.acquiring_foreground);
+            acquire_launcher_foreground(hwnd)
+        };
+        self.core
+            .borrow_mut()
+            .wake_telemetry_mut()
+            .record_hwnd_visible(wake_id, Instant::now());
+        if let Some(wv) = self.main_webview.borrow().as_ref() {
+            let _ = wv.focus();
+            if wake.restore_normal_memory {
+                let _ = wv.set_normal_memory_target();
+            }
+        }
+        self.send_to_ui(HostToUi::FocusSearchInput);
+        if wake.resume_main || !dom_ready || used_fg_fallback {
+            self.arm_focus_retry_timer();
+        }
+    }
+
+    fn handle_explorer_fayt_trigger(self: &Rc<Self>, fg_hwnd: isize, tab_hwnd: isize) {
+        let burst = crate::quicklook::take_fayt_burst(fg_hwnd, tab_hwnd);
+        if burst.is_empty() {
+            return;
+        }
+        // 1. If a cold async WebView2 wake is already in flight for this Explorer tab,
+        // append burst characters directly to the pending FAYT payload without re-calling
+        // `on_wake_requested` (which would toggle-cancel the pending wake).
+        {
+            let mut pending_slot = self.pending_fayt.borrow_mut();
+            if let Some(pending) = pending_slot.as_mut()
+                && pending.fg_hwnd == fg_hwnd
+                && pending.tab_hwnd == tab_hwnd
+            {
+                if pending.text.chars().count() < 64 {
+                    pending.text.push_str(&burst);
+                }
+                return;
+            }
+        }
+
+        let main_hwnd = self.main_hwnd();
+        let panel_visible = main_hwnd.is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() });
+        let within_handoff_window = self
+            .last_shown_at
+            .get()
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
+        let already_same_origin = panel_visible
+            && within_handoff_window
+            && self
+                .core
+                .borrow()
+                .explorer_fayt_origin
+                .as_ref()
+                .is_some_and(|origin| origin.hwnd == fg_hwnd && origin.tab_hwnd == tab_hwnd);
+        if already_same_origin {
+            let effects = self.core.borrow_mut().append_explorer_fayt_burst(&burst);
+            self.execute_effects(effects);
+            if let Some(hwnd) = main_hwnd
+                && unsafe { GetForegroundWindow() } != hwnd
+            {
+                let _fg_guard = CellFlagGuard::enter(&self.acquiring_foreground);
+                let _ = acquire_launcher_foreground(hwnd);
+                if let Some(wv) = self.main_webview.borrow().as_ref() {
+                    let _ = wv.focus();
+                }
+                self.send_to_ui(HostToUi::FocusSearchInput);
+            }
+            return;
+        }
+
+        let Some(_hwnd) = main_hwnd else {
+            return;
+        };
+        let t0 = Instant::now();
+        let folder = crate::explorer_fayt::resolve_explorer_tab_folder(fg_hwnd, tab_hwnd);
+        let pending = PendingFaytWake {
+            fg_hwnd,
+            tab_hwnd,
+            folder,
+            text: burst,
+        };
+        let main_exists = self.main_webview.borrow().is_some();
+        if !main_exists {
+            let mode = self.webview_idle.borrow().classify_wake_start(false);
+            let action = self
+                .webview_idle
+                .borrow_mut()
+                .on_wake_requested(false, crate::webview::WakeTriggerKind::Search);
+            match action {
+                crate::webview::WakeInitAction::PromoteInFlight { .. } => {
+                    *self.pending_fayt.borrow_mut() = Some(pending);
+                    if self.pending_wake_id.get().is_none() {
+                        let wake_id = self.core.borrow_mut().wake_telemetry_mut().begin_wake(
+                            mode,
+                            crate::webview::WakeTriggerKind::Search,
+                            t0,
+                        );
+                        self.pending_wake_id.set(Some(wake_id));
+                    }
+                    return;
+                }
+                crate::webview::WakeInitAction::CancelPendingShow => {
+                    // Another non-FAYT wake was already in flight; stage FAYT and do not cancel.
+                    *self.pending_fayt.borrow_mut() = Some(pending);
+                    return;
+                }
+                crate::webview::WakeInitAction::StartForegroundAsync {
+                    generation,
+                    cancel_prewarm_timer,
+                } => {
+                    *self.pending_fayt.borrow_mut() = Some(pending);
+                    if cancel_prewarm_timer {
+                        self.cancel_prewarm_timer();
+                    }
+                    let wake_id = self.core.borrow_mut().wake_telemetry_mut().begin_wake(
+                        crate::webview::WakeStartMode::Cold,
+                        crate::webview::WakeTriggerKind::Search,
+                        t0,
+                    );
+                    self.pending_wake_id.set(Some(wake_id));
+                    self.start_async_main_webview_init(generation);
+                    return;
+                }
+                crate::webview::WakeInitAction::AlreadyReady => {}
+            }
+        }
+        self.show_fayt_panel_ready(None, Some(t0), pending);
+    }
+
+    fn spawn_fayt_folder_walk(&self, generation: u64, folder: PathBuf, cancel: Arc<AtomicBool>) {
+        let tx = self.aux_tx.clone();
+        let hwnd_raw = self.hwnd.get();
+        let stop = Arc::clone(&self.shutdown_flag);
+        let _ = std::thread::Builder::new()
+            .name("lumen-win-fayt-walk".to_string())
+            .spawn(move || {
+                if stop.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                let result = crate::explorer_fayt::walk_unindexed_folder(
+                    &folder,
+                    &cancel,
+                    crate::explorer_fayt::FAYT_WALK_MAX_DEPTH,
+                    crate::explorer_fayt::FAYT_WALK_MAX_ENTRIES,
+                    Duration::from_millis(crate::explorer_fayt::FAYT_WALK_TIME_BUDGET_MS),
+                );
+                if !stop.load(Ordering::Acquire) && !cancel.load(Ordering::Acquire) {
+                    let _ = tx.send(AuxHostEvent::FaytWalkCompleted { generation, result });
+                    post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
+                }
+            });
+    }
+
+    fn spawn_locate_in_explorer(
+        &self,
+        origin: crate::explorer_fayt::ExplorerFaytOrigin,
+        path: String,
+    ) {
+        let tx = self.aux_tx.clone();
+        let hwnd_raw = self.hwnd.get();
+        let _ = std::thread::Builder::new()
+            .name("lumen-win-fayt-locate".to_string())
+            .spawn(move || {
+                let target = PathBuf::from(&path);
+                let handled = crate::explorer_fayt::locate_in_explorer_origin(&origin, &target)
+                    .unwrap_or(false);
+                if !handled {
+                    let fallback_action = if target.is_dir() { "open" } else { "reveal" };
+                    if let Err(err) = perform_deferred_shell_action(fallback_action, &path) {
+                        let _ = tx.send(AuxHostEvent::ActionError(err.to_string()));
+                        post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
+                    }
+                }
+            });
     }
 
     fn show_floating_preview(self: &Rc<Self>, state: PreviewUiState) {
@@ -3961,12 +4347,35 @@ impl ShellRuntime {
                     self.push_settings_snapshot();
                 }
                 AuxHostEvent::ClipboardOcrFinished { clip_id, result } => {
-                    let _ = clip_id;
-                    let effects = self.core.borrow().handle_clipboard_ocr_completed(result);
+                    let effects = self
+                        .core
+                        .borrow_mut()
+                        .handle_clipboard_ocr_completed(&clip_id, result, false);
+                    self.execute_effects(effects);
+                }
+                AuxHostEvent::BackgroundClipboardOcrFinished { clip_id, result } => {
+                    let effects = self
+                        .core
+                        .borrow_mut()
+                        .handle_clipboard_ocr_completed(&clip_id, result, true);
+                    self.execute_effects(effects);
+                }
+                AuxHostEvent::ClipboardEnrichedSearchFinished { generation, hits } => {
+                    let effects = self
+                        .core
+                        .borrow_mut()
+                        .handle_clipboard_enriched_search_completed(generation, hits);
                     self.execute_effects(effects);
                 }
                 AuxHostEvent::BrowserTabCopyResolved { text, toast } => {
                     self.copy_text_with_toast(&text, Some(toast));
+                }
+                AuxHostEvent::FaytWalkCompleted { generation, result } => {
+                    let effects = self
+                        .core
+                        .borrow_mut()
+                        .handle_fayt_walk_completed(generation, result);
+                    self.execute_effects(effects);
                 }
                 AuxHostEvent::ActionError(err) => {
                     self.send_toast(err, true);
@@ -4012,6 +4421,14 @@ impl ShellRuntime {
                     self.set_panel_keybinding_recording(active);
                 }
                 HostEffect::SyncQuickLookHook(enabled) => self.sync_quicklook_hook(enabled),
+                HostEffect::WalkFaytFolder {
+                    generation,
+                    folder,
+                    cancel,
+                } => self.spawn_fayt_folder_walk(generation, folder, cancel),
+                HostEffect::LocateInExplorer { origin, path } => {
+                    self.spawn_locate_in_explorer(origin, path);
+                }
                 HostEffect::PerformShellAction { action_id, path } => {
                     self.spawn_deferred_shell_action(action_id, path);
                 }
@@ -4677,10 +5094,185 @@ impl ShellRuntime {
                 } => {
                     self.spawn_clipboard_ocr(clip_id, image_path);
                 }
+                HostEffect::RunBackgroundClipboardOcr {
+                    clip_id,
+                    image_path,
+                } => {
+                    self.enqueue_background_clipboard_ocr(clip_id, image_path);
+                }
+                HostEffect::ScheduleClipboardEnrichedSearch {
+                    generation,
+                    vectors_db,
+                    request,
+                } => {
+                    self.schedule_clipboard_enriched_search(generation, vectors_db, request);
+                }
+                HostEffect::IndexClipboardTexts { vectors_db, items } => {
+                    let engine = self.core.borrow().engine().clone();
+                    let _ = std::thread::Builder::new()
+                        .name("lumen-win-clip-embed-text".to_string())
+                        .spawn(move || {
+                            let _ =
+                                engine.index_clipboard_texts_background(&vectors_db, &items, 16);
+                        });
+                }
+                HostEffect::IndexClipboardImages { vectors_db, items } => {
+                    let engine = self.core.borrow().engine().clone();
+                    let _ = std::thread::Builder::new()
+                        .name("lumen-win-clip-embed-img".to_string())
+                        .spawn(move || {
+                            let _ =
+                                engine.index_clipboard_images_background(&vectors_db, &items, 4);
+                        });
+                }
                 HostEffect::ExecuteBrowserTabAction { action, target } => {
                     self.spawn_browser_tab_action(action, target);
                 }
             }
+        }
+    }
+
+    fn schedule_clipboard_enriched_search(
+        &self,
+        generation: u64,
+        vectors_db: PathBuf,
+        request: lumen::clipboard_index::ClipboardEnrichedRequest,
+    ) {
+        self.clipboard_enriched_gen
+            .store(generation, Ordering::Release);
+        {
+            let (lock, cvar) = &*self.pending_clipboard_enriched;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(ClipboardEnrichedJob {
+                generation,
+                vectors_db,
+                request,
+            });
+            cvar.notify_all();
+        }
+        if !self.clipboard_enriched_worker_started.replace(true) {
+            let pending = Arc::clone(&self.pending_clipboard_enriched);
+            let latest_gen = Arc::clone(&self.clipboard_enriched_gen);
+            let shutdown_flag = Arc::clone(&self.shutdown_flag);
+            let engine = self.core.borrow().engine().clone();
+            let tx = self.aux_tx.clone();
+            let hwnd_raw = self.hwnd.get();
+            let _ = std::thread::Builder::new()
+                .name("lumen-win-clip-enriched".to_string())
+                .spawn(move || {
+                    const DEBOUNCE: Duration = Duration::from_millis(120);
+                    loop {
+                        let job = {
+                            let (lock, cvar) = &*pending;
+                            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if shutdown_flag.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                if let Some(next) = guard.take() {
+                                    break next;
+                                }
+                                guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            }
+                        };
+                        // Debounce 120ms so rapid typing supersedes intermediate clipboard queries.
+                        let (lock, cvar) = &*pending;
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut current = job;
+                        loop {
+                            if shutdown_flag.load(Ordering::Acquire) {
+                                return;
+                            }
+                            let (next_guard, wait_res) = cvar
+                                .wait_timeout(guard, DEBOUNCE)
+                                .unwrap_or_else(|e| e.into_inner());
+                            guard = next_guard;
+                            if let Some(newer) = guard.take() {
+                                current = newer;
+                                continue;
+                            }
+                            if wait_res.timed_out() {
+                                break;
+                            }
+                        }
+                        drop(guard);
+                        if shutdown_flag.load(Ordering::Acquire)
+                            || latest_gen.load(Ordering::Acquire) != current.generation
+                        {
+                            continue;
+                        }
+                        let hits = engine
+                            .search_clipboard_enriched(&current.vectors_db, &current.request)
+                            .unwrap_or_default();
+                        if !shutdown_flag.load(Ordering::Acquire)
+                            && latest_gen.load(Ordering::Acquire) == current.generation
+                        {
+                            let _ = tx.send(AuxHostEvent::ClipboardEnrichedSearchFinished {
+                                generation: current.generation,
+                                hits,
+                            });
+                            post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
+                        }
+                    }
+                });
+        }
+    }
+
+    fn enqueue_background_clipboard_ocr(&self, clip_id: String, image_path: PathBuf) {
+        {
+            let (lock, cvar) = &*self.pending_clipboard_bg_ocr;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() >= 16 {
+                guard.pop_front();
+            }
+            guard.push_back((clip_id, image_path));
+            cvar.notify_one();
+        }
+        if !self.clipboard_bg_ocr_worker_started.replace(true) {
+            let queue = Arc::clone(&self.pending_clipboard_bg_ocr);
+            let shutdown_flag = Arc::clone(&self.shutdown_flag);
+            let tx = self.aux_tx.clone();
+            let hwnd_raw = self.hwnd.get();
+            let _ = std::thread::Builder::new()
+                .name("lumen-win-clip-bg-ocr".to_string())
+                .spawn(move || {
+                    loop {
+                        let (clip_id, image_path) = {
+                            let (lock, cvar) = &*queue;
+                            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if shutdown_flag.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                if let Some(next) = guard.pop_front() {
+                                    break next;
+                                }
+                                guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            }
+                        };
+                        if shutdown_flag.load(Ordering::Acquire) {
+                            return;
+                        }
+                        // Strict zero-hydration guard before reading image bytes on background thread.
+                        if is_path_cloud_placeholder_or_disallowed(&image_path)
+                            || !crate::paths::is_regular_non_reparse_file(&image_path)
+                        {
+                            continue;
+                        }
+                        let result = std::fs::read(&image_path)
+                            .map_err(|e| e.to_string())
+                            .and_then(|bytes| {
+                                lumen::ocr_image_bytes(&bytes).map_err(|e| e.to_string())
+                            });
+                        if !shutdown_flag.load(Ordering::Acquire) {
+                            let _ = tx.send(AuxHostEvent::BackgroundClipboardOcrFinished {
+                                clip_id,
+                                result,
+                            });
+                            post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
+                        }
+                    }
+                });
         }
     }
 
@@ -4700,6 +5292,8 @@ impl ShellRuntime {
         *self.low_memory_watcher.borrow_mut() = None;
         self.pending_search.1.notify_all();
         self.pending_preview_render.1.notify_all();
+        self.pending_clipboard_enriched.1.notify_all();
+        self.pending_clipboard_bg_ocr.1.notify_all();
         self.pending_show_probe.1.notify_all();
         let hook_raw = self.win_event_hook.replace(0);
         if hook_raw != 0 {
@@ -4941,6 +5535,7 @@ pub fn run_desktop_shell(start_hidden: bool) -> Result<()> {
         webview_idle: RefCell::new(crate::webview::WebViewIdleLifecycle::new()),
         low_memory_watcher: RefCell::new(None),
         pending_wake_id: Cell::new(None),
+        pending_fayt: RefCell::new(None),
         settings_window: SettingsWindow::new(),
         agent_window: AgentWindow::new(),
         agent_rx,
@@ -4961,6 +5556,14 @@ pub fn run_desktop_shell(start_hidden: bool) -> Result<()> {
         search_tx,
         pending_search: Arc::default(),
         pending_preview_render: Arc::new((Mutex::new(None), Condvar::new())),
+        pending_clipboard_enriched: Arc::new((Mutex::new(None), Condvar::new())),
+        clipboard_enriched_gen: Arc::new(AtomicU64::new(0)),
+        clipboard_enriched_worker_started: Cell::new(false),
+        pending_clipboard_bg_ocr: Arc::new((
+            Mutex::new(std::collections::VecDeque::new()),
+            Condvar::new(),
+        )),
+        clipboard_bg_ocr_worker_started: Cell::new(false),
         show_probe_rx,
         show_probe_tx,
         pending_show_probe: Arc::new((Mutex::new(ShowProbeQueue::default()), Condvar::new())),
@@ -5072,7 +5675,12 @@ pub fn run_desktop_shell(start_hidden: bool) -> Result<()> {
     }
     let initial_clip_expiry = runtime.core.borrow().next_clipboard_expiry_ms();
     runtime.arm_clipboard_expiry_timer(initial_clip_expiry);
-    if runtime.core.borrow().settings().explorer_quicklook_enabled {
+    let hook_needed = {
+        let core = runtime.core.borrow();
+        let s = core.settings();
+        s.explorer_quicklook_enabled || s.explorer_fayt_enabled
+    };
+    if hook_needed {
         runtime.sync_quicklook_hook(true);
     }
 
@@ -5385,6 +5993,12 @@ fn handle_main_message(
                     .handle_ui_message(UiToHost::NavigateFloatingPreview { delta });
                 runtime.execute_effects(effects);
             }
+            LRESULT(0)
+        }
+        WM_APP_EXPLORER_FAYT => {
+            let fg_hwnd = wparam.0 as isize;
+            let tab_hwnd = lparam.0;
+            runtime.handle_explorer_fayt_trigger(fg_hwnd, tab_hwnd);
             LRESULT(0)
         }
         WM_APP_WEB_MESSAGE => {

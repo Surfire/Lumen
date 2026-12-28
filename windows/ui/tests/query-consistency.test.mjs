@@ -50,7 +50,15 @@ function createFakeClassList() {
 function createFakeNode(tagName, id = "") {
   const listeners = new Map();
   const attrs = new Map();
-  const style = {};
+  const styleProps = new Map();
+  const style = {
+    setProperty(k, v) {
+      styleProps.set(String(k), String(v));
+    },
+    getPropertyValue(k) {
+      return styleProps.get(String(k)) || "";
+    },
+  };
   const node = {
     nodeType: tagName === "#text" ? 3 : tagName === "#fragment" ? 11 : 1,
     tagName: String(tagName || "DIV").toUpperCase(),
@@ -2240,5 +2248,129 @@ test("multi-select file drag includes paths while single unselected file drag an
     index: 0,
     expected_id: "img:101",
     results_gen: 88,
+  });
+});
+
+test("Right-Arrow opens context menu only at end of input; Left-Arrow exits submenu first then closes root menu (#174)", () => {
+  const { app, document, postedMessages, sendHost } = bootApp();
+
+  const row = makeFileRow("file:1", "Report.pdf", "C:\\Work\\Report.pdf");
+  sendHost({
+    type: "state_update",
+    query: "rep",
+    scope_stack: [],
+    results: [row],
+    selected_index: 0,
+    panel_mode: "search",
+    overlay: { type: "none" },
+    locale: "zh-Hans",
+    query_gen: 1,
+    results_gen: 1,
+    force_query_sync: true,
+  });
+
+  // Caret in middle of search input -> ArrowRight moves caret normally, does NOT open context menu.
+  document.activeElement = app.dom.searchInput;
+  app.dom.searchInput.selectionStart = 1;
+  app.dom.searchInput.selectionEnd = 1;
+  postedMessages.length = 0;
+  document.dispatchEvent({ type: "keydown", key: "ArrowRight", code: "ArrowRight" });
+  assert.equal(
+    postedMessages.some((m) => m.type === "toggle_context_menu"),
+    false,
+    "ArrowRight with caret in middle of text must not open context menu"
+  );
+
+  // Caret at end of search input -> ArrowRight opens Context Action Menu.
+  app.dom.searchInput.selectionStart = 3;
+  app.dom.searchInput.selectionEnd = 3;
+  postedMessages.length = 0;
+  document.dispatchEvent({ type: "keydown", key: "ArrowRight", code: "ArrowRight" });
+  assert.deepEqual(postedMessages.at(-1), { type: "toggle_context_menu" });
+
+  // Inside submenu -> ArrowLeft pops back to root menu first.
+  sendHost({
+    type: "context_menu_update",
+    open: true,
+    items: [
+      { id: "open_in_ai_back", label: "← Back", shortcut: null, destructive: false },
+      { id: "open_in_ai:cursor", label: "Cursor", shortcut: null, destructive: false },
+    ],
+  });
+  postedMessages.length = 0;
+  document.dispatchEvent({ type: "keydown", key: "ArrowLeft", code: "ArrowLeft" });
+  assert.deepEqual(postedMessages.at(-1), {
+    type: "run_context_action",
+    action_id: "open_in_ai_back",
+    path: "C:\\Work\\Report.pdf",
+  });
+
+  // Inside root context menu (no submenu back action) -> ArrowLeft closes context menu.
+  sendHost({
+    type: "context_menu_update",
+    open: true,
+    items: [
+      { id: "locate_in_explorer", label: "Locate in Explorer", shortcut: "Enter", destructive: false },
+      { id: "open", label: "Open", shortcut: null, destructive: false },
+    ],
+  });
+  postedMessages.length = 0;
+  document.dispatchEvent({ type: "keydown", key: "ArrowLeft", code: "ArrowLeft" });
+  assert.deepEqual(postedMessages.at(-1), { type: "toggle_context_menu" });
+});
+
+test("Compact panel_layout syncs data-density, CSS variables, virtual row heights, and FAYT unindexed banner (#175 #174)", () => {
+  const { app, document, postedMessages, sendHost } = bootApp();
+
+  const rows = Array.from({ length: 12 }, (_, i) =>
+    makeFileRow(`file:${i}`, `Doc_${i}.txt`, `D:\\Scratch\\Doc_${i}.txt`)
+  );
+  sendHost({
+    type: "state_update",
+    query: "doc",
+    scope_stack: [{ path: "D:\\Scratch", name: "Scratch" }],
+    results: rows,
+    selected_index: 0,
+    panel_mode: "search",
+    overlay: { type: "none" },
+    locale: "zh-Hans",
+    query_gen: 1,
+    results_gen: 1,
+    force_query_sync: true,
+    fayt_unindexed_folder: "D:\\Scratch",
+    panel_layout: {
+      density: "compact",
+      custom_width: 600,
+      default_width: 600,
+      preview_width: 800,
+      clipboard_width: 620,
+      clipboard_body_height: 270,
+      clipboard_preview_pane_width: 280,
+      header_height: 46,
+      footer_height: 24,
+      row_height: 36,
+      preview_row_height: 50,
+      clipboard_row_height: 36,
+      clipboard_image_row_height: 38,
+      section_header_height: 24,
+      max_visible_rows: 6,
+    },
+  });
+
+  assert.equal(document.body.dataset.density, "compact");
+  assert.equal(document.documentElement.style.getPropertyValue("--lumen-header-h"), "46px");
+  assert.equal(document.documentElement.style.getPropertyValue("--lumen-row-h"), "36px");
+  assert.equal(document.documentElement.style.getPropertyValue("--lumen-preview-row-h"), "50px");
+  assert.equal(document.documentElement.style.getPropertyValue("--lumen-cb-row-h"), "36px");
+  assert.equal(document.documentElement.style.getPropertyValue("--lumen-cb-img-row-h"), "38px");
+  assert.equal(document.documentElement.style.getPropertyValue("--lumen-cb-list-max-w"), "340px");
+
+  // Unindexed FAYT banner renders and posts 1-click add_folder_to_index.
+  assert.equal(app.dom.faytUnindexedBanner.hidden, false);
+  postedMessages.length = 0;
+  app.dom.faytAddIndexBtn.click();
+  assert.deepEqual(postedMessages.at(-1), {
+    type: "add_folder_to_index",
+    path: "D:\\Scratch",
   });
 });

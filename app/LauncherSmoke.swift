@@ -7367,7 +7367,7 @@ final class LauncherSmoke {
         let field = try editor(app)
         try type("?", into: app)
         try key(kVK_Tab, "\t", in: app)
-        try check(field.string == "ai " && !field.string.contains("\t"),
+        try check(field.string == "s:" && !field.string.contains("\t"),
                   "Tab in discovery did not fill selected command: \(field.string.debugDescription)")
         try type("im", into: app)
         try key(kVK_Tab, "\t", in: app)
@@ -10571,8 +10571,15 @@ final class LauncherSmoke {
                   model.query == queryBeforeSubmenuNav,
                   "ArrowLeft in open-in-ai submenu did not return to parent context menu or mutated query")
         try key(kVK_LeftArrow, "", in: app, throughPanel: true)
-        try check(app.contextActions.isOpen && model.query == queryBeforeSubmenuNav,
-                  "ArrowLeft at root context menu closed menu or mutated query")
+        try check(!app.contextActions.isOpen &&
+                  app.searchPresented &&
+                  model.query == queryBeforeSubmenuNav,
+                  "ArrowLeft at root context menu did not close menu or mutated query")
+        try key(kVK_RightArrow, "", in: app, throughPanel: true)
+        try check(app.contextActions.isOpen &&
+                  app.contextActions.items.contains { $0.id == "open-in-ai" } &&
+                  model.query == queryBeforeSubmenuNav,
+                  "ArrowRight at end of query did not reopen root context menu")
         app.contextActions.run(app.contextActions.items.firstIndex(where: { $0.id == "open-in-ai" })!)
         try check(app.contextActions.items.first?.id == "open-in-ai-back",
                   "failed to re-enter open-in-ai submenu for Escape test")
@@ -11999,6 +12006,57 @@ final class LauncherSmoke {
                   (cbTexts.contains("存为短语") || cbTexts.contains("Save as Snippet")) &&
                   !cbTexts.contains("全部清除") && !cbTexts.contains("Clear All"),
                   "ClipboardHistoryView buttons mismatch (recognized: \(cbTexts))")
+
+        // v0.17.0 Clipboard type filter chips + Tab / Shift+Tab cycling + OCR body search + close reset.
+        let cbShell = PanelGeometry.headerHeight + PanelGeometry.footerHeight
+        try check(app.panel.frame.size == CGSize(width: 680, height: cbShell + ClipboardHistoryView.height),
+                  "ClipboardHistoryView height regressed after adding filter bar: \(app.panel.frame.size)")
+        try check(app.commands.clipboardFilterKind == .all,
+                  "Clipboard filter should start on .all")
+        try key(kVK_Tab, "\t", in: app, throughPanel: true)
+        try check(app.commands.clipboardFilterKind == .text,
+                  "Tab in clipboard mode did not cycle .all -> .text (got \(app.commands.clipboardFilterKind))")
+        try key(kVK_Tab, "\t", in: app, throughPanel: true)
+        try check(app.commands.clipboardFilterKind == .image,
+                  "Second Tab in clipboard mode did not cycle .text -> .image (got \(app.commands.clipboardFilterKind))")
+        try key(kVK_Tab, "\t", in: app, throughPanel: true, flags: [.shift])
+        try check(app.commands.clipboardFilterKind == .text,
+                  "Shift+Tab in clipboard mode did not cycle .image -> .text (got \(app.commands.clipboardFilterKind))")
+        // Backspacing `cb ` back to normal search without closing panel must reset clipboardFilterKind to .all.
+        try type("normal", into: app)
+        try check(!app.commands.isClipboardCommand && app.commands.clipboardFilterKind == .all,
+                  "Leaving clipboard mode back to normal search did not reset clipboardFilterKind (got \(app.commands.clipboardFilterKind))")
+        try type("cb ", into: app)
+        try check(app.commands.isClipboardCommand && app.commands.clipboardFilterKind == .all,
+                  "Re-entering clipboard mode after normal search kept stale clipboardFilterKind (got \(app.commands.clipboardFilterKind))")
+        // Inline `图片:发票` overrides UI filter `.text` and matches an image clip via persisted `ocr_text`.
+        let ocrSmokePNG = Data(Self.minimalPNG())
+        if let ocrImg = try clipMgr.store.upsertImage(
+            ocrSmokePNG,
+            thumbnail: ocrSmokePNG,
+            capturedAt: .now,
+            bundleID: "com.apple.Preview",
+            appName: "Preview"
+        )?.item {
+            try check(try clipMgr.store.updateOCRText(id: ocrImg.id, text: "报销电子发票 2026-Q4 编号 INV-7788"),
+                      "failed to persist OCR text in smoke store")
+            let refreshed = try clipMgr.store.items()
+            app.commands.update(.clipboard("图片:发票"), raw: "cb 图片:发票", catalog: LumenCommandCatalog())
+            app.commands.updateClipboard(refreshed, resetSelection: true)
+            try check(app.commands.clipboardEffectiveFilter == .image &&
+                      app.commands.clipboardRows.map(\.id) == [ocrImg.id] &&
+                      app.commands.clipboardMatches[ocrImg.id]?.matchKind == .ocr,
+                      "Inline OCR image filter failed in GUI smoke: filter=\(app.commands.clipboardEffectiveFilter) rows=\(app.commands.clipboardRows.map(\.id))")
+        }
+        app.dismissSearch()
+        try check(app.commands.clipboardFilterKind == .all && app.commands.clipboardMatches.isEmpty,
+                  "Closing panel must reset clipboardFilterKind to .all and clear clipboardMatches")
+
+        app.showSearch()
+        try type("cb ", into: app)
+        try await until("cb reloaded clip for Cmd+K Save as Snippet check") {
+            app.commands.selectedClipboardItem?.text == clipTextForSnippet
+        }
 
         try key(kVK_ANSI_K, "k", in: app, throughPanel: true, flags: [.command])
         guard let saveSnippetIdx = app.contextActions.items.firstIndex(where: { $0.id == "save-as-snippet" }) else {

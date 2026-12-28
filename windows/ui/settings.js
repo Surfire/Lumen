@@ -142,8 +142,14 @@
     aboutOpenKeybindingsBtn: document.getElementById("about-open-keybindings-btn"),
     themeSegmented: document.getElementById("theme-segmented"),
     localeSelect: document.getElementById("locale-select"),
+    panelDensitySegmented: document.getElementById("panel-density-segmented"),
+    panelWidthDetails: document.getElementById("panel-width-details"),
+    panelWidthRange: document.getElementById("panel-width-range"),
+    panelWidthValue: document.getElementById("panel-width-value"),
+    panelWidthResetBtn: document.getElementById("panel-width-reset-btn"),
     fileActionSegmented: document.getElementById("file-action-segmented"),
     explorerQuicklookToggle: document.getElementById("explorer-quicklook-toggle"),
+    explorerFaytToggle: document.getElementById("explorer-fayt-toggle"),
     showRecentFilesToggle: document.getElementById("show-recent-files-toggle"),
     migrationImportBtn: document.getElementById("migration-import-btn"),
     migrationExportBtn: document.getElementById("migration-export-btn"),
@@ -308,6 +314,12 @@
     localOpenAiSaveBtn: document.getElementById("local-openai-save-btn"),
     localOpenAiTestBtn: document.getElementById("local-openai-test-btn"),
     aiDefaultTargetLang: document.getElementById("ai-default-target-lang"),
+    translationStyleSegmented: document.getElementById("translation-style-segmented"),
+    translationCustomPromptDetails: document.getElementById("translation-custom-prompt-details"),
+    translationCustomPromptInput: document.getElementById("translation-custom-prompt-input"),
+    translationCustomPromptCount: document.getElementById("translation-custom-prompt-count"),
+    translationCustomPromptSaveBtn: document.getElementById("translation-custom-prompt-save-btn"),
+    translationCustomPromptResetBtn: document.getElementById("translation-custom-prompt-reset-btn"),
     aiDiscoverMiraBtn: document.getElementById("ai-discover-mira-btn"),
     aiDiscoverMiraStatus: document.getElementById("ai-discover-mira-status"),
     aiNewProviderBtn: document.getElementById("ai-new-provider-btn"),
@@ -459,8 +471,8 @@
     backdrop_active: false,
     clipboard_enabled: false,
     clipboard_migration_pending: false,
-    clipboard_feedback_sound: true,
-    clipboard_feedback_hud: true,
+    clipboard_feedback_sound: false,
+    clipboard_feedback_hud: false,
     clipboard_limit: 200,
     clipboard_ignored_apps: [],
     clipboard_items: [],
@@ -469,6 +481,14 @@
     currency_auto_refresh: true,
     currency_updated_at: null,
     explorer_quicklook_enabled: true,
+    explorer_fayt_enabled: false,
+    panel_layout: {
+      density: "standard",
+      custom_width: null,
+      default_width: 680,
+    },
+    translation_style: "standard",
+    translation_custom_prompt: "",
     snippets: [],
     pending_snippet_prefill: null,
     index_scope: {
@@ -2311,6 +2331,25 @@
       (window.LumenI18n && snapshot.locale && window.LumenI18n.parseTag(snapshot.locale)) ||
       "";
 
+    const panelLayout = (snapshot.panel_layout && typeof snapshot.panel_layout === "object")
+      ? snapshot.panel_layout
+      : { density: "standard", custom_width: null, default_width: 680 };
+    const activeDensity = String(panelLayout.density || "standard").toLowerCase();
+    if (dom.panelDensitySegmented) {
+      dom.panelDensitySegmented.querySelectorAll(".seg-btn").forEach((btn) => {
+        btn.classList.toggle("is-active", btn.dataset.density === activeDensity);
+      });
+    }
+    const effectiveWidth = Number(panelLayout.custom_width || panelLayout.default_width) || 680;
+    if (dom.panelWidthRange && document.activeElement !== dom.panelWidthRange) {
+      dom.panelWidthRange.value = String(Math.max(520, Math.min(820, effectiveWidth)));
+    }
+    if (dom.panelWidthValue) {
+      dom.panelWidthValue.textContent = panelLayout.custom_width
+        ? `${panelLayout.custom_width} px`
+        : `${t("自动", "Auto")} (${effectiveWidth} px)`;
+    }
+
     const activeFileAction = String(snapshot.default_file_action || "open").toLowerCase();
     dom.fileActionSegmented.querySelectorAll(".seg-btn").forEach((btn) => {
       btn.classList.toggle("is-active", btn.dataset.fileAction === activeFileAction);
@@ -2319,6 +2358,9 @@
     if (dom.explorerQuicklookToggle) {
       dom.explorerQuicklookToggle.checked = snapshot.explorer_quicklook_enabled !== false;
     }
+    if (dom.explorerFaytToggle) {
+      dom.explorerFaytToggle.checked = Boolean(snapshot.explorer_fayt_enabled);
+    }
     if (dom.showRecentFilesToggle) {
       dom.showRecentFilesToggle.checked = Boolean(snapshot.show_recent_files);
     }
@@ -2326,10 +2368,10 @@
     dom.selectionEnabledToggle.checked = Boolean(snapshot.selection_enabled);
     dom.clipboardEnabledToggle.checked = Boolean(snapshot.clipboard_enabled);
     if (dom.clipboardFeedbackSoundToggle) {
-      dom.clipboardFeedbackSoundToggle.checked = snapshot.clipboard_feedback_sound !== false;
+      dom.clipboardFeedbackSoundToggle.checked = Boolean(snapshot.clipboard_feedback_sound);
     }
     if (dom.clipboardFeedbackHudToggle) {
-      dom.clipboardFeedbackHudToggle.checked = snapshot.clipboard_feedback_hud !== false;
+      dom.clipboardFeedbackHudToggle.checked = Boolean(snapshot.clipboard_feedback_hud);
     }
     if (dom.clipDeleteConfirm) {
       dom.clipDeleteConfirm.checked = !snapshot.skip_clip_delete_confirmation;
@@ -3911,6 +3953,26 @@
     }
     dom.aiDefaultTargetLang.value = normalizeTargetLang(snapshot.translation_target_lang);
 
+    const activeTranslationStyle = String(snapshot.translation_style || "standard").toLowerCase();
+    if (dom.translationStyleSegmented) {
+      dom.translationStyleSegmented.querySelectorAll(".seg-btn").forEach((btn) => {
+        btn.classList.toggle("is-active", btn.dataset.style === activeTranslationStyle);
+      });
+    }
+    const savedCustomPrompt = String(snapshot.translation_custom_prompt || "");
+    if (
+      dom.translationCustomPromptInput &&
+      document.activeElement !== dom.translationCustomPromptInput
+    ) {
+      dom.translationCustomPromptInput.value = savedCustomPrompt;
+    }
+    if (dom.translationCustomPromptCount) {
+      const curLen = dom.translationCustomPromptInput
+        ? dom.translationCustomPromptInput.value.length
+        : savedCustomPrompt.length;
+      dom.translationCustomPromptCount.textContent = `${curLen} / 600`;
+    }
+
     const providers = Array.isArray(snapshot.ai_providers) ? snapshot.ai_providers : [];
     dom.aiProvidersList.textContent = "";
     if (providers.length === 0) {
@@ -5038,10 +5100,10 @@
   function commitClipboardFeedback() {
     const sound = dom.clipboardFeedbackSoundToggle
       ? Boolean(dom.clipboardFeedbackSoundToggle.checked)
-      : snapshot.clipboard_feedback_sound !== false;
+      : Boolean(snapshot.clipboard_feedback_sound);
     const hud = dom.clipboardFeedbackHudToggle
       ? Boolean(dom.clipboardFeedbackHudToggle.checked)
-      : snapshot.clipboard_feedback_hud !== false;
+      : Boolean(snapshot.clipboard_feedback_hud);
     snapshot.clipboard_feedback_sound = sound;
     snapshot.clipboard_feedback_hud = hud;
     postToHost({
@@ -5513,6 +5575,61 @@
       postToHost({ type: "set_locale", locale: dom.localeSelect.value || null });
     });
 
+    const currentPanelDensity = () => {
+      if (dom.panelDensitySegmented) {
+        const active = dom.panelDensitySegmented.querySelector(".seg-btn.is-active");
+        if (active && active.dataset.density) return active.dataset.density;
+      }
+      return (snapshot && snapshot.panel_layout && snapshot.panel_layout.density) || "standard";
+    };
+
+    const currentPanelCustomWidth = () => {
+      return snapshot && snapshot.panel_layout && snapshot.panel_layout.custom_width
+        ? Number(snapshot.panel_layout.custom_width)
+        : null;
+    };
+
+    if (dom.panelDensitySegmented) {
+      dom.panelDensitySegmented.addEventListener("click", (e) => {
+        const btn = e.target.closest(".seg-btn");
+        if (!btn || !btn.dataset.density) return;
+        dom.panelDensitySegmented.querySelectorAll(".seg-btn").forEach((el) => {
+          el.classList.toggle("is-active", el === btn);
+        });
+        postToHost({
+          type: "set_panel_layout",
+          density: btn.dataset.density,
+          custom_width: currentPanelCustomWidth(),
+        });
+      });
+    }
+
+    if (dom.panelWidthRange) {
+      dom.panelWidthRange.addEventListener("input", () => {
+        if (dom.panelWidthValue) {
+          dom.panelWidthValue.textContent = `${dom.panelWidthRange.value} px`;
+        }
+      });
+      dom.panelWidthRange.addEventListener("change", () => {
+        const width = Math.max(520, Math.min(820, Number(dom.panelWidthRange.value) || 680));
+        postToHost({
+          type: "set_panel_layout",
+          density: currentPanelDensity(),
+          custom_width: width,
+        });
+      });
+    }
+
+    if (dom.panelWidthResetBtn) {
+      dom.panelWidthResetBtn.addEventListener("click", () => {
+        postToHost({
+          type: "set_panel_layout",
+          density: currentPanelDensity(),
+          custom_width: null,
+        });
+      });
+    }
+
     dom.fileActionSegmented.addEventListener("click", (e) => {
       const btn = e.target.closest(".seg-btn");
       if (!btn || !btn.dataset.fileAction) return;
@@ -5524,6 +5641,14 @@
         postToHost({
           type: "set_explorer_quicklook_enabled",
           enabled: dom.explorerQuicklookToggle.checked,
+        });
+      });
+    }
+    if (dom.explorerFaytToggle) {
+      dom.explorerFaytToggle.addEventListener("change", () => {
+        postToHost({
+          type: "set_explorer_fayt_enabled",
+          enabled: dom.explorerFaytToggle.checked,
         });
       });
     }
@@ -6087,6 +6212,66 @@
     dom.aiDefaultTargetLang.addEventListener("change", () => {
       postToHost({ type: "set_translation_target_lang", lang: dom.aiDefaultTargetLang.value });
     });
+
+    const currentTranslationStyle = () => {
+      if (dom.translationStyleSegmented) {
+        const active = dom.translationStyleSegmented.querySelector(".seg-btn.is-active");
+        if (active && active.dataset.style) return active.dataset.style;
+      }
+      return (snapshot && snapshot.translation_style) || "standard";
+    };
+
+    const currentTranslationCustomPrompt = () =>
+      dom.translationCustomPromptInput ? dom.translationCustomPromptInput.value : "";
+
+    if (dom.translationStyleSegmented) {
+      dom.translationStyleSegmented.addEventListener("click", (e) => {
+        const btn = e.target.closest(".seg-btn");
+        if (!btn || !btn.dataset.style) return;
+        dom.translationStyleSegmented.querySelectorAll(".seg-btn").forEach((el) => {
+          el.classList.toggle("is-active", el === btn);
+        });
+        postToHost({
+          type: "set_translation_prompt_config",
+          style: btn.dataset.style,
+          custom_prompt: currentTranslationCustomPrompt(),
+        });
+      });
+    }
+
+    if (dom.translationCustomPromptInput) {
+      dom.translationCustomPromptInput.addEventListener("input", () => {
+        if (dom.translationCustomPromptCount) {
+          dom.translationCustomPromptCount.textContent = `${dom.translationCustomPromptInput.value.length} / 600`;
+        }
+      });
+    }
+
+    if (dom.translationCustomPromptSaveBtn) {
+      dom.translationCustomPromptSaveBtn.addEventListener("click", () => {
+        postToHost({
+          type: "set_translation_prompt_config",
+          style: currentTranslationStyle(),
+          custom_prompt: currentTranslationCustomPrompt(),
+        });
+      });
+    }
+
+    if (dom.translationCustomPromptResetBtn) {
+      dom.translationCustomPromptResetBtn.addEventListener("click", () => {
+        if (dom.translationCustomPromptInput) {
+          dom.translationCustomPromptInput.value = "";
+        }
+        if (dom.translationCustomPromptCount) {
+          dom.translationCustomPromptCount.textContent = "0 / 600";
+        }
+        postToHost({
+          type: "set_translation_prompt_config",
+          style: currentTranslationStyle(),
+          custom_prompt: "",
+        });
+      });
+    }
 
     dom.aiNewProviderBtn.addEventListener("click", () => {
       loadProviderIntoForm(null);

@@ -35,7 +35,22 @@ final class PanelGeometryController {
 
     static func clampedSearchPanelFrame(_ proposedFrame: NSRect, visibleFrame: NSRect) -> NSRect {
         var frame = proposedFrame
-        frame.size.width = min(frame.size.width, visibleFrame.width)
+        let originalCenterX = frame.midX
+        let originalTopY = frame.maxY
+        if visibleFrame.width > 0 {
+            let maxWidth = max(min(visibleFrame.width, 320), floor(visibleFrame.width * 0.92))
+            if frame.size.width > maxWidth {
+                frame.size.width = maxWidth
+                frame.origin.x = originalCenterX - frame.size.width / 2
+            }
+        }
+        if visibleFrame.height > 0 {
+            let maxHeight = max(min(visibleFrame.height, 120), floor(visibleFrame.height * 0.85))
+            if frame.size.height > maxHeight {
+                frame.size.height = maxHeight
+                frame.origin.y = originalTopY - frame.size.height
+            }
+        }
         frame.origin.x = min(max(frame.origin.x, visibleFrame.minX), max(visibleFrame.minX, visibleFrame.maxX - frame.width))
         if frame.minY < visibleFrame.minY { frame.origin.y = visibleFrame.minY }
         if frame.maxY > visibleFrame.maxY { frame.origin.y = visibleFrame.maxY - frame.height }
@@ -190,7 +205,6 @@ final class PanelGeometryController {
         var frame = panel.frame
         let widthDelta = target.width - frame.width
         let heightDelta = target.height - frame.height
-        guard widthDelta != 0 || heightDelta != 0 else { return }
         frame.origin.x -= widthDelta / 2
         frame.origin.y -= heightDelta
         frame.size = target

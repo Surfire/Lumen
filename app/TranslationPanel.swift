@@ -275,6 +275,7 @@ struct TranslationSettingsView: View {
     let chinese: Bool
     @FocusState private var apiKeyFieldFocused: Bool
     @State private var webToolsExpanded = false
+    @State private var customPromptExpanded = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -460,12 +461,134 @@ struct TranslationSettingsView: View {
                 .padding(.top, 2)
                 .accessibilityHidden(true)
 
+            translationPromptSection
+
+            Rectangle()
+                .fill(LumenTheme.hairline(contrast: contrast))
+                .frame(height: 1)
+                .padding(.top, 2)
+                .accessibilityHidden(true)
+
             agentWebToolsDisclosure
         }
         .onAppear {
             if model.webSearchSettings.enabled {
                 webToolsExpanded = true
             }
+            if !model.customTranslationPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                customPromptExpanded = true
+            }
+        }
+    }
+
+    private var translationPromptSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(t("翻译风格", "TRANSLATION STYLE").uppercased())
+                        .font(.system(size: 10, weight: .semibold))
+                        .tracking(0.8)
+                        .foregroundStyle(LumenTheme.textTertiary)
+                    Text(translationStyleCaption)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(LumenTheme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                Picker(t("翻译风格", "Translation Style"), selection: Binding(
+                    get: { model.translationStyle },
+                    set: { model.setTranslationStyle($0) }
+                )) {
+                    Text(t("标准", "Standard")).tag(TranslationStyle.standard)
+                    Text(t("技术文档", "Technical")).tag(TranslationStyle.technical)
+                    Text(t("润色", "Polished")).tag(TranslationStyle.polished)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 240)
+                .accessibilityIdentifier("translation-style-picker")
+            }
+
+            DisclosureGroup(isExpanded: $customPromptExpanded) {
+                VStack(alignment: .leading, spacing: 8) {
+                    ZStack(alignment: .topLeading) {
+                        TextEditor(text: Binding(
+                            get: { model.customTranslationPrompt },
+                            set: { model.setCustomTranslationPrompt($0) }
+                        ))
+                        .font(.system(size: 12))
+                        .foregroundStyle(LumenTheme.textPrimary)
+                        .scrollContentBackground(.hidden)
+                        .padding(6)
+                        .frame(minHeight: 72, maxHeight: 110)
+                        .background(
+                            RoundedRectangle(cornerRadius: LumenTheme.cornerMD, style: .continuous)
+                                .fill(LumenTheme.inputBackground)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: LumenTheme.cornerMD, style: .continuous)
+                                .strokeBorder(LumenTheme.inputBorder(contrast: contrast), lineWidth: contrast == .increased ? 1 : 0.75)
+                                .allowsHitTesting(false)
+                        )
+                        .accessibilityIdentifier("translation-custom-prompt-editor")
+
+                        if model.customTranslationPrompt.isEmpty {
+                            Text(t("例如：保留常见英文术语不翻译，语气温和简洁。",
+                                   "e.g. Keep common technical terms in English; use a concise, natural tone."))
+                                .font(.system(size: 12))
+                                .foregroundStyle(LumenTheme.textTertiary)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 10)
+                                .allowsHitTesting(false)
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        Text("\(model.customTranslationPrompt.unicodeScalars.count) / \(TranslationClient.maxCustomPromptChars)")
+                            .font(.system(size: 11).monospacedDigit())
+                            .foregroundStyle(LumenTheme.textTertiary)
+                        Spacer()
+                        Button(t("恢复默认", "Reset")) {
+                            model.resetCustomTranslationPrompt()
+                        }
+                        .buttonStyle(TranslationSecondaryButtonStyle())
+                        .disabled(model.customTranslationPrompt.isEmpty)
+                        .accessibilityIdentifier("translation-custom-prompt-reset")
+                    }
+                }
+                .padding(.top, 8)
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "text.quote")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(model.customTranslationPrompt.isEmpty ? LumenTheme.textSecondary : LumenTheme.amber)
+                        .accessibilityHidden(true)
+                    Text(t("自定义翻译提示词（高级）", "Custom Translation Prompt (Advanced)"))
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(LumenTheme.textPrimary)
+                    Spacer()
+                    if !model.customTranslationPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text(t("已自定义", "Custom"))
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(LumenTheme.amber)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(LumenTheme.wellBackground, in: Capsule())
+                    }
+                }
+            }
+            .accessibilityIdentifier("translation-custom-prompt-disclosure")
+        }
+    }
+
+    private var translationStyleCaption: String {
+        switch model.translationStyle {
+        case .standard:
+            return t("忠实直译，保留原文结构与格式。", "Accurate, faithful translation preserving structure and formatting.")
+        case .technical:
+            return t("技术文档风格，保留常见 API、代码与英文术语。", "Technical documentation style preserving APIs, commands, and standard terms.")
+        case .polished:
+            return t("自然地道润色，适合邮件与正式书面表达。", "Idiomatic, polished prose suited for professional writing.")
         }
     }
 

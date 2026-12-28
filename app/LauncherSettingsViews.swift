@@ -796,42 +796,46 @@ struct LauncherSettings: View {
         .settingsSearchAnchor("settings-sec-startup", highlighted: highlightedAnchorID)
 
         LumenSettingsCard(title: model.t("外观与行为", "Appearance & Behavior"), icon: "slider.horizontal.3") {
-            HStack(alignment: .top, spacing: 12) {
-                LumenSettingsWell(padding: 12) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        wellKicker(model.t("外观主题", "Appearance"))
-                        Picker(model.t("外观", "Appearance"),
-                               selection: Binding(get: { model.appearanceMode }, set: { model.setAppearanceMode($0) })) {
-                            Text(model.t("跟随系统", "System")).tag(AppearanceMode.system)
-                            Text(model.t("浅色", "Light")).tag(AppearanceMode.light)
-                            Text(model.t("深色", "Dark")).tag(AppearanceMode.dark)
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                        .accessibilityIdentifier("settings.appearance")
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .topLeading)
-
-                LumenSettingsWell(padding: 12) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        wellKicker(model.tr("settings.language.title"))
-                        Picker(model.tr("settings.language.title"),
-                               selection: Binding(
-                                   get: { LumenLocale.normalizeSetting(model.language) },
-                                   set: { model.set(\.language, to: $0) }
-                               )) {
-                            Text(model.tr("settings.language.system")).tag("system")
-                            ForEach(LumenLocale.allCases) { loc in
-                                Text(loc.nativeName).tag(loc.rawValue)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top, spacing: 12) {
+                    LumenSettingsWell(padding: 12) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            wellKicker(model.t("外观主题", "Appearance"))
+                            Picker(model.t("外观", "Appearance"),
+                                   selection: Binding(get: { model.appearanceMode }, set: { model.setAppearanceMode($0) })) {
+                                Text(model.t("跟随系统", "System")).tag(AppearanceMode.system)
+                                Text(model.t("浅色", "Light")).tag(AppearanceMode.light)
+                                Text(model.t("深色", "Dark")).tag(AppearanceMode.dark)
                             }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            .accessibilityIdentifier("settings.appearance")
                         }
-                        .labelsHidden()
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .accessibilityIdentifier("settings.language")
                     }
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
+
+                    LumenSettingsWell(padding: 12) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            wellKicker(model.tr("settings.language.title"))
+                            Picker(model.tr("settings.language.title"),
+                                   selection: Binding(
+                                       get: { LumenLocale.normalizeSetting(model.language) },
+                                       set: { model.set(\.language, to: $0) }
+                                   )) {
+                                Text(model.tr("settings.language.system")).tag("system")
+                                ForEach(LumenLocale.allCases) { loc in
+                                    Text(loc.nativeName).tag(loc.rawValue)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .accessibilityIdentifier("settings.language")
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
                 }
-                .frame(maxWidth: .infinity, alignment: .topLeading)
+
+                PanelWindowSizeWell(model: model)
             }
             .settingsSearchAnchor("settings-sec-appearance", highlighted: highlightedAnchorID, cornerRadius: LumenTheme.cornerMD)
 
@@ -3225,6 +3229,107 @@ private struct SearchSourcesSettingsCard: View {
                 .accessibilityIdentifier("settings.personal.\(scope.rawValue)")
             }
             .fixedSize()
+        }
+    }
+}
+
+@MainActor
+private struct PanelWindowSizeWell: View {
+    @ObservedObject var model: Launcher
+    @State private var customWidthExpanded = false
+
+    private var activeWidth: Int {
+        model.panelLayoutMetrics.default_width
+    }
+
+    var body: some View {
+        LumenSettingsWell(padding: 12) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(model.t("窗口尺寸", "Window Size"))
+                            .font(.system(size: 10, weight: .semibold))
+                            .tracking(0.8)
+                            .foregroundStyle(SettingsTheme.textTertiary)
+                        Text(model.panelDensity == .compact
+                             ? model.t("紧凑布局，适合笔记本与小屏", "Compact footprint for laptops and smaller displays")
+                             : model.t("标准布局，默认宽度 680 pt", "Standard layout with 680 pt default width"))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(SettingsTheme.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 8)
+                    Picker(model.t("窗口尺寸", "Window Size"),
+                           selection: Binding(
+                               get: { model.panelDensity },
+                               set: { model.setPanelDensity($0) }
+                           )) {
+                        Text(model.t("紧凑", "Compact")).tag(PanelDensity.compact)
+                        Text(model.t("标准", "Standard")).tag(PanelDensity.standard)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 170)
+                    .accessibilityIdentifier("settings.panel-density")
+                }
+
+                Divider().overlay(SettingsTheme.hairline)
+
+                DisclosureGroup(isExpanded: $customWidthExpanded) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 10) {
+                            Slider(
+                                value: Binding(
+                                    get: { Double(activeWidth) },
+                                    set: { model.setPanelCustomWidth(Int($0.rounded())) }
+                                ),
+                                in: Double(PanelGeometry.minCustomWidth)...Double(PanelGeometry.maxCustomWidth),
+                                step: 10
+                            )
+                            .accessibilityIdentifier("settings.panel-custom-width-slider")
+
+                            Text(model.panelCustomWidth == nil
+                                 ? model.t("\(activeWidth) pt（自动）", "\(activeWidth) pt (Auto)")
+                                 : "\(activeWidth) pt")
+                                .font(.system(size: 12, weight: .medium).monospacedDigit())
+                                .foregroundStyle(SettingsTheme.textPrimary)
+                                .frame(minWidth: 88, alignment: .trailing)
+                                .accessibilityIdentifier("settings.panel-custom-width-value")
+
+                            Button(model.t("恢复自动", "Auto")) {
+                                model.setPanelCustomWidth(nil)
+                            }
+                            .buttonStyle(LumenSecondaryButtonStyle())
+                            .disabled(model.panelCustomWidth == nil)
+                            .accessibilityIdentifier("settings.panel-custom-width-reset")
+                        }
+                        Text(model.t("范围 520–820 pt；过宽时仍会自动适配当前屏幕可用区域。",
+                                     "Range 520–820 pt; automatically clamps to the active display's visible area."))
+                            .font(.system(size: 11))
+                            .foregroundStyle(SettingsTheme.textTertiary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.top, 6)
+                } label: {
+                    HStack(spacing: 6) {
+                        Text(model.t("自定义面板宽度", "Custom Panel Width"))
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(SettingsTheme.textPrimary)
+                        Spacer()
+                        Text(model.panelCustomWidth == nil
+                             ? model.t("自动 (\(activeWidth) pt)", "Auto (\(activeWidth) pt)")
+                             : "\(activeWidth) pt")
+                            .font(.system(size: 11, weight: .medium).monospacedDigit())
+                            .foregroundStyle(SettingsTheme.textTertiary)
+                    }
+                }
+                .accessibilityIdentifier("settings.panel-custom-width-disclosure")
+            }
+        }
+        .onAppear {
+            if model.panelCustomWidth != nil {
+                customWidthExpanded = true
+            }
         }
     }
 }

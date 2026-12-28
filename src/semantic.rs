@@ -2188,6 +2188,14 @@ impl GemmaQuery {
 
 pub type SemanticSearchSession = GemmaSearchSession;
 
+pub(crate) struct EncodedClipboardQuery {
+    pub(crate) model_id: String,
+    #[allow(dead_code)]
+    pub(crate) dims: usize,
+    pub(crate) vector: Vec<f32>,
+    pub(crate) is_builtin_gemma: bool,
+}
+
 struct TextSearchState {
     conn: Connection,
     matrix: QuantizedMatrixCache<Paragraph>,
@@ -3001,6 +3009,115 @@ impl GemmaSearchSession {
             && let Some(img) = guard.as_mut()
         {
             img.last_image_query = None;
+        }
+    }
+
+    /// Encode a clipboard text query under `worker` lock only (never touching document
+    /// matrix locks).
+    pub(crate) fn encode_clipboard_text_query(
+        &self,
+        query: &str,
+    ) -> Result<Option<EncodedClipboardQuery>> {
+        let query = query.trim();
+        if query.is_empty() || query.len() > 512 || !crate::query_allows_semantic(query) {
+            return Ok(None);
+        }
+        let mut worker = self
+            .worker
+            .lock()
+            .map_err(|_| anyhow::anyhow!("semantic worker lock poisoned"))?;
+        match &mut *worker {
+            GemmaQuery::LocalOpenAi {
+                worker,
+                model_id,
+                dims,
+                ..
+            } => {
+                let vector = match worker.encode_query(query) {
+                    Ok(vector) => vector,
+                    Err(error) if error.is::<Unencodable>() => return Ok(None),
+                    Err(error) => return Err(error),
+                };
+                ensure!(
+                    vector.len() == *dims,
+                    "local OpenAI query vector dimensions ({}) differ from expected ({dims})",
+                    vector.len()
+                );
+                Ok(Some(EncodedClipboardQuery {
+                    model_id: model_id.clone(),
+                    dims: *dims,
+                    vector,
+                    is_builtin_gemma: false,
+                }))
+            }
+            GemmaQuery::Worker(worker) => {
+                let vector = match worker.encode(Role::Query, query) {
+                    Ok(vector) => vector,
+                    Err(error) if error.is::<Unencodable>() => return Ok(None),
+                    Err(error) => return Err(error),
+                };
+                let dims = vector.len();
+                Ok(Some(EncodedClipboardQuery {
+                    model_id: gemma::ID.to_owned(),
+                    dims,
+                    vector,
+                    is_builtin_gemma: true,
+                }))
+            }
+            #[cfg(test)]
+            GemmaQuery::Fixture(encode) => {
+                let vector = encode();
+                let dims = vector.len();
+                Ok(Some(EncodedClipboardQuery {
+                    model_id: gemma::ID.to_owned(),
+                    dims,
+                    vector,
+                    is_builtin_gemma: true,
+                }))
+            }
+        }
+    }
+
+    /// Encode a clipboard image query using the built-in Gemma text tower (never loads `mmproj`),
+    /// applying single-Han visual expansion via `image_search::image_query`.
+    pub(crate) fn encode_clipboard_image_query(&self, query: &str) -> Result<Option<Vec<f32>>> {
+        let query = query.trim();
+        if query.is_empty() || query.len() > 512 || !crate::query_allows_semantic(query) {
+            return Ok(None);
+        }
+        let prompt = crate::image_search::image_query(query);
+        let mut worker = self
+            .worker
+            .lock()
+            .map_err(|_| anyhow::anyhow!("semantic worker lock poisoned"))?;
+        match &mut *worker {
+            GemmaQuery::LocalOpenAi { image_backend, .. } => {
+                if !image_backend.ensure_started()? {
+                    self.image_worker_ready.store(false, Ordering::Release);
+                    return Ok(None);
+                }
+                self.image_worker_ready.store(true, Ordering::Release);
+                match image_backend {
+                    LocalOpenAiImageBackend::None | LocalOpenAiImageBackend::LazyHome(_) => {
+                        self.image_worker_ready.store(false, Ordering::Release);
+                        Ok(None)
+                    }
+                    LocalOpenAiImageBackend::Ready(w) => {
+                        match w.encode(Role::Query, prompt.as_ref()) {
+                            Ok(vector) => Ok(Some(vector)),
+                            Err(error) if error.is::<Unencodable>() => Ok(None),
+                            Err(error) => Err(error),
+                        }
+                    }
+                    #[cfg(test)]
+                    LocalOpenAiImageBackend::Fixture(encode) => Ok(Some(encode())),
+                }
+            }
+            other => match other.encode(prompt.as_ref()) {
+                Ok(vector) => Ok(Some(vector)),
+                Err(error) if error.is::<Unencodable>() => Ok(None),
+                Err(error) => Err(error),
+            },
         }
     }
 }

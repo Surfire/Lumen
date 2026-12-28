@@ -1346,5 +1346,19 @@
   "onboarding.tour_reopen_btn": "打开 30 秒功能速览",
   "onboarding.tour_card1_title": "毫秒全盘检索与即时预览",
   "onboarding.tour_card2_title": "智能分屏、切标签页与高效剪贴板",
-  "onboarding.tour_card3_title": "离线搜图、目录问答与命令面板"
+  "onboarding.tour_card3_title": "离线搜图、目录问答与命令面板",
+  "clipboard.filter.aria": "剪贴板类型筛选",
+  "clipboard.filter.all": "全部",
+  "clipboard.filter.text": "文本",
+  "clipboard.filter.image": "图片",
+  "clipboard.filter.file": "文件",
+  "clipboard.filter.pinned": "置顶",
+  "clipboard.filter.tab_hint": "切类型",
+  "clipboard.match.body": "正文",
+  "clipboard.match.ocr": "图内文字",
+  "clipboard.match.file_body": "文件正文",
+  "clipboard.match.semantic_text": "语义",
+  "clipboard.match.semantic_image": "搜图",
+  "clipboard.ocr.recognized_title": "识别文字（离线 OCR）",
+  "clipboard.ocr.copy_text": "复制文字"
 }

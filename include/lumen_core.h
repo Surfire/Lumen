@@ -140,6 +140,27 @@ char *lumen_domain_window_layout_json(const char *request_json);
  * lumen-domain::clipboard_policy. NULL or invalid UTF-8 safely returns false. */
 bool lumen_is_sensitive_clipboard_text(const char *text);
 
+/* Pure-Rust clipboard query parsing, multi-field lexical search, and lexical+enriched fusion
+ * via lumen-domain::clipboard_search (zero I/O, zero UI deps).
+ * request_json:
+ *   - {"op":"parse","query":str,"ui_filter"?:"all"|"text"|"image"|"file"|"pinned"}
+ *   - {"op":"lexical","query":str,"ui_filter"?:str,"items":[ClipboardLexicalCandidate],"limit"?:usize}
+ *   - {"op":"fuse","lexical":[ClipboardSearchHit],"enriched":[ClipboardSearchHit],"limit"?:usize}
+ * Replies carry {"result":...} or {"error":str}. Free every reply with lumen_string_free. */
+char *lumen_domain_clipboard_search_json(const char *request_json);
+
+/* Background clipboard vector cache management (clipboard-vectors.sqlite, 0600, secure_delete=ON).
+ * Never embeds sensitive clipboard items (secrets/API keys/JWTs/PEM/OTPs) and drops embedding
+ * workers immediately after each batch (zero idle RAM).
+ * request_json:
+ *   - {"op":"index_texts"|"index_images"|"delete"|"prune"|"clear",
+ *      "vectors_db_path":str,"gemma_home"?:str,"projector"?:str,"openai_url"?:str,
+ *      "openai_model"?:str,"allow_lan_http"?:bool,"max_batch"?:usize,
+ *      "ids"?:[str],"texts"?:[{"id":str,"digest":str,"text":str,"sensitive"?:bool}],
+ *      "images"?:[{"id":str,"digest":str,"png_b64"?:str,"image_path"?:str}]}
+ * Replies carry {"result":{"processed":usize}} or {"error":str}. Free with lumen_string_free. */
+char *lumen_clipboard_index_json(const char *request_json);
+
 /* Score and rank open browser tabs against query via lumen-domain::browser_tabs.
  * tabs_json is a NUL-terminated UTF-8 JSON array of BrowserTab objects; query is a
  * NUL-terminated UTF-8 query string ("" lists active-first tabs when main_search_blend is false).
@@ -159,6 +180,19 @@ char *lumen_rank_browser_tabs_json(
  *                "global_hotkey"?:str,"action_id"?:str,"chord"?:str|null,
  *                "conflict_mode"?:"reject"|"replace"|"swap","candidate_global"?:str}. */
 char *lumen_domain_keybindings_json(const char *request_json);
+
+/* Config-time cross-platform panel density & width metrics via lumen-domain::panel_layout (#175).
+ * request_json: {"platform":"macos"|"windows","density"?:"standard"|"compact",
+ *                "custom_width"?:u16,"proposed_width"?:i32,"proposed_height"?:i32,
+ *                "work_width"?:i32,"work_height"?:i32}. */
+char *lumen_domain_panel_layout_json(const char *request_json);
+
+/* Request-time strict translation prompt builder & output sanitizer via
+ * lumen-domain::translation_prompt (#178).
+ * request_json: {"op"?:"build"|"sanitize_output","source_lang"?:str,"target_lang":str,
+ *                "text":str,"style"?:"standard"|"technical"|"polished",
+ *                "custom_prompt"?:str,"model"?:str,"delimiter_tag"?:str}. */
+char *lumen_domain_translation_prompt_json(const char *request_json);
 
 /* Config-time cross-platform settings search catalog and contextual `?` help guidance
  * via lumen-domain::settings_catalog (loaded once when Settings opens; never on hot paths).
@@ -290,6 +324,17 @@ LumenSemanticHandle *lumen_semantic_open_json(const char *database_path, const c
  * Replies carry {"id":u64,"hits":[...]} or {"id"?:u64,"error":str}.
  * Free every reply with lumen_string_free. */
 char *lumen_semantic_search_json(LumenSemanticHandle *handle, const char *request_json);
+
+/* Execute enriched clipboard search (indexed file-body lookup + text/image semantic scoring)
+ * reusing a warm LumenSemanticHandle without touching the filesystem or loading mmproj.
+ * handle may be NULL when only allow_file_body is enabled (using index_db_path in request).
+ * Request JSON: {"id":u64,"query":str,"ui_filter"?:str,"index_db_path"?:str,
+ *                "vectors_db_path":str,"live_clips":[LiveClipRef],
+ *                "allow_file_body"?:bool,"allow_text_semantic"?:bool,
+ *                "allow_image_semantic"?:bool,"limit"?:usize}.
+ * Replies carry {"id":u64,"hits":[ClipboardSearchHit]} or {"id"?:u64,"error":str}.
+ * Free every reply with lumen_string_free. */
+char *lumen_semantic_clipboard_search_json(LumenSemanticHandle *handle, const char *request_json);
 
 /* Release cached vector matrices if idle for at least max_idle_secs (0 uses the
  * hardware-adaptive idle TTL). Returns 1 if evicted, 0 if untouched, -1 on error. */

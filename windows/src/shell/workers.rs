@@ -881,7 +881,16 @@ impl ShellRuntime {
         );
         let hwnd_raw = self.hwnd.get();
         let tx = self.ai_tx.clone();
-        let allow_lan_http = self.core.borrow().settings().allow_lan_http;
+        let (allow_lan_http, translation_style, translation_custom_prompt) = {
+            let core = self.core.borrow();
+            let s = core.settings();
+            (
+                s.allow_lan_http,
+                s.translation_style,
+                (!s.translation_custom_prompt.is_empty())
+                    .then(|| s.translation_custom_prompt.clone()),
+            )
+        };
         let local_http_policy = LocalHttpPolicy::from_allow_lan(allow_lan_http);
 
         if !is_translation {
@@ -1104,11 +1113,13 @@ impl ShellRuntime {
         let _ = std::thread::Builder::new()
             .name("lumen-win-ai".to_string())
             .spawn(move || {
-                let res = stream_prompt_grounded_with_policy(
+                let res = crate::translation::stream_prompt_with_options(
                     &mode,
                     &text,
                     &target_lang,
                     grounded_context.as_deref(),
+                    translation_style,
+                    translation_custom_prompt.as_deref(),
                     &provider,
                     api_key.as_deref(),
                     local_http_policy,

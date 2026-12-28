@@ -3,10 +3,23 @@
 
   const PREVIEW_ORIGIN = "https://lumen-local.invalid";
   const INITIAL_RENDER_LIMIT = 80;
-  const VIRTUAL_ROW_HEIGHT = 44;
-  const VIRTUAL_CLIPBOARD_IMG_HEIGHT = 48;
-  const VIRTUAL_PREVIEW_ROW_HEIGHT = 60;
-  const VIRTUAL_SECTION_HEADER_HEIGHT = 26;
+  const DEFAULT_PANEL_LAYOUT = {
+    density: "standard",
+    custom_width: null,
+    default_width: 680,
+    preview_width: 860,
+    clipboard_width: 760,
+    clipboard_body_height: 340,
+    clipboard_preview_pane_width: 360,
+    header_height: 56,
+    footer_height: 28,
+    row_height: 44,
+    preview_row_height: 60,
+    clipboard_row_height: 44,
+    clipboard_image_row_height: 48,
+    section_header_height: 26,
+    max_visible_rows: 8,
+  };
   const VIRTUAL_OVERSCAN = 6;
 
   const dom = {
@@ -32,6 +45,9 @@
     clipboardMigrationKeepBtn: document.getElementById("clipboard-migration-keep-btn"),
     clipboardMigrationClearBtn: document.getElementById("clipboard-migration-clear-btn"),
     clipboardMigrationDismissBtn: document.getElementById("clipboard-migration-dismiss-btn"),
+    faytUnindexedBanner: document.getElementById("fayt-unindexed-banner"),
+    faytUnindexedText: document.getElementById("fayt-unindexed-text"),
+    faytAddIndexBtn: document.getElementById("fayt-add-index-btn"),
     contextStrip: document.getElementById("context-strip"),
     contextBadge: document.getElementById("context-badge"),
     contextApp: document.getElementById("context-app"),
@@ -45,6 +61,9 @@
     multiSelectHint: document.getElementById("multi-select-hint"),
     multiSelectAskBtn: document.getElementById("multi-select-ask-btn"),
     multiSelectClearBtn: document.getElementById("multi-select-clear-btn"),
+    clipboardFilterBar: document.getElementById("clipboard-filter-bar"),
+    clipboardFilterPills: document.getElementById("clipboard-filter-pills"),
+    clipboardFilterHintLabel: document.getElementById("clipboard-filter-hint-label"),
     clipboardMultiBar: document.getElementById("clipboard-multi-bar"),
     clipboardMultiCount: document.getElementById("clipboard-multi-count"),
     clipboardMergeSep: document.getElementById("clipboard-merge-sep"),
@@ -125,12 +144,14 @@
     browserTabCopyUrlBtn: document.getElementById("browser-tab-copy-url-btn"),
     browserTabCopyMdBtn: document.getElementById("browser-tab-copy-md-btn"),
     browserTabCloseBtn: document.getElementById("browser-tab-close-btn"),
+    clipboardDetailSourceIcon: document.getElementById("clipboard-detail-source-icon"),
     clipboardDetailSource: document.getElementById("clipboard-detail-source"),
     clipboardDetailPinned: document.getElementById("clipboard-detail-pinned"),
     clipboardDetailExpiring: document.getElementById("clipboard-detail-expiring"),
     clipboardDetailAlias: document.getElementById("clipboard-detail-alias"),
     clipboardDetailTime: document.getElementById("clipboard-detail-time"),
     clipboardDetailBody: document.getElementById("clipboard-detail-body"),
+    clipboardDetailMatchExcerpt: document.getElementById("clipboard-detail-match-excerpt"),
     clipboardDetailText: document.getElementById("clipboard-detail-text"),
     clipboardEditWrap: document.getElementById("clipboard-edit-wrap"),
     clipboardEditTextarea: document.getElementById("clipboard-edit-textarea"),
@@ -139,6 +160,10 @@
     clipboardEditSaveBtn: document.getElementById("clipboard-edit-save-btn"),
     clipboardDetailImageWrap: document.getElementById("clipboard-detail-image-wrap"),
     clipboardDetailImage: document.getElementById("clipboard-detail-image"),
+    clipboardDetailOcrBlock: document.getElementById("clipboard-detail-ocr-block"),
+    clipboardDetailOcrTitle: document.getElementById("clipboard-detail-ocr-title"),
+    clipboardDetailOcrCopyBtn: document.getElementById("clipboard-detail-ocr-copy-btn"),
+    clipboardDetailOcrText: document.getElementById("clipboard-detail-ocr-text"),
     clipboardDetailFiles: document.getElementById("clipboard-detail-files"),
     clipboardDetailActions: document.getElementById("clipboard-detail-actions"),
     clipboardCopyBtn: document.getElementById("clipboard-copy-btn"),
@@ -233,6 +258,8 @@
     capturedContext: null,
     pinnedSnippets: [],
     clipboardItems: [],
+    clipboardFilter: "all",
+    clipboardExplicitFilter: null,
     clipboardMigrationPending: false,
     skipClipDeleteConfirmation: false,
     directClipboard: false,
@@ -266,7 +293,92 @@
     searchDiagnostic: null,
     hasMoreImages: false,
     loadingMoreImages: false,
+    panelLayout: Object.assign({}, DEFAULT_PANEL_LAYOUT),
+    faytUnindexedFolder: null,
   };
+
+  function getVirtualRowHeight(row) {
+    const layout = state.panelLayout || DEFAULT_PANEL_LAYOUT;
+    if (row && row.kind === "clipboard_item") {
+      return Number(layout.clipboard_row_height) || DEFAULT_PANEL_LAYOUT.clipboard_row_height;
+    }
+    return Number(layout.row_height) || DEFAULT_PANEL_LAYOUT.row_height;
+  }
+
+  function getVirtualPreviewRowHeight() {
+    const layout = state.panelLayout || DEFAULT_PANEL_LAYOUT;
+    return Number(layout.preview_row_height) || DEFAULT_PANEL_LAYOUT.preview_row_height;
+  }
+
+  function getVirtualClipboardImgHeight() {
+    const layout = state.panelLayout || DEFAULT_PANEL_LAYOUT;
+    return (
+      Number(layout.clipboard_image_row_height) ||
+      DEFAULT_PANEL_LAYOUT.clipboard_image_row_height
+    );
+  }
+
+  function getVirtualSectionHeaderHeight() {
+    const layout = state.panelLayout || DEFAULT_PANEL_LAYOUT;
+    return Number(layout.section_header_height) || DEFAULT_PANEL_LAYOUT.section_header_height;
+  }
+
+  function applyPanelLayout(layout) {
+    const prev = state.panelLayout || DEFAULT_PANEL_LAYOUT;
+    const next = Object.assign({}, DEFAULT_PANEL_LAYOUT, layout || {});
+    const changed =
+      prev.density !== next.density ||
+      prev.row_height !== next.row_height ||
+      prev.preview_row_height !== next.preview_row_height ||
+      prev.clipboard_row_height !== next.clipboard_row_height ||
+      prev.clipboard_image_row_height !== next.clipboard_image_row_height ||
+      prev.header_height !== next.header_height ||
+      prev.footer_height !== next.footer_height ||
+      prev.clipboard_width !== next.clipboard_width ||
+      prev.clipboard_preview_pane_width !== next.clipboard_preview_pane_width ||
+      prev.section_header_height !== next.section_header_height;
+    state.panelLayout = next;
+    if (document.body) {
+      document.body.dataset.density = next.density || "standard";
+    }
+    if (dom.root && dom.root.style && typeof dom.root.style.setProperty === "function") {
+      const cbListMaxW = Math.max(
+        220,
+        (Number(next.clipboard_width) || 760) -
+          (Number(next.clipboard_preview_pane_width) || 360)
+      );
+      dom.root.style.setProperty("--lumen-header-h", `${next.header_height}px`);
+      dom.root.style.setProperty("--lumen-footer-h", `${next.footer_height}px`);
+      dom.root.style.setProperty("--lumen-row-h", `${next.row_height}px`);
+      dom.root.style.setProperty("--lumen-preview-row-h", `${next.preview_row_height}px`);
+      dom.root.style.setProperty("--lumen-cb-row-h", `${next.clipboard_row_height}px`);
+      dom.root.style.setProperty("--lumen-cb-img-row-h", `${next.clipboard_image_row_height}px`);
+      dom.root.style.setProperty("--lumen-cb-list-max-w", `${cbListMaxW}px`);
+      dom.root.style.setProperty("--lumen-section-h", `${next.section_header_height}px`);
+    }
+    if (changed) {
+      virtualOffsets = [0];
+      virtualWindowStart = -1;
+      virtualWindowEnd = -1;
+    }
+  }
+
+  function renderFaytUnindexedBanner() {
+    if (!dom.faytUnindexedBanner) return;
+    const folder = state.faytUnindexedFolder;
+    dom.faytUnindexedBanner.hidden = !folder;
+    if (!folder) return;
+    if (dom.faytUnindexedText) {
+      dom.faytUnindexedText.textContent = t(
+        "当前目录未建立索引，已启用临时扫描",
+        "Folder not indexed — using quick scan"
+      );
+      dom.faytUnindexedText.title = folder;
+    }
+    if (dom.faytAddIndexBtn) {
+      dom.faytAddIndexBtn.textContent = t("将该目录加入索引", "Add Folder to Index");
+    }
+  }
 
   let isComposing = false;
   let lastSentQuery = "";
@@ -878,11 +990,145 @@
     return String((row && row.id) || "").replace(/^clip(board)?:/i, "");
   }
 
+  const CLIPBOARD_FILTER_ORDER = ["all", "text", "image", "file", "pinned"];
+
+  function normalizeClipboardFilter(raw) {
+    const val = String(raw || "").trim().toLowerCase();
+    return CLIPBOARD_FILTER_ORDER.includes(val) ? val : "all";
+  }
+
+  function isClipboardFilterBarVisible() {
+    return (
+      state.panelMode === "clipboard" &&
+      !isAiStreamOpen() &&
+      !isScriptOutputOpen() &&
+      !isScriptArgPromptOpen() &&
+      !isInlinePreviewOpen() &&
+      !isOnboardingVisible()
+    );
+  }
+
+  function setClipboardFilter(nextFilter) {
+    const normalized = normalizeClipboardFilter(nextFilter);
+    state.clipboardFilter = normalized;
+    state.clipboardExplicitFilter = null;
+    renderClipboardFilterBar();
+    postToHost({ type: "set_clipboard_filter", filter: normalized });
+  }
+
+  function cycleClipboardFilter(direction) {
+    const current = normalizeClipboardFilter(
+      state.clipboardExplicitFilter || state.clipboardFilter
+    );
+    const idx = CLIPBOARD_FILTER_ORDER.indexOf(current);
+    const step = direction < 0 ? -1 : 1;
+    const next =
+      CLIPBOARD_FILTER_ORDER[
+        (idx + step + CLIPBOARD_FILTER_ORDER.length) % CLIPBOARD_FILTER_ORDER.length
+      ];
+    setClipboardFilter(next);
+  }
+
+  function computeClipboardFilterBarSig() {
+    if (!dom.clipboardFilterBar) return "none";
+    const visible = isClipboardFilterBarVisible();
+    if (!visible) return "hidden";
+    return `${activeLocaleSig()}|${state.clipboardFilter || "all"}|${state.clipboardExplicitFilter || ""}`;
+  }
+
+  function renderClipboardFilterBar() {
+    trackRender("clipboardFilterBar", computeClipboardFilterBarSig, () => {
+      if (!dom.clipboardFilterBar) return;
+      const visible = isClipboardFilterBarVisible();
+      dom.clipboardFilterBar.hidden = !visible;
+      if (!visible) return;
+
+      const labelMap = {
+        all: tKeyWithFallback("clipboard.filter.all", "全部", "All"),
+        text: tKeyWithFallback("clipboard.filter.text", "文本", "Text"),
+        image: tKeyWithFallback("clipboard.filter.image", "图片", "Image"),
+        file: tKeyWithFallback("clipboard.filter.file", "文件", "File"),
+        pinned: tKeyWithFallback("clipboard.filter.pinned", "置顶", "Pinned"),
+      };
+      const effective = normalizeClipboardFilter(
+        state.clipboardExplicitFilter || state.clipboardFilter
+      );
+      const isExplicit = Boolean(state.clipboardExplicitFilter);
+
+      dom.clipboardFilterBar.setAttribute(
+        "aria-label",
+        tKeyWithFallback("clipboard.filter.aria", "剪贴板类型筛选", "Clipboard type filter")
+      );
+      if (dom.clipboardFilterHintLabel) {
+        dom.clipboardFilterHintLabel.textContent = tKeyWithFallback(
+          "clipboard.filter.tab_hint",
+          "切类型",
+          "Switch Type"
+        );
+      }
+
+      const container = dom.clipboardFilterPills || dom.clipboardFilterBar;
+      const pills = container && typeof container.querySelectorAll === "function"
+        ? container.querySelectorAll(".clipboard-filter-pill")
+        : container && Array.isArray(container.children)
+        ? container.children
+        : [];
+      for (const pill of pills) {
+        const key = normalizeClipboardFilter(
+          (pill.dataset && pill.dataset.filter) ||
+            (typeof pill.getAttribute === "function" && pill.getAttribute("data-filter")) ||
+            ""
+        );
+        const active = key === effective;
+        pill.textContent = labelMap[key] || key;
+        pill.classList.toggle("is-active", active);
+        pill.classList.toggle("is-explicit", active && isExplicit);
+        pill.setAttribute("aria-selected", active ? "true" : "false");
+      }
+    });
+  }
+
+  function getClipboardMatchBadgeMeta(matchKind) {
+    switch (String(matchKind || "").toLowerCase()) {
+      case "body":
+        return {
+          label: tKeyWithFallback("clipboard.match.body", "正文", "Body"),
+          className: "row-badge--match-body",
+        };
+      case "ocr":
+        return {
+          label: tKeyWithFallback("clipboard.match.ocr", "图内文字", "OCR"),
+          className: "row-badge--match-ocr",
+        };
+      case "file_body":
+        return {
+          label: tKeyWithFallback("clipboard.match.file_body", "文件正文", "File"),
+          className: "row-badge--match-file-body",
+        };
+      case "semantic_text":
+        return {
+          label: tKeyWithFallback("clipboard.match.semantic_text", "语义", "Semantic"),
+          className: "row-badge--match-semantic",
+        };
+      case "semantic_image":
+        return {
+          label: tKeyWithFallback("clipboard.match.semantic_image", "搜图", "Visual"),
+          className: "row-badge--match-semantic",
+        };
+      default:
+        return null;
+    }
+  }
+
   function resetClipboardInteractiveState() {
     state.clipboardEditingId = null;
     state.clipboardMultiSelect = false;
     state.clipboardSelectedIds = [];
     state.clipAnchor = null;
+    if (state.panelMode !== "clipboard") {
+      state.clipboardFilter = "all";
+      state.clipboardExplicitFilter = null;
+    }
   }
 
   function pruneClipboardSelectedIds() {
@@ -3272,7 +3518,14 @@
     }
 
     const el = document.createElement("div");
+    const isClipRow = !isQuickSwitchSynth && row.kind === "clipboard_item";
+    const clipItemForRow = isClipRow ? getClipboardItemForRow(row) : null;
+    const cbSourceIconUri = clipItemForRow ? sanitizeIconUri(clipItemForRow.source_app_icon) : null;
+    const cbSourceLabel =
+      clipItemForRow && clipItemForRow.source_app ? String(clipItemForRow.source_app) : "";
+
     el.className = "result-row" +
+      (isClipRow ? " is-clipboard-row" : "") +
       (row.has_preview && row.snippet ? " is-preview-row" : "") +
       (isClipImg ? " is-clipboard-image" : "") +
       (isClipFiles ? " is-clipboard-files" : "") +
@@ -3310,22 +3563,53 @@
     }
 
     const iconWrap = document.createElement("div");
-    iconWrap.className = "row-icon" +
-      (row.kind === "settings" ? " row-icon--settings" : "") +
-      (row.kind === "command_hint" ? " row-icon--cmd" : "") +
-      (isClipImg ? " row-icon--thumb" : "");
-    if (iconUri) {
-      iconWrap.classList.add("has-img");
-      const img = document.createElement("img");
-      img.className = "row-icon-img" + (isClipImg ? " row-icon-img--thumb" : "");
-      img.draggable = false;
-      img.src = iconUri;
-      img.alt = "";
-      iconWrap.appendChild(img);
+    if (isClipRow) {
+      iconWrap.className = "row-icon row-icon--cb-source";
+      if (cbSourceLabel) {
+        iconWrap.title = cbSourceLabel;
+      }
+      if (cbSourceIconUri) {
+        iconWrap.classList.add("has-img");
+        const srcImg = document.createElement("img");
+        srcImg.className = "row-icon-img row-icon-img--cb-source";
+        srcImg.draggable = false;
+        srcImg.src = cbSourceIconUri;
+        srcImg.alt = "";
+        iconWrap.appendChild(srcImg);
+      } else {
+        iconWrap.appendChild(createGlyphForRow(row));
+      }
+      el.appendChild(iconWrap);
+
+      if (isClipImg && iconUri) {
+        const thumbWrap = document.createElement("div");
+        thumbWrap.className = "cb-row-inline-thumb";
+        const thumbImg = document.createElement("img");
+        thumbImg.className = "cb-row-inline-thumb-img";
+        thumbImg.draggable = false;
+        thumbImg.src = iconUri;
+        thumbImg.alt = "";
+        thumbWrap.appendChild(thumbImg);
+        el.appendChild(thumbWrap);
+      }
     } else {
-      iconWrap.appendChild(createGlyphForRow(row));
+      iconWrap.className = "row-icon" +
+        (row.kind === "settings" ? " row-icon--settings" : "") +
+        (row.kind === "command_hint" ? " row-icon--cmd" : "") +
+        (isClipImg ? " row-icon--thumb" : "");
+      if (iconUri) {
+        iconWrap.classList.add("has-img");
+        const img = document.createElement("img");
+        img.className = "row-icon-img" + (isClipImg ? " row-icon-img--thumb" : "");
+        img.draggable = false;
+        img.src = iconUri;
+        img.alt = "";
+        iconWrap.appendChild(img);
+      } else {
+        iconWrap.appendChild(createGlyphForRow(row));
+      }
+      el.appendChild(iconWrap);
     }
-    el.appendChild(iconWrap);
 
     const content = document.createElement("div");
     content.className = "row-content";
@@ -3339,6 +3623,10 @@
     content.appendChild(top);
 
     const hasBodySnippet = Boolean(row.has_preview && row.snippet);
+    const clipRowItem =
+      !isQuickSwitchSynth && row.kind === "clipboard_item"
+        ? getClipboardItemForRow(row)
+        : null;
     if (hasBodySnippet) {
       const snipEl = document.createElement("div");
       snipEl.className = "row-snippet";
@@ -3348,6 +3636,12 @@
           ? t(`第 ${pageNum} 页 · `, `Page ${pageNum} · `)
           : "";
       snipEl.textContent = pagePrefix + row.snippet;
+      snipEl.title = snipEl.textContent;
+      content.appendChild(snipEl);
+    } else if (clipRowItem && clipRowItem.match_excerpt) {
+      const snipEl = document.createElement("div");
+      snipEl.className = "row-snippet row-snippet--clipboard";
+      snipEl.textContent = String(clipRowItem.match_excerpt);
       snipEl.title = snipEl.textContent;
       content.appendChild(snipEl);
     }
@@ -3365,9 +3659,15 @@
     const badges = document.createElement("div");
     badges.className = "row-badges";
 
-    if (!isQuickSwitchSynth && row.kind === "clipboard_item") {
-      const clipItem = getClipboardItemForRow(row);
-      if (isExpiringClipboardItem(clipItem)) {
+    if (clipRowItem) {
+      const matchMeta = getClipboardMatchBadgeMeta(clipRowItem.match_kind);
+      if (matchMeta) {
+        const matchBadge = document.createElement("span");
+        matchBadge.className = `row-badge row-badge--match ${matchMeta.className}`;
+        matchBadge.textContent = matchMeta.label;
+        badges.appendChild(matchBadge);
+      }
+      if (isExpiringClipboardItem(clipRowItem)) {
         const expBadge = document.createElement("span");
         expBadge.className = "row-badge row-badge--expiring";
         expBadge.textContent = tKeyWithFallback(
@@ -3605,17 +3905,18 @@
     if (!state.hasMoreImages || state.loadingMoreImages || state.results.length === 0) {
       return;
     }
+    const baseRowH = getVirtualRowHeight(null);
     const virtualTotalHeight =
       virtualOffsets.length === state.results.length + 1
         ? virtualOffsets[state.results.length] || 0
-        : state.results.length * VIRTUAL_ROW_HEIGHT;
+        : state.results.length * baseRowH;
     const scrollHeight =
       dom.resultsPane.scrollHeight > 0 ? dom.resultsPane.scrollHeight : virtualTotalHeight;
     const clientHeight = dom.resultsPane.clientHeight || 0;
     const scrollTop = Math.max(0, dom.resultsPane.scrollTop || 0);
     if (
       scrollHeight > 0 &&
-      scrollTop + clientHeight >= scrollHeight - VIRTUAL_ROW_HEIGHT * 4
+      scrollTop + clientHeight >= scrollHeight - baseRowH * 4
     ) {
       requestLoadMoreImages();
     }
@@ -3631,12 +3932,12 @@
   }
 
   function rowPixelHeight(row) {
-    if (!row) return VIRTUAL_ROW_HEIGHT;
-    const sectionExtra = getCommandSectionHeader(row) ? VIRTUAL_SECTION_HEADER_HEIGHT : 0;
-    if (row.has_preview && row.snippet) return VIRTUAL_PREVIEW_ROW_HEIGHT + sectionExtra;
+    if (!row) return getVirtualRowHeight(null);
+    const sectionExtra = getCommandSectionHeader(row) ? getVirtualSectionHeaderHeight() : 0;
+    if (row.has_preview && row.snippet) return getVirtualPreviewRowHeight() + sectionExtra;
     const iconUri = sanitizeIconUri(row.icon_data_uri);
-    if (isClipboardImageRow(row, iconUri)) return VIRTUAL_CLIPBOARD_IMG_HEIGHT + sectionExtra;
-    return VIRTUAL_ROW_HEIGHT + sectionExtra;
+    if (isClipboardImageRow(row, iconUri)) return getVirtualClipboardImgHeight() + sectionExtra;
+    return getVirtualRowHeight(row) + sectionExtra;
   }
 
   function rebuildVirtualMetrics(rows) {
@@ -3730,7 +4031,7 @@
         rebuildVirtualMetrics(state.results);
       }
       const rowTop = virtualOffsets[idx] || 0;
-      const rowBottom = virtualOffsets[idx + 1] || rowTop + VIRTUAL_ROW_HEIGHT;
+      const rowBottom = virtualOffsets[idx + 1] || rowTop + getVirtualRowHeight(state.results[idx]);
       const viewTop = dom.resultsPane.scrollTop || 0;
       const viewHeight = dom.resultsPane.clientHeight || 360;
       if (rowTop < viewTop) {
@@ -5111,6 +5412,9 @@
           c.alias || "",
           c.captured_at || "",
           c.text || "",
+          c.ocr_text || "",
+          c.match_kind || "",
+          c.match_excerpt || "",
           c.preview || "",
           c.image_data_uri || "",
           Array.isArray(c.paths) ? c.paths.join("\0") : "",
@@ -5141,6 +5445,13 @@
       }
 
       dom.clipboardDetailText.hidden = true;
+      if (dom.clipboardDetailMatchExcerpt) {
+        dom.clipboardDetailMatchExcerpt.hidden = true;
+        dom.clipboardDetailMatchExcerpt.textContent = "";
+      }
+      if (dom.clipboardDetailOcrBlock) {
+        dom.clipboardDetailOcrBlock.hidden = true;
+      }
       if (dom.clipboardEditWrap) {
         dom.clipboardEditWrap.hidden = true;
       }
@@ -5149,6 +5460,10 @@
       dom.clipboardDetailFiles.textContent = "";
 
       if (selection.length > 1) {
+        if (dom.clipboardDetailSourceIcon) {
+          dom.clipboardDetailSourceIcon.hidden = true;
+          dom.clipboardDetailSourceIcon.removeAttribute("src");
+        }
         dom.clipboardDetailSource.textContent = t(
           `已选 ${selection.length} 项`,
           `${selection.length} selected`
@@ -5187,6 +5502,16 @@
         : kindLower.includes("file")
         ? t("剪贴板文件", "Clipboard Files")
         : t("剪贴板文本", "Clipboard Text");
+      if (dom.clipboardDetailSourceIcon) {
+        const detailIconUri = sanitizeIconUri(item.source_app_icon);
+        if (detailIconUri) {
+          dom.clipboardDetailSourceIcon.src = detailIconUri;
+          dom.clipboardDetailSourceIcon.hidden = false;
+        } else {
+          dom.clipboardDetailSourceIcon.hidden = true;
+          dom.clipboardDetailSourceIcon.removeAttribute("src");
+        }
+      }
       dom.clipboardDetailSource.textContent = item.source_app || fallbackSource;
       dom.clipboardDetailPinned.hidden = !item.pinned;
       dom.clipboardDetailPinned.textContent = t("已置顶", "Pinned");
@@ -5222,6 +5547,18 @@
       }
       const editingThis = isClipboardEditing() && state.clipboardEditingId === item.id && isTextKind;
 
+      if (dom.clipboardDetailMatchExcerpt) {
+        const excerptText =
+          !editingThis && item.match_excerpt ? String(item.match_excerpt).trim() : "";
+        if (excerptText) {
+          dom.clipboardDetailMatchExcerpt.hidden = false;
+          dom.clipboardDetailMatchExcerpt.textContent = excerptText;
+        } else {
+          dom.clipboardDetailMatchExcerpt.hidden = true;
+          dom.clipboardDetailMatchExcerpt.textContent = "";
+        }
+      }
+
       if (editingThis && dom.clipboardEditWrap) {
         dom.clipboardEditWrap.hidden = false;
         if (dom.clipboardEditHint) {
@@ -5241,6 +5578,37 @@
         dom.clipboardDetailImage.draggable = false;
         dom.clipboardDetailImage.src = imgUri;
         dom.clipboardDetailImage.alt = item.preview || t("剪贴板图片预览", "Clipboard image preview");
+      }
+      if (dom.clipboardDetailOcrBlock) {
+        const ocrText =
+          !editingThis && (isImageKind || Boolean(imgUri)) && item.ocr_text
+            ? String(item.ocr_text).trim()
+            : "";
+        if (ocrText) {
+          dom.clipboardDetailOcrBlock.hidden = false;
+          if (dom.clipboardDetailOcrTitle) {
+            dom.clipboardDetailOcrTitle.textContent = tKeyWithFallback(
+              "clipboard.ocr.recognized_title",
+              "识别文字（离线 OCR）",
+              "Recognized Text (OCR)"
+            );
+          }
+          if (dom.clipboardDetailOcrCopyBtn) {
+            dom.clipboardDetailOcrCopyBtn.textContent = tKeyWithFallback(
+              "clipboard.ocr.copy_text",
+              "复制文字",
+              "Copy Text"
+            );
+          }
+          if (dom.clipboardDetailOcrText) {
+            dom.clipboardDetailOcrText.textContent = ocrText;
+          }
+        } else {
+          dom.clipboardDetailOcrBlock.hidden = true;
+          if (dom.clipboardDetailOcrText) {
+            dom.clipboardDetailOcrText.textContent = "";
+          }
+        }
       }
       if (!editingThis && paths.length > 0) {
         dom.clipboardDetailFiles.hidden = false;
@@ -5897,6 +6265,14 @@
         !dom.searchInput.value.trim() &&
         state.scopeStack.length === 0;
     }
+    if (msg.panel_layout && typeof msg.panel_layout === "object") {
+      applyPanelLayout(msg.panel_layout);
+    }
+    if (typeof msg.fayt_unindexed_folder === "string" && msg.fayt_unindexed_folder.trim()) {
+      state.faytUnindexedFolder = msg.fayt_unindexed_folder;
+    } else if (msg.fayt_unindexed_folder === null || msg.fayt_unindexed_folder === undefined) {
+      state.faytUnindexedFolder = null;
+    }
     if (state.overlay.type !== "context_menu") {
       state.contextMenuOpen = false;
     }
@@ -6078,6 +6454,20 @@
       state.directClipboard = state.panelMode === "clipboard" && q === "";
     }
     state.clipboardItems = Array.isArray(msg.clipboard_items) ? msg.clipboard_items : [];
+    if (state.panelMode === "clipboard") {
+      if (typeof msg.clipboard_filter === "string" && msg.clipboard_filter) {
+        state.clipboardFilter = normalizeClipboardFilter(msg.clipboard_filter);
+      } else if (forceSync) {
+        state.clipboardFilter = "all";
+      }
+      state.clipboardExplicitFilter =
+        typeof msg.clipboard_explicit_filter === "string" && msg.clipboard_explicit_filter
+          ? normalizeClipboardFilter(msg.clipboard_explicit_filter)
+          : null;
+    } else {
+      state.clipboardFilter = "all";
+      state.clipboardExplicitFilter = null;
+    }
     if (q !== "" || msg.show_onboarding) {
       state.quickTourOnly = false;
     }
@@ -6091,6 +6481,10 @@
     }
     state.hasMoreImages = Boolean(msg.has_more_images);
     state.loadingMoreImages = false;
+    state.faytUnindexedFolder =
+      typeof msg.fayt_unindexed_folder === "string" && msg.fayt_unindexed_folder.trim()
+        ? msg.fayt_unindexed_folder
+        : null;
     preserveNextResultsScroll = preserveScroll;
 
     if (forceSync) {
@@ -6182,6 +6576,7 @@
     renderIfDirty("headerControls", computeHeaderControlsSig, renderHeaderControls);
     renderIfDirty("contextQuickActions", computeContextQuickActionsSig, renderContextQuickActions);
     renderIfDirty("multiSelectBar", computeMultiSelectBarSig, renderMultiSelectBar);
+    renderIfDirty("clipboardFilterBar", computeClipboardFilterBarSig, renderClipboardFilterBar);
     renderIfDirty("clipboardMultiBar", computeClipboardMultiBarSig, renderClipboardMultiBar);
     renderIfDirty("pinnedSnippets", computePinnedSnippetsSig, renderPinnedSnippets);
     renderIfDirty("filterHints", computeFilterHintsSig, renderFilterHints);
@@ -6202,11 +6597,13 @@
     applyLocale();
     renderQuickSwitchBanner();
     renderClipboardMigrationBanner();
+    renderFaytUnindexedBanner();
     renderScopeChips();
     renderHeaderControls();
     renderContextStrip();
     renderContextQuickActions();
     renderMultiSelectBar();
+    renderClipboardFilterBar();
     renderClipboardMultiBar();
     renderPinnedSnippets();
     renderFilterHints();
@@ -6303,6 +6700,7 @@
         }
 
         applyAcceptedQueryPayload(msg, forceSync);
+        renderFaytUnindexedBanner();
         renderResultsHotPath();
         break;
       }
@@ -7283,6 +7681,52 @@
     });
   }
 
+  if (dom.faytAddIndexBtn) {
+    dom.faytAddIndexBtn.addEventListener("click", () => {
+      if (state.faytUnindexedFolder) {
+        postToHost({ type: "add_folder_to_index", path: state.faytUnindexedFolder });
+      }
+    });
+  }
+
+  if (dom.clipboardFilterBar) {
+    dom.clipboardFilterBar.addEventListener("mousedown", (e) => {
+      if (e.target && typeof e.target.closest === "function" && e.target.closest(".clipboard-filter-pill")) {
+        e.preventDefault();
+      }
+    });
+    dom.clipboardFilterBar.addEventListener("click", (e) => {
+      const target = e.target;
+      const pill =
+        (target &&
+          typeof target.closest === "function" &&
+          target.closest(".clipboard-filter-pill")) ||
+        (target &&
+          target.classList &&
+          target.classList.contains("clipboard-filter-pill") &&
+          target) ||
+        null;
+      if (!pill) return;
+      const filter =
+        (pill.dataset && pill.dataset.filter) ||
+        (typeof pill.getAttribute === "function" && pill.getAttribute("data-filter")) ||
+        "";
+      if (!filter) return;
+      setClipboardFilter(filter);
+    });
+  }
+
+  if (dom.clipboardDetailOcrCopyBtn) {
+    dom.clipboardDetailOcrCopyBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const item = findSelectedClipboardItem();
+      const ocrText = item && item.ocr_text ? String(item.ocr_text).trim() : "";
+      if (!ocrText) return;
+      postToHost({ type: "copy_text", text: ocrText });
+    });
+  }
+
   if (dom.clipboardCopyBtn) {
     dom.clipboardCopyBtn.addEventListener("click", () => {
       const item = findSelectedClipboardItem();
@@ -7626,6 +8070,8 @@
             action_id: backId,
             path: currentContextTargetPath(),
           });
+        } else if (key === "ArrowLeft") {
+          postToHost({ type: "toggle_context_menu" });
         }
         return;
       }
@@ -7826,6 +8272,32 @@
         renderOnboardingCard();
       }
       return;
+    }
+
+    // Right-Arrow (`→`) opens Context Action Menu when caret is at end of search input
+    // (or search input is not focused), not composing IME, and a result row is selected (#174).
+    if (
+      key === "ArrowRight" &&
+      noModifiers &&
+      !isImeActive(e) &&
+      !isAiStreamOpen() &&
+      !isScriptOutputOpen() &&
+      !isScriptArgPromptOpen() &&
+      !isOnboardingVisible() &&
+      !isClipboardEditing() &&
+      !isLocalQuickSwitchMode() &&
+      state.results.length > 0
+    ) {
+      const inputEl = dom.searchInput;
+      const valLen = inputEl ? String(inputEl.value || "").length : 0;
+      const selStart = inputEl && typeof inputEl.selectionStart === "number" ? inputEl.selectionStart : valLen;
+      const selEnd = inputEl && typeof inputEl.selectionEnd === "number" ? inputEl.selectionEnd : valLen;
+      const caretAtEnd = !inputEl || document.activeElement !== inputEl || (selStart === valLen && selEnd === valLen);
+      if (caretAtEnd) {
+        e.preventDefault();
+        postToHost({ type: "toggle_context_menu" });
+        return;
+      }
     }
 
     // Local Quick Switch fallback navigation when query empty and host returned banner folders
@@ -8184,6 +8656,21 @@
       return;
     }
 
+    // Cycle clipboard type filter pills (Tab / Shift+Tab) when in clipboard mode
+    if (
+      key === "Tab" &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      !e.metaKey &&
+      isClipboardFilterBarVisible() &&
+      !isClipboardEditing() &&
+      !isContextMenuOpen()
+    ) {
+      e.preventDefault();
+      cycleClipboardFilter(e.shiftKey ? -1 : 1);
+      return;
+    }
+
     // Scope into folder, complete command hint, or accept filter suggestion (Tab)
     if (key === "Tab" && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
       const selected = state.results[state.selectedIndex];
@@ -8321,6 +8808,9 @@
       toggleClipboardMultiSelect,
       toggleClipboardSelectedId,
       renderClipboardDetailPane,
+      renderClipboardFilterBar,
+      setClipboardFilter,
+      cycleClipboardFilter,
       renderClipboardMultiBar,
       renderBrowserTabDetailPane,
       renderQuickTourReturnBar,

@@ -517,10 +517,12 @@ pub struct WinSettings {
     pub clipboard_migration_pending: bool,
     #[serde(default)]
     pub skip_clip_delete_confirmation: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub clipboard_feedback_sound: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub clipboard_feedback_hud: bool,
+    #[serde(default)]
+    pub clipboard_hud_default_v17_migrated: bool,
     #[serde(default = "default_clipboard_limit")]
     pub clipboard_limit: usize,
     #[serde(default = "default_clipboard_sensitive_ttl")]
@@ -545,6 +547,10 @@ pub struct WinSettings {
     pub active_ai_provider_id: Option<String>,
     #[serde(default = "default_translation_target_lang")]
     pub translation_target_lang: String,
+    #[serde(default)]
+    pub translation_style: lumen_domain::translation_prompt::TranslationStyle,
+    #[serde(default)]
+    pub translation_custom_prompt: String,
     #[serde(default = "default_agent_approval_policy")]
     pub agent_approval_policy: String,
     #[serde(default = "default_agent_thinking_level")]
@@ -584,6 +590,12 @@ pub struct WinSettings {
     #[serde(default = "default_true")]
     pub explorer_quicklook_enabled: bool,
     #[serde(default)]
+    pub explorer_fayt_enabled: bool,
+    #[serde(default)]
+    pub panel_density: lumen_domain::panel_layout::PanelDensity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel_custom_width: Option<u16>,
+    #[serde(default)]
     pub show_recent_files: bool,
     #[serde(default)]
     pub saved_panel_positions: BTreeMap<String, SavedPanelPosition>,
@@ -612,8 +624,9 @@ impl Default for WinSettings {
             clipboard_default_migrated: true,
             clipboard_migration_pending: false,
             skip_clip_delete_confirmation: false,
-            clipboard_feedback_sound: true,
-            clipboard_feedback_hud: true,
+            clipboard_feedback_sound: false,
+            clipboard_feedback_hud: false,
+            clipboard_hud_default_v17_migrated: true,
             clipboard_limit: DEFAULT_CLIPBOARD_LIMIT,
             clipboard_sensitive_ttl_secs: default_clipboard_sensitive_ttl(),
             clipboard_ignored_apps: Vec::new(),
@@ -626,6 +639,8 @@ impl Default for WinSettings {
             ai_providers: Vec::new(),
             active_ai_provider_id: None,
             translation_target_lang: default_translation_target_lang(),
+            translation_style: lumen_domain::translation_prompt::TranslationStyle::Standard,
+            translation_custom_prompt: String::new(),
             agent_approval_policy: default_agent_approval_policy(),
             agent_thinking_level: default_agent_thinking_level(),
             agent_provider_id: None,
@@ -645,6 +660,9 @@ impl Default for WinSettings {
             auto_check_updates: true,
             update_channel: UpdateChannel::Stable,
             explorer_quicklook_enabled: true,
+            explorer_fayt_enabled: false,
+            panel_density: lumen_domain::panel_layout::PanelDensity::Standard,
+            panel_custom_width: None,
             show_recent_files: false,
             saved_panel_positions: BTreeMap::new(),
             custom_quicklinks: Vec::new(),
@@ -687,6 +705,12 @@ impl WinSettings {
                 needs_migration_persist = true;
             }
         }
+        if !loaded.clipboard_hud_default_v17_migrated {
+            loaded.clipboard_feedback_sound = false;
+            loaded.clipboard_feedback_hud = false;
+            loaded.clipboard_hud_default_v17_migrated = true;
+            needs_migration_persist = true;
+        }
         loaded.normalize();
         if needs_migration_persist {
             let _ = loaded.save(path);
@@ -705,6 +729,17 @@ impl WinSettings {
 
     /// Clamps and normalizes bounded configuration fields in place.
     pub fn normalize(&mut self) {
+        if !self.clipboard_hud_default_v17_migrated {
+            self.clipboard_feedback_sound = false;
+            self.clipboard_feedback_hud = false;
+            self.clipboard_hud_default_v17_migrated = true;
+        }
+        self.panel_custom_width =
+            lumen_domain::panel_layout::clamp_custom_width(self.panel_custom_width);
+        self.translation_custom_prompt = lumen_domain::translation_prompt::normalize_custom_prompt(
+            Some(&self.translation_custom_prompt),
+        )
+        .unwrap_or_default();
         self.clipboard_limit = clamp_clipboard_limit(self.clipboard_limit);
         self.clipboard_sensitive_ttl_secs =
             lumen_domain::clipboard_policy::normalize_sensitive_ttl_secs(
@@ -990,6 +1025,38 @@ impl WinSettings {
     pub fn set_clipboard_feedback(&mut self, sound: bool, hud: bool) {
         self.clipboard_feedback_sound = sound;
         self.clipboard_feedback_hud = hud;
+        self.clipboard_hud_default_v17_migrated = true;
+    }
+
+    /// Resolves authoritative Windows panel layout metrics for the current density & custom width.
+    pub fn panel_layout_metrics(&self) -> lumen_domain::panel_layout::PanelLayoutMetrics {
+        lumen_domain::panel_layout::PanelLayoutMetrics::for_platform(
+            lumen_domain::keybindings::Platform::Windows,
+            self.panel_density,
+            self.panel_custom_width,
+        )
+    }
+
+    /// Updates launcher & clipboard density preset and clamped optional width override (`520..=820`).
+    pub fn set_panel_layout(
+        &mut self,
+        density: lumen_domain::panel_layout::PanelDensity,
+        custom_width: Option<u16>,
+    ) {
+        self.panel_density = density;
+        self.panel_custom_width = lumen_domain::panel_layout::clamp_custom_width(custom_width);
+    }
+
+    /// Updates translation style preset and normalized custom prompt instructions (<= 600 chars).
+    pub fn set_translation_prompt_config(
+        &mut self,
+        style: lumen_domain::translation_prompt::TranslationStyle,
+        custom_prompt: &str,
+    ) {
+        self.translation_style = style;
+        self.translation_custom_prompt =
+            lumen_domain::translation_prompt::normalize_custom_prompt(Some(custom_prompt))
+                .unwrap_or_default();
     }
 
     /// Updates the normalized, deduplicated list of Windows process names excluded from clipboard capture.
@@ -2597,34 +2664,90 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_feedback_sound_and_hud_default_true_on_fresh_and_legacy_and_persist_independently()
-    {
+    fn clipboard_feedback_sound_and_hud_default_false_and_v17_migrates_once() {
         let dir = unique_temp_dir("clipboard-feedback");
         fs::create_dir_all(&dir).expect("create temp dir");
 
         let fresh = WinSettings::default();
-        assert!(fresh.clipboard_feedback_sound);
-        assert!(fresh.clipboard_feedback_hud);
+        assert!(!fresh.clipboard_feedback_sound);
+        assert!(!fresh.clipboard_feedback_hud);
+        assert!(fresh.clipboard_hud_default_v17_migrated);
 
+        // Legacy v0.16.0 JSON with sound & HUD true and no migration flag
+        // gently migrates both to `false` once and persists the migration flag.
         let legacy_path = dir.join("legacy.json");
-        fs::write(&legacy_path, r#"{"clipboard_enabled":true}"#).expect("write legacy json");
+        fs::write(
+            &legacy_path,
+            r#"{"clipboard_enabled":true,"clipboard_feedback_sound":true,"clipboard_feedback_hud":true}"#,
+        )
+        .expect("write legacy json");
         let upgraded = WinSettings::load(&legacy_path).expect("load legacy json");
-        assert!(upgraded.clipboard_feedback_sound);
-        assert!(upgraded.clipboard_feedback_hud);
+        assert!(!upgraded.clipboard_feedback_sound);
+        assert!(!upgraded.clipboard_feedback_hud);
+        assert!(upgraded.clipboard_hud_default_v17_migrated);
 
-        let roundtrip_path = dir.join("feedback-roundtrip.json");
-        let mut custom = WinSettings::default();
-        custom.set_clipboard_feedback(false, true);
-        custom.save(&roundtrip_path).expect("save sound=false");
-        let loaded_1 = WinSettings::load(&roundtrip_path).expect("load sound=false");
+        // If the user explicitly opts back into sound or HUD after migration, it persists forever.
+        let mut opted_back_in = upgraded;
+        opted_back_in.set_clipboard_feedback(false, true);
+        opted_back_in.save(&legacy_path).expect("save opt-in");
+        let loaded_1 = WinSettings::load(&legacy_path).expect("reload opt-in");
         assert!(!loaded_1.clipboard_feedback_sound);
         assert!(loaded_1.clipboard_feedback_hud);
+        assert!(loaded_1.clipboard_hud_default_v17_migrated);
 
-        custom.set_clipboard_feedback(true, false);
-        custom.save(&roundtrip_path).expect("save hud=false");
-        let loaded_2 = WinSettings::load(&roundtrip_path).expect("load hud=false");
+        opted_back_in.set_clipboard_feedback(true, false);
+        opted_back_in.save(&legacy_path).expect("save sound=true");
+        let loaded_2 = WinSettings::load(&legacy_path).expect("load sound=true");
         assert!(loaded_2.clipboard_feedback_sound);
         assert!(!loaded_2.clipboard_feedback_hud);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn panel_layout_fayt_and_translation_prompt_settings_default_clamp_and_roundtrip() {
+        use lumen_domain::panel_layout::{
+            MAX_CUSTOM_PANEL_WIDTH, MIN_CUSTOM_PANEL_WIDTH, PanelDensity,
+        };
+        use lumen_domain::translation_prompt::{MAX_CUSTOM_PROMPT_CHARS, TranslationStyle};
+
+        let dir = unique_temp_dir("v17-settings");
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("settings.json");
+
+        let fresh = WinSettings::default();
+        assert_eq!(fresh.panel_density, PanelDensity::Standard);
+        assert_eq!(fresh.panel_custom_width, None);
+        assert!(!fresh.explorer_fayt_enabled);
+        assert_eq!(fresh.translation_style, TranslationStyle::Standard);
+        assert!(fresh.translation_custom_prompt.is_empty());
+
+        let mut custom = fresh;
+        custom.set_panel_layout(PanelDensity::Compact, Some(300));
+        assert_eq!(custom.panel_custom_width, Some(MIN_CUSTOM_PANEL_WIDTH));
+        custom.set_panel_layout(PanelDensity::Compact, Some(999));
+        assert_eq!(custom.panel_custom_width, Some(MAX_CUSTOM_PANEL_WIDTH));
+        custom.set_panel_layout(PanelDensity::Compact, Some(600));
+        custom.explorer_fayt_enabled = true;
+        custom.set_translation_prompt_config(
+            TranslationStyle::Technical,
+            &format!("  {}  ", "译".repeat(MAX_CUSTOM_PROMPT_CHARS + 20)),
+        );
+        assert_eq!(
+            custom.translation_custom_prompt.chars().count(),
+            MAX_CUSTOM_PROMPT_CHARS
+        );
+        custom.save(&path).expect("save v17 settings");
+
+        let reloaded = WinSettings::load(&path).expect("reload v17 settings");
+        assert_eq!(reloaded.panel_density, PanelDensity::Compact);
+        assert_eq!(reloaded.panel_custom_width, Some(600));
+        assert!(reloaded.explorer_fayt_enabled);
+        assert_eq!(reloaded.translation_style, TranslationStyle::Technical);
+        assert_eq!(
+            reloaded.translation_custom_prompt.chars().count(),
+            MAX_CUSTOM_PROMPT_CHARS
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -89,8 +89,6 @@ use crate::settings::{
     normalize_quicklink_keyword, validate_quicklink_url_template,
 };
 use crate::snippets::{SnippetLibrary, expand_template_now};
-#[cfg(windows)]
-use crate::translation::stream_prompt_grounded_with_policy;
 use crate::translation::{stream_prompt, validate_endpoint_syntax_with_policy};
 use crate::updater::{
     UpdateCheckOutcome, WindowsReleaseManifest, is_newer_version, localize_updater_error,
@@ -234,6 +232,15 @@ pub enum HostEffect {
     SetHotKeyRecording(bool),
     SetPanelKeybindingRecording(bool),
     SyncQuickLookHook(bool),
+    WalkFaytFolder {
+        generation: u64,
+        folder: PathBuf,
+        cancel: Arc<AtomicBool>,
+    },
+    LocateInExplorer {
+        origin: crate::explorer_fayt::ExplorerFaytOrigin,
+        path: String,
+    },
     PerformShellAction {
         action_id: String,
         path: String,
@@ -429,6 +436,23 @@ pub enum HostEffect {
     RunClipboardOcr {
         clip_id: String,
         image_path: PathBuf,
+    },
+    RunBackgroundClipboardOcr {
+        clip_id: String,
+        image_path: PathBuf,
+    },
+    ScheduleClipboardEnrichedSearch {
+        generation: u64,
+        vectors_db: PathBuf,
+        request: lumen::clipboard_index::ClipboardEnrichedRequest,
+    },
+    IndexClipboardTexts {
+        vectors_db: PathBuf,
+        items: Vec<lumen::clipboard_index::ClipboardTextInput>,
+    },
+    IndexClipboardImages {
+        vectors_db: PathBuf,
+        items: Vec<lumen::clipboard_index::ClipboardImageInput>,
     },
     ExecuteBrowserTabAction {
         action: String,
@@ -965,7 +989,9 @@ pub fn scale_logical_px(logical: i32, dpi: u32) -> i32 {
     ((logical as i64 * effective_dpi + 48) / 96) as i32
 }
 
-/// Computes `(x, y, width, height)` in physical pixels inside `work_area` `(left, top, right, bottom)`.
+/// Computes `(x, y, width, height)` in physical pixels inside `work_area` `(left, top, right, bottom)`,
+/// clamping logical dimensions via `lumen_domain::panel_layout::clamp_to_work_area` so 125%–200%
+/// Windows HiDPI laptops never clip empty-state hints or inline previews (`#175`).
 pub fn compute_panel_window_rect(
     work_area: (i32, i32, i32, i32),
     logical_size: (i32, i32),
@@ -975,8 +1001,18 @@ pub fn compute_panel_window_rect(
     let avail_w = (right - left).max(1);
     let avail_h = (bottom - top).max(1);
 
-    let phys_w = scale_logical_px(logical_size.0, dpi).min(avail_w);
-    let phys_h = scale_logical_px(logical_size.1, dpi).min(avail_h);
+    let effective_dpi = dpi.max(96) as i64;
+    let work_w_dip = ((i64::from(avail_w) * 96) / effective_dpi) as i32;
+    let work_h_dip = ((i64::from(avail_h) * 96) / effective_dpi) as i32;
+    let (clamped_w, clamped_h) = lumen_domain::panel_layout::clamp_to_work_area(
+        logical_size.0,
+        logical_size.1,
+        work_w_dip,
+        work_h_dip,
+    );
+
+    let phys_w = scale_logical_px(clamped_w, dpi).min(avail_w);
+    let phys_h = scale_logical_px(clamped_h, dpi).min(avail_h);
 
     let x = left + (avail_w - phys_w) / 2;
     let preferred_y = top + ((avail_h as f64) * 0.20) as i32;
@@ -1033,7 +1069,7 @@ pub fn compute_resized_window_rect(
     let Some((left, top, width)) = current_rect else {
         return compute_panel_window_rect(work_area, logical_size, dpi);
     };
-    let new_width = scale_logical_px(logical_size.0, dpi).min((work_area.2 - work_area.0).max(1));
+    let (_, _, new_width, _) = compute_panel_window_rect(work_area, logical_size, dpi);
     let center = left + width.max(1) / 2;
     compute_restored_panel_rect(
         work_area,

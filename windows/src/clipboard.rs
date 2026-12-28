@@ -484,9 +484,23 @@ impl ClipboardHistoryItem {
 
     /// Returns the canonical vector-cache digest matching `LiveClipRef.digest` for text, OCR, and
     /// image embeddings of this clipboard entry.
+    ///
+    /// For legacy image items missing a non-empty `sha256`, hashes stable image identity
+    /// (`kind` + `id` + `file_path`, strictly excluding `ocr_text`) so populating `ocr_text`
+    /// never invalidates a cached `modality = "image"` vector.
     pub fn vector_digest(&self) -> String {
         if self.kind == "image" {
-            self.sha256.clone().unwrap_or_else(|| self.content_digest())
+            if let Some(sha) = self.sha256.as_deref().filter(|s| !s.is_empty()) {
+                return sha.to_string();
+            }
+            let mut hasher = Sha256::new();
+            hasher.update(b"image\0");
+            hasher.update(self.id.as_bytes());
+            hasher.update(b"\0");
+            if let Some(path) = &self.file_path {
+                hasher.update(path.as_bytes());
+            }
+            hasher.finalize_hex()
         } else if let Some((text_digest, _)) = self.text_embed_digest() {
             text_digest
         } else {
@@ -4343,6 +4357,37 @@ mod tests {
                 .as_deref()
                 .is_some_and(|ex| ex.contains("quarterly") && ex.contains("invoice"))
         );
+
+        // 4. Regression: legacy image items with sha256=None or Some("") keep a non-empty,
+        //    OCR-invariant vector_digest so background OCR never invalidates cached image vectors.
+        for legacy_sha in [None, Some(String::new())] {
+            let mut legacy_img = ClipboardHistoryItem {
+                id: "clip-legacy-img".to_string(),
+                kind: "image".to_string(),
+                text: None,
+                file_path: Some(r"C:\Lumen\clipboard-media\clip-legacy-img.png".to_string()),
+                image_data_uri: None,
+                paths: Vec::new(),
+                sha256: legacy_sha,
+                source_app: Some("SnippingTool".to_string()),
+                source_app_path: None,
+                pinned: false,
+                alias: None,
+                captured_at_ms: 4_000,
+                last_pasted_ms: None,
+                expires_at_ms: None,
+                ocr_text: None,
+            };
+            let before_digest = legacy_img.vector_digest();
+            assert!(!before_digest.is_empty());
+            legacy_img.ocr_text = Some("Recognized diagram text".to_string());
+            assert_eq!(
+                legacy_img.vector_digest(),
+                before_digest,
+                "populating ocr_text on legacy image must not mutate vector_digest"
+            );
+            assert_eq!(legacy_img.to_live_clip_ref().digest, before_digest);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

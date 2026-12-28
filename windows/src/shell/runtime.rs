@@ -357,6 +357,11 @@ pub(super) struct ClipboardEnrichedJob {
     pub(super) request: lumen::clipboard_index::ClipboardEnrichedRequest,
 }
 
+pub(super) type ClipboardBgOcrQueue = (
+    Mutex<std::collections::VecDeque<(String, PathBuf)>>,
+    Condvar,
+);
+
 pub(super) struct AiStreamMsg {
     pub(super) generation: u64,
     pub(super) state: TranslationStateView,
@@ -1185,10 +1190,7 @@ pub(super) struct ShellRuntime {
     pub(super) pending_clipboard_enriched: Arc<(Mutex<Option<ClipboardEnrichedJob>>, Condvar)>,
     pub(super) clipboard_enriched_gen: Arc<AtomicU64>,
     pub(super) clipboard_enriched_worker_started: Cell<bool>,
-    pub(super) pending_clipboard_bg_ocr: Arc<(
-        Mutex<std::collections::VecDeque<(String, PathBuf)>>,
-        Condvar,
-    )>,
+    pub(super) pending_clipboard_bg_ocr: Arc<ClipboardBgOcrQueue>,
     pub(super) clipboard_bg_ocr_worker_started: Cell<bool>,
     pub(super) show_probe_rx: Receiver<ShowProbeResult>,
     pub(super) show_probe_tx: Sender<ShowProbeResult>,

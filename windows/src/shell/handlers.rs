@@ -2337,6 +2337,7 @@ impl HostCore {
                         format!("Failed to save clipboard: {err}")
                     })];
                 }
+                self.prune_clipboard_vectors_to_live();
                 self.refresh_results();
                 if let Some(pos) = self.results.iter().position(|r| r.id == updated.id) {
                     self.selected_index = pos;
@@ -2404,6 +2405,7 @@ impl HostCore {
                 format!("Failed to save clipboard: {err}")
             })];
         }
+        self.prune_clipboard_vectors_to_live();
         self.refresh_results();
         if let Some(pos) = self.results.iter().position(|r| r.id == merged.id) {
             self.selected_index = pos;

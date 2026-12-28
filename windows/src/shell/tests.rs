@@ -8747,4 +8747,74 @@ fn v0170_clipboard_filter_ocr_vector_cleanup_and_zero_hydration_file_body_search
         id: None,
     });
     assert_eq!(count_vec_id(&text_item.id), 0);
+
+    // 7. Regression: edit deduplication & merge capacity eviction prune orphaned vectors cleanly.
+    let edit_a = core
+        .clipboard
+        .record_text_with_source("unique target text", 200_000, Some("Notepad".into()))
+        .unwrap();
+    let edit_b = core
+        .clipboard
+        .record_text_with_source("draft before dedup", 200_001, Some("Notepad".into()))
+        .unwrap();
+    {
+        let conn = rusqlite::Connection::open(&vdb).unwrap();
+        for id in [edit_a.id.as_str(), edit_b.id.as_str()] {
+            conn.execute(
+                "INSERT INTO clip_vector(clip_id, digest, model_id, modality, dims, vector, updated_at)
+                 VALUES (?1, 'd', 'gemma', 'text', 2, X'00000000', 1)",
+                rusqlite::params![id],
+            )
+            .unwrap();
+        }
+    }
+    // Editing edit_b to match edit_a removes duplicate edit_a and must prune edit_a's vector.
+    let _ = core.handle_ui_message(UiToHost::ClipboardEditText {
+        id: edit_b.id.clone(),
+        text: "unique target text".to_string(),
+    });
+    assert_eq!(count_vec_id(&edit_a.id), 0);
+    assert_eq!(count_vec_id(&edit_b.id), 1);
+
+    // Fill store to max_items (20) so merging two texts evicts the oldest unpinned clip and prunes its vector.
+    core.clipboard.clear_all();
+    core.clipboard.set_limit(20);
+    let mut seeded_ids = Vec::new();
+    for i in 0..20 {
+        let item = core
+            .clipboard
+            .record_text_with_source(
+                &format!("capacity-item-{i}"),
+                300_000 + i as u64,
+                Some("Code".into()),
+            )
+            .unwrap();
+        seeded_ids.push(item.id);
+    }
+    let oldest_id = seeded_ids[0].clone();
+    let newest_a = seeded_ids[19].clone();
+    let newest_b = seeded_ids[18].clone();
+    {
+        let conn = rusqlite::Connection::open(&vdb).unwrap();
+        for id in [oldest_id.as_str(), newest_a.as_str()] {
+            conn.execute(
+                "INSERT INTO clip_vector(clip_id, digest, model_id, modality, dims, vector, updated_at)
+                 VALUES (?1, 'd', 'gemma', 'text', 2, X'00000000', 1)",
+                rusqlite::params![id],
+            )
+            .unwrap();
+        }
+    }
+    let _ = core.handle_ui_message(UiToHost::ClipboardMerge {
+        ids: vec![newest_a.clone(), newest_b],
+        separator: "\n".to_string(),
+        copy_after: false,
+    });
+    assert!(core.clipboard.get_item(&oldest_id).is_none());
+    assert_eq!(
+        count_vec_id(&oldest_id),
+        0,
+        "merge capacity eviction must prune the evicted clip's vector"
+    );
+    assert_eq!(count_vec_id(&newest_a), 1);
 }

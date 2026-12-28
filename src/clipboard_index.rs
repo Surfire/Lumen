@@ -610,14 +610,70 @@ pub fn index_clipboard_images(
     })
 }
 
+#[cfg(any(windows, test))]
+fn push_unique_variant(variants: &mut Vec<String>, candidate: String) {
+    if !candidate.is_empty() && !variants.iter().any(|v| v == &candidate) {
+        variants.push(candidate);
+    }
+}
+
+#[cfg(any(windows, test))]
+fn push_windows_drive_variants(variants: &mut Vec<String>, drive_path: &str) {
+    let bytes = drive_path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let rest = &drive_path[1..];
+        let upper = format!("{}{rest}", (bytes[0] as char).to_ascii_uppercase());
+        let lower = format!("{}{rest}", (bytes[0] as char).to_ascii_lowercase());
+        for plain in [upper, lower] {
+            let verbatim = format!(r"\\?\{plain}");
+            let fwd = plain.replace('\\', "/");
+            push_unique_variant(variants, plain);
+            push_unique_variant(variants, verbatim);
+            push_unique_variant(variants, fwd);
+        }
+    } else {
+        push_unique_variant(variants, drive_path.to_owned());
+        push_unique_variant(variants, format!(r"\\?\{drive_path}"));
+        push_unique_variant(variants, drive_path.replace('\\', "/"));
+    }
+}
+
+#[cfg(any(windows, test))]
+fn expand_windows_path_variants(clean: &str, variants: &mut Vec<String>) {
+    let back = clean.replace('/', "\\");
+    push_unique_variant(variants, back.clone());
+    push_unique_variant(variants, clean.replace('\\', "/"));
+
+    if back.len() > 8 && back[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+        let rest = &back[8..];
+        push_unique_variant(variants, format!(r"\\{rest}"));
+        push_unique_variant(variants, format!(r"\\?\UNC\{rest}"));
+        push_unique_variant(variants, format!("//{}", rest.replace('\\', "/")));
+    } else if let Some(stripped) = back.strip_prefix(r"\\?\") {
+        push_windows_drive_variants(variants, stripped);
+    } else if let Some(rest) = back.strip_prefix(r"\\")
+        && !rest.starts_with(r".\")
+        && !rest.starts_with(r"?\")
+    {
+        push_unique_variant(variants, format!(r"\\?\UNC\{rest}"));
+        push_unique_variant(variants, format!("//{}", rest.replace('\\', "/")));
+    } else {
+        let b = back.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            push_windows_drive_variants(variants, &back);
+        }
+    }
+}
+
 /// Expand pure string path variants (zero filesystem calls) so clipboard paths match
-/// `index.sqlite` `item.path` rows across `/var` vs `/private/var` (macOS) and slash forms.
+/// `index.sqlite` `item.path` rows across `/var` vs `/private/var` (macOS), slash forms,
+/// Windows verbatim prefixes (`\\?\`, `\\?\UNC\`), and drive-letter case.
 fn pure_path_lookup_variants(raw: &str) -> Vec<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Vec::new();
     }
-    let mut variants = Vec::with_capacity(3);
+    let mut variants = Vec::with_capacity(6);
     let clean = if trimmed.len() > 1 {
         trimmed.trim_end_matches(['/', '\\'])
     } else {
@@ -638,14 +694,7 @@ fn pure_path_lookup_variants(raw: &str) -> Vec<String> {
     }
     #[cfg(windows)]
     {
-        let back = clean.replace('/', "\\");
-        if back != clean {
-            variants.push(back);
-        }
-        let fwd = clean.replace('\\', "/");
-        if fwd != clean {
-            variants.push(fwd);
-        }
+        expand_windows_path_variants(clean, &mut variants);
     }
     variants
 }
@@ -1644,5 +1693,41 @@ mod tests {
             vec![0x89, 0x50, 0x4e, 0x47]
         );
         assert!(decode_base64("not!valid").is_err());
+    }
+
+    #[test]
+    fn windows_path_lookup_variants_cover_verbatim_drive_case_and_unc() {
+        let expand = |raw: &str| {
+            let clean = raw.trim().trim_end_matches(['/', '\\']);
+            let mut out = vec![clean.to_owned()];
+            expand_windows_path_variants(clean, &mut out);
+            out
+        };
+
+        // Verbatim drive path matches plain uppercase/lowercase and forward-slash forms.
+        let from_verbatim = expand(r"\\?\C:\Users\Alice\report.pdf");
+        assert!(from_verbatim.contains(&r"C:\Users\Alice\report.pdf".to_string()));
+        assert!(from_verbatim.contains(&r"c:\Users\Alice\report.pdf".to_string()));
+        assert!(from_verbatim.contains(&r"\\?\c:\Users\Alice\report.pdf".to_string()));
+        assert!(from_verbatim.contains(&"C:/Users/Alice/report.pdf".to_string()));
+
+        // Lowercase drive path (e.g. VS Code / CLI copy) matches uppercase Win32 & verbatim paths.
+        let from_lower = expand(r"c:\Users\Alice\report.pdf");
+        assert!(from_lower.contains(&r"C:\Users\Alice\report.pdf".to_string()));
+        assert!(from_lower.contains(&r"\\?\C:\Users\Alice\report.pdf".to_string()));
+        assert!(from_lower.contains(&r"\\?\c:\Users\Alice\report.pdf".to_string()));
+
+        // Uppercase plain drive path matches verbatim & lowercase variants.
+        let from_upper = expand(r"C:\Users\Alice\report.pdf");
+        assert!(from_upper.contains(&r"\\?\C:\Users\Alice\report.pdf".to_string()));
+        assert!(from_upper.contains(&r"c:\Users\Alice\report.pdf".to_string()));
+
+        // Verbatim UNC <-> standard UNC bidirectional matching.
+        let from_verbatim_unc = expand(r"\\?\UNC\fileserver\team\spec.docx");
+        assert!(from_verbatim_unc.contains(&r"\\fileserver\team\spec.docx".to_string()));
+        assert!(from_verbatim_unc.contains(&"//fileserver/team/spec.docx".to_string()));
+
+        let from_plain_unc = expand(r"\\fileserver\team\spec.docx");
+        assert!(from_plain_unc.contains(&r"\\?\UNC\fileserver\team\spec.docx".to_string()));
     }
 }

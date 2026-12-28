@@ -12029,6 +12029,24 @@ final class LauncherSmoke {
         try type("cb ", into: app)
         try check(app.commands.isClipboardCommand && app.commands.clipboardFilterKind == .all,
                   "Re-entering clipboard mode after normal search kept stale clipboardFilterKind (got \(app.commands.clipboardFilterKind))")
+        // v0.17.0-rc.2: Tab in clipboard mode completes active filter hint (`cb k` -> `cb kind:`)
+        // and expands panel height by +30pt while hint bar is visible, then cycles pills when no hint is active.
+        try type("cb k", into: app)
+        try check(app.panel.frame.size == CGSize(width: 680, height: cbShell + ClipboardHistoryView.height + QueryFilterHintBar.launcherHeight),
+                  "Clipboard filter hint bar did not expand panel height by +30pt: \(app.panel.frame.size)")
+        try key(kVK_Tab, "\t", in: app, throughPanel: true)
+        try check(app.searchField.stringValue == "cb kind:" && app.commands.clipboardFilterKind == .all,
+                  "Tab on `cb k` should complete filter hint to `cb kind:` without cycling pill (got text='\(app.searchField.stringValue)' filter=\(app.commands.clipboardFilterKind))")
+        try key(kVK_Tab, "\t", in: app, throughPanel: true)
+        try check(app.searchField.stringValue == "cb kind:image " && app.commands.clipboardEffectiveFilter == .image,
+                  "Tab on `cb kind:` should complete to `cb kind:image ` (got text='\(app.searchField.stringValue)' filter=\(app.commands.clipboardEffectiveFilter))")
+        try check(app.panel.frame.size == CGSize(width: 680, height: cbShell + ClipboardHistoryView.height),
+                  "Panel height did not collapse back after clipboard filter hint completed: \(app.panel.frame.size)")
+        try key(kVK_Tab, "\t", in: app, throughPanel: true)
+        try check(app.commands.clipboardFilterKind == .text,
+                  "Tab with no active clipboard filter hint should cycle filter pill .all -> .text (got \(app.commands.clipboardFilterKind))")
+        try type("cb ", into: app)
+        app.selectClipboardFilter(.all)
         // Inline `图片:发票` overrides UI filter `.text` and matches an image clip via persisted `ocr_text`.
         let ocrSmokePNG = Data(Self.minimalPNG())
         if let ocrImg = try clipMgr.store.upsertImage(

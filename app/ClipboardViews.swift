@@ -166,6 +166,23 @@ struct ClipboardHistoryView: View {
                 .accessibilityIdentifier("clipboard-filter-\(kind.rawValue)")
             }
             Spacer(minLength: 4)
+            if let backfill = clipboard.backfillStatus, backfill.total > 0 {
+                HStack(spacing: 4) {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.62)
+                        .frame(width: 10, height: 10)
+                    Text(t("语义索引 \(backfill.indexed)/\(backfill.total)…", "Indexing \(backfill.indexed)/\(backfill.total)…"))
+                        .font(.system(size: density == .compact ? 10 : 10.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Color.primary.opacity(0.05), in: Capsule())
+                .accessibilityIdentifier("clipboard-backfill-pill")
+            }
             Text(t("Tab 切换", "Tab"))
                 .font(.system(size: 10, weight: .regular, design: .monospaced))
                 .foregroundStyle(.tertiary)

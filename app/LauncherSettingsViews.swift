@@ -689,8 +689,8 @@ struct LauncherSettings: View {
             LumenSettingsHeader(
                 kicker: "INDEX",
                 title: model.t("索引与目录范围", "Index & Scope"),
-                description: model.t("管理内容与语义目录、文件名搜索范围及外置存储。",
-                                     "Manage content & semantic folders, filename scope, and external drives.")
+                description: model.t("管理文档内容索引目录、文件名搜索范围及外置存储。",
+                                     "Manage document content folders, filename scope, and external drives.")
             )
         case .translation:
             LumenSettingsHeader(
@@ -1139,14 +1139,16 @@ struct LauncherSettings: View {
         }
 
         LumenSettingsCard(
-            title: model.t("内容与语义目录", "Content & Semantic Folders"),
+            title: model.t("文档内容索引目录", "Document Content Folders"),
             icon: "doc.text.magnifyingglass",
             helpID: "help.content_index",
             trailing: { activeEngineBadgeLink }
         ) {
             VStack(alignment: .leading, spacing: 12) {
-                folderRows(.content, empty: model.t("请选择要建立正文、语义和图像索引的目录。",
-                                                    "Choose folders to index for text, semantic, and image search."))
+                note(model.t("添加目录并应用后自动后台提取 PDF / Office / 文本正文并实时更新，无需任何 AI 模型即可全文搜关键词；如需按意思模糊搜正文，可在「AI 与模型」按需开启语义索引（可选）。",
+                             "Selected folders are full-text indexed for PDF, Office, and plain text in the background with live updates—zero AI models required for keyword search. Enable optional semantic indexing under AI & Models for natural-language fuzzy matching."))
+                folderRows(.content, empty: model.t("请选择要建立正文全文索引（及可选语义/图像索引）的目录。",
+                                                    "Choose folders for full-text content indexing (and optional semantic/image indexing)."))
                 contentScopeSummary
                 LumenSettingsWell(padding: 10) {
                     Toggle(model.t("包含源代码", "Include source code"), isOn: Binding(
@@ -1238,16 +1240,16 @@ struct LauncherSettings: View {
         } else {
             switch model.localModelState {
             case .ready:
-                label = "Gemma 2 · \(model.t("已就绪", "Ready"))"
+                label = model.t("Gemma 2 语义 · 已就绪", "Gemma 2 Semantic · Ready")
                 color = SettingsTheme.green
             case .available:
-                label = "Gemma 2 · \(model.t("已安装", "Installed"))"
+                label = model.t("Gemma 2 语义 · 已安装", "Gemma 2 Semantic · Installed")
                 color = SettingsTheme.green
             case .checking:
-                label = "Gemma 2 · \(model.t("校验中", "Checking"))"
+                label = model.t("Gemma 2 语义 · 校验中", "Gemma 2 Semantic · Checking")
                 color = SettingsTheme.amber
             case .unchecked, .unavailable:
-                label = "Gemma 2 · \(model.t("前往配置", "Configure"))"
+                label = model.t("语义增强（可选）· 未开启", "Semantic (Optional) · Off")
                 color = SettingsTheme.textTertiary
             }
         }
@@ -1618,6 +1620,8 @@ struct LauncherSettings: View {
             model: model,
             assets: gemmaAssets,
             showAdvanced: $localEmbeddingAdvancedExpanded,
+            hasContentFolders: !(indexStatus.savedScope?.contentFolders ?? []).isEmpty,
+            onOpenContentFolders: { session.page = .index },
             onGemmaInstalled: { _ in
                 model.verifyLocalModel()
                 images.adoptInstalledProjector()

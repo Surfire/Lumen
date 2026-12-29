@@ -123,6 +123,8 @@ struct TextEmbeddingEngineCard: View {
     @ObservedObject var model: Launcher
     @ObservedObject var assets: GemmaAssetManager
     @Binding var showAdvanced: Bool
+    var hasContentFolders: Bool = true
+    var onOpenContentFolders: (() -> Void)? = nil
     let onGemmaInstalled: (GemmaComponent) -> Void
     var onPrepareGemmaUninstall: (@MainActor (Bool, Bool) async -> Void)? = nil
     var onGemmaUninstalled: (GemmaUninstallResult) -> Void = { _ in }
@@ -182,6 +184,34 @@ struct TextEmbeddingEngineCard: View {
             helpID: "help.local_embeddings",
             trailing: { headerStatusPill }
         ) {
+            Text(model.t("建在「文档内容索引」之上的可选 AI 增强层：支持用自然语言模糊匹配文档段落（未开启也可正常搜文件名与正文关键词）。",
+                         "Optional AI layer built on Document Content Index for natural-language fuzzy matching (filename and keyword full-text search work without it)."))
+                .font(.system(size: 12))
+                .foregroundStyle(SettingsTheme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if !hasContentFolders {
+                LumenSettingsWell(padding: 10) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "folder.badge.plus")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(SettingsTheme.amber)
+                            .accessibilityHidden(true)
+                        Text(model.t("尚未添加文档内容目录。文档语义索引需要先提取正文，请先在「索引」中添加至少一个目录。",
+                                     "No document content folders added yet. Semantic indexing builds on extracted text—add at least one folder under Index first."))
+                            .font(.system(size: 12))
+                            .foregroundStyle(SettingsTheme.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 8)
+                        if let onOpenContentFolders {
+                            Button(model.t("前往添加目录", "Add Folders"), action: onOpenContentFolders)
+                                .buttonStyle(LumenSecondaryButtonStyle())
+                                .accessibilityIdentifier("settings.embedding.goto-content-folders")
+                        }
+                    }
+                }
+            }
+
             GemmaAssetSettings(
                 launcher: model,
                 assets: assets,

@@ -3498,8 +3498,8 @@
       } else if (step === 1) {
         dom.onboardingTitle.textContent = t("选择文档全文索引目录", "Choose Content Index Folders");
         dom.onboardingSubtitle.textContent = t(
-          "开启后可直接按正文关键词检索 PDF、Office 和 Markdown 文档内容。",
-          "Enable full-text search inside PDF, Office, and Markdown files in these folders."
+          "完成后将自动提取所选目录内 PDF、Office 和 Markdown 正文并实时更新（无需 AI 模型即可全文搜关键词；模糊语义搜索可在后续设置中按需开启）。",
+          "Automatically extracts full text from PDF, Office, and Markdown files in these folders with live updates (zero AI models required for keyword search; optional semantic search can be enabled later in Settings)."
         );
 
         const grid = document.createElement("div");

@@ -970,15 +970,15 @@ const HELP_DEFS: &[RawHelpDef] = &[
         id: "help.content_index",
         macos: true,
         windows: true,
-        title_zh: "文件名索引 vs. 文档正文索引",
-        title_en: "Filename Index vs. Document Content Index",
-        body_zh: "「文件名索引」极轻极快（全盘毫秒级检索，纯内存驻留）；「文档正文索引」会解析 PDF、Word、Excel、PPT、Markdown 与可选源码的内部文字，建议只勾选你真正需要搜正文的目录（如文稿、工作区）以兼顾速度与磁盘占用。",
-        body_en: "Filename indexing is ultra-lightweight (sub-millisecond disk-wide search), while Document Content indexing extracts full text from PDF/Office/Markdown/code. Select only folders you actively full-text search to keep indexing fast and lean.",
+        title_zh: "三层索引：文件名 → 正文全文 → 语义向量",
+        title_en: "Three-Layer Index: Filenames → Full Text → Semantics",
+        body_zh: "Lumen 的索引分三层递进：①「文件名索引」全盘默认毫秒级检索，纯内存常驻；②「文档正文索引」在你添加内容目录并保存后自动后台提取 PDF、Office、Markdown、纯文本及可选源码/OCR 的内部文字并实时增量更新，完全不需要任何 AI 模型即可全文搜关键词；③「语义向量」是建在正文之上的可选 AI 增强层（在「AI 与模型」开启），用于按意思模糊匹配文档段落。",
+        body_en: "Lumen indexes in three progressive layers: (1) Filename Index covers your drives automatically in milliseconds; (2) Document Content Index automatically extracts full text from PDF, Office, Markdown, plain text, and optional source code/OCR inside your selected Content Folders and tracks changes live—zero AI models required for keyword search; (3) Semantic Vectors are an optional AI layer built on top of Document Content Index (under AI & Models) for natural-language fuzzy matching.",
         tip_zh: Some(
-            "纯云端占位文件（iCloud / OneDrive 未下载到本地）只会索引文件名和路径，绝不会自动触发云端下载。",
+            "纯云端占位文件（iCloud / OneDrive 未下载到本地）只索引文件名和路径，绝不会静默触发云端下载；源码与图片 OCR 默认关闭，可按需开启。",
         ),
         tip_en: Some(
-            "Online-only cloud placeholders (iCloud / OneDrive) are indexed by name/path only and are never implicitly downloaded.",
+            "Online-only cloud placeholders (iCloud / OneDrive) stay name-only and are never silently downloaded. Source code and image OCR are off by default and can be toggled on anytime.",
         ),
     },
     RawHelpDef {
@@ -1022,15 +1022,15 @@ const HELP_DEFS: &[RawHelpDef] = &[
         id: "help.local_embeddings",
         macos: true,
         windows: true,
-        title_zh: "内置 Gemma 2 vs. 本地 OpenAI 向量后端",
-        title_en: "Built-in Gemma 2 vs. Local OpenAI Backend",
-        body_zh: "「内置 EmbeddingGemma 2」开箱即用，同时支持文档语义检索、目录 RAG 与离线以文搜图（img）；「本地 OpenAI 兼容端点」可复用本机已运行的 Ollama / oMLX / LM Studio 嵌入模型（仅限 127.0.0.1 回环地址），节省重复显存占用。",
-        body_en: "Built-in EmbeddingGemma 2 works out of the box for semantic search, folder RAG, and offline image search (img). The Local OpenAI-compatible backend lets you reuse your own loopback Ollama / oMLX / LM Studio embedding model to save VRAM.",
+        title_zh: "语义索引原理与后端选择（可选 AI 增强）",
+        title_en: "How Semantic Indexing Works & Backend Choice (Optional AI)",
+        body_zh: "语义索引建立在「文档正文索引」之上（关闭或未安装模型时，文件名与正文全文搜依然正常可用）。开启后，Lumen 会把已提取的自然语言文档按段落切块并离线转成向量（自动跳过代码与日志表格）；主搜索框先毫秒返回字面命中，命中较少时自动异步补入意思相近的文档段落，目录 qa 问答也会结合全文与语义混合召回。后端可选「内置 EmbeddingGemma 2」（开箱即用，支持文档语义与 img 搜图）或「本地 OpenAI 兼容端点」（复用本机 Ollama / oMLX / LM Studio）。",
+        body_en: "Semantic indexing builds on top of Document Content Index (filename and keyword full-text search work with zero AI models). When enabled, Lumen splits indexed prose documents into overlapping chunks and embeds them offline (skipping code and logs/CSVs). Main search returns instant lexical hits first and asynchronously blends semantically related passages when direct hits are sparse; folder qa also uses hybrid lexical + semantic recall. Choose Built-in EmbeddingGemma 2 (offline text + img search) or a loopback OpenAI-compatible server (Ollama / oMLX / LM Studio).",
         tip_zh: Some(
-            "国内网络建议将镜像源保持「自动」或「HF-Mirror」；使用电池供电时后台向量生成会自动静音降耗。",
+            "使用前请先在「设置 → 索引」添加至少一个内容目录；国内网络建议将镜像源保持「自动」或「HF-Mirror」，电池供电时后台向量生成会自动静音降耗。",
         ),
         tip_en: Some(
-            "Keep Download Mirror on Auto (or HF-Mirror in mainland China); background embedding automatically throttles on battery.",
+            "Add at least one Content Folder under Settings → Index first. Keep Download Mirror on Auto (or HF-Mirror in mainland China); background embedding throttles automatically on battery.",
         ),
     },
     RawHelpDef {
@@ -1346,5 +1346,43 @@ mod tests {
 
         // Empty query returns empty list
         assert!(search_entries(Platform::Macos, "   ").is_empty());
+    }
+
+    #[test]
+    fn indexing_and_semantic_help_clearly_separate_zero_ai_content_from_optional_semantics() {
+        for platform in [Platform::Macos, Platform::Windows] {
+            let snap = snapshot_for_platform(platform);
+            let content_help = snap
+                .help
+                .iter()
+                .find(|h| h.id == "help.content_index")
+                .expect("missing help.content_index");
+            assert!(content_help.body_zh.contains("不需要任何 AI 模型"));
+            assert!(content_help.body_zh.contains("语义向量"));
+            assert!(content_help.body_en.contains("zero AI models required"));
+            assert!(content_help.body_en.contains("optional AI layer"));
+
+            let semantic_help = snap
+                .help
+                .iter()
+                .find(|h| h.id == "help.local_embeddings")
+                .expect("missing help.local_embeddings");
+            assert!(semantic_help.body_zh.contains("文档正文索引"));
+            assert!(semantic_help.body_zh.contains("切块"));
+            assert!(semantic_help.body_en.contains("Document Content Index"));
+            assert!(semantic_help.body_en.contains("zero AI models"));
+            assert!(
+                semantic_help
+                    .tip_zh
+                    .as_deref()
+                    .is_some_and(|t| t.contains("内容目录"))
+            );
+            assert!(
+                semantic_help
+                    .tip_en
+                    .as_deref()
+                    .is_some_and(|t| t.contains("Content Folder"))
+            );
+        }
     }
 }

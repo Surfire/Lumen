@@ -462,8 +462,8 @@ struct OnboardingView: View {
             Text(t("2. 选择文档内容检索目录", "2. Pick Document Content Folders"))
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(LumenTheme.textPrimary)
-            Text(t("Lumen 会自动检索全盘文件名；勾选常用目录可同时检索 PDF / Word / Markdown 正文并支持本地语义与 AI 问答，严格跳过未下载的云端占位文件。",
-                   "Filename search works immediately. Select folders below to index PDF, Office, and Markdown text locally for semantic search and AI Q&A — cloud-only placeholders are never downloaded."))
+            Text(t("Lumen 会自动检索全盘文件名；勾选常用目录并完成后将自动提取 PDF / Word / Markdown 正文并实时更新（无需下载 AI 模型即可全文搜关键词；模糊语义搜索可在后续按需开启）。严格跳过未下载的云端占位文件。",
+                   "Filename search works immediately. Selected folders are automatically full-text indexed for PDF, Office, and Markdown with live updates (zero AI models required for keyword search; optional semantic search can be enabled later). Cloud-only placeholders are never downloaded."))
                 .font(.system(size: 12.5))
                 .foregroundStyle(LumenTheme.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)

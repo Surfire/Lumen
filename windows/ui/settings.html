@@ -609,7 +609,7 @@
                 <div class="row-between">
                   <div>
                     <div class="row-label" data-i18n-zh="启用文档正文内容索引" data-i18n-en="Index Document Content">启用文档正文内容索引</div>
-                    <div class="row-sub" data-i18n-zh="对下方「内容目录」中的本地 PDF、Office 与纯文本建立全文搜索索引（仅云端占位只索引名称）。" data-i18n-en="Extracts searchable text from local PDF, Office, and plain-text files inside Content Folders (online-only placeholders stay name-only).">对下方「内容目录」中的本地 PDF、Office 与纯文本建立全文搜索索引（仅云端占位只索引名称）。</div>
+                    <div class="row-sub" data-i18n-zh="保存后自动后台提取下方「内容目录」中本地 PDF、Office 与纯文本正文并实时更新，无需任何 AI 模型即可全文搜关键词（仅云端占位只索引名称）；如需按意思模糊搜正文，可在「AI 与模型」开启语义索引（可选）。" data-i18n-en="Automatically extracts full text from local PDF, Office, and plain-text files inside Content Folders and tracks live edits—zero AI models required for keyword search (online-only placeholders stay name-only). Enable optional semantic indexing under AI &amp; Models for fuzzy matching.">保存后自动后台提取下方「内容目录」中本地 PDF、Office 与纯文本正文并实时更新，无需任何 AI 模型即可全文搜关键词（仅云端占位只索引名称）；如需按意思模糊搜正文，可在「AI 与模型」开启语义索引（可选）。</div>
                   </div>
                   <label class="switch">
                     <input id="scope-documents-toggle" type="checkbox" />
@@ -837,11 +837,17 @@
                 </div>
               </div>
               <div id="gemma-advice-banner" class="advice-banner" hidden></div>
+              <div id="gemma-no-content-banner" class="advice-banner advice-banner--warn" role="status" hidden>
+                <div class="row-between">
+                  <span id="gemma-no-content-text"></span>
+                  <button id="gemma-goto-content-folders-btn" class="btn btn-secondary btn-sm" type="button" data-i18n-zh="前往添加目录" data-i18n-en="Add Folders">前往添加目录</button>
+                </div>
+              </div>
               <div class="well">
                 <div class="row-between">
                   <div>
                     <div class="row-label" data-i18n-zh="启用本地语义搜索与以文搜图" data-i18n-en="Enable Semantic &amp; Image Search">启用本地语义搜索与以文搜图</div>
-                    <div class="row-sub" data-i18n-zh="完全离线运行文本语义检索与 img &lt;关键词&gt; 以文搜图，不上传任何文件内容。" data-i18n-en="Runs offline semantic retrieval and img &lt;keywords&gt; search locally without uploading files.">完全离线运行文本语义检索与 img &lt;关键词&gt; 以文搜图，不上传任何文件内容。</div>
+                    <div class="row-sub" data-i18n-zh="建在「文档正文索引」之上的可选 AI 增强：主搜索框可按意思模糊匹配文档段落，并支持 img &lt;关键词&gt; 离线以文搜图（关闭时文件名与正文全文搜依然正常可用）。" data-i18n-en="Optional AI layer built on Document Content Index: enables natural-language fuzzy matching in main search plus offline img &lt;keywords&gt; search (filename &amp; keyword full-text search work without it).">建在「文档正文索引」之上的可选 AI 增强：主搜索框可按意思模糊匹配文档段落，并支持 img &lt;关键词&gt; 离线以文搜图（关闭时文件名与正文全文搜依然正常可用）。</div>
                   </div>
                   <label class="switch">
                     <input id="gemma-semantic-toggle" type="checkbox" />

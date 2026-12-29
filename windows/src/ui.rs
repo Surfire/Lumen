@@ -16,7 +16,7 @@ const PREVIEW_JS: &str = include_str!("../ui/preview.js");
 const AGENT_HTML: &str = include_str!("../ui/agent.html");
 const AGENT_CSS: &str = include_str!("../ui/agent.css");
 const AGENT_JS: &str = include_str!("../ui/agent.js");
-const LUMEN_ICON_PNG: &[u8] = include_bytes!("../assets/lumen-64.png");
+const LUMEN_ICON_PNG: &[u8] = include_bytes!("../assets/lumen-128.png");
 
 const UI_CSP_HEADER: &str = "default-src 'self'; img-src 'self' https://lumen-local.invalid data:; style-src 'self'; script-src 'self'; frame-src https://lumen-local.invalid; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';";
 

@@ -62,8 +62,10 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::{
+    AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForWindow,
-    MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
+    GetThreadDpiAwarenessContext, MDT_EFFECTIVE_DPI, PROCESS_PER_MONITOR_DPI_AWARE,
+    SetProcessDpiAwareness, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS,
@@ -643,7 +645,35 @@ impl Drop for HandleGuard {
 }
 
 pub fn enable_per_monitor_dpi() -> bool {
-    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_ok() }
+    let current = unsafe { GetThreadDpiAwarenessContext() };
+    if unsafe {
+        AreDpiAwarenessContextsEqual(current, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).as_bool()
+            || AreDpiAwarenessContextsEqual(current, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE)
+                .as_bool()
+    } {
+        return true;
+    }
+    if unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }.is_ok()
+    {
+        return true;
+    }
+    if unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE) }.is_ok() {
+        return true;
+    }
+    if unsafe { SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE) }.is_ok() {
+        return true;
+    }
+    // Re-check in case an embedded RT_MANIFEST locked awareness before this call.
+    let after = unsafe { GetThreadDpiAwarenessContext() };
+    let ok = unsafe {
+        AreDpiAwarenessContextsEqual(after, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).as_bool()
+            || AreDpiAwarenessContextsEqual(after, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE)
+                .as_bool()
+    };
+    if !ok {
+        eprintln!("warning: failed to enable PerMonitorV2/PerMonitor DPI awareness");
+    }
+    ok
 }
 
 pub fn monitor_info_and_dpi(
@@ -726,6 +756,10 @@ pub(crate) fn window_monitor_info_and_dpi(hwnd: HWND) -> (String, (i32, i32, i32
 
 pub fn cursor_monitor_work_area() -> (i32, i32, i32, i32) {
     cursor_monitor_info_and_dpi(None).1
+}
+
+pub(crate) fn cursor_monitor_dpi() -> u32 {
+    cursor_monitor_info_and_dpi(None).2
 }
 
 fn window_monitor_work_area(hwnd: HWND) -> (i32, i32, i32, i32) {
@@ -1251,13 +1285,17 @@ impl ShellRuntime {
     }
 
     fn main_webview_config(&self, hwnd: HWND) -> WebViewConfig {
-        let registry = self.core.borrow().preview_registry();
+        let (registry, dark_mode) = {
+            let core = self.core.borrow();
+            (core.preview_registry(), core.effective_dark_mode())
+        };
         WebViewConfig {
             parent_hwnd: hwnd,
             user_data_dir: self.user_data_dir.clone(),
             initial_url: UI_ORIGIN.to_string(),
             enable_web_messages: true,
             transparent_background: self.main_backdrop_active.get(),
+            dark_mode,
             registry,
             inbound_tx: self.inbound_tx.clone(),
             notify_msg: WM_APP_WEB_MESSAGE,
@@ -3496,7 +3534,10 @@ impl ShellRuntime {
         self.webview_idle.borrow_mut().on_aux_window_shown();
         let needs_create = self.floating_webview.borrow().is_none();
         if needs_create {
-            let registry = self.core.borrow().preview_registry();
+            let (registry, dark_mode) = {
+                let core = self.core.borrow();
+                (core.preview_registry(), core.effective_dark_mode())
+            };
             let preview_shell_url = format!("{UI_ORIGIN}/preview.html");
             let config = WebViewConfig {
                 parent_hwnd: floating_hwnd,
@@ -3504,6 +3545,7 @@ impl ShellRuntime {
                 initial_url: preview_shell_url,
                 enable_web_messages: true,
                 transparent_background: false,
+                dark_mode,
                 registry,
                 inbound_tx: self.inbound_tx.clone(),
                 notify_msg: WM_APP_WEB_MESSAGE,
@@ -4510,7 +4552,7 @@ impl ShellRuntime {
                         let active = apply_window_theme_and_corners(mh, dark);
                         self.main_backdrop_active.set(active);
                         if let Some(wv) = self.main_webview.borrow().as_ref() {
-                            wv.set_transparent_background(active);
+                            wv.set_background_mode(active, dark);
                         }
                         unsafe {
                             let _ = InvalidateRect(Some(mh), None, true);
@@ -4521,6 +4563,9 @@ impl ShellRuntime {
                     };
                     if let Some(fh) = self.floating_hwnd() {
                         apply_window_corners_and_dark_mode(fh, dark);
+                    }
+                    if let Some(wv) = self.floating_webview.borrow().as_ref() {
+                        wv.set_background_mode(false, dark);
                     }
                     self.settings_window.set_dark_mode(dark);
                     self.agent_window.set_dark_mode(dark);
@@ -6615,7 +6660,7 @@ fn handle_main_message(
                 let main_backdrop = apply_window_theme_and_corners(hwnd, effective_dark);
                 runtime.main_backdrop_active.set(main_backdrop);
                 if let Some(wv) = runtime.main_webview.borrow().as_ref() {
-                    wv.set_transparent_background(main_backdrop);
+                    wv.set_background_mode(main_backdrop, effective_dark);
                 }
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, true);
@@ -6623,11 +6668,17 @@ fn handle_main_message(
                 if let Some(fh) = runtime.floating_hwnd() {
                     apply_window_corners_and_dark_mode(fh, effective_dark);
                 }
+                if let Some(wv) = runtime.floating_webview.borrow().as_ref() {
+                    wv.set_background_mode(false, effective_dark);
+                }
                 runtime.settings_window.set_dark_mode(effective_dark);
+                runtime.agent_window.set_dark_mode(effective_dark);
                 let settings_backdrop = runtime.settings_window.is_backdrop_active();
+                let agent_backdrop = runtime.agent_window.backdrop_active();
                 let msg = if let Ok(mut core) = runtime.core.try_borrow_mut() {
                     core.set_backdrop_active(main_backdrop);
                     core.set_settings_backdrop_active(settings_backdrop);
+                    core.set_agent_backdrop_active(agent_backdrop);
                     Some(core.state_update_message())
                 } else {
                     None

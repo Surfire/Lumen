@@ -156,7 +156,7 @@ impl SettingsWindow {
             if let Ok(guard) = self.inner.webview.try_borrow()
                 && let Some(wv) = guard.as_ref()
             {
-                wv.set_transparent_background(active);
+                wv.set_background_mode(active, dark_mode);
             }
         }
     }
@@ -533,7 +533,7 @@ mod windows_impl {
             let initial_dpi = owner
                 .filter(|h| !h.0.is_null())
                 .map(|h| unsafe { GetDpiForWindow(h) }.max(96))
-                .unwrap_or(96);
+                .unwrap_or_else(crate::shell::cursor_monitor_dpi);
             let work = monitor_work_area(owner);
             let outer = outer_window_size_for_client(
                 SETTINGS_LOGICAL_WIDTH,
@@ -615,6 +615,7 @@ mod windows_impl {
                     initial_url: url,
                     enable_web_messages: true,
                     transparent_background: inner.backdrop_active.get(),
+                    dark_mode,
                     registry,
                     inbound_tx,
                     notify_msg,
@@ -624,7 +625,7 @@ mod windows_impl {
             .context("create Settings WebView2 host")?;
             *inner.webview.borrow_mut() = Some(host);
         } else if let Some(wv) = inner.webview.borrow().as_ref() {
-            wv.set_transparent_background(inner.backdrop_active.get());
+            wv.set_background_mode(inner.backdrop_active.get(), dark_mode);
             let _ = wv.set_normal_memory_target();
             if let Some(fragment) = tab.and_then(super::sanitize_tab_fragment) {
                 let _ = wv.navigate(&url);

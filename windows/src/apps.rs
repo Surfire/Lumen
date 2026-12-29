@@ -196,6 +196,11 @@ pub(crate) fn hicon_to_png_data_uri(
     windows_impl::hicon_to_png_data_uri(hicon)
 }
 
+#[cfg(windows)]
+pub(crate) fn extract_path_icon_data_uri(path: &std::path::Path) -> Option<String> {
+    windows_impl::extract_path_icon_data_uri(path)
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
 fn strip_apps_folder_prefix(target: &str) -> Option<&str> {
     const PREFIX: &str = "shell:AppsFolder\\";
@@ -1003,6 +1008,23 @@ mod windows_impl {
         let (w, h, rgba) = hicon_to_rgba(hicon)?;
         let png = encode_rgba_png(w, h, &rgba)?;
         Some(format!("data:image/png;base64,{}", base64_encode(&png)))
+    }
+
+    pub fn extract_path_icon_data_uri(path: &Path) -> Option<String> {
+        let _co = CoInitGuard::apartment();
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let item = unsafe {
+            SHCreateItemFromParsingName::<_, _, IShellItem>(
+                PCWSTR::from_raw(wide.as_ptr()),
+                None::<&IBindCtx>,
+            )
+        }
+        .ok()?;
+        extract_shell_item_icon_uri(&item)
     }
 
     pub fn extract_icon_data_uri(entry: &AppEntry) -> Option<String> {

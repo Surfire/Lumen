@@ -11,8 +11,20 @@ const MAX_CACHE_ENTRIES: usize = 2048;
 pub fn load_embedded_app_icon(
     small: bool,
 ) -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
+    use windows::Win32::UI::HiDpi::GetDpiForSystem;
+    let dpi = unsafe { GetDpiForSystem() }.max(96);
+    load_embedded_app_icon_for_dpi(small, dpi)
+}
+
+/// Loads the embedded Win32 application icon resource (group ID `1`) sized for `dpi`.
+#[cfg(windows)]
+pub fn load_embedded_app_icon_for_dpi(
+    small: bool,
+    dpi: u32,
+) -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
     use windows::Win32::Foundation::HINSTANCE;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
     use windows::Win32::UI::WindowsAndMessaging::{
         GetSystemMetrics, HICON, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, SM_CXICON, SM_CXSMICON,
         SM_CYICON, SM_CYSMICON,
@@ -25,8 +37,15 @@ pub fn load_embedded_app_icon(
     } else {
         (SM_CXICON, SM_CYICON, 32)
     };
-    let cx = unsafe { GetSystemMetrics(cx_metric) }.max(fallback_size);
-    let cy = unsafe { GetSystemMetrics(cy_metric) }.max(fallback_size);
+    let effective_dpi = dpi.max(96);
+    let mut cx = unsafe { GetSystemMetricsForDpi(cx_metric, effective_dpi) };
+    let mut cy = unsafe { GetSystemMetricsForDpi(cy_metric, effective_dpi) };
+    if cx <= 0 {
+        cx = unsafe { GetSystemMetrics(cx_metric) }.max(fallback_size);
+    }
+    if cy <= 0 {
+        cy = unsafe { GetSystemMetrics(cy_metric) }.max(fallback_size);
+    }
 
     let handle = unsafe {
         LoadImageW(
@@ -243,8 +262,10 @@ fn extract_platform_icon(path: &str, lookup: &IconLookup) -> (Option<String>, bo
     use windows::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES,
     };
+    use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
     use windows::Win32::UI::Shell::{
-        SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW,
+        SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES,
+        SHGetFileInfoW, SHGetImageList, SHIL_EXTRALARGE,
     };
     use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON};
     use windows::core::PCWSTR;
@@ -260,11 +281,49 @@ fn extract_platform_icon(path: &str, lookup: &IconLookup) -> (Option<String>, bo
         }
     }
 
+    fn shgfi_extralarge_icon(
+        target: &str,
+        attrs: FILE_FLAGS_AND_ATTRIBUTES,
+        use_file_attrs: bool,
+    ) -> Option<String> {
+        let wide: Vec<u16> = std::ffi::OsStr::new(target)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut sfi = SHFILEINFOW::default();
+        let mut flags = SHGFI_SYSICONINDEX | SHGFI_LARGEICON;
+        if use_file_attrs {
+            flags |= SHGFI_USEFILEATTRIBUTES;
+        }
+        let res = unsafe {
+            SHGetFileInfoW(
+                PCWSTR::from_raw(wide.as_ptr()),
+                attrs,
+                Some(&mut sfi),
+                size_of::<SHFILEINFOW>() as u32,
+                flags,
+            )
+        };
+        if res == 0 || sfi.iIcon < 0 {
+            return None;
+        }
+        let image_list: IImageList = unsafe { SHGetImageList(SHIL_EXTRALARGE as i32) }.ok()?;
+        let hicon = unsafe { image_list.GetIcon(sfi.iIcon, ILD_TRANSPARENT.0) }.ok()?;
+        if hicon.is_invalid() {
+            return None;
+        }
+        let _guard = IconGuard(hicon);
+        crate::apps::hicon_to_png_data_uri(hicon)
+    }
+
     fn shgfi_icon(
         target: &str,
         attrs: FILE_FLAGS_AND_ATTRIBUTES,
         use_file_attrs: bool,
     ) -> Option<String> {
+        if let Some(uri) = shgfi_extralarge_icon(target, attrs, use_file_attrs) {
+            return Some(uri);
+        }
         let wide: Vec<u16> = std::ffi::OsStr::new(target)
             .encode_wide()
             .chain(std::iter::once(0))
@@ -302,6 +361,8 @@ fn extract_platform_icon(path: &str, lookup: &IconLookup) -> (Option<String>, bo
                 let synthetic = format!("file{ext}");
                 // Do not cache the attribute fallback under the resident per-file path key.
                 (shgfi_icon(&synthetic, FILE_ATTRIBUTE_NORMAL, true), false)
+            } else if let Some(uri) = crate::apps::extract_path_icon_data_uri(Path::new(path)) {
+                (Some(uri), true)
             } else {
                 (shgfi_icon(path, FILE_FLAGS_AND_ATTRIBUTES(0), false), true)
             }

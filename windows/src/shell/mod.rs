@@ -18,7 +18,9 @@ mod tests;
 mod workers;
 
 #[cfg(windows)]
-pub(crate) use runtime::{apply_suggested_rect, fit_current_window, window_monitor_info_and_dpi};
+pub(crate) use runtime::{
+    apply_suggested_rect, cursor_monitor_dpi, fit_current_window, window_monitor_info_and_dpi,
+};
 pub use state::HostCore;
 
 #[allow(unused_imports)]

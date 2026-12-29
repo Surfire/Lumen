@@ -409,7 +409,7 @@ impl AgentWindow {
             if let Ok(guard) = self.inner.webview.try_borrow()
                 && let Some(wv) = guard.as_ref()
             {
-                wv.set_transparent_background(active);
+                wv.set_background_mode(active, dark_mode);
             }
         }
     }
@@ -693,7 +693,7 @@ mod windows_impl {
             if let Ok(guard) = inner.webview.try_borrow()
                 && let Some(wv) = guard.as_ref()
             {
-                wv.set_transparent_background(active);
+                wv.set_background_mode(active, dark_mode);
                 let _ = wv.set_normal_memory_target();
                 let _ = wv.set_visible(true);
             }
@@ -782,6 +782,7 @@ mod windows_impl {
                 initial_url: agent_url(),
                 enable_web_messages: true,
                 transparent_background: active,
+                dark_mode,
                 registry,
                 inbound_tx,
                 notify_msg,

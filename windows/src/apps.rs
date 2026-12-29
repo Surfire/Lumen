@@ -197,7 +197,7 @@ pub(crate) fn hicon_to_png_data_uri(
 }
 
 #[cfg(windows)]
-pub(crate) fn extract_path_icon_data_uri(path: &Path) -> Option<String> {
+pub(crate) fn extract_path_icon_data_uri(path: &std::path::Path) -> Option<String> {
     windows_impl::extract_path_icon_data_uri(path)
 }
 

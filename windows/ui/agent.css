@@ -73,7 +73,6 @@ html, body {
   color: var(--text);
   font-family: var(--font-sans);
   font-size: 13px;
-  -webkit-font-smoothing: antialiased;
 }
 
 .agent-shell {

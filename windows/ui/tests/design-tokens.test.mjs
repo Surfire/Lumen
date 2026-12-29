@@ -412,3 +412,20 @@ test("settings.css maps elevation aliases to canonical --lumen-* tokens with wel
   assert.match(fieldRule.body, /background:\s*var\(--input-bg\)/);
   assert.match(fieldRule.body, /border:\s*1px solid var\(--input-border\)/);
 });
+
+test("Windows stylesheets omit macOS-only -webkit-font-smoothing: antialiased", () => {
+  const cssFiles = [
+    "tokens.css",
+    "styles.css",
+    "settings.css",
+    "agent.css",
+    "preview.css",
+  ];
+  for (const file of cssFiles) {
+    const css = stripCssComments(readUiFile(file));
+    assert.ok(
+      !/font-smoothing\s*:\s*antialiased/i.test(css),
+      `${file} must not disable Windows ClearType via font-smoothing: antialiased`
+    );
+  }
+});

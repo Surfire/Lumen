@@ -1,5 +1,5 @@
-//! Embeds `assets/lumen.ico` into `lumen-win.exe` as a Win32 `.res` resource
-//! without external `rc.exe` or extra build dependencies.
+//! Embeds `assets/lumen.ico` and a `PerMonitorV2` Win32 application manifest into
+//! `lumen-win.exe` as a `.res` resource without external `rc.exe` or extra build dependencies.
 
 use std::env;
 use std::fs;
@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 const RT_ICON: u16 = 3;
 const RT_GROUP_ICON: u16 = 14;
+const RT_MANIFEST: u16 = 24;
 const RES_HEADER_SIZE: u32 = 32;
 const RES_MEMORY_FLAGS: u16 = 0x1030;
 const RES_LANG_EN_US: u16 = 0x0409;
@@ -34,7 +35,9 @@ fn main() {
     let ico_path = manifest_dir.join("assets").join("lumen.ico");
     let ico_bytes = fs::read(&ico_path)
         .unwrap_or_else(|err| panic!("failed to read {}: {err}", ico_path.display()));
-    let res_bytes = encode_ico_to_res(&ico_bytes)
+    let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_string());
+    let manifest_xml = build_app_manifest(&pkg_version);
+    let res_bytes = encode_ico_and_manifest_to_res(&ico_bytes, manifest_xml.as_bytes())
         .unwrap_or_else(|err| panic!("failed to encode {} as .res: {err}", ico_path.display()));
 
     let res_path = out_dir.join("lumen.res");
@@ -46,7 +49,55 @@ fn main() {
     }
 }
 
+fn format_manifest_version(pkg_version: &str) -> String {
+    let base = pkg_version.split(['-', '+']).next().unwrap_or("0.0.0");
+    let mut parts = base
+        .split('.')
+        .map(|part| part.parse::<u16>().unwrap_or(0))
+        .take(3);
+    let major = parts.next().unwrap_or(0);
+    let minor = parts.next().unwrap_or(0);
+    let patch = parts.next().unwrap_or(0);
+    format!("{major}.{minor}.{patch}.0")
+}
+
+fn build_app_manifest(pkg_version: &str) -> String {
+    let version = format_manifest_version(pkg_version);
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity type="win32" name="Surfire.Lumen" version="{version}" processorArchitecture="*"/>
+  <description>Lumen Launcher</description>
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}}"/>
+      <supportedOS Id="{{1f676c76-80e1-4239-95bb-83d0f6d0da78}}"/>
+    </application>
+  </compatibility>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2, PerMonitor</dpiAwareness>
+    </windowsSettings>
+  </application>
+</assembly>
+"#
+    )
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn encode_ico_to_res(ico: &[u8]) -> Result<Vec<u8>, String> {
+    encode_ico_and_manifest_to_res(ico, &[])
+}
+
+fn encode_ico_and_manifest_to_res(ico: &[u8], manifest_xml: &[u8]) -> Result<Vec<u8>, String> {
     if ico.len() < 6 {
         return Err("ICO buffer shorter than 6-byte ICONDIR header".to_string());
     }
@@ -101,6 +152,9 @@ fn encode_ico_to_res(ico: &[u8]) -> Result<Vec<u8>, String> {
     }
 
     push_res_entry(&mut res, RT_GROUP_ICON, 1, &grp_icon_dir)?;
+    if !manifest_xml.is_empty() {
+        push_res_entry(&mut res, RT_MANIFEST, 1, manifest_xml)?;
+    }
     Ok(res)
 }
 
@@ -196,5 +250,47 @@ mod tests {
         assert_eq!(&records[2].2[..6], &[0, 0, 1, 0, 2, 0]);
         assert_eq!(&records[2].2[18..20], &1u16.to_le_bytes());
         assert_eq!(&records[2].2[32..34], &2u16.to_le_bytes());
+    }
+
+    #[test]
+    fn embeds_per_monitor_v2_manifest_in_res_records() {
+        let frame = vec![0x89, b'P', b'N', b'G'];
+        let mut ico = Vec::new();
+        ico.extend_from_slice(&0u16.to_le_bytes());
+        ico.extend_from_slice(&1u16.to_le_bytes());
+        ico.extend_from_slice(&1u16.to_le_bytes());
+        let off = 6 + 16;
+        ico.extend_from_slice(&[16, 16, 0, 0, 1, 0, 32, 0]);
+        ico.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&(off as u32).to_le_bytes());
+        ico.extend_from_slice(&frame);
+
+        let manifest = build_app_manifest("0.17.0-rc.1");
+        let res = encode_ico_and_manifest_to_res(&ico, manifest.as_bytes()).expect("encode .res");
+        assert_eq!(res.len() % 4, 0);
+
+        let mut cursor = 32usize;
+        let mut records = Vec::new();
+        while cursor < res.len() {
+            assert_eq!(cursor % 4, 0);
+            let data_size =
+                u32::from_le_bytes(res[cursor..cursor + 4].try_into().unwrap()) as usize;
+            let type_id = u16::from_le_bytes(res[cursor + 10..cursor + 12].try_into().unwrap());
+            let name_id = u16::from_le_bytes(res[cursor + 14..cursor + 16].try_into().unwrap());
+            let payload = res[cursor + 32..cursor + 32 + data_size].to_vec();
+            records.push((type_id, name_id, payload));
+            cursor += 32 + data_size + (4 - (data_size % 4)) % 4;
+        }
+
+        let manifest_rec = records
+            .iter()
+            .find(|(t, n, _)| *t == RT_MANIFEST && *n == 1)
+            .expect("RT_MANIFEST (24, ID=1) record must be embedded");
+        let xml = std::str::from_utf8(&manifest_rec.2).expect("manifest UTF-8");
+        assert!(xml.contains(r#"version="0.17.0.0""#));
+        assert!(xml.contains(r#"level="asInvoker""#));
+        assert!(xml.contains("<dpiAware xmlns=\"http://schemas.microsoft.com/SMI/2005/WindowsSettings\">true/pm</dpiAware>"));
+        assert!(xml.contains("<dpiAwareness xmlns=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\">PerMonitorV2, PerMonitor</dpiAwareness>"));
+        assert!(xml.contains("{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"));
     }
 }

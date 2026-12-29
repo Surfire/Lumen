@@ -529,10 +529,24 @@ fn has_invalid_subpath(subpath: &str) -> bool {
             .any(|segment| segment == ".." || segment == ".")
 }
 
+/// Resolves the WebView2 `DefaultBackgroundColor` `(A, R, G, B)` for a host window.
+/// Transparent (`A = 0`) is used only when a live DWM backdrop succeeded; otherwise returns
+/// opaque (`A = 255`) matching the active theme surface so DirectWrite ClearType stays active.
+pub fn default_background_color_rgba(transparent: bool, dark_mode: bool) -> (u8, u8, u8, u8) {
+    if transparent {
+        (0, 0, 0, 0)
+    } else if dark_mode {
+        (255, 24, 24, 27) // --lumen-canvas dark (#18181b)
+    } else {
+        (255, 250, 248, 245) // --lumen-canvas light (#faf8f5)
+    }
+}
+
 #[cfg(windows)]
-fn apply_transparent_background(
+fn apply_background_color(
     controller: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller,
     transparent: bool,
+    dark_mode: bool,
 ) {
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         COREWEBVIEW2_COLOR, ICoreWebView2Controller2,
@@ -540,20 +554,12 @@ fn apply_transparent_background(
     use windows::core::Interface;
 
     if let Ok(controller2) = controller.cast::<ICoreWebView2Controller2>() {
-        let color = if transparent {
-            COREWEBVIEW2_COLOR {
-                A: 0,
-                R: 0,
-                G: 0,
-                B: 0,
-            }
-        } else {
-            COREWEBVIEW2_COLOR {
-                A: 255,
-                R: 28,
-                G: 27,
-                B: 24,
-            }
+        let (a, r, g, b) = default_background_color_rgba(transparent, dark_mode);
+        let color = COREWEBVIEW2_COLOR {
+            A: a,
+            R: r,
+            G: g,
+            B: b,
         };
         let _ = unsafe { controller2.SetDefaultBackgroundColor(color) };
     }
@@ -2108,6 +2114,7 @@ pub struct WebViewConfig {
     pub initial_url: String,
     pub enable_web_messages: bool,
     pub transparent_background: bool,
+    pub dark_mode: bool,
     pub registry: std::sync::Arc<std::sync::Mutex<PreviewResourceRegistry>>,
     pub inbound_tx: std::sync::mpsc::Sender<UiToHost>,
     pub notify_msg: u32,
@@ -2282,8 +2289,17 @@ impl WebViewHost {
 
         let parent_hwnd = config.parent_hwnd;
         let webview = unsafe { controller.CoreWebView2() }?;
-        if config.transparent_background {
-            apply_transparent_background(&controller, true);
+        apply_background_color(&controller, config.transparent_background, config.dark_mode);
+        if let Ok(controller3) =
+            controller
+                .cast::<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller3>()
+        {
+            unsafe {
+                let _ = controller3.SetBoundsMode(
+                    webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_BOUNDS_MODE_USE_RAW_PIXELS,
+                );
+                let _ = controller3.SetShouldDetectMonitorScaleChanges(true);
+            }
         }
 
         // Lock down browser chrome and host-object capabilities.
@@ -2794,9 +2810,10 @@ impl WebViewHost {
         Ok(())
     }
 
-    /// Toggles transparent WebView2 composition (`A = 0` vs `A = 255` solid default background).
-    pub fn set_transparent_background(&self, transparent: bool) {
-        apply_transparent_background(&self.controller, transparent);
+    /// Sets WebView2 composition background (`A = 0` only when live DWM backdrop succeeded;
+    /// otherwise opaque `A = 255` matching the active theme so DirectWrite ClearType stays enabled).
+    pub fn set_background_mode(&self, transparent: bool, dark_mode: bool) {
+        apply_background_color(&self.controller, transparent, dark_mode);
     }
 
     /// Navigates strictly within `UI_ORIGIN` or `PREVIEW_ORIGIN`.
@@ -2999,6 +3016,26 @@ impl Drop for WebViewHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_background_color_uses_opaque_theme_rgb_when_backdrop_inactive() {
+        assert_eq!(default_background_color_rgba(true, false), (0, 0, 0, 0));
+        assert_eq!(default_background_color_rgba(true, true), (0, 0, 0, 0));
+
+        let light = default_background_color_rgba(false, false);
+        assert_eq!(
+            light.0, 255,
+            "inactive backdrop must be opaque for ClearType"
+        );
+        assert_eq!(light, (255, 250, 248, 245));
+
+        let dark = default_background_color_rgba(false, true);
+        assert_eq!(
+            dark.0, 255,
+            "inactive backdrop must be opaque for ClearType"
+        );
+        assert_eq!(dark, (255, 24, 24, 27));
+    }
 
     #[test]
     fn virtual_gateway_serves_ui_and_preview_and_forbids_external_origins() {

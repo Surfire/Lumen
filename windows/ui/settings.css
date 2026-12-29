@@ -14,7 +14,7 @@
   --nav-hover: var(--lumen-row-hover, rgba(28, 25, 23, 0.055));
   --text: var(--lumen-text-primary, #1c1917);
   --text-secondary: var(--lumen-text-secondary, #57534e);
-  --text-muted: var(--lumen-text-tertiary, #78716c);
+  --text-muted: var(--lumen-text-tertiary, #6b6560);
   --accent: var(--lumen-amber, #c47b29);
   --accent-soft: var(--lumen-amber-soft, rgba(196, 123, 41, 0.13));
   --accent-border: var(--lumen-amber-border, rgba(196, 123, 41, 0.28));
@@ -55,7 +55,6 @@ body {
   font-family: var(--font-sans);
   font-size: 13px;
   line-height: 1.4;
-  -webkit-font-smoothing: antialiased;
 }
 
 .settings-shell {

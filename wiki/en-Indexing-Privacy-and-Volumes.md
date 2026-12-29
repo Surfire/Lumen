@@ -6,12 +6,15 @@ Lumen cleanly separates **whole-disk filename indexing**, **opt-in document cont
 
 ---
 
-## 1. Two-Layer Index Model: Filenames vs. Content & Semantics
+## 1. Three-Layer Index Model: Filenames → Full Text (Zero AI) → Semantics (Optional AI)
 
-| Layer | Default Scope | Highlights |
-| :--- | :--- | :--- |
-| **Filename Index** | Automatic coverage of user folders and installed apps (excluding dev/system noise) | Compact in-memory Rust SoA: **`70.1 MiB`** (macOS) / **`42.6 MiB`** (Windows) for 500K files on the 8 GB tier, ~`144.7 MiB` for 1.67M real files; ~1 ms lookup, zero AI required |
-| **Content & Semantic Index** | **Opt-in folders** chosen explicitly in **Settings → Index** | Extracts text from PDF, modern & legacy Office (`.docx`/`.xlsx`/`.pptx`/`.doc`/`.xls`/`.ppt`/`.rtf`), subtitles (`.srt`/`.vtt`), Markdown/plain text, plus optional source code and image OCR |
+| Layer | Scope & Trigger | AI Model Needed? | Highlights |
+| :--- | :--- | :--- | :--- |
+| **1. Filename Index** | Automatic coverage of user folders and installed apps (excluding dev/system noise) | **No** | Compact in-memory Rust SoA: **`70.1 MiB`** (macOS) / **`42.6 MiB`** (Windows) for 500K files on the 8 GB tier, ~`144.7 MiB` for 1.67M real files; ~1 ms lookup |
+| **2. Document Content Index (FTS5)** | Add folders under **Settings → Index** and apply; **extracts automatically in the background and tracks edits live** | **No** | Local parser for PDF (≤24 MiB), modern & legacy Office (`.docx`/`.xlsx`/`.pptx`/`.doc`/`.xls`/`.ppt`/`.rtf`), subtitles (`.srt`/`.vtt`), Markdown/plain text (≤2 MiB; code ≤256 KiB), plus optional source code and offline image OCR for fast keyword full-text search |
+| **3. Semantic Vector Index (Optional)** | **Builds on top of Document Content Index**; add Content Folders first, then opt in under **Settings → AI & Models** | **Yes** (Built-in offline **EmbeddingGemma 2** or loopback **Ollama / oMLX**) | Splits indexed prose documents into overlapping chunks (~512 chars, skipping code & `.log`/`.csv`/`.tsv`) and embeds them offline; main search returns instant lexical hits first and asynchronously blends semantically related passages when direct hits are sparse, and folder `qa` uses hybrid lexical + semantic recall |
+
+> **Key takeaway**: **Document Content Index needs zero AI models**—adding folders immediately enables automatic full-text keyword search. **Semantic Index is an optional AI layer** on top of it for fuzzy meaning-based matching when you don't remember the exact wording.
 
 ### Fine-Grained Content Filtering (Settings → Index)
 - **Include Source Code (`enable_code`)**: Off by default so huge repositories don't drown out documents; toggle on anytime to index 30+ code & config extensions.

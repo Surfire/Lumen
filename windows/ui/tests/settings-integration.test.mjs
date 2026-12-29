@@ -2566,3 +2566,93 @@ test("v0.17.0 settings controls: panel density & custom width, Explorer FAYT def
     custom_prompt: "",
   });
 });
+
+test("settings.js clearly marks semantic search optional and guides users to add/enable Content Folders when missing", () => {
+  const { settings, sendHost } = bootRealSettingsApp({ language: "zh-CN" });
+
+  // 1. No content folders -> optional semantic badge on Index tab + prerequisite banner on AI tab.
+  sendHost({
+    type: "settings_snapshot",
+    ...makeBaseSnapshot({
+      locale: "zh-CN",
+      gemma_semantic_enabled: false,
+      index_scope: {
+        roots: ["C:\\Users\\Alice"],
+        allow: [],
+        deny: [],
+        documents: true,
+        content_roots: [],
+        image_ocr: false,
+        enable_images: true,
+        enable_code: false,
+        enable_pdf: true,
+        enable_docx: true,
+        enable_text: true,
+      },
+    }),
+  });
+  settings.setActiveTab("index", false);
+  assert.ok(
+    settings.dom.indexSemanticBadge.textContent.includes("可选"),
+    "index semantic badge must clarify semantic enhancement is optional when off"
+  );
+
+  settings.setActiveTab("ai", false);
+  assert.equal(settings.dom.gemmaNoContentBanner.hidden, false);
+  assert.ok(settings.dom.gemmaNoContentText.textContent.includes("尚未添加文档内容目录"));
+  assert.equal(settings.dom.gemmaGotoContentFoldersBtn.textContent, "前往添加目录");
+
+  // Clicking the jump button routes directly to the Index tab.
+  settings.dom.gemmaGotoContentFoldersBtn.click();
+  assert.equal(settings.getActiveTab(), "index");
+
+  // 2. Content folders exist, but documents toggle is OFF -> banner guides enabling document indexing.
+  sendHost({
+    type: "settings_snapshot",
+    ...makeBaseSnapshot({
+      locale: "zh-CN",
+      gemma_semantic_enabled: false,
+      index_scope: {
+        roots: ["C:\\Users\\Alice"],
+        allow: [],
+        deny: [],
+        documents: false,
+        content_roots: ["C:\\Users\\Alice\\Documents"],
+        image_ocr: false,
+        enable_images: true,
+        enable_code: false,
+        enable_pdf: true,
+        enable_docx: true,
+        enable_text: true,
+      },
+    }),
+  });
+  settings.setActiveTab("ai", false);
+  assert.equal(settings.dom.gemmaNoContentBanner.hidden, false);
+  assert.ok(settings.dom.gemmaNoContentText.textContent.includes("启用文档正文内容索引"));
+  assert.equal(settings.dom.gemmaGotoContentFoldersBtn.textContent, "前往开启");
+
+  // 3. Content folders configured AND documents enabled -> banner hides cleanly.
+  sendHost({
+    type: "settings_snapshot",
+    ...makeBaseSnapshot({
+      locale: "zh-CN",
+      gemma_semantic_enabled: false,
+      index_scope: {
+        roots: ["C:\\Users\\Alice"],
+        allow: [],
+        deny: [],
+        documents: true,
+        content_roots: ["C:\\Users\\Alice\\Documents"],
+        image_ocr: false,
+        enable_images: true,
+        enable_code: false,
+        enable_pdf: true,
+        enable_docx: true,
+        enable_text: true,
+      },
+    }),
+  });
+  settings.setActiveTab("ai", false);
+  assert.equal(settings.dom.gemmaNoContentBanner.hidden, true);
+});

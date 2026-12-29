@@ -267,6 +267,9 @@
     gemmaBackendBadge: document.getElementById("gemma-backend-badge"),
     gemmaVramBadge: document.getElementById("gemma-vram-badge"),
     gemmaAdviceBanner: document.getElementById("gemma-advice-banner"),
+    gemmaNoContentBanner: document.getElementById("gemma-no-content-banner"),
+    gemmaNoContentText: document.getElementById("gemma-no-content-text"),
+    gemmaGotoContentFoldersBtn: document.getElementById("gemma-goto-content-folders-btn"),
     gemmaSemanticToggle: document.getElementById("gemma-semantic-toggle"),
     gemmaAssetModel: document.getElementById("gemma-asset-model"),
     gemmaAssetProjector: document.getElementById("gemma-asset-projector"),
@@ -2765,7 +2768,7 @@
         semCls += " badge-ok";
         semText = `${backendLabel} · ${semChunks}`;
       } else {
-        semText = t("语义引擎未启用 →", "Semantic Off →");
+        semText = t("语义增强（可选）· 未开启 →", "Semantic (Optional) · Off →");
       }
       dom.indexSemanticBadge.className = semCls;
       dom.indexSemanticBadge.textContent = semText;
@@ -3672,6 +3675,37 @@
           : t(`建议保持关闭 · 未检测到 ≥4 GB 独立显卡（或内存偏低），无需此模型即可极速搜索文件名与正文。`, `Not recommended on this PC · No >=4 GB discrete GPU (or low RAM); filename & full-text search stay ultra-fast without it.`);
       } else {
         dom.gemmaAdviceBanner.hidden = true;
+      }
+    }
+
+    if (dom.gemmaNoContentBanner) {
+      const savedScope = snapshot.index_scope || {};
+      const contentRoots = Array.isArray(savedScope.content_roots) ? savedScope.content_roots : [];
+      const docsEnabled = Boolean(savedScope.documents);
+      if (contentRoots.length === 0) {
+        dom.gemmaNoContentBanner.hidden = false;
+        if (dom.gemmaNoContentText) {
+          dom.gemmaNoContentText.textContent = t(
+            "尚未添加文档内容目录。文档语义索引依赖正文提取，请先在「索引」中添加至少一个目录。",
+            "No document content folders added yet. Semantic indexing builds on extracted text—add at least one Content Folder under Index first."
+          );
+        }
+        if (dom.gemmaGotoContentFoldersBtn) {
+          dom.gemmaGotoContentFoldersBtn.textContent = t("前往添加目录", "Add Folders");
+        }
+      } else if (!docsEnabled) {
+        dom.gemmaNoContentBanner.hidden = false;
+        if (dom.gemmaNoContentText) {
+          dom.gemmaNoContentText.textContent = t(
+            "「启用文档正文内容索引」开关已关闭。请先在「索引」中开启正文提取，再生成语义向量。",
+            "Document content indexing is turned off. Enable Index Document Content under Index before building semantic vectors."
+          );
+        }
+        if (dom.gemmaGotoContentFoldersBtn) {
+          dom.gemmaGotoContentFoldersBtn.textContent = t("前往开启", "Open Index Settings");
+        }
+      } else {
+        dom.gemmaNoContentBanner.hidden = true;
       }
     }
 
@@ -6022,6 +6056,18 @@
     }
 
     // AI
+    if (dom.gemmaGotoContentFoldersBtn) {
+      dom.gemmaGotoContentFoldersBtn.addEventListener("click", () => {
+        switchTab("index");
+        if (
+          dom.settingsSecContentIndex &&
+          typeof dom.settingsSecContentIndex.scrollIntoView === "function"
+        ) {
+          dom.settingsSecContentIndex.scrollIntoView({ block: "start", behavior: "smooth" });
+        }
+      });
+    }
+
     dom.gemmaSemanticToggle.addEventListener("change", () => {
       postToHost({ type: "set_gemma_semantic_enabled", enabled: dom.gemmaSemanticToggle.checked });
     });

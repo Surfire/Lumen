@@ -3,9 +3,9 @@
 //! Delegates snapshot parsing and 31-currency math to [`lumen_domain::calc`] and
 //! HTTPS transport to [`crate::winhttp`].
 
-use crate::security::write_private_atomic;
 use crate::winhttp::{WinHttpTimeouts, get_https_bytes};
 use anyhow::Result;
+use lumen_win_foundation::security::write_private_atomic;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -44,7 +44,7 @@ pub struct CurrencyRateStore {
 impl CurrencyRateStore {
     /// Returns the default cache file path (portable or per-user).
     pub fn default_cache_path() -> PathBuf {
-        crate::paths::lumen_data_dir().join("currency-rates.json")
+        lumen_win_foundation::paths::lumen_data_dir().join("currency-rates.json")
     }
 
     /// Loads cached exchange rates from the default path or falls back to built-in 31 rates.

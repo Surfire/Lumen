@@ -3,53 +3,53 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-const EN_JSON: &str = include_str!("../../locales/en.json");
-const ZH_HANS_JSON: &str = include_str!("../../locales/zh-Hans.json");
-const ZH_HANT_JSON: &str = include_str!("../../locales/zh-Hant.json");
-const JA_JSON: &str = include_str!("../../locales/ja.json");
-const KO_JSON: &str = include_str!("../../locales/ko.json");
-const FR_JSON: &str = include_str!("../../locales/fr.json");
-const DE_JSON: &str = include_str!("../../locales/de.json");
-const ES_JSON: &str = include_str!("../../locales/es.json");
+const EN_JSON: &str = include_str!("../../../../locales/en.json");
+const ZH_HANS_JSON: &str = include_str!("../../../../locales/zh-Hans.json");
+const ZH_HANT_JSON: &str = include_str!("../../../../locales/zh-Hant.json");
+const JA_JSON: &str = include_str!("../../../../locales/ja.json");
+const KO_JSON: &str = include_str!("../../../../locales/ko.json");
+const FR_JSON: &str = include_str!("../../../../locales/fr.json");
+const DE_JSON: &str = include_str!("../../../../locales/de.json");
+const ES_JSON: &str = include_str!("../../../../locales/es.json");
 
 const EN_JS: &str = concat!(
     "(window.__LUMEN_LOCALES__=window.__LUMEN_LOCALES__||{})[\"en\"]=",
-    include_str!("../../locales/en.json"),
+    include_str!("../../../../locales/en.json"),
     ";\n"
 );
 const ZH_HANS_JS: &str = concat!(
     "(window.__LUMEN_LOCALES__=window.__LUMEN_LOCALES__||{})[\"zh-Hans\"]=",
-    include_str!("../../locales/zh-Hans.json"),
+    include_str!("../../../../locales/zh-Hans.json"),
     ";\n"
 );
 const ZH_HANT_JS: &str = concat!(
     "(window.__LUMEN_LOCALES__=window.__LUMEN_LOCALES__||{})[\"zh-Hant\"]=",
-    include_str!("../../locales/zh-Hant.json"),
+    include_str!("../../../../locales/zh-Hant.json"),
     ";\n"
 );
 const JA_JS: &str = concat!(
     "(window.__LUMEN_LOCALES__=window.__LUMEN_LOCALES__||{})[\"ja\"]=",
-    include_str!("../../locales/ja.json"),
+    include_str!("../../../../locales/ja.json"),
     ";\n"
 );
 const KO_JS: &str = concat!(
     "(window.__LUMEN_LOCALES__=window.__LUMEN_LOCALES__||{})[\"ko\"]=",
-    include_str!("../../locales/ko.json"),
+    include_str!("../../../../locales/ko.json"),
     ";\n"
 );
 const FR_JS: &str = concat!(
     "(window.__LUMEN_LOCALES__=window.__LUMEN_LOCALES__||{})[\"fr\"]=",
-    include_str!("../../locales/fr.json"),
+    include_str!("../../../../locales/fr.json"),
     ";\n"
 );
 const DE_JS: &str = concat!(
     "(window.__LUMEN_LOCALES__=window.__LUMEN_LOCALES__||{})[\"de\"]=",
-    include_str!("../../locales/de.json"),
+    include_str!("../../../../locales/de.json"),
     ";\n"
 );
 const ES_JS: &str = concat!(
     "(window.__LUMEN_LOCALES__=window.__LUMEN_LOCALES__||{})[\"es\"]=",
-    include_str!("../../locales/es.json"),
+    include_str!("../../../../locales/es.json"),
     ";\n"
 );
 

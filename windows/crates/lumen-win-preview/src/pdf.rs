@@ -17,8 +17,8 @@ use super::{
     MAX_PDF_RENDER_DIM, MAX_RENDERED_PDF_PNG_BYTES,
 };
 use super::{PdfSourceBacking, PreviewOutcome};
-use crate::webview::PREVIEW_ORIGIN;
 use lumen_preview::escape_html;
+use lumen_win_foundation::shared::PREVIEW_ORIGIN;
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 
@@ -291,7 +291,7 @@ pub(super) fn render_pdf_preview(
     registry: &mut PreviewResourceRegistry,
     page: usize,
     locale: &str,
-    engine: Option<&crate::engine::EngineHandle>,
+    engine: Option<&dyn crate::PdfIndexProvider>,
 ) -> PreviewOutcome {
     registry.clear_active_pdf();
     let is_zh = is_zh_locale(locale);
@@ -318,7 +318,7 @@ pub(super) fn render_pdf_preview(
 
     let pdf_version = parse_pdf_version(&header);
     let excerpt = match engine {
-        Some(eng) => eng.excerpt(path_str, query, None, 1800),
+        Some(eng) => eng.excerpt(path_str, query, 1800),
         None => lookup_pdf_excerpt(path_str, query),
     };
     let matched_page: Option<usize> = if page == 0 {
@@ -518,7 +518,11 @@ fn parse_pdf_version(header: &[u8]) -> Option<String> {
 }
 
 fn lookup_pdf_excerpt(path_str: &str, query: Option<&str>) -> Option<String> {
-    let db_path = crate::paths::database_path();
+    let db_path = if lumen_win_foundation::paths::is_portable() {
+        lumen_win_foundation::paths::lumen_data_dir().join("index.sqlite")
+    } else {
+        lumen::standard_database()
+    };
     if !db_path.is_file() {
         return None;
     }
@@ -747,7 +751,7 @@ pub(super) mod win_native {
         Some(work())
     }
 
-    pub(in crate::preview) fn render_pdf_page_png(
+    pub(crate) fn render_pdf_page_png(
         pdf_bytes: &[u8],
         requested_page: usize,
         matched_page: Option<usize>,
@@ -759,7 +763,7 @@ pub(super) mod win_native {
             .unwrap_or(PdfRenderOutcome::Unavailable)
     }
 
-    pub(in crate::preview) fn render_pdf_file_page_png(
+    pub(crate) fn render_pdf_file_page_png(
         path: &Path,
         requested_page: usize,
         matched_page: Option<usize>,
@@ -1274,7 +1278,7 @@ pub(super) mod win_native {
         read_istream_bytes(&out_stream, MAX_ENCODED_IMAGE_BYTES)
     }
 
-    pub(in crate::preview) fn process_image_with_wic(
+    pub(crate) fn process_image_with_wic(
         bytes: &[u8],
         expected_mime: &'static str,
     ) -> Option<(u32, u32, &'static str, Vec<u8>)> {

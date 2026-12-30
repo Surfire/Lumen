@@ -75,10 +75,7 @@ fn reveal_or_fallback(
 }
 
 #[cfg(windows)]
-pub(crate) fn reveal(
-    path: &str,
-    explorer: impl FnOnce() -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
+pub fn reveal(path: &str, explorer: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
     let response = open_request(path)
         .filter(|_| win32::local_drive(path))
         .and_then(|request| win32::ask(&request));
@@ -86,7 +83,7 @@ pub(crate) fn reveal(
 }
 
 #[cfg(windows)]
-pub(crate) fn preferred_folder() -> Option<PathBuf> {
+pub fn preferred_folder() -> Option<PathBuf> {
     let folder = active_folder(&win32::ask(STATE)?)?;
     win32::local_drive(folder.to_str()?).then_some(folder)
 }

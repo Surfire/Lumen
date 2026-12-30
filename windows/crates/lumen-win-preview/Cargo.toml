@@ -1,0 +1,33 @@
+[package]
+name = "lumen-win-preview"
+version = "0.17.1"
+edition = "2024"
+license = "MIT"
+description = "Non-hydrating Windows document, image, Office, Markdown, and WinRT PDF preview engine for lumen-win"
+
+[dependencies]
+lumen-win-foundation = { path = "../lumen-win-foundation" }
+lumen = { path = "../../.." }
+lumen-domain = { path = "../../../crates/lumen-domain" }
+lumen-preview = { path = "../../../crates/lumen-preview" }
+quick-xml = "0.42"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zip = { version = "9.8", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.62"
+features = [
+    "Data_Pdf",
+    "Foundation",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_Graphics_Imaging",
+    "Win32_Storage_CloudFilters",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
+    "Win32_System_WinRT",
+    "Win32_UI_Shell",
+]

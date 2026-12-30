@@ -276,7 +276,7 @@ impl SecretStore {
             bail!("secret key cannot be empty");
         }
         let protected = protect_secret(value.as_bytes())?;
-        let encoded = crate::apps::base64_encode(&protected);
+        let encoded = crate::shared::base64_encode(&protected);
         let mut next = self.entries.clone();
         next.insert(key.to_string(), encoded);
         self.persist_map(&next)?;
@@ -354,7 +354,7 @@ impl Drop for HandleGuard {
 }
 
 #[cfg(windows)]
-pub(crate) fn process_image_path(pid: u32) -> Option<String> {
+pub fn process_image_path(pid: u32) -> Option<String> {
     use windows::Win32::System::Threading::{
         OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
         QueryFullProcessImageNameW,
@@ -690,7 +690,7 @@ mod tests {
             b"foobar",
             &[0, 1, 2, 253, 254, 255],
         ] {
-            let encoded = crate::apps::base64_encode(sample);
+            let encoded = crate::shared::base64_encode(sample);
             let decoded = base64_decode(&encoded).expect("decode encoded base64");
             assert_eq!(decoded, sample);
         }

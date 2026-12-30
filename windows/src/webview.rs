@@ -5,11 +5,7 @@ use crate::protocol::UiToHost;
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
-/// Virtual HTTPS origin serving the embedded launcher UI bundle.
-pub const UI_ORIGIN: &str = "https://lumen-ui.invalid";
-
-/// Virtual HTTPS origin serving sanitized local document previews.
-pub const PREVIEW_ORIGIN: &str = "https://lumen-local.invalid";
+pub use lumen_win_foundation::shared::{PREVIEW_ORIGIN, UI_ORIGIN};
 
 /// Result of resolving a virtual WebView2 resource request locally without network access.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3997,5 +3993,120 @@ mod tests {
         let clip_only = tel.summary(None, Some(WakeTriggerKind::Clipboard));
         assert_eq!(clip_only.total_samples, 0);
         assert_eq!(clip_only.hwnd_visible.count, 0);
+    }
+
+    #[test]
+    fn resolve_virtual_request_serves_registered_preview_png_asset() {
+        let mut png = Vec::from(b"\x89PNG\r\n\x1a\n".as_slice());
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&1920u32.to_be_bytes());
+        png.extend_from_slice(&1080u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+
+        let dir = std::env::temp_dir().join(format!(
+            "lumen-win-webview-preview-img-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+        let png_path = dir.join("wide.png");
+        std::fs::write(&png_path, &png).unwrap();
+
+        let mut reg = PreviewResourceRegistry::new();
+        let crate::preview::PreviewOutcome::Ready(payload) =
+            crate::preview::render_preview(&png_path, None, &mut reg, 0)
+        else {
+            panic!("expected ready PNG preview");
+        };
+        let html = String::from_utf8(
+            reg.get(&format!("doc/{}", payload.token))
+                .unwrap()
+                .1
+                .to_vec(),
+        )
+        .unwrap();
+        let prefix = format!("src=\"{PREVIEW_ORIGIN}/preview/");
+        let start = html.find(&prefix).expect("preview image URL");
+        let img_token = html[start + prefix.len()..].split('"').next().unwrap();
+
+        let resolved =
+            resolve_virtual_request(&format!("{PREVIEW_ORIGIN}/preview/{img_token}"), &reg);
+        assert_eq!(resolved.status, 200);
+        assert_eq!(resolved.body, png);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_virtual_request_lazy_serves_multipage_pdf_pages() {
+        let objs = [
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>\nendobj\n",
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 240 360] >>\nendobj\n",
+            "4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 360 240] >>\nendobj\n",
+        ];
+        let mut pdf_bytes = Vec::from(b"%PDF-1.4\n".as_slice());
+        let mut offsets = Vec::with_capacity(objs.len());
+        for obj in objs {
+            offsets.push(pdf_bytes.len());
+            pdf_bytes.extend_from_slice(obj.as_bytes());
+        }
+        let xref_pos = pdf_bytes.len();
+        pdf_bytes.extend_from_slice(b"xref\n0 5\n0000000000 65535 f \n");
+        for off in offsets {
+            pdf_bytes.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf_bytes.extend_from_slice(
+            format!("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n")
+                .as_bytes(),
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "lumen-win-webview-preview-pdf-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+        let pdf_path = dir.join("two-page.pdf");
+        std::fs::write(&pdf_path, &pdf_bytes).unwrap();
+
+        let mut reg = PreviewResourceRegistry::new();
+        let crate::preview::PreviewOutcome::Ready(payload) =
+            crate::preview::render_preview_with_options(
+                &pdf_path, None, &mut reg, 0, 1, "zh-CN", None,
+            )
+        else {
+            panic!("expected ready multi-page PDF payload");
+        };
+        let html = String::from_utf8(
+            reg.get(&format!("doc/{}", payload.token))
+                .unwrap()
+                .1
+                .to_vec(),
+        )
+        .unwrap();
+        let needle = "/pdf-page/";
+        let start = html.find(needle).unwrap() + needle.len();
+        let tok_end = html[start..].find('/').unwrap();
+        let page1_url = format!(
+            "{PREVIEW_ORIGIN}/pdf-page/{}/1",
+            &html[start..start + tok_end]
+        );
+        let page2_url = page1_url.replace("/1", "/2");
+        let page99_url = page1_url.replace("/1", "/99");
+
+        let reg_arc = std::sync::Arc::new(std::sync::Mutex::new(reg));
+        let p1 = resolve_virtual_request_lazy(&page1_url, None, &reg_arc);
+        assert_eq!(p1.status, 200);
+        assert!(p1.body.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let p2 = resolve_virtual_request_lazy(&page2_url, None, &reg_arc);
+        assert_eq!(p2.status, 200);
+        assert!(p2.body.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let p99 = resolve_virtual_request_lazy(&page99_url, None, &reg_arc);
+        assert_eq!(p99.status, 404);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

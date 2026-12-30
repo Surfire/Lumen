@@ -363,11 +363,56 @@ dependencies = [
  "lumen-domain",
  "lumen-net",
  "lumen-preview",
+ "lumen-win-foundation",
+ "lumen-win-preview",
+ "lumen-win-runtime",
  "quick-xml",
  "rusqlite",
  "serde",
  "serde_json",
  "webview2-com",
+ "windows",
+ "windows-core",
+ "zip",
+]
+
+[[package]]
+name = "lumen-win-foundation"
+version = "0.17.1"
+dependencies = [
+ "anyhow",
+ "lumen-domain",
+ "serde",
+ "serde_json",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
+name = "lumen-win-preview"
+version = "0.17.1"
+dependencies = [
+ "lumen",
+ "lumen-domain",
+ "lumen-preview",
+ "lumen-win-foundation",
+ "quick-xml",
+ "serde",
+ "serde_json",
+ "windows",
+ "zip",
+]
+
+[[package]]
+name = "lumen-win-runtime"
+version = "0.17.1"
+dependencies = [
+ "anyhow",
+ "lumen-domain",
+ "lumen-net",
+ "lumen-win-foundation",
+ "serde",
+ "serde_json",
  "windows",
  "windows-core",
  "zip",

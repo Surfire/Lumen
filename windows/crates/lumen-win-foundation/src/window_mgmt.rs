@@ -1357,7 +1357,7 @@ impl WindowLayoutPlanner {
     }
 }
 
-pub(crate) fn centered_rect(width: i32, height: i32, bounds: &RectPx) -> RectPx {
+pub fn centered_rect(width: i32, height: i32, bounds: &RectPx) -> RectPx {
     let w = width.clamp(1, bounds.width().max(1));
     let h = height.clamp(1, bounds.height().max(1));
     let left = bounds.left + (bounds.width() - w) / 2;

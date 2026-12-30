@@ -132,16 +132,7 @@ impl SavedPanelPosition {
 }
 
 /// User-defined custom web quicklink (`keyword <query>` or `keyword`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct CustomQuicklink {
-    pub id: String,
-    pub name: String,
-    pub keyword: String,
-    pub url_template: String,
-    #[serde(default)]
-    pub pinned: bool,
-}
+pub use lumen_win_foundation::shared::{CustomQuicklink, UpdateChannel};
 
 /// User-pinned application surfaced in the empty-panel home list.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,15 +140,6 @@ pub struct CustomQuicklink {
 pub struct PinnedApp {
     pub name: String,
     pub path: PathBuf,
-}
-
-/// Release channel used when checking for Windows updates.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum UpdateChannel {
-    #[default]
-    Stable,
-    Prerelease,
 }
 
 fn default_agent_thinking_level() -> String {

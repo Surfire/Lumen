@@ -429,3 +429,67 @@ test("Windows stylesheets omit macOS-only -webkit-font-smoothing: antialiased", 
     );
   }
 });
+
+test("tokens.css declares explicit color-scheme for forced light and dark themes", () => {
+  const blocks = parseTopLevelBlocks(readUiFile("tokens.css"));
+  const explicitLight = blocks.find(
+    (b) =>
+      b.prelude.includes(":root.theme-light") &&
+      b.prelude.includes(':root[data-theme="light"]')
+  );
+  assert.ok(explicitLight, "tokens.css must target forced light theme for native scrollbars");
+  assert.match(explicitLight.body, /color-scheme\s*:\s*light\s*;/);
+
+  const explicitDark = blocks.find(
+    (b) =>
+      b.prelude.includes(":root.dark") &&
+      b.prelude.includes(':root[data-theme="dark"]')
+  );
+  assert.ok(explicitDark);
+  assert.match(explicitDark.body, /color-scheme\s*:\s*dark\s*;/);
+
+  const systemDarkMedia = blocks.find(
+    (b) => b.prelude === "@media (prefers-color-scheme: dark)"
+  );
+  const systemDarkInner = parseTopLevelBlocks(systemDarkMedia.body).find(
+    (b) => b.prelude === ':root:not(.theme-light):not([data-theme="light"])'
+  );
+  assert.match(systemDarkInner.body, /color-scheme\s*:\s*dark\s*;/);
+});
+
+test("opaque reading scrollers keep explicit surface backgrounds for Windows ClearType and segmented pills never overflow", () => {
+  const settingsBlocks = parseTopLevelBlocks(readUiFile("settings.css"));
+  for (const [selector, expectedBg] of [
+    [".settings-scroll", /background:\s*var\(--canvas-bg\)/],
+    [".sidebar-nav", /background:\s*var\(--sidebar-bg\)/],
+    [".sidebar-search-results", /background:\s*var\(--sidebar-bg\)/],
+  ]) {
+    const rule = settingsBlocks.find((b) => b.prelude === selector);
+    assert.ok(rule, `settings.css must define ${selector}`);
+    assert.match(
+      rule.body,
+      expectedBg,
+      `${selector} must declare an opaque surface background so Chromium compositor preserves DirectWrite ClearType`
+    );
+  }
+
+  const segmented = settingsBlocks.find((b) => b.prelude === ".segmented");
+  assert.ok(segmented, "settings.css must define .segmented");
+  assert.match(segmented.body, /flex-shrink\s*:\s*0/);
+  assert.match(segmented.body, /flex-wrap\s*:\s*wrap/);
+  assert.match(segmented.body, /max-width\s*:\s*100%/);
+
+  const agentBlocks = parseTopLevelBlocks(readUiFile("agent.css"));
+  for (const [selector, expectedBg] of [
+    [".session-list, .skills-list", /background:\s*var\(--surface\)/],
+    [".timeline", /background:\s*var\(--bg\)/],
+  ]) {
+    const rule = agentBlocks.find((b) => b.prelude === selector);
+    assert.ok(rule, `agent.css must define ${selector}`);
+    assert.match(
+      rule.body,
+      expectedBg,
+      `${selector} must declare an opaque surface background for ClearType`
+    );
+  }
+});

@@ -9812,3 +9812,53 @@ fn v0170_rc3_context_menu_sort_submenus_for_file_and_clipboard() {
     assert_eq!(cb_sort, lumen_domain::SearchSort::TimeAsc);
     assert_eq!(cb_ids, vec!["c1", "c3"]);
 }
+
+#[test]
+fn startup_clipboard_backfill_drops_refcell_borrow_and_dwm_backdrop_respects_opaque_opt_out() {
+    assert!(!super::should_enable_dwm_backdrop(true, false));
+    assert!(!super::should_enable_dwm_backdrop(false, false));
+    assert!(!super::should_enable_dwm_backdrop(false, true));
+    assert!(super::should_enable_dwm_backdrop(true, true));
+
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+    core.settings_mut().clipboard_enabled = true;
+    core.settings_mut().gemma_semantic_enabled = true;
+    core.settings_mut().embedding_backend = "local_openai".to_string();
+    core.settings_mut().local_openai_model = "nomic-embed-text".to_string();
+    core.clipboard.items.clear();
+    core.clipboard
+        .items
+        .push(crate::clipboard::ClipboardHistoryItem {
+            id: "startup-clip-1".to_string(),
+            kind: "text".to_string(),
+            text: Some("startup clipboard backfill text".to_string()),
+            file_path: None,
+            image_data_uri: None,
+            paths: Vec::new(),
+            sha256: None,
+            source_app: Some("Notes".to_string()),
+            source_app_path: None,
+            pinned: false,
+            alias: None,
+            captured_at_ms: 1_000,
+            last_pasted_ms: None,
+            expires_at_ms: None,
+            ocr_text: None,
+            byte_size: Some(31),
+        });
+
+    let core_cell = std::cell::RefCell::new(core);
+    if let Some(effect) = super::take_startup_clipboard_backfill(&core_cell) {
+        assert!(matches!(effect, HostEffect::ScheduleClipboardBackfill(_)));
+        // Mirrors `runtime.execute_effects` -> `spawn_clipboard_backfill` calling `self.core.borrow()`.
+        // Previously panicked with `RefCell already mutably borrowed` when `borrow_mut()` lived in
+        // the `if let` scrutinee.
+        let borrowed = core_cell
+            .try_borrow()
+            .expect("RefCell<HostCore> must not stay mutably borrowed during backfill dispatch");
+        let _engine = borrowed.engine().clone();
+    } else {
+        panic!("expected ScheduleClipboardBackfill for unindexed text clip");
+    }
+}

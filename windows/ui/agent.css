@@ -191,6 +191,7 @@ html, body {
 
 .session-list, .skills-list {
   flex: 1;
+  background: var(--surface);
   overflow-y: auto;
   display: flex;
   flex-direction: column;
@@ -436,6 +437,7 @@ html, body {
 
 .timeline {
   flex: 1;
+  background: var(--bg);
   overflow-y: auto;
   padding: 16px;
   display: flex;

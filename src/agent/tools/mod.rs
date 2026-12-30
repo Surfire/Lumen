@@ -5,7 +5,7 @@ pub mod mcp;
 pub mod personal;
 pub mod search;
 pub mod system;
-pub mod web;
+pub use lumen_agent::web;
 
 use crate::agent::{
     policy::is_allowed_headless_readonly_tool,

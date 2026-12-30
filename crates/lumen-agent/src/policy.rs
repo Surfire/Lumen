@@ -5,7 +5,7 @@
 //! until the UI submits a matching `(run_id, approval_id)` decision or cancellation fires.
 //! Untrusted model text or file contents can never bypass this barrier.
 
-use crate::agent::types::{
+use crate::types::{
     AgentRunMode, ApprovalDecisionKind, ApprovalPolicy, RiskLevel, WebSearchConfig,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -184,7 +184,7 @@ pub fn is_readonly_shell_command(command: &str) -> bool {
     is_readonly_shell_command_for_platform(command, cfg!(windows))
 }
 
-pub(crate) fn is_readonly_shell_command_for_platform(command: &str, is_windows: bool) -> bool {
+pub fn is_readonly_shell_command_for_platform(command: &str, is_windows: bool) -> bool {
     if parse_direct_readonly_command(command).is_some() {
         return true;
     }
@@ -1524,14 +1524,14 @@ pub fn validate_write_path(path: &Path) -> Result<()> {
                                 cur.display()
                             );
                         }
-                        if crate::platform::availability(&cur, &meta) == "placeholder" {
+                        if lumen_ai_runtime::host::is_dataless(&meta) {
                             bail!(
                                 "write denied: '{}' is a cloud-only placeholder path",
                                 cur.display()
                             );
                         }
                         #[cfg(windows)]
-                        if crate::platform::is_windows_reparse_point(
+                        if lumen_ai_runtime::host::is_windows_reparse_point(
                             std::os::windows::fs::MetadataExt::file_attributes(&meta),
                         ) {
                             bail!(
@@ -1585,8 +1585,65 @@ pub fn validate_write_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
+pub fn is_credential_filename(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "auth.json"
+            | "auth.json.lock"
+            | "auth.lock"
+            | "oauth_creds.json"
+            | "google_accounts.json"
+            | "credentials.json"
+            | "credentials.yaml"
+            | "credentials.yml"
+            | "secrets.json"
+            | "secrets.yaml"
+            | "secrets.yml"
+            | "id_rsa"
+            | "id_ed25519"
+            | "id_ecdsa"
+            | "id_dsa"
+    ) || lower.starts_with("mcp-oauth-tokens")
+        || path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "pem" | "key" | "p12" | "pfx" | "kdbx"
+                )
+            })
+}
+
+pub fn is_blocked_direct_path(path: &Path) -> bool {
+    if is_credential_filename(path) {
+        return true;
+    }
+    for comp in path.components() {
+        let Some(seg) = comp.as_os_str().to_str() else {
+            continue;
+        };
+        let lower = seg.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            ".ssh" | ".aws" | ".gnupg" | "keychains" | "db_storage"
+        ) {
+            return true;
+        }
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower == ".env" || lower.starts_with(".env.")
+}
+
 pub fn is_blocked_agent_path(path: &Path) -> bool {
-    if crate::rag::is_blocked_direct_path(path) {
+    if is_blocked_direct_path(path) {
         return true;
     }
     if let Some(name) = path.file_name().and_then(|n| n.to_str()) {

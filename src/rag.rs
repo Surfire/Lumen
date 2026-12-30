@@ -52,16 +52,7 @@ pub struct RagRequest {
     pub max_total_bytes: Option<usize>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RagCitation {
-    pub index: usize,
-    pub path: String,
-    pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pdf_page: Option<u32>,
-    pub excerpt: String,
-    pub matched_by: String,
-}
+pub use lumen_agent::types::RagCitation;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RagContext {
@@ -792,56 +783,7 @@ pub(crate) enum DirectReadOutcome {
     },
 }
 
-pub(crate) fn is_blocked_direct_path(path: &Path) -> bool {
-    if crate::is_sensitive_credential_file(path) {
-        return true;
-    }
-    for comp in path.components() {
-        let Some(seg) = comp.as_os_str().to_str() else {
-            continue;
-        };
-        let lower = seg.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            ".ssh" | ".aws" | ".gnupg" | "keychains" | "db_storage"
-        ) {
-            return true;
-        }
-    }
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    let lower = name.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        ".env"
-            | "auth.json"
-            | "auth.json.lock"
-            | "auth.lock"
-            | "oauth_creds.json"
-            | "google_accounts.json"
-            | "credentials.json"
-            | "credentials.yaml"
-            | "credentials.yml"
-            | "secrets.json"
-            | "secrets.yaml"
-            | "secrets.yml"
-            | "id_rsa"
-            | "id_ed25519"
-            | "id_ecdsa"
-            | "id_dsa"
-    ) || lower.starts_with(".env.")
-        || lower.starts_with("mcp-oauth-tokens")
-        || path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| {
-                matches!(
-                    ext.to_ascii_lowercase().as_str(),
-                    "pem" | "key" | "p12" | "pfx" | "kdbx"
-                )
-            })
-}
+pub(crate) use lumen_agent::policy::is_blocked_direct_path;
 
 pub(crate) fn read_local_file_text_safe(
     path: &Path,

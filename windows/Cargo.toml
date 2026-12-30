@@ -20,7 +20,7 @@ license = "MIT"
 description = "Native Windows launcher and local file/document search UI for Lumen"
 
 [dependencies]
-lumen = { path = ".." }
+lumen = { path = "..", default-features = false }
 lumen-domain = { path = "../crates/lumen-domain" }
 lumen-preview = { path = "../crates/lumen-preview" }
 lumen-net = { path = "../crates/lumen-net" }

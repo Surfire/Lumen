@@ -7,7 +7,7 @@ description = "Non-hydrating Windows document, image, Office, Markdown, and WinR
 
 [dependencies]
 lumen-win-foundation = { path = "../lumen-win-foundation" }
-lumen = { path = "../../.." }
+lumen = { path = "../../..", default-features = false }
 lumen-domain = { path = "../../../crates/lumen-domain" }
 lumen-preview = { path = "../../../crates/lumen-preview" }
 quick-xml = "0.42"

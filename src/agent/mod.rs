@@ -5,15 +5,11 @@
 //! strict Lumen security boundaries (cloud dataless guard, credential block,
 //! Condvar-enforced human approvals, process-group / Win32 Job Object containment).
 
-pub mod compaction;
 pub mod loop_engine;
 pub mod memory;
-pub mod policy;
-pub mod provider;
-pub mod shell;
 pub mod store;
 pub mod tools;
-pub mod types;
+pub use lumen_agent::{compaction, policy, provider, shell, types};
 
 use anyhow::{Context, Result, bail};
 use memory::AgentHome;

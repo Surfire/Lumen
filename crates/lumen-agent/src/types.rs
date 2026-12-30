@@ -3,9 +3,19 @@
 //! Shared identically across macOS (C FFI JSON), Windows (direct Rust / WebView2 JSON),
 //! and CLI/integration tests.
 
-use crate::rag::RagCitation;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RagCitation {
+    pub index: usize,
+    pub path: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pdf_page: Option<u32>,
+    pub excerpt: String,
+    pub matched_by: String,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProviderApiFormat {

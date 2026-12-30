@@ -1,0 +1,16 @@
+[package]
+name = "lumen-agent"
+version = "0.17.1"
+edition = "2024"
+license = "MIT"
+description = "Zero-SQLite Personal Agent core: types, context compaction, LLM streaming provider, security/approval policy, controlled shell, and public web tools for Lumen"
+
+[dependencies]
+anyhow = "1"
+lumen-ai-runtime = { path = "../lumen-ai-runtime" }
+lumen-net = { path = "../lumen-net" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

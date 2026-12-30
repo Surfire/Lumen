@@ -4,7 +4,7 @@
 //! Keeps both local loopback models (8k-32k context) and frontier cloud models
 //! (128k-200k context) fast, structurally valid, and resilient across long sessions.
 
-use crate::agent::types::{
+use crate::types::{
     ContextAttachment, ImageAttachment, StoredMessage, ThinkingBlock, ToolCallSpec,
 };
 use serde_json::Value;

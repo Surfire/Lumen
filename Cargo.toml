@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     ".",
+    "crates/lumen-agent",
     "crates/lumen-ai-runtime",
     "crates/lumen-domain",
     "crates/lumen-extract",
@@ -21,10 +22,15 @@ description = "Cross-platform local file, document, and offline AI search engine
 [lib]
 crate-type = ["rlib", "staticlib"]
 
+[features]
+default = ["ffi"]
+ffi = []
+
 [dependencies]
 anyhow = "1"
 clap = { version = "4.6", features = ["derive"] }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+lumen-agent = { path = "crates/lumen-agent" }
 lumen-ai-runtime = { path = "crates/lumen-ai-runtime" }
 lumen-domain = { path = "crates/lumen-domain" }
 lumen-extract = { path = "crates/lumen-extract" }

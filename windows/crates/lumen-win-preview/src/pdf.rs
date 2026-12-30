@@ -751,7 +751,7 @@ pub(super) mod win_native {
         Some(work())
     }
 
-    pub(in crate::preview) fn render_pdf_page_png(
+    pub(crate) fn render_pdf_page_png(
         pdf_bytes: &[u8],
         requested_page: usize,
         matched_page: Option<usize>,
@@ -763,7 +763,7 @@ pub(super) mod win_native {
             .unwrap_or(PdfRenderOutcome::Unavailable)
     }
 
-    pub(in crate::preview) fn render_pdf_file_page_png(
+    pub(crate) fn render_pdf_file_page_png(
         path: &Path,
         requested_page: usize,
         matched_page: Option<usize>,
@@ -1278,7 +1278,7 @@ pub(super) mod win_native {
         read_istream_bytes(&out_stream, MAX_ENCODED_IMAGE_BYTES)
     }
 
-    pub(in crate::preview) fn process_image_with_wic(
+    pub(crate) fn process_image_with_wic(
         bytes: &[u8],
         expected_mime: &'static str,
     ) -> Option<(u32, u32, &'static str, Vec<u8>)> {

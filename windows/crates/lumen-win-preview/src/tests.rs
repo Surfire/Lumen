@@ -1057,7 +1057,7 @@ fn windows_native_pdf_renderer_outputs_valid_png_for_multipage_and_stream_paths(
     }
     match reg.lookup_pdf_page_or_source(doc_token, 2) {
         PdfPageLookup::Miss(backing) => {
-            let png = render_pdf_page_from_backing(&backing, 2, None)
+            let png = render_pdf_page_from_backing(&backing, 2)
                 .expect("lazy page 2 render must produce PNG");
             assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
         }

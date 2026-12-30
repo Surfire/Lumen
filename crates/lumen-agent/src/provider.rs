@@ -7,7 +7,7 @@
 //! - Remote `https://` is delegated to the native OS transport callback (`URLSession` on macOS,
 //!   `WinHTTP` on Windows) so system proxies, PAC scripts, and enterprise root CAs work natively.
 
-use crate::agent::{
+use crate::{
     compaction::ModelMessage,
     types::{
         AgentProviderConfig, ImageAttachment, ProviderApiFormat, ThinkingBlock, ThinkingLevel,

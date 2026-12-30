@@ -831,37 +831,7 @@ pub(crate) fn is_sensitive_credential_file(path: &Path) -> bool {
     if !has_dot_component(path) && !in_app_store {
         return false;
     }
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    let lower = name.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "auth.json"
-            | "auth.json.lock"
-            | "auth.lock"
-            | "oauth_creds.json"
-            | "google_accounts.json"
-            | "credentials.json"
-            | "credentials.yaml"
-            | "credentials.yml"
-            | "secrets.json"
-            | "secrets.yaml"
-            | "secrets.yml"
-            | "id_rsa"
-            | "id_ed25519"
-            | "id_ecdsa"
-            | "id_dsa"
-    ) || lower.starts_with("mcp-oauth-tokens")
-        || path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| {
-                matches!(
-                    ext.to_ascii_lowercase().as_str(),
-                    "pem" | "key" | "p12" | "pfx" | "kdbx"
-                )
-            })
+    lumen_agent::policy::is_credential_filename(path)
 }
 
 pub(crate) fn sensitive_path(path: &Path) -> bool {

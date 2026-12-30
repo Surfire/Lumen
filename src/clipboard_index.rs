@@ -1380,6 +1380,7 @@ pub fn search_clipboard_enriched(
 }
 
 /// Decode standard base64 (optionally prefixed with `data:<mime>;base64,`) into raw bytes.
+#[cfg(any(feature = "ffi", test))]
 pub(crate) fn decode_base64(input: &str) -> Result<Vec<u8>> {
     let trimmed = input.trim();
     let payload = trimmed

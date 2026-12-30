@@ -4,6 +4,7 @@ pub mod clipboard_index;
 mod content;
 mod diagnose;
 mod external;
+#[cfg(feature = "ffi")]
 mod ffi;
 mod filter_policy;
 #[cfg(test)]

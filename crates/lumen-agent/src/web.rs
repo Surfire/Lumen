@@ -14,7 +14,7 @@
 //! - All returned web content is wrapped inside `<untrusted_web_content ...>` with closing-tag
 //!   neutralization so untrusted web pages cannot break out of the anti-prompt-injection envelope.
 
-use crate::agent::types::WebSearchConfig;
+use crate::types::WebSearchConfig;
 use anyhow::{Context, Result, bail, ensure};
 use lumen_net::{
     HttpMethod, LocalHttpPolicy, LoopbackHttpPool, ProxyConfig, PublicFetchOptions,

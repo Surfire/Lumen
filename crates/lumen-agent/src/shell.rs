@@ -62,13 +62,12 @@ where
         cwd.display()
     );
     ensure!(
-        crate::platform::availability(cwd, &cwd_meta) != "placeholder",
+        !lumen_ai_runtime::host::is_dataless(&cwd_meta),
         "working directory is a cloud-only placeholder: {}",
         cwd.display()
     );
 
-    let mut cmd = if let Some(direct) = crate::agent::policy::parse_direct_readonly_command(trimmed)
-    {
+    let mut cmd = if let Some(direct) = crate::policy::parse_direct_readonly_command(trimmed) {
         build_direct_readonly_command(&direct, cwd)
     } else {
         build_platform_shell(trimmed, cwd)
@@ -266,7 +265,7 @@ fn resolve_direct_program(program: &str, search_path: &str) -> std::path::PathBu
 }
 
 fn build_direct_readonly_command(
-    direct: &crate::agent::policy::DirectReadonlyCommand,
+    direct: &crate::policy::DirectReadonlyCommand,
     cwd: &Path,
 ) -> Command {
     #[cfg(windows)]
@@ -400,7 +399,7 @@ impl Utf8StreamDecoder {
     }
 }
 
-pub(crate) fn terminate_process_tree(pid: u32, child: &mut std::process::Child) {
+pub fn terminate_process_tree(pid: u32, child: &mut std::process::Child) {
     #[cfg(unix)]
     {
         let pgid = i32::try_from(pid).ok().filter(|&p| p > 0).map(|p| -p);
@@ -439,7 +438,7 @@ pub(crate) fn terminate_process_tree(pid: u32, child: &mut std::process::Child) 
 }
 
 #[cfg(windows)]
-pub(crate) mod win_job {
+pub mod win_job {
     use std::{
         ffi::c_void,
         mem::{size_of, zeroed},

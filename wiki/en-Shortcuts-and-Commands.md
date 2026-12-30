@@ -72,9 +72,9 @@ Bookmark this page as a compact daily cheat sheet for both **macOS** and **Windo
 
 ---
 
-## 3. macOS vs. Windows Feature Parity (v0.17.0)
+## 3. macOS vs. Windows Feature Parity (v0.17.1)
 
-| Feature | macOS (`v0.17.0`) | Windows (`v0.17.0`) |
+| Feature | macOS (`v0.17.1`) | Windows (`v0.17.1`) |
 | :--- | :--- | :--- |
 | Rust `mmap` cold start, global time/size sort, 2-char CJK bigram & non-blocking wake | ✅ `<db>-names.soa` + FFI v2 mtime/size + unified fusion & sort pill/menu | ✅ `<db>-names.soa` + unified fusion & sort pill/menu + Explorer FAYT + standalone `Win`/`RWin` |
 | Personal Agent 2.0 (`ai` window, parallel sessions, approvals, MCP) | ✅ Native SwiftUI + MRU streaming Markdown + approval-first Quick Ask writes | ✅ Shared WebView2 + **parallel multi-session runs** + O(1) streaming Markdown + MCP pool |

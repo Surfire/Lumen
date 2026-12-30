@@ -39,7 +39,7 @@ FINGERPRINT="$({
         done
     fi
     # shellcheck disable=SC2086
-    /usr/bin/shasum -a 256 scripts/build-swift-core.sh scripts/swift-sources.txt include/lumen_core.h include/module.modulemap $SHARED_SWIFT_SOURCES
+    /usr/bin/shasum -a 256 scripts/swift-sources.txt include/lumen_core.h include/module.modulemap $SHARED_SWIFT_SOURCES
 } | /usr/bin/shasum -a 256 | awk '{print $1}')"
 
 STAMP="$CORE_DIR/fingerprint.sha256"

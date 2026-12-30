@@ -6,9 +6,9 @@ use crate::MAX_DOCUMENT;
 use anyhow::{Context, Result, bail, ensure};
 use std::io::{Read, Seek, SeekFrom};
 
-pub(super) const MAX_LEGACY_OFFICE: u64 = 64 * 1024 * 1024;
-pub(super) const MAX_RTF: u64 = 16 * 1024 * 1024;
-pub(super) const MAX_SUBTITLE: u64 = 8 * 1024 * 1024;
+pub const MAX_LEGACY_OFFICE: u64 = 64 * 1024 * 1024;
+pub const MAX_RTF: u64 = 16 * 1024 * 1024;
+pub const MAX_SUBTITLE: u64 = 8 * 1024 * 1024;
 
 const MAX_STREAM_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PPT_DEPTH: usize = 64;
@@ -28,7 +28,7 @@ const CP1252_HIGH: [char; 32] = [
     '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
 ];
 
-pub(crate) fn cp1252_byte(b: u8) -> char {
+pub fn cp1252_byte(b: u8) -> char {
     if (0x80..=0x9F).contains(&b) {
         CP1252_HIGH[(b - 0x80) as usize]
     } else {
@@ -104,7 +104,7 @@ struct DirEntry {
 
 /// Streaming MS-CFB / OLE2 Compound File Binary reader with strict DIFAT, FAT,
 /// and MiniFAT cycle detection and per-stream memory bounds.
-pub(crate) struct Ole2Archive<R: Read + Seek> {
+pub struct Ole2Archive<R: Read + Seek> {
     reader: R,
     file_len: u64,
     sector_size: usize,
@@ -117,7 +117,7 @@ pub(crate) struct Ole2Archive<R: Read + Seek> {
 }
 
 impl<R: Read + Seek> Ole2Archive<R> {
-    pub(crate) fn open(mut reader: R) -> Result<Self> {
+    pub fn open(mut reader: R) -> Result<Self> {
         let file_len = reader.seek(SeekFrom::End(0))?;
         ensure!(
             (512..=MAX_LEGACY_OFFICE).contains(&file_len),
@@ -326,7 +326,7 @@ impl<R: Read + Seek> Ole2Archive<R> {
         })
     }
 
-    pub(crate) fn read_stream(&mut self, name: &str) -> Result<Option<Vec<u8>>> {
+    pub fn read_stream(&mut self, name: &str) -> Result<Option<Vec<u8>>> {
         let Some(entry) = self
             .entries
             .iter()
@@ -510,7 +510,7 @@ fn collect_chain(table: &[u32], start: u32, max_sectors: usize, label: &str) -> 
 
 /// Extract body text from a Word 97–2003 (`.doc`) OLE2 file via its FIB and
 /// `Clx`/`Pcdt`/`PlcPcd` piece table.
-pub(super) fn doc_text<R: Read + Seek>(reader: R) -> Result<String> {
+pub fn doc_text<R: Read + Seek>(reader: R) -> Result<String> {
     let mut archive = Ole2Archive::open(reader)?;
     let word_doc = archive
         .read_stream("WordDocument")?
@@ -843,7 +843,7 @@ impl<'a> BiffChunkReader<'a> {
 }
 
 fn decode_biff5_string(codepage: u32, raw: &[u8]) -> String {
-    crate::platform::decode_codepage(codepage, raw)
+    crate::codepage::decode_codepage(codepage, raw)
         .unwrap_or_else(|| raw.iter().map(|&b| cp1252_byte(b)).collect())
 }
 
@@ -869,7 +869,7 @@ fn format_biff_number(val: f64) -> Option<String> {
 }
 
 /// Extract searchable strings from an Excel 97–2003 (`.xls`) BIFF8 workbook.
-pub(super) fn xls_text<R: Read + Seek>(reader: R) -> Result<String> {
+pub fn xls_text<R: Read + Seek>(reader: R) -> Result<String> {
     let mut archive = Ole2Archive::open(reader)?;
     let stream = match archive.read_stream("Workbook")? {
         Some(data) => data,
@@ -1080,7 +1080,7 @@ pub(super) fn xls_text<R: Read + Seek>(reader: R) -> Result<String> {
 }
 
 /// Extract slide and note text from a PowerPoint 97–2003 (`.ppt`) OLE2 file.
-pub(super) fn ppt_text<R: Read + Seek>(reader: R) -> Result<String> {
+pub fn ppt_text<R: Read + Seek>(reader: R) -> Result<String> {
     let mut archive = Ole2Archive::open(reader)?;
     let stream = archive
         .read_stream("PowerPoint Document")?
@@ -1228,7 +1228,7 @@ fn flush_rtf_hex(hex_buf: &mut Vec<u8>, codepage: u32, out: &mut String) -> bool
     if hex_buf.is_empty() {
         return true;
     }
-    let decoded = crate::platform::decode_codepage(codepage, hex_buf).unwrap_or_else(|| {
+    let decoded = crate::codepage::decode_codepage(codepage, hex_buf).unwrap_or_else(|| {
         if codepage == 65001 {
             String::from_utf8_lossy(hex_buf).into_owned()
         } else {
@@ -1242,7 +1242,7 @@ fn flush_rtf_hex(hex_buf: &mut Vec<u8>, codepage: u32, out: &mut String) -> bool
 
 /// Extract plain text from a Rich Text Format (`.rtf`) document, skipping
 /// non-body destinations and decoding `\uN` and codepage `\'hh` runs.
-pub(super) fn rtf_text(bytes: &[u8]) -> Result<String> {
+pub fn rtf_text(bytes: &[u8]) -> Result<String> {
     ensure!(bytes.len() as u64 <= MAX_RTF, "RTF exceeds size limit");
     let start = bytes
         .iter()
@@ -1666,7 +1666,7 @@ fn clean_subtitle_line(raw: &str) -> String {
 
 /// Extract timestamped transcript lines from `.srt` or `.vtt` subtitle files,
 /// stripping headers/notes/styles/tags and deduplicating adjacent lines.
-pub(super) fn subtitle_text(bytes: &[u8]) -> Result<String> {
+pub fn subtitle_text(bytes: &[u8]) -> Result<String> {
     ensure!(
         bytes.len() as u64 <= MAX_SUBTITLE,
         "subtitle file exceeds size limit"
@@ -1760,14 +1760,13 @@ pub(super) fn subtitle_text(bytes: &[u8]) -> Result<String> {
     Ok(out)
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_fixtures {
     use super::*;
-    use std::io::Cursor;
 
     /// Build a minimal valid CFBF v3 (512-byte sector) OLE2 container storing
     /// the given named streams in regular sectors (using `mini_cutoff = 0`).
-    fn build_ole2(streams: &[(&str, &[u8])]) -> Vec<u8> {
+    pub fn build_ole2(streams: &[(&str, &[u8])]) -> Vec<u8> {
         const SECTOR: usize = 512;
         let mut sector_payloads: Vec<Vec<u8>> = Vec::new();
         let mut fat: Vec<u32> = Vec::new();
@@ -1883,7 +1882,7 @@ pub(crate) mod tests {
         file
     }
 
-    pub(crate) fn build_synthetic_doc(encrypted: bool) -> Vec<u8> {
+    pub fn build_synthetic_doc(encrypted: bool) -> Vec<u8> {
         // Two pieces: piece 0 compressed CP1252 ("Hello " + field + "World\r"),
         // piece 1 UTF-16LE ("中文合同条款\x07第一行\x07\x07").
         let piece0_bytes: Vec<u8> =
@@ -1942,7 +1941,7 @@ pub(crate) mod tests {
         build_ole2(&[("WordDocument", &word_doc), ("1Table", &clx)])
     }
 
-    fn biff_record(id: u16, payload: &[u8]) -> Vec<u8> {
+    pub fn biff_record(id: u16, payload: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(4 + payload.len());
         out.extend_from_slice(&id.to_le_bytes());
         out.extend_from_slice(&(payload.len() as u16).to_le_bytes());
@@ -1950,7 +1949,7 @@ pub(crate) mod tests {
         out
     }
 
-    pub(crate) fn build_synthetic_xls(encrypted: bool) -> Vec<u8> {
+    pub fn build_synthetic_xls(encrypted: bool) -> Vec<u8> {
         let mut wb = Vec::new();
         // BOF BIFF8 (vers = 0x0600, dt = 0x0005 workbook globals)
         wb.extend_from_slice(&biff_record(0x0809, &[0x00, 0x06, 0x05, 0x00, 0, 0, 0, 0]));
@@ -2013,7 +2012,7 @@ pub(crate) mod tests {
         build_ole2(&[("Workbook", &wb)])
     }
 
-    fn ppt_record(ver_inst: u16, rec_type: u16, payload: &[u8]) -> Vec<u8> {
+    pub fn ppt_record(ver_inst: u16, rec_type: u16, payload: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(8 + payload.len());
         out.extend_from_slice(&ver_inst.to_le_bytes());
         out.extend_from_slice(&rec_type.to_le_bytes());
@@ -2022,7 +2021,7 @@ pub(crate) mod tests {
         out
     }
 
-    pub(crate) fn build_synthetic_ppt() -> Vec<u8> {
+    pub fn build_synthetic_ppt() -> Vec<u8> {
         let mut utf16_bytes = Vec::new();
         for u in "年度架构评审\r核心目标".encode_utf16() {
             utf16_bytes.extend_from_slice(&u.to_le_bytes());
@@ -2036,6 +2035,13 @@ pub(crate) mod tests {
         let doc_container = ppt_record(0x000F, 0x03E8, &slide_container);
         build_ole2(&[("PowerPoint Document", &doc_container)])
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_fixtures::*;
+    use super::*;
+    use std::io::Cursor;
 
     #[test]
     fn extracts_synthetic_doc_strips_fields_and_rejects_encrypted() {

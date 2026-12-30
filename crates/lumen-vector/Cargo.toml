@@ -1,0 +1,15 @@
+[package]
+name = "lumen-vector"
+version = "0.17.1"
+edition = "2024"
+license = "MIT"
+description = "SIMD AVX2/NEON vector math, quantized int8/binary IVF index, and private sidecar persistence for Lumen"
+
+[features]
+test-support = []
+
+[dependencies]
+anyhow = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

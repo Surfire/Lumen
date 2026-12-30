@@ -309,9 +309,12 @@ dependencies = [
  "clap",
  "flate2",
  "libc",
+ "lumen-ai-runtime",
  "lumen-domain",
+ "lumen-extract",
  "lumen-net",
  "lumen-preview",
+ "lumen-vector",
  "quick-xml",
  "rusqlite",
  "serde",
@@ -322,6 +325,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "lumen-ai-runtime"
+version = "0.17.1"
+dependencies = [
+ "anyhow",
+ "libc",
+ "lumen-domain",
+ "lumen-net",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "lumen-domain"
 version = "0.17.1"
 dependencies = [
@@ -329,6 +344,19 @@ dependencies = [
  "serde",
  "serde_json",
  "unicode-normalization",
+]
+
+[[package]]
+name = "lumen-extract"
+version = "0.17.1"
+dependencies = [
+ "anyhow",
+ "flate2",
+ "libc",
+ "quick-xml",
+ "serde",
+ "serde_json",
+ "zip",
 ]
 
 [[package]]
@@ -352,6 +380,14 @@ dependencies = [
  "serde",
  "serde_json",
  "zip",
+]
+
+[[package]]
+name = "lumen-vector"
+version = "0.17.1"
+dependencies = [
+ "anyhow",
+ "libc",
 ]
 
 [[package]]

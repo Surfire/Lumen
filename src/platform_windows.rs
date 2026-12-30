@@ -1,19 +1,16 @@
+pub(crate) use lumen_ai_runtime::host::windows::{
+    FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_OPEN_NO_RECALL, FileIdentity, encode_extended_wide,
+    handle_identity, open_no_recall, query_handle_identity,
+};
 use std::{
     ffi::{OsString, c_void},
-    fs::File,
     io,
     mem::{MaybeUninit, size_of},
-    os::windows::{
-        ffi::{OsStrExt, OsStringExt},
-        fs::OpenOptionsExt,
-        io::{AsRawHandle, RawHandle},
-    },
+    os::windows::{ffi::OsStringExt, io::RawHandle},
     path::{Component, Path, PathBuf, Prefix},
     ptr::{null, null_mut, without_provenance_mut},
 };
 
-pub(super) const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
-pub(super) const FILE_FLAG_OPEN_NO_RECALL: u32 = 0x0010_0000;
 pub(super) const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 
 const FILE_LIST_DIRECTORY: u32 = 0x0000_0001;
@@ -24,8 +21,6 @@ const FILE_SHARE_DELETE: u32 = 0x0000_0004;
 const OPEN_EXISTING: u32 = 3;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-const FILE_ATTRIBUTE_TAG_INFO_CLASS: i32 = 9;
-const FILE_ID_INFO_CLASS: i32 = 18;
 const FIND_EX_INFO_STANDARD: i32 = 0;
 const FIND_EX_INFO_BASIC: i32 = 1;
 const FIND_EX_SEARCH_NAME_MATCH: i32 = 0;
@@ -44,18 +39,6 @@ const INVALID_HANDLE_VALUE: RawHandle = without_provenance_mut(!0usize);
 struct FileTime {
     dw_low_date_time: u32,
     dw_high_date_time: u32,
-}
-
-#[repr(C)]
-struct FileIdInfo {
-    volume_serial_number: u64,
-    file_id: [u8; 16],
-}
-
-#[repr(C)]
-struct FileAttributeTagInfo {
-    file_attributes: u32,
-    reparse_tag: u32,
 }
 
 #[repr(C)]
@@ -87,17 +70,6 @@ struct Win32FindDataW {
     dw_reserved1: u32,
     c_file_name: [u16; MAX_PATH],
     c_alternate_file_name: [u16; 14],
-}
-
-#[repr(C)]
-#[allow(dead_code)]
-struct SystemPowerStatus {
-    ac_line_status: u8,
-    battery_flag: u8,
-    battery_life_percent: u8,
-    system_status_flag: u8,
-    battery_life_time: u32,
-    battery_full_life_time: u32,
 }
 
 #[repr(C)]
@@ -138,12 +110,6 @@ unsafe extern "system" {
         file: RawHandle,
         file_information: *mut ByHandleFileInformation,
     ) -> i32;
-    fn GetFileInformationByHandleEx(
-        file: RawHandle,
-        file_information_class: i32,
-        file_information: *mut c_void,
-        buffer_size: u32,
-    ) -> i32;
     fn GetFinalPathNameByHandleW(
         file: RawHandle,
         file_path: *mut u16,
@@ -160,7 +126,6 @@ unsafe extern "system" {
     ) -> RawHandle;
     fn FindNextFileW(find_file: RawHandle, find_file_data: *mut Win32FindDataW) -> i32;
     fn FindClose(find_file: RawHandle) -> i32;
-    fn GetSystemPowerStatus(system_power_status: *mut SystemPowerStatus) -> i32;
     fn GetCurrentThread() -> RawHandle;
     fn SetThreadPriority(thread: RawHandle, priority: i32) -> i32;
     fn SetThreadInformation(
@@ -189,74 +154,6 @@ impl Drop for FindGuard {
             unsafe { FindClose(self.0) };
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct FileIdentity {
-    pub(crate) volume_serial: u64,
-    pub(crate) file_id: u128,
-    pub(crate) file_attributes: u32,
-    pub(crate) reparse_tag: u32,
-}
-
-impl FileIdentity {
-    pub(crate) fn is_directory(self) -> bool {
-        self.file_attributes & FILE_ATTRIBUTE_DIRECTORY != 0
-    }
-}
-
-fn encode_extended_wide(path: &Path, append_wildcard: bool) -> Option<Vec<u16>> {
-    if path.as_os_str().is_empty() {
-        return None;
-    }
-    let abs = std::path::absolute(path).ok()?;
-    let units: Vec<u16> = abs.as_os_str().encode_wide().collect();
-    if units.is_empty() || units.contains(&0) {
-        return None;
-    }
-    const BACKSLASH: u16 = b'\\' as u16;
-    const SLASH: u16 = b'/' as u16;
-    const QMARK: u16 = b'?' as u16;
-    const DOT: u16 = b'.' as u16;
-    const COLON: u16 = b':' as u16;
-    const STAR: u16 = b'*' as u16;
-    let is_sep = |u: u16| u == BACKSLASH || u == SLASH;
-
-    let mut out = Vec::with_capacity(units.len() + 10);
-    if units.len() >= 4
-        && is_sep(units[0])
-        && is_sep(units[1])
-        && (units[2] == QMARK || units[2] == DOT)
-        && is_sep(units[3])
-    {
-        out.extend_from_slice(&units);
-        if units.len() == 6 && units[5] == COLON {
-            out.push(BACKSLASH);
-        }
-    } else if units.len() >= 2 && is_sep(units[0]) && is_sep(units[1]) {
-        out.extend_from_slice(&[
-            BACKSLASH,
-            BACKSLASH,
-            QMARK,
-            BACKSLASH,
-            b'U' as u16,
-            b'N' as u16,
-            b'C' as u16,
-            BACKSLASH,
-        ]);
-        out.extend_from_slice(&units[2..]);
-    } else {
-        out.extend_from_slice(&[BACKSLASH, BACKSLASH, QMARK, BACKSLASH]);
-        out.extend_from_slice(&units);
-    }
-    if append_wildcard {
-        if !out.last().copied().is_some_and(is_sep) {
-            out.push(BACKSLASH);
-        }
-        out.push(STAR);
-    }
-    out.push(0);
-    Some(out)
 }
 
 fn has_verbatim_prefix(path: &Path) -> bool {
@@ -347,64 +244,10 @@ fn query_by_handle_info(handle: RawHandle) -> io::Result<ByHandleFileInformation
     Ok(unsafe { info.assume_init() })
 }
 
-fn query_handle_identity(handle: RawHandle) -> io::Result<FileIdentity> {
-    let mut tag_info = MaybeUninit::<FileAttributeTagInfo>::zeroed();
-    let tag_ok = unsafe {
-        GetFileInformationByHandleEx(
-            handle,
-            FILE_ATTRIBUTE_TAG_INFO_CLASS,
-            tag_info.as_mut_ptr().cast(),
-            size_of::<FileAttributeTagInfo>() as u32,
-        )
-    };
-    let mut cached_by_handle = None;
-    let (file_attributes, reparse_tag) = if tag_ok != 0 {
-        let info = unsafe { tag_info.assume_init() };
-        (info.file_attributes, info.reparse_tag)
-    } else {
-        let info = query_by_handle_info(handle)?;
-        let attrs = info.dw_file_attributes;
-        cached_by_handle = Some(info);
-        (attrs, 0)
-    };
-
-    let mut id_info = MaybeUninit::<FileIdInfo>::zeroed();
-    let id_ok = unsafe {
-        GetFileInformationByHandleEx(
-            handle,
-            FILE_ID_INFO_CLASS,
-            id_info.as_mut_ptr().cast(),
-            size_of::<FileIdInfo>() as u32,
-        )
-    };
-    let (volume_serial, file_id) = if id_ok != 0 {
-        let info = unsafe { id_info.assume_init() };
-        (info.volume_serial_number, u128::from_le_bytes(info.file_id))
-    } else {
-        let info = match cached_by_handle {
-            Some(info) => info,
-            None => query_by_handle_info(handle)?,
-        };
-        let file_id =
-            (u128::from(info.n_file_index_high) << 32) | u128::from(info.n_file_index_low);
-        (u64::from(info.dw_volume_serial_number), file_id)
-    };
-
-    Ok(FileIdentity {
-        volume_serial,
-        file_id,
-        file_attributes,
-        reparse_tag,
-    })
-}
-
 pub(crate) fn file_identity(path: &Path) -> io::Result<FileIdentity> {
     let handle = open_metadata_handle(path)?;
-    query_handle_identity(handle.0)
-}
-
-pub(crate) fn handle_identity(file: &File) -> io::Result<FileIdentity> {
-    query_handle_identity(file.as_raw_handle())
+    // SAFETY: `handle` is an open Win32 handle owned by `WinHandle` for this call.
+    unsafe { query_handle_identity(handle.0) }
 }
 
 #[cfg(test)]
@@ -452,16 +295,6 @@ pub(super) fn check_directory_list_access(path: &Path) -> io::Result<()> {
     }
     let _guard = WinHandle(handle);
     Ok(())
-}
-
-pub(super) fn open_no_recall(path: &Path) -> io::Result<File> {
-    let wide = encode_extended_wide(path, false)
-        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-    let extended = PathBuf::from(OsString::from_wide(&wide[..wide.len() - 1]));
-    std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_OPEN_NO_RECALL)
-        .open(extended)
 }
 
 fn is_dot_entry(wide: &[u16]) -> bool {
@@ -523,7 +356,8 @@ fn enumerate_dir_entries(
 #[cfg(test)]
 pub(super) fn bulk_children(path: &Path, scratch: &mut Vec<u64>) -> Option<super::Children> {
     let handle = open_metadata_handle(path).ok()?;
-    let id = query_handle_identity(handle.0).ok()?;
+    // SAFETY: `handle` is an open Win32 handle owned by `WinHandle` for this call.
+    let id = unsafe { query_handle_identity(handle.0) }.ok()?;
     if !id.is_directory()
         || super::is_disallowed_windows_reparse(id.file_attributes, id.reparse_tag)
         || super::dataless_win_attributes(id.file_attributes)
@@ -578,7 +412,8 @@ pub(super) fn bulk_children_verified(
 
 pub(super) fn children_on_device(path: &Path, device: Option<u64>) -> io::Result<Vec<OsString>> {
     let handle = open_metadata_handle(path)?;
-    let id = query_handle_identity(handle.0)?;
+    // SAFETY: `handle` is an open Win32 handle owned by `WinHandle` for this call.
+    let id = unsafe { query_handle_identity(handle.0) }?;
     if !id.is_directory() {
         return Err(io::Error::from(io::ErrorKind::NotADirectory));
     }
@@ -652,7 +487,8 @@ pub(super) fn filesystem_spelling(path: &Path) -> PathBuf {
         let Ok(handle) = open_metadata_handle(prefix) else {
             continue;
         };
-        if let Ok(id) = query_handle_identity(handle.0)
+        // SAFETY: `handle` is an open Win32 handle owned by `WinHandle` for this call.
+        if let Ok(id) = unsafe { query_handle_identity(handle.0) }
             && super::is_disallowed_windows_reparse(id.file_attributes, id.reparse_tag)
         {
             continue;
@@ -670,22 +506,6 @@ pub(super) fn filesystem_spelling(path: &Path) -> PathBuf {
         }
     }
     path.to_path_buf()
-}
-
-pub(super) fn on_battery_power() -> bool {
-    let mut status = MaybeUninit::<SystemPowerStatus>::zeroed();
-    if unsafe { GetSystemPowerStatus(status.as_mut_ptr()) } == 0 {
-        return false;
-    }
-    unsafe { status.assume_init() }.ac_line_status == 0
-}
-
-pub(super) fn low_power_mode() -> bool {
-    let mut status = MaybeUninit::<SystemPowerStatus>::zeroed();
-    if unsafe { GetSystemPowerStatus(status.as_mut_ptr()) } == 0 {
-        return false;
-    }
-    unsafe { status.assume_init() }.system_status_flag != 0
 }
 
 pub(super) fn set_background_thread_priority() {

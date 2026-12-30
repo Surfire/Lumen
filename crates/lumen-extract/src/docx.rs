@@ -6,8 +6,8 @@ use quick_xml::{
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use zip::{CompressionMethod, ZipArchive, result::ZipError};
 
-pub(super) const MAX_ARCHIVE: u64 = 64 * 1024 * 1024;
-pub(super) const MAX_PPTX_ARCHIVE: u64 = 256 * 1024 * 1024;
+pub const MAX_ARCHIVE: u64 = 64 * 1024 * 1024;
+pub const MAX_PPTX_ARCHIVE: u64 = 256 * 1024 * 1024;
 const MAX_TOTAL_XML_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_RELATIONSHIPS: u64 = 128 * 1024;
 const MAX_MAIN_XML: u64 = 8 * 1024 * 1024;
@@ -31,7 +31,7 @@ fn stream_len<R: Seek>(reader: &mut R) -> Result<u64> {
 /// Interpret only two parts of the supplied package, in memory. The caller
 /// obtains these archive bytes through the local-file availability checks.
 #[allow(dead_code)]
-pub(super) fn text(bytes: &[u8]) -> Result<String> {
+pub fn text(bytes: &[u8]) -> Result<String> {
     ensure!(
         bytes.len() as u64 <= MAX_ARCHIVE,
         "DOCX exceeds the archive limit"
@@ -48,7 +48,7 @@ struct XmlScratch {
 
 /// Stream only the relationship and main document XML parts directly from a
 /// seekable archive without buffering unrelated package entries.
-pub(super) fn text_from_reader<R: Read + Seek>(mut reader: R) -> Result<String> {
+pub fn text_from_reader<R: Read + Seek>(mut reader: R) -> Result<String> {
     ensure!(
         stream_len(&mut reader)? <= MAX_ARCHIVE,
         "DOCX exceeds the archive limit"
@@ -473,7 +473,7 @@ fn parse_shared_strings(xml: &str) -> Result<Vec<String>> {
 /// Extract searchable cell text from an `.xlsx` workbook in memory without
 /// touching the filesystem or adding third-party dependencies.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn xlsx_text(bytes: &[u8]) -> Result<String> {
+pub fn xlsx_text(bytes: &[u8]) -> Result<String> {
     ensure!(
         bytes.len() as u64 <= MAX_ARCHIVE,
         "XLSX exceeds the archive limit"
@@ -483,7 +483,7 @@ pub(super) fn xlsx_text(bytes: &[u8]) -> Result<String> {
 
 /// Stream shared strings and worksheet XML directly from a seekable `.xlsx`
 /// archive without buffering media or other unrelated package entries.
-pub(super) fn xlsx_text_from_reader<R: Read + Seek>(mut reader: R) -> Result<String> {
+pub fn xlsx_text_from_reader<R: Read + Seek>(mut reader: R) -> Result<String> {
     ensure!(
         stream_len(&mut reader)? <= MAX_ARCHIVE,
         "XLSX exceeds the archive limit"
@@ -1089,7 +1089,7 @@ pub fn xlsx_preview_json(bytes: &[u8]) -> Result<String> {
 
 /// Extract searchable slide and speaker-note text from a `.pptx` presentation in memory.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn pptx_text(bytes: &[u8]) -> Result<String> {
+pub fn pptx_text(bytes: &[u8]) -> Result<String> {
     ensure!(
         bytes.len() as u64 <= MAX_PPTX_ARCHIVE,
         "PPTX exceeds the archive limit"
@@ -1099,7 +1099,7 @@ pub(super) fn pptx_text(bytes: &[u8]) -> Result<String> {
 
 /// Stream only slide and speaker-note XML parts from a seekable `.pptx`
 /// archive, skipping `ppt/media/*` without buffering the whole archive.
-pub(super) fn pptx_text_from_reader<R: Read + Seek>(mut reader: R) -> Result<String> {
+pub fn pptx_text_from_reader<R: Read + Seek>(mut reader: R) -> Result<String> {
     ensure!(
         stream_len(&mut reader)? <= MAX_PPTX_ARCHIVE,
         "PPTX exceeds the archive limit"

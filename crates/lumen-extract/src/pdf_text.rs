@@ -1,5 +1,4 @@
-use crate::MAX_DOCUMENT;
-use crate::content::{Extracted, PageSpan};
+use crate::{Extracted, MAX_DOCUMENT, PageSpan};
 use anyhow::{Context, Result, bail, ensure};
 use flate2::read::ZlibDecoder;
 use std::collections::{HashMap, HashSet};
@@ -18,7 +17,7 @@ const MAX_CMAP_ENTRIES: usize = 65_536;
 const MAX_FORM_DEPTH: usize = 8;
 const MAX_BODY_BYTES: usize = MAX_DOCUMENT as usize;
 
-pub(crate) fn extract(bytes: &[u8]) -> Result<Extracted> {
+pub fn extract(bytes: &[u8]) -> Result<Extracted> {
     ensure!(
         !bytes.is_empty() && bytes.len() <= MAX_PDF_BYTES,
         "PDF file is empty or exceeds size limit"

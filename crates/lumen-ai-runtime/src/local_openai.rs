@@ -1,5 +1,5 @@
 //! Local (strict loopback or opt-in private LAN) OpenAI-compatible text embedding client (pure std).
-use crate::{model::Unencodable, semantic::http_pool};
+use crate::{http_pool, model::Unencodable};
 use anyhow::{Context, Result, bail, ensure};
 use lumen_net::{
     LocalHttpPolicy, is_local_or_private_lan_ip, parse_local_http_with_policy,
@@ -42,9 +42,9 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const BATCH_TIMEOUT: Duration = Duration::from_secs(120);
 const CONNECT_ATTEMPT_CAP: Duration = Duration::from_secs(5);
 const MULTI_ADDR_CONNECT_CAP: Duration = Duration::from_millis(300);
-pub(crate) const PASSAGE_BATCH: usize = 16;
+pub const PASSAGE_BATCH: usize = 16;
 const PASSAGE_BATCH_BYTES: usize = 24_000;
-pub(crate) const PARALLEL_SLOTS: usize = 2;
+pub const PARALLEL_SLOTS: usize = 2;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalOpenAiConfig {
@@ -617,7 +617,7 @@ pub fn canonical_model_id(model: &str, dims: usize) -> String {
     format!("openai-local:{}@{dims}", sanitize_model_name(model))
 }
 
-pub(crate) fn canonical_model_prefix(model: &str) -> String {
+pub fn canonical_model_prefix(model: &str) -> String {
     format!("openai-local:{}@", sanitize_model_name(model))
 }
 

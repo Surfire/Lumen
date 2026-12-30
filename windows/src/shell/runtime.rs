@@ -1489,7 +1489,8 @@ impl ShellRuntime {
             }
             crate::webview::AsyncInitCompletion::ShowReady { wake_kind } => {
                 let wake_id = self.pending_wake_id.take();
-                if let Some(pending) = self.pending_fayt.borrow_mut().take() {
+                let pending_fayt = self.pending_fayt.borrow_mut().take();
+                if let Some(pending) = pending_fayt {
                     self.show_fayt_panel_ready(wake_id, None, pending);
                     return;
                 }
@@ -1508,7 +1509,8 @@ impl ShellRuntime {
             } => {
                 let wake_id = self.pending_wake_id.take();
                 if allow_controlled_retry && self.ensure_main_webview().is_ok() {
-                    if let Some(pending) = self.pending_fayt.borrow_mut().take() {
+                    let pending_fayt = self.pending_fayt.borrow_mut().take();
+                    if let Some(pending) = pending_fayt {
                         self.show_fayt_panel_ready(wake_id, None, pending);
                         return;
                     }
@@ -5480,10 +5482,12 @@ impl ShellRuntime {
         self.agent_window.close_and_destroy();
         self.settings_window.close_and_destroy();
         self.feedback_hud.borrow_mut().close_and_destroy();
-        if let Some(mut wv) = self.floating_webview.borrow_mut().take() {
+        let floating_wv = self.floating_webview.borrow_mut().take();
+        if let Some(mut wv) = floating_wv {
             wv.close();
         }
-        if let Some(mut wv) = self.main_webview.borrow_mut().take() {
+        let main_wv = self.main_webview.borrow_mut().take();
+        if let Some(mut wv) = main_wv {
             wv.close();
         }
         crate::webview::clear_pdf_deferral_dispatcher_on_current_thread();
@@ -5853,11 +5857,9 @@ pub fn run_desktop_shell(start_hidden: bool) -> Result<()> {
     runtime.spawn_show_probe_worker();
 
     // Kick off incremental background clipboard backfill (OCR + text/image vectors) if needed.
-    if let Some(backfill) = runtime
-        .core
-        .borrow_mut()
-        .build_schedule_clipboard_backfill_effect()
-    {
+    // Drop the `RefMut<HostCore>` before `execute_effects` because `spawn_clipboard_backfill`
+    // borrows `runtime.core`.
+    if let Some(backfill) = super::take_startup_clipboard_backfill(&runtime.core) {
         runtime.execute_effects(vec![backfill]);
     }
 

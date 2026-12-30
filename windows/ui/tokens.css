@@ -97,6 +97,7 @@
 
 @media (prefers-color-scheme: dark) {
   :root:not(.theme-light):not([data-theme="light"]) {
+    color-scheme: dark;
     --lumen-sidebar: #141416;
     --lumen-canvas: #18181b;
     --lumen-well: #1d1d21;
@@ -150,8 +151,14 @@
   }
 }
 
+:root.theme-light,
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
 :root.dark,
 :root[data-theme="dark"] {
+  color-scheme: dark;
   --lumen-sidebar: #141416;
   --lumen-canvas: #18181b;
   --lumen-well: #1d1d21;

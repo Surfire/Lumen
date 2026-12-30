@@ -1245,6 +1245,25 @@ pub(super) fn set_launch_at_login_background(enabled: bool) -> Result<()> {
     }
 }
 
+/// Returns whether a Win32 host window should enable translucent DWM backdrop composition.
+/// Dense reading surfaces (Settings / Agent) pass `wants_backdrop = false` so WebView2 stays
+/// opaque (`A = 255`) and DirectWrite ClearType subpixel antialiasing remains active even when
+/// Windows Transparency Effects are enabled.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn should_enable_dwm_backdrop(transparency_enabled: bool, wants_backdrop: bool) -> bool {
+    wants_backdrop && transparency_enabled
+}
+
+/// Builds the startup clipboard backfill effect while dropping the `RefCell<HostCore>` mutable
+/// borrow before returning, so downstream `execute_effects` -> `spawn_clipboard_backfill` can
+/// safely call `core.borrow()` without panicking (`RefCell already mutably borrowed`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn take_startup_clipboard_backfill(
+    core: &std::cell::RefCell<HostCore>,
+) -> Option<HostEffect> {
+    core.borrow_mut().build_schedule_clipboard_backfill_effect()
+}
+
 #[cfg(windows)]
 pub(crate) fn is_transparency_enabled() -> bool {
     use windows::Win32::Foundation::ERROR_SUCCESS;
@@ -1301,7 +1320,7 @@ pub(crate) fn apply_dwm_window_theme_and_backdrop(
         );
     }
 
-    if is_transparency_enabled() {
+    if should_enable_dwm_backdrop(is_transparency_enabled(), backdrop != DWMSBT_NONE) {
         let full_margins = MARGINS {
             cxLeftWidth: -1,
             cxRightWidth: -1,

@@ -326,7 +326,7 @@ mod windows_impl {
         ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT,
         RPC_E_CHANGED_MODE, S_FALSE, S_OK, WPARAM,
     };
-    use windows::Win32::Graphics::Dwm::DWMSBT_MAINWINDOW;
+    use windows::Win32::Graphics::Dwm::DWMSBT_NONE;
     use windows::Win32::Graphics::Gdi::{
         BLACK_BRUSH, BeginPaint, COLOR_WINDOW, EndPaint, FillRect, GetMonitorInfoW, GetStockObject,
         HBRUSH, HDC, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
@@ -397,8 +397,11 @@ mod windows_impl {
     }
 
     pub fn apply_window_theme_and_corners(hwnd: HWND, dark_mode: bool) -> bool {
+        // Dense reading surfaces (Settings & Agent) keep native Win11 rounded corners and
+        // dark/light titlebar chrome while using an opaque WebView2 surface (`A = 255`) so
+        // DirectWrite ClearType LCD text remains active under default Win11 transparency.
         let backdrop_active =
-            crate::shell::apply_dwm_window_theme_and_backdrop(hwnd, dark_mode, DWMSBT_MAINWINDOW);
+            crate::shell::apply_dwm_window_theme_and_backdrop(hwnd, dark_mode, DWMSBT_NONE);
         if unsafe { IsWindowVisible(hwnd).as_bool() } {
             unsafe {
                 let _ = SetWindowPos(

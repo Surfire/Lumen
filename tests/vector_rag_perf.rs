@@ -762,19 +762,62 @@ fn swift_extract_pdf_supports_both_single_shot_and_persistent_batch_modes() {
 
     let dir = TempDirGuard::new("swift-pdf-batch");
     let bin = dir.0.join("LumenPdfExtractor");
-    let compile = Command::new("/usr/bin/xcrun")
-        .args(["swiftc", "-swift-version", "5", "-target"])
-        .arg(format!("{}-apple-macosx14.0", std::env::consts::ARCH))
-        .arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("app/ExtractPdf.swift"))
-        .arg("-o")
-        .arg(&bin)
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let src_path = manifest_dir.join("app/ExtractPdf.swift");
+    let src_bytes = fs::read(&src_path).unwrap();
+    let version_out = Command::new("/usr/bin/xcrun")
+        .args(["swiftc", "--version"])
         .output()
         .unwrap();
-    assert!(
-        compile.status.success(),
-        "failed to compile ExtractPdf.swift: {}",
-        String::from_utf8_lossy(&compile.stderr)
-    );
+    assert!(version_out.status.success());
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        other => other,
+    };
+    let mut key = 0xcbf2_9ce4_8422_2325_u64;
+    for part in [
+        arch.as_bytes(),
+        version_out.stdout.as_slice(),
+        src_bytes.as_slice(),
+    ] {
+        for &b in part {
+            key ^= u64::from(b);
+            key = key.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        key ^= 0xff;
+        key = key.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let cache_dir = manifest_dir.join("target").join("test-swift-helpers");
+    let module_cache = manifest_dir
+        .join("target")
+        .join("SwiftModuleCache")
+        .join(arch);
+    fs::create_dir_all(&cache_dir).unwrap();
+    let cached = cache_dir.join(format!("LumenPdfExtractor-{arch}-{key:016x}"));
+    if !cached.exists() {
+        let tmp = cache_dir.join(format!(
+            "LumenPdfExtractor-{arch}-{key:016x}.{}.tmp",
+            std::process::id()
+        ));
+        let mut cmd = Command::new("/usr/bin/xcrun");
+        cmd.args(["swiftc", "-Onone", "-swift-version", "5", "-target"])
+            .arg(format!("{}-apple-macosx14.0", std::env::consts::ARCH));
+        if module_cache.is_dir() {
+            cmd.arg("-module-cache-path").arg(&module_cache);
+        }
+        let compile = cmd.arg(&src_path).arg("-o").arg(&tmp).output().unwrap();
+        assert!(
+            compile.status.success(),
+            "failed to compile ExtractPdf.swift: {}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+        if fs::rename(&tmp, &cached).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+    if fs::hard_link(&cached, &bin).is_err() {
+        fs::copy(&cached, &bin).unwrap();
+    }
 
     let pdf1 = build_synthetic_pdf(&["Alpha Page One".into(), "Alpha Page Two".into()]);
     let pdf2 = build_synthetic_pdf(&["Beta Quarterly Summary".into()]);

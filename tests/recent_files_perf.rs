@@ -123,7 +123,9 @@ fn recent_files_parity_excludes_provider_placeholder_noise_directory_zero_mtime_
     .unwrap();
 
     let writer = Connection::open(&db).unwrap();
-    writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    writer
+        .execute_batch("PRAGMA synchronous = OFF; PRAGMA temp_store = MEMORY; BEGIN IMMEDIATE;")
+        .unwrap();
     // 5 valid local files (mtime 2_000_000_101..=105, newer than seed.txt)
     for i in 1..=5_i64 {
         let display = format!("local_{i}.txt");
@@ -266,7 +268,9 @@ fn recent_files_cache_invalidates_on_scope_mtime_and_delete_deltas() {
     .unwrap();
 
     let writer = Connection::open(&db).unwrap();
-    writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    writer
+        .execute_batch("PRAGMA synchronous = OFF; PRAGMA temp_store = MEMORY; BEGIN IMMEDIATE;")
+        .unwrap();
     for i in 1..=6_i64 {
         let display = format!("doc_{i}.txt");
         let path = root.join(&display).display().to_string();
@@ -409,7 +413,9 @@ fn recent_files_benchmark_100k_sql_vs_warm_vs_cached() {
         "incremental item_delta trigger must remain intact"
     );
 
-    writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    writer
+        .execute_batch("PRAGMA synchronous = OFF; PRAGMA temp_store = MEMORY; BEGIN IMMEDIATE;")
+        .unwrap();
     {
         let mut stmt = writer
             .prepare(

@@ -398,6 +398,36 @@ fn parallel_kind(coverage: &Coverage, path: &Path) -> bool {
 const MAX_CONTENT_BATCH: usize = 128;
 const BATCH_TIME_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
+#[cfg(all(test, unix))]
+thread_local! {
+    static TEST_BATCH_TIME_BUDGET: std::cell::Cell<std::time::Duration> =
+        const { std::cell::Cell::new(BATCH_TIME_BUDGET) };
+}
+
+#[cfg(all(test, unix))]
+fn with_test_batch_time_budget<R>(timeout: std::time::Duration, f: impl FnOnce() -> R) -> R {
+    struct Reset(std::time::Duration);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_BATCH_TIME_BUDGET.with(|cell| cell.set(self.0));
+        }
+    }
+    let previous = TEST_BATCH_TIME_BUDGET.with(|cell| cell.replace(timeout));
+    let _reset = Reset(previous);
+    f()
+}
+
+fn batch_time_budget() -> std::time::Duration {
+    #[cfg(all(test, unix))]
+    {
+        TEST_BATCH_TIME_BUDGET.with(|cell| cell.get())
+    }
+    #[cfg(not(all(test, unix)))]
+    {
+        BATCH_TIME_BUDGET
+    }
+}
+
 struct BatchOutcome {
     batch: ContentBatch,
     timed_out: bool,
@@ -571,7 +601,7 @@ fn run_content_batch(
             if batch.processed >= limit {
                 break 'batch;
             }
-            if attempted && started.elapsed() >= BATCH_TIME_BUDGET {
+            if attempted && started.elapsed() >= batch_time_budget() {
                 timed_out = true;
                 break 'batch;
             }
@@ -634,7 +664,7 @@ fn run_content_batch(
                     timed_out = !stopped
                         && !scope_changed
                         && batch.processed < limit
-                        && started.elapsed() >= BATCH_TIME_BUDGET;
+                        && started.elapsed() >= batch_time_budget();
                     break 'batch;
                 }
                 match budget.state(conn, &batch)? {
@@ -688,7 +718,7 @@ fn run_content_batch(
                 timed_out = !stopped
                     && !scope_changed
                     && batch.processed < limit
-                    && started.elapsed() >= BATCH_TIME_BUDGET;
+                    && started.elapsed() >= batch_time_budget();
                 break 'batch;
             }
             after = (last_mtime, last_id);
@@ -735,7 +765,7 @@ impl Budget<'_> {
         if self.stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             return Ok(BudgetState::Stopped);
         }
-        if batch.processed >= self.limit || self.started.elapsed() >= BATCH_TIME_BUDGET {
+        if batch.processed >= self.limit || self.started.elapsed() >= batch_time_budget() {
             return Ok(BudgetState::Exhausted);
         }
         Ok(BudgetState::Ready)
@@ -3463,6 +3493,103 @@ mod tests {
             .unwrap();
         assert_eq!(indexed, ["d5.txt", "d4.txt", "d3.txt", "d2.txt", "d1.txt"]);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn content_poison_pill_timeout_and_denied_report_skipped_and_index_healthy_docs() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let root = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-content-poison-pill-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let docs = root.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let timeout_pdf = docs.join("01-timeout.pdf");
+        let denied_doc = docs.join("02-denied.txt");
+        let healthy_doc = docs.join("03-healthy.md");
+        fs::write(&timeout_pdf, "%PDF-1.4\n").unwrap();
+        fs::write(&denied_doc, "denied poison pill document").unwrap();
+        fs::write(&healthy_doc, "healthy document after poison pills").unwrap();
+        // Jobs run newest first: both poison pills are newer than the healthy file.
+        set_mtime(&timeout_pdf, 1_700_000_600);
+        set_mtime(&denied_doc, 1_700_000_540);
+        set_mtime(&healthy_doc, 1_700_000_480);
+
+        let helper = root.join("pdf-timeout-helper");
+        let fast_fail_marker = root.join("pdf-timeout-fast-fail");
+        let marker_quoted = fast_fail_marker.to_str().unwrap().replace('\'', "'\\''");
+        let pdf_quoted = timeout_pdf.to_str().unwrap().replace('\'', "'\\''");
+        fs::write(
+            &helper,
+            format!(
+                "#!/bin/sh\ncat >/dev/null\nif [ -e '{marker_quoted}' ]; then\n  printf '\\n' >> '{pdf_quoted}'\n  exit 1\nfi\nexec sleep 30\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let database = root.join("index.sqlite");
+        crate::index::scan(
+            &database,
+            &Scope {
+                roots: vec![docs.clone()],
+                documents: true,
+                content_roots: Some(vec![docs.clone()]),
+                pdf_helper: Some(helper.clone()),
+                ..Scope::default()
+            },
+        )
+        .unwrap();
+        fs::set_permissions(&denied_doc, fs::Permissions::from_mode(0o000)).unwrap();
+
+        with_test_batch_time_budget(Duration::from_millis(200), || {
+            crate::index::with_test_pdf_timeout(Duration::from_millis(300), || {
+                let first = index_content(&database, 64).unwrap();
+                assert_eq!(first.processed, 0);
+                assert_eq!(first.indexed, 0);
+                assert!(
+                    first.skipped >= 1,
+                    "expected skipped >= 1, got skipped={} pending={}",
+                    first.skipped,
+                    first.pending
+                );
+                assert_eq!(first.pending, 3);
+
+                let second = index_content(&database, 1).unwrap();
+                assert_eq!(second.processed, 1);
+                assert_eq!(second.indexed, 1);
+                assert_eq!(second.skipped, 1);
+                assert_eq!(second.pending, 2);
+
+                let mut session = crate::SearchSession::open(&database).unwrap();
+                let hits = session
+                    .search("healthy document after poison pills", crate::Mode::Text, 10)
+                    .unwrap();
+                assert_eq!(
+                    hits.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(),
+                    ["03-healthy.md"]
+                );
+
+                // First call above already proved real timeout + SIGKILL + pending rollback;
+                // fast-fail the redundant wrap-around call on `01-timeout.pdf` so the final
+                // denied-only batch check verifies skipped reporting cleanly.
+                fs::write(&fast_fail_marker, "").unwrap();
+                let denied_only = index_content(&database, 1).unwrap();
+                assert_eq!(denied_only.processed, 0);
+                assert!(
+                    denied_only.skipped >= 1,
+                    "expected skipped >= 1, got skipped={} pending={}",
+                    denied_only.skipped,
+                    denied_only.pending
+                );
+            });
+        });
+
+        fs::set_permissions(&denied_doc, fs::Permissions::from_mode(0o600)).unwrap();
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]

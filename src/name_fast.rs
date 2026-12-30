@@ -1317,7 +1317,9 @@ mod tests {
         let db = catalog.db();
         let (writer, _) = crate::open_write(&db, false)?;
         writer.execute_batch(
-            "DROP TRIGGER IF EXISTS item_name_generation_insert;
+            "PRAGMA synchronous = OFF;
+             PRAGMA temp_store = MEMORY;
+             DROP TRIGGER IF EXISTS item_name_generation_insert;
              BEGIN IMMEDIATE;
              WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<510001),
               names(id,name) AS (SELECT n,printf('report-%06d.pdf',n) FROM numbers)

@@ -130,6 +130,16 @@ func makeTempDirectory(_ label: String) throws -> URL {
     return ClipboardStore.canonicalStorageAnchor(raw)
 }
 
+private var gMainPthread: pthread_t?
+private let gSignalBacktraceFrames = UnsafeMutablePointer<UnsafeMutableRawPointer?>.allocate(capacity: 64)
+
+private let gWatchdogSigUsr1Handler: @convention(c) (Int32) -> Void = { _ in
+    let count = Darwin.backtrace(gSignalBacktraceFrames, 64)
+    let header: StaticString = "--- Main thread backtrace (SIGUSR1) ---\n"
+    _ = Darwin.write(STDERR_FILENO, header.utf8Start, header.utf8CodeUnitCount)
+    Darwin.backtrace_symbols_fd(gSignalBacktraceFrames, count, STDERR_FILENO)
+}
+
 private final class SuiteWatchdog: @unchecked Sendable {
     static let shared = SuiteWatchdog()
 
@@ -148,11 +158,18 @@ private final class SuiteWatchdog: @unchecked Sendable {
            let parsed = TimeInterval(raw), parsed >= 5.0 {
             defaultTimeoutSeconds = parsed
         } else {
-            defaultTimeoutSeconds = 45.0
+            defaultTimeoutSeconds = 30.0
         }
     }
 
     func start() {
+        gMainPthread = pthread_self()
+        var sa = sigaction()
+        sa.__sigaction_u.__sa_handler = gWatchdogSigUsr1Handler
+        sigemptyset(&sa.sa_mask)
+        sa.sa_flags = SA_RESTART
+        _ = sigaction(SIGUSR1, &sa, nil)
+
         lock.lock()
         defer { lock.unlock() }
         guard timer == nil else { return }
@@ -229,26 +246,36 @@ private final class SuiteWatchdog: @unchecked Sendable {
             }
         }
 
-        // Capture live stack trace of frozen threads (especially main thread).
+        // Immediately interrupt main thread via SIGUSR1 to capture its exact call stack in-process.
+        if let mainThread = gMainPthread {
+            _ = pthread_kill(mainThread, SIGUSR1)
+            usleep(200_000)
+        }
+
+        // Capture live stack trace of frozen threads via sample (-file /dev/stdout).
         if let sampleSelf = try? runSubprocessWithTimeout(
             executable: URL(fileURLWithPath: "/usr/bin/sample"),
-            arguments: [String(selfPID), "1", "-mayDie"],
-            timeoutSeconds: 8.0
+            arguments: [String(selfPID), "1", "-mayDie", "-file", "/dev/stdout"],
+            timeoutSeconds: 5.0
         ) {
-            fputs("--- sample self (pid=\(selfPID), first 180 lines) ---\n", stderr)
-            for line in sampleSelf.stdoutTail.split(separator: "\n", omittingEmptySubsequences: false).prefix(180) {
-                fputs("\(line)\n", stderr)
+            fputs("--- sample self (pid=\(selfPID), exit=\(sampleSelf.exitCode), timedOut=\(sampleSelf.timedOut)) ---\n", stderr)
+            if !sampleSelf.stdoutTail.isEmpty {
+                for line in sampleSelf.stdoutTail.split(separator: "\n", omittingEmptySubsequences: false).prefix(160) {
+                    fputs("\(line)\n", stderr)
+                }
+            } else if !sampleSelf.stderrTail.isEmpty {
+                fputs("sample stderr: \(sampleSelf.stderrTail.prefix(500))\n", stderr)
             }
         }
 
         for childPID in childPIDs {
             if let sampleChild = try? runSubprocessWithTimeout(
                 executable: URL(fileURLWithPath: "/usr/bin/sample"),
-                arguments: [String(childPID), "1", "-mayDie"],
-                timeoutSeconds: 5.0
+                arguments: [String(childPID), "1", "-mayDie", "-file", "/dev/stdout"],
+                timeoutSeconds: 4.0
             ) {
-                fputs("--- sample child (pid=\(childPID), first 80 lines) ---\n", stderr)
-                for line in sampleChild.stdoutTail.split(separator: "\n", omittingEmptySubsequences: false).prefix(80) {
+                fputs("--- sample child (pid=\(childPID), exit=\(sampleChild.exitCode)) ---\n", stderr)
+                for line in sampleChild.stdoutTail.split(separator: "\n", omittingEmptySubsequences: false).prefix(60) {
                     fputs("\(line)\n", stderr)
                 }
             }
@@ -4939,13 +4966,16 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
 
     var pendingSearchFinish: (@MainActor (Result<Void, Error>) -> Void)?
     model.onSearchResultsUpdated = {
+        SuiteWatchdog.shared.setPhase("cb.before-panel-size")
         let target = PanelGeometry.size(
             for: PanelState.resolve(model: model, commands: cmds, translation: translationModel,
                                     contextActions: ctx, inlinePreview: inlinePreviewModel),
             rows: model.visibleResults,
             showsResults: model.showsResults
         )
+        SuiteWatchdog.shared.setPhase("cb.before-applyTargetSize")
         controller.applyTargetSize(target, to: renderPanel, instant: false)
+        SuiteWatchdog.shared.setPhase("cb.after-applyTargetSize")
         if let finish = pendingSearchFinish {
             pendingSearchFinish = nil
             finish(.success(()))
@@ -4958,7 +4988,9 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
             description: "\(label) query='\(queryText)' (canSearch=\(model.canSearch) phase=\(model.indexPhase) watch=\(model.watchState) searching=\(model.searching) hits=\(model.hits.count))"
         ) { finish in
             pendingSearchFinish = finish
+            SuiteWatchdog.shared.setPhase("\(label).before-setQuery")
             model.setQuery(queryText)
+            SuiteWatchdog.shared.setPhase("\(label).after-setQuery-awaiting-cb")
         }
     }
 

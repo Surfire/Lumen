@@ -212,6 +212,8 @@ final class BrowserTabService: ObservableObject {
     private var refreshTask: Task<Void, Never>?
     private var statusRefreshTask: Task<Void, Never>?
     private var generation: UInt64 = 0
+    private var browserAppIcons: [SupportedMacBrowser: NSImage] = [:]
+    private var browserAppIconInFlight: Set<SupportedMacBrowser> = []
 
     private let permissionChecker: PermissionChecker
     private let runningBrowsersProvider: RunningBrowsersProvider
@@ -253,13 +255,37 @@ final class BrowserTabService: ObservableObject {
         defaults?.object(forKey: blendEnabledDefaultsKey) as? Bool ?? true
     }
 
-    /// Resolves the browser's real macOS app icon using standard `NSWorkspace.shared.icon(forFile:)`.
+    /// Resolves the browser's real macOS app icon off-main using standard `NSWorkspace.shared.icon(forFile:)`,
+    /// returning cached artwork immediately in O(1) or a lightweight SF Symbol fallback on cold miss.
     func appIcon(for browser: SupportedMacBrowser) -> NSImage {
+        if let cached = browserAppIcons[browser] {
+            return cached
+        }
         if let url = installedBrowserURLProvider(browser.bundleIdentifier) {
-            return NSWorkspace.shared.icon(forFile: url.path)
+            if let cachedCG = FileIconCache.cachedFileIcon(for: url.path) {
+                let image = NSImage(cgImage: cachedCG, size: NSSize(width: 28, height: 28))
+                browserAppIcons[browser] = image
+                return image
+            }
+            if browserAppIconInFlight.insert(browser).inserted {
+                let appPath = url.path
+                DispatchQueue.global(qos: .utility).async { [weak self] in
+                    let icon = NSWorkspace.shared.icon(forFile: appPath)
+                    var rect = NSRect(x: 0, y: 0, width: 56, height: 56)
+                    let cg = icon.cgImage(forProposedRect: &rect, context: nil, hints: nil)
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self else { return }
+                        self.browserAppIconInFlight.remove(browser)
+                        if let cg {
+                            self.browserAppIcons[browser] = NSImage(cgImage: cg, size: NSSize(width: 28, height: 28))
+                            self.objectWillChange.send()
+                        }
+                    }
+                }
+            }
         }
         return NSImage(systemSymbolName: "globe", accessibilityDescription: browser.rawValue)
-            ?? NSWorkspace.shared.icon(for: .applicationBundle)
+            ?? NSImage(size: NSSize(width: 24, height: 24))
     }
 
     // MARK: - Zero-Popup TCC Permission Gate

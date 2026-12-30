@@ -358,9 +358,21 @@ enum FileDragSession {
             draggingItem.draggingFrame = frame
 
             if index < maxVisibleStackLayers {
-                let rawIcon = (try? LocalFile.withMaterializationDisabled {
-                    NSWorkspace.shared.icon(forFile: url.path)
-                }) ?? NSWorkspace.shared.icon(forFile: url.path)
+                let isDir = url.hasDirectoryPath
+                let rawIcon: NSImage
+                if let cached = FileIconCache.cachedIconImage(for: url.path, directory: isDir) {
+                    rawIcon = cached
+                } else {
+                    rawIcon = FileIconCache.fallbackSymbolImage(
+                        forFileName: url.lastPathComponent,
+                        directory: isDir,
+                        size: dragIconSide
+                    )
+                    let warmPath = url.path
+                    Task.detached(priority: .utility) {
+                        _ = await FileIconCache.shared.icon(for: warmPath, directory: isDir)
+                    }
+                }
                 let iconImage = makeRenderedIconImage(from: rawIcon, side: dragIconSide)
                 let iconComponent = NSDraggingImageComponent(key: .icon)
                 iconComponent.contents = iconImage

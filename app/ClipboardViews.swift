@@ -314,9 +314,7 @@ struct ClipboardHistoryView: View {
                                         .help(sourceTooltip)
                                         .accessibilityHidden(true)
                                 } else {
-                                    Image(nsImage: Self.typeIcon(path))
-                                        .resizable()
-                                        .frame(width: 20, height: 20)
+                                    AsyncContentTypeIconView(path: path, size: 20)
                                         .help(sourceTooltip)
                                         .accessibilityHidden(true)
                                 }
@@ -442,12 +440,6 @@ struct ClipboardHistoryView: View {
                 if let id { proxy.scrollTo(id) }
             }
         }
-    }
-
-    /// Type-based icon: no filesystem access, so cloud-only paths are never touched.
-    static func typeIcon(_ path: String) -> NSImage {
-        let ext = (path as NSString).pathExtension.lowercased()
-        return NSWorkspace.shared.icon(for: UTType(filenameExtension: ext) ?? .data)
     }
 
     private var batchToolbar: some View {
@@ -1079,8 +1071,12 @@ private struct ClipboardItemPreview: View {
                     .accessibilityLabel(isCode ? t("代码预览", "Code preview") : t("文本预览", "Text preview"))
                 case .thumbnail(let image, let typeName, _)?:
                     VStack(spacing: 4) {
-                        Image(nsImage: image ?? ClipboardHistoryView.typeIcon(path)).resizable().interpolation(.high)
-                            .scaledToFit().frame(maxHeight: 160)
+                        if let image {
+                            Image(nsImage: image).resizable().interpolation(.high)
+                                .scaledToFit().frame(maxHeight: 160)
+                        } else {
+                            AsyncContentTypeIconView(path: path, size: 64)
+                        }
                         Text(verbatim: typeName).font(.caption).foregroundStyle(.secondary)
                     }
                 case .cloudPlaceholder?:
@@ -1460,8 +1456,7 @@ struct ClipboardSettingsView: View {
         let name = Bundle(url: url)?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
             ?? Bundle(url: url)?.object(forInfoDictionaryKey: "CFBundleName") as? String
             ?? url.deletingPathExtension().lastPathComponent
-        let icon = NSWorkspace.shared.icon(forFile: url.path)
-        return (name, icon)
+        return (name, clipboard.sourceAppIcon(forBundleID: bundleID))
     }
 
     private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en, chinese: chinese) }

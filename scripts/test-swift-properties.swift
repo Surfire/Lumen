@@ -130,18 +130,370 @@ func makeTempDirectory(_ label: String) throws -> URL {
     return ClipboardStore.canonicalStorageAnchor(raw)
 }
 
+private var gMainPthread: pthread_t?
+private let gSignalBacktraceFrames = UnsafeMutablePointer<UnsafeMutableRawPointer?>.allocate(capacity: 64)
+
+private let gWatchdogSigUsr1Handler: @convention(c) (Int32) -> Void = { _ in
+    let count = Darwin.backtrace(gSignalBacktraceFrames, 64)
+    let header: StaticString = "--- Main thread backtrace (SIGUSR1) ---\n"
+    _ = Darwin.write(STDERR_FILENO, header.utf8Start, header.utf8CodeUnitCount)
+    Darwin.backtrace_symbols_fd(gSignalBacktraceFrames, count, STDERR_FILENO)
+}
+
+private final class SuiteWatchdog: @unchecked Sendable {
+    static let shared = SuiteWatchdog()
+
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "io.github.surfire.lumen.prop.watchdog", qos: .userInteractive)
+    private var timer: DispatchSourceTimer?
+    private var activeSuite: String?
+    private var activePhase: String = ""
+    private var startedAt: Date?
+    private var deadline: Date?
+    private var fired = false
+    private let defaultTimeoutSeconds: TimeInterval
+
+    private init() {
+        if let raw = ProcessInfo.processInfo.environment["LUMEN_PROP_SUITE_TIMEOUT_SECS"],
+           let parsed = TimeInterval(raw), parsed >= 5.0 {
+            defaultTimeoutSeconds = parsed
+        } else {
+            defaultTimeoutSeconds = 30.0
+        }
+    }
+
+    func start() {
+        gMainPthread = pthread_self()
+        var sa = sigaction()
+        sa.__sigaction_u.__sa_handler = gWatchdogSigUsr1Handler
+        sigemptyset(&sa.sa_mask)
+        sa.sa_flags = SA_RESTART
+        _ = sigaction(SIGUSR1, &sa, nil)
+
+        lock.lock()
+        defer { lock.unlock() }
+        guard timer == nil else { return }
+        let src = DispatchSource.makeTimerSource(queue: queue)
+        src.schedule(deadline: .now() + 1.0, repeating: 1.0)
+        src.setEventHandler { [weak self] in
+            self?.tick()
+        }
+        timer = src
+        src.resume()
+    }
+
+    func begin(suite: String, timeoutSeconds: TimeInterval? = nil) {
+        let now = Date()
+        let timeout = timeoutSeconds ?? defaultTimeoutSeconds
+        lock.lock()
+        activeSuite = suite
+        activePhase = "enter"
+        startedAt = now
+        deadline = now.addingTimeInterval(timeout)
+        lock.unlock()
+    }
+
+    func setPhase(_ phase: String) {
+        lock.lock()
+        activePhase = phase
+        lock.unlock()
+    }
+
+    func end() {
+        lock.lock()
+        activeSuite = nil
+        activePhase = ""
+        startedAt = nil
+        deadline = nil
+        lock.unlock()
+    }
+
+    private func tick() {
+        let snapshot: (suite: String, phase: String, elapsed: TimeInterval)?
+        lock.lock()
+        if !fired, let suite = activeSuite, let startedAt, let deadline, Date() >= deadline {
+            fired = true
+            snapshot = (suite, activePhase, Date().timeIntervalSince(startedAt))
+        } else {
+            snapshot = nil
+        }
+        lock.unlock()
+
+        guard let snapshot else { return }
+        let selfPID = getpid()
+        fputs("\n=== WATCHDOG TIMEOUT (\(String(format: "%.1f", snapshot.elapsed))s) ===\n", stderr)
+        fputs("Suite: \(snapshot.suite)\nPhase: \(snapshot.phase)\nPID: \(selfPID)\n", stderr)
+
+        // Dump live process tree and direct children of this test runner.
+        var childPIDs: [pid_t] = []
+        if let ps = try? runSubprocessWithTimeout(
+            executable: URL(fileURLWithPath: "/bin/ps"),
+            arguments: ["-o", "pid=,ppid=,stat=,time=,comm=,args=", "-ax"],
+            timeoutSeconds: 5.0
+        ) {
+            fputs("--- Active lumen / child processes ---\n", stderr)
+            for line in ps.stdoutTail.split(separator: "\n") {
+                let text = String(line)
+                let fields = text.split(maxSplits: 5, omittingEmptySubsequences: true, whereSeparator: \.isWhitespace)
+                let pid = fields.count >= 1 ? pid_t(fields[0]) : nil
+                let ppid = fields.count >= 2 ? pid_t(fields[1]) : nil
+                if ppid == selfPID, let pid {
+                    childPIDs.append(pid)
+                }
+                if pid == selfPID || ppid == selfPID || text.localizedCaseInsensitiveContains("lumen") {
+                    fputs("\(text)\n", stderr)
+                }
+            }
+        }
+
+        // Immediately interrupt main thread via SIGUSR1 to capture its exact call stack in-process.
+        if let mainThread = gMainPthread {
+            _ = pthread_kill(mainThread, SIGUSR1)
+            usleep(200_000)
+        }
+
+        // Capture live stack trace of frozen threads via sample (-file /dev/stdout).
+        if let sampleSelf = try? runSubprocessWithTimeout(
+            executable: URL(fileURLWithPath: "/usr/bin/sample"),
+            arguments: [String(selfPID), "1", "-mayDie", "-file", "/dev/stdout"],
+            timeoutSeconds: 5.0
+        ) {
+            fputs("--- sample self (pid=\(selfPID), exit=\(sampleSelf.exitCode), timedOut=\(sampleSelf.timedOut)) ---\n", stderr)
+            if !sampleSelf.stdoutTail.isEmpty {
+                for line in sampleSelf.stdoutTail.split(separator: "\n", omittingEmptySubsequences: false).prefix(160) {
+                    fputs("\(line)\n", stderr)
+                }
+            } else if !sampleSelf.stderrTail.isEmpty {
+                fputs("sample stderr: \(sampleSelf.stderrTail.prefix(500))\n", stderr)
+            }
+        }
+
+        for childPID in childPIDs {
+            if let sampleChild = try? runSubprocessWithTimeout(
+                executable: URL(fileURLWithPath: "/usr/bin/sample"),
+                arguments: [String(childPID), "1", "-mayDie", "-file", "/dev/stdout"],
+                timeoutSeconds: 4.0
+            ) {
+                fputs("--- sample child (pid=\(childPID), exit=\(sampleChild.exitCode)) ---\n", stderr)
+                for line in sampleChild.stdoutTail.split(separator: "\n", omittingEmptySubsequences: false).prefix(60) {
+                    fputs("\(line)\n", stderr)
+                }
+            }
+            _ = kill(childPID, SIGTERM)
+        }
+        if !childPIDs.isEmpty {
+            usleep(250_000)
+            for childPID in childPIDs {
+                _ = kill(childPID, SIGKILL)
+            }
+        }
+        fflush(stderr)
+        fflush(stdout)
+        _exit(124)
+    }
+}
+
 func runSuite(_ name: String, _ body: () throws -> Void) throws {
     let before = gChecksPassed
+    let t0 = CFAbsoluteTimeGetCurrent()
+    print("  [RUN ] \(name)")
+    SuiteWatchdog.shared.begin(suite: name)
+    defer { SuiteWatchdog.shared.end() }
     try body()
+    let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - t0) * 1000.0).rounded())
     gSuitesPassed += 1
-    print("  [PASS] \(name) (\(gChecksPassed - before) assertions)")
+    print("  [PASS] \(name) (\(gChecksPassed - before) assertions, \(elapsedMs)ms)")
 }
 
 func runAsyncSuite(_ name: String, _ body: () async throws -> Void) async throws {
     let before = gChecksPassed
+    let t0 = CFAbsoluteTimeGetCurrent()
+    print("  [RUN ] \(name)")
+    SuiteWatchdog.shared.begin(suite: name)
+    defer { SuiteWatchdog.shared.end() }
     try await body()
+    let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - t0) * 1000.0).rounded())
     gSuitesPassed += 1
-    print("  [PASS] \(name) (\(gChecksPassed - before) assertions)")
+    print("  [PASS] \(name) (\(gChecksPassed - before) assertions, \(elapsedMs)ms)")
+}
+
+struct SubprocessResult: Sendable {
+    let pid: pid_t
+    let exitCode: Int32
+    let timedOut: Bool
+    let stdoutBytes: Int
+    let stderrBytes: Int
+    let stdoutTail: String
+    let stderrTail: String
+}
+
+private func resolveBuiltLumenBinary(context: String) throws -> URL {
+    let candidates = [
+        "target/Lumen.app/Contents/Resources/lumen",
+        "target/ci-fast/lumen",
+        "target/release/lumen",
+        "target/debug/lumen",
+    ]
+    let rel = try propUnwrap(
+        candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }),
+        "No built lumen binary found in \(candidates) for \(context)"
+    )
+    return URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(rel)
+}
+
+private func drainPipeTail(_ handle: FileHandle, maxBytes: Int = 65_536) -> (bytes: Int, tail: Data) {
+    var total = 0
+    var tail = Data()
+    while true {
+        let chunk = handle.availableData
+        if chunk.isEmpty { break }
+        total += chunk.count
+        if chunk.count >= maxBytes {
+            tail = Data(chunk.suffix(maxBytes))
+        } else {
+            tail.append(chunk)
+            if tail.count > maxBytes {
+                tail.removeFirst(tail.count - maxBytes)
+            }
+        }
+    }
+    return (total, tail)
+}
+
+private func runSubprocessWithTimeout(
+    executable: URL,
+    arguments: [String],
+    timeoutSeconds: TimeInterval = 30.0
+) throws -> SubprocessResult {
+    let proc = Process()
+    proc.executableURL = executable
+    proc.arguments = arguments
+    proc.standardInput = FileHandle.nullDevice
+    let outPipe = Pipe()
+    let errPipe = Pipe()
+    proc.standardOutput = outPipe
+    proc.standardError = errPipe
+
+    let exited = DispatchSemaphore(value: 0)
+    proc.terminationHandler = { _ in
+        exited.signal()
+    }
+
+    try proc.run()
+    let childPID = proc.processIdentifier
+
+    // Drain stdout and stderr concurrently BEFORE waiting for exit to prevent 64 KiB pipe buffer deadlocks.
+    let drainGroup = DispatchGroup()
+    let lock = NSLock()
+    var outBytes = 0
+    var errBytes = 0
+    var stdoutData = Data()
+    var stderrData = Data()
+
+    drainGroup.enter()
+    DispatchQueue.global(qos: .utility).async {
+        let (bytes, data) = drainPipeTail(outPipe.fileHandleForReading)
+        lock.lock()
+        outBytes = bytes
+        stdoutData = data
+        lock.unlock()
+        drainGroup.leave()
+    }
+
+    drainGroup.enter()
+    DispatchQueue.global(qos: .utility).async {
+        let (bytes, data) = drainPipeTail(errPipe.fileHandleForReading)
+        lock.lock()
+        errBytes = bytes
+        stderrData = data
+        lock.unlock()
+        drainGroup.leave()
+    }
+
+    func forceTerminateChild() {
+        guard proc.isRunning else { return }
+        proc.terminate()
+        if exited.wait(timeout: .now() + 1.0) != .success, proc.isRunning {
+            _ = kill(childPID, SIGKILL)
+            _ = exited.wait(timeout: .now() + 2.0)
+        }
+        if !proc.isRunning {
+            proc.waitUntilExit()
+        }
+    }
+
+    defer {
+        forceTerminateChild()
+        _ = drainGroup.wait(timeout: .now() + 2.0)
+        try? outPipe.fileHandleForReading.close()
+        try? errPipe.fileHandleForReading.close()
+    }
+
+    let timedOut = exited.wait(timeout: .now() + timeoutSeconds) != .success
+    if timedOut {
+        forceTerminateChild()
+    } else {
+        proc.waitUntilExit()
+    }
+
+    _ = drainGroup.wait(timeout: .now() + 2.0)
+    lock.lock()
+    let capturedOutBytes = outBytes
+    let capturedErrBytes = errBytes
+    let outStr = String(decoding: stdoutData, as: UTF8.self)
+    let errStr = String(decoding: stderrData, as: UTF8.self)
+    lock.unlock()
+
+    return SubprocessResult(
+        pid: childPID,
+        exitCode: timedOut ? -1 : proc.terminationStatus,
+        timedOut: timedOut,
+        stdoutBytes: capturedOutBytes,
+        stderrBytes: capturedErrBytes,
+        stdoutTail: outStr,
+        stderrTail: errStr
+    )
+}
+
+private func runLumenIndex(
+    executable: URL,
+    arguments: [String],
+    context: String,
+    timeoutSeconds: TimeInterval = 30.0
+) throws {
+    let result = try runSubprocessWithTimeout(
+        executable: executable,
+        arguments: arguments,
+        timeoutSeconds: timeoutSeconds
+    )
+    try propCheck(
+        !result.timedOut && result.exitCode == 0,
+        "lumen index failed for \(context) (timedOut=\(result.timedOut), exit=\(result.exitCode), stderr=\(result.stderrTail.prefix(400)), stdout=\(result.stdoutTail.prefix(200)))"
+    )
+}
+
+@MainActor
+private func awaitWithTimeout<T: Sendable>(
+    seconds: TimeInterval,
+    description: String,
+    _ start: (@escaping @MainActor (Result<T, Error>) -> Void) -> Void
+) async throws -> T {
+    try await withCheckedThrowingContinuation { (cont: CheckedContinuation<T, Error>) in
+        var settled = false
+        var timeoutTask: Task<Void, Never>?
+        let finish: @MainActor (Result<T, Error>) -> Void = { outcome in
+            guard !settled else { return }
+            settled = true
+            timeoutTask?.cancel()
+            timeoutTask = nil
+            cont.resume(with: outcome)
+        }
+        timeoutTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(Int((seconds * 1000.0).rounded())))
+            finish(.failure(TestFailure(message: "Timed out after \(seconds)s waiting for: \(description)")))
+        }
+        start(finish)
+    }
 }
 
 // MARK: - Group A: ClipboardStore / SearchField / ClipboardManager
@@ -1878,6 +2230,11 @@ private final class WebKitTestDelegate: NSObject, WKNavigationDelegate {
         onFinish?(error)
         onFinish = nil
     }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        onFinish?(TestFailure(message: "WKWebView WebContent process terminated unexpectedly"))
+        onFinish = nil
+    }
 }
 
 @MainActor
@@ -1886,9 +2243,14 @@ private func evaluateWebKitMetaCounts(html: String) async throws -> (headCSP: In
     let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 240), configuration: config)
     let delegate = WebKitTestDelegate()
     webView.navigationDelegate = delegate
-    try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+    defer {
+        delegate.onFinish = nil
+        webView.navigationDelegate = nil
+        webView.stopLoading()
+    }
+    let _: Void = try await awaitWithTimeout(seconds: 15.0, description: "WKWebView loadHTMLString") { finish in
         delegate.onFinish = { err in
-            if let err { cont.resume(throwing: err) } else { cont.resume() }
+            if let err { finish(.failure(err)) } else { finish(.success(())) }
         }
         webView.loadHTMLString(html, baseURL: nil)
     }
@@ -4369,6 +4731,36 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
                   "SearchWindow scroll views must stabilize indicator visibility with .scrollIndicators(...)")
     try propCheck(!viewsSource.contains("LauncherAITools.discoverInstalled()"),
                   "app/LauncherViews.swift must not call LauncherAITools.discoverInstalled() synchronously inside SwiftUI row builders")
+    if let fileTypeRange = viewsSource.range(of: "struct FileTypeIcon") {
+        let fileTypeSection = String(viewsSource[fileTypeRange.lowerBound...])
+        try propCheck(!fileTypeSection.contains("NSWorkspace.shared.icon("),
+                      "FileTypeIcon / AsyncContentTypeIconView must never call NSWorkspace.shared.icon(...) synchronously on @MainActor (triggers ISIconManager sync XPC)")
+    }
+    let clipboardViewsSource = try String(contentsOfFile: "app/ClipboardViews.swift", encoding: .utf8)
+    try propCheck(!clipboardViewsSource.contains("NSWorkspace.shared.icon("),
+                  "app/ClipboardViews.swift must not call NSWorkspace.shared.icon(...) synchronously inside SwiftUI View.body")
+    let dragSessionSource = try String(contentsOfFile: "app/FileDragSession.swift", encoding: .utf8)
+    try propCheck(!dragSessionSource.contains("NSWorkspace.shared.icon("),
+                  "app/FileDragSession.swift must not call NSWorkspace.shared.icon(...) synchronously on @MainActor mouseDown")
+
+    // Verify FileTypeIcon lays out synchronously on @MainActor in O(1) without blocking on IconServices XPC.
+    let iconProbeHit = SearchHit(
+        path: "/nonexistent/probe-\(UUID().uuidString).unknownext999",
+        name: "probe.unknownext999",
+        kind: "file",
+        availability: "local",
+        matched_by: "name",
+        snippet: nil,
+        document_stamp: nil,
+        pdf_page: nil
+    )
+    let iconProbeT0 = CFAbsoluteTimeGetCurrent()
+    let iconProbeHost = NSHostingView(rootView: FileTypeIcon(hit: iconProbeHit, directory: false))
+    iconProbeHost.frame = NSRect(x: 0, y: 0, width: 28, height: 28)
+    iconProbeHost.layoutSubtreeIfNeeded()
+    let iconProbeMs = (CFAbsoluteTimeGetCurrent() - iconProbeT0) * 1000.0
+    try propCheck(iconProbeMs < 500.0,
+                  "FileTypeIcon synchronous @MainActor layout stalled (\(String(format: "%.2f", iconProbeMs)) ms)")
 
     let settingsSearchSource = try String(contentsOfFile: "app/LauncherSettingsSearch.swift", encoding: .utf8)
     try propCheck(settingsSearchSource.contains("if hovering != $0"),
@@ -4494,16 +4886,8 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
                   "resetHiddenPanelToCompactSize must restore compact size while preserving top edge")
 
     // 4. Live offscreen SearchWindow hover/layout stability & search-to-render timing proof against a real indexed SQLite DB.
-    let lumenCandidates = [
-        "target/Lumen.app/Contents/Resources/lumen",
-        "target/ci-fast/lumen",
-        "target/release/lumen",
-        "target/debug/lumen",
-    ]
-    let lumenCandidate = lumenCandidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) })
-    try propCheck(lumenCandidate != nil, "No built lumen binary found in \(lumenCandidates) for hover/search regression test")
-    let lumenRel = lumenCandidate!
-    let lumenBin = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(lumenRel)
+    SuiteWatchdog.shared.setPhase("4a.index")
+    let lumenBin = try resolveBuiltLumenBinary(context: "hover/search regression test")
     for i in 0..<24 {
         let shard = corpusDir.appendingPathComponent(String(format: "shard-%03d", i), isDirectory: true)
         try FileManager.default.createDirectory(at: shard, withIntermediateDirectories: true)
@@ -4511,15 +4895,13 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
         try "report \(i)".write(to: shard.appendingPathComponent(name), atomically: true, encoding: .utf8)
     }
     let dbURL = tempDir.appendingPathComponent("index.sqlite")
-    let idx = Process()
-    idx.executableURL = lumenBin
-    idx.arguments = ["--db", dbURL.path, "index", "--root", corpusDir.path]
-    idx.standardOutput = Pipe()
-    idx.standardError = Pipe()
-    try idx.run()
-    idx.waitUntilExit()
-    try propCheck(idx.terminationStatus == 0, "Failed to index temporary corpus for hover/render test")
+    try runLumenIndex(
+        executable: lumenBin,
+        arguments: ["--db", dbURL.path, "index", "--root", corpusDir.path],
+        context: "hover/render test"
+    )
 
+    SuiteWatchdog.shared.setPhase("4b.start-model")
     let engine = LauncherEngine(executable: lumenBin, database: dbURL, useCoreLibrary: true)
     try propCheck(engine.usesCoreLibrary, "Perf regression test must exercise in-process CoreSearchConnection")
     let model = Launcher(
@@ -4528,7 +4910,10 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
         locale: "en",
         bookmarkLibrary: BookmarkLibrary(defaults: defaults, sources: [])
     )
-    defer { model.close() }
+    defer {
+        SuiteWatchdog.shared.setPhase("4z.defer-model-close")
+        model.close()
+    }
     model.start(automaticallyIndex: false)
     let startDeadline = ContinuousClock.now + .seconds(3)
     while !model.canSearch && ContinuousClock.now < startDeadline {
@@ -4539,6 +4924,7 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
     try await Task.sleep(for: .milliseconds(30))
 
     // Consecutive queries must not bounce searching true -> false -> true.
+    SuiteWatchdog.shared.setPhase("4c.consecutive-queries")
     var searchingTransitions: [Bool] = []
     let searchSub = model.$searching.dropFirst().sink { searchingTransitions.append($0) }
     model.setQuery("Q4S")
@@ -4548,8 +4934,10 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
     try propCheck(!searchingTransitions.contains(false),
                   "Consecutive setQuery calls must not bounce searching false mid-typing: \(searchingTransitions)")
 
+    SuiteWatchdog.shared.setPhase("4d.construct-hostView")
     let translationModel = TranslationPanelModel()
     let inlinePreviewModel = LauncherInlinePreview()
+    let clipDir = tempDir.appendingPathComponent("clipboard", isDirectory: true)
     let hostView = NSHostingView(rootView: SearchWindow(
         model: model,
         applicationIcons: ResultIconDisplay(),
@@ -4559,7 +4947,12 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
         windowManagement: WindowManagement(),
         inlinePreview: inlinePreviewModel,
         imageSearch: LauncherImageSearch(engine: engine, defaults: defaults),
-        clipboard: ClipboardManager(defaults: defaults, pasteboard: NSPasteboard(name: .init("hover-wake-\(UUID().uuidString)"))),
+        clipboard: ClipboardManager(
+            defaults: defaults,
+            pasteboard: NSPasteboard(name: .init("hover-wake-\(UUID().uuidString)")),
+            directory: clipDir,
+            automaticPolling: false
+        ),
         selectClipboard: { _ in },
         previewClipboard: { _ in },
         deleteClipboard: {},
@@ -4601,7 +4994,7 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
     // the first commits). Order renderPanel back right before the mouseMoved/hover settle check.
     defer { renderPanel.orderOut(nil) }
 
-    var pendingSearchContinuation: CheckedContinuation<Void, Never>?
+    var pendingSearchFinish: (@MainActor (Result<Void, Error>) -> Void)?
     model.onSearchResultsUpdated = {
         let target = PanelGeometry.size(
             for: PanelState.resolve(model: model, commands: cmds, translation: translationModel,
@@ -4610,29 +5003,38 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
             showsResults: model.showsResults
         )
         controller.applyTargetSize(target, to: renderPanel, instant: false)
-        if let cont = pendingSearchContinuation {
-            pendingSearchContinuation = nil
-            cont.resume()
+        if let finish = pendingSearchFinish {
+            pendingSearchFinish = nil
+            finish(.success(()))
+        }
+    }
+
+    func awaitQueryUpdate(_ queryText: String, label: String) async throws {
+        let _: Void = try await awaitWithTimeout(
+            seconds: 10.0,
+            description: "\(label) query='\(queryText)' (canSearch=\(model.canSearch) phase=\(model.indexPhase) watch=\(model.watchState) searching=\(model.searching) hits=\(model.hits.count))"
+        ) { finish in
+            pendingSearchFinish = finish
+            model.setQuery(queryText)
         }
     }
 
     let queries = ["Q4Summary", "SummaryReport", "Q4SummaryReport", "report", "Q4"]
     // Measure one-time cold process graph/icon hydration separately from steady-state resident search.
+    SuiteWatchdog.shared.setPhase("4e.cold0-query")
     let coldT0 = CFAbsoluteTimeGetCurrent()
-    await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-        pendingSearchContinuation = cont
-        model.setQuery("Q4Summary")
-    }
+    try await awaitQueryUpdate("Q4Summary", label: "cold0")
+    SuiteWatchdog.shared.setPhase("4e.cold0-layout")
     hostView.frame = NSRect(x: 0, y: 0, width: renderPanel.frame.width, height: max(0, renderPanel.frame.height - 56))
     hostView.needsLayout = true
     hostView.layoutSubtreeIfNeeded()
+    SuiteWatchdog.shared.setPhase("4e.cold0-flush")
     CATransaction.flush()
     let cold0Ms = (CFAbsoluteTimeGetCurrent() - coldT0) * 1000.0
     try propCheck(!model.hits.isEmpty, "Expected hits for cold warm-up query")
-    await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-        pendingSearchContinuation = cont
-        model.setQuery("SummaryReport")
-    }
+    SuiteWatchdog.shared.setPhase("4f.warmup1-query")
+    try await awaitQueryUpdate("SummaryReport", label: "warmup1")
+    SuiteWatchdog.shared.setPhase("4f.warmup1-layout")
     hostView.frame = NSRect(x: 0, y: 0, width: renderPanel.frame.width, height: max(0, renderPanel.frame.height - 56))
     hostView.needsLayout = true
     hostView.layoutSubtreeIfNeeded()
@@ -4643,14 +5045,13 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
     var layoutSamplesMs: [Double] = []
     var totalSamplesMs: [Double] = []
     for iter in 0..<20 {
+        SuiteWatchdog.shared.setPhase("4g.iter-\(iter)-query")
         let q = queries[iter % queries.count]
         let t0 = CFAbsoluteTimeGetCurrent()
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            pendingSearchContinuation = cont
-            model.setQuery(q)
-        }
+        try await awaitQueryUpdate(q, label: "iter-\(iter)")
         let t1 = CFAbsoluteTimeGetCurrent()
         try propCheck(!model.hits.isEmpty, "Expected hits for query '\(q)'")
+        SuiteWatchdog.shared.setPhase("4g.iter-\(iter)-layout")
         hostView.frame = NSRect(x: 0, y: 0, width: renderPanel.frame.width, height: max(0, renderPanel.frame.height - 56))
         hostView.needsLayout = true
         hostView.layoutSubtreeIfNeeded()
@@ -4662,6 +5063,7 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
     }
 
     // Verify cached disambiguatedParents matches canonical static computation.
+    SuiteWatchdog.shared.setPhase("4h.orderBack")
     let fileHits = model.visibleResults.compactMap { row -> SearchHit? in
         if case .file(let hit) = row { return hit }
         return nil
@@ -4672,6 +5074,7 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
 
     // Exercise pointer movement events & rapid selection churn across row bounds (strictly inside offscreen window).
     renderPanel.orderBack(nil)
+    SuiteWatchdog.shared.setPhase("4i.mouseMoved")
     for step in 0..<16 {
         model.moveSelection(step % 2 == 0 ? 1 : -1)
         let y = CGFloat(40 + (step % 8) * 44)
@@ -4692,6 +5095,7 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
     }
 
     // Verify main thread settles cleanly with near-zero CPU (no EventBindingManager hover/layout spin loop).
+    SuiteWatchdog.shared.setPhase("4j.settle-cpu")
     let cpuBefore = hoverLoopTestThreadCPUMs()
     try await Task.sleep(for: .milliseconds(250))
     let cpuAfter = hoverLoopTestThreadCPUMs()
@@ -4699,10 +5103,12 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
     let totalP95 = hoverLoopPercentile(totalSamplesMs, 0.95)
 
     // Verify deferred source refresh gating on setSearchPresented.
+    SuiteWatchdog.shared.setPhase("4k.refreshSources")
     model.setSearchPresented(false)
     model.setSearchPresented(true, deferSourceRefresh: true)
     try propCheck(model.isSearchPresented, "setSearchPresented(true, deferSourceRefresh: true) must mark model presented")
     model.refreshSourcesAfterShow()
+    SuiteWatchdog.shared.setPhase("4l.print-perf")
 
     print(String(format: "  [perf] present=%.2fms resize=%.2fms dismiss=%.2fms cold0=%.2fms search(p50=%.2fms p95=%.2fms) layout(p50=%.2fms p95=%.2fms) searchToRender(p50=%.2fms p95=%.2fms max=%.2fms) settle250msCPU=%.2fms aiCache=%.3fms hits=%d",
                  presentMs, resizeMs, dismissMs,
@@ -4733,6 +5139,9 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
 struct SwiftPropertyRunner {
     @MainActor
     static func main() async throws {
+        setbuf(stdout, nil)
+        setbuf(stderr, nil)
+        SuiteWatchdog.shared.start()
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
 
@@ -4885,6 +5294,9 @@ struct SwiftPropertyRunner {
         }
         try await runAsyncSuite("v0.17.0-rc.3 File Search Time/Size Sorting, FFI v2 Metadata & Clipboard Time Sorting") {
             try await testV0170Rc3FileAndClipboardSorting()
+        }
+        try runSuite("Subprocess Concurrent Pipe Drain, Bounded Timeout & Zero-Orphan Termination") {
+            try testSubprocessDrainTimeoutAndZeroOrphans()
         }
 
         print("ALL SWIFT PROPERTY SUITES PASSED: suites=\(gSuitesPassed) assertions=\(gChecksPassed)")
@@ -5271,25 +5683,12 @@ private func testImageSearchSharedSemanticLanePrewarmAndLifecycle() async throws
     }
 
     let recorder = RecordedRequests()
-    let lumenCandidates = [
-        "target/Lumen.app/Contents/Resources/lumen",
-        "target/ci-fast/lumen",
-        "target/release/lumen",
-        "target/debug/lumen",
-    ]
-    let lumenRel = try propUnwrap(
-        lumenCandidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }),
-        "No built lumen binary found in \(lumenCandidates) for image search lifecycle test"
+    let lumenBin = try resolveBuiltLumenBinary(context: "image search lifecycle test")
+    try runLumenIndex(
+        executable: lumenBin,
+        arguments: ["--db", dbURL.path, "index", "--root", corpusDir.path],
+        context: "image search lifecycle test"
     )
-    let lumenBin = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(lumenRel)
-    let idx = Process()
-    idx.executableURL = lumenBin
-    idx.arguments = ["--db", dbURL.path, "index", "--root", corpusDir.path]
-    idx.standardOutput = Pipe()
-    idx.standardError = Pipe()
-    try idx.run()
-    idx.waitUntilExit()
-    try propCheck(idx.terminationStatus == 0, "Failed to index temporary corpus for image search lifecycle test")
 
     let suite = "io.github.surfire.lumen.imglane.\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: suite)!
@@ -5476,6 +5875,15 @@ private func testImageSearchSharedSemanticLanePrewarmAndLifecycle() async throws
     let imageHold = DispatchSemaphore(value: 0)
     let textStarted = DispatchSemaphore(value: 0)
     let textHold = DispatchSemaphore(value: 0)
+    var releasedHolds = false
+    defer {
+        if !releasedHolds {
+            recorder.textHoldGate = nil
+            recorder.imageHoldGate = nil
+            textHold.signal()
+            imageHold.signal()
+        }
+    }
     recorder.imageStartedGate = imageStarted
     recorder.imageHoldGate = imageHold
     recorder.textStartedGate = textStarted
@@ -5508,6 +5916,7 @@ private func testImageSearchSharedSemanticLanePrewarmAndLifecycle() async throws
     }
     recorder.textHoldGate = nil
     recorder.imageHoldGate = nil
+    releasedHolds = true
     textHold.signal()
     imageHold.signal()
 
@@ -5693,25 +6102,12 @@ private func testImageSearchProgressiveExpansionAndCancellation() async throws {
     )
 
     let dbURL = tmp.appendingPathComponent("index.sqlite")
-    let lumenCandidates = [
-        "target/Lumen.app/Contents/Resources/lumen",
-        "target/ci-fast/lumen",
-        "target/release/lumen",
-        "target/debug/lumen",
-    ]
-    let lumenRel = try propUnwrap(
-        lumenCandidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }),
-        "No built lumen binary found in \(lumenCandidates) for progressive image search test"
+    let lumenBin = try resolveBuiltLumenBinary(context: "progressive image search test")
+    try runLumenIndex(
+        executable: lumenBin,
+        arguments: ["--db", dbURL.path, "index", "--root", corpusDir.path],
+        context: "progressive image search test"
     )
-    let lumenBin = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(lumenRel)
-    let idx = Process()
-    idx.executableURL = lumenBin
-    idx.arguments = ["--db", dbURL.path, "index", "--root", corpusDir.path]
-    idx.standardOutput = Pipe()
-    idx.standardError = Pipe()
-    try idx.run()
-    idx.waitUntilExit()
-    try propCheck(idx.terminationStatus == 0, "Failed to index temporary corpus for progressive image search test")
 
     final class ProgressiveRecorder: @unchecked Sendable {
         private let lock = NSLock()
@@ -5996,6 +6392,13 @@ private func testImageSearchProgressiveExpansionAndCancellation() async throws {
     }
     let loadMoreStarted = DispatchSemaphore(value: 0)
     let releaseLoadMore = DispatchSemaphore(value: 0)
+    var loadMoreReleased = false
+    defer {
+        if !loadMoreReleased {
+            recorder.configureGate()
+            releaseLoadMore.signal()
+        }
+    }
     recorder.configureGate(query: "alpha", limit: 96, started: loadMoreStarted, hold: releaseLoadMore)
 
     model.loadMoreImageResultsIfNeeded(nearHitID: model.hits[47].path)
@@ -6013,6 +6416,7 @@ private func testImageSearchProgressiveExpansionAndCancellation() async throws {
 
     // Release stale alpha limit=96 worker reply while beta is still debouncing/running.
     recorder.configureGate()
+    loadMoreReleased = true
     releaseLoadMore.signal()
 
     try await waitForLauncherCondition(model, "beta 15 hits after stale alpha load-more") {
@@ -6193,11 +6597,11 @@ private func testSharedSemanticLaneZeroHeadOfLineBlocking() async throws {
 
     directLane.enqueue(SearchRequest(id: 3, query: "drop-queued-text", mode: "semantic")) { _ in }
     var preservedQueuedImageResult: Result<SearchReply, SearchFailure>?
-    var preservedQueuedImageCont: CheckedContinuation<Result<SearchReply, SearchFailure>, Never>?
+    var preservedQueuedImageFinish: (@MainActor (Result<Result<SearchReply, SearchFailure>, Error>) -> Void)?
     directLane.enqueue(SearchRequest(id: 4, query: "keep-queued-image", mode: "image")) { result in
-        if let cont = preservedQueuedImageCont {
-            preservedQueuedImageCont = nil
-            cont.resume(returning: result)
+        if let finish = preservedQueuedImageFinish {
+            preservedQueuedImageFinish = nil
+            finish(.success(result))
         } else {
             preservedQueuedImageResult = result
         }
@@ -6212,8 +6616,12 @@ private func testSharedSemanticLaneZeroHeadOfLineBlocking() async throws {
     directGate.releaseText.signal()
     directGate.releaseImage.signal()
     if preservedQueuedImageResult == nil {
-        _ = await withCheckedContinuation { continuation in
-            preservedQueuedImageCont = continuation
+        let _: Result<SearchReply, SearchFailure> = try await awaitWithTimeout(seconds: 5.0, description: "preservedQueuedImageResult") { finish in
+            if let existing = preservedQueuedImageResult {
+                finish(.success(existing))
+            } else {
+                preservedQueuedImageFinish = finish
+            }
         }
     }
     await directLane.stopAndWait()
@@ -6238,11 +6646,17 @@ private func testSharedSemanticLaneZeroHeadOfLineBlocking() async throws {
     }
 
     var semanticResultValue: Result<[SearchHit], SearchFailure>?
-    var semanticContinuation: CheckedContinuation<Result<[SearchHit], SearchFailure>, Never>?
+    var semanticFinish: (@MainActor (Result<Result<[SearchHit], SearchFailure>, Error>) -> Void)?
+    var semanticReleased = false
+    defer {
+        if !semanticReleased {
+            probe.releaseSemantic.signal()
+        }
+    }
     engine.searchSemantic("slow-709mb-text-vector-reload") { result in
-        if let continuation = semanticContinuation {
-            semanticContinuation = nil
-            continuation.resume(returning: result)
+        if let finish = semanticFinish {
+            semanticFinish = nil
+            finish(.success(result))
         } else {
             semanticResultValue = result
         }
@@ -6261,9 +6675,9 @@ private func testSharedSemanticLaneZeroHeadOfLineBlocking() async throws {
     // AND `searchImages` (`mode: "image"`) on the exact same shared `semanticLane`!
     let imageStart = ContinuousClock.now
     engine.warmImages(projector: defaultProjector, customProjector: false)
-    let imageResult: Result<[SearchHit], SearchFailure> = await withCheckedContinuation { continuation in
+    let imageResult: Result<[SearchHit], SearchFailure> = try await awaitWithTimeout(seconds: 5.0, description: "concurrent searchImages while text semantic blocked") { finish in
         engine.searchImages("deer", projector: defaultProjector, customProjector: false) { result in
-            continuation.resume(returning: result)
+            finish(.success(result))
         }
     }
     let imageElapsed = imageStart.duration(to: .now)
@@ -6297,13 +6711,18 @@ private func testSharedSemanticLaneZeroHeadOfLineBlocking() async throws {
                   "expected semantic + concurrent warm + concurrent image on shared handle, got \(midSnapshot.events)")
 
     // Release the blocked `mode: "semantic"` semaphore and verify both semantic completion and `closeSemanticAndWait()` (`stopAndWait()`) finish cleanly.
+    semanticReleased = true
     probe.releaseSemantic.signal()
     let semanticResult: Result<[SearchHit], SearchFailure>
     if let existing = semanticResultValue {
         semanticResult = existing
     } else {
-        semanticResult = await withCheckedContinuation { continuation in
-            semanticContinuation = continuation
+        semanticResult = try await awaitWithTimeout(seconds: 5.0, description: "released mode=semantic") { finish in
+            if let existing = semanticResultValue {
+                finish(.success(existing))
+            } else {
+                semanticFinish = finish
+            }
         }
     }
     let semanticHits = try propUnwrap(try? semanticResult.get(), "released mode=semantic failed: \(semanticResult)")
@@ -8458,10 +8877,17 @@ private func testV0170UXBundleRegressions() throws {
         directory: tmpDir,
         automaticPolling: false
     )
-    try propCheck(realManager.sourceAppIcon(forBundleID: "com.apple.finder") != nil,
-                  "Real NSWorkspace icon lookup must succeed for com.apple.finder")
+    let finderT0 = CFAbsoluteTimeGetCurrent()
+    let finderIconImmediate = realManager.sourceAppIcon(forBundleID: "com.apple.finder")
+    let finderCallMs = (CFAbsoluteTimeGetCurrent() - finderT0) * 1000.0
+    try propCheck(finderCallMs < 500.0,
+                  "sourceAppIcon(forBundleID: com.apple.finder) blocked @MainActor (\(String(format: "%.2f", finderCallMs)) ms)")
+    try propCheck(finderIconImmediate != nil || realManager.sourceAppIconInFlightCount == 1,
+                  "Real NSWorkspace lookup for com.apple.finder must either hit cache or schedule off-main fetch")
     try propCheck(realManager.sourceAppIcon(forBundleID: "io.github.surfire.lumen.nonexistent.bundle.test") == nil,
                   "Real NSWorkspace icon lookup must return nil for nonexistent bundle")
+    try propCheck(realManager.sourceAppIconCacheCount >= 1,
+                  "Nonexistent bundle lookup must be negatively cached immediately")
 
     // 2. #175 Compact / Standard PanelDensity, Custom Width (520..820), FFI parity & 92%/85% visibleFrame clamping.
     let stdMetrics = PanelGeometry.metrics(density: .standard, customWidth: nil)
@@ -9908,9 +10334,8 @@ private func testV0170Rc3FileAndClipboardSorting() async throws {
 
     // 7. End-to-end binary FFI v2 live index test: real `lumen index` -> `CoreSearchWorker` (lumen_session_search_bin v2)
     // verifying live mtime/size_bytes decoding and real sort:size / sort:size-asc / sort:time / sort:time-asc ordering.
-    let lumenBin = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-        .appendingPathComponent("target/release/lumen")
-    if FileManager.default.isExecutableFile(atPath: lumenBin.path) {
+    let lumenBin = try resolveBuiltLumenBinary(context: "sort FFI v2 E2E test")
+    do {
         let e2eRoot = try makeTempDirectory("sort-ffi-v2-e2e")
         defer { try? FileManager.default.removeItem(at: e2eRoot) }
         let docsDir = e2eRoot.appendingPathComponent("docs", isDirectory: true)
@@ -9927,14 +10352,11 @@ private func testV0170Rc3FileAndClipboardSorting() async throws {
         try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_730_000_000)], ofItemAtPath: medFile.path)
         try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_720_000_000)], ofItemAtPath: bigFile.path)
 
-        let idxProc = Process()
-        idxProc.executableURL = lumenBin
-        idxProc.arguments = ["index", "--db", dbURL.path, "--root", docsDir.path, "--allow", docsDir.path]
-        idxProc.standardOutput = Pipe()
-        idxProc.standardError = Pipe()
-        try idxProc.run()
-        idxProc.waitUntilExit()
-        try propCheck(idxProc.terminationStatus == 0, "lumen index failed for sort E2E test (exit \(idxProc.terminationStatus))")
+        try runLumenIndex(
+            executable: lumenBin,
+            arguments: ["index", "--db", dbURL.path, "--root", docsDir.path, "--allow", docsDir.path],
+            context: "sort FFI v2 E2E test"
+        )
 
         let worker = CoreSearchWorker(label: "io.github.surfire.lumen.test.sortv2", database: dbURL, root: docsDir)
         defer { worker.close() }
@@ -9971,4 +10393,49 @@ private func testV0170Rc3FileAndClipboardSorting() async throws {
         try propCheck(schemeATimeHits.map(\.name) == ["sortprobe_med.txt", "sortprobe_big.txt", "sortprobe_small.txt"],
                       "Live FFI v2 Scheme A time:desc failed: \(schemeATimeHits.map(\.name))")
     }
+}
+
+private func testSubprocessDrainTimeoutAndZeroOrphans() throws {
+    // 1. Concurrent pipe draining handles >4x macOS 64 KiB pipe buffer on BOTH stdout and stderr with zero deadlock.
+    let floodResult = try runSubprocessWithTimeout(
+        executable: URL(fileURLWithPath: "/usr/bin/python3"),
+        arguments: [
+            "-c",
+            "import sys; sys.stdout.write('O' * 262144); sys.stdout.flush(); sys.stderr.write('E' * 262144); sys.stderr.flush()",
+        ],
+        timeoutSeconds: 10.0
+    )
+    try propCheck(!floodResult.timedOut && floodResult.exitCode == 0,
+                  "High-output subprocess deadlocked or failed: timedOut=\(floodResult.timedOut) exit=\(floodResult.exitCode)")
+    try propCheck(floodResult.stdoutBytes == 262_144 && floodResult.stderrBytes == 262_144,
+                  "Expected 262144 bytes on stdout & stderr, got out=\(floodResult.stdoutBytes) err=\(floodResult.stderrBytes)")
+    try propCheck(floodResult.stdoutTail.count <= 65_536 && floodResult.stderrTail.count <= 65_536,
+                  "Pipe tail capture exceeded 64 KiB cap")
+
+    // 2. Unresponsive child that ignores SIGTERM is terminated via SIGKILL on timeout with ZERO orphan process left behind.
+    let t0 = CFAbsoluteTimeGetCurrent()
+    let stuckResult = try runSubprocessWithTimeout(
+        executable: URL(fileURLWithPath: "/bin/sh"),
+        arguments: ["-c", "trap '' TERM; while true; do sleep 1; done"],
+        timeoutSeconds: 0.35
+    )
+    let elapsed = CFAbsoluteTimeGetCurrent() - t0
+    try propCheck(stuckResult.timedOut, "SIGTERM-ignoring child should have timed out")
+    try propCheck(elapsed < 4.0, "Timeout + SIGKILL cleanup took too long: \(String(format: "%.2f", elapsed))s")
+    let aliveCheck = kill(stuckResult.pid, 0)
+    try propCheck(aliveCheck == -1 && errno == ESRCH,
+                  "Timed-out child pid \(stuckResult.pid) survived cleanup (kill(pid, 0)=\(aliveCheck), errno=\(errno))")
+
+    // 3. Real lumen CLI invocation completes cleanly and leaves zero orphan process.
+    let lumenBin = try resolveBuiltLumenBinary(context: "subprocess zero-orphan regression test")
+    let helpResult = try runSubprocessWithTimeout(
+        executable: lumenBin,
+        arguments: ["--help"],
+        timeoutSeconds: 10.0
+    )
+    try propCheck(!helpResult.timedOut && helpResult.exitCode == 0 && !helpResult.stdoutTail.isEmpty,
+                  "Real lumen --help subprocess failed: timedOut=\(helpResult.timedOut) exit=\(helpResult.exitCode)")
+    let lumenAlive = kill(helpResult.pid, 0)
+    try propCheck(lumenAlive == -1 && errno == ESRCH,
+                  "lumen subprocess pid \(helpResult.pid) still alive after exit (errno=\(errno))")
 }

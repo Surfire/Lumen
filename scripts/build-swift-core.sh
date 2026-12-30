@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build (or reuse cached) shared SwiftCore static library & swiftmodule for -Onone CI/test reuse.
+# Build (or reuse cached) shared SwiftCore static library & swiftmodule for both -O and -Onone builds.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -28,6 +28,7 @@ MODULE_CACHE="$PWD/target/SwiftModuleCache/$ARCH"
 mkdir -p "$CORE_DIR" "$MODULE_CACHE"
 
 SHARED_SWIFT_SOURCES="$(grep -Ev '^[[:space:]]*(#|$)' scripts/swift-sources.txt)"
+NCPU="$(sysctl -n hw.ncpu)"
 
 FINGERPRINT="$({
     xcrun swiftc --version 2>&1
@@ -39,7 +40,7 @@ FINGERPRINT="$({
         done
     fi
     # shellcheck disable=SC2086
-    /usr/bin/shasum -a 256 scripts/swift-sources.txt include/lumen_core.h include/module.modulemap $SHARED_SWIFT_SOURCES
+    /usr/bin/shasum -a 256 scripts/build-swift-core.sh scripts/swift-sources.txt include/lumen_core.h include/module.modulemap $SHARED_SWIFT_SOURCES
 } | /usr/bin/shasum -a 256 | awk '{print $1}')"
 
 STAMP="$CORE_DIR/fingerprint.sha256"
@@ -58,7 +59,7 @@ rm -f "$STAMP" "$LIB_FILE" "$MOD_FILE" \
 echo "Building LumenCore static library ($ARCH, $SWIFT_OPT)..." >&2
 # shellcheck disable=SC2086
 if [ "$#" -gt 0 ]; then
-    xcrun swiftc "$SWIFT_OPT" -enable-testing -j "$(sysctl -n hw.ncpu)" -swift-version 5 \
+    xcrun swiftc "$SWIFT_OPT" -enable-testing -j "$NCPU" -swift-version 5 \
         -target "${ARCH}-apple-macosx14.0" \
         -module-cache-path "$MODULE_CACHE" \
         -module-name LumenCore -parse-as-library \
@@ -69,7 +70,7 @@ if [ "$#" -gt 0 ]; then
         $SHARED_SWIFT_SOURCES \
         -o "$LIB_FILE" >&2
 else
-    xcrun swiftc "$SWIFT_OPT" -enable-testing -j "$(sysctl -n hw.ncpu)" -swift-version 5 \
+    xcrun swiftc "$SWIFT_OPT" -enable-testing -j "$NCPU" -swift-version 5 \
         -target "${ARCH}-apple-macosx14.0" \
         -module-cache-path "$MODULE_CACHE" \
         -module-name LumenCore -parse-as-library \

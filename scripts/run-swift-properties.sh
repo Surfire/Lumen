@@ -74,15 +74,31 @@ build_rust_lib
 mkdir -p target
 BIN="target/lumen-swift-properties-$ARCH"
 SWIFT_OPT="${LUMEN_SWIFT_OPT:--O}"
-SHARED_SWIFT_SOURCES="$(grep -Ev '^[[:space:]]*(#|$)' scripts/swift-sources.txt)"
-
-# Link directly against the canonical shared app/*.swift manifest (excluding LumenApp.swift @main
-# and LauncherSmoke.swift) and liblumen.a using the same flags as build-app.sh.
+OPT_FLAG=
 if [ "$SWIFT_OPT" = "-Onone" ]; then
-    CORE_DIR="$(sh scripts/build-swift-core.sh "$ARCH" "$SWIFT_OPT" -DLUMEN_SWIFT_UNOPTIMIZED)"
+    OPT_FLAG=-DLUMEN_SWIFT_UNOPTIMIZED
+fi
+
+# Reuse the cached shared LumenCore static library & swiftmodule for both -O and -Onone
+# so property test builds share the exact same compiled core as build-app.sh.
+# shellcheck disable=SC2086
+CORE_DIR="$(sh scripts/build-swift-core.sh "$ARCH" "$SWIFT_OPT" $OPT_FLAG)"
+BIN_STAMP="$BIN.sha256"
+BIN_FINGERPRINT="$({
+    xcrun swiftc --version 2>&1
+    xcrun --show-sdk-path
+    printf 'ARCH=%s\nSWIFT_OPT=%s\nOPT_FLAG=%s\n' "$ARCH" "$SWIFT_OPT" "$OPT_FLAG"
+    /usr/bin/shasum -a 256 "$CORE_DIR/fingerprint.sha256" scripts/run-swift-properties.sh scripts/test-swift-properties.swift "$RUST_LIB"
+} | /usr/bin/shasum -a 256 | awk '{print $1}')"
+
+if [ -x "$BIN" ] && [ -f "$BIN_STAMP" ] && [ "$(cat "$BIN_STAMP")" = "$BIN_FINGERPRINT" ]; then
+    echo "Reusing cached property test binary ($ARCH, $SWIFT_OPT)" >&2
+else
+    rm -f "$BIN_STAMP"
+    # shellcheck disable=SC2086
     xcrun swiftc "$SWIFT_OPT" -j "$(sysctl -n hw.ncpu)" -swift-version 5 -target "$SWIFT_TARGET" \
         -module-cache-path "$PWD/target/SwiftModuleCache/$ARCH" -parse-as-library \
-        -DLUMEN_MODULAR_BUILD -DLUMEN_SWIFT_UNOPTIMIZED \
+        -DLUMEN_MODULAR_BUILD $OPT_FLAG \
         -I "$CORE_DIR" -I include \
         scripts/test-swift-properties.swift \
         -Xlinker -force_load -Xlinker "$CORE_DIR/libLumenCore.a" \
@@ -90,16 +106,7 @@ if [ "$SWIFT_OPT" = "-Onone" ]; then
         -Xlinker -dead_strip -Xlinker -dead_strip_dylibs \
         -framework DiskArbitration -framework IOKit -framework WebKit -framework Contacts -framework EventKit \
         -o "$BIN"
-else
-    # shellcheck disable=SC2086
-    xcrun swiftc "$SWIFT_OPT" -j "$(sysctl -n hw.ncpu)" -swift-version 5 -target "$SWIFT_TARGET" \
-        -module-cache-path "$PWD/target/SwiftModuleCache/$ARCH" -parse-as-library \
-        -import-objc-header include/lumen_core.h "$RUST_LIB" -larchive \
-        -Xlinker -dead_strip -Xlinker -dead_strip_dylibs \
-        -framework DiskArbitration -framework IOKit -framework WebKit -framework Contacts -framework EventKit \
-        $SHARED_SWIFT_SOURCES \
-        scripts/test-swift-properties.swift \
-        -o "$BIN"
+    printf '%s\n' "$BIN_FINGERPRINT" > "$BIN_STAMP"
 fi
 
 exec "$BIN" "$@"

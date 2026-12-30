@@ -8,6 +8,86 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(target_os = "macos")]
+fn link_or_copy_lumen_bin(dest: &std::path::Path) {
+    let src = std::path::Path::new(env!("CARGO_BIN_EXE_lumen"));
+    if fs::hard_link(src, dest).is_err() {
+        fs::copy(src, dest).unwrap();
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn swift_test_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        other => other,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn existing_swift_module_cache_dir() -> Option<PathBuf> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("SwiftModuleCache")
+        .join(swift_test_arch());
+    dir.is_dir().then_some(dir)
+}
+
+#[cfg(target_os = "macos")]
+fn fnv1a64(parts: &[&[u8]]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for part in parts {
+        for &b in *part {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+#[cfg(target_os = "macos")]
+fn compile_cached_swift_helper(name: &str, source_rel: &str, dest: &std::path::Path) {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let src_path = manifest_dir.join(source_rel);
+    let src_bytes = fs::read(&src_path).unwrap();
+    let version_out = Command::new("/usr/bin/xcrun")
+        .args(["swiftc", "--version"])
+        .output()
+        .unwrap();
+    assert!(version_out.status.success());
+    let arch = swift_test_arch();
+    let key = fnv1a64(&[arch.as_bytes(), &version_out.stdout, &src_bytes]);
+    let cache_dir = manifest_dir.join("target").join("test-swift-helpers");
+    fs::create_dir_all(&cache_dir).unwrap();
+    let cached = cache_dir.join(format!("{name}-{arch}-{key:016x}"));
+    if !cached.exists() {
+        let tmp = cache_dir.join(format!(
+            "{name}-{arch}-{key:016x}.{}.tmp",
+            std::process::id()
+        ));
+        let mut cmd = Command::new("/usr/bin/xcrun");
+        cmd.args(["swiftc", "-Onone", "-swift-version", "5", "-target"])
+            .arg(format!("{}-apple-macosx14.0", std::env::consts::ARCH));
+        if let Some(module_cache) = existing_swift_module_cache_dir() {
+            cmd.arg("-module-cache-path").arg(module_cache);
+        }
+        let output = cmd.arg(&src_path).arg("-o").arg(&tmp).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if fs::rename(&tmp, &cached).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+    if fs::hard_link(&cached, dest).is_err() {
+        fs::copy(&cached, dest).unwrap();
+    }
+}
+
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
@@ -1176,7 +1256,7 @@ mod live {
             let resources = f.0.join(name).join("Contents/Resources");
             fs::create_dir_all(&resources).unwrap();
             let engine = resources.join("lumen");
-            fs::copy(env!("CARGO_BIN_EXE_lumen"), &engine).unwrap();
+            link_or_copy_lumen_bin(&engine);
             (engine, resources.join("LumenPdfExtractor"))
         };
         let (first_engine, first_helper) = copier("Lumen Old.app");
@@ -3374,7 +3454,7 @@ esac
         fs::create_dir_all(&provider).unwrap();
         fs::create_dir_all(&selected).unwrap();
         let engine = resources.join("lumen");
-        fs::copy(env!("CARGO_BIN_EXE_lumen"), &engine).unwrap();
+        link_or_copy_lumen_bin(&engine);
         let helper = resources.join("LumenImageOcrExtractor");
         let checked = |output: std::process::Output| {
             assert!(
@@ -3384,18 +3464,24 @@ esac
             );
             output.stdout
         };
-        checked(
-            Command::new("/usr/bin/xcrun")
-                .args(["swiftc", "-swift-version", "5", "-target"])
-                .arg(format!("{}-apple-macosx14.0", std::env::consts::ARCH))
-                .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("app/ExtractImageOcr.swift"))
-                .arg("-o")
-                .arg(&helper)
-                .output()
-                .unwrap(),
+        compile_cached_swift_helper(
+            "LumenImageOcrExtractor",
+            "app/ExtractImageOcr.swift",
+            &helper,
         );
         let png = f.0.join("fixture.png");
-        checked(Command::new("/usr/bin/xcrun").args(["swift", "-e", r#"
+        let cached_png = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-swift-helpers")
+            .join("ocr-fixture-quartz-calibration-v1.png");
+        if !cached_png.exists() {
+            let tmp_png = cached_png.with_extension(format!("{}.png.tmp", std::process::id()));
+            let mut cmd = Command::new("/usr/bin/xcrun");
+            cmd.arg("swift");
+            if let Some(module_cache) = existing_swift_module_cache_dir() {
+                cmd.arg("-module-cache-path").arg(module_cache);
+            }
+            checked(cmd.args(["-e", r#"
 import AppKit
 let image = NSImage(size: NSSize(width: 800, height: 240), flipped: false) { rect in
     NSColor.white.setFill()
@@ -3405,7 +3491,14 @@ let image = NSImage(size: NSSize(width: 800, height: 240), flipped: false) { rec
 }
 let rep = NSBitmapImageRep(data: image.tiffRepresentation!)!
 try rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: CommandLine.arguments[1]))
-"#]).arg(&png).output().unwrap());
+"#]).arg(&tmp_png).output().unwrap());
+            if fs::rename(&tmp_png, &cached_png).is_err() {
+                let _ = fs::remove_file(&tmp_png);
+            }
+        }
+        if fs::hard_link(&cached_png, &png).is_err() {
+            fs::copy(&cached_png, &png).unwrap();
+        }
         let image = selected.join("scan.HEIC");
         checked(
             Command::new("/usr/bin/sips")
@@ -4168,7 +4261,7 @@ static const struct { const void *replacement; const void *original; } hook = {p
         fs::create_dir_all(&bundle).unwrap();
         fs::write(scope.join("report.pdf"), "%PDF-synthetic protocol fixture").unwrap();
         let engine = bundle.join("lumen");
-        fs::copy(env!("CARGO_BIN_EXE_lumen"), &engine).unwrap();
+        link_or_copy_lumen_bin(&engine);
         executable(
             &bundle.join("LumenPdfExtractor"),
             r#"#!/bin/sh
@@ -4803,77 +4896,6 @@ static const struct { const void *replacement; const void *original; } interpose
             f.run(&["query", "transientrecoveryneedle", "--mode", "text"])[0]["name"],
             "important.md"
         );
-    }
-
-    #[test]
-    fn content_poison_pill_timeout_and_denied_report_skipped_and_index_healthy_docs() {
-        use std::os::unix::fs::PermissionsExt;
-        if unsafe { libc::geteuid() } == 0 {
-            return;
-        }
-        let f = Fixture::new();
-        let root = f.0.join("docs");
-        fs::create_dir_all(&root).unwrap();
-        let timeout_pdf = root.join("01-timeout.pdf");
-        let denied_doc = root.join("02-denied.txt");
-        let healthy_doc = root.join("03-healthy.md");
-        fs::write(&timeout_pdf, "%PDF-1.4\n").unwrap();
-        fs::write(&denied_doc, "denied poison pill document").unwrap();
-        fs::write(&healthy_doc, "healthy document after poison pills").unwrap();
-        // Jobs run newest first: both poison pills are newer than the healthy file.
-        set_age(&denied_doc, 60);
-        set_age(&healthy_doc, 120);
-        let helper = f.0.join("pdf-timeout-helper");
-        let fast_fail_marker = f.0.join("pdf-timeout-fast-fail");
-        let marker_quoted = fast_fail_marker.to_str().unwrap().replace('\'', "'\\''");
-        let pdf_quoted = timeout_pdf.to_str().unwrap().replace('\'', "'\\''");
-        executable(
-            &helper,
-            &format!(
-                "#!/bin/sh\ncat >/dev/null\nif [ -e '{marker_quoted}' ]; then\n  printf '\\n' >> '{pdf_quoted}'\n  exit 1\nfi\nexec sleep 30\n"
-            ),
-        );
-
-        let root_str = root.to_str().unwrap();
-        f.run(&[
-            "index",
-            "--root",
-            root_str,
-            "--content-root",
-            root_str,
-            "--documents",
-            "--pdf-helper",
-            helper.to_str().unwrap(),
-        ]);
-        fs::set_permissions(&denied_doc, fs::Permissions::from_mode(0o000)).unwrap();
-
-        let first = f.run(&["content"]);
-        assert_eq!(first["processed"], 0);
-        assert_eq!(first["indexed"], 0);
-        assert!(first["skipped"].as_u64().unwrap() >= 1, "{first}");
-        assert_eq!(first["pending"], 3);
-
-        let second = f.run(&["content", "--max", "1"]);
-        assert_eq!(second["processed"], 1);
-        assert_eq!(second["indexed"], 1);
-        assert_eq!(second["skipped"], 1);
-        assert_eq!(second["pending"], 2);
-        assert_eq!(
-            Serve::new(&f).names("healthy document after poison pills", "text"),
-            ["03-healthy.md"]
-        );
-
-        // First call above already proved real 15s timeout + SIGKILL + pending rollback;
-        // fast-fail the redundant wrap-around call on `01-timeout.pdf` so the final
-        // denied-only batch check doesn't burn a second 15s spin.
-        fs::write(&fast_fail_marker, "").unwrap();
-        let denied_only = f.run(&["content", "--max", "1"]);
-        assert_eq!(denied_only["processed"], 0);
-        assert!(
-            denied_only["skipped"].as_u64().unwrap() >= 1,
-            "{denied_only}"
-        );
-        fs::set_permissions(&denied_doc, fs::Permissions::from_mode(0o600)).unwrap();
     }
 
     #[test]

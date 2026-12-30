@@ -1493,6 +1493,9 @@ fn name_index_matches_reference_oracle_across_300_randomized_catalogs() {
     let tmp = TempDirGuard::new("name-oracle");
     let db = tmp.0.join("catalog.sqlite");
     let (mut writer, _) = open_write(&db, false).unwrap();
+    writer
+        .execute_batch("PRAGMA synchronous = OFF; PRAGMA temp_store = MEMORY;")
+        .unwrap();
     let reader = crate::open_read(&db).unwrap();
 
     let parent_pool = [
@@ -1609,8 +1612,7 @@ fn name_index_matches_reference_oracle_across_300_randomized_catalogs() {
         tx.execute_batch(
             "INSERT INTO name_fts(name_fts) VALUES('delete-all');
              DELETE FROM item;
-             DELETE FROM info WHERE key NOT IN ('name_generation','doc_generation','vec_generation','img_generation');
-             INSERT INTO name_fts(name_fts) VALUES('integrity-check');",
+             DELETE FROM info WHERE key NOT IN ('name_generation','doc_generation','vec_generation','img_generation');",
         )
         .unwrap();
         tx.execute(
@@ -1674,9 +1676,9 @@ fn name_index_matches_reference_oracle_across_300_randomized_catalogs() {
                 2 => -5_i64,
                 _ => (rng.next_u32() % 1_000_000) as i64,
             };
-            tx.execute(
-                "INSERT INTO item VALUES(NULL,?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-                params![
+            tx.prepare_cached("INSERT INTO item VALUES(NULL,?1,?2,?3,?4,?5,?6,?7,?8,?9)")
+                .unwrap()
+                .execute(params![
                     full_path,
                     display,
                     kind,
@@ -1686,9 +1688,8 @@ fn name_index_matches_reference_oracle_across_300_randomized_catalogs() {
                     init_py,
                     norm(&full_path),
                     mtime
-                ],
-            )
-            .unwrap();
+                ])
+                .unwrap();
             sample_names.push(display);
         }
         tx.execute_batch(

@@ -6999,6 +6999,9 @@ mod tests {
         fs::create_dir_all(&docs).unwrap();
         let db = root.join("index.sqlite");
         let (mut writer, _lease) = open_write(&db, false).unwrap();
+        writer
+            .execute_batch("PRAGMA synchronous = OFF; PRAGMA temp_store = MEMORY;")
+            .unwrap();
         let scope = Scope {
             roots: vec![docs.clone()],
             documents: true,
@@ -7034,55 +7037,58 @@ mod tests {
         let planted_map: HashMap<usize, f32> = planted.iter().copied().collect();
 
         let tx = writer.transaction().unwrap();
-        for idx in 0..ROWS {
-            let id = (idx + 1) as i64;
-            let name = format!("doc_{idx:04}.txt");
-            let path = docs.join(&name);
-            let path_s = path.to_str().unwrap();
-            let body = format!("Substantive document body text for semantic item {idx:04}.");
-            tx.execute(
-                "INSERT INTO item(id,path,display,kind,availability,name,full,initials,searchable_path,mtime)
-                 VALUES(?1,?2,?3,'file','local',?3,'','',?4,?1)",
-                params![id, path_s, name, path_s.to_lowercase()],
-            )
-            .unwrap();
-            tx.execute(
-                "INSERT INTO document(id,body,normalized) VALUES(?1,?2,?3)",
-                params![id, body, body.to_lowercase()],
-            )
-            .unwrap();
-            tx.execute(
-                "INSERT INTO document_state(id,stamp) VALUES(?1,'0:0:60:1:0:text-v1')",
-                [id],
-            )
-            .unwrap();
-            tx.execute(
-                "INSERT INTO semantic_chunk(id,document_id,start_byte,end_byte) VALUES(?1,?1,0,?2)",
-                params![id, body.len() as i64],
-            )
-            .unwrap();
-            let mut v: Vec<f32> = (0..DIMS).map(|_| next_f32()).collect();
-            if let Some(&alpha) = planted_map.get(&idx) {
-                v[0] = 0.0;
-                let n = v.iter().map(|&x| x * x).sum::<f32>().sqrt().max(1e-6);
-                let beta = (1.0 - alpha * alpha).sqrt();
-                for x in &mut v {
-                    *x = (*x / n) * beta;
+        {
+            let mut stmt_item = tx
+                .prepare(
+                    "INSERT INTO item(id,path,display,kind,availability,name,full,initials,searchable_path,mtime)
+                     VALUES(?1,?2,?3,'file','local',?3,'','',?4,?1)",
+                )
+                .unwrap();
+            let mut stmt_doc = tx
+                .prepare("INSERT INTO document(id,body,normalized) VALUES(?1,?2,?3)")
+                .unwrap();
+            let mut stmt_state = tx
+                .prepare("INSERT INTO document_state(id,stamp) VALUES(?1,'0:0:60:1:0:text-v1')")
+                .unwrap();
+            let mut stmt_chunk = tx
+                .prepare("INSERT INTO semantic_chunk(id,document_id,start_byte,end_byte) VALUES(?1,?1,0,?2)")
+                .unwrap();
+            let mut stmt_vec = tx
+                .prepare("INSERT INTO semantic_vector(model,chunk_id,vector) VALUES(?1,?2,?3)")
+                .unwrap();
+            for idx in 0..ROWS {
+                let id = (idx + 1) as i64;
+                let name = format!("doc_{idx:04}.txt");
+                let path = docs.join(&name);
+                let path_s = path.to_str().unwrap();
+                let body = format!("Substantive document body text for semantic item {idx:04}.");
+                stmt_item
+                    .execute(params![id, path_s, name, path_s.to_lowercase()])
+                    .unwrap();
+                stmt_doc
+                    .execute(params![id, body, body.to_lowercase()])
+                    .unwrap();
+                stmt_state.execute([id]).unwrap();
+                stmt_chunk.execute(params![id, body.len() as i64]).unwrap();
+                let mut v: Vec<f32> = (0..DIMS).map(|_| next_f32()).collect();
+                if let Some(&alpha) = planted_map.get(&idx) {
+                    v[0] = 0.0;
+                    let n = v.iter().map(|&x| x * x).sum::<f32>().sqrt().max(1e-6);
+                    let beta = (1.0 - alpha * alpha).sqrt();
+                    for x in &mut v {
+                        *x = (*x / n) * beta;
+                    }
+                    v[0] = alpha;
+                } else {
+                    // Keep background vectors near-orthogonal to query[0] so planted targets are uniquely Top-10.
+                    v[0] *= 0.12;
+                    let n = v.iter().map(|&x| x * x).sum::<f32>().sqrt().max(1e-6);
+                    for x in &mut v {
+                        *x /= n;
+                    }
                 }
-                v[0] = alpha;
-            } else {
-                // Keep background vectors near-orthogonal to query[0] so planted targets are uniquely Top-10.
-                v[0] *= 0.12;
-                let n = v.iter().map(|&x| x * x).sum::<f32>().sqrt().max(1e-6);
-                for x in &mut v {
-                    *x /= n;
-                }
+                stmt_vec.execute(params![model_id, id, pack(&v)]).unwrap();
             }
-            tx.execute(
-                "INSERT INTO semantic_vector(model,chunk_id,vector) VALUES(?1,?2,?3)",
-                params![model_id, id, pack(&v)],
-            )
-            .unwrap();
         }
         tx.commit().unwrap();
         drop((writer, _lease));
@@ -7280,6 +7286,9 @@ mod tests {
         fs::create_dir_all(&docs).unwrap();
         let db = root.join("index.sqlite");
         let (mut writer, _lease) = open_write(&db, false).unwrap();
+        writer
+            .execute_batch("PRAGMA synchronous = OFF; PRAGMA temp_store = MEMORY;")
+            .unwrap();
         let scope = Scope {
             roots: vec![docs.clone()],
             documents: true,
@@ -7731,76 +7740,79 @@ mod tests {
             };
 
             let tx = writer.transaction().unwrap();
-            let mut next_chunk_id = 1_i64;
-            for idx in 0..rows {
-                let doc_id = (idx + 1) as i64;
-                let name = format!("doc_{idx:04}.txt");
-                let path = docs.join(&name);
-                let path_s = path.to_str().unwrap();
-                let is_aligned = idx < 130;
-                let body = format!(
-                    "Short header\n\nSubstantive document body text for semantic item {idx:04} with enough bytes."
-                );
-                tx.execute(
-                    "INSERT INTO item(id,path,display,kind,availability,name,full,initials,searchable_path,mtime)
-                     VALUES(?1,?2,?3,'file','local',?3,'','',?4,?1)",
-                    params![doc_id, path_s, name, path_s.to_lowercase()],
-                )
-                .unwrap();
-                tx.execute(
-                    "INSERT INTO document(id,body,normalized) VALUES(?1,?2,?3)",
-                    params![doc_id, body, body.to_lowercase()],
-                )
-                .unwrap();
-                tx.execute(
-                    "INSERT INTO document_state(id,stamp) VALUES(?1,'0:0:80:1:0:text-v1')",
-                    [doc_id],
-                )
-                .unwrap();
+            {
+                let mut stmt_item = tx
+                    .prepare(
+                        "INSERT INTO item(id,path,display,kind,availability,name,full,initials,searchable_path,mtime)
+                         VALUES(?1,?2,?3,'file','local',?3,'','',?4,?1)",
+                    )
+                    .unwrap();
+                let mut stmt_doc = tx
+                    .prepare("INSERT INTO document(id,body,normalized) VALUES(?1,?2,?3)")
+                    .unwrap();
+                let mut stmt_state = tx
+                    .prepare("INSERT INTO document_state(id,stamp) VALUES(?1,'0:0:80:1:0:text-v1')")
+                    .unwrap();
+                let mut stmt_chunk = tx
+                    .prepare("INSERT INTO semantic_chunk(id,document_id,start_byte,end_byte) VALUES(?1,?2,?3,?4)")
+                    .unwrap();
+                let mut stmt_vec = tx
+                    .prepare("INSERT INTO semantic_vector(model,chunk_id,vector) VALUES(?1,?2,?3)")
+                    .unwrap();
+                let mut next_chunk_id = 1_i64;
+                for idx in 0..rows {
+                    let doc_id = (idx + 1) as i64;
+                    let name = format!("doc_{idx:04}.txt");
+                    let path = docs.join(&name);
+                    let path_s = path.to_str().unwrap();
+                    let is_aligned = idx < 130;
+                    let body = format!(
+                        "Short header\n\nSubstantive document body text for semantic item {idx:04} with enough bytes."
+                    );
+                    stmt_item
+                        .execute(params![doc_id, path_s, name, path_s.to_lowercase()])
+                        .unwrap();
+                    stmt_doc
+                        .execute(params![doc_id, body, body.to_lowercase()])
+                        .unwrap();
+                    stmt_state.execute([doc_id]).unwrap();
 
-                let mut make_vec = |alpha: f32| {
-                    let mut v: Vec<f32> = (0..DIMS).map(|_| next_f32()).collect();
-                    v[0] = 0.0;
-                    let n = v.iter().map(|&x| x * x).sum::<f32>().sqrt().max(1e-6);
-                    let beta = (1.0 - alpha * alpha).sqrt();
-                    for x in &mut v {
-                        *x = (*x / n) * beta;
-                    }
-                    v[0] = alpha;
-                    pack(&v)
-                };
+                    let mut make_vec = |alpha: f32| {
+                        let mut v: Vec<f32> = (0..DIMS).map(|_| next_f32()).collect();
+                        v[0] = 0.0;
+                        let n = v.iter().map(|&x| x * x).sum::<f32>().sqrt().max(1e-6);
+                        let beta = (1.0 - alpha * alpha).sqrt();
+                        for x in &mut v {
+                            *x = (*x / n) * beta;
+                        }
+                        v[0] = alpha;
+                        pack(&v)
+                    };
 
-                let sub_id = next_chunk_id;
-                next_chunk_id += 1;
-                tx.execute(
-                    "INSERT INTO semantic_chunk(id,document_id,start_byte,end_byte) VALUES(?1,?2,14,?3)",
-                    params![sub_id, doc_id, body.len() as i64],
-                )
-                .unwrap();
-                let alpha = if is_aligned {
-                    0.96 - (idx as f32) * 0.001
-                } else {
-                    0.05
-                };
-                tx.execute(
-                    "INSERT INTO semantic_vector(model,chunk_id,vector) VALUES(?1,?2,?3)",
-                    params![model_id, sub_id, make_vec(alpha)],
-                )
-                .unwrap();
-
-                if is_aligned && idx % 2 == 0 {
-                    let short_id = next_chunk_id;
+                    let sub_id = next_chunk_id;
                     next_chunk_id += 1;
-                    tx.execute(
-                        "INSERT INTO semantic_chunk(id,document_id,start_byte,end_byte) VALUES(?1,?2,0,12)",
-                        params![short_id, doc_id],
-                    )
-                    .unwrap();
-                    tx.execute(
-                        "INSERT INTO semantic_vector(model,chunk_id,vector) VALUES(?1,?2,?3)",
-                        params![model_id, short_id, make_vec(0.97)],
-                    )
-                    .unwrap();
+                    stmt_chunk
+                        .execute(params![sub_id, doc_id, 14_i64, body.len() as i64])
+                        .unwrap();
+                    let alpha = if is_aligned {
+                        0.96 - (idx as f32) * 0.001
+                    } else {
+                        0.05
+                    };
+                    stmt_vec
+                        .execute(params![model_id, sub_id, make_vec(alpha)])
+                        .unwrap();
+
+                    if is_aligned && idx % 2 == 0 {
+                        let short_id = next_chunk_id;
+                        next_chunk_id += 1;
+                        stmt_chunk
+                            .execute(params![short_id, doc_id, 0_i64, 12_i64])
+                            .unwrap();
+                        stmt_vec
+                            .execute(params![model_id, short_id, make_vec(0.97)])
+                            .unwrap();
+                    }
                 }
             }
             tx.commit().unwrap();

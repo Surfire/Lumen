@@ -65,3 +65,6 @@ features = [
     "Foundation",
     "Storage_Streams",
 ]
+
+[profile.dev.package."*"]
+opt-level = 2

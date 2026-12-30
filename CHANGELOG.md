@@ -1,5 +1,20 @@
 # 更新记录
 
+## 0.17.1（build 102）
+
+> 维护优化版：彻底修复 Windows 字体/1px 边框发糊与 HiDPI 图标清晰度（纯 Rust 嵌入 `PerMonitorV2` 清单、设置与 Agent 窗口及滚动层恢复原生 DirectWrite ClearType、浅/深色原生滚动条对齐、窄宽分段按钮防溢出）；修复 Windows 开启语义索引且存在待回填剪贴板历史时的 P0 启动 `RefCell` 崩溃；双端设置页、引导与双语 Wiki 明确区分「文件名 → 正文全文（零 AI）→ 语义向量（可选 AI）」三层索引并补齐未添加目录引导。
+
+- **Windows 字体/边框清晰度、原生 DirectWrite ClearType 与 HiDPI 图标修复（#187、#188、#190，Windows）**：
+  - `windows/build.rs` 纯 Rust 写入 `RT_MANIFEST`（`PerMonitorV2`、`true/pm`、`asInvoker` 与 Windows 10/11 兼容 GUID），升级 `enable_per_monitor_dpi()` 分级回退，并将设置窗口无 owner 时的初始 DPI 改为读取鼠标所在屏幕；WebView2 显式启用 `COREWEBVIEW2_BOUNDS_MODE_USE_RAW_PIXELS` 与 `SetShouldDetectMonitorScaleChanges(true)`。
+  - 移除 Windows 全部 4 份样式表中的 macOS 专用 `-webkit-font-smoothing: antialiased`，调深浅色三级文本对比度（`#78716c` → `#6b6560`，满足 WCAG AA）；将高密度阅读窗口（偏好设置 / Personal Agent）切为不透明表面（`A = 255`，保留 Windows 11 原生圆角与浅/深色标题栏）并为 `.settings-scroll` / `.sidebar-nav` / `.timeline` 等合成滚动层声明显式不透明背景，在 Windows 11 默认开启系统透明效果下实测恢复原生 DirectWrite ClearType 子像素抗锯齿（0.0% → 38.4%–44.5%）。
+  - 升级 Windows 品牌图标至 128×128、系统图标改用 `GetSystemMetricsForDpi`、文件/目录图标升级 48×48 `SHIL_EXTRALARGE` 与驻留可执行文件 64×64 `IShellItemImageFactory`（零云端水合）；补齐强制浅/深色 `color-scheme` 修正原生滚动条配色，并为 `.segmented` 补充 `flex-shrink: 0; flex-wrap: wrap` 避免 640px 最小宽度下按钮溢出卡片边框。
+- **修复 Windows 启动剪贴板回填 P0 `RefCell` 崩溃（#190，Windows）**：
+  - 修复开启 `gemma_semantic_enabled` 且存在未建向量剪贴板历史时，`windows/src/shell/runtime.rs` 启动阶段在 `if let` 作用域内持有 `RefMut<HostCore>` 调用 `execute_effects` → `spawn_clipboard_backfill` 导致的 `RefCell already mutably borrowed` 闪退，并同步收紧 `pending_fayt` / WebView 关闭路径的临时借用生命周期与回归测试。
+- **三层索引体系清晰化与未添加目录引导（#189，macOS / Windows / 共享域 / Wiki）**：
+  - 双端设置页（索引 / AI 与模型）、首次启动引导、共享 `?` 帮助目录与 4 篇双语 Wiki/FAQ 统一明确「文件名索引 → 文档正文索引（零 AI、自动后台提取并实时更新）→ 语义向量索引（可选 AI 增强层）」三层递进关系；当尚未配置内容目录或关闭正文开关时，在「AI 与模型」内联提示并提供一键跳转「索引」添加目录按钮。
+- **CI macOS Runner 对齐（#190）**：
+  - `.github/workflows/ci.yml` 同步将 `verify` 与 `verify-macos-intel` 升级至 `macos-26` / `macos-26-intel`，与 `release.yml` 保持一致。
+
 ## 0.17.0（build 101）
 
 > 正式版：文件搜索全局 Top-K 按时间/大小排序（零新前缀复用 `size:`/`s:` 与 `modified:`/`m:`/`time:`、`big`/`small`/`new`/`old` `Tab` 补全、底栏零增高排序胶囊与 `⌘K`/`Ctrl+K` 排序二级菜单）及剪贴板按时间排序；剪贴板全面升级（全文检索、后台离线截图 OCR 与存量自动回填、类型筛选条与 `Tab` 结构化补全、中文单字以文搜图与自动语义搜索、来源应用图标与默认降噪、`Backspace`/`Del` 职责分离）；紧凑模式与可调节窗口宽度、Windows 资源管理器直接键入搜索（FAYT）与 `→`/`←` 动作菜单、翻译防跑偏提示词与风格定制，以及 Agent `lumen_search` 融合排序、本地修改时间透出与防全盘 `find` 加固。

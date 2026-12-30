@@ -156,15 +156,16 @@ jobs:
           echo "key=$SWIFT_KEY" >> "$GITHUB_OUTPUT"
 
       - name: Cache SwiftCore and Swift module cache
+        id: swiftcore-cache
         if: needs.preflight.outputs.run_macos_app == 'true'
         uses: actions/cache@v4
         with:
           path: |
             target/SwiftCore
             target/SwiftModuleCache
-          key: ${{ runner.os }}-${{ runner.arch }}-swiftcore-${{ steps.swift-env.outputs.key }}-${{ hashFiles('scripts/build-swift-core.sh', 'scripts/swift-sources.txt', 'include/**', 'app/*.swift') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-swiftcore-v2-${{ steps.swift-env.outputs.key }}-${{ hashFiles('scripts/build-swift-core.sh', 'scripts/swift-sources.txt', 'include/**', 'app/*.swift', '!app/LumenApp.swift', '!app/LauncherSmoke.swift', '!app/ExtractPdf.swift', '!app/ExtractImageOcr.swift') }}
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-swiftcore-${{ steps.swift-env.outputs.key }}-
+            ${{ runner.os }}-${{ runner.arch }}-swiftcore-v2-${{ steps.swift-env.outputs.key }}-
 
       - name: Verify Rust formatting, lints, and tests
         if: needs.preflight.outputs.run_macos_rust == 'true'
@@ -177,6 +178,14 @@ jobs:
       - name: Warm PR ci-fast dependency cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.preflight.outputs.run_macos_app == 'true' && steps.rust-cache.outputs.cache-hit != 'true'
         run: cargo build --locked --profile ci-fast
+
+      - name: Warm release SwiftCore (-O) cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.preflight.outputs.run_macos_app == 'true' && steps.swiftcore-cache.outputs.cache-hit != 'true'
+        run: |
+          sh scripts/build-swift-core.sh arm64 -O >/dev/null
+          if [ "${{ needs.preflight.outputs.run_macos_universal }}" = "true" ]; then
+            sh scripts/build-swift-core.sh x86_64 -O >/dev/null
+          fi
 
       - name: Build release app bundle and run headless smoke
         if: needs.preflight.outputs.run_macos_app == 'true'
@@ -242,9 +251,9 @@ jobs:
           path: |
             target/SwiftCore
             target/SwiftModuleCache
-          key: ${{ runner.os }}-${{ runner.arch }}-swiftcore-${{ steps.swift-env.outputs.key }}-${{ hashFiles('scripts/build-swift-core.sh', 'scripts/swift-sources.txt', 'include/**', 'app/*.swift') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-swiftcore-v2-${{ steps.swift-env.outputs.key }}-${{ hashFiles('scripts/build-swift-core.sh', 'scripts/swift-sources.txt', 'include/**', 'app/*.swift', '!app/LumenApp.swift', '!app/LauncherSmoke.swift', '!app/ExtractPdf.swift', '!app/ExtractImageOcr.swift') }}
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-swiftcore-${{ steps.swift-env.outputs.key }}-
+            ${{ runner.os }}-${{ runner.arch }}-swiftcore-v2-${{ steps.swift-env.outputs.key }}-
 
       - name: Run Rust tests on Intel macOS
         if: needs.preflight.outputs.run_macos_rust == 'true'

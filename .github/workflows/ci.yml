@@ -22,6 +22,7 @@ on:
 permissions:
   contents: read
   pull-requests: read
+  statuses: read
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -48,10 +49,13 @@ jobs:
         id: scope
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           python3 -B scripts/check-verified-ci.py ci-scope \
             --pr "${{ github.event.pull_request.number }}" \
-            --force-intel "${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'verify-intel') }}"
+            --head-sha "${{ github.event.pull_request.head.sha }}" \
+            --force-intel "${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'verify-intel') }}" \
+            --force-cloud-macos "${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'force-cloud-macos') }}"
 
       - name: Cache Python test virtualenv
         uses: actions/cache@v4
@@ -206,7 +210,7 @@ jobs:
 
   verify-macos-intel:
     needs: preflight
-    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.warm_only) && (needs.preflight.outputs.run_macos_rust == 'true' || needs.preflight.outputs.run_macos_app == 'true') && needs.preflight.outputs.run_macos_intel == 'true' }}
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.warm_only) && needs.preflight.outputs.run_macos_intel == 'true' }}
     runs-on: macos-26-intel
     timeout-minutes: 30
     env:
@@ -219,7 +223,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Install cargo-nextest
-        if: needs.preflight.outputs.run_macos_rust == 'true'
+        if: needs.preflight.outputs.run_macos_rust == 'true' || needs.preflight.outputs.run_linux_core == 'true'
         uses: taiki-e/install-action@nextest
 
       - name: Cache Cargo dependencies
@@ -229,14 +233,14 @@ jobs:
           shared-key: lumen-cargo-intel-v2
 
       - name: Compute Swift toolchain cache key
-        if: needs.preflight.outputs.run_macos_app == 'true'
+        if: needs.preflight.outputs.run_macos_app == 'true' || needs.preflight.outputs.run_macos_intel == 'true'
         id: swift-env
         run: |
           SWIFT_KEY="$({ xcrun swiftc --version 2>&1; xcrun --show-sdk-path; } | /usr/bin/shasum -a 256 | awk '{print substr($1,1,16)}')"
           echo "key=$SWIFT_KEY" >> "$GITHUB_OUTPUT"
 
       - name: Cache SwiftCore and Swift module cache
-        if: needs.preflight.outputs.run_macos_app == 'true'
+        if: needs.preflight.outputs.run_macos_app == 'true' || needs.preflight.outputs.run_macos_intel == 'true'
         uses: actions/cache@v4
         with:
           path: |
@@ -247,17 +251,17 @@ jobs:
             ${{ runner.os }}-${{ runner.arch }}-swiftcore-${{ steps.swift-env.outputs.key }}-
 
       - name: Run Rust tests on Intel macOS
-        if: needs.preflight.outputs.run_macos_rust == 'true'
+        if: needs.preflight.outputs.run_macos_rust == 'true' || needs.preflight.outputs.run_linux_core == 'true'
         run: |
           cargo nextest run --workspace --locked --no-fail-fast
           cargo test --workspace --locked --doc
 
       - name: Warm PR ci-fast dependency cache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.preflight.outputs.run_macos_app == 'true' && steps.rust-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && (needs.preflight.outputs.run_macos_app == 'true' || needs.preflight.outputs.run_macos_intel == 'true') && steps.rust-cache.outputs.cache-hit != 'true'
         run: cargo build --locked --profile ci-fast
 
       - name: Build Intel app bundle and run headless smoke
-        if: needs.preflight.outputs.run_macos_app == 'true'
+        if: needs.preflight.outputs.run_macos_app == 'true' || needs.preflight.outputs.run_macos_intel == 'true'
         env:
           LUMEN_CARGO_PROFILE: ${{ github.event_name == 'pull_request' && 'ci-fast' || 'release' }}
           LUMEN_SWIFT_OPT: -Onone
@@ -267,7 +271,7 @@ jobs:
           python3 -B scripts/smoke-app.py
 
       - name: Run Swift property tests on Intel macOS
-        if: needs.preflight.outputs.run_macos_app == 'true'
+        if: needs.preflight.outputs.run_macos_app == 'true' || needs.preflight.outputs.run_macos_intel == 'true'
         env:
           LUMEN_CARGO_PROFILE: ${{ github.event_name == 'pull_request' && 'ci-fast' || 'release' }}
           LUMEN_SWIFT_OPT: -Onone

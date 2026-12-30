@@ -41,6 +41,7 @@ permissions:
   checks: read
   actions: read
   pull-requests: read
+  statuses: read
 
 jobs:
   build-macos:

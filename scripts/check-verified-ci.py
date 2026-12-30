@@ -15,10 +15,15 @@ import argparse
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import urllib.error
 import urllib.request
+
+LOCAL_MACOS_STATUS_CONTEXT = "lumen/local-macos-verified"
+HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+TREE_SHA_RE = re.compile(r"\btree=([0-9a-f]{40})\b")
 
 NON_CODE_PREFIXES = (
     "docs/",
@@ -161,9 +166,104 @@ def classify_files(paths: list[str], *, force_intel: bool = False) -> dict[str, 
     }
 
 
+def resolve_git_tree(ref: str = "HEAD", repo_root: pathlib.Path | None = None) -> str:
+    cwd = repo_root or pathlib.Path(__file__).resolve().parents[1]
+    return subprocess.check_output(
+        ["git", "rev-parse", f"{ref}^{{tree}}"],
+        cwd=str(cwd),
+        text=True,
+    ).strip().lower()
+
+
+def check_local_macos_attestation(
+    repo: str,
+    head_sha: str,
+    actual_checkout_tree: str,
+    token: str,
+) -> tuple[bool, str]:
+    """Verify Owner-signed `lumen/local-macos-verified` Commit Status matching checkout tree.
+
+    Strictly fail-closed: any missing field, API/network error, non-owner/non-User creator,
+    non-success state, or tree SHA mismatch returns (False, reason).
+    """
+    if not token:
+        return False, "missing GITHUB_TOKEN"
+    if not repo or "/" not in repo:
+        return False, f"invalid repository {repo!r}"
+    repo_owner = repo.split("/", 1)[0].strip()
+    if not repo_owner:
+        return False, f"missing repository owner in {repo!r}"
+    if not head_sha or not HEX40_RE.fullmatch(head_sha):
+        return False, f"invalid head_sha {head_sha!r}"
+    expected_tree = (actual_checkout_tree or "").strip().lower()
+    if not HEX40_RE.fullmatch(expected_tree):
+        return False, f"invalid actual_checkout_tree {actual_checkout_tree!r}"
+
+    try:
+        statuses = gh_api_json(f"repos/{repo}/commits/{head_sha}/statuses?per_page=100", token)
+    except Exception as exc:
+        return False, f"commit statuses API error: {exc}"
+
+    if not isinstance(statuses, list):
+        return False, "unexpected commit statuses response type"
+
+    # Inspect only the newest status for this context (ordered by created_at/id,
+    # falling back to GitHub's reverse-chronological list order when omitted).
+    matching = [
+        (idx, item)
+        for idx, item in enumerate(statuses)
+        if isinstance(item, dict) and item.get("context") == LOCAL_MACOS_STATUS_CONTEXT
+    ]
+    if not matching:
+        return False, f"no {LOCAL_MACOS_STATUS_CONTEXT} status on {head_sha[:12]}"
+
+    def _status_sort_key(pair: tuple[int, dict[str, object]]) -> tuple[str, int, int]:
+        idx, item = pair
+        created = item.get("created_at")
+        raw_id = item.get("id")
+        return (
+            created if isinstance(created, str) else "",
+            raw_id if isinstance(raw_id, int) else 0,
+            -idx,
+        )
+
+    _, newest = max(matching, key=_status_sort_key)
+
+    state = newest.get("state")
+    if state != "success":
+        return False, f"{LOCAL_MACOS_STATUS_CONTEXT} state is {state!r}, expected 'success'"
+
+    creator = newest.get("creator")
+    if not isinstance(creator, dict):
+        return False, "missing creator on commit status"
+    creator_type = creator.get("type")
+    creator_login = creator.get("login")
+    if creator_type != "User":
+        return False, f"commit status creator.type is {creator_type!r}, expected 'User'"
+    if not isinstance(creator_login, str) or creator_login.lower() != repo_owner.lower():
+        return False, f"commit status creator {creator_login!r} does not match repo owner {repo_owner!r}"
+
+    description = newest.get("description")
+    if not isinstance(description, str):
+        return False, "missing description on commit status"
+    matches = TREE_SHA_RE.findall(description)
+    if len(matches) != 1:
+        return False, f"commit status description must contain exactly one tree=<40-hex> (found {len(matches)})"
+
+    attested_tree = matches[0]
+    if attested_tree != expected_tree:
+        return (
+            False,
+            f"attested tree {attested_tree[:12]} does not match checkout tree {expected_tree[:12]}",
+        )
+
+    return True, f"owner {creator_login} verified exact tree {attested_tree[:12]} on {head_sha[:12]}"
+
+
 def cmd_ci_scope(args: argparse.Namespace) -> int:
     default_all = _all_scope_flags(True)
-    if not args.pr:
+    event_name = (getattr(args, "event_name", "") or "").strip()
+    if not args.pr or (event_name and event_name != "pull_request"):
         print("Non-PR event; running full verification suite.", file=sys.stderr)
         write_outputs(args.github_output, default_all)
         return 0
@@ -199,8 +299,42 @@ def cmd_ci_scope(args: argparse.Namespace) -> int:
         return 0
 
     force_intel = str(args.force_intel).lower() in ("1", "true", "yes")
+    force_cloud_macos = str(getattr(args, "force_cloud_macos", "false")).lower() in ("1", "true", "yes")
     result = classify_files(files, force_intel=force_intel)
-    print(f"PR #{args.pr} changed {len(files)} file(s) (force_intel={force_intel}): {result}", file=sys.stderr)
+
+    if result["run_macos_rust"] == "true" or result["run_macos_app"] == "true":
+        if force_cloud_macos:
+            print("force-cloud-macos label set; keeping cloud macOS verification enabled.", file=sys.stderr)
+        else:
+            head_sha = (getattr(args, "head_sha", "") or "").strip()
+            try:
+                actual_tree = resolve_git_tree("HEAD")
+            except Exception as exc:
+                actual_tree = ""
+                print(
+                    f"Could not resolve checkout HEAD^{{tree}} ({exc}); keeping cloud macOS verification enabled.",
+                    file=sys.stderr,
+                )
+            if actual_tree:
+                attested, reason = check_local_macos_attestation(args.repo, head_sha, actual_tree, token)
+                if attested:
+                    result["run_macos_rust"] = "false"
+                    result["run_macos_app"] = "false"
+                    print(
+                        f"Local macOS attestation accepted ({reason}); skipping cloud macOS Rust/App jobs.",
+                        file=sys.stderr,
+                    )
+                else:
+                    print(
+                        f"Local macOS attestation not applied ({reason}); keeping cloud macOS verification enabled.",
+                        file=sys.stderr,
+                    )
+
+    print(
+        f"PR #{args.pr} changed {len(files)} file(s) "
+        f"(force_intel={force_intel}, force_cloud_macos={force_cloud_macos}): {result}",
+        file=sys.stderr,
+    )
     write_outputs(args.github_output, result)
     return 0
 
@@ -253,11 +387,7 @@ def cmd_verify_release_ci(args: argparse.Namespace) -> int:
         return emit(False, "No required steps specified; running full fmt/clippy/test gates.")
 
     try:
-        local_tree = subprocess.check_output(
-            ["git", "rev-parse", f"{args.sha}^{{tree}}"],
-            cwd=str(pathlib.Path(__file__).resolve().parents[1]),
-            text=True,
-        ).strip()
+        local_tree = resolve_git_tree(args.sha)
     except Exception as exc:
         return emit(False, f"Could not resolve local Git tree for {args.sha} ({exc}); running full gates.")
 
@@ -294,6 +424,16 @@ def cmd_verify_release_ci(args: argparse.Namespace) -> int:
         except Exception as exc:
             print(f"Warning: check lookup failed for {cand[:12]}: {exc}", file=sys.stderr)
 
+    if args.job == "verify":
+        for cand in candidates:
+            attested, reason = check_local_macos_attestation(args.repo, cand, local_tree, token)
+            if attested:
+                return emit(
+                    True,
+                    f"Exact Git tree {local_tree[:12]} already verified via local macOS attestation "
+                    f"({reason}); skipping duplicate fmt/clippy/test.",
+                )
+
     return emit(
         False,
         f"No verified CI job '{args.job}' with required steps {required_steps} found for tree {local_tree[:12]}; "
@@ -308,7 +448,10 @@ def main() -> int:
     p_scope = sub.add_parser("ci-scope")
     p_scope.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))
     p_scope.add_argument("--pr", default="")
+    p_scope.add_argument("--head-sha", default="")
+    p_scope.add_argument("--event-name", default=os.environ.get("GITHUB_EVENT_NAME", ""))
     p_scope.add_argument("--force-intel", default="false")
+    p_scope.add_argument("--force-cloud-macos", default="false")
     p_scope.add_argument("--github-output", default=os.environ.get("GITHUB_OUTPUT"))
 
     p_rel = sub.add_parser("verify-release-ci")

@@ -130,10 +130,148 @@ func makeTempDirectory(_ label: String) throws -> URL {
     return ClipboardStore.canonicalStorageAnchor(raw)
 }
 
+private final class SuiteWatchdog: @unchecked Sendable {
+    static let shared = SuiteWatchdog()
+
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "io.github.surfire.lumen.prop.watchdog", qos: .userInteractive)
+    private var timer: DispatchSourceTimer?
+    private var activeSuite: String?
+    private var activePhase: String = ""
+    private var startedAt: Date?
+    private var deadline: Date?
+    private var fired = false
+    private let defaultTimeoutSeconds: TimeInterval
+
+    private init() {
+        if let raw = ProcessInfo.processInfo.environment["LUMEN_PROP_SUITE_TIMEOUT_SECS"],
+           let parsed = TimeInterval(raw), parsed >= 5.0 {
+            defaultTimeoutSeconds = parsed
+        } else {
+            defaultTimeoutSeconds = 45.0
+        }
+    }
+
+    func start() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard timer == nil else { return }
+        let src = DispatchSource.makeTimerSource(queue: queue)
+        src.schedule(deadline: .now() + 1.0, repeating: 1.0)
+        src.setEventHandler { [weak self] in
+            self?.tick()
+        }
+        timer = src
+        src.resume()
+    }
+
+    func begin(suite: String, timeoutSeconds: TimeInterval? = nil) {
+        let now = Date()
+        let timeout = timeoutSeconds ?? defaultTimeoutSeconds
+        lock.lock()
+        activeSuite = suite
+        activePhase = "enter"
+        startedAt = now
+        deadline = now.addingTimeInterval(timeout)
+        lock.unlock()
+    }
+
+    func setPhase(_ phase: String) {
+        lock.lock()
+        activePhase = phase
+        lock.unlock()
+    }
+
+    func end() {
+        lock.lock()
+        activeSuite = nil
+        activePhase = ""
+        startedAt = nil
+        deadline = nil
+        lock.unlock()
+    }
+
+    private func tick() {
+        let snapshot: (suite: String, phase: String, elapsed: TimeInterval)?
+        lock.lock()
+        if !fired, let suite = activeSuite, let startedAt, let deadline, Date() >= deadline {
+            fired = true
+            snapshot = (suite, activePhase, Date().timeIntervalSince(startedAt))
+        } else {
+            snapshot = nil
+        }
+        lock.unlock()
+
+        guard let snapshot else { return }
+        let selfPID = getpid()
+        fputs("\n=== WATCHDOG TIMEOUT (\(String(format: "%.1f", snapshot.elapsed))s) ===\n", stderr)
+        fputs("Suite: \(snapshot.suite)\nPhase: \(snapshot.phase)\nPID: \(selfPID)\n", stderr)
+
+        // Dump live process tree and direct children of this test runner.
+        var childPIDs: [pid_t] = []
+        if let ps = try? runSubprocessWithTimeout(
+            executable: URL(fileURLWithPath: "/bin/ps"),
+            arguments: ["-o", "pid=,ppid=,stat=,time=,comm=,args=", "-ax"],
+            timeoutSeconds: 5.0
+        ) {
+            fputs("--- Active lumen / child processes ---\n", stderr)
+            for line in ps.stdoutTail.split(separator: "\n") {
+                let text = String(line)
+                let fields = text.split(maxSplits: 5, omittingEmptySubsequences: true, whereSeparator: \.isWhitespace)
+                let pid = fields.count >= 1 ? pid_t(fields[0]) : nil
+                let ppid = fields.count >= 2 ? pid_t(fields[1]) : nil
+                if ppid == selfPID, let pid {
+                    childPIDs.append(pid)
+                }
+                if pid == selfPID || ppid == selfPID || text.localizedCaseInsensitiveContains("lumen") {
+                    fputs("\(text)\n", stderr)
+                }
+            }
+        }
+
+        // Capture live stack trace of frozen threads (especially main thread).
+        if let sampleSelf = try? runSubprocessWithTimeout(
+            executable: URL(fileURLWithPath: "/usr/bin/sample"),
+            arguments: [String(selfPID), "1", "-mayDie"],
+            timeoutSeconds: 8.0
+        ) {
+            fputs("--- sample self (pid=\(selfPID), first 180 lines) ---\n", stderr)
+            for line in sampleSelf.stdoutTail.split(separator: "\n", omittingEmptySubsequences: false).prefix(180) {
+                fputs("\(line)\n", stderr)
+            }
+        }
+
+        for childPID in childPIDs {
+            if let sampleChild = try? runSubprocessWithTimeout(
+                executable: URL(fileURLWithPath: "/usr/bin/sample"),
+                arguments: [String(childPID), "1", "-mayDie"],
+                timeoutSeconds: 5.0
+            ) {
+                fputs("--- sample child (pid=\(childPID), first 80 lines) ---\n", stderr)
+                for line in sampleChild.stdoutTail.split(separator: "\n", omittingEmptySubsequences: false).prefix(80) {
+                    fputs("\(line)\n", stderr)
+                }
+            }
+            _ = kill(childPID, SIGTERM)
+        }
+        if !childPIDs.isEmpty {
+            usleep(250_000)
+            for childPID in childPIDs {
+                _ = kill(childPID, SIGKILL)
+            }
+        }
+        fflush(stderr)
+        fflush(stdout)
+        _exit(124)
+    }
+}
+
 func runSuite(_ name: String, _ body: () throws -> Void) throws {
     let before = gChecksPassed
     let t0 = CFAbsoluteTimeGetCurrent()
     print("  [RUN ] \(name)")
+    SuiteWatchdog.shared.begin(suite: name)
+    defer { SuiteWatchdog.shared.end() }
     try body()
     let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - t0) * 1000.0).rounded())
     gSuitesPassed += 1
@@ -144,6 +282,8 @@ func runAsyncSuite(_ name: String, _ body: () async throws -> Void) async throws
     let before = gChecksPassed
     let t0 = CFAbsoluteTimeGetCurrent()
     print("  [RUN ] \(name)")
+    SuiteWatchdog.shared.begin(suite: name)
+    defer { SuiteWatchdog.shared.end() }
     try await body()
     let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - t0) * 1000.0).rounded())
     gSuitesPassed += 1
@@ -4689,6 +4829,7 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
                   "resetHiddenPanelToCompactSize must restore compact size while preserving top edge")
 
     // 4. Live offscreen SearchWindow hover/layout stability & search-to-render timing proof against a real indexed SQLite DB.
+    SuiteWatchdog.shared.setPhase("4a.index")
     let lumenBin = try resolveBuiltLumenBinary(context: "hover/search regression test")
     for i in 0..<24 {
         let shard = corpusDir.appendingPathComponent(String(format: "shard-%03d", i), isDirectory: true)
@@ -4703,6 +4844,7 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
         context: "hover/render test"
     )
 
+    SuiteWatchdog.shared.setPhase("4b.start-model")
     let engine = LauncherEngine(executable: lumenBin, database: dbURL, useCoreLibrary: true)
     try propCheck(engine.usesCoreLibrary, "Perf regression test must exercise in-process CoreSearchConnection")
     let model = Launcher(
@@ -4711,7 +4853,10 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
         locale: "en",
         bookmarkLibrary: BookmarkLibrary(defaults: defaults, sources: [])
     )
-    defer { model.close() }
+    defer {
+        SuiteWatchdog.shared.setPhase("4z.defer-model-close")
+        model.close()
+    }
     model.start(automaticallyIndex: false)
     let startDeadline = ContinuousClock.now + .seconds(3)
     while !model.canSearch && ContinuousClock.now < startDeadline {
@@ -4722,6 +4867,7 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
     try await Task.sleep(for: .milliseconds(30))
 
     // Consecutive queries must not bounce searching true -> false -> true.
+    SuiteWatchdog.shared.setPhase("4c.consecutive-queries")
     var searchingTransitions: [Bool] = []
     let searchSub = model.$searching.dropFirst().sink { searchingTransitions.append($0) }
     model.setQuery("Q4S")
@@ -4731,8 +4877,10 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
     try propCheck(!searchingTransitions.contains(false),
                   "Consecutive setQuery calls must not bounce searching false mid-typing: \(searchingTransitions)")
 
+    SuiteWatchdog.shared.setPhase("4d.construct-hostView")
     let translationModel = TranslationPanelModel()
     let inlinePreviewModel = LauncherInlinePreview()
+    let clipDir = tempDir.appendingPathComponent("clipboard", isDirectory: true)
     let hostView = NSHostingView(rootView: SearchWindow(
         model: model,
         applicationIcons: ResultIconDisplay(),
@@ -4742,7 +4890,12 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
         windowManagement: WindowManagement(),
         inlinePreview: inlinePreviewModel,
         imageSearch: LauncherImageSearch(engine: engine, defaults: defaults),
-        clipboard: ClipboardManager(defaults: defaults, pasteboard: NSPasteboard(name: .init("hover-wake-\(UUID().uuidString)"))),
+        clipboard: ClipboardManager(
+            defaults: defaults,
+            pasteboard: NSPasteboard(name: .init("hover-wake-\(UUID().uuidString)")),
+            directory: clipDir,
+            automaticPolling: false
+        ),
         selectClipboard: { _ in },
         previewClipboard: { _ in },
         deleteClipboard: {},
@@ -4811,15 +4964,20 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
 
     let queries = ["Q4Summary", "SummaryReport", "Q4SummaryReport", "report", "Q4"]
     // Measure one-time cold process graph/icon hydration separately from steady-state resident search.
+    SuiteWatchdog.shared.setPhase("4e.cold0-query")
     let coldT0 = CFAbsoluteTimeGetCurrent()
     try await awaitQueryUpdate("Q4Summary", label: "cold0")
+    SuiteWatchdog.shared.setPhase("4e.cold0-layout")
     hostView.frame = NSRect(x: 0, y: 0, width: renderPanel.frame.width, height: max(0, renderPanel.frame.height - 56))
     hostView.needsLayout = true
     hostView.layoutSubtreeIfNeeded()
+    SuiteWatchdog.shared.setPhase("4e.cold0-flush")
     CATransaction.flush()
     let cold0Ms = (CFAbsoluteTimeGetCurrent() - coldT0) * 1000.0
     try propCheck(!model.hits.isEmpty, "Expected hits for cold warm-up query")
+    SuiteWatchdog.shared.setPhase("4f.warmup1-query")
     try await awaitQueryUpdate("SummaryReport", label: "warmup1")
+    SuiteWatchdog.shared.setPhase("4f.warmup1-layout")
     hostView.frame = NSRect(x: 0, y: 0, width: renderPanel.frame.width, height: max(0, renderPanel.frame.height - 56))
     hostView.needsLayout = true
     hostView.layoutSubtreeIfNeeded()
@@ -4830,11 +4988,13 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
     var layoutSamplesMs: [Double] = []
     var totalSamplesMs: [Double] = []
     for iter in 0..<20 {
+        SuiteWatchdog.shared.setPhase("4g.iter-\(iter)-query")
         let q = queries[iter % queries.count]
         let t0 = CFAbsoluteTimeGetCurrent()
         try await awaitQueryUpdate(q, label: "iter-\(iter)")
         let t1 = CFAbsoluteTimeGetCurrent()
         try propCheck(!model.hits.isEmpty, "Expected hits for query '\(q)'")
+        SuiteWatchdog.shared.setPhase("4g.iter-\(iter)-layout")
         hostView.frame = NSRect(x: 0, y: 0, width: renderPanel.frame.width, height: max(0, renderPanel.frame.height - 56))
         hostView.needsLayout = true
         hostView.layoutSubtreeIfNeeded()
@@ -4846,6 +5006,7 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
     }
 
     // Verify cached disambiguatedParents matches canonical static computation.
+    SuiteWatchdog.shared.setPhase("4h.orderBack")
     let fileHits = model.visibleResults.compactMap { row -> SearchHit? in
         if case .file(let hit) = row { return hit }
         return nil
@@ -4856,6 +5017,7 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
 
     // Exercise pointer movement events & rapid selection churn across row bounds (strictly inside offscreen window).
     renderPanel.orderBack(nil)
+    SuiteWatchdog.shared.setPhase("4i.mouseMoved")
     for step in 0..<16 {
         model.moveSelection(step % 2 == 0 ? 1 : -1)
         let y = CGFloat(40 + (step % 8) * 44)
@@ -4876,6 +5038,7 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
     }
 
     // Verify main thread settles cleanly with near-zero CPU (no EventBindingManager hover/layout spin loop).
+    SuiteWatchdog.shared.setPhase("4j.settle-cpu")
     let cpuBefore = hoverLoopTestThreadCPUMs()
     try await Task.sleep(for: .milliseconds(250))
     let cpuAfter = hoverLoopTestThreadCPUMs()
@@ -4883,10 +5046,12 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
     let totalP95 = hoverLoopPercentile(totalSamplesMs, 0.95)
 
     // Verify deferred source refresh gating on setSearchPresented.
+    SuiteWatchdog.shared.setPhase("4k.refreshSources")
     model.setSearchPresented(false)
     model.setSearchPresented(true, deferSourceRefresh: true)
     try propCheck(model.isSearchPresented, "setSearchPresented(true, deferSourceRefresh: true) must mark model presented")
     model.refreshSourcesAfterShow()
+    SuiteWatchdog.shared.setPhase("4l.print-perf")
 
     print(String(format: "  [perf] present=%.2fms resize=%.2fms dismiss=%.2fms cold0=%.2fms search(p50=%.2fms p95=%.2fms) layout(p50=%.2fms p95=%.2fms) searchToRender(p50=%.2fms p95=%.2fms max=%.2fms) settle250msCPU=%.2fms aiCache=%.3fms hits=%d",
                  presentMs, resizeMs, dismissMs,
@@ -4919,6 +5084,7 @@ struct SwiftPropertyRunner {
     static func main() async throws {
         setbuf(stdout, nil)
         setbuf(stderr, nil)
+        SuiteWatchdog.shared.start()
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
 

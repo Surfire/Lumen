@@ -132,16 +132,201 @@ func makeTempDirectory(_ label: String) throws -> URL {
 
 func runSuite(_ name: String, _ body: () throws -> Void) throws {
     let before = gChecksPassed
+    let t0 = CFAbsoluteTimeGetCurrent()
+    print("  [RUN ] \(name)")
     try body()
+    let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - t0) * 1000.0).rounded())
     gSuitesPassed += 1
-    print("  [PASS] \(name) (\(gChecksPassed - before) assertions)")
+    print("  [PASS] \(name) (\(gChecksPassed - before) assertions, \(elapsedMs)ms)")
 }
 
 func runAsyncSuite(_ name: String, _ body: () async throws -> Void) async throws {
     let before = gChecksPassed
+    let t0 = CFAbsoluteTimeGetCurrent()
+    print("  [RUN ] \(name)")
     try await body()
+    let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - t0) * 1000.0).rounded())
     gSuitesPassed += 1
-    print("  [PASS] \(name) (\(gChecksPassed - before) assertions)")
+    print("  [PASS] \(name) (\(gChecksPassed - before) assertions, \(elapsedMs)ms)")
+}
+
+struct SubprocessResult: Sendable {
+    let pid: pid_t
+    let exitCode: Int32
+    let timedOut: Bool
+    let stdoutBytes: Int
+    let stderrBytes: Int
+    let stdoutTail: String
+    let stderrTail: String
+}
+
+private func resolveBuiltLumenBinary(context: String) throws -> URL {
+    let candidates = [
+        "target/Lumen.app/Contents/Resources/lumen",
+        "target/ci-fast/lumen",
+        "target/release/lumen",
+        "target/debug/lumen",
+    ]
+    let rel = try propUnwrap(
+        candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }),
+        "No built lumen binary found in \(candidates) for \(context)"
+    )
+    return URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(rel)
+}
+
+private func drainPipeTail(_ handle: FileHandle, maxBytes: Int = 65_536) -> (bytes: Int, tail: Data) {
+    var total = 0
+    var tail = Data()
+    while true {
+        let chunk = handle.availableData
+        if chunk.isEmpty { break }
+        total += chunk.count
+        if chunk.count >= maxBytes {
+            tail = Data(chunk.suffix(maxBytes))
+        } else {
+            tail.append(chunk)
+            if tail.count > maxBytes {
+                tail.removeFirst(tail.count - maxBytes)
+            }
+        }
+    }
+    return (total, tail)
+}
+
+private func runSubprocessWithTimeout(
+    executable: URL,
+    arguments: [String],
+    timeoutSeconds: TimeInterval = 30.0
+) throws -> SubprocessResult {
+    let proc = Process()
+    proc.executableURL = executable
+    proc.arguments = arguments
+    proc.standardInput = FileHandle.nullDevice
+    let outPipe = Pipe()
+    let errPipe = Pipe()
+    proc.standardOutput = outPipe
+    proc.standardError = errPipe
+
+    let exited = DispatchSemaphore(value: 0)
+    proc.terminationHandler = { _ in
+        exited.signal()
+    }
+
+    try proc.run()
+    let childPID = proc.processIdentifier
+
+    // Drain stdout and stderr concurrently BEFORE waiting for exit to prevent 64 KiB pipe buffer deadlocks.
+    let drainGroup = DispatchGroup()
+    let lock = NSLock()
+    var outBytes = 0
+    var errBytes = 0
+    var stdoutData = Data()
+    var stderrData = Data()
+
+    drainGroup.enter()
+    DispatchQueue.global(qos: .utility).async {
+        let (bytes, data) = drainPipeTail(outPipe.fileHandleForReading)
+        lock.lock()
+        outBytes = bytes
+        stdoutData = data
+        lock.unlock()
+        drainGroup.leave()
+    }
+
+    drainGroup.enter()
+    DispatchQueue.global(qos: .utility).async {
+        let (bytes, data) = drainPipeTail(errPipe.fileHandleForReading)
+        lock.lock()
+        errBytes = bytes
+        stderrData = data
+        lock.unlock()
+        drainGroup.leave()
+    }
+
+    func forceTerminateChild() {
+        guard proc.isRunning else { return }
+        proc.terminate()
+        if exited.wait(timeout: .now() + 1.0) != .success, proc.isRunning {
+            _ = kill(childPID, SIGKILL)
+            _ = exited.wait(timeout: .now() + 2.0)
+        }
+        if !proc.isRunning {
+            proc.waitUntilExit()
+        }
+    }
+
+    defer {
+        forceTerminateChild()
+        _ = drainGroup.wait(timeout: .now() + 2.0)
+        try? outPipe.fileHandleForReading.close()
+        try? errPipe.fileHandleForReading.close()
+    }
+
+    let timedOut = exited.wait(timeout: .now() + timeoutSeconds) != .success
+    if timedOut {
+        forceTerminateChild()
+    } else {
+        proc.waitUntilExit()
+    }
+
+    _ = drainGroup.wait(timeout: .now() + 2.0)
+    lock.lock()
+    let capturedOutBytes = outBytes
+    let capturedErrBytes = errBytes
+    let outStr = String(decoding: stdoutData, as: UTF8.self)
+    let errStr = String(decoding: stderrData, as: UTF8.self)
+    lock.unlock()
+
+    return SubprocessResult(
+        pid: childPID,
+        exitCode: timedOut ? -1 : proc.terminationStatus,
+        timedOut: timedOut,
+        stdoutBytes: capturedOutBytes,
+        stderrBytes: capturedErrBytes,
+        stdoutTail: outStr,
+        stderrTail: errStr
+    )
+}
+
+private func runLumenIndex(
+    executable: URL,
+    arguments: [String],
+    context: String,
+    timeoutSeconds: TimeInterval = 30.0
+) throws {
+    let result = try runSubprocessWithTimeout(
+        executable: executable,
+        arguments: arguments,
+        timeoutSeconds: timeoutSeconds
+    )
+    try propCheck(
+        !result.timedOut && result.exitCode == 0,
+        "lumen index failed for \(context) (timedOut=\(result.timedOut), exit=\(result.exitCode), stderr=\(result.stderrTail.prefix(400)), stdout=\(result.stdoutTail.prefix(200)))"
+    )
+}
+
+@MainActor
+private func awaitWithTimeout<T: Sendable>(
+    seconds: TimeInterval,
+    description: String,
+    _ start: (@escaping @MainActor (Result<T, Error>) -> Void) -> Void
+) async throws -> T {
+    try await withCheckedThrowingContinuation { (cont: CheckedContinuation<T, Error>) in
+        var settled = false
+        var timeoutTask: Task<Void, Never>?
+        let finish: @MainActor (Result<T, Error>) -> Void = { outcome in
+            guard !settled else { return }
+            settled = true
+            timeoutTask?.cancel()
+            timeoutTask = nil
+            cont.resume(with: outcome)
+        }
+        timeoutTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(Int((seconds * 1000.0).rounded())))
+            finish(.failure(TestFailure(message: "Timed out after \(seconds)s waiting for: \(description)")))
+        }
+        start(finish)
+    }
 }
 
 // MARK: - Group A: ClipboardStore / SearchField / ClipboardManager
@@ -1878,6 +2063,11 @@ private final class WebKitTestDelegate: NSObject, WKNavigationDelegate {
         onFinish?(error)
         onFinish = nil
     }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        onFinish?(TestFailure(message: "WKWebView WebContent process terminated unexpectedly"))
+        onFinish = nil
+    }
 }
 
 @MainActor
@@ -1886,9 +2076,14 @@ private func evaluateWebKitMetaCounts(html: String) async throws -> (headCSP: In
     let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 240), configuration: config)
     let delegate = WebKitTestDelegate()
     webView.navigationDelegate = delegate
-    try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+    defer {
+        delegate.onFinish = nil
+        webView.navigationDelegate = nil
+        webView.stopLoading()
+    }
+    let _: Void = try await awaitWithTimeout(seconds: 15.0, description: "WKWebView loadHTMLString") { finish in
         delegate.onFinish = { err in
-            if let err { cont.resume(throwing: err) } else { cont.resume() }
+            if let err { finish(.failure(err)) } else { finish(.success(())) }
         }
         webView.loadHTMLString(html, baseURL: nil)
     }
@@ -4494,16 +4689,7 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
                   "resetHiddenPanelToCompactSize must restore compact size while preserving top edge")
 
     // 4. Live offscreen SearchWindow hover/layout stability & search-to-render timing proof against a real indexed SQLite DB.
-    let lumenCandidates = [
-        "target/Lumen.app/Contents/Resources/lumen",
-        "target/ci-fast/lumen",
-        "target/release/lumen",
-        "target/debug/lumen",
-    ]
-    let lumenCandidate = lumenCandidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) })
-    try propCheck(lumenCandidate != nil, "No built lumen binary found in \(lumenCandidates) for hover/search regression test")
-    let lumenRel = lumenCandidate!
-    let lumenBin = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(lumenRel)
+    let lumenBin = try resolveBuiltLumenBinary(context: "hover/search regression test")
     for i in 0..<24 {
         let shard = corpusDir.appendingPathComponent(String(format: "shard-%03d", i), isDirectory: true)
         try FileManager.default.createDirectory(at: shard, withIntermediateDirectories: true)
@@ -4511,14 +4697,11 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
         try "report \(i)".write(to: shard.appendingPathComponent(name), atomically: true, encoding: .utf8)
     }
     let dbURL = tempDir.appendingPathComponent("index.sqlite")
-    let idx = Process()
-    idx.executableURL = lumenBin
-    idx.arguments = ["--db", dbURL.path, "index", "--root", corpusDir.path]
-    idx.standardOutput = Pipe()
-    idx.standardError = Pipe()
-    try idx.run()
-    idx.waitUntilExit()
-    try propCheck(idx.terminationStatus == 0, "Failed to index temporary corpus for hover/render test")
+    try runLumenIndex(
+        executable: lumenBin,
+        arguments: ["--db", dbURL.path, "index", "--root", corpusDir.path],
+        context: "hover/render test"
+    )
 
     let engine = LauncherEngine(executable: lumenBin, database: dbURL, useCoreLibrary: true)
     try propCheck(engine.usesCoreLibrary, "Perf regression test must exercise in-process CoreSearchConnection")
@@ -4601,7 +4784,7 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
     // the first commits). Order renderPanel back right before the mouseMoved/hover settle check.
     defer { renderPanel.orderOut(nil) }
 
-    var pendingSearchContinuation: CheckedContinuation<Void, Never>?
+    var pendingSearchFinish: (@MainActor (Result<Void, Error>) -> Void)?
     model.onSearchResultsUpdated = {
         let target = PanelGeometry.size(
             for: PanelState.resolve(model: model, commands: cmds, translation: translationModel,
@@ -4610,29 +4793,33 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
             showsResults: model.showsResults
         )
         controller.applyTargetSize(target, to: renderPanel, instant: false)
-        if let cont = pendingSearchContinuation {
-            pendingSearchContinuation = nil
-            cont.resume()
+        if let finish = pendingSearchFinish {
+            pendingSearchFinish = nil
+            finish(.success(()))
+        }
+    }
+
+    func awaitQueryUpdate(_ queryText: String, label: String) async throws {
+        let _: Void = try await awaitWithTimeout(
+            seconds: 10.0,
+            description: "\(label) query='\(queryText)' (canSearch=\(model.canSearch) phase=\(model.indexPhase) watch=\(model.watchState) searching=\(model.searching) hits=\(model.hits.count))"
+        ) { finish in
+            pendingSearchFinish = finish
+            model.setQuery(queryText)
         }
     }
 
     let queries = ["Q4Summary", "SummaryReport", "Q4SummaryReport", "report", "Q4"]
     // Measure one-time cold process graph/icon hydration separately from steady-state resident search.
     let coldT0 = CFAbsoluteTimeGetCurrent()
-    await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-        pendingSearchContinuation = cont
-        model.setQuery("Q4Summary")
-    }
+    try await awaitQueryUpdate("Q4Summary", label: "cold0")
     hostView.frame = NSRect(x: 0, y: 0, width: renderPanel.frame.width, height: max(0, renderPanel.frame.height - 56))
     hostView.needsLayout = true
     hostView.layoutSubtreeIfNeeded()
     CATransaction.flush()
     let cold0Ms = (CFAbsoluteTimeGetCurrent() - coldT0) * 1000.0
     try propCheck(!model.hits.isEmpty, "Expected hits for cold warm-up query")
-    await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-        pendingSearchContinuation = cont
-        model.setQuery("SummaryReport")
-    }
+    try await awaitQueryUpdate("SummaryReport", label: "warmup1")
     hostView.frame = NSRect(x: 0, y: 0, width: renderPanel.frame.width, height: max(0, renderPanel.frame.height - 56))
     hostView.needsLayout = true
     hostView.layoutSubtreeIfNeeded()
@@ -4645,10 +4832,7 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
     for iter in 0..<20 {
         let q = queries[iter % queries.count]
         let t0 = CFAbsoluteTimeGetCurrent()
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            pendingSearchContinuation = cont
-            model.setQuery(q)
-        }
+        try await awaitQueryUpdate(q, label: "iter-\(iter)")
         let t1 = CFAbsoluteTimeGetCurrent()
         try propCheck(!model.hits.isEmpty, "Expected hits for query '\(q)'")
         hostView.frame = NSRect(x: 0, y: 0, width: renderPanel.frame.width, height: max(0, renderPanel.frame.height - 56))
@@ -4733,6 +4917,8 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
 struct SwiftPropertyRunner {
     @MainActor
     static func main() async throws {
+        setbuf(stdout, nil)
+        setbuf(stderr, nil)
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
 
@@ -4885,6 +5071,9 @@ struct SwiftPropertyRunner {
         }
         try await runAsyncSuite("v0.17.0-rc.3 File Search Time/Size Sorting, FFI v2 Metadata & Clipboard Time Sorting") {
             try await testV0170Rc3FileAndClipboardSorting()
+        }
+        try runSuite("Subprocess Concurrent Pipe Drain, Bounded Timeout & Zero-Orphan Termination") {
+            try testSubprocessDrainTimeoutAndZeroOrphans()
         }
 
         print("ALL SWIFT PROPERTY SUITES PASSED: suites=\(gSuitesPassed) assertions=\(gChecksPassed)")
@@ -5271,25 +5460,12 @@ private func testImageSearchSharedSemanticLanePrewarmAndLifecycle() async throws
     }
 
     let recorder = RecordedRequests()
-    let lumenCandidates = [
-        "target/Lumen.app/Contents/Resources/lumen",
-        "target/ci-fast/lumen",
-        "target/release/lumen",
-        "target/debug/lumen",
-    ]
-    let lumenRel = try propUnwrap(
-        lumenCandidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }),
-        "No built lumen binary found in \(lumenCandidates) for image search lifecycle test"
+    let lumenBin = try resolveBuiltLumenBinary(context: "image search lifecycle test")
+    try runLumenIndex(
+        executable: lumenBin,
+        arguments: ["--db", dbURL.path, "index", "--root", corpusDir.path],
+        context: "image search lifecycle test"
     )
-    let lumenBin = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(lumenRel)
-    let idx = Process()
-    idx.executableURL = lumenBin
-    idx.arguments = ["--db", dbURL.path, "index", "--root", corpusDir.path]
-    idx.standardOutput = Pipe()
-    idx.standardError = Pipe()
-    try idx.run()
-    idx.waitUntilExit()
-    try propCheck(idx.terminationStatus == 0, "Failed to index temporary corpus for image search lifecycle test")
 
     let suite = "io.github.surfire.lumen.imglane.\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: suite)!
@@ -5476,6 +5652,15 @@ private func testImageSearchSharedSemanticLanePrewarmAndLifecycle() async throws
     let imageHold = DispatchSemaphore(value: 0)
     let textStarted = DispatchSemaphore(value: 0)
     let textHold = DispatchSemaphore(value: 0)
+    var releasedHolds = false
+    defer {
+        if !releasedHolds {
+            recorder.textHoldGate = nil
+            recorder.imageHoldGate = nil
+            textHold.signal()
+            imageHold.signal()
+        }
+    }
     recorder.imageStartedGate = imageStarted
     recorder.imageHoldGate = imageHold
     recorder.textStartedGate = textStarted
@@ -5508,6 +5693,7 @@ private func testImageSearchSharedSemanticLanePrewarmAndLifecycle() async throws
     }
     recorder.textHoldGate = nil
     recorder.imageHoldGate = nil
+    releasedHolds = true
     textHold.signal()
     imageHold.signal()
 
@@ -5693,25 +5879,12 @@ private func testImageSearchProgressiveExpansionAndCancellation() async throws {
     )
 
     let dbURL = tmp.appendingPathComponent("index.sqlite")
-    let lumenCandidates = [
-        "target/Lumen.app/Contents/Resources/lumen",
-        "target/ci-fast/lumen",
-        "target/release/lumen",
-        "target/debug/lumen",
-    ]
-    let lumenRel = try propUnwrap(
-        lumenCandidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }),
-        "No built lumen binary found in \(lumenCandidates) for progressive image search test"
+    let lumenBin = try resolveBuiltLumenBinary(context: "progressive image search test")
+    try runLumenIndex(
+        executable: lumenBin,
+        arguments: ["--db", dbURL.path, "index", "--root", corpusDir.path],
+        context: "progressive image search test"
     )
-    let lumenBin = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(lumenRel)
-    let idx = Process()
-    idx.executableURL = lumenBin
-    idx.arguments = ["--db", dbURL.path, "index", "--root", corpusDir.path]
-    idx.standardOutput = Pipe()
-    idx.standardError = Pipe()
-    try idx.run()
-    idx.waitUntilExit()
-    try propCheck(idx.terminationStatus == 0, "Failed to index temporary corpus for progressive image search test")
 
     final class ProgressiveRecorder: @unchecked Sendable {
         private let lock = NSLock()
@@ -5996,6 +6169,13 @@ private func testImageSearchProgressiveExpansionAndCancellation() async throws {
     }
     let loadMoreStarted = DispatchSemaphore(value: 0)
     let releaseLoadMore = DispatchSemaphore(value: 0)
+    var loadMoreReleased = false
+    defer {
+        if !loadMoreReleased {
+            recorder.configureGate()
+            releaseLoadMore.signal()
+        }
+    }
     recorder.configureGate(query: "alpha", limit: 96, started: loadMoreStarted, hold: releaseLoadMore)
 
     model.loadMoreImageResultsIfNeeded(nearHitID: model.hits[47].path)
@@ -6013,6 +6193,7 @@ private func testImageSearchProgressiveExpansionAndCancellation() async throws {
 
     // Release stale alpha limit=96 worker reply while beta is still debouncing/running.
     recorder.configureGate()
+    loadMoreReleased = true
     releaseLoadMore.signal()
 
     try await waitForLauncherCondition(model, "beta 15 hits after stale alpha load-more") {
@@ -6193,11 +6374,11 @@ private func testSharedSemanticLaneZeroHeadOfLineBlocking() async throws {
 
     directLane.enqueue(SearchRequest(id: 3, query: "drop-queued-text", mode: "semantic")) { _ in }
     var preservedQueuedImageResult: Result<SearchReply, SearchFailure>?
-    var preservedQueuedImageCont: CheckedContinuation<Result<SearchReply, SearchFailure>, Never>?
+    var preservedQueuedImageFinish: (@MainActor (Result<Result<SearchReply, SearchFailure>, Error>) -> Void)?
     directLane.enqueue(SearchRequest(id: 4, query: "keep-queued-image", mode: "image")) { result in
-        if let cont = preservedQueuedImageCont {
-            preservedQueuedImageCont = nil
-            cont.resume(returning: result)
+        if let finish = preservedQueuedImageFinish {
+            preservedQueuedImageFinish = nil
+            finish(.success(result))
         } else {
             preservedQueuedImageResult = result
         }
@@ -6212,8 +6393,12 @@ private func testSharedSemanticLaneZeroHeadOfLineBlocking() async throws {
     directGate.releaseText.signal()
     directGate.releaseImage.signal()
     if preservedQueuedImageResult == nil {
-        _ = await withCheckedContinuation { continuation in
-            preservedQueuedImageCont = continuation
+        let _: Result<SearchReply, SearchFailure> = try await awaitWithTimeout(seconds: 5.0, description: "preservedQueuedImageResult") { finish in
+            if let existing = preservedQueuedImageResult {
+                finish(.success(existing))
+            } else {
+                preservedQueuedImageFinish = finish
+            }
         }
     }
     await directLane.stopAndWait()
@@ -6238,11 +6423,17 @@ private func testSharedSemanticLaneZeroHeadOfLineBlocking() async throws {
     }
 
     var semanticResultValue: Result<[SearchHit], SearchFailure>?
-    var semanticContinuation: CheckedContinuation<Result<[SearchHit], SearchFailure>, Never>?
+    var semanticFinish: (@MainActor (Result<Result<[SearchHit], SearchFailure>, Error>) -> Void)?
+    var semanticReleased = false
+    defer {
+        if !semanticReleased {
+            probe.releaseSemantic.signal()
+        }
+    }
     engine.searchSemantic("slow-709mb-text-vector-reload") { result in
-        if let continuation = semanticContinuation {
-            semanticContinuation = nil
-            continuation.resume(returning: result)
+        if let finish = semanticFinish {
+            semanticFinish = nil
+            finish(.success(result))
         } else {
             semanticResultValue = result
         }
@@ -6261,9 +6452,9 @@ private func testSharedSemanticLaneZeroHeadOfLineBlocking() async throws {
     // AND `searchImages` (`mode: "image"`) on the exact same shared `semanticLane`!
     let imageStart = ContinuousClock.now
     engine.warmImages(projector: defaultProjector, customProjector: false)
-    let imageResult: Result<[SearchHit], SearchFailure> = await withCheckedContinuation { continuation in
+    let imageResult: Result<[SearchHit], SearchFailure> = try await awaitWithTimeout(seconds: 5.0, description: "concurrent searchImages while text semantic blocked") { finish in
         engine.searchImages("deer", projector: defaultProjector, customProjector: false) { result in
-            continuation.resume(returning: result)
+            finish(.success(result))
         }
     }
     let imageElapsed = imageStart.duration(to: .now)
@@ -6297,13 +6488,18 @@ private func testSharedSemanticLaneZeroHeadOfLineBlocking() async throws {
                   "expected semantic + concurrent warm + concurrent image on shared handle, got \(midSnapshot.events)")
 
     // Release the blocked `mode: "semantic"` semaphore and verify both semantic completion and `closeSemanticAndWait()` (`stopAndWait()`) finish cleanly.
+    semanticReleased = true
     probe.releaseSemantic.signal()
     let semanticResult: Result<[SearchHit], SearchFailure>
     if let existing = semanticResultValue {
         semanticResult = existing
     } else {
-        semanticResult = await withCheckedContinuation { continuation in
-            semanticContinuation = continuation
+        semanticResult = try await awaitWithTimeout(seconds: 5.0, description: "released mode=semantic") { finish in
+            if let existing = semanticResultValue {
+                finish(.success(existing))
+            } else {
+                semanticFinish = finish
+            }
         }
     }
     let semanticHits = try propUnwrap(try? semanticResult.get(), "released mode=semantic failed: \(semanticResult)")
@@ -9908,9 +10104,8 @@ private func testV0170Rc3FileAndClipboardSorting() async throws {
 
     // 7. End-to-end binary FFI v2 live index test: real `lumen index` -> `CoreSearchWorker` (lumen_session_search_bin v2)
     // verifying live mtime/size_bytes decoding and real sort:size / sort:size-asc / sort:time / sort:time-asc ordering.
-    let lumenBin = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-        .appendingPathComponent("target/release/lumen")
-    if FileManager.default.isExecutableFile(atPath: lumenBin.path) {
+    let lumenBin = try resolveBuiltLumenBinary(context: "sort FFI v2 E2E test")
+    do {
         let e2eRoot = try makeTempDirectory("sort-ffi-v2-e2e")
         defer { try? FileManager.default.removeItem(at: e2eRoot) }
         let docsDir = e2eRoot.appendingPathComponent("docs", isDirectory: true)
@@ -9927,14 +10122,11 @@ private func testV0170Rc3FileAndClipboardSorting() async throws {
         try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_730_000_000)], ofItemAtPath: medFile.path)
         try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_720_000_000)], ofItemAtPath: bigFile.path)
 
-        let idxProc = Process()
-        idxProc.executableURL = lumenBin
-        idxProc.arguments = ["index", "--db", dbURL.path, "--root", docsDir.path, "--allow", docsDir.path]
-        idxProc.standardOutput = Pipe()
-        idxProc.standardError = Pipe()
-        try idxProc.run()
-        idxProc.waitUntilExit()
-        try propCheck(idxProc.terminationStatus == 0, "lumen index failed for sort E2E test (exit \(idxProc.terminationStatus))")
+        try runLumenIndex(
+            executable: lumenBin,
+            arguments: ["index", "--db", dbURL.path, "--root", docsDir.path, "--allow", docsDir.path],
+            context: "sort FFI v2 E2E test"
+        )
 
         let worker = CoreSearchWorker(label: "io.github.surfire.lumen.test.sortv2", database: dbURL, root: docsDir)
         defer { worker.close() }
@@ -9971,4 +10163,49 @@ private func testV0170Rc3FileAndClipboardSorting() async throws {
         try propCheck(schemeATimeHits.map(\.name) == ["sortprobe_med.txt", "sortprobe_big.txt", "sortprobe_small.txt"],
                       "Live FFI v2 Scheme A time:desc failed: \(schemeATimeHits.map(\.name))")
     }
+}
+
+private func testSubprocessDrainTimeoutAndZeroOrphans() throws {
+    // 1. Concurrent pipe draining handles >4x macOS 64 KiB pipe buffer on BOTH stdout and stderr with zero deadlock.
+    let floodResult = try runSubprocessWithTimeout(
+        executable: URL(fileURLWithPath: "/usr/bin/python3"),
+        arguments: [
+            "-c",
+            "import sys; sys.stdout.write('O' * 262144); sys.stdout.flush(); sys.stderr.write('E' * 262144); sys.stderr.flush()",
+        ],
+        timeoutSeconds: 10.0
+    )
+    try propCheck(!floodResult.timedOut && floodResult.exitCode == 0,
+                  "High-output subprocess deadlocked or failed: timedOut=\(floodResult.timedOut) exit=\(floodResult.exitCode)")
+    try propCheck(floodResult.stdoutBytes == 262_144 && floodResult.stderrBytes == 262_144,
+                  "Expected 262144 bytes on stdout & stderr, got out=\(floodResult.stdoutBytes) err=\(floodResult.stderrBytes)")
+    try propCheck(floodResult.stdoutTail.count <= 65_536 && floodResult.stderrTail.count <= 65_536,
+                  "Pipe tail capture exceeded 64 KiB cap")
+
+    // 2. Unresponsive child that ignores SIGTERM is terminated via SIGKILL on timeout with ZERO orphan process left behind.
+    let t0 = CFAbsoluteTimeGetCurrent()
+    let stuckResult = try runSubprocessWithTimeout(
+        executable: URL(fileURLWithPath: "/bin/sh"),
+        arguments: ["-c", "trap '' TERM; while true; do sleep 1; done"],
+        timeoutSeconds: 0.35
+    )
+    let elapsed = CFAbsoluteTimeGetCurrent() - t0
+    try propCheck(stuckResult.timedOut, "SIGTERM-ignoring child should have timed out")
+    try propCheck(elapsed < 4.0, "Timeout + SIGKILL cleanup took too long: \(String(format: "%.2f", elapsed))s")
+    let aliveCheck = kill(stuckResult.pid, 0)
+    try propCheck(aliveCheck == -1 && errno == ESRCH,
+                  "Timed-out child pid \(stuckResult.pid) survived cleanup (kill(pid, 0)=\(aliveCheck), errno=\(errno))")
+
+    // 3. Real lumen CLI invocation completes cleanly and leaves zero orphan process.
+    let lumenBin = try resolveBuiltLumenBinary(context: "subprocess zero-orphan regression test")
+    let helpResult = try runSubprocessWithTimeout(
+        executable: lumenBin,
+        arguments: ["--help"],
+        timeoutSeconds: 10.0
+    )
+    try propCheck(!helpResult.timedOut && helpResult.exitCode == 0 && !helpResult.stdoutTail.isEmpty,
+                  "Real lumen --help subprocess failed: timedOut=\(helpResult.timedOut) exit=\(helpResult.exitCode)")
+    let lumenAlive = kill(helpResult.pid, 0)
+    try propCheck(lumenAlive == -1 && errno == ESRCH,
+                  "lumen subprocess pid \(helpResult.pid) still alive after exit (errno=\(errno))")
 }

@@ -169,7 +169,8 @@ compile_swift_app() {
     out_bin="$3"
     # The archive supplies SQLite for Rust and Swift's SQLite3 calls. Strip unused
     # archive code and dylibs (including the SQLite3 module's system autolink).
-    if [ "$SWIFT_OPT" = "-Onone" ] && [ "${LUMEN_SMOKE:-0}" != "1" ]; then
+    if [ "${LUMEN_SMOKE:-0}" != "1" ]; then
+        # shellcheck disable=SC2086
         core_dir="$(sh scripts/build-swift-core.sh "$slice_arch" "$SWIFT_OPT" $OPT_FLAG)"
         # shellcheck disable=SC2086
         xcrun swiftc "$SWIFT_OPT" -j "$(sysctl -n hw.ncpu)" -swift-version 5 \

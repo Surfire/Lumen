@@ -1582,11 +1582,13 @@ actor FileIconCache {
     private var entries: [String: Entry] = [:]
     private var recent: [String] = []
 
-    // O(1) lock-protected UTType icon cache readable synchronously on @MainActor without XPC.
-    // Cold misses are always resolved off-main via `typeIcon(for:)` so `View.body` never blocks on
-    // `ISIconManager` / `iconservicesagent` synchronous XPC.
-    private static let typeLock = NSLock()
+    // O(1) lock-protected file & UTType icon caches readable synchronously on @MainActor without XPC.
+    // Cold misses are always resolved off-main via `icon(for:directory:)` / `typeIcon(for:)` so
+    // SwiftUI `View.body` and mouseDown drag start never block on `ISIconManager` synchronous XPC.
+    private static let cacheLock = NSLock()
     private static var typeEntries: [String: CGImage] = [:]
+    private static var pathEntries: [String: CGImage] = [:]
+    private static var pathOrder: [String] = []
 
     static func contentType(forFileName name: String, directory: Bool) -> UTType {
         if directory { return .folder }
@@ -1604,16 +1606,50 @@ actor FileIconCache {
         return "doc"
     }
 
+    static func fallbackSymbolImage(forFileName name: String, directory: Bool, size: CGFloat = 32) -> NSImage {
+        let type = contentType(forFileName: name, directory: directory)
+        let symbol = fallbackSymbolName(for: type, directory: directory)
+        if let image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) {
+            image.size = NSSize(width: size, height: size)
+            return image
+        }
+        return NSImage(size: NSSize(width: size, height: size))
+    }
+
+    static func cachedFileIcon(for path: String) -> CGImage? {
+        cacheLock.withLock { pathEntries[path] }
+    }
+
     static func cachedTypeIcon(for type: UTType) -> CGImage? {
-        typeLock.lock()
-        defer { typeLock.unlock() }
-        return typeEntries[type.identifier]
+        cacheLock.withLock { typeEntries[type.identifier] }
+    }
+
+    static func cachedIconImage(for path: String, directory: Bool) -> NSImage? {
+        if let cg = cachedFileIcon(for: path) {
+            return NSImage(cgImage: cg, size: NSSize(width: 32, height: 32))
+        }
+        let type = contentType(forFileName: (path as NSString).lastPathComponent, directory: directory)
+        if let cg = cachedTypeIcon(for: type) {
+            return NSImage(cgImage: cg, size: NSSize(width: 32, height: 32))
+        }
+        return nil
     }
 
     private static func storeTypeIcon(_ image: CGImage, forKey key: String) {
-        typeLock.withLock {
+        cacheLock.withLock {
             if typeEntries.count < 96 {
                 typeEntries[key] = image
+            }
+        }
+    }
+
+    private static func storeFileIcon(_ image: CGImage, forPath path: String) {
+        cacheLock.withLock {
+            pathEntries[path] = image
+            pathOrder.removeAll { $0 == path }
+            pathOrder.append(path)
+            if pathOrder.count > 128 {
+                pathEntries.removeValue(forKey: pathOrder.removeFirst())
             }
         }
     }
@@ -1660,6 +1696,9 @@ actor FileIconCache {
         }
         guard !Task.isCancelled else { return nil }
         entries[path] = loaded.map(Entry.image) ?? .unavailable
+        if let loaded {
+            Self.storeFileIcon(loaded, forPath: path)
+        }
         touch(path)
         return loaded
     }

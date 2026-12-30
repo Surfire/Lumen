@@ -1456,8 +1456,7 @@ struct ClipboardSettingsView: View {
         let name = Bundle(url: url)?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
             ?? Bundle(url: url)?.object(forInfoDictionaryKey: "CFBundleName") as? String
             ?? url.deletingPathExtension().lastPathComponent
-        let icon = NSWorkspace.shared.icon(forFile: url.path)
-        return (name, icon)
+        return (name, clipboard.sourceAppIcon(forBundleID: bundleID))
     }
 
     private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en, chinese: chinese) }

@@ -235,9 +235,11 @@ final class ClipboardManager: ObservableObject {
     private var thumbnailOrder: [Int64] = []
     private var sourceAppIconCache: [String: CachedSourceAppIcon] = [:]
     private var sourceAppIconOrder: [String] = []
+    private var sourceAppIconInFlight: Set<String> = []
     private let sourceAppIconResolver: ((String) -> NSImage?)?
 
     var sourceAppIconCacheCount: Int { sourceAppIconCache.count }
+    var sourceAppIconInFlightCount: Int { sourceAppIconInFlight.count }
 
     init(defaults: UserDefaults, pasteboard: NSPasteboard, directory: URL = ClipboardStore.defaultDirectory,
          automaticPolling: Bool = true, sessionCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
@@ -1347,21 +1349,47 @@ final class ClipboardManager: ObservableObject {
             case .missing: return nil
             }
         }
-        let resolved: NSImage?
         if let resolver = sourceAppIconResolver {
-            resolved = resolver(trimmed)
-        } else if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: trimmed) {
-            resolved = NSWorkspace.shared.icon(forFile: appURL.path)
-        } else {
-            resolved = nil
+            let resolved = resolver(trimmed)
+            storeSourceAppIcon(resolved, forKey: cacheKey)
+            return resolved
         }
-        sourceAppIconCache[cacheKey] = resolved.map(CachedSourceAppIcon.image) ?? .missing
+        guard let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: trimmed) else {
+            storeSourceAppIcon(nil, forKey: cacheKey)
+            return nil
+        }
+        if let cachedCG = FileIconCache.cachedFileIcon(for: appURL.path) {
+            let image = NSImage(cgImage: cachedCG, size: NSSize(width: 24, height: 24))
+            storeSourceAppIcon(image, forKey: cacheKey)
+            return image
+        }
+        // Fetch NSWorkspace.shared.icon(forFile:) off-main so SwiftUI View.body never blocks on
+        // synchronous IconServices XPC, then publish on @MainActor once cached.
+        if sourceAppIconInFlight.insert(cacheKey).inserted {
+            let appPath = appURL.path
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                let icon = NSWorkspace.shared.icon(forFile: appPath)
+                var rect = NSRect(x: 0, y: 0, width: 48, height: 48)
+                let cg = icon.cgImage(forProposedRect: &rect, context: nil, hints: nil)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.sourceAppIconInFlight.remove(cacheKey)
+                    let resolved = cg.map { NSImage(cgImage: $0, size: NSSize(width: 24, height: 24)) }
+                    self.storeSourceAppIcon(resolved, forKey: cacheKey)
+                    self.objectWillChange.send()
+                }
+            }
+        }
+        return nil
+    }
+
+    private func storeSourceAppIcon(_ image: NSImage?, forKey cacheKey: String) {
+        sourceAppIconCache[cacheKey] = image.map(CachedSourceAppIcon.image) ?? .missing
         touchSourceAppIconOrder(key: cacheKey)
         while sourceAppIconOrder.count > Self.sourceAppIconCacheLimit {
             let oldest = sourceAppIconOrder.removeFirst()
             sourceAppIconCache.removeValue(forKey: oldest)
         }
-        return resolved
     }
 
     private func touchSourceAppIconOrder(key: String) {

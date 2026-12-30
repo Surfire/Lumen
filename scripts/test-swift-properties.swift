@@ -4731,6 +4731,33 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
                   "SearchWindow scroll views must stabilize indicator visibility with .scrollIndicators(...)")
     try propCheck(!viewsSource.contains("LauncherAITools.discoverInstalled()"),
                   "app/LauncherViews.swift must not call LauncherAITools.discoverInstalled() synchronously inside SwiftUI row builders")
+    if let fileTypeRange = viewsSource.range(of: "struct FileTypeIcon") {
+        let fileTypeSection = String(viewsSource[fileTypeRange.lowerBound...])
+        try propCheck(!fileTypeSection.contains("NSWorkspace.shared.icon("),
+                      "FileTypeIcon / AsyncContentTypeIconView must never call NSWorkspace.shared.icon(...) synchronously on @MainActor (triggers ISIconManager sync XPC)")
+    }
+    let clipboardViewsSource = try String(contentsOfFile: "app/ClipboardViews.swift", encoding: .utf8)
+    try propCheck(!clipboardViewsSource.contains("NSWorkspace.shared.icon(for:"),
+                  "app/ClipboardViews.swift must not call NSWorkspace.shared.icon(for:) synchronously inside SwiftUI View.body")
+
+    // Verify FileTypeIcon lays out synchronously on @MainActor in O(1) without blocking on IconServices XPC.
+    let iconProbeHit = SearchHit(
+        path: "/nonexistent/probe-\(UUID().uuidString).unknownext999",
+        name: "probe.unknownext999",
+        kind: "file",
+        availability: "local",
+        matched_by: "name",
+        snippet: nil,
+        document_stamp: nil,
+        pdf_page: nil
+    )
+    let iconProbeT0 = CFAbsoluteTimeGetCurrent()
+    let iconProbeHost = NSHostingView(rootView: FileTypeIcon(hit: iconProbeHit, directory: false))
+    iconProbeHost.frame = NSRect(x: 0, y: 0, width: 28, height: 28)
+    iconProbeHost.layoutSubtreeIfNeeded()
+    let iconProbeMs = (CFAbsoluteTimeGetCurrent() - iconProbeT0) * 1000.0
+    try propCheck(iconProbeMs < 50.0,
+                  "FileTypeIcon synchronous @MainActor layout stalled (\(String(format: "%.2f", iconProbeMs)) ms)")
 
     let settingsSearchSource = try String(contentsOfFile: "app/LauncherSettingsSearch.swift", encoding: .utf8)
     try propCheck(settingsSearchSource.contains("if hovering != $0"),
@@ -4966,16 +4993,13 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
 
     var pendingSearchFinish: (@MainActor (Result<Void, Error>) -> Void)?
     model.onSearchResultsUpdated = {
-        SuiteWatchdog.shared.setPhase("cb.before-panel-size")
         let target = PanelGeometry.size(
             for: PanelState.resolve(model: model, commands: cmds, translation: translationModel,
                                     contextActions: ctx, inlinePreview: inlinePreviewModel),
             rows: model.visibleResults,
             showsResults: model.showsResults
         )
-        SuiteWatchdog.shared.setPhase("cb.before-applyTargetSize")
         controller.applyTargetSize(target, to: renderPanel, instant: false)
-        SuiteWatchdog.shared.setPhase("cb.after-applyTargetSize")
         if let finish = pendingSearchFinish {
             pendingSearchFinish = nil
             finish(.success(()))
@@ -4988,9 +5012,7 @@ private func testMacOSHoverLoopFixAndWakeRenderPerf() async throws {
             description: "\(label) query='\(queryText)' (canSearch=\(model.canSearch) phase=\(model.indexPhase) watch=\(model.watchState) searching=\(model.searching) hits=\(model.hits.count))"
         ) { finish in
             pendingSearchFinish = finish
-            SuiteWatchdog.shared.setPhase("\(label).before-setQuery")
             model.setQuery(queryText)
-            SuiteWatchdog.shared.setPhase("\(label).after-setQuery-awaiting-cb")
         }
     }
 

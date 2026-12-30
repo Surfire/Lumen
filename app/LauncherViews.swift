@@ -1571,7 +1571,7 @@ final class ActionRowClickTarget: NSView {
     }
 }
 
-private actor FileIconCache {
+actor FileIconCache {
     static let shared = FileIconCache()
 
     private enum Entry {
@@ -1581,6 +1581,61 @@ private actor FileIconCache {
     private let capacity = 128
     private var entries: [String: Entry] = [:]
     private var recent: [String] = []
+
+    // O(1) lock-protected UTType icon cache readable synchronously on @MainActor without XPC.
+    // Cold misses are always resolved off-main via `typeIcon(for:)` so `View.body` never blocks on
+    // `ISIconManager` / `iconservicesagent` synchronous XPC.
+    private static let typeLock = NSLock()
+    private static var typeEntries: [String: CGImage] = [:]
+
+    static func contentType(forFileName name: String, directory: Bool) -> UTType {
+        if directory { return .folder }
+        let ext = (name as NSString).pathExtension.lowercased()
+        guard !ext.isEmpty else { return .data }
+        return UTType(filenameExtension: ext) ?? .data
+    }
+
+    static func fallbackSymbolName(for type: UTType, directory: Bool) -> String {
+        if directory || type.conforms(to: .folder) { return "folder.fill" }
+        if type.conforms(to: .image) { return "photo" }
+        if type.conforms(to: .pdf) || type.conforms(to: .text) || type.conforms(to: .sourceCode) {
+            return "doc.text"
+        }
+        return "doc"
+    }
+
+    static func cachedTypeIcon(for type: UTType) -> CGImage? {
+        typeLock.lock()
+        defer { typeLock.unlock() }
+        return typeEntries[type.identifier]
+    }
+
+    private static func storeTypeIcon(_ image: CGImage, forKey key: String) {
+        typeLock.withLock {
+            if typeEntries.count < 96 {
+                typeEntries[key] = image
+            }
+        }
+    }
+
+    func typeIcon(for type: UTType) async -> CGImage? {
+        let key = type.identifier
+        if let existing = Self.cachedTypeIcon(for: type) {
+            return existing
+        }
+        guard !Task.isCancelled else { return nil }
+        let loaded: CGImage? = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                let icon = NSWorkspace.shared.icon(for: type)
+                var rect = NSRect(x: 0, y: 0, width: 64, height: 64)
+                let cg = icon.cgImage(forProposedRect: &rect, context: nil, hints: nil)
+                continuation.resume(returning: cg)
+            }
+        }
+        guard !Task.isCancelled, let loaded else { return nil }
+        Self.storeTypeIcon(loaded, forKey: key)
+        return loaded
+    }
 
     func icon(for path: String, directory: Bool) async -> CGImage? {
         if let existing = entries[path] {
@@ -1618,41 +1673,85 @@ private actor FileIconCache {
     }
 }
 
-// Render instant UTType artwork first; resolve native icons asynchronously only for resident files under NoMaterialization.
+// Render cached UTType artwork or instant SF Symbol fallback on @MainActor (zero synchronous XPC);
+// resolve native file/UTType icons off-main under NoMaterialization so placeholders never hydrate.
 @MainActor
-private struct FileTypeIcon: View {
+struct FileTypeIcon: View {
     let hit: SearchHit
     let directory: Bool
     var size: CGFloat = 28
     @State private var resolved: CGImage?
-    private static var icons: [UTType: NSImage] = [:]
 
-    private var artwork: NSImage {
-        let ext = (hit.name as NSString).pathExtension
-        let type: UTType = directory ? .folder
-            : (ext.isEmpty ? .data : UTType(filenameExtension: ext) ?? .data)
-        if let cached = Self.icons[type] { return cached }
-        let icon = NSWorkspace.shared.icon(for: type)
-        if Self.icons.count < 96 { Self.icons[type] = icon }
-        return icon
+    private var contentType: UTType {
+        FileIconCache.contentType(forFileName: hit.name, directory: directory)
     }
 
     private var canLoadNativeIcon: Bool { hit.isResident && !hit.isPlaceholder }
 
+    private var taskKey: String {
+        canLoadNativeIcon ? "f:\(hit.path)" : "t:\(contentType.identifier)"
+    }
+
     var body: some View {
+        let type = contentType
         Group {
-            if let resolved {
-                Image(decorative: resolved, scale: 2)
+            if let image = resolved ?? FileIconCache.cachedTypeIcon(for: type) {
+                Image(decorative: image, scale: 2)
                     .renderingMode(.original).resizable().interpolation(.high).scaledToFit()
             } else {
-                Image(nsImage: artwork).resizable().scaledToFit()
+                Image(systemName: FileIconCache.fallbackSymbolName(for: type, directory: directory))
+                    .symbolRenderingMode(.hierarchical)
+                    .resizable()
+                    .scaledToFit()
+                    .padding(size * 0.14)
+                    .foregroundStyle(directory ? Color.accentColor : Color.secondary)
             }
         }
         .frame(width: size, height: size)
         .accessibilityHidden(true)
-        .task(id: canLoadNativeIcon ? hit.path : "") {
-            guard canLoadNativeIcon else { resolved = nil; return }
-            resolved = await FileIconCache.shared.icon(for: hit.path, directory: directory)
+        .task(id: taskKey) {
+            let type = contentType
+            if canLoadNativeIcon, let native = await FileIconCache.shared.icon(for: hit.path, directory: directory) {
+                resolved = native
+            } else {
+                resolved = await FileIconCache.shared.typeIcon(for: type)
+            }
+        }
+    }
+}
+
+/// Off-main content-type icon view (zero filesystem access and zero synchronous @MainActor XPC).
+@MainActor
+struct AsyncContentTypeIconView: View {
+    let path: String
+    var size: CGFloat = 20
+    @State private var resolved: CGImage?
+
+    private var contentType: UTType {
+        FileIconCache.contentType(forFileName: (path as NSString).lastPathComponent, directory: false)
+    }
+
+    var body: some View {
+        let type = contentType
+        Group {
+            if let image = resolved ?? FileIconCache.cachedTypeIcon(for: type) {
+                Image(decorative: image, scale: 2)
+                    .renderingMode(.original)
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFit()
+            } else {
+                Image(systemName: FileIconCache.fallbackSymbolName(for: type, directory: false))
+                    .symbolRenderingMode(.hierarchical)
+                    .resizable()
+                    .scaledToFit()
+                    .padding(size * 0.12)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(width: size, height: size)
+        .task(id: type.identifier) {
+            resolved = await FileIconCache.shared.typeIcon(for: type)
         }
     }
 }

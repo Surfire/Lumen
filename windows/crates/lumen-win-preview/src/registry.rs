@@ -12,9 +12,9 @@ use super::{
     MAX_REGISTRY_BYTES, MAX_REGISTRY_ENTRIES, PdfPageLookup, PdfSourceBacking, PreviewOutcome,
     TOKEN_SEQ,
 };
-use crate::protocol::PreviewPayload;
-use crate::webview::{PREVIEW_ORIGIN, UI_ORIGIN};
 use lumen_preview::ResolvedImageSource;
+use lumen_win_foundation::shared::PreviewPayload;
+use lumen_win_foundation::shared::{PREVIEW_ORIGIN, UI_ORIGIN};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 #[cfg(unix)]

@@ -1,7 +1,7 @@
 //! Typed JSON message contract and panel sizing geometry shared between the
 //! Win32 host and the WebView2 frontend.
 
-use crate::settings::{CustomQuicklink, UpdateChannel};
+use lumen_win_foundation::shared::{CustomQuicklink, UpdateChannel};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -1655,25 +1655,7 @@ impl Default for SettingsSnapshot {
 }
 
 /// Rendered preview package metadata served over the isolated virtual origin.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PreviewPayload {
-    pub path: String,
-    pub title: String,
-    pub format: String,
-    pub token: String,
-    pub url: String,
-    pub csp_nonce: String,
-    pub viewport_height: i32,
-    pub match_count: usize,
-    #[serde(default)]
-    pub sheet_names: Vec<String>,
-    #[serde(default)]
-    pub active_sheet: usize,
-    #[serde(default)]
-    pub total_pages: usize,
-    #[serde(default)]
-    pub current_page: usize,
-}
+pub use lumen_win_foundation::shared::PreviewPayload;
 
 /// Entry shown in the keyboard-accessible context action menu (`Ctrl+K` / `Alt+Enter`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2938,7 +2920,7 @@ mod tests {
 
     #[test]
     fn protocol_dts_covers_all_ui_to_host_and_host_to_ui_variants() {
-        const PROTOCOL_DTS: &str = include_str!("../ui/protocol.d.ts");
+        const PROTOCOL_DTS: &str = include_str!("../../../ui/protocol.d.ts");
 
         // Exhaustive match helpers guarantee that adding any new variant to UiToHost or HostToUi
         // fails compilation until its wire discriminator is also added to `windows/ui/protocol.d.ts`.

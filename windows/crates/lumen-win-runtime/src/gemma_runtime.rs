@@ -238,7 +238,7 @@ const DELETE_RETRY_DELAYS_MS: &[u64] = &[20, 40, 80, 120, 160, 200, 250, 300, 35
 
 /// Returns the active Gemma 2 asset directory (portable `<exe_dir>/data/Gemma2` or per-user default).
 pub fn default_gemma_home() -> PathBuf {
-    crate::paths::gemma_home()
+    lumen_win_foundation::paths::gemma_home()
 }
 
 /// Inspects `home` for present Gemma 2 assets and `runtime/llama-server.exe` without mutating disk.
@@ -1030,7 +1030,7 @@ pub(crate) fn stream_verified_to_file(
     read_chunk: &mut dyn FnMut(&mut [u8]) -> Result<usize>,
     on_progress: &mut dyn FnMut(u64, u64),
 ) -> Result<()> {
-    use crate::security::ensure_private_dir;
+    use lumen_win_foundation::security::ensure_private_dir;
     use std::io::{BufWriter, Write};
 
     let expected_hex = normalize_sha256_hex(spec.expected_sha256)?;
@@ -1614,7 +1614,7 @@ pub(crate) fn winhttp_stream_download_with_timeouts(
                     total_hint.set(Some(cl));
                 }
             }
-            crate::security::ensure_private_dir(&parent)?;
+            lumen_win_foundation::security::ensure_private_dir(&parent)?;
             let mut part_name = file_name.clone();
             part_name.push(".part");
             let part_path = parent.join(part_name);
@@ -1748,7 +1748,7 @@ fn set_private_runtime_file_permissions(path: &Path) -> Result<()> {
 /// Verifies and extracts a downloaded `llama.cpp` Windows runtime ZIP into `runtime_dir`,
 /// writing `runtime-manifest.json` (`{"files": {...}}`) and atomically swapping the directory.
 pub fn install_verified_runtime_archive(archive_path: &Path, runtime_dir: &Path) -> Result<()> {
-    use crate::security::ensure_private_dir;
+    use lumen_win_foundation::security::ensure_private_dir;
     use std::collections::{BTreeMap, HashSet};
     use std::io::{BufReader, BufWriter, Write};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -2107,7 +2107,7 @@ mod tests {
 
     #[test]
     fn pinned_constants_match_gemma_assets_json_and_mirror_urls() {
-        let raw = include_str!("../../scripts/gemma-assets.json");
+        let raw = include_str!("../../../../scripts/gemma-assets.json");
         let parsed: serde_json::Value = serde_json::from_str(raw).expect("valid gemma-assets.json");
         assert_eq!(parsed["model"]["name"], GEMMA_MODEL_FILENAME);
         assert_eq!(parsed["model"]["revision"], GEMMA_MODEL_REVISION);

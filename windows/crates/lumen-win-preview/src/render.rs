@@ -24,8 +24,8 @@ use super::{
     MAX_RTF_BYTES, MAX_SVG_BYTES, MAX_XML_DEPTH, MAX_ZIP_PREVIEW_ENTRIES, PreviewOutcome,
     is_render_cancelled,
 };
-use crate::webview::PREVIEW_ORIGIN;
 use lumen_preview::{escape_html, excel_column_name, is_numeric_cell};
+use lumen_win_foundation::shared::PREVIEW_ORIGIN;
 use quick_xml::{escape::resolve_xml_entity, events::Event, reader::NsReader};
 use std::fs;
 use std::io::Cursor;

@@ -97,17 +97,14 @@ pub fn classify_preview_eligibility(
 }
 
 /// Returns `true` when `path` is a cloud placeholder or disallowed symlink/reparse point.
-pub(crate) fn is_path_cloud_placeholder_or_disallowed(path: &Path) -> bool {
+pub fn is_path_cloud_placeholder_or_disallowed(path: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
     metadata_is_cloud_placeholder_or_disallowed(path, &meta)
 }
 
-pub(crate) fn metadata_is_cloud_placeholder_or_disallowed(
-    _path: &Path,
-    meta: &fs::Metadata,
-) -> bool {
+pub fn metadata_is_cloud_placeholder_or_disallowed(_path: &Path, meta: &fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
     }
@@ -521,7 +518,8 @@ where
 }
 
 pub(super) fn is_zh_locale(locale: &str) -> bool {
-    crate::i18n::AppLocale::from_locale_str(locale) == crate::i18n::AppLocale::ZhHans
+    lumen_win_foundation::i18n::AppLocale::from_locale_str(locale)
+        == lumen_win_foundation::i18n::AppLocale::ZhHans
 }
 
 #[inline]
@@ -542,13 +540,13 @@ pub fn render_placeholder_html_localized(
     nonce: &str,
     locale: &str,
 ) -> String {
-    let html_lang = crate::i18n::AppLocale::from_locale_str(locale).html_lang();
-    let pill_suffix = crate::i18n::pick(
+    let html_lang = lumen_win_foundation::i18n::AppLocale::from_locale_str(locale).html_lang();
+    let pill_suffix = lumen_win_foundation::i18n::pick(
         locale,
         "仅云端占位 · 零下载",
         "Cloud Placeholder · Zero Download",
     );
-    let desc = crate::i18n::pick(
+    let desc = lumen_win_foundation::i18n::pick(
         locale,
         "此文件当前仅保存在云端，未下载到本地。为避免自动触发流量下载，Lumen 不会读取其内容；按 Enter 可在默认应用中打开并按需同步。",
         "This file is stored in the cloud only and has not been downloaded locally. To avoid automatic downloads, Lumen will not read its contents; press Enter to open it in the default app and sync on demand.",
@@ -668,14 +666,14 @@ pub fn render_preview_with_synthetic_attrs(
     }
 }
 
-pub(crate) enum ResidentRead {
+pub enum ResidentRead {
     Bytes(Vec<u8>),
     Header { bytes: Vec<u8>, total_len: u64 },
     Placeholder { name: String, provider: String },
     Unavailable(String),
 }
 
-pub(crate) fn read_resident_bounded(path: &Path, max_bytes: usize) -> ResidentRead {
+pub fn read_resident_bounded(path: &Path, max_bytes: usize) -> ResidentRead {
     read_resident_impl(path, max_bytes, false)
 }
 

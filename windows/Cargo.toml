@@ -1,4 +1,16 @@
 [workspace]
+members = [
+    ".",
+    "crates/lumen-win-foundation",
+    "crates/lumen-win-runtime",
+    "crates/lumen-win-preview",
+]
+default-members = [
+    ".",
+    "crates/lumen-win-foundation",
+    "crates/lumen-win-runtime",
+    "crates/lumen-win-preview",
+]
 
 [package]
 name = "lumen-win"
@@ -12,6 +24,9 @@ lumen = { path = ".." }
 lumen-domain = { path = "../crates/lumen-domain" }
 lumen-preview = { path = "../crates/lumen-preview" }
 lumen-net = { path = "../crates/lumen-net" }
+lumen-win-foundation = { path = "crates/lumen-win-foundation" }
+lumen-win-runtime = { path = "crates/lumen-win-runtime" }
+lumen-win-preview = { path = "crates/lumen-win-preview" }
 anyhow = "1"
 rusqlite = { version = "0.40", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

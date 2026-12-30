@@ -8,8 +8,8 @@ use super::{
     MAX_DOCX_TOTAL_ATTACHMENT_BYTES, MAX_DOCX_TOTAL_XML, MAX_HIGHLIGHT_MARKS, MAX_RTF_BYTES,
     MAX_RTF_DEPTH, MAX_XML_DEPTH, is_render_cancelled,
 };
-use crate::webview::PREVIEW_ORIGIN;
 use lumen_preview::escape_html;
+use lumen_win_foundation::shared::PREVIEW_ORIGIN;
 use quick_xml::{
     XmlVersion, escape::resolve_xml_entity, events::Event, name::ResolveResult, reader::NsReader,
 };

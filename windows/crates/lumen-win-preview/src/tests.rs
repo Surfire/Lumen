@@ -8,7 +8,7 @@ use super::pdf::{
 };
 use super::registry::{PreviewResourceRegistry, continuous_pdf_script, wrap_and_register};
 use super::*;
-use crate::webview::{PREVIEW_ORIGIN, UI_ORIGIN};
+use lumen_win_foundation::shared::{PREVIEW_ORIGIN, UI_ORIGIN};
 use std::fs;
 use std::io::Cursor;
 use std::io::Write;
@@ -478,12 +478,6 @@ fn image_headers_and_viewport_height_match_aspect_ratio_bounds() {
         .expect("PNG asset registered in registry");
     assert_eq!(mime, "image/png");
     assert_eq!(asset_bytes, png.as_slice());
-    let resolved = crate::webview::resolve_virtual_request(
-        &format!("{PREVIEW_ORIGIN}/preview/{img_token}"),
-        &reg,
-    );
-    assert_eq!(resolved.status, 200);
-    assert_eq!(resolved.body, png);
     assert!(png_html.contains(&format!("img-src {PREVIEW_ORIGIN} data:;")));
 
     let PreviewOutcome::Ready(jpg_p) = render_preview(&jpg_path, None, &mut reg, 0) else {
@@ -780,7 +774,7 @@ fn svg_sanitizer_strips_xss_vectors_and_preserves_safe_geometry() {
     fs::write(&svg_path, dirty).unwrap();
     let mut reg = PreviewResourceRegistry::new();
     let PreviewOutcome::Ready(payload) =
-        render_preview_with_options(&svg_path, None, &mut reg, 0, 0, "en-US", None)
+        render_preview_with_options_provider(&svg_path, None, &mut reg, 0, 0, "en-US", None)
     else {
         panic!("expected ready svg preview");
     };
@@ -823,9 +817,15 @@ fn rtf_extractor_and_preview_decode_unicode_and_highlight_matches() {
     fs::write(&rtf_path, rtf.as_bytes()).unwrap();
 
     let mut reg = PreviewResourceRegistry::new();
-    let PreviewOutcome::Ready(en_payload) =
-        render_preview_with_options(&rtf_path, Some("Revenue"), &mut reg, 0, 0, "en-US", None)
-    else {
+    let PreviewOutcome::Ready(en_payload) = render_preview_with_options_provider(
+        &rtf_path,
+        Some("Revenue"),
+        &mut reg,
+        0,
+        0,
+        "en-US",
+        None,
+    ) else {
         panic!("expected ready rtf preview");
     };
     assert_eq!(en_payload.format, "rtf");
@@ -835,9 +835,15 @@ fn rtf_extractor_and_preview_decode_unicode_and_highlight_matches() {
     assert!(en_html.contains("3 lines"));
     assert!(en_html.contains("<mark class=\"lumen-hit lumen-hit-active\">Revenue</mark>"));
 
-    let PreviewOutcome::Ready(zh_payload) =
-        render_preview_with_options(&rtf_path, Some("Revenue"), &mut reg, 0, 0, "zh-CN", None)
-    else {
+    let PreviewOutcome::Ready(zh_payload) = render_preview_with_options_provider(
+        &rtf_path,
+        Some("Revenue"),
+        &mut reg,
+        0,
+        0,
+        "zh-CN",
+        None,
+    ) else {
         panic!("expected ready zh rtf preview");
     };
     let zh_html = doc_html(&reg, &zh_payload);
@@ -930,7 +936,7 @@ fn heic_heif_dimensions_scaling_bounds_and_pdf_localization_work() {
     fs::write(&pdf_path, b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n").unwrap();
     let mut reg = PreviewResourceRegistry::new();
     let PreviewOutcome::Ready(pdf_en) =
-        render_preview_with_options(&pdf_path, None, &mut reg, 0, 2, "en-US", None)
+        render_preview_with_options_provider(&pdf_path, None, &mut reg, 0, 2, "en-US", None)
     else {
         panic!("expected ready en pdf preview");
     };
@@ -939,7 +945,7 @@ fn heic_heif_dimensions_scaling_bounds_and_pdf_localization_work() {
     assert!(en_html.contains("No indexed text excerpt is available for this PDF."));
 
     let PreviewOutcome::Ready(pdf_zh) =
-        render_preview_with_options(&pdf_path, None, &mut reg, 0, 2, "zh-CN", None)
+        render_preview_with_options_provider(&pdf_path, None, &mut reg, 0, 2, "zh-CN", None)
     else {
         panic!("expected ready zh pdf preview");
     };
@@ -1028,7 +1034,7 @@ fn windows_native_pdf_renderer_outputs_valid_png_for_multipage_and_stream_paths(
 
     let mut reg = PreviewResourceRegistry::new();
     let PreviewOutcome::Ready(payload) =
-        render_preview_with_options(&pdf_path, None, &mut reg, 0, 1, "zh-CN", None)
+        render_preview_with_options_provider(&pdf_path, None, &mut reg, 0, 1, "zh-CN", None)
     else {
         panic!("expected ready multi-page PDF payload");
     };
@@ -1039,23 +1045,29 @@ fn windows_native_pdf_renderer_outputs_valid_png_for_multipage_and_stream_paths(
     assert!(html.contains("data-page=\"1\""));
     assert!(html.contains("data-page=\"2\""));
     assert!(html.contains("/pdf-page/"));
-    let page1_url = format!("{PREVIEW_ORIGIN}/pdf-page/{}", {
+    let doc_token = {
         let needle = "/pdf-page/";
         let start = html.find(needle).unwrap() + needle.len();
         let tok_end = html[start..].find('/').unwrap();
-        format!("{}/1", &html[start..start + tok_end])
-    });
-    let page2_url = page1_url.replace("/1", "/2");
-    let page99_url = page1_url.replace("/1", "/99");
-    let reg_arc = std::sync::Arc::new(std::sync::Mutex::new(reg));
-    let p1 = crate::webview::resolve_virtual_request_lazy(&page1_url, None, &reg_arc);
-    assert_eq!(p1.status, 200);
-    assert!(p1.body.starts_with(b"\x89PNG\r\n\x1a\n"));
-    let p2 = crate::webview::resolve_virtual_request_lazy(&page2_url, None, &reg_arc);
-    assert_eq!(p2.status, 200);
-    assert!(p2.body.starts_with(b"\x89PNG\r\n\x1a\n"));
-    let p99 = crate::webview::resolve_virtual_request_lazy(&page99_url, None, &reg_arc);
-    assert_eq!(p99.status, 404);
+        &html[start..start + tok_end]
+    };
+    match reg.lookup_pdf_page_or_source(doc_token, 1) {
+        PdfPageLookup::Hit(bytes) => assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n")),
+        other => panic!("expected cached page 1 hit, got {other:?}"),
+    }
+    match reg.lookup_pdf_page_or_source(doc_token, 2) {
+        PdfPageLookup::Miss(backing) => {
+            let png = render_pdf_page_from_backing(&backing, 2, None)
+                .expect("lazy page 2 render must produce PNG");
+            assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        }
+        PdfPageLookup::Hit(bytes) => assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n")),
+        PdfPageLookup::NotFound => panic!("expected page 2 to be registered"),
+    }
+    assert!(matches!(
+        reg.lookup_pdf_page_or_source(doc_token, 99),
+        PdfPageLookup::NotFound
+    ));
 }
 
 #[test]
@@ -1219,7 +1231,7 @@ fn staged_registry_merge_and_cancellable_docx_truncation_work() {
     let render_gen = AtomicU64::new(5);
     let mut staged2 = PreviewResourceRegistry::new();
     assert!(
-        render_quicklook_preview_with_options_cancellable(
+        render_quicklook_preview_with_options_cancellable_provider(
             &txt_path,
             None,
             &mut staged2,
@@ -1270,9 +1282,15 @@ fn code_syntax_highlighting_preserves_search_marks_and_line_numbers() {
         .unwrap();
 
     let mut reg = PreviewResourceRegistry::new();
-    let PreviewOutcome::Ready(payload) =
-        render_preview_with_options(&rs_path, Some("count"), &mut reg, 0, 0, "en-US", None)
-    else {
+    let PreviewOutcome::Ready(payload) = render_preview_with_options_provider(
+        &rs_path,
+        Some("count"),
+        &mut reg,
+        0,
+        0,
+        "en-US",
+        None,
+    ) else {
         panic!("expected ready code preview");
     };
     assert_eq!(payload.match_count, 2);
@@ -1337,7 +1355,7 @@ fn quicklook_pptx_sorts_slides_numerically_and_rejects_doctype() {
     }
 
     let mut reg = PreviewResourceRegistry::new();
-    let PreviewOutcome::Ready(payload) = render_quicklook_preview_with_options(
+    let PreviewOutcome::Ready(payload) = render_quicklook_preview_with_options_provider(
         &pptx_path,
         Some("Second"),
         &mut reg,
@@ -1389,9 +1407,9 @@ fn quicklook_url_and_webloc_parse_safely_and_reject_unsafe_schemes() {
     fs::write(&bin_webloc, b"bplist00\x00\x01\x02").unwrap();
 
     let mut reg = PreviewResourceRegistry::new();
-    let PreviewOutcome::Ready(url_p) =
-        render_quicklook_preview_with_options(&url_file, None, &mut reg, 0, 0, "en-US", None)
-    else {
+    let PreviewOutcome::Ready(url_p) = render_quicklook_preview_with_options_provider(
+        &url_file, None, &mut reg, 0, 0, "en-US", None,
+    ) else {
         panic!("expected ready .url preview");
     };
     assert_eq!(url_p.format, "url");
@@ -1401,9 +1419,15 @@ fn quicklook_url_and_webloc_parse_safely_and_reject_unsafe_schemes() {
     assert!(url_html.contains("connect-src 'none'"));
     assert!(!url_html.contains("<a href="));
 
-    let PreviewOutcome::Ready(webloc_p) =
-        render_quicklook_preview_with_options(&webloc_file, None, &mut reg, 0, 0, "zh-CN", None)
-    else {
+    let PreviewOutcome::Ready(webloc_p) = render_quicklook_preview_with_options_provider(
+        &webloc_file,
+        None,
+        &mut reg,
+        0,
+        0,
+        "zh-CN",
+        None,
+    ) else {
         panic!("expected ready .webloc preview");
     };
     assert_eq!(webloc_p.format, "webloc");
@@ -1412,11 +1436,21 @@ fn quicklook_url_and_webloc_parse_safely_and_reject_unsafe_schemes() {
     assert!(webloc_html.contains("已禁用网络请求"));
 
     assert!(matches!(
-        render_quicklook_preview_with_options(&bad_url, None, &mut reg, 0, 0, "en-US", None),
+        render_quicklook_preview_with_options_provider(
+            &bad_url, None, &mut reg, 0, 0, "en-US", None
+        ),
         PreviewOutcome::Unavailable { .. }
     ));
     assert!(matches!(
-        render_quicklook_preview_with_options(&bin_webloc, None, &mut reg, 0, 0, "en-US", None),
+        render_quicklook_preview_with_options_provider(
+            &bin_webloc,
+            None,
+            &mut reg,
+            0,
+            0,
+            "en-US",
+            None
+        ),
         PreviewOutcome::Unavailable { .. }
     ));
 }
@@ -1434,7 +1468,7 @@ fn quicklook_folder_zip_and_media_renderers_enforce_limits_and_sorting() {
     }
     let mut reg = PreviewResourceRegistry::new();
     let PreviewOutcome::Ready(folder_p) =
-        render_quicklook_preview_with_options(&dir, None, &mut reg, 0, 0, "en-US", None)
+        render_quicklook_preview_with_options_provider(&dir, None, &mut reg, 0, 0, "en-US", None)
     else {
         panic!("expected ready folder preview");
     };
@@ -1460,9 +1494,9 @@ fn quicklook_folder_zip_and_media_renderers_enforce_limits_and_sorting() {
         }
         zip.finish().unwrap();
     }
-    let PreviewOutcome::Ready(zip_p) =
-        render_quicklook_preview_with_options(&zip_path, None, &mut reg, 0, 0, "en-US", None)
-    else {
+    let PreviewOutcome::Ready(zip_p) = render_quicklook_preview_with_options_provider(
+        &zip_path, None, &mut reg, 0, 0, "en-US", None,
+    ) else {
         panic!("expected ready zip preview");
     };
     assert_eq!(zip_p.format, "zip");
@@ -1479,9 +1513,9 @@ fn quicklook_folder_zip_and_media_renderers_enforce_limits_and_sorting() {
         b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom",
     )
     .unwrap();
-    let PreviewOutcome::Ready(mp4_p) =
-        render_quicklook_preview_with_options(&mp4_path, None, &mut reg, 0, 0, "en-US", None)
-    else {
+    let PreviewOutcome::Ready(mp4_p) = render_quicklook_preview_with_options_provider(
+        &mp4_path, None, &mut reg, 0, 0, "en-US", None,
+    ) else {
         panic!("expected ready mp4 preview");
     };
     assert_eq!(mp4_p.format, "mp4");
@@ -1501,9 +1535,9 @@ fn quicklook_folder_zip_and_media_renderers_enforce_limits_and_sorting() {
 
     let mp3_path = temp.0.join("track.mp3");
     fs::write(&mp3_path, b"ID3\x03\x00\x00\x00\x00\x00\x00").unwrap();
-    let PreviewOutcome::Ready(mp3_p) =
-        render_quicklook_preview_with_options(&mp3_path, None, &mut reg, 0, 0, "en-US", None)
-    else {
+    let PreviewOutcome::Ready(mp3_p) = render_quicklook_preview_with_options_provider(
+        &mp3_path, None, &mut reg, 0, 0, "en-US", None,
+    ) else {
         panic!("expected ready mp3 preview");
     };
     assert_eq!(mp3_p.format, "mp3");
@@ -1527,7 +1561,9 @@ fn quicklook_folder_zip_and_media_renderers_enforce_limits_and_sorting() {
     let iso_path = temp.0.join("disk.iso");
     fs::write(&iso_path, b"not-for-text-preview").unwrap();
     assert!(matches!(
-        render_quicklook_preview_with_options(&iso_path, None, &mut reg, 0, 0, "en-US", None),
+        render_quicklook_preview_with_options_provider(
+            &iso_path, None, &mut reg, 0, 0, "en-US", None
+        ),
         PreviewOutcome::Unavailable { .. }
     ));
     assert!(unsupported_preview_reason(&mp4_path).is_some());

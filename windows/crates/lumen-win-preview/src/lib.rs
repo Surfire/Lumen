@@ -15,7 +15,7 @@ mod render;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use cloud::{
+pub use cloud::{
     ResidentRead, is_path_cloud_placeholder_or_disallowed,
     metadata_is_cloud_placeholder_or_disallowed, read_resident_bounded,
 };
@@ -32,7 +32,13 @@ pub use registry::{
     parse_pdf_page_subpath, sheet_switch_url,
 };
 
-use crate::protocol::PreviewPayload;
+use lumen_win_foundation::shared::PreviewPayload;
+
+/// Index excerpt and PDF matched-page lookup hook decoupled from `lumen-win`'s `EngineHandle`.
+pub trait PdfIndexProvider {
+    fn excerpt(&self, path: &str, query: Option<&str>, max_chars: usize) -> Option<String>;
+    fn pdf_matched_page(&self, path: &str, query: Option<&str>) -> Option<usize>;
+}
 use cloud::{is_zh_locale, l10n};
 use formats::file_display_name;
 use pdf::render_pdf_preview;
@@ -366,31 +372,31 @@ pub fn render_preview(
     registry: &mut PreviewResourceRegistry,
     sheet_index: usize,
 ) -> PreviewOutcome {
-    render_preview_with_engine(path, query, registry, sheet_index, None)
+    render_preview_with_provider(path, query, registry, sheet_index, None)
 }
 
 /// Renders a non-hydrating preview package for `path`, reusing `engine` for indexed PDF excerpts
 /// when available so preview never spawns a `lumen-names` background thread.
-pub fn render_preview_with_engine(
+pub fn render_preview_with_provider(
     path: &Path,
     query: Option<&str>,
     registry: &mut PreviewResourceRegistry,
     sheet_index: usize,
-    engine: Option<&crate::engine::EngineHandle>,
+    engine: Option<&dyn PdfIndexProvider>,
 ) -> PreviewOutcome {
-    render_preview_with_options(path, query, registry, sheet_index, 0, "zh-CN", engine)
+    render_preview_with_options_provider(path, query, registry, sheet_index, 0, "zh-CN", engine)
 }
 
 /// Renders a localized, non-hydrating preview package for `path`, supporting explicit PDF `page`
 /// selection (`1`-based, or `0` to auto-select matched page / page 1) and `locale`.
-pub fn render_preview_with_options(
+pub fn render_preview_with_options_provider(
     path: &Path,
     query: Option<&str>,
     registry: &mut PreviewResourceRegistry,
     sheet_index: usize,
     page: usize,
     locale: &str,
-    engine: Option<&crate::engine::EngineHandle>,
+    engine: Option<&dyn PdfIndexProvider>,
 ) -> PreviewOutcome {
     render_preview_with_options_cancellable(
         path,
@@ -416,7 +422,7 @@ fn render_preview_with_options_cancellable(
     sheet_index: usize,
     page: usize,
     locale: &str,
-    engine: Option<&crate::engine::EngineHandle>,
+    engine: Option<&dyn PdfIndexProvider>,
     cancel: Option<(&AtomicU64, u64)>,
 ) -> Option<PreviewOutcome> {
     if is_render_cancelled(cancel) {
@@ -482,16 +488,16 @@ fn is_render_cancelled(cancel: Option<(&AtomicU64, u64)>) -> bool {
 
 /// Renders a localized, non-hydrating QuickLook preview package for `path`, supporting folders,
 /// `.zip`, `.pptx`, `.url`/`.webloc`, audio/video media, and all standard document/code formats.
-pub fn render_quicklook_preview_with_options(
+pub fn render_quicklook_preview_with_options_provider(
     path: &Path,
     query: Option<&str>,
     registry: &mut PreviewResourceRegistry,
     sheet_index: usize,
     page: usize,
     locale: &str,
-    engine: Option<&crate::engine::EngineHandle>,
+    engine: Option<&dyn PdfIndexProvider>,
 ) -> PreviewOutcome {
-    render_quicklook_preview_with_options_cancellable(
+    render_quicklook_preview_with_options_cancellable_provider(
         path,
         query,
         registry,
@@ -507,17 +513,17 @@ pub fn render_quicklook_preview_with_options(
     })
 }
 
-/// Cancellable variant of [`render_quicklook_preview_with_options`]; returns `None` immediately
+/// Cancellable variant of [`render_quicklook_preview_with_options_provider`]; returns `None` immediately
 /// when `cancel` indicates a newer preview generation has superseded this render.
 #[allow(clippy::too_many_arguments)]
-pub fn render_quicklook_preview_with_options_cancellable(
+pub fn render_quicklook_preview_with_options_cancellable_provider(
     path: &Path,
     query: Option<&str>,
     registry: &mut PreviewResourceRegistry,
     sheet_index: usize,
     page: usize,
     locale: &str,
-    engine: Option<&crate::engine::EngineHandle>,
+    engine: Option<&dyn PdfIndexProvider>,
     cancel: Option<(&AtomicU64, u64)>,
 ) -> Option<PreviewOutcome> {
     if is_render_cancelled(cancel) {

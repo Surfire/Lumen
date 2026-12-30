@@ -54,6 +54,20 @@ Run all relevant checks before reporting `worker_done` or opening a PR.
 
 After setting up the tools below, run `scripts/install-hooks.sh` to enable the tracked pre-commit checks. This sets the clone's `core.hooksPath` to `.githooks` across linked worktrees. The installer preserves existing hook configurations. The hook checks staged changes and runs Windows Clippy only on Windows.
 
+### macOS Local-First CI Verification
+
+On Apple Silicon macOS, run the local-first verifier when pushing or opening PRs so cloud macOS runner queueing is skipped automatically while `verify-linux`, `verify-windows`, and `verify-macos-intel` remain intact:
+
+```sh
+scripts/local-verify-macos.sh --attest         # verify clean HEAD and post tree-bound GitHub Commit Status
+scripts/local-verify-macos.sh --attest --push  # verify, push current non-main branch, then attest
+scripts/local-verify-macos.sh --release        # run with Cargo release profile instead of ci-fast
+```
+
+- `--attest` requires macOS, a 100% clean working tree, and a pushed non-`main` commit; it posts `lumen/local-macos-verified` bound to `HEAD^{tree}`.
+- PR CI skips cloud `verify` ONLY when the newest `lumen/local-macos-verified` status is `success`, created by the repo owner (`type == User`), and matches the PR checkout's `HEAD^{tree}` (stale bases after new `main` commits automatically fail-closed to cloud macOS).
+- Add the `force-cloud-macos` PR label to force cloud macOS verification at any time. Pushes to `main` never skip cloud macOS so release caches stay warm.
+
 ### Shared Core & macOS (`crates/` + `src/` + `app/`)
 
 ```sh

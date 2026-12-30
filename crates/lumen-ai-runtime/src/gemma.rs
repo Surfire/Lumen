@@ -1,7 +1,7 @@
 //! Owns a pinned llama.cpp child over a private Unix socket or loopback TCP port.
 use crate::{
+    http_pool,
     model::{Role, Unencodable},
-    semantic::http_pool,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -75,11 +75,11 @@ const START_TIMEOUT: Duration = Duration::from_secs(15);
 const ENCODE_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_PASSAGE_BYTES: usize = 8192;
 /// Passages sent per `POST /v1/embeddings` request.
-pub(crate) const PASSAGE_BATCH: usize = 16;
+pub const PASSAGE_BATCH: usize = 16;
 const PASSAGE_BATCH_BYTES: usize = 24_000;
-pub(crate) const PARALLEL_SLOTS: usize = 2;
+pub const PARALLEL_SLOTS: usize = 2;
 const SLOT_CONTEXT: usize = 2048;
-pub(crate) const IMAGE_MAX_BYTES: u64 = 2 * 1024 * 1024;
+pub const IMAGE_MAX_BYTES: u64 = 2 * 1024 * 1024;
 const IMAGE_TIMEOUT: Duration = Duration::from_secs(12);
 const IMAGE_CONCURRENCY: usize = 2;
 const STDERR_TAIL_LIMIT: usize = lumen_domain::diagnostics::MAX_EXCERPT_BYTES;
@@ -274,7 +274,7 @@ impl Manifest {
 fn embedded_manifest() -> &'static Manifest {
     static MANIFEST: OnceLock<Manifest> = OnceLock::new();
     MANIFEST.get_or_init(|| {
-        serde_json::from_str(include_str!("../scripts/gemma-assets.json"))
+        serde_json::from_str(include_str!("../../../scripts/gemma-assets.json"))
             .expect("embedded scripts/gemma-assets.json must be valid")
     })
 }
@@ -303,7 +303,7 @@ pub struct GemmaModel {
 impl GemmaModel {
     pub fn installed(home: Option<&Path>) -> Result<Self> {
         let home = match home {
-            Some(path) => crate::absolute(path)?,
+            Some(path) => crate::host::absolute(path)?,
             None => {
                 #[cfg(windows)]
                 {
@@ -425,7 +425,7 @@ impl GemmaModel {
     }
 
     /// Whether the optional image projector sits beside the text model.
-    pub(crate) fn has_image_projector(&self) -> bool {
+    pub fn has_image_projector(&self) -> bool {
         #[cfg(windows)]
         {
             resident_asset_matches(&self.home.join(PROJECTOR_FILE), None)
@@ -436,21 +436,18 @@ impl GemmaModel {
         }
     }
 
-    pub(crate) fn start(&self) -> Result<GemmaWorker> {
+    pub fn start(&self) -> Result<GemmaWorker> {
         self.start_profile(None, false)
     }
 
     /// Verify the image projector alongside the text model, then start only the
     /// 310 MB text tower (text queries produce bit-identical embeddings without `--mmproj`).
-    pub(crate) fn start_text_with_verified_projector(
-        &self,
-        projector: &Path,
-    ) -> Result<GemmaWorker> {
-        self.start_profile(Some(crate::absolute(projector)?), false)
+    pub fn start_text_with_verified_projector(&self, projector: &Path) -> Result<GemmaWorker> {
+        self.start_profile(Some(crate::host::absolute(projector)?), false)
     }
 
-    pub(crate) fn start_images(&self, projector: &Path) -> Result<GemmaWorker> {
-        self.start_profile(Some(crate::absolute(projector)?), true)
+    pub fn start_images(&self, projector: &Path) -> Result<GemmaWorker> {
+        self.start_profile(Some(crate::host::absolute(projector)?), true)
     }
 
     #[cfg(unix)]
@@ -476,7 +473,7 @@ impl GemmaModel {
         let (backend, gpu_layers) = macos_backend_and_gpu_layers(cfg!(target_arch = "x86_64"));
         let cpus = thread::available_parallelism().map_or(4, |n| n.get());
         let on_battery_or_low_power =
-            crate::platform::on_battery_power() || crate::platform::low_power_mode();
+            crate::host::on_battery_power() || crate::host::low_power_mode();
         let (parallel_slots, _, _) = server_concurrency(cpus, on_battery_or_low_power);
         let mut worker = GemmaWorker {
             owner: None,
@@ -559,7 +556,7 @@ IFS= read -r owner || :
         let key: String = key_bytes.iter().map(|byte| format!("{byte:02x}")).collect();
         let cpus = thread::available_parallelism().map_or(4, |n| n.get());
         let on_battery_or_low_power =
-            crate::platform::on_battery_power() || crate::platform::low_power_mode();
+            crate::host::on_battery_power() || crate::host::low_power_mode();
         let (parallel_slots, _, _) = server_concurrency(cpus, on_battery_or_low_power);
         let model = self.home.join(MODEL_FILE);
         let runtime = self.home.join("runtime");
@@ -671,8 +668,8 @@ fn resident_regular_file(path: &Path) -> Option<fs::Metadata> {
         return None;
     }
     #[cfg(windows)]
-    if crate::platform::is_windows_reparse_point(meta.file_attributes())
-        || crate::platform::availability(path, &meta) == "placeholder"
+    if crate::host::is_windows_reparse_point(meta.file_attributes())
+        || crate::host::is_dataless(&meta)
     {
         return None;
     }
@@ -697,10 +694,7 @@ fn resident_runtime_present(path: &Path) -> bool {
     })
 }
 
-pub(crate) fn server_concurrency(
-    cpus: usize,
-    on_battery_or_low_power: bool,
-) -> (usize, usize, usize) {
+pub fn server_concurrency(cpus: usize, on_battery_or_low_power: bool) -> (usize, usize, usize) {
     if on_battery_or_low_power {
         (1, 2, 2)
     } else {
@@ -1027,8 +1021,7 @@ impl GemmaModel {
     ) -> Result<usize> {
         let home_meta = fs::metadata(&self.home).context("Gemma resource directory is missing")?;
         ensure!(
-            home_meta.is_dir()
-                && crate::platform::availability(&self.home, &home_meta) != "placeholder",
+            home_meta.is_dir() && !crate::host::is_dataless(&home_meta),
             "Gemma resource directory is invalid or non-local"
         );
         let runtime = self.home.join("runtime");
@@ -1037,8 +1030,8 @@ impl GemmaModel {
         ensure!(
             runtime_meta.is_dir()
                 && !runtime_meta.file_type().is_symlink()
-                && !crate::platform::is_windows_reparse_point(runtime_meta.file_attributes())
-                && crate::platform::availability(&runtime, &runtime_meta) != "placeholder",
+                && !crate::host::is_windows_reparse_point(runtime_meta.file_attributes())
+                && !crate::host::is_dataless(&runtime_meta),
             "Gemma runtime directory must be a local non-reparse directory"
         );
         let cache_path = self.home.join(VERIFICATION_CACHE);
@@ -1106,7 +1099,7 @@ fn read_win_runtime_manifest(path: &Path) -> Result<BTreeMap<String, Asset>> {
         meta.len() <= MAX_CACHE_BYTES,
         "oversized Gemma runtime manifest"
     );
-    let file = crate::platform::open_no_recall(path)?;
+    let file = crate::host::windows::open_no_recall(path)?;
     ensure_win_opened_file_safe(&file, &meta)?;
     let mut bytes = Vec::new();
     file.take(MAX_CACHE_BYTES + 1).read_to_end(&mut bytes)?;
@@ -1134,8 +1127,8 @@ fn check_win_regular_file(path: &Path) -> Result<fs::Metadata> {
     ensure!(
         meta.is_file()
             && !meta.file_type().is_symlink()
-            && !crate::platform::is_windows_reparse_point(meta.file_attributes())
-            && crate::platform::availability(path, &meta) != "placeholder",
+            && !crate::host::is_windows_reparse_point(meta.file_attributes())
+            && !crate::host::is_dataless(&meta),
         "invalid or non-local Gemma asset: {}",
         path.file_name().unwrap_or_default().to_string_lossy()
     );
@@ -1144,11 +1137,11 @@ fn check_win_regular_file(path: &Path) -> Result<fs::Metadata> {
 
 #[cfg(windows)]
 fn ensure_win_opened_file_safe(file: &File, expected_meta: &fs::Metadata) -> Result<()> {
-    let id = crate::platform::windows_handle_identity(file)?;
+    let id = crate::host::windows::handle_identity(file)?;
     ensure!(
         !id.is_directory()
-            && !crate::platform::is_windows_reparse_point(id.file_attributes)
-            && !crate::platform::dataless_win_attributes(id.file_attributes),
+            && !crate::host::is_windows_reparse_point(id.file_attributes)
+            && !crate::host::dataless_win_attributes(id.file_attributes),
         "unsafe Gemma asset handle"
     );
     let opened = file.metadata()?;
@@ -1167,7 +1160,7 @@ fn read_win_verifications(path: &Path) -> Result<WinVerifications> {
         meta.len() <= MAX_CACHE_BYTES,
         "oversized Gemma verification cache"
     );
-    let file = crate::platform::open_no_recall(path)?;
+    let file = crate::host::windows::open_no_recall(path)?;
     ensure_win_opened_file_safe(&file, &meta)?;
     let mut bytes = Vec::new();
     file.take(MAX_CACHE_BYTES + 1).read_to_end(&mut bytes)?;
@@ -1184,7 +1177,7 @@ fn write_win_verifications(home: &Path, path: &Path, cache: &WinVerifications) -
         ensure!(
             existing.is_file()
                 && !existing.file_type().is_symlink()
-                && !crate::platform::is_windows_reparse_point(existing.file_attributes()),
+                && !crate::host::is_windows_reparse_point(existing.file_attributes()),
             "unsafe Gemma verification cache target"
         );
     }
@@ -1234,7 +1227,7 @@ fn win_asset(
     {
         return Ok(false);
     }
-    let mut file = crate::platform::open_no_recall(path)?;
+    let mut file = crate::host::windows::open_no_recall(path)?;
     ensure_win_opened_file_safe(&file, &meta)?;
     let digest = sha256_file(&mut file)?;
     ensure!(
@@ -1588,7 +1581,7 @@ enum WorkerTransport {
     },
 }
 
-pub(crate) struct GemmaWorker {
+pub struct GemmaWorker {
     #[cfg(unix)]
     owner: Option<Child>,
     #[cfg(unix)]
@@ -1604,7 +1597,7 @@ pub(crate) struct GemmaWorker {
 
 impl GemmaWorker {
     #[allow(dead_code)]
-    pub(crate) fn backend(&self) -> GemmaBackend {
+    pub fn backend(&self) -> GemmaBackend {
         self.backend
     }
     #[cfg(test)]
@@ -1616,7 +1609,7 @@ impl GemmaWorker {
             WorkerTransport::Tcp { pool, .. } => pool.idle_len(),
         }
     }
-    pub(crate) fn encode(&mut self, role: Role, text: &str) -> Result<Vec<f32>> {
+    pub fn encode(&mut self, role: Role, text: &str) -> Result<Vec<f32>> {
         if !encodable(text) {
             return Err(Unencodable.into());
         }
@@ -1627,7 +1620,7 @@ impl GemmaWorker {
         self.encode_input(serde_json::json!(input), ENCODE_TIMEOUT)
     }
 
-    pub(crate) fn encode_image(&mut self, bytes: &[u8]) -> Result<Vec<f32>> {
+    pub fn encode_image(&mut self, bytes: &[u8]) -> Result<Vec<f32>> {
         self.encode_image_ref(bytes)
     }
 
@@ -1649,7 +1642,7 @@ impl GemmaWorker {
     }
 
     /// Encodes up to `IMAGE_CONCURRENCY` images concurrently while preserving input order.
-    pub(crate) fn encode_images(
+    pub fn encode_images(
         &self,
         images: &[&[u8]],
         stop: Option<&AtomicBool>,
@@ -1709,7 +1702,7 @@ impl GemmaWorker {
     /// Encodes passages in batched requests across up to `PARALLEL_SLOTS`
     /// concurrent connections. `None` marks an unencodable passage; `Err` is a
     /// hard runtime failure.
-    pub(crate) fn encode_passages(&mut self, texts: &[&str]) -> Result<Vec<Option<Vec<f32>>>> {
+    pub fn encode_passages(&mut self, texts: &[&str]) -> Result<Vec<Option<Vec<f32>>>> {
         http_pool::encode_passages_concurrent(
             texts,
             PASSAGE_BATCH,
@@ -1784,7 +1777,7 @@ impl GemmaWorker {
         Ok(vectors.into_iter().flatten().collect())
     }
 
-    pub(crate) fn probe(&mut self) -> Result<()> {
+    pub fn probe(&mut self) -> Result<()> {
         let docs = [
             self.encode(
                 Role::Passage,
@@ -3163,7 +3156,7 @@ mod tests {
         let _ = fs::remove_dir_all(&home);
         fs::create_dir_all(home.join("runtime")).unwrap();
         let model = GemmaModel::installed(Some(&home)).unwrap();
-        assert_eq!(model.home(), crate::absolute(&home).unwrap());
+        assert_eq!(model.home(), crate::host::absolute(&home).unwrap());
         let empty = model.install_status();
         assert!(!empty.has_model);
         assert!(!empty.has_projector);

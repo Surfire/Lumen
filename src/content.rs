@@ -2059,16 +2059,7 @@ fn resident_metadata(path: &Path, explicit: bool) -> io::Result<Option<fs::Metad
     .then_some(meta))
 }
 
-pub(super) struct Extracted {
-    pub body: String,
-    pub pages: Vec<PageSpan>,
-}
-#[derive(Clone, Copy)]
-pub(super) struct PageSpan {
-    pub number: u32,
-    pub start: usize,
-    pub end: usize,
-}
+pub(super) use lumen_extract::{Extracted, PageSpan};
 
 pub(super) fn parse_pages(bytes: &[u8]) -> Result<Extracted> {
     #[derive(Deserialize)]
@@ -3120,18 +3111,18 @@ mod tests {
         fs::create_dir_all(&cloud_dir).unwrap();
         fs::write(
             docs.join("contract.doc"),
-            crate::legacy_office::tests::build_synthetic_doc(false),
+            crate::legacy_office::test_fixtures::build_synthetic_doc(false),
         )
         .unwrap();
         fs::write(
             docs.join("ledger.xls"),
-            crate::legacy_office::tests::build_synthetic_xls(false),
+            crate::legacy_office::test_fixtures::build_synthetic_xls(false),
         )
         .unwrap();
         // Hydrated cloud file (SF_DATALESS == 0, availability == "provider_metadata_only")
         fs::write(
             cloud_dir.join("deck.ppt"),
-            crate::legacy_office::tests::build_synthetic_ppt(),
+            crate::legacy_office::test_fixtures::build_synthetic_ppt(),
         )
         .unwrap();
         fs::write(

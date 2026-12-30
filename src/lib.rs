@@ -3,24 +3,18 @@ pub mod agent;
 pub mod clipboard_index;
 mod content;
 mod diagnose;
-mod docx;
 mod external;
 mod ffi;
 mod filter_policy;
 #[cfg(test)]
 mod formal_proofs;
-mod gemma;
 mod image_decode;
 mod image_search;
 mod index;
-mod legacy_office;
-pub mod local_openai;
 pub mod migrate;
-mod model;
 mod name_fast;
 #[cfg(windows)]
 mod ocr_windows;
-mod pdf_text;
 mod pinyin;
 mod platform;
 mod progress;
@@ -31,7 +25,10 @@ mod semantic;
 mod vector;
 mod watch;
 
+pub use lumen_ai_runtime::local_openai;
+pub(crate) use lumen_ai_runtime::{gemma, model};
 pub use lumen_domain as domain;
+pub(crate) use lumen_extract::{docx, legacy_office, pdf_text};
 pub use lumen_net as net;
 pub use lumen_preview as preview;
 
@@ -110,7 +107,7 @@ use std::{
 };
 use unicode_normalization::UnicodeNormalization;
 
-pub const MAX_DOCUMENT: u64 = 2 * 1024 * 1024;
+pub use lumen_extract::MAX_DOCUMENT;
 const SCHEMA_VERSION: i64 = 6;
 const LEGACY_SCHEMA_VERSIONS: std::ops::RangeInclusive<i64> = 1..=5;
 const DATABASE_APPLICATION_ID: i64 = 0x4c554d4e; // LUMN
@@ -871,37 +868,7 @@ pub struct ScanStats {
 }
 
 fn absolute(p: &Path) -> Result<PathBuf> {
-    use std::path::Component::*;
-    #[cfg(windows)]
-    let p = if p.as_os_str().is_empty() {
-        std::env::current_dir()?
-    } else {
-        std::path::absolute(p)?
-    };
-    #[cfg(not(windows))]
-    let p = if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(p)
-    };
-    let mut normalized = PathBuf::new();
-    for c in p.components() {
-        match c {
-            ParentDir => {
-                normalized.pop();
-            }
-            CurDir => {}
-            value => normalized.push(value.as_os_str()),
-        }
-    }
-    // Canonicalize /tmp on macOS for developer fixture paths without following arbitrary links.
-    #[cfg(target_os = "macos")]
-    for prefix in ["/tmp", "/var"] {
-        if let Ok(rest) = normalized.strip_prefix(prefix) {
-            return Ok(PathBuf::from(format!("/private{prefix}")).join(rest));
-        }
-    }
-    Ok(normalized)
+    lumen_ai_runtime::host::absolute(p)
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]

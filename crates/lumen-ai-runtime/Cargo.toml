@@ -1,0 +1,16 @@
+[package]
+name = "lumen-ai-runtime"
+version = "0.17.1"
+edition = "2024"
+license = "MIT"
+description = "Local OpenAI-compatible embedding client, pinned Gemma runtime supervisor, HTTP keep-alive pool, and embedding model backend for Lumen"
+
+[dependencies]
+anyhow = "1"
+lumen-domain = { path = "../lumen-domain" }
+lumen-net = { path = "../lumen-net" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

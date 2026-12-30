@@ -2,9 +2,12 @@
 resolver = "3"
 members = [
     ".",
-    "crates/lumen-net",
+    "crates/lumen-ai-runtime",
     "crates/lumen-domain",
+    "crates/lumen-extract",
+    "crates/lumen-net",
     "crates/lumen-preview",
+    "crates/lumen-vector",
 ]
 exclude = ["windows"]
 
@@ -22,9 +25,12 @@ crate-type = ["rlib", "staticlib"]
 anyhow = "1"
 clap = { version = "4.6", features = ["derive"] }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+lumen-ai-runtime = { path = "crates/lumen-ai-runtime" }
 lumen-domain = { path = "crates/lumen-domain" }
+lumen-extract = { path = "crates/lumen-extract" }
 lumen-net = { path = "crates/lumen-net" }
 lumen-preview = { path = "crates/lumen-preview" }
+lumen-vector = { path = "crates/lumen-vector" }
 quick-xml = "0.42"
 rusqlite = { version = "0.40", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
@@ -51,7 +57,14 @@ features = [
     "Win32_UI_Shell",
 ]
 
+[dev-dependencies]
+lumen-extract = { path = "crates/lumen-extract", features = ["test-support"] }
+lumen-vector = { path = "crates/lumen-vector", features = ["test-support"] }
+
 [profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev.package.lumen-vector]
 opt-level = 2
 
 [profile.release]

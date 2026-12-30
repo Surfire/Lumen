@@ -58,7 +58,7 @@ impl Model {
 }
 
 #[derive(Debug)]
-pub(crate) struct Unencodable;
+pub struct Unencodable;
 
 impl std::fmt::Display for Unencodable {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -76,12 +76,12 @@ pub enum ModelBackend<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Role {
+pub enum Role {
     Query,
     Passage,
 }
 
-pub(super) struct Encoder<'a> {
+pub struct Encoder<'a> {
     signature: String,
     kind: EncoderKind<'a>,
 }
@@ -93,7 +93,7 @@ enum EncoderKind<'a> {
 }
 
 impl<'a> ModelBackend<'a> {
-    pub(super) fn connect(self) -> Result<Encoder<'a>> {
+    pub fn connect(self) -> Result<Encoder<'a>> {
         match self {
             Self::Helper(model) => Ok(Encoder {
                 signature: model.signature()?,

@@ -80,7 +80,7 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: lumen-cargo
+          shared-key: lumen-cargo-v2
           save-if: false
 
       - name: Run Rust formatting, lints, and tests
@@ -258,11 +258,11 @@ jobs:
           components: rustfmt, clippy
 
       - name: Cache Cargo release dependencies
-        if: steps.ci_verified.outputs.skip_tests == 'true'
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: lumen-win-release
+          shared-key: lumen-win-release-v2
           workspaces: |
+            . -> target
             windows -> target
           save-if: false
 
@@ -270,7 +270,7 @@ jobs:
         if: steps.ci_verified.outputs.skip_tests != 'true'
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: lumen-cargo
+          shared-key: lumen-cargo-v2
           workspaces: |
             . -> target
             windows -> target

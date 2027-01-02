@@ -266,6 +266,7 @@ class LocalMacOSAttestationTests(unittest.TestCase):
         pr: str = "201",
         head_sha: str = HEAD_SHA,
         event_name: str = "pull_request",
+        ref: str = "",
         force_intel: str = "false",
         force_cloud_macos: str = "false",
         changed_files: list[str] | None = None,
@@ -292,6 +293,7 @@ class LocalMacOSAttestationTests(unittest.TestCase):
                 pr=pr,
                 head_sha=head_sha,
                 event_name=event_name,
+                ref=ref,
                 force_intel=force_intel,
                 force_cloud_macos=force_cloud_macos,
                 github_output=str(gh_out),
@@ -330,10 +332,15 @@ class LocalMacOSAttestationTests(unittest.TestCase):
         self.assertEqual(out["run_macos_rust"], "true")
         self.assertEqual(out["run_macos_app"], "true")
 
-    def test_ci_scope_push_to_main_never_skips(self) -> None:
-        for pr, event_name in (("", "push"), ("201", "push")):
-            with self.subTest(pr=pr, event_name=event_name):
-                out = self._run_ci_scope(pr=pr, event_name=event_name)
+    def test_ci_scope_non_main_push_and_workflow_dispatch_never_skip(self) -> None:
+        for pr, event_name, ref in (
+            ("", "workflow_dispatch", "refs/heads/main"),
+            ("", "push", "refs/heads/feature"),
+            ("201", "push", "refs/heads/feature"),
+            ("201", "workflow_dispatch", "refs/heads/main"),
+        ):
+            with self.subTest(pr=pr, event_name=event_name, ref=ref):
+                out = self._run_ci_scope(pr=pr, event_name=event_name, ref=ref)
                 self.assertEqual(out, MOD._all_scope_flags(True))
 
     def test_ci_scope_fails_closed_on_tree_mismatch_non_owner_or_api_error(self) -> None:
@@ -460,6 +467,270 @@ class LocalMacOSAttestationTests(unittest.TestCase):
                 non_mac = subprocess.run([str(copied), "--attest"], cwd=str(tmp_repo), capture_output=True, text=True)
                 self.assertNotEqual(non_mac.returncode, 0)
                 self.assertIn("Darwin", non_mac.stderr)
+
+
+PR_HEAD_SHA = "b" * 40
+
+
+class PushMainDedupTests(unittest.TestCase):
+    def _run_push_main_scope(
+        self,
+        *,
+        head_sha: str = HEAD_SHA,
+        checkout_tree: str = TREE_SHA,
+        pr_head_sha: str = PR_HEAD_SHA,
+        pr_head_tree: str = TREE_SHA,
+        merge_commit_sha: str = HEAD_SHA,
+        base_ref: str = "main",
+        passed_jobs: dict[tuple[str, str], list[str]] | None = None,
+        statuses_by_sha: dict[str, list[dict[str, object]]] | None = None,
+        api_error_substr: str | None = None,
+    ) -> dict[str, str]:
+        passed_jobs = passed_jobs or {}
+        statuses_by_sha = statuses_by_sha or {}
+        job_id_map: dict[int, list[str]] = {}
+        next_job_id = 100
+
+        def fake_api(endpoint: str, token: str) -> object:
+            nonlocal next_job_id
+            if api_error_substr and api_error_substr in endpoint:
+                raise urllib.error.URLError("simulated network error")
+            if endpoint.endswith(f"/commits/{head_sha}/pulls"):
+                return [
+                    {
+                        "merge_commit_sha": merge_commit_sha,
+                        "base": {"ref": base_ref},
+                        "head": {"sha": pr_head_sha},
+                    }
+                ]
+            if endpoint.endswith(f"/git/commits/{pr_head_sha}"):
+                return {"sha": pr_head_sha, "tree": {"sha": pr_head_tree}}
+            if "/check-runs?check_name=" in endpoint:
+                # Format: repos/{repo}/commits/{sha}/check-runs?check_name={job}&per_page=20
+                sha = endpoint.split("/commits/", 1)[1].split("/check-runs", 1)[0]
+                job_name = endpoint.split("check_name=", 1)[1].split("&", 1)[0]
+                steps = passed_jobs.get((sha, job_name))
+                if steps is None:
+                    return {"check_runs": []}
+                jid = next_job_id
+                next_job_id += 1
+                job_id_map[jid] = steps
+                return {
+                    "check_runs": [
+                        {
+                            "id": jid,
+                            "name": job_name,
+                            "status": "completed",
+                            "conclusion": "success",
+                        }
+                    ]
+                }
+            if "/actions/jobs/" in endpoint:
+                jid = int(endpoint.rsplit("/", 1)[1])
+                steps = job_id_map.get(jid, [])
+                return {
+                    "steps": [
+                        {"name": s, "status": "completed", "conclusion": "success"}
+                        for s in steps
+                    ]
+                }
+            if "/statuses" in endpoint:
+                sha = endpoint.split("/commits/", 1)[1].split("/statuses", 1)[0]
+                return statuses_by_sha.get(sha, [])
+            raise AssertionError(f"Unexpected endpoint: {endpoint}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gh_out = pathlib.Path(tmp) / "github_output"
+            args = argparse.Namespace(
+                repo="Surfire/Lumen",
+                pr="",
+                head_sha=head_sha,
+                event_name="push",
+                ref="refs/heads/main",
+                force_intel="false",
+                force_cloud_macos="false",
+                github_output=str(gh_out),
+            )
+            with (
+                mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok"}, clear=False),
+                mock.patch.object(MOD, "gh_api_json", side_effect=fake_api),
+                mock.patch.object(MOD, "resolve_git_tree", return_value=checkout_tree),
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(io.StringIO()),
+            ):
+                rc = MOD.cmd_ci_scope(args)
+            self.assertEqual(rc, 0)
+            return dict(
+                line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines() if "=" in line
+            )
+
+    def test_push_main_skips_all_verified_jobs_on_same_tree_merged_pr(self) -> None:
+        out = self._run_push_main_scope(
+            passed_jobs={
+                (PR_HEAD_SHA, "verify-linux"): ["Verify Linux x86_64 core"],
+                (PR_HEAD_SHA, "verify"): [
+                    "Verify Rust formatting, lints, and tests",
+                    "Build release app bundle and run headless smoke",
+                    "Run Swift property tests",
+                ],
+                (PR_HEAD_SHA, "verify-macos-intel"): [
+                    "Run Rust tests on Intel macOS",
+                    "Build Intel app bundle and run headless smoke",
+                    "Run Swift property tests on Intel macOS",
+                ],
+                (PR_HEAD_SHA, "verify-windows"): [
+                    "Run Clippy lints",
+                    "Run Windows launcher Clippy lints",
+                    "Run Rust tests",
+                    "Run Windows launcher tests",
+                ],
+            }
+        )
+        for key in (
+            "run_linux_core",
+            "run_macos_rust",
+            "run_macos_app",
+            "run_macos_intel",
+            "run_win_root",
+            "run_win_app",
+        ):
+            self.assertEqual(out[key], "false", f"{key} should be skipped")
+
+    def test_push_main_partial_pass_only_skips_exact_verified_jobs(self) -> None:
+        out = self._run_push_main_scope(
+            passed_jobs={
+                (PR_HEAD_SHA, "verify-linux"): ["Verify Linux x86_64 core"],
+                (PR_HEAD_SHA, "verify"): ["Build release app bundle and run headless smoke"],
+                (PR_HEAD_SHA, "verify-windows"): ["Run Windows launcher Clippy lints", "Run Windows launcher tests"],
+            }
+        )
+        self.assertEqual(out["run_linux_core"], "false")
+        self.assertEqual(out["run_macos_rust"], "true")
+        # Missing "Run Swift property tests" -> fail closed!
+        self.assertEqual(out["run_macos_app"], "true")
+        self.assertEqual(out["run_macos_intel"], "true")
+        self.assertEqual(out["run_win_root"], "true")
+        self.assertEqual(out["run_win_app"], "false")
+
+    def test_push_main_accepts_owner_local_macos_attestation_on_same_tree_pr_head(self) -> None:
+        out = self._run_push_main_scope(
+            statuses_by_sha={PR_HEAD_SHA: [make_status()]},
+        )
+        self.assertEqual(out["run_macos_rust"], "false")
+        self.assertEqual(out["run_macos_app"], "false")
+        self.assertEqual(out["run_linux_core"], "true")
+        self.assertEqual(out["run_macos_intel"], "true")
+        self.assertEqual(out["run_win_root"], "true")
+        self.assertEqual(out["run_win_app"], "true")
+
+    def test_push_main_fails_closed_on_tree_mismatch_wrong_merge_sha_or_api_error(self) -> None:
+        all_passed = {
+            (PR_HEAD_SHA, "verify-linux"): ["Verify Linux x86_64 core"],
+            (PR_HEAD_SHA, "verify"): [
+                "Verify Rust formatting, lints, and tests",
+                "Build release app bundle and run headless smoke",
+                "Run Swift property tests",
+            ],
+            (PR_HEAD_SHA, "verify-macos-intel"): [
+                "Run Rust tests on Intel macOS",
+                "Build Intel app bundle and run headless smoke",
+                "Run Swift property tests on Intel macOS",
+            ],
+            (PR_HEAD_SHA, "verify-windows"): [
+                "Run Clippy lints",
+                "Run Windows launcher Clippy lints",
+                "Run Rust tests",
+                "Run Windows launcher tests",
+            ],
+        }
+        for label, kwargs in (
+            ("tree_mismatch", {"pr_head_tree": STALE_TREE_SHA}),
+            ("wrong_merge_commit", {"merge_commit_sha": "c" * 40}),
+            ("non_main_base", {"base_ref": "develop"}),
+            ("pulls_api_error", {"api_error_substr": "/pulls"}),
+            ("check_runs_api_error", {"api_error_substr": "/check-runs"}),
+        ):
+            with self.subTest(case=label):
+                out = self._run_push_main_scope(passed_jobs=all_passed, **kwargs)
+                self.assertEqual(out, MOD._all_scope_flags(True))
+
+    def test_verify_release_ci_matches_same_tree_pr_head_via_find_candidate_shas(self) -> None:
+        def fake_api(endpoint: str, token: str) -> object:
+            if endpoint.endswith(f"/commits/{HEAD_SHA}/pulls"):
+                return [
+                    {
+                        "merge_commit_sha": HEAD_SHA,
+                        "base": {"ref": "main"},
+                        "head": {"sha": PR_HEAD_SHA},
+                    }
+                ]
+            if endpoint.endswith(f"/git/commits/{PR_HEAD_SHA}"):
+                return {"sha": PR_HEAD_SHA, "tree": {"sha": TREE_SHA}}
+            if f"/commits/{HEAD_SHA}/check-runs" in endpoint:
+                return {"check_runs": []}
+            if f"/commits/{PR_HEAD_SHA}/check-runs" in endpoint:
+                return {
+                    "check_runs": [
+                        {"id": 777, "name": "verify", "status": "completed", "conclusion": "success"}
+                    ]
+                }
+            if endpoint.endswith("/actions/jobs/777"):
+                return {
+                    "steps": [
+                        {
+                            "name": "Verify Rust formatting, lints, and tests",
+                            "status": "completed",
+                            "conclusion": "success",
+                        }
+                    ]
+                }
+            raise AssertionError(f"Unexpected endpoint: {endpoint}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gh_out = pathlib.Path(tmp) / "github_output"
+            args = argparse.Namespace(
+                repo="Surfire/Lumen",
+                sha=HEAD_SHA,
+                job="verify",
+                required_step=["Verify Rust formatting, lints, and tests"],
+                force_full="false",
+                github_output=str(gh_out),
+            )
+            with (
+                mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok"}, clear=False),
+                mock.patch.object(MOD, "gh_api_json", side_effect=fake_api),
+                mock.patch.object(MOD, "resolve_git_tree", return_value=TREE_SHA),
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(io.StringIO()),
+            ):
+                rc = MOD.cmd_verify_release_ci(args)
+            self.assertEqual(rc, 0)
+            outputs = dict(
+                line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines() if "=" in line
+            )
+            self.assertEqual(outputs["skip_tests"], "true")
+
+    @unittest.skipIf(yaml is None, "PyYAML not installed")
+    def test_ci_workflow_permissions_preflight_args_and_warm_cache_gating(self) -> None:
+        repo_root = SCRIPT_PATH.parents[1]
+        ci_wf = yaml.safe_load((repo_root / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+        self.assertEqual(ci_wf["permissions"]["checks"], "read")
+        self.assertEqual(ci_wf["permissions"]["actions"], "read")
+
+        preflight_steps = ci_wf["jobs"]["preflight"]["steps"]
+        scope_step = next(s for s in preflight_steps if s.get("id") == "scope")
+        self.assertIn("github.event.pull_request.head.sha || github.sha", scope_step["run"])
+        self.assertIn('--event-name "${{ github.event_name }}"', scope_step["run"])
+        self.assertIn('--ref "${{ github.ref }}"', scope_step["run"])
+
+        verify_step = next(s for s in preflight_steps if s["name"].startswith("Verify shell scripts"))
+        self.assertIn("scripts/dev-install.sh --self-test", verify_step["run"])
+
+        warm_job = ci_wf["jobs"]["warm-windows-release-cache"]
+        self.assertEqual(warm_job["needs"], "preflight")
+        warm_if = warm_job["if"]
+        self.assertIn("run_win_root == 'true' || needs.preflight.outputs.run_win_app == 'true'", warm_if)
+        self.assertIn("github.event_name == 'workflow_dispatch'", warm_if)
 
 
 if __name__ == "__main__":

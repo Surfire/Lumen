@@ -8,6 +8,14 @@ if [ "$#" -ne 2 ]; then
 fi
 
 ALLOW_UNSIGNED="${LUMEN_ALLOW_UNSIGNED:-0}"
+PACKAGE_ARCH="${LUMEN_ARCH:-universal}"
+case "$PACKAGE_ARCH" in
+    universal|arm64) ;;
+    *)
+        echo "Unsupported LUMEN_ARCH='$PACKAGE_ARCH' for release packaging (expected universal or arm64)" >&2
+        exit 2
+        ;;
+esac
 if [ "$ALLOW_UNSIGNED" = "1" ]; then
     unset LUMEN_SIGN_IDENTITY LUMEN_SIGN_KEYCHAIN LUMEN_NOTARY_PROFILE
 else
@@ -48,20 +56,22 @@ PY
         /usr/bin/python3 scripts/install-app.py sign-build "$app"
     fi
 else
-    LUMEN_ARCH=universal LUMEN_SMOKE=0 LUMEN_BUILD_APP_DIR="$app" scripts/build-app.sh
+    LUMEN_ARCH="$PACKAGE_ARCH" LUMEN_SMOKE=0 LUMEN_BUILD_APP_DIR="$app" scripts/build-app.sh
 fi
 
-# Verify every bundled executable contains both Apple Silicon (arm64) and Intel (x86_64) slices.
+# Verify every bundled executable contains the required architecture slices.
 for rel_bin in Contents/MacOS/Lumen Contents/Resources/lumen Contents/Resources/LumenPdfExtractor Contents/Resources/LumenImageOcrExtractor; do
     archs="$(/usr/bin/lipo -archs "$app/$rel_bin" 2>/dev/null || :)"
     case " $archs " in
         *" arm64 "*)
-            case " $archs " in
-                *" x86_64 "*) ;;
-                *) echo "error: $rel_bin is missing x86_64 slice (found: $archs); rebuild with LUMEN_ARCH=universal" >&2; exit 1 ;;
-            esac
+            if [ "$PACKAGE_ARCH" = "universal" ]; then
+                case " $archs " in
+                    *" x86_64 "*) ;;
+                    *) echo "error: $rel_bin is missing x86_64 slice (found: $archs); rebuild with LUMEN_ARCH=universal" >&2; exit 1 ;;
+                esac
+            fi
             ;;
-        *) echo "error: $rel_bin is missing arm64 slice (found: $archs); rebuild with LUMEN_ARCH=universal" >&2; exit 1 ;;
+        *) echo "error: $rel_bin is missing arm64 slice (found: $archs); rebuild with LUMEN_ARCH=$PACKAGE_ARCH" >&2; exit 1 ;;
     esac
 done
 

@@ -621,6 +621,66 @@ class ReleasePublishGateTests(unittest.TestCase):
         )
         self.assertTrue(any("manifest build" in err for err in mismatches), mismatches)
 
+    @unittest.skipIf(yaml is None, "PyYAML not installed")
+    def test_release_macos_arch_resolution_and_packaging_guard(self) -> None:
+        wf = yaml.safe_load(self.workflow)
+        on_block = wf.get("on") or wf[True]
+        inputs = on_block["workflow_dispatch"]["inputs"]
+        self.assertIn("macos_arch", inputs)
+        self.assertEqual(inputs["macos_arch"]["type"], "choice")
+        self.assertEqual(inputs["macos_arch"]["default"], "auto")
+        self.assertEqual(inputs["macos_arch"]["options"], ["auto", "universal", "arm64"])
+
+        arch_script = _extract_step_run(self.workflow, "Resolve macOS build architecture")
+        cases = [
+            ("v0.18.0", "auto", "universal", "aarch64-apple-darwin, x86_64-apple-darwin"),
+            ("v0.18.0", "", "universal", "aarch64-apple-darwin, x86_64-apple-darwin"),
+            ("v0.18.0-rc.1", "auto", "arm64", "aarch64-apple-darwin"),
+            ("v0.18.0-rc.1", "", "arm64", "aarch64-apple-darwin"),
+            ("v0.18.0-rc.1", "universal", "universal", "aarch64-apple-darwin, x86_64-apple-darwin"),
+            ("v0.18.0", "arm64", "arm64", "aarch64-apple-darwin"),
+        ]
+        for tag, input_arch, exp_arch, exp_targets in cases:
+            with self.subTest(tag=tag, input_arch=input_arch):
+                gh_out = self.root / f"arch-out-{tag}-{input_arch or 'empty'}"
+                gh_out.write_text("", encoding="utf-8")
+                env = {
+                    "PATH": os.environ.get("PATH", ""),
+                    "GITHUB_OUTPUT": str(gh_out),
+                    "GITHUB_REF_NAME": tag,
+                    "INPUT_TAG": "",
+                    "INPUT_MACOS_ARCH": input_arch,
+                }
+                proc = subprocess.run(["bash", "-eu", "-c", arch_script], env=env, capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                outputs = dict(
+                    line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines() if "=" in line
+                )
+                self.assertEqual(outputs["macos_arch"], exp_arch)
+                self.assertEqual(outputs["rust_targets"], exp_targets)
+
+        bad_env = {
+            "PATH": os.environ.get("PATH", ""),
+            "GITHUB_OUTPUT": str(self.root / "arch-out-bad"),
+            "GITHUB_REF_NAME": "v0.18.0",
+            "INPUT_TAG": "",
+            "INPUT_MACOS_ARCH": "x86_64",
+        }
+        bad_proc = subprocess.run(["bash", "-eu", "-c", arch_script], env=bad_env, capture_output=True, text=True)
+        self.assertNotEqual(bad_proc.returncode, 0)
+
+        pkg_src = PACKAGE_SCRIPT.read_text(encoding="utf-8")
+        self.assertIn('PACKAGE_ARCH="${LUMEN_ARCH:-universal}"', pkg_src)
+        self.assertIn('if [ "$PACKAGE_ARCH" = "universal" ]; then', pkg_src)
+
+        # Ensure Resolve macOS build architecture exists only in build-macos and build-windows keeps fetch-depth: 0.
+        mac_steps = wf["jobs"]["build-macos"]["steps"]
+        win_steps = wf["jobs"]["build-windows"]["steps"]
+        self.assertEqual(sum(1 for s in mac_steps if s.get("name") == "Resolve macOS build architecture"), 1)
+        self.assertEqual(sum(1 for s in win_steps if s.get("name") == "Resolve macOS build architecture"), 0)
+        win_checkout = next(s for s in win_steps if s.get("id") == "source")
+        self.assertEqual(win_checkout["with"].get("fetch-depth"), 0)
+
 
 @unittest.skipIf(yaml is None, "PyYAML not installed")
 class WorkflowPermissionTests(unittest.TestCase):

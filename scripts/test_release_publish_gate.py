@@ -673,6 +673,14 @@ class ReleasePublishGateTests(unittest.TestCase):
         self.assertIn('PACKAGE_ARCH="${LUMEN_ARCH:-universal}"', pkg_src)
         self.assertIn('if [ "$PACKAGE_ARCH" = "universal" ]; then', pkg_src)
 
+        # Ensure Resolve macOS build architecture exists only in build-macos and build-windows keeps fetch-depth: 0.
+        mac_steps = wf["jobs"]["build-macos"]["steps"]
+        win_steps = wf["jobs"]["build-windows"]["steps"]
+        self.assertEqual(sum(1 for s in mac_steps if s.get("name") == "Resolve macOS build architecture"), 1)
+        self.assertEqual(sum(1 for s in win_steps if s.get("name") == "Resolve macOS build architecture"), 0)
+        win_checkout = next(s for s in win_steps if s.get("id") == "source")
+        self.assertEqual(win_checkout["with"].get("fetch-depth"), 0)
+
 
 @unittest.skipIf(yaml is None, "PyYAML not installed")
 class WorkflowPermissionTests(unittest.TestCase):

@@ -301,38 +301,6 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref }}
-
-      - name: Resolve macOS build architecture
-        id: arch
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
-          INPUT_MACOS_ARCH: ${{ inputs.macos_arch || 'auto' }}
-        run: |
-          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
-          VERSION="${TAG#v}"
-          case "$INPUT_MACOS_ARCH" in
-            universal|arm64)
-              ARCH="$INPUT_MACOS_ARCH"
-              ;;
-            auto|"")
-              if [[ "$VERSION" == *-* ]]; then
-                ARCH="arm64"
-              else
-                ARCH="universal"
-              fi
-              ;;
-            *)
-              echo "error: unsupported macos_arch '$INPUT_MACOS_ARCH'" >&2
-              exit 1
-              ;;
-          esac
-          echo "macos_arch=$ARCH" >> "$GITHUB_OUTPUT"
-          if [ "$ARCH" = "universal" ]; then
-            echo "rust_targets=aarch64-apple-darwin, x86_64-apple-darwin" >> "$GITHUB_OUTPUT"
-          else
-            echo "rust_targets=aarch64-apple-darwin" >> "$GITHUB_OUTPUT"
-          fi
-          echo "Resolved macOS release architecture: $ARCH (tag=$TAG, input=$INPUT_MACOS_ARCH)"
           fetch-depth: 0
 
       - name: Check whether exact tree already passed Windows CI

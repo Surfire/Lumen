@@ -50,6 +50,11 @@ Before implementing any new feature, new setting/command, data-model change, or 
 
 Run all relevant checks before reporting `worker_done` or opening a PR.
 
+### Local-First macOS CI & Real-Device Iteration
+
+- **macOS CI attestation**: Before pushing a non-`main` PR branch on macOS, run `scripts/local-verify-macos.sh` locally; when pushing as repo owner on a clean tree (with push authorized), prefer `scripts/local-verify-macos.sh --attest --push` (or `--attest` for an already-pushed HEAD) so tree-bound local verification skips cloud macOS CI queues. When cutting a `v*` release tag, wait for `main` CI to finish before pushing the tag so `release.yml` reuses verified CI results.
+- **Real-device iteration**: For macOS app bug/UX iterations, converge locally via `scripts/dev-install.sh` (incremental `arm64` build, `/Applications/Lumen.app` install, quarantine clear, and relaunch) and pass `scripts/local-verify-macos.sh` before opening a PR or cutting a `v*-rc.*` tag.
+
 ### Local Git Hooks (Optional)
 
 After setting up the tools below, run `scripts/install-hooks.sh` to enable the tracked pre-commit checks. This sets the clone's `core.hooksPath` to `.githooks` across linked worktrees. The installer preserves existing hook configurations. The hook checks staged changes and runs Windows Clippy only on Windows.

@@ -43,6 +43,7 @@ NON_CODE_EXACT = {
     "scripts/sync-wiki.sh",
     "scripts/check-release-readiness.py",
     "scripts/check-i18n.py",
+    "scripts/dev-install.sh",
     "scripts/publish-update-feed.py",
 }
 MACOS_APP_EXACT = {
@@ -260,15 +261,140 @@ def check_local_macos_attestation(
     return True, f"owner {creator_login} verified exact tree {attested_tree[:12]} on {head_sha[:12]}"
 
 
+PUSH_MAIN_DEDUP_JOBS: tuple[tuple[str, str, list[str]], ...] = (
+    ("run_linux_core", "verify-linux", ["Verify Linux x86_64 core"]),
+    ("run_macos_rust", "verify", ["Verify Rust formatting, lints, and tests"]),
+    (
+        "run_macos_app",
+        "verify",
+        ["Build release app bundle and run headless smoke", "Run Swift property tests"],
+    ),
+    (
+        "run_macos_intel",
+        "verify-macos-intel",
+        [
+            "Run Rust tests on Intel macOS",
+            "Build Intel app bundle and run headless smoke",
+            "Run Swift property tests on Intel macOS",
+        ],
+    ),
+    ("run_win_root", "verify-windows", ["Run Clippy lints", "Run Rust tests"]),
+    ("run_win_app", "verify-windows", ["Run Windows launcher Clippy lints", "Run Windows launcher tests"]),
+)
+
+
+def find_candidate_shas(repo: str, sha: str, local_tree: str, token: str) -> list[str]:
+    """Return [sha] plus same-tree PR head SHAs merged into main as `sha`.
+
+    Fails safe: on any API/network error or invalid input, returns `[sha]` (or
+    previously matched candidates).
+    """
+    candidates: list[str] = [sha]
+    expected_tree = (local_tree or "").strip().lower()
+    if not token or not repo or not sha or not HEX40_RE.fullmatch(expected_tree):
+        return candidates
+    try:
+        pulls = gh_api_json(f"repos/{repo}/commits/{sha}/pulls", token)
+        if isinstance(pulls, list):
+            for pr in pulls:
+                if not isinstance(pr, dict):
+                    continue
+                if pr.get("merge_commit_sha") != sha:
+                    continue
+                base = pr.get("base") or {}
+                head = pr.get("head") or {}
+                head_sha = head.get("sha")
+                if base.get("ref") != "main" or not isinstance(head_sha, str) or not HEX40_RE.fullmatch(head_sha):
+                    continue
+                try:
+                    head_commit = gh_api_json(f"repos/{repo}/git/commits/{head_sha}", token)
+                except Exception as exc:
+                    print(f"Warning: could not inspect PR head commit {head_sha[:12]}: {exc}", file=sys.stderr)
+                    continue
+                head_tree = (
+                    (head_commit.get("tree") or {}).get("sha")
+                    if isinstance(head_commit, dict)
+                    else None
+                )
+                if isinstance(head_tree, str) and head_tree.lower() == expected_tree and head_sha not in candidates:
+                    candidates.append(head_sha)
+    except Exception as exc:
+        print(f"Warning: could not query associated PRs for {sha[:12]}: {exc}", file=sys.stderr)
+    return candidates
+
+
+def _dedup_push_main_scope(repo: str, head_sha: str, token: str) -> dict[str, str]:
+    """On `push` to `refs/heads/main`, skip jobs already verified on the exact Git tree.
+
+    Strictly fail-closed: any missing token/SHA, git/API error, tree mismatch, or
+    missing required step keeps the corresponding flag `"true"`.
+    """
+    result = _all_scope_flags(True)
+    if not token or not repo or not HEX40_RE.fullmatch(head_sha):
+        print("Missing token/repo/head_sha for push/main dedup; running full suite.", file=sys.stderr)
+        return result
+
+    try:
+        local_tree = resolve_git_tree("HEAD")
+    except Exception as exc:
+        print(f"Could not resolve HEAD^{{tree}} ({exc}); running full suite.", file=sys.stderr)
+        return result
+
+    candidates = find_candidate_shas(repo, head_sha, local_tree, token)
+
+    for flag, job_name, required_steps in PUSH_MAIN_DEDUP_JOBS:
+        for cand in candidates:
+            try:
+                job_id = job_passed_steps(repo, cand, job_name, required_steps, token)
+            except Exception as exc:
+                print(
+                    f"Warning: check lookup failed for {job_name} on {cand[:12]} ({exc}); keeping {flag}=true.",
+                    file=sys.stderr,
+                )
+                continue
+            if job_id is not None:
+                result[flag] = "false"
+                print(
+                    f"Exact tree {local_tree[:12]} already passed '{job_name}' "
+                    f"(job {job_id}, commit {cand[:12]}); skipping {flag}.",
+                    file=sys.stderr,
+                )
+                break
+
+    if result["run_macos_rust"] == "true" or result["run_macos_app"] == "true":
+        for cand in candidates:
+            attested, reason = check_local_macos_attestation(repo, cand, local_tree, token)
+            if attested:
+                result["run_macos_rust"] = "false"
+                result["run_macos_app"] = "false"
+                print(
+                    f"Exact tree {local_tree[:12]} already verified via local macOS attestation "
+                    f"({reason}); skipping run_macos_rust/run_macos_app.",
+                    file=sys.stderr,
+                )
+                break
+
+    return result
+
+
 def cmd_ci_scope(args: argparse.Namespace) -> int:
     default_all = _all_scope_flags(True)
     event_name = (getattr(args, "event_name", "") or "").strip()
+    ref = (getattr(args, "ref", "") or "").strip()
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
+
+    if event_name == "push" and ref == "refs/heads/main":
+        head_sha = (getattr(args, "head_sha", "") or os.environ.get("GITHUB_SHA", "")).strip()
+        result = _dedup_push_main_scope(args.repo, head_sha, token)
+        print(f"push/main scope for {head_sha[:12]}: {result}", file=sys.stderr)
+        write_outputs(args.github_output, result)
+        return 0
+
     if not args.pr or (event_name and event_name != "pull_request"):
-        print("Non-PR event; running full verification suite.", file=sys.stderr)
+        print(f"Non-PR event ({event_name or 'unknown'}); running full verification suite.", file=sys.stderr)
         write_outputs(args.github_output, default_all)
         return 0
 
-    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
     if not token or not args.repo:
         print("Missing GITHUB_TOKEN or repo; failing safe to full verification.", file=sys.stderr)
         write_outputs(args.github_output, default_all)
@@ -391,26 +517,7 @@ def cmd_verify_release_ci(args: argparse.Namespace) -> int:
     except Exception as exc:
         return emit(False, f"Could not resolve local Git tree for {args.sha} ({exc}); running full gates.")
 
-    candidates: list[str] = [args.sha]
-    try:
-        pulls = gh_api_json(f"repos/{args.repo}/commits/{args.sha}/pulls", token)
-        if isinstance(pulls, list):
-            for pr in pulls:
-                if not isinstance(pr, dict):
-                    continue
-                if pr.get("merge_commit_sha") != args.sha:
-                    continue
-                base = pr.get("base") or {}
-                head = pr.get("head") or {}
-                head_sha = head.get("sha")
-                if base.get("ref") != "main" or not head_sha:
-                    continue
-                head_commit = gh_api_json(f"repos/{args.repo}/git/commits/{head_sha}", token)
-                head_tree = (head_commit.get("tree") or {}).get("sha") if isinstance(head_commit, dict) else None
-                if head_tree == local_tree and head_sha not in candidates:
-                    candidates.append(head_sha)
-    except Exception as exc:
-        print(f"Warning: could not query associated PRs for {args.sha}: {exc}", file=sys.stderr)
+    candidates = find_candidate_shas(args.repo, args.sha, local_tree, token)
 
     for cand in candidates:
         try:
@@ -450,6 +557,7 @@ def main() -> int:
     p_scope.add_argument("--pr", default="")
     p_scope.add_argument("--head-sha", default="")
     p_scope.add_argument("--event-name", default=os.environ.get("GITHUB_EVENT_NAME", ""))
+    p_scope.add_argument("--ref", default=os.environ.get("GITHUB_REF", ""))
     p_scope.add_argument("--force-intel", default="false")
     p_scope.add_argument("--force-cloud-macos", default="false")
     p_scope.add_argument("--github-output", default=os.environ.get("GITHUB_OUTPUT"))

@@ -21,6 +21,8 @@ on:
 
 permissions:
   contents: read
+  checks: read
+  actions: read
   pull-requests: read
   statuses: read
 
@@ -53,7 +55,9 @@ jobs:
         run: |
           python3 -B scripts/check-verified-ci.py ci-scope \
             --pr "${{ github.event.pull_request.number }}" \
-            --head-sha "${{ github.event.pull_request.head.sha }}" \
+            --head-sha "${{ github.event.pull_request.head.sha || github.sha }}" \
+            --event-name "${{ github.event_name }}" \
+            --ref "${{ github.ref }}" \
             --force-intel "${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'verify-intel') }}" \
             --force-cloud-macos "${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'force-cloud-macos') }}"
 
@@ -78,6 +82,7 @@ jobs:
           for f in .githooks/pre-commit scripts/*.sh; do
             sh -n "$f"
           done
+          sh scripts/dev-install.sh --self-test
           python3 -B -m py_compile scripts/*.py
           python3 -B -m unittest discover -s scripts -p 'test_*.py' -v
           python3 -B -m unittest discover -s benchmarks/launcher-bench/tests -t benchmarks/launcher-bench -p 'test_*.py' -v
@@ -333,7 +338,12 @@ jobs:
         run: cargo test --manifest-path windows/Cargo.toml --locked
 
   warm-windows-release-cache:
-    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    needs: preflight
+    if: >-
+      ${{ !cancelled() && (
+        github.event_name == 'workflow_dispatch' ||
+        (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.preflight.result == 'success' && (needs.preflight.outputs.run_win_root == 'true' || needs.preflight.outputs.run_win_app == 'true'))
+      ) }}
     runs-on: windows-latest
     steps:
       - name: Checkout repository

@@ -35,6 +35,15 @@ on:
           - macos-26-intel
           - macos-15-intel
           - lumen-local-release
+      macos_arch:
+        description: 'macOS build architecture (auto: universal for GA tags, arm64 for prereleases)'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - universal
+          - arm64
 
 permissions:
   contents: read
@@ -54,6 +63,7 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      macos_arch: ${{ steps.arch.outputs.macos_arch }}
       signed: ${{ steps.meta.outputs.signed }}
       has_homebrew_tap_token: ${{ steps.meta.outputs.has_homebrew_tap_token }}
     steps:
@@ -62,6 +72,38 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref }}
+
+      - name: Resolve macOS build architecture
+        id: arch
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_MACOS_ARCH: ${{ inputs.macos_arch || 'auto' }}
+        run: |
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          VERSION="${TAG#v}"
+          case "$INPUT_MACOS_ARCH" in
+            universal|arm64)
+              ARCH="$INPUT_MACOS_ARCH"
+              ;;
+            auto|"")
+              if [[ "$VERSION" == *-* ]]; then
+                ARCH="arm64"
+              else
+                ARCH="universal"
+              fi
+              ;;
+            *)
+              echo "error: unsupported macos_arch '$INPUT_MACOS_ARCH'" >&2
+              exit 1
+              ;;
+          esac
+          echo "macos_arch=$ARCH" >> "$GITHUB_OUTPUT"
+          if [ "$ARCH" = "universal" ]; then
+            echo "rust_targets=aarch64-apple-darwin, x86_64-apple-darwin" >> "$GITHUB_OUTPUT"
+          else
+            echo "rust_targets=aarch64-apple-darwin" >> "$GITHUB_OUTPUT"
+          fi
+          echo "Resolved macOS release architecture: $ARCH (tag=$TAG, input=$INPUT_MACOS_ARCH)"
 
       - name: Check whether exact tree already passed macOS CI
         id: ci_verified
@@ -79,7 +121,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-          targets: aarch64-apple-darwin, x86_64-apple-darwin
+          targets: ${{ steps.arch.outputs.rust_targets }}
 
       - name: Install cargo-nextest
         if: steps.ci_verified.outputs.skip_tests != 'true'
@@ -118,7 +160,7 @@ jobs:
       - name: Build release app bundle and verify readiness
         env:
           INPUT_TAG: ${{ inputs.tag }}
-          LUMEN_ARCH: universal
+          LUMEN_ARCH: ${{ steps.arch.outputs.macos_arch }}
         run: |
           scripts/build-app.sh
           TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
@@ -216,6 +258,7 @@ jobs:
 
       - name: Package macOS release artifacts
         env:
+          LUMEN_ARCH: ${{ steps.arch.outputs.macos_arch }}
           LUMEN_SIGN_IDENTITY: ${{ secrets.LUMEN_SIGN_IDENTITY }}
           EVENT_NAME: ${{ github.event_name }}
           ALLOW_UNSIGNED_UPDATE_FEED: ${{ inputs.allow_unsigned_update_feed || false }}
@@ -258,6 +301,38 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref }}
+
+      - name: Resolve macOS build architecture
+        id: arch
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_MACOS_ARCH: ${{ inputs.macos_arch || 'auto' }}
+        run: |
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          VERSION="${TAG#v}"
+          case "$INPUT_MACOS_ARCH" in
+            universal|arm64)
+              ARCH="$INPUT_MACOS_ARCH"
+              ;;
+            auto|"")
+              if [[ "$VERSION" == *-* ]]; then
+                ARCH="arm64"
+              else
+                ARCH="universal"
+              fi
+              ;;
+            *)
+              echo "error: unsupported macos_arch '$INPUT_MACOS_ARCH'" >&2
+              exit 1
+              ;;
+          esac
+          echo "macos_arch=$ARCH" >> "$GITHUB_OUTPUT"
+          if [ "$ARCH" = "universal" ]; then
+            echo "rust_targets=aarch64-apple-darwin, x86_64-apple-darwin" >> "$GITHUB_OUTPUT"
+          else
+            echo "rust_targets=aarch64-apple-darwin" >> "$GITHUB_OUTPUT"
+          fi
+          echo "Resolved macOS release architecture: $ARCH (tag=$TAG, input=$INPUT_MACOS_ARCH)"
           fetch-depth: 0
 
       - name: Check whether exact tree already passed Windows CI
@@ -589,6 +664,7 @@ jobs:
           TAG: ${{ needs.build-macos.outputs.tag }}
           VERSION: ${{ needs.build-macos.outputs.version }}
           IS_PRERELEASE: ${{ needs.build-macos.outputs.is_prerelease }}
+          MACOS_ARCH: ${{ needs.build-macos.outputs.macos_arch }}
           SIGNED: ${{ needs.build-macos.outputs.signed }}
           INPUT_NOTES: ${{ inputs.release_notes }}
         run: |
@@ -600,7 +676,11 @@ jobs:
             if [ "$IS_PRERELEASE" = "true" ]; then
               printf '> **Prerelease (`%s`)**: This release candidate is intended for verification before `%s` GA and is not published to Homebrew or Winget stable channels.\n\n' "$TAG" "${TAG%%-*}"
             fi
-            printf '#### macOS\n- **Requirements**: Apple Silicon (`arm64`) or Intel (`x86_64`, best-effort) Mac, macOS 14+\n- **Artifacts**: `Lumen-macos-universal.dmg`, `Lumen-macos-universal.zip`, `lumen-update.json`\n'
+            if [ "$MACOS_ARCH" = "arm64" ]; then
+              printf '#### macOS\n- **Requirements**: Apple Silicon (`arm64`) Mac, macOS 14+ (prerelease single-arch build; GA releases ship universal `arm64 + x86_64`)\n- **Artifacts**: `Lumen-macos-universal.dmg`, `Lumen-macos-universal.zip`, `lumen-update.json`\n'
+            else
+              printf '#### macOS\n- **Requirements**: Apple Silicon (`arm64`) or Intel (`x86_64`, best-effort) Mac, macOS 14+\n- **Artifacts**: `Lumen-macos-universal.dmg`, `Lumen-macos-universal.zip`, `lumen-update.json`\n'
+            fi
             if [ "$SIGNED" != "true" ]; then
               cat <<'BODY'
 
